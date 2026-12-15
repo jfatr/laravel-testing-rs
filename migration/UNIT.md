@@ -121,8 +121,9 @@ generated bindings. Nullsafe chains skip arguments, later calls and
 offsets when the receiver is null. PHP diagnostics use stderr so a
 notice cannot be mistaken for an adapter response.
 
-The compiler supports lazy boolean expressions, ternaries, match with
-a default arm, and if branches with conditional assertions. Values
+The compiler supports lazy boolean expressions, ternaries, match and
+if branches with conditional assertions. An unmatched expression without
+a default fails the case. Values
 assigned inside branches remain available when defined on every path.
 A missing else retains the previous value if one exists. Helpers and
 callbacks support if guards ending in an early return, including inside
@@ -130,6 +131,9 @@ loops and nested conditions. Returns across try or finally boundaries
 require review. A helper returning early leaves its caller running.
 
 Array spreads and callbacks with by-value captures are supported.
+array_map and array_filter accept closures and selected PHP builtins
+such as strval and is_string. Callback variables must hold closures.
+For multiple input arrays PHP handles key normalization and padding.
 PHP binds named arguments and supported defaults including class
 constants, then calls the Rust callback body. Callbacks can check results
 and call services recursively within the same case.
@@ -150,7 +154,8 @@ Laravel's NotificationFake verifies recipient, on-demand and count
 assertions. A typed callback can supply the notification class. Each
 successful notification assertion counts once, including when multiple
 recipients are checked.
-Bus checks include synchronous and after-response dispatches. Callback
+Laravel checks for empty bus batches, dispatches, events and sent or
+queued mail. Bus checks include synchronous and after-response dispatches. Callback
 filters execute against the same fake as the application. Provide a
 test bootstrap with the necessary facade bindings and isolate external
 operations before running generated tests. The compiler does not install
@@ -177,7 +182,7 @@ fetch or creation status. A failed document check fails the case even
 with the correct status. Use the same Laravel and JSON:API testing
 packages as the source suite. Each document assertion contributes one
 manifest check, regardless of the number of internal PHPUnit checks.
-The toEqual and toEqualCanonicalizing comparisons use PHPUnit constraints
+The toEqual, toEqualWithDelta and toEqualCanonicalizing comparisons use PHPUnit constraints
 to preserve PHP equality semantics. Mixed numeric comparisons reject
 integers outside the exactly representable range of a double. Addition
 and subtraction of floating-point values use the same conversion limit

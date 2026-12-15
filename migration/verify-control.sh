@@ -243,3 +243,34 @@ status=0
 php migration/unit.php "$dest/rejected.php" "$dest/review" || status=$?
 test "$status" = 2
 test ! -f "$dest/review/tests.rs"
+cat > "$dest/arrays.php" <<'PHP'
+<?php
+use App\Processor;
+test('closures and builtins preserve array keys',function () {
+    $suffix = '!';
+    $map = function (string $name) use ($suffix): string { return $name.$suffix; };
+    $names = array_filter(['a'=>'red','b'=>3,'c'=>'blue'],is_string(...));
+    expect(array_map($map,$names))->toBe(['a'=>'red!','c'=>'blue!']);
+    expect(array_map('strval',[1,2]))->toBe(['1','2']);
+    $keep = fn(int $value): bool => $value > 1;
+    expect($keep instanceof Closure)->toBeTrue();
+    expect(array_filter([1,2],$keep))->toBe([1=>2]);
+    expect(array_map(function ($x,$y) { return $x+$y; },[1,2],[3,4]))->toBe([4,6]);
+});
+test('match without a default is lazy',function () {
+    $choice = 2;
+    expect(match ($choice) { 1=>Processor::fail(), 2=>7 })->toBe(7);
+    expect(fn(): int => Processor::fail())->toThrow(LogicException::class,'unexpected');
+    expect(fn() => throw new RuntimeException('example'))->toThrow(RuntimeException::class);
+});
+PHP
+php migration/unit.php "$dest/arrays.php" "$dest/arrays"
+rustc --edition 2021 --test -D warnings "$dest/arrays/tests.rs" -o "$dest/arrays/run"
+"$dest/arrays/run"
+sed -e 's/$choice = 2;/$choice = 3;/' -e 's/$map = function .*;/$map = "strval";/' "$dest/arrays.php" > "$dest/invalid.php"
+php migration/unit.php "$dest/invalid.php" "$dest/invalid"
+rustc --edition 2021 --test -D warnings "$dest/invalid/tests.rs" -o "$dest/invalid/run"
+if "$dest/invalid/run" > "$dest/invalid.log" 2>&1; then exit 1; fi
+grep -q 'unhandled match expression' "$dest/invalid.log"
+grep -q 'asClosure' "$dest/invalid.log"
+grep -q '0 passed; 2 failed' "$dest/invalid.log"

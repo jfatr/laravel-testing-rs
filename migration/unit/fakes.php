@@ -48,6 +48,15 @@ trait UnitFakes
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
+        if (!$args && in_array([$facade,$method],[
+            ['Bus','assertNothingDispatched'],['Bus','assertNothingBatched'],
+            ['Mail','assertNothingSent'],['Mail','assertNothingQueued'],['Event','assertNothingDispatched'],
+        ],true)) {
+            // Let Laravel inspect all dispatch modes and its private fake state.
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         if ($facade==='Notification' && $method!=='assertNothingSent') {
             $this->notificationCheck($call,$class,$method,$args);
             return;

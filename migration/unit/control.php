@@ -97,8 +97,8 @@ trait UnitControl
             foreach ($arm->conds as $cond) $tests[] = $var.' == '.$this->block($cond);
             $arms[] = 'if '.implode(' || ',$tests).' '.$this->block($arm->body);
         }
-        must($arms && $fallback,$expr,'match requires a default');
-        $arms[] = $this->block($fallback);
+        must($arms,$expr,'match requires a conditional arm');
+        $arms[] = $fallback ? $this->block($fallback) : '{ return Err("unhandled match expression".into()); }';
         $name = '_match_'.count($this->lines);
         $this->lines[] = "let $name = ".implode(' else ',$arms).';';
         return $name;

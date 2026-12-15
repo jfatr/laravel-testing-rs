@@ -21,6 +21,8 @@ final class UnitCompiler
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
+    private const ARRAY_CALLBACKS = ['is_string','is_numeric','is_array','is_int','is_bool','is_float',
+        'is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
@@ -285,7 +287,7 @@ final class UnitCompiler
         }
         if ($x instanceof E\Variable && $x->hasAttribute('rustReceiver')) return $x->getAttribute('rustReceiver');
         if ($x instanceof E\Instanceof_ && $x->class instanceof Name) {
-            return $this->invoke('($args[0] instanceof '.$this->name($x->class).')',[$this->value($x->expr)]);
+            return $this->invoke('($args[0] instanceof '.$this->name($x->class,true).')',[$this->value($x->expr)]);
         }
         if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
@@ -331,22 +333,35 @@ final class UnitCompiler
             }
             return 'Array(vec!['.implode(',',$entries).'])';
         }
-        if (called($x,['array_filter'])) {
-            must(in_array(count($x->args),[1,2,3],true),$x,'filter arguments');
-            $args = argsOf($x,count($x->args));
-            if (isset($args[1])) {
-                $fn = $args[1];
-                must($fn instanceof E\ArrowFunction || $fn instanceof E\Closure ||
-                    ($fn instanceof E\ConstFetch && strtolower((string)$fn->name)==='null') ||
-                    ($fn instanceof S\String_ && in_array($fn->value,['is_string','is_numeric','is_array','is_int'],true)),
-                    $fn,'filter callback');
-            }
-            return $this->call('\\array_filter',$x);
+        if (called($x,self::ARRAY_CALLBACKS) && $x->isFirstClassCallable()) {
+            return $this->invoke('\\'.$x->name.'(...)',[]);
         }
-        if (called($x,['array_map'])) {
-            [$callback,$array] = argsOf($x,2);
-            must($callback instanceof E\ArrowFunction && !$callback->attrGroups && !$callback->byRef &&
-                count($callback->params)===1,$x,'unsupported array_map callback');
+        if (called($x,['array_filter','array_map'])) {
+            $filter = (string)$x->name==='array_filter';
+            $count = count($x->args);
+            must($filter ? $count>=1 && $count<=3 : $count>=2,$x,'array callback arguments');
+            $args = argsOf($x,$count);
+            $index = $filter ? 1 : 0;
+            $callback = $args[$index] ?? null;
+            if ($callback instanceof E\Variable || $callback instanceof E\PropertyFetch) {
+                // A runtime string must not select an arbitrary PHP function.
+                $values = $slots = [];
+                foreach ($args as $i=>$arg) {
+                    $value = $this->value($arg);
+                    $values[] = $i===$index ? $this->invoke('asClosure($args[0])',[$value]) : $value;
+                    $slots[] = '$args['.$i.']';
+                }
+                return $this->invoke('\\'.$x->name.'('.implode(',',$slots).')',$values);
+            }
+            if ($filter || !$callback instanceof E\ArrowFunction || $count!==2 || count($callback->params)!==1) {
+                must(!$callback || $callback instanceof E\Closure || $callback instanceof E\ArrowFunction ||
+                    ($callback instanceof E\ConstFetch && strtolower((string)$callback->name)==='null') ||
+                    ($callback instanceof S\String_ && in_array($callback->value,self::ARRAY_CALLBACKS,true)) ||
+                    (called($callback,self::ARRAY_CALLBACKS) && $callback->isFirstClassCallable()),$x,'unsupported array callback');
+                return $this->call('\\'.$x->name,$x);
+            }
+            $array = $args[1];
+            must(!$callback->attrGroups && !$callback->byRef,$x,'unsupported array_map callback');
             $param = $callback->params[0];
             must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'callback parameter');
             // PHP creates the arrow function before evaluating the input array.
@@ -658,7 +673,7 @@ final class UnitCompiler
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
             (($x->var instanceof E\Variable && $x->var->name==='this') || (called($x->var,['test']) && !$x->var->args)) &&
             in_array((string)$x->name,['assertSame','assertNotSame','assertEquals','assertNotEquals',
-                'assertTrue','assertFalse','assertNull','assertNotNull','assertCount','assertContains','assertNotContains',
+                'fail','assertTrue','assertFalse','assertNull','assertNotNull','assertCount','assertContains','assertNotContains',
                 'assertArrayHasKey','assertArrayNotHasKey','assertStringContainsString','assertStringNotContainsString',
                 'assertStringStartsWith','assertStringEndsWith','assertInstanceOf','assertNotInstanceOf',
                 'assertGreaterThan','assertGreaterThanOrEqual','assertLessThan','assertLessThanOrEqual'],true)) {
@@ -698,9 +713,9 @@ final class UnitCompiler
             }
             if ($method === 'toThrow' && !$negated && $actual === null) {
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
-                    !$subject->byRef && (!$subject->returnType || ($subject->returnType instanceof Identifier && (string)$subject->returnType==='mixed')) &&
+                    !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && (string)$subject->returnType==='mixed')) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
-                        $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
+                        $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
                 [$class,$message,$checks] = $this->exceptionSpec($call);
                 $this->lines[] = 'check_exception((|| -> Result<()> {';
@@ -745,11 +760,18 @@ final class UnitCompiler
                 $negated = false;
                 continue;
             }
-            if (in_array($method,['toEqual','toEqualCanonicalizing'],true)) {
-                [$expected] = argsOf($call,1);
-                $class = $method==='toEqual' ? 'IsEqual' : 'IsEqualCanonicalizing';
-                $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\'.$class.'($args[1]))->evaluate($args[0],"",true)',
-                    [$actual.'.clone()',$this->value($expected)]);
+            if (in_array($method,['toEqual','toEqualCanonicalizing','toEqualWithDelta'],true)) {
+                $class = match ($method) {
+                    'toEqual'=>'IsEqual',
+                    'toEqualWithDelta'=>'IsEqualWithDelta',
+                    default=>'IsEqualCanonicalizing',
+                };
+                $delta = $method==='toEqualWithDelta';
+                $args = argsOf($call,$delta ? 2 : 1);
+                $values = [$actual.'.clone()',$this->value($args[0])];
+                if ($delta) $values[] = $this->value($args[1]);
+                $params = $delta ? '$args[1],$args[2]' : '$args[1]';
+                $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\'.$class.'('.$params.'))->evaluate($args[0],"",true)',$values);
                 $this->lines[] = 'assert_eq!('.$same.', Bool('.($negated?'false':'true').'), "'.$method.' at PHP line '.$call->getStartLine().'");';
                 $negated = false;
                 $this->recordCheck();

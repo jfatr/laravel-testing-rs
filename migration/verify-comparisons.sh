@@ -41,3 +41,21 @@ compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualCanonicalizing at PHP line' "$dest/log"
 grep -q '2 passed; 1 failed' "$dest/log"
+cat > "$dest/delta.php" <<'PHP'
+<?php
+test('inside tolerance',function () {
+    expect(1.05)->toEqualWithDelta(1.0,0.1)->not->toEqualWithDelta(1.0,0.01);
+});
+test('outside tolerance',function () {
+    expect(1.2)->toEqualWithDelta(1.0,0.1);
+});
+test('explicit failure cannot be swallowed',function () {
+    expect(true)->toBeTrue();
+    $this->fail('explicit failure');
+});
+PHP
+compile_suite delta
+if "$dest/delta/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toEqualWithDelta at PHP line' "$dest/log"
+grep -q 'explicit failure' "$dest/log"
+grep -q '1 passed; 2 failed' "$dest/log"

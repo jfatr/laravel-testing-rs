@@ -27,6 +27,11 @@ use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 test('recorded operations',function () {
     $job = new Item(4);
     expect($job)->toBeInstanceOf(Item::class)->not->toBeInstanceOf(DateTime::class);
+    Bus::assertNothingBatched();
+    Bus::assertNothingDispatched();
+    Event::assertNothingDispatched();
+    Mail::assertNothingSent();
+    Mail::assertNothingQueued();
     Queue::assertNothingPushed();
     Queue::push($job);
     Queue::assertPushed(Item::class,fn(Item $item)=>$item->id===4);
@@ -52,6 +57,11 @@ run_case() {
     "$dest/$1/run"
 }
 run_case example
+sed '/Bus::dispatchSync($job);/a\
+    Bus::assertNothingDispatched();
+' "$dest/example.php" > "$dest/unexpected.php"
+if (set -e; run_case unexpected) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 1 failed' "$dest/log"
 for n in 0 2; do
     sed "s/assertSentCount(1)/assertSentCount($n)/" "$dest/example.php" > "$dest/bad$n.php"
     if (set -e; run_case "bad$n") > "$dest/log" 2>&1; then exit 1; fi
