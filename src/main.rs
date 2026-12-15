@@ -38,6 +38,9 @@ struct Args {
     /// Reuse local test servers across rounds in this invocation.
     #[arg(long, conflicts_with = "pest")]
     reuse_pool: bool,
+    /// Share Chromium between browser rounds, with a new context per test.
+    #[arg(long, conflicts_with = "pest")]
+    reuse_browser: bool,
     /// One-based partition, for example 1/4.
     #[arg(long, conflicts_with = "pest")]
     shard: Option<String>,
@@ -94,6 +97,10 @@ fn main() -> Result<()> {
     ensure!(
         threads > 0 && a.repeat > 0,
         "workers and repeat must be positive"
+    );
+    ensure!(
+        !a.reuse_browser || a.repeat > 1,
+        "--reuse-browser requires --repeat of at least 2"
     );
     let tia = a.tia || cfg.tia;
     ensure!(
@@ -218,6 +225,7 @@ fn main() -> Result<()> {
         !a.reuse_pool || pool_size > 0,
         "--reuse-pool requires a PHP pool or Octane"
     );
+    let mut browser = None;
     for round in 0..a.repeat {
         let mut order = vec!["rust-runner"];
         if a.pest.is_some() {
@@ -252,11 +260,24 @@ fn main() -> Result<()> {
                 c
             };
             let t = Instant::now();
+            let warm_browser = browser.is_some();
+            if a.reuse_browser {
+                if browser.is_none() {
+                    browser = Some(laravel_browser::SharedChromium::launch()?);
+                }
+                browser.as_mut().unwrap().attach(&mut cmd)?;
+            }
+            let browser_start_s = if a.reuse_browser && !warm_browser {
+                t.elapsed().as_secs_f64()
+            } else {
+                0.
+            };
             cmd.env_remove("LARAVEL_TEST_POOL_DIR");
             cmd.env_remove("CHECK_REDIS");
             if a.redis {
                 cmd.env("CHECK_REDIS", "1");
             }
+            let pool_start = Instant::now();
             let mut pool = if runner == "rust-runner" && pool_size > 0 {
                 let pool = if let Some(warm) = retained.take() {
                     warm
@@ -277,7 +298,7 @@ fn main() -> Result<()> {
                 None
             };
             let startup = if pool.is_some() {
-                t.elapsed().as_secs_f64()
+                pool_start.elapsed().as_secs_f64()
             } else {
                 0.
             };
@@ -291,6 +312,9 @@ fn main() -> Result<()> {
                 } else {
                     pool.finish()?;
                 }
+            }
+            if round + 1 == a.repeat || !result.status.success() {
+                drop(browser.take());
             }
             let elapsed = t.elapsed().as_secs_f64();
             let mut durations = BTreeMap::<String, f64>::new();
@@ -332,7 +356,7 @@ fn main() -> Result<()> {
             }
             eprintln!("{} {runner} {elapsed:.3}s ok={ok}", round + 1);
             records.push(
-                json!({"round":round+1,"runner":runner,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":a.reuse_pool && round>0}),
+                json!({"round":round+1,"runner":runner,"browser_start_s":browser_start_s,"warm_browser":warm_browser,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":a.reuse_pool && round>0}),
             );
         }
     }
@@ -354,7 +378,7 @@ fn main() -> Result<()> {
         std::fs::write(
             path,
             serde_json::to_string_pretty(
-                &json!({"outcome":if success {"passed"}else{"failed"},"selection_s":selection_s,"case_seconds":case_seconds,"shard":a.shard,"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
+                &json!({"outcome":if success {"passed"}else{"failed"},"selection_s":selection_s,"case_seconds":case_seconds,"shard":a.shard,"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"reuse_browser":a.reuse_browser,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
             )?,
         )?;
     }

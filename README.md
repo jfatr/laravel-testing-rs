@@ -5,8 +5,8 @@ Run the same scenario against a PHP server, a Rust application, or both. The def
 ## Prepare the workspace
 
 This project requires a compatible local checkout of the `laravel-browser-rs`
-crate in `../browser`. It must provide `Browse::connect`, `Browse::connect_case`
-`Browse::normalize_url` and `Browse::close`. The Browser source is distributed separately and
+crate in `../browser`. It must provide `Browse::connect`, `Browse::connect_case`,
+`Browse::normalize_url`, `Browse::close` and `SharedChromium`. The Browser source is distributed separately and
 requires access to its repository. Set `BROWSER_REPOSITORY` to an authorized
 clone URL and `BROWSER_REF` to a compatible branch or tag.
 
@@ -136,6 +136,20 @@ are assigned first to the lightest shard. History is optional. TIA requires
 `cargo laravel-tia run --plan-json`. The runner reuses the executable returned by TIA when available and builds locally for older plans. The selection is checked against the
 current binary before allocating servers. A valid empty plan has outcome
 `no_impact`, null success and no rounds. A missing map runs the full selection.
+
+For repeated browser tests, use a single Chromium process across rounds.
+
+```bash
+cargo laravel-test --suite parity --backend both --repeat 5 --reuse-browser --workers 4
+cargo laravel-test --suite load --backend php --server octane --workers 4 --repeat 3 --reuse-browser --reuse-pool
+```
+
+`--reuse-browser` requires at least two rounds. It starts Chromium before
+the first test process and releases it after the last. Each test still opens
+its own context. A failed test process discards the browser before the next round of
+the suite. Reports include `browser_start_s` and `warm_browser` per round.
+Compare the sum of round times to include startup and teardown. Skip this
+option for HTTP-only suites. Pest comparisons require independent launches.
 
 Pool reuse is opt-in within a single invocation. The first round includes
 startup and the last includes teardown. Every round has a new test process
