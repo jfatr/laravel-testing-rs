@@ -359,6 +359,13 @@ Model checks use the model key and connection. Multi-row assertions and
 multiple tables in one check require review. The same isolated database
 must be available to the application and the adapter.
 
+`expectsDatabaseQueryCount` listens for Laravel query events from the
+point of registration to the end of the service session. An explicit
+connection restricts the count to that connection. Each expectation has
+an independent counter. The adapter checks these counters before the
+bootstrap's external cleanup, so queries issued by external cleanup are
+outside the measurement. A missing event dispatcher fails the test.
+
 Rust checks JSON counts, status codes and key lists. For selected
 assertions on Laravel HTTP and JSON:API responses it calls the framework's
 original validators, verifies response identity and checks the expected

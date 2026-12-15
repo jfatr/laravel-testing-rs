@@ -7,6 +7,7 @@ namespace PestRustUnit;
 final class Registry
 {
     public static array $objects = [];
+    public static array $queryCounts = [];
     public static mixed $context;
     public static mixed $input = STDIN;
     public static mixed $output = STDOUT;
@@ -28,6 +29,32 @@ function containsValue(mixed $subject, mixed $needle): bool
 function keySubject(mixed $value): array
 {
     return is_object($value) && method_exists($value,'toArray') ? $value->toArray() : (array)$value;
+}
+
+// Register once per dispatcher, including in reusable workers. Keep active
+// counters only until the current case finishes, even when it aborts.
+function watchQueries(mixed $expected, ?string $connection): void
+{
+    if (!is_int($expected)) throw new \TypeError('Expected an integer query count');
+    $db = \Illuminate\Container\Container::getInstance()->make('db')->connection($connection);
+    $events = $db->getEventDispatcher() ?? throw new \LogicException('Database events unavailable');
+    static $registered;
+    $registered ??= new \WeakMap();
+    if (!isset($registered[$events])) {
+        $id = spl_object_id($events);
+        $db->listen(static function (\Illuminate\Database\Events\QueryExecuted $event) use ($id): void {
+            foreach (Registry::$queryCounts as $counter) {
+                if ($counter->dispatcher === $id && (!$counter->filter || $counter->db === $event->connection)) {
+                    $counter->actual++;
+                }
+            }
+        });
+        $registered[$events] = true;
+    }
+    Registry::$queryCounts[] = (object)[
+        'expected'=>$expected, 'actual'=>0, 'db'=>$db,
+        'dispatcher'=>spl_object_id($events), 'filter'=>$connection!==null,
+    ];
 }
 
 function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?string $connection): \Illuminate\Database\Query\Builder
@@ -348,6 +375,11 @@ function runSession(array $streams, mixed $context, bool $octane): void
             dispatch($line);
         }
         if ($octane && $line === false) throw new \Error('Incomplete Octane task');
+        foreach (Registry::$queryCounts as $counter) {
+            if ($counter->expected !== $counter->actual) {
+                throw new \RuntimeException("Expected {$counter->expected} database queries, observed {$counter->actual}");
+            }
+        }
         if (class_exists(\Mockery::class,false)) {
             if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
                 fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
@@ -355,6 +387,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
             \Mockery::close();
         }
     } finally {
+        Registry::$queryCounts = [];
         Registry::$objects = [];
         Registry::$context = null;
         Registry::$input = Registry::$output = null;

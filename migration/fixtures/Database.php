@@ -9,8 +9,10 @@ beforeEach(function (): void {
 });
 
 it('reloads a model and checks the response', function (): void {
+    $this->expectsDatabaseQueryCount(4);
     $this->user->update(['name'=>'Bob']);
     $this->getJson('/me')->assertOk()->assertJsonPath('name','Bob');
+    test()->expectsDatabaseQueryCount(2,'default');
     expect(Account::query()->count())->toBe(1);
     $model = $this->user::class;
     expect($model::query()->first()->name)->toBe('Bob');

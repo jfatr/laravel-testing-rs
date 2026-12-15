@@ -152,7 +152,7 @@ final class UnitCompiler
         $arity = match ($method) {
             'assertDatabaseHas','assertDatabaseMissing'=>[1,2,3],
             'assertDatabaseCount'=>[2,3],
-            'assertDatabaseEmpty'=>[1,2],
+            'assertDatabaseEmpty','expectsDatabaseQueryCount'=>[1,2],
             'assertModelExists','assertModelMissing'=>[1],
             default=>null,
         };
@@ -161,6 +161,13 @@ final class UnitCompiler
         $args = argsOf($expr,count($expr->args));
         must(!$args[0] instanceof E\Array_,$expr,'multiple database tables');
         $this->context = true;
+        if ($method==='expectsDatabaseQueryCount') {
+            $count = $this->value($args[0]);
+            $conn = isset($args[1]) ? $this->value($args[1]) : 'Null';
+            $this->invoke('watchQueries($args[0],$args[1])',[$count,$conn]);
+            $this->recordCheck();
+            return true;
+        }
         $table = $this->value($args[0]);
         if ($method==='assertDatabaseCount' || $method==='assertDatabaseEmpty') {
             $empty = $method==='assertDatabaseEmpty';
