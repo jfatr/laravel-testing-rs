@@ -18,6 +18,12 @@ final class UnitCompiler
 {
     use UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
+        'T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
+        'T_CONSTANT_ENCAPSED_STRING','T_CURLY_OPEN','T_DEFAULT','T_DNUMBER','T_DOLLAR_OPEN_CURLY_BRACES',
+        'T_DOUBLE_ARROW','T_DOUBLE_COLON','T_ELSEIF','T_FINAL','T_FN','T_FUNCTION','T_IF','T_LNUMBER',
+        'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
+        'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
+        'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256',
         'PHP_BINARY','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
@@ -453,7 +459,8 @@ final class UnitCompiler
                     $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\Error("Unknown JSON operation") }}';
                     return $this->call($target,$x,[$this->value($x->var),$this->value($x->name)]);
                 }
-                if (!$context && !$x->args && $x->name instanceof E\Variable && $x->var instanceof E\MethodCall) {
+                if (!$context && !$x->args && ($x->name instanceof E\Variable || $x->name instanceof E\Ternary) &&
+                    $x->var instanceof E\MethodCall) {
                     $base = $x->var;
                     while ($base instanceof E\MethodCall) $base = $base->var;
                     must($base instanceof E\StaticCall && $base->name instanceof Identifier &&
@@ -530,6 +537,10 @@ final class UnitCompiler
                 $entries[$name] = '(text('.quoteRs($name).'),'.$this->localValue($name).')';
             }
             return 'Array(vec!['.implode(',',$entries).'])';
+        }
+        if (called($x,['openssl_pkey_new','openssl_pkey_get_details','openssl_csr_new','openssl_csr_sign',
+            'openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export'])) {
+            return $this->fixtureCertificate($x);
         }
         if (called($x,['ob_start','ob_get_clean'])) {
             argsOf($x,0);
@@ -795,11 +806,23 @@ final class UnitCompiler
             return $this->invoke('$args[0]::class',[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
+            in_array((string)$x->name,['addGlobalScope','factory','withoutGlobalScopes'],true)) {
+            must(!$x->isFirstClassCallable(),$x,'dynamic model callable');
+            return $this->call('modelClass($args[0])::'.$x->name,$x,[$this->value($x->class)]);
+        }
+        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             !$x->args && in_array((string)$x->name,['query','cases'],true)) {
             $base = (string)$x->name==='query' ? '\\Illuminate\\Database\\Eloquent\\Model' : '\\UnitEnum';
             $guard = 'is_string($args[0]) && is_subclass_of($args[0],'.$base.'::class)';
             return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\Error("Invalid service class"))',
                 [$this->value($x->class)]);
+        }
+        if ($x instanceof E\StaticCall && $x->class instanceof Name && (string)$x->class==='static' &&
+            $x->name instanceof Identifier && !$x->args && $this->required && !$this->expanding) {
+            must(!preg_match('/^(assert|expect|mock|should|__|test)/i',(string)$x->name),$x,'trait test operation');
+            $traits = array_map(fn($class)=>$this->name($class).'::class',$this->required);
+            $this->context = true;
+            return $this->invoke("traitFixture('".$x->name."',[".implode(',',$traits).'])',[]);
         }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
@@ -915,6 +938,33 @@ final class UnitCompiler
                 || !$this->literalValue($item->value,$allowClass)) return false;
         }
         return true;
+    }
+
+    private function fixtureCertificate(E\FuncCall $call): string
+    {
+        $op = (string)$call->name;
+        [$min,$max] = match ($op) {
+            'openssl_pkey_new'=>[0,1],
+            'openssl_pkey_get_details'=>[1,1],
+            'openssl_csr_new','openssl_pkey_export','openssl_x509_export'=>[2,3],
+            'openssl_csr_sign'=>[4,6],
+            'openssl_pkcs12_export'=>[4,4],
+        };
+        must(count($call->args)>=$min && count($call->args)<=$max,$call,'certificate fixture signature');
+        $output = in_array($op,['openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export'],true);
+        $args = argsOf($call,count($call->args));
+        if ($output) {
+            $target = $args[1] ?? null;
+            must($target instanceof E\Variable && is_string($target->name),$call,'local certificate output required');
+            array_splice($args,1,1);
+        }
+        $values = array_map($this->value(...),$args);
+        $result = $this->invoke("FixtureCertificates::run('$op',\$args)",$values);
+        if (!$output) return $result;
+        $local = '_export_'.count($this->lines);
+        $this->lines[] = "let $local = $result.get(&Int(1))?;";
+        $this->assignLocal($target->name,$local);
+        return $result.'.get(&Int(0))?';
     }
 
     // PHP supplies regex captures by reference. Return both outputs in one call.
@@ -1119,7 +1169,19 @@ final class UnitCompiler
             $x = $x->var;
         }
         must(called($x,['expect']) && $chain,$x,'expected assertion');
-        [$subject] = argsOf($x,1);
+        if (count($x->args)===2) {
+            // PHP evaluates the extra diagnostic argument to expect even
+            // when the global function accepts only the subject.
+            [$subject,$diagnostic] = argsOf($x,2);
+            must($diagnostic instanceof S\String_ || $diagnostic instanceof S\InterpolatedString ||
+                $diagnostic instanceof E\BinaryOp\Concat,$diagnostic,'expected diagnostic string');
+            $local = '_observed_'.count($this->lines);
+            $expr = $this->value($subject);
+            $this->lines[] = "let $local = $expr;";
+            $note = $this->value($diagnostic);
+            $this->lines[] = "let _ = $note;";
+            $subject = new E\Variable('subject',['rustReceiver'=>$local]);
+        } else [$subject] = argsOf($x,1);
         if ($chain[0] instanceof E\PropertyFetch && (string)$chain[0]->name==='each') {
             $check = end($chain);
             $negate = count($chain)===3 && $chain[1] instanceof E\PropertyFetch && (string)$chain[1]->name==='not';
@@ -1413,6 +1475,8 @@ final class UnitCompiler
         $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
         if ($inline && isset($args[1]) && ($args[1] instanceof E\ClassConstFetch ||
             $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
+            ($args[1] instanceof E\MethodCall &&
+                ($args[1]->var instanceof E\ClassConstFetch || $args[1]->var instanceof E\StaticCall)) ||
             $args[1] instanceof S\InterpolatedString || called($args[1],['__','trans','sprintf']))) {
             $message = 'Some('.$this->invoke('requireMessage($args[0])',[$this->value($args[1])]).')';
         } else $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
@@ -1759,11 +1823,11 @@ final class UnitCompiler
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,'line'=>$x->getStartLine()],$code];
     }
 
-    public function compile(string $source): array
+    public function compile(string $source, ?string $path = null): array
     {
         $this->doubleLoaders = $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
-        [$report,$code] = $this->compileFile($source,'');
+        [$report,$code] = $this->compileFile($source,'',$path);
         return [$report,$code,...$this->bindingSources()];
     }
 
@@ -1778,7 +1842,7 @@ final class UnitCompiler
         foreach (array_values($paths) as $index=>$path) {
             $source = file_get_contents($path);
             if ($source === false) throw new RuntimeException("Cannot read $path");
-            [$report,$code] = $this->compileFile($source,"f{$index}_");
+            [$report,$code] = $this->compileFile($source,"f{$index}_",$path);
             if (!$report['declared'] || $report['review'] ||
                 $report['declared'] !== $report['service']+$report['standalone']) {
                 if (!$checkOnly) throw new DomainException("Incomplete suite: $path. Review it with unit.php first.");
@@ -1793,7 +1857,7 @@ final class UnitCompiler
         return [$summary,implode("\n",$parts),...$this->bindingSources()];
     }
 
-    private function compileFile(string $source, string $prefix): array
+    private function compileFile(string $source, string $prefix, ?string $path): array
     {
         global $parser;
         $this->namedDoubles = [];
@@ -1802,7 +1866,7 @@ final class UnitCompiler
         $this->constants = $this->fixtureConstants;
         $this->datasets = $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
-        $tree = $parser->parse($source) ?? [];
+        $tree = $this->sourceTree($source,$path);
         $inventory = new PestInventory;
         (new PhpParser\NodeTraverser($inventory))->traverse($tree);
         $report = ['sha256'=>hash('sha256',$source),'declared'=>count($inventory->declarations),
@@ -1944,7 +2008,7 @@ final class UnitCompiler
 
 if (realpath($argv[0]) === __FILE__) {
     if ($argc<3 || !is_file($argv[1]) || file_exists($argv[2])) throw new RuntimeException('unit.php SOURCE NEW_DIRECTORY [HELPER.php ...]');
-    [$report,$code,$bindings,$strict] = (new UnitCompiler(array_slice($argv,3)))->compile(file_get_contents($argv[1]));
+    [$report,$code,$bindings,$strict] = (new UnitCompiler(array_slice($argv,3)))->compile(file_get_contents($argv[1]),$argv[1]);
     $dest = $argv[2];
     writeUnitSuite($dest,$report,$code,$bindings,$strict);
     exit($report['review'] || !$code || $report['standalone']+$report['service']!==$report['declared'] ? 2 : 0);

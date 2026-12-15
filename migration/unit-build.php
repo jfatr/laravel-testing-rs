@@ -30,7 +30,7 @@ function buildKey(array $inputs): string
     $rust = stream_get_contents($pipes[1]);
     fclose($pipes[1]);
     if (proc_close($version)) throw new RuntimeException('Cannot identify rustc');
-    return hash('sha256',serialize([PHP_VERSION,$rust,getcwd(),$inputs,array_map('digest',$files)]));
+    return hash('sha256',serialize([PHP_VERSION,$rust,getcwd(),$inputs,array_map('realpath',$files),array_map('digest',$files)]));
 }
 
 function outputs(string $dir): array

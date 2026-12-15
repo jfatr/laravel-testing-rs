@@ -18,6 +18,15 @@ trait UnitReferences
                 if ($use->byRef) yield $use->var->name;
             }
         } elseif ($node instanceof PhpParser\Node && !$node instanceof PhpParser\Node\FunctionLike && !$node instanceof T\Class_) {
+            // A write in a catch can outlive the Rust branch that handled
+            // the exception. Keep the prior value on a successful call.
+            if ($node instanceof T\Catch_) {
+                foreach ($node->stmts as $stmt) {
+                    if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
+                        $stmt->expr->var instanceof E\Variable && is_string($stmt->expr->var->name) &&
+                        $stmt->expr->var->name!==$node->var?->name) yield $stmt->expr->var->name;
+                }
+            }
             // Match output can be written inside a short-circuited Rust
             // expression and consumed after its block has gone out of scope.
             if ($node instanceof E\FuncCall && called($node,['preg_match','preg_match_all']) &&

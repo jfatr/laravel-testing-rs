@@ -103,6 +103,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
         ['verify-datasets.sh'],
         ['verify-extensions.sh'],
         ['verify-imports.sh'],
+        ['verify-fixtures.sh'],
         ['verify-parity.sh'],
         ['verify-comparisons.sh',$phpunit],
         ['verify-fakes.sh',$laravel,$phpunit],

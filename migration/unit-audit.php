@@ -16,7 +16,7 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir,Files
     $name = substr($path->getPathname(),strlen($dir)+1);
     ++$summary['files'];
     try {
-        [$result] = $compiler->compile(file_get_contents($path->getPathname()));
+        [$result] = $compiler->compile(file_get_contents($path->getPathname()),$path->getPathname());
         foreach (['declared','standalone','service'] as $key) $summary[$key] += $result[$key];
         if ($result['declared'] && !$result['review'] && $result['declared']===$result['standalone']+$result['service']) ++$summary['complete_files'];
         $files[$name] = $result;

@@ -249,6 +249,23 @@ its own cell across repeated calls. State is never shared between tests.
 A helper may return from a catch without finally, or end with a single
 return in a try with cleanup in finally and no catches.
 
+When a source path is supplied, __DIR__ and __FILE__ in tests and shared
+helpers use the real path of their declaring file. Rebuild generated
+suites after moving the project. Class bodies still require review for
+source location constants.
+
+Certificate fixtures require the PHP OpenSSL extension. The adapter tracks
+keys, signing requests and certificates created by this case. It accepts
+only those objects for inspection and export to a local variable. Custom
+OpenSSL config files and caller-supplied keys are unsupported. Use synthetic
+data only and keep fixture output out of logs.
+
+A zero-argument static:: call in a test can refer to a public or protected
+static method of an explicitly required trait. The context must actually
+use the trait. The adapter checks the method declaration before invoking
+it with test case scope. Catch blocks can update a previously initialized
+local. A try block without finally may end with a return in a helper.
+
 Buffered GD output requires the GD extension. Zero-argument ob_start and
 ob_get_clean manage a stack of fixture buffers. Single-argument imagepng,
 imagegif, imagejpeg and imagewebp require an active fixture buffer.
@@ -256,7 +273,9 @@ Unbalanced buffers fail the case. Install extensions used by your fixtures
 in the PHP worker before execution.
 
 A concrete global test class extending a supported class or implementing
-a supported interface can be loaded on demand after bootstrap. Its methods
+a supported interface can be loaded on demand after bootstrap. Final
+trait probes and final read-stream doubles are supported too. The fourth
+stream_open argument can be passed by reference inside PHP. Other methods
 follow the anonymous double restrictions below. Static properties and name
 collisions require review. Use separate workers for files that declare
 different doubles under the same global name.
@@ -282,8 +301,8 @@ Methods containing test assertions, reference parameters or source
 location constants require review. Variable constructors accept only
 the exact names of imported App classes. An unlisted class fails the
 case at runtime. Object expressions support ::class. Variable class
-names support zero-argument query() on Eloquent models and cases() on
-enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
+names support zero-argument query(), factory(), withoutGlobalScopes()
+and addGlobalScope() on Eloquent models and cases() on enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
 null is evaluated in Rust, preserving binary strings.
 
 A registration loop can iterate over a literal array with unique string

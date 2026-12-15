@@ -13,6 +13,70 @@ final class Registry
     public static mixed $output = STDOUT;
 }
 
+// Accept only objects created during the current case. Never resolve a
+// filename, a caller-supplied key or an external OpenSSL configuration.
+final class FixtureCertificates
+{
+    private static ?\WeakMap $owned = null;
+
+    private static function options(array $options): array
+    {
+        if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg']))
+            throw new \Error('Unsupported fixture certificate options');
+        return $options;
+    }
+
+    private static function owned(mixed $value, string $type): object
+    {
+        if (!$value instanceof $type || !isset(self::$owned[$value]))
+            throw new \Error('Expected a certificate fixture from this case');
+        return $value;
+    }
+
+    public static function run(string $operation, array $args): mixed
+    {
+        self::$owned ??= new \WeakMap;
+        $output = null;
+        switch ($operation) {
+            case 'openssl_pkey_new':
+                $value = openssl_pkey_new(self::options($args[0] ?? []));
+                break;
+            case 'openssl_csr_new':
+                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
+                $value = openssl_csr_new($args[0],$key,self::options($args[2] ?? []));
+                break;
+            case 'openssl_csr_sign':
+                $request = self::owned($args[0],\OpenSSLCertificateSigningRequest::class);
+                $issuer = $args[1]===null ? null : self::owned($args[1],\OpenSSLCertificate::class);
+                $key = self::owned($args[2],\OpenSSLAsymmetricKey::class);
+                $value = openssl_csr_sign($request,$issuer,$key,$args[3],self::options($args[4] ?? []),$args[5] ?? 0);
+                break;
+            case 'openssl_pkey_get_details':
+                return openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
+            case 'openssl_pkey_export':
+                $ok = openssl_pkey_export(self::owned($args[0],\OpenSSLAsymmetricKey::class),$output,$args[1] ?? null);
+                return [$ok,$output];
+            case 'openssl_x509_export':
+                $ok = openssl_x509_export(self::owned($args[0],\OpenSSLCertificate::class),$output,$args[1] ?? true);
+                return [$ok,$output];
+            case 'openssl_pkcs12_export':
+                $cert = self::owned($args[0],\OpenSSLCertificate::class);
+                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
+                $ok = openssl_pkcs12_export($cert,$output,$key,$args[2]);
+                return [$ok,$output];
+            default:
+                throw new \Error('Unknown certificate fixture operation');
+        }
+        if ($value !== false) self::$owned[$value] = true;
+        return $value;
+    }
+
+    public static function clear(): void
+    {
+        self::$owned = null;
+    }
+}
+
 // Stream IDs are separate from object handles. Only streams opened
 // for this case may cross the bridge, including after an explicit close.
 final class FixtureStreams
@@ -210,6 +274,26 @@ function requireContext(string $type): void
     throw new \RuntimeException("Missing test context requirement: $type");
 }
 
+// Pest binds its test body to the test case. Reproduce this scope only
+// for a static, zero-argument fixture from an explicitly required trait.
+function traitFixture(string $name, array $requirements): mixed
+{
+    $instance = context();
+    if (!method_exists($instance,$name)) throw new \Error('Missing trait fixture');
+    $method = new \ReflectionMethod($instance,$name);
+    if (!$method->isStatic() || $method->isPrivate() || $method->getNumberOfRequiredParameters())
+        throw new \Error('Unsupported trait fixture signature');
+    foreach ($requirements as $type) {
+        if (!trait_exists($type) || !method_exists($type,$name)) continue;
+        $source = new \ReflectionMethod($type,$name);
+        if (!$source->isStatic() || $source->isPrivate() || $source->isAbstract() ||
+            !$source->getFileName() || $method->getFileName()!==$source->getFileName() ||
+            $method->getStartLine()!==$source->getStartLine()) continue;
+        return (function () use ($name) { return static::$name(); })->call($instance);
+    }
+    throw new \Error('Expected a method from a declared test trait');
+}
+
 function notificationFake(\Illuminate\Support\Testing\Fakes\NotificationFake $fake): \Illuminate\Support\Testing\Fakes\NotificationFake
 {
     return $fake;
@@ -243,6 +327,13 @@ function pendingCommand(\Illuminate\Testing\PendingCommand $command): \Illuminat
 function apiResponse(\LaravelJsonApi\Testing\TestResponse $response): \LaravelJsonApi\Testing\TestResponse
 {
     return $response;
+}
+
+function modelClass(mixed $class): string
+{
+    if (!is_string($class) || !is_subclass_of($class,\Illuminate\Database\Eloquent\Model::class))
+        throw new \Error('Expected an Eloquent model class');
+    return $class;
 }
 
 function factoryState(\Illuminate\Database\Eloquent\Factories\Factory $factory, string $state): object
@@ -545,6 +636,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         Registry::$objects = [];
         Registry::$context = null;
         Registry::$input = Registry::$output = null;
+        FixtureCertificates::clear();
         FixtureStreams::clear();
         TemporaryFiles::clear();
         FixtureBuffer::finish();

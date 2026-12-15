@@ -18,7 +18,10 @@ trait UnitObjects
         global $pp;
         $body = '';
         foreach ($this->namedDoubles as $key=>$class) {
-            must(!isset($this->imports[$key]) && ($class->implements || $class->extends) &&
+            $stream = $class->isFinal() && $class->getMethod('stream_open') &&
+                $class->getMethod('stream_read') && $class->getMethod('stream_eof');
+            $probe = $class->isFinal() && $class->getTraitUses();
+            must(!isset($this->imports[$key]) && ($class->implements || $class->extends || $stream || $probe) &&
                 !$class->isAbstract(),$class,'expected a concrete named double');
             foreach ($class->stmts as $stmt) {
                 must(!($stmt instanceof T\Property && $stmt->isStatic()),$stmt,'static property in named double');
@@ -70,7 +73,15 @@ trait UnitObjects
     {
         if (is_array($node)) return array_map(fn($item)=>$this->doubleNode($item,$type),$node);
         if (!$node instanceof PhpParser\Node) return $node;
-        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef,$node,'reference parameter in double');
+        if ($node instanceof T\ClassMethod && (string)$node->name==='stream_open' && count($node->params)===4 &&
+            $node->params[3]->byRef) {
+            // The stream wrapper protocol keeps this output argument inside PHP.
+            $node = clone $node;
+            $node->params[3] = clone $node->params[3];
+            $node->params[3]->setAttribute('streamOutput',true);
+        }
+        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput'),
+            $node,'reference parameter in double');
         if ($node instanceof Name) {
             if ($node->isSpecialClassName()) return clone $node;
             return new Name\FullyQualified(ltrim($this->name($node,$type),'\\'));
@@ -91,7 +102,7 @@ trait UnitObjects
                 ]);
                 return new E\FuncCall($closure,$this->doubleNode($node->args));
             }
-            must(called($node,[...self::FUNCTIONS,'array_shift','abort','compact']) &&
+            must(called($node,[...self::FUNCTIONS,'array_shift','abort','compact','end','reset']) &&
                 !isset($this->helpers[(string)$node->name]),$node,'unsupported function in double');
             $copy = clone $node;
             $copy->name = new Name\FullyQualified((string)$node->name);

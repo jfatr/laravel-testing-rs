@@ -54,6 +54,27 @@ trait UnitHelpers
         return (new PhpParser\NodeTraverser($visitor))->traverse(array_values($tree));
     }
 
+    // Resolve magic paths at the declaration site, including helper files.
+    // The source is parsed but never included.
+    private function sourceTree(string $source, ?string $path): array
+    {
+        global $parser;
+        $tree = $parser->parse($source) ?? [];
+        if ($path===null) return $tree;
+        $file = realpath($path);
+        if ($file===false) throw new InvalidArgumentException('Cannot resolve unit source');
+        $visitor = new class($file) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private string $file) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),$node->getAttributes());
+                if ($node instanceof S\MagicConst\File) return new S\String_($this->file,$node->getAttributes());
+                return null;
+            }
+        };
+        return (new PhpParser\NodeTraverser($visitor))->traverse($tree);
+    }
+
     public function __construct(array $paths = [])
     {
         global $parser;
@@ -61,7 +82,7 @@ trait UnitHelpers
             if (!is_file($path)) throw new InvalidArgumentException('Missing helper source');
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);
-            $tree = $parser->parse($source) ?? [];
+            $tree = $this->sourceTree($source,$path);
             $imports = [];
             $strict = false;
             foreach ($tree as $stmt) {

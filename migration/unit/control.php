@@ -418,12 +418,20 @@ trait UnitControl
         if ($stmt->finally) {
             $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
         }
-        if ($stmt->catches) $this->lines[] = "let _attempt_$id = (|| -> Result<()> {";
-        foreach ($stmt->stmts as $inner) $this->statement($inner);
+        $tryBody = $this->functionBody($stmt->stmts);
+        $return = $owner && !$stmt->finally && $stmt->catches && end($tryBody) instanceof T\Return_
+            ? array_pop($tryBody) : null;
+        if ($stmt->catches) {
+            $type = $return ? 'Value' : '()';
+            $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
+        }
+        foreach ($tryBody as $inner) $this->statement($inner);
+        if ($return) $result = $this->functionResult($owner,$return->expr);
         $this->variables = $saved;
         $this->forgetWrites($stmt->stmts);
         if ($stmt->catches) {
-            $this->lines[] = "Ok(()) })();";
+            $this->lines[] = $return ? "Ok($result) })();" : "Ok(()) })();";
+            if ($return) $this->lines[] = "let _attempt_$id: Result<()> = match _attempt_$id { Ok(v) => return Ok(v), Err(e) => Err(e) };";
             $this->lines[] = "if let Err(error) = _attempt_$id {";
             $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
             $outer = $this->variables;
