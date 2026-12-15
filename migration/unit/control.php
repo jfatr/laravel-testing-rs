@@ -145,7 +145,7 @@ trait UnitControl
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
-    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null): void
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, ?T\For_ $dynamic = null): void
     {
         $saved = $this->variables;
         $slots = [];
@@ -155,7 +155,12 @@ trait UnitControl
             $slots[$name] = $slot;
             if (!isset($targets[$name])) $this->variables[$name] = $slot;
         }
+        if ($dynamic) {
+            $condition = $this->value($dynamic->cond[0]);
+            $this->lines[] = 'if !('.$condition.').truthy() { break; }';
+        }
         $this->loopStatements($body,$owner);
+        if ($dynamic) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
         }
@@ -267,6 +272,26 @@ trait UnitControl
     {
         must(count($loop->init)===1 && count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
         [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
+        // A computed bound must be read after each step, including after continue.
+        if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
+            (!($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
+                !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
+                !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
+            $name = $init->var->name;
+            $target = $step instanceof E\MethodCall ? $step->var :
+                (($step instanceof E\PostInc || $step instanceof E\PreInc ||
+                    $step instanceof E\PostDec || $step instanceof E\PreDec) ? $step->var : null);
+            must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
+                $loop,'unsupported loop step');
+            $this->statement(new T\Expression($init),$owner);
+            $outer = $this->variables;
+            $this->forgetWrites($loop);
+            $start = count($this->lines);
+            $this->lines[] = 'loop {';
+            $this->loopBody($loop->stmts,$outer,[],$start,$owner,dynamic:$loop);
+            $this->lines[] = '}';
+            return;
+        }
         must($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
             $init->expr instanceof PhpParser\Node\Scalar\Int_ &&
             ($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) &&

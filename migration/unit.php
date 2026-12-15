@@ -76,8 +76,18 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
+        if (!$type && in_array($name,['Bus','DB','Http','Queue','Cache','Mail','Storage','Event','Log','Notification'],true)) {
+            return '\\Illuminate\\Support\\Facades\\'.$name;
+        }
+        if (!$type && $name==='Str') return '\\Illuminate\\Support\\Str';
         if ($type) return '\\'.$name;
         must(in_array($name,[
+            'Imagick','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
+            'GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
+            'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
+            'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
+            'Aws\\DynamoDb\\DynamoDbClient','Aws\\Command','Opis\\JsonSchema\\Helper','Opis\\JsonSchema\\Validator',
+            'Symfony\\Component\\Mailer\\Transport\\Smtp\\Stream\\SocketStream',
             'ZipArchive','RecursiveDirectoryIterator','RecursiveIteratorIterator','FilesystemIterator','SplFileInfo',
             'Webklex\\PHPIMAP\\Support\\MessageCollection','Webklex\\PHPIMAP\\Folder',
             'Workflow\\Models\\StoredWorkflow','Workflow\\WorkflowStub','Aws\\MockHandler',
@@ -1180,6 +1190,13 @@ final class UnitCompiler
         return $rows;
     }
 
+    private function repeatedString(E $x): bool
+    {
+        if (!called($x,['str_repeat'])) return false;
+        [$text,$count] = argsOf($x,2);
+        return $text instanceof S\String_ && $count instanceof S\Int_ && $count->value >= 0;
+    }
+
     private function datasetRows($table): array
     {
         if ($table instanceof S\String_) {
@@ -1204,9 +1221,10 @@ final class UnitCompiler
                 }
             }
             foreach ($values as $value) {
-                if ($item->key && $value instanceof E\ArrowFunction && !$value->params &&
+                if ($item->key && ($value instanceof E\ArrowFunction || ($value instanceof E\Closure && !$value->uses)) &&
                     !$value->byRef && !$value->attrGroups) continue;
-                must($this->literalValue($value,$item->key!==null),$item,'literal dataset required');
+                if ($item->key && ($this->constantValue($value) || $this->repeatedString($value))) continue;
+                must($this->literalValue($value),$item,'literal dataset required');
             }
             if ($item->key) {
                 must($item->key instanceof S\String_ && !is_numeric($item->key->value),$item,'dataset key');
@@ -1248,7 +1266,7 @@ final class UnitCompiler
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
             $value = $params[$j];
-            if ($value instanceof E\ArrowFunction) {
+            if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                     ($type instanceof Name || ($type instanceof Identifier &&
                     in_array((string)$type,['string','int','bool','float','array'],true))),
@@ -1259,6 +1277,7 @@ final class UnitCompiler
                 if ($type instanceof Name && $this->name($type,true)==='\\Closure') {
                     $bound = $this->callback($value);
                 } else {
+                    must($value instanceof E\ArrowFunction && !$value->params,$value,'expected Closure dataset parameter');
                     $bound = $this->functionResult($value,$value->expr);
                 }
                 $this->variables = $saved;
@@ -1267,7 +1286,7 @@ final class UnitCompiler
                 $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
                 continue;
             }
-            if ($value instanceof E\ClassConstFetch || $value instanceof E\PropertyFetch) {
+            if (!$this->literalValue($value)) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'dataset parameter');
                 $resolved = $this->checkedType($type,$this->value($value));
                 $this->variables[$param->var->name] = '_dataset_'.$j;
@@ -1347,7 +1366,7 @@ final class UnitCompiler
                 } else $flat[] = $entry;
             }
             $tree = $flat;
-            foreach (pestDeclarations($tree,[],true) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($tree,[],true,constant:$this->constantValue(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;

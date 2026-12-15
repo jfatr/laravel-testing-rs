@@ -89,9 +89,22 @@ response assertions can be exercised with
 
     bash migration/verify-mcp.sh path/to/vendor/autoload.php
 
+Shared scalar and array fixtures may contain constant expressions and
+enum case properties. Named dataset rows also support constant expressions,
+literal str_repeat calls and parameterized callbacks for Closure parameters.
+The callback runs when invoked by the test. A zero-argument arrow function
+for a typed non-Closure parameter still supplies a bound value.
+
+Computed for-loop bounds are evaluated on every iteration. Supported steps
+include updates to the counter and method calls on a mutable calendar
+object. A supported continue guard still runs the step. Common global
+Laravel aliases such as Bus, DB and Str assume Laravel's default mappings.
+Verify those mappings before running tests in applications with custom aliases.
+
 Anonymous test doubles can extend an application class, implement
 interfaces and use traits. Rust evaluates the constructor arguments.
-PHP runs the double's methods with resolved class imports. Repeated
+PHP runs the double's methods with resolved class imports. Callbacks
+invoked through variables or properties in a double must be PHP closures. Repeated
 construction at the same source location preserves class identity.
 Methods containing test assertions, reference parameters or source
 location constants require review. Variable constructors accept only

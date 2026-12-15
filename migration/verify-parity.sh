@@ -79,6 +79,44 @@ test('temporary files preserve bytes and unlink results',function () {
     expect(unlink($path))->toBeTrue();
     @unlink($base);
 });
+describe('computed fixtures',function () {
+    $previous = 9 - 1;
+    test('captures an expression', function () use ($previous) {
+        expect($previous)->toBe(8);
+        expect(bin2hex("a\u{202e}b"))->toBe('61e280ae62');
+    });
+});
+test('keeps named callbacks', function (Closure $transform, string $input) {
+    expect($transform($input))->toBe('AAA');
+})->with([
+    'arrow'=>[fn(string $s): string => strtoupper($s), str_repeat('a',3)],
+    'closure'=>[function (string $s): string { return strtoupper($s); }, 'a'.'aa'],
+]);
+test('updates the limit and runs the step after continue',function () {
+    $limit = (object)['size'=>5];
+    $seen = [];
+    for ($i=0; $i<$limit->size; $i++) {
+        if ($i===1) continue;
+        $seen[] = $i;
+        $limit->size--;
+    }
+    expect($seen)->toBe([0,2]);
+    expect($i)->toBe(3);
+});
+test('steps a calendar object',function () {
+    $dates = [];
+    for ($d=new DateTime('2025-02-27'); $d->format('m')==='02'; $d->modify('+1 day')) {
+        $dates[] = $d->format('d');
+    }
+    expect($dates)->toBe(['27','28']);
+});
+test('calls a closure from a double',function () {
+    $double = new class(fn(int $n): int => $n + 1) {
+        public function __construct(private Closure $map) {}
+        public function read(int $n): int { return ($this->map)($n); }
+    };
+    expect($double->read(6))->toBe(7);
+});
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" || { cat "$dest/out/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
@@ -100,11 +138,11 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==14 || $original!==$actual) {
+if (count($actual)!==20 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 14 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 20 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'

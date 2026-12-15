@@ -4,7 +4,7 @@ declare(strict_types=1);
 use PhpParser\Node\{Expr as E, Stmt as T, Identifier};
 
 // Keep the original AST intact for inventory and lifecycle fingerprints.
-function pestDeclarations(array $tree, array $parents = [], bool $capture = false, array $hooks = [], array $cleanup = []): array
+function pestDeclarations(array $tree, array $parents = [], bool $capture = false, array $hooks = [], array $cleanup = [], ?callable $constant = null): array
 {
     $result = $locals = [];
     if ($capture) {
@@ -38,6 +38,7 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             }
             continue;
         }
+        if ($capture && $statement instanceof T\Nop) continue;
         $expr = $statement instanceof T\Expression ? $statement->expr : null;
         if ($capture && called($expr,['beforeEach','afterEach'])) continue;
         if ($capture && $expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
@@ -50,29 +51,13 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             must($closure instanceof E\Closure && !$closure->params && !$closure->uses
                 && !$closure->byRef && !$closure->attrGroups && pestVoid($closure),
                 $expr, 'unsupported describe closure');
-            array_push($result, ...pestDeclarations($closure->stmts, [...$parents, lit($title)], $capture, $hooks, $cleanup));
+            array_push($result, ...pestDeclarations($closure->stmts, [...$parents, lit($title)], $capture, $hooks, $cleanup, $constant));
             continue;
         }
         if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable &&
             is_string($expr->var->name) && ($expr->expr instanceof E\ArrowFunction ||
                 ($expr->expr instanceof E\Closure && !$expr->expr->uses) ||
-                $expr->expr instanceof PhpParser\Node\Scalar\String_ ||
-                $expr->expr instanceof PhpParser\Node\Scalar\Int_ ||
-                $expr->expr instanceof PhpParser\Node\Scalar\Float_ ||
-                ($expr->expr instanceof E\ClassConstFetch && $expr->expr->class instanceof PhpParser\Node\Name &&
-                    $expr->expr->name instanceof Identifier))) {
-            $locals[$expr->var->name] = $statement;
-            continue;
-        }
-        if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable
-            && is_string($expr->var->name) && $expr->expr instanceof E\Array_) {
-            $dynamic = (new PhpParser\NodeFinder)->findFirst([$expr->expr], static fn($n) =>
-                !($n instanceof E\Array_ || ($n instanceof PhpParser\Node\ArrayItem && !$n->unpack && !$n->byRef)
-                    || $n instanceof PhpParser\Node\Scalar\String_ || $n instanceof PhpParser\Node\Scalar\Int_
-                    || $n instanceof PhpParser\Node\Scalar\Float_ || $n instanceof PhpParser\Node\Name
-                    || $n instanceof Identifier || $n instanceof E\ClassConstFetch || $n instanceof E\ConstFetch
-                    || $n instanceof E\UnaryMinus));
-            must(!$dynamic,$expr,'dynamic shared fixture');
+                ($constant && $constant($expr->expr)))) {
             $locals[$expr->var->name] = $statement;
             continue;
         }

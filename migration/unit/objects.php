@@ -58,6 +58,12 @@ trait UnitObjects
             return clone $node;
         }
         if ($node instanceof E\FuncCall) {
+            if ($node->name instanceof E\Variable || $node->name instanceof E\PropertyFetch) {
+                $closure = new E\FuncCall(new Name\FullyQualified('PestRustUnit\\asClosure'),[
+                    new PhpParser\Node\Arg($this->doubleNode($node->name)),
+                ]);
+                return new E\FuncCall($closure,$this->doubleNode($node->args));
+            }
             must(called($node,[...self::FUNCTIONS,'array_shift','abort','compact']) &&
                 !isset($this->helpers[(string)$node->name]),$node,'unsupported function in double');
             $copy = clone $node;

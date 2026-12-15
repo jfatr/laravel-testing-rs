@@ -29,7 +29,10 @@ function lit($s){
     return $s->value;
 }
 function quoteRs($s){
-    return json_encode($s,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_LINE_TERMINATORS);
+    $quoted = json_encode($s,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_LINE_TERMINATORS);
+    // Keep directional formatting characters in the input, never in Rust source.
+    return preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u',
+        static fn($m) => '\\u{'.substr(json_encode($m[0]),3,4).'}',$quoted);
 }
 function baseUrl($s){
     return $s instanceof E\PropertyFetch && $s->var instanceof E\Variable && $s->var->name==='this' && $s->name instanceof Identifier && (string)$s->name==='base';
