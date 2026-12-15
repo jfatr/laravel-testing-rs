@@ -183,7 +183,7 @@ trait UnitControl
             $this->activeArraySlots = array_diff_key($slots,$targets);
             $this->appendedSlots = [];
             try {
-                $this->loopStatements($body,$owner);
+                $stop = $this->loopStatements($body,$owner,$dynamic instanceof T\For_);
                 $appended = $this->appendedSlots;
             } finally {
                 $this->activeArraySlots = $outerSlots;
@@ -201,21 +201,41 @@ trait UnitControl
             $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
             if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
         }
+        if (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
-    private function loopStatements(array $body, $owner): void
+    private function loopStatements(array $body, $owner, bool $hasStep): ?string
     {
-        // Fold guards from the end so each skipped tail still commits
-        // earlier assignments and runs the step of a for loop.
+        // Fold a guard around the rest of the iteration. A guarded break
+        // must commit writes to the outer state before exiting the loop.
         $tail = [];
+        $flag = null;
         foreach (array_reverse($body) as $inner) {
-            if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && count($inner->stmts)===1 &&
-                $inner->stmts[0] instanceof T\Continue_ && !$inner->stmts[0]->num) {
-                $tail = [new T\If_(new E\BooleanNot($inner->cond),['stmts'=>array_reverse($tail)])];
-            } else $tail[] = $inner;
+            if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
+                $prefix = $inner->stmts;
+                $jump = array_pop($prefix);
+                if ($jump instanceof T\Continue_ && !$jump->num && !$prefix) {
+                    $tail = [new T\If_(new E\BooleanNot($inner->cond),['stmts'=>array_reverse($tail)])];
+                    continue;
+                }
+                $break = !$hasStep && $jump instanceof T\Break_ && !$jump->num;
+                if ($break || ($jump instanceof T\Continue_ && !$jump->num)) {
+                    if ($break) {
+                        $flag ??= '@stop_'.count($this->lines);
+                        $prefix[] = new T\Expression(new E\Assign(new E\Variable($flag),
+                            new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    }
+                    $tail = [new T\If_($inner->cond,['stmts'=>$prefix,
+                        'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $inner;
         }
+        if ($flag !== null) $this->variables[$flag] = 'Bool(false)';
         foreach (array_reverse($tail) as $inner) $this->statement($inner,$owner);
+        return $flag === null ? null : $this->localValue($flag);
     }
 
     private function updateArray(E\ArrayDimFetch $target, ?E $expr): void

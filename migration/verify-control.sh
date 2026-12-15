@@ -310,6 +310,19 @@ mkdir "$dest/tmp"
 printf 'unchanged' > "$dest/keep"
 cat > "$dest/files.php" <<'PHP'
 <?php
+test('reject directory traversal',function(){
+    mkdir(sys_get_temp_dir().'/../outside');
+    expect(true)->toBeTrue();
+});
+test('propagate an unexpected exception',function(){
+    strlen('ok');
+    throw new DomainException('failure');
+})->throwsNoExceptions();
+test('reject unrelated streams',function(){
+    $root = sys_get_temp_dir();
+    $file = fopen(database_path('keep'),'w');
+    expect(true)->toBeTrue();
+});
 test('cleanup after failure', function () {
     $path = tempnam(sys_get_temp_dir(),'test');
     file_put_contents($path.'.txt','payload');
@@ -330,7 +343,72 @@ PHP
 php migration/unit.php "$dest/files.php" "$dest/files"
 rustc --edition 2021 --test -D warnings "$dest/files/tests.rs" -o "$dest/files/run"
 if TMPDIR="$dest/tmp" "$dest/files/run" --nocapture > "$dest/files.log" 2>&1; then exit 1; fi
-grep -q '0 passed; 3 failed' "$dest/files.log"
-test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 2
+grep -q '0 passed; 6 failed' "$dest/files.log"
+grep -q 'Expected a case-local directory' "$dest/files.log"
+grep -q 'failure' "$dest/files.log"
+test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 3
 test "$(cat "$dest/keep")" = unchanged
+test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+
+cat > "$dest/private-stream.php" <<'PHP'
+<?php
+const ERROR_TEXT = 'example';
+test('match constant message',function(){
+    expect(fn()=>throw new DomainException('example'))->toThrow(DomainException::class,ERROR_TEXT);
+});
+test('explicitly expect a normal return',function(){
+    strlen('ok');
+})->throwsNoExceptions();
+test('named dataset expression',function(string $label){
+    expect($label)->toBe('AAA!');
+})->with(['sample'=>[str_replace('B','A',str_repeat('B',3)).'!']]);
+test('create nested temporary files',function(){
+    $path = sys_get_temp_dir().'/one/two';
+    mkdir($path,0700,true);
+    file_put_contents($path.'/file','ok');
+    expect(unlink($path.'/file'))->toBeTrue();
+    expect(rmdir($path))->toBeTrue();
+});
+test('break after writing loop state', function () {
+    $found = null;
+    $sum = 0;
+    foreach ([1,2,3,4] as $n) {
+        if ($n === 1) {
+            $sum += 1;
+            continue;
+        }
+        if ($n === 3) {
+            $found = $n;
+            break;
+        }
+        $sum += $n;
+    }
+    expect($found)->toBe(3);
+    expect($sum)->toBe(3);
+});
+test('break only the nested loop', function () {
+    $total = 0;
+    foreach ([1,2] as $index) {
+        foreach ([1,2,3] as $n) {
+            if ($n > $index) break;
+            $total += $n;
+        }
+    }
+    expect($total)->toBe(4);
+});
+test('write and read a private file', function () {
+    $path = sys_get_temp_dir().'/example.csv';
+    $stream = fopen($path,'w');
+    fwrite($stream,'one,two');
+    fclose($stream);
+    expect(file_get_contents($path))->toBe('one,two');
+    expect(unlink($path))->toBeTrue();
+    file_put_contents($path,'again');
+    expect(array_map('unlink',[$path]))->toBe([true]);
+    file_put_contents(sys_get_temp_dir().'/leftover.txt','cleanup');
+});
+PHP
+php migration/unit.php "$dest/private-stream.php" "$dest/private-stream"
+rustc --edition 2021 --test -D warnings "$dest/private-stream/tests.rs" -o "$dest/private-stream/run"
+TMPDIR="$dest/tmp" "$dest/private-stream/run"
 test -z "$(find "$dest/tmp" -mindepth 1 -print)"

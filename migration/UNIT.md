@@ -33,7 +33,9 @@ the actual counts per case, including hooks, run the binary with
 
 The counter is printed on stderr when a case reaches the reporting step.
 A test body that executes no checks fails even if a setup hook passed.
-Mockery expectations are reported separately.
+A body explicitly marked throwsNoExceptions must contain a service
+call and have no assertion sites. Its check count stays at zero and
+errors still propagate. Mockery expectations are reported separately.
 
 ## Compile a suite inventory before attempting execution
 
@@ -205,14 +207,14 @@ owned by the current case. The adapter checks the handle before CSV,
 read, write, seek and close operations and closes leftover handles during
 cleanup. It rejects unregistered streams. Use a fresh handle per test.
 
-For tempnam(sys_get_temp_dir(), $prefix), the adapter allocates a private
-directory per test process. The generated two-argument file_put_contents
-and single-argument unlink calls accept only direct files there, including
-names with an extension added to a generated path. The adapter rejects
-links and unrelated paths even with @unlink. It removes remaining files
-on normal PHP shutdown, including after Rust assertion failures. Tests
-that depend on the exact temporary directory or create subdirectories
-need separate review. Application code still has its normal permissions.
+Translated sys_get_temp_dir and tempnam calls share a private directory
+per case. The adapter restricts file_put_contents, unlink, file streams,
+GD image output and directory operations to this tree. Nested temporary
+directories are supported. Writes require a canonical parent and reject
+links. Cleanup removes residual entries without following symbolic links,
+including after a Rust assertion fails. Application code still has its
+normal permissions and sees the original system temporary directory.
+Review tests that expect application and fixture paths to match.
 
 Dynamic factory states must be public instance methods on a concrete
 factory, take no required arguments and return a factory. Laravel MCP
@@ -222,13 +224,17 @@ response assertions can be exercised with
 
 Shared scalar and array fixtures may contain constant expressions and
 enum case properties. Named dataset rows also support constant expressions,
-literal str_repeat calls and parameterized callbacks for Closure parameters.
+nested arrays, string concatenation, selected string and array builders,
+and parameterized callbacks for Closure parameters.
 The callback runs when invoked by the test. A zero-argument arrow function
 for a typed non-Closure parameter still supplies a bound value.
 
 While conditions and computed for-loop bounds are evaluated on every iteration. Supported steps
 include updates to the counter and method calls on a mutable calendar
-object. A supported continue guard still runs the step. Common global
+object. A supported continue guard still runs the step. In foreach and while
+loops a guarded break commits assignments before exiting the inner loop.
+The end and reset helpers read an array endpoint from a value copy.
+Tests depending on a persistent PHP array cursor require review. Common global
 Laravel aliases such as Bus, DB and Str assume Laravel's default mappings.
 Verify those mappings before running tests in applications with custom aliases.
 
@@ -433,16 +439,21 @@ counts an inclusive comparison once. PHPUnit can report two constraints
 for the same comparison (equality or strict ordering). None of these
 requires a Pest runner.
 
+Laravel filesystem adapters handle existence, contents, count and
+directory assertions. The fake checks include batch predicates and
+mail and queue totals. Rust compares computed HTTP status expressions
+against the response status without converting the expected value to a string.
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks and catch clauses.
 An inline toThrow may use a stored closure and a string class constant
-for the expected message. A single typed inspection closure receives
+for the expected message. It can also check messages from translated
+strings, concatenations and local constants. A single typed inspection closure receives
 the actual exception after the type check. Its assertions run in Rust.
 PHP string values preserve arbitrary bytes, including invalid UTF-8.
 Test names and dataset labels still require valid text.
 A negated single-class check rejects that
 exception and its subclasses. Worker or transport failures still fail
-the case. assertNoContent accepts a literal status code (default 204)
+the case. assertNoContent accepts a status expression (default 204)
 and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test

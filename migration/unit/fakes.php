@@ -57,6 +57,21 @@ trait UnitFakes
             $this->recordCheck();
             return;
         }
+        if ($facade==='Bus' && $method==='assertBatched') {
+            must(count($args)===1 && ($args[0] instanceof E\Closure || $args[0] instanceof E\ArrowFunction ||
+                $args[0] instanceof E\Array_),$call,'batch matcher');
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
+        if (count($args)===1 && in_array([$facade,$method],[
+            ['Bus','assertBatchCount'],['Mail','assertQueuedCount'],['Mail','assertSentCount'],
+            ['Mail','assertOutgoingCount'],['Queue','assertCount'],
+        ],true)) {
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         if ($facade==='Notification' && $method!=='assertNothingSent') {
             $this->notificationCheck($call,$class,$method,$args);
             return;

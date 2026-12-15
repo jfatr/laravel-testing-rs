@@ -29,7 +29,8 @@ test('builder after a query',function () {
     expect($this->resource($configured))->toBe('posts');
 });
 test('accepted with empty body',function () {
-    $this->document('',202)->assertNoContent(202);
+    $expected = 202;
+    $this->document('',202)->assertStatus($expected === 202 ? 202 : 500)->assertNoContent(202);
 });
 test('single resource',function () {
     $response = $this->document('{"data":{"type":"posts","id":"7"}}')->assertFetchedOne(['type'=>'posts','id'=>'7']);

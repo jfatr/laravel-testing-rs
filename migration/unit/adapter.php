@@ -22,7 +22,17 @@ final class FixtureStreams
     public static function open(string $path, string $mode)
     {
         if (!in_array($path,['php://memory','php://temp'],true)) throw new \Error('Invalid fixture stream');
-        $stream = fopen($path,$mode);
+        return self::register(fopen($path,$mode));
+    }
+
+    public static function openFile(string $path, string $mode)
+    {
+        TemporaryFiles::check($path);
+        return self::register(fopen($path,$mode));
+    }
+
+    private static function register($stream)
+    {
         if ($stream !== false) self::$streams[get_resource_id($stream)] = $stream;
         return $stream;
     }
@@ -44,6 +54,11 @@ final class FixtureStreams
         foreach (self::$streams as $stream) if (is_resource($stream)) fclose($stream);
         self::$streams = [];
     }
+}
+
+function filesystemAdapter(\Illuminate\Filesystem\FilesystemAdapter $disk): \Illuminate\Filesystem\FilesystemAdapter
+{
+    return $disk;
 }
 
 function queueJob(object $job): object
@@ -247,7 +262,7 @@ final class TemporaryFiles
 {
     private static ?string $directory = null;
 
-    public static function create(string $prefix): string
+    public static function directory(): string
     {
         if (self::$directory === null) {
             $root = realpath(sys_get_temp_dir());
@@ -261,7 +276,12 @@ final class TemporaryFiles
                 $registered = true;
             }
         }
-        $path = tempnam(self::$directory,$prefix);
+        return self::$directory;
+    }
+
+    public static function create(string $prefix): string
+    {
+        $path = tempnam(self::directory(),$prefix);
         if ($path === false || dirname($path) !== self::$directory) throw new \Error('Cannot create temporary file');
         return $path;
     }
@@ -271,20 +291,52 @@ final class TemporaryFiles
         $dir = self::$directory;
         self::$directory = null;
         if ($dir === null || is_link($dir) || !is_dir($dir)) return;
-        foreach (new \FilesystemIterator($dir) as $entry) {
-            if ($entry->isLink() || $entry->isFile()) unlink($entry->getPathname());
+        $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
+        foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+            if ($entry->isLink() || !$entry->isDir()) unlink($entry->getPathname());
+            else rmdir($entry->getPathname());
         }
         rmdir($dir);
     }
 
-    private static function check(string $path): void
+    public static function check(string $path): void
     {
         $dir = self::$directory;
-        if ($dir === null || $path !== $dir.'/'.basename($path) || str_contains($path,"\0") ||
+        $parent = dirname($path);
+        if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
+            $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
             throw new \Error('Expected a case-local temporary file');
         }
+    }
+
+    public static function makeDirectory(string $path, int $mode = 0777, bool $recursive = false): bool
+    {
+        $dir = self::$directory;
+        if ($dir === null || !str_starts_with($path,$dir.'/') || str_contains($path,"\0") ||
+            is_link($dir)) throw new \Error('Expected a case-local directory');
+        $parent = $dir;
+        foreach (explode('/',substr($path,strlen($dir)+1)) as $part) {
+            $parent .= '/'.$part;
+            if ($part==='' || $part==='.' || $part==='..' || is_link($parent))
+                throw new \Error('Expected a case-local directory');
+        }
+        return mkdir($path,$mode,$recursive);
+    }
+
+    public static function removeDirectory(string $path, bool $quiet): bool
+    {
+        $dir = self::$directory;
+        if ($dir === null || !str_starts_with($path,$dir.'/') || str_contains($path,"\0") ||
+            realpath($path) !== $path || !is_dir($path)) throw new \Error('Expected a case-local directory');
+        return $quiet ? @rmdir($path) : rmdir($path);
+    }
+
+    public static function image(\Closure $encoder, \GdImage $image, string $path, ...$options): bool
+    {
+        self::check($path);
+        return $encoder($image,$path,...$options);
     }
 
     public static function write(string $path, string $data): int|false

@@ -213,6 +213,9 @@ test('buffered png',function(){
     $bytes = ob_get_clean();
     expect(strlen($bytes))->toBeGreaterThan(8);
     expect(substr($bytes,1,3))->toBe('PNG');
+    $path = tempnam(sys_get_temp_dir(),'png');
+    expect(imagepng($image,$path,6))->toBeTrue();
+    expect(substr(file_get_contents($path),1,3))->toBe('PNG');
 });
 PHP
     compile_suite gd

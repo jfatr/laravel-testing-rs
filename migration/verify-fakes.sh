@@ -14,6 +14,11 @@ use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, NotificationFake};
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
+final class SampleDisk extends \Illuminate\Filesystem\FilesystemAdapter {
+    public function __construct() {}
+    public function exists($path): bool { return $path==='present'; }
+    public function get($path): string { return 'sample'; }
+}
 final class SampleJob { use \Illuminate\Queue\InteractsWithQueue; }
 final class Item { public function __construct(public int $id) {} }
 $container = new \Illuminate\Container\Container();
@@ -34,12 +39,15 @@ test('recorded operations',function () {
     $job = new Item(4);
     expect($job)->toBeInstanceOf(Item::class)->not->toBeInstanceOf(DateTime::class);
     Bus::assertNothingBatched();
+    Bus::assertBatchCount(0);
+    Mail::assertQueuedCount(0);
     Bus::assertNothingDispatched();
     Event::assertNothingDispatched();
     Mail::assertNothingSent();
     Mail::assertNothingQueued();
     Queue::assertNothingPushed();
     Queue::push($job);
+    Queue::assertCount(1);
     Queue::assertPushed(Item::class,fn(Item $item)=>$item->id===4);
     Queue::assertPushedTimes(Item::class,1);
     Event::dispatch($job);
@@ -73,6 +81,18 @@ test('queue interactions',function(){
 });
 PHP
 run_case job
+cat > "$dest/disk.php" <<'PHP'
+<?php
+use App\SampleDisk;
+test('storage paths',function(){
+    $disk = new SampleDisk;
+    $disk->assertExists(['present'],'sample')->assertMissing('absent');
+});
+PHP
+run_case disk
+sed "s/assertMissing('absent')/assertMissing('present')/" "$dest/disk.php" > "$dest/missing.php"
+if (set -e; run_case missing) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 1 failed' "$dest/log"
 sed 's/assertReleased(10)/assertReleased(12)/' "$dest/job.php" > "$dest/delay.php"
 if (set -e; run_case delay) > "$dest/log" 2>&1; then exit 1; fi
 grep -q '0 passed; 1 failed' "$dest/log"
