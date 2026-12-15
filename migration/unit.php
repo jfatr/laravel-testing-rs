@@ -289,6 +289,9 @@ final class UnitCompiler
         }
         if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
+            if ($x instanceof E\PropertyFetch && $x->name instanceof E\Variable) {
+                return $this->invoke('$args[0]->{$args[1]}',[$this->value($x->var),$this->value($x->name)]);
+            }
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
@@ -676,13 +679,7 @@ final class UnitCompiler
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
                         $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
-                must(in_array(count($call->args),[1,2],true),$call,'unsupported exception signature');
-                $args = argsOf($call,count($call->args));
-                $type = $args[0];
-                must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
-                    $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
-                $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
-                $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
+                [$class,$message,$checks] = $this->exceptionSpec($call);
                 $this->lines[] = 'check_exception((|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
                     $saved = $this->variables;
@@ -704,7 +701,7 @@ final class UnitCompiler
                     $this->references = $savedRefs;
                 } else $this->value($subject->expr);
                 $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
-                $this->recordCheck(count($args));
+                $this->recordCheck($checks);
                 $actual = 'exception';
                 continue;
             }
@@ -804,7 +801,21 @@ final class UnitCompiler
                 $this->lines[] = "let Text($local) = $text else { return Err(\"expected assertion message\".into()); };";
                 $detail .= ' - {}", String::from_utf8_lossy(&'.$local.')';
             } else $detail .= '"';
-            $this->lines[] = 'assert!('.($negated?'!':'').$actual.'.check("'.$method.'", &'.$expected.')?, '.$detail.');';
+            $predicate = $actual.'.check("'.$method.'", &'.$expected.')?';
+            if ($this->calls && in_array($method,['toHaveCount','toBeEmpty'],true)) {
+                // Keep the original object for subsequent assertions in the chain.
+                $this->lines[] = 'let _matched = if matches!('.$actual.', Object(_)) {';
+                if ($method==='toBeEmpty') {
+                    $empty = $this->invoke('($args[0] instanceof \\EmptyIterator || (is_countable($args[0]) && count($args[0]) === 0))',[$actual.'.clone()']);
+                    $this->lines[] = $empty.' == Bool(true)';
+                } else {
+                    $count = $this->invoke('count($args[0])',[$actual.'.clone()']);
+                    $this->lines[] = $count.' == '.$expected;
+                }
+                $this->lines[] = '} else { '.$predicate.' };';
+                $predicate = '_matched';
+            }
+            $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
             $negated = false;
             $this->recordCheck();
         }
@@ -831,15 +842,35 @@ final class UnitCompiler
         return implode(', ',$parts);
     }
 
+    private function exceptionSpec(E\MethodCall $call): array
+    {
+        must(in_array(count($call->args),[1,2],true),$call,'unsupported exception signature');
+        $args = argsOf($call,count($call->args));
+        $type = $args[0];
+        must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
+            $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
+        $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
+        $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
+        return [$class,$message,count($args)];
+    }
+
     private function variants($case): array
     {
-        while ($case instanceof E\MethodCall && $case->name instanceof Identifier && (string)$case->name==='group') {
-            foreach (argsOf($case,count($case->args)) as $group) lit($group);
+        $table = $exception = null;
+        while ($case instanceof E\MethodCall) {
+            must($case->name instanceof Identifier,$case,'modifier');
+            $modifier = (string)$case->name;
+            if ($modifier==='group') {
+                foreach (argsOf($case,count($case->args)) as $group) lit($group);
+            } elseif ($modifier==='with' && !$table) {
+                [$table] = argsOf($case,1);
+            } elseif ($modifier==='throws' && !$exception) {
+                $exception = $this->exceptionSpec($case);
+            } else must(false,$case,'modifier');
             $case = $case->var;
         }
-        if (!$case instanceof E\MethodCall) return [[$case,null,[]]];
-        must($case->name instanceof Identifier && (string)$case->name==='with' && called($case->var,['it','test']),$case,'modifier');
-        [$table] = argsOf($case,1);
+        must(called($case,['it','test']),$case,'modifier');
+        if (!$table) return [[$case,null,[],$exception]];
         if ($table instanceof S\String_) {
             must(isset($this->datasets[$table->value]),$table,'external dataset');
             $table = $this->datasets[$table->value];
@@ -855,6 +886,12 @@ final class UnitCompiler
                     $values[] = $arg->value;
                 }
             } else $values[] = $item->value;
+            foreach ($values as $index=>$value) {
+                if (!$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+                    $value->name instanceof Identifier && (string)$value->name==='class') {
+                    $values[$index] = new S\String_(ltrim($this->name($value->class),'\\'),$value->getAttributes());
+                }
+            }
             foreach ($values as $value) must($this->literalValue($value,$item->key!==null),$item,'literal dataset required');
             if ($item->key) {
                 must($item->key instanceof S\String_ && !is_numeric($item->key->value),$item,'dataset key');
@@ -863,7 +900,7 @@ final class UnitCompiler
                 $keys[$key] = true;
                 $label = 'dataset "'.$key.'"';
             } else $label = '('.$this->rowLabel($values).')';
-            $rows[] = [$case->var,$label,$values];
+            $rows[] = [$case,$label,$values,$exception];
         }
         $counts = array_count_values(array_column($rows,1));
         $seen = [];
@@ -876,7 +913,7 @@ final class UnitCompiler
         return $rows;
     }
 
-    private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params): array
+    private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params, ?array $exception): array
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
@@ -927,8 +964,14 @@ final class UnitCompiler
             must(!$use->byRef && isset($locals[$use->var->name]),$use,'unknown or reference capture');
             $this->statement($locals[$use->var->name]);
         }
+        if ($exception) $this->lines[] = 'check_exception((|| -> Result<()> {';
         $this->prepareReferences($body->stmts);
         foreach ($body->stmts as $stmt) $this->statement($stmt);
+        if ($exception) {
+            [$class,$message,$checks] = $exception;
+            $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
+            $this->recordCheck($checks);
+        }
         must($this->checks > $setupChecks,$x,'no assertions');
         $this->lines[] = 'if _checks.get() == _setup_checks { return Err("test body executed no checks".into()); }';
         if ($cleanup) {
@@ -1041,9 +1084,9 @@ final class UnitCompiler
                 $saved = $this->bindings;
                 try {
                     $generated = [];
-                    foreach ($this->variants($case) as $j=>[$node,$dataset,$params]) {
+                    foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
                         $id = (string)$i.($dataset===null ? '' : '_'.$j);
-                        $generated[] = $this->compileCase($node,$parents,$locals,$hooks,$cleanup,$id,$dataset,$params);
+                        $generated[] = $this->compileCase($node,$parents,$locals,$hooks,$cleanup,$id,$dataset,$params,$exception);
                     }
                     $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
                     foreach ($generated as [$row,$body]) {

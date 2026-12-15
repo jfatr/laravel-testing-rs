@@ -103,3 +103,68 @@ status=0
 php migration/unit.php "$dest/mutating.php" "$dest/mutating" || status=$?
 test "$status" = 2
 grep -q 'unknown variable' "$dest/mutating/report.json"
+cat > "$dest/throws.php" <<'PHP'
+<?php
+use App\Batch;
+test('checks a parent class and message',function (string $message) {
+    throw new InvalidArgumentException($message);
+})->with(['bad input','bad value'])->throws(LogicException::class,'bad')->group('exceptions');
+test('checks the class for each row',function (string $type) {
+    $field = 'number';
+    $this->number = 5;
+    expect($this->$field)->toBe(5);
+    expect($type)->toBe(Batch::class);
+    throw new RuntimeException('example');
+})->throws(RuntimeException::class)->with([Batch::class]);
+PHP
+compile_suite throws
+"$dest/throws/run" --nocapture > "$dest/log" 2>&1
+grep -q 'case_0_0: 2 checks' "$dest/log"
+grep -q 'case_0_1: 2 checks' "$dest/log"
+grep -q 'case_1_0: 3 checks' "$dest/log"
+cat > "$dest/mismatch.php" <<'PHP'
+<?php
+test('missing',function () {})->throws(Exception::class);
+test('class',function () { throw new RuntimeException('bad'); })->throws(LogicException::class);
+test('message',function () { throw new RuntimeException('bad'); })->throws(Exception::class,'other');
+PHP
+compile_suite mismatch
+if "$dest/mismatch/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'service did not throw' "$dest/log"
+grep -q 'wrong exception type' "$dest/log"
+grep -q 'wrong exception message' "$dest/log"
+grep -q '0 passed; 3 failed' "$dest/log"
+cat > "$dest/unsupported.php" <<'PHP'
+<?php
+test('skipped',function () {})->throws(Exception::class)->skip();
+test('code',function () {})->throws(Exception::class,'bad',7);
+test('two exceptions',function () {})->throws(Exception::class)->throws(LogicException::class);
+PHP
+status=0
+php migration/unit.php "$dest/unsupported.php" "$dest/review" || status=$?
+test "$status" = 2
+test ! -f "$dest/review/tests.rs"
+cat > "$dest/collections.php" <<'PHP'
+<?php
+test('countable objects keep their identity',function () {
+    $values = new ArrayObject([3]);
+    expect($values)->not->toBeEmpty()->toHaveCount(1)->toBe($values);
+    expect(new ArrayObject([]))->toBeEmpty()->not->toHaveCount(1);
+    expect([1,2])->toHaveCount(2)->not->toBeEmpty();
+});
+PHP
+compile_suite collections
+"$dest/collections/run" --nocapture > "$dest/log" 2>&1
+grep -q 'case_0: 7 checks' "$dest/log"
+sed 's/ArrayObject(\[3\])/ArrayObject([])/' "$dest/collections.php" > "$dest/empty.php"
+compile_suite empty
+if "$dest/empty/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toBeEmpty at PHP line' "$dest/log"
+cat > "$dest/setup.php" <<'PHP'
+<?php
+beforeEach(function () { throw new RuntimeException('setup failed'); });
+test('cannot swallow a setup error',function () {})->throws(RuntimeException::class);
+PHP
+compile_suite setup
+if "$dest/setup/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'Error: ServiceException' "$dest/log"

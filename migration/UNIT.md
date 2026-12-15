@@ -66,7 +66,8 @@ Inline tables and file-local dataset registrations accept named rows,
 scalar shorthand and positional lists of literal arguments. Named rows
 can reference class constants, enum cases, names and backing values.
 These are evaluated at runtime by the PHP application. Anonymous
-rows use compact labels with duplicate counters. Dynamic providers,
+rows also accept resolvable class-name literals and use compact labels
+with duplicate counters. Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. Unknown or repeated names reject the case.
@@ -180,6 +181,12 @@ requires a Pest runner.
 
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks and catch clauses.
+A throws modifier accepts a literal exception class and an optional literal
+message substring, including on individual dataset rows. Only the test
+body is wrapped. Setup and cleanup failures propagate independently.
+Exception codes, multiple throws modifiers and skipped tests go to review.
+Property reads can use a variable name. For Countable objects, toHaveCount
+and toBeEmpty inspect the PHP object without replacing the chain subject.
 Catch clauses match PHP classes and interfaces and can use the exception
 object. Unmatched exceptions propagate. A failed assertion still triggers
 the generated finally and cleanup blocks. A process crash or transport
