@@ -190,7 +190,9 @@ PHP
 php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
+trap 'cat "$dest/errors" >&2' ERR
 grep -q '0 passed; 9 failed' "$dest/errors"
 grep -q 'unexpected label' "$dest/errors"
 grep -q 'forbidden label' "$dest/errors"
 grep -q 'invalid exponent' "$dest/errors"
+trap - ERR

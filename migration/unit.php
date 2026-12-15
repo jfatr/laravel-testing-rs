@@ -1189,6 +1189,19 @@ final class UnitCompiler
                 'assertMatchesRegularExpression','assertDoesNotMatchRegularExpression',
                 'assertStringStartsWith','assertStringEndsWith','assertInstanceOf','assertNotInstanceOf',
                 'assertGreaterThan','assertGreaterThanOrEqual','assertLessThan','assertLessThanOrEqual'],true)) {
+            $method = (string)$x->name;
+            if (in_array($method,['assertMatchesRegularExpression','assertDoesNotMatchRegularExpression'],true)) {
+                // Evaluate the pattern first and keep diagnostics in the Rust assertion.
+                $args = argsOf($x,count($x->args)===3 ? 3 : 2);
+                $pattern = $this->value($args[0]);
+                $subject = $this->value($args[1]);
+                $detail = $this->assertionDetail($x,$method,$args[2] ?? null);
+                $matches = $this->invoke('regexMatches($args[1],$args[0])',[$pattern,$subject]);
+                $want = $method==='assertMatchesRegularExpression' ? 'true' : 'false';
+                $this->lines[] = 'assert_eq!('.$matches.', Bool('.$want.'), '.$detail.');';
+                $this->recordCheck();
+                return;
+            }
             $this->call('\\PHPUnit\\Framework\\Assert::'.$x->name,$x);
             $this->recordCheck();
             return;
