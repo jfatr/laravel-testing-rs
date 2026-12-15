@@ -72,12 +72,19 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
             if (!$keep) $in = fopen("$prefix.in",'rb');
             $command = fgets($in,64);
             if ($command === "stop\n" || ($keep && $command === false)) break;
+            if ($command === false) {
+                fclose($in);
+                continue;
+            }
             if (!$keep) $out = fopen("$prefix.out",'wb');
             if (!preg_match('/^(?:keep|case) ([0-9]+)\n$/D',(string)$command,$match) || !isset($files[$match[1]])) {
                 fclose($in);
                 fclose($out);
                 $keep = false;
                 continue;
+            }
+            if (!$keep && str_starts_with($command,'keep ')) {
+                fwrite($out,$reuse ? "reuse\n" : "isolated\n");
             }
             if ($reuse) {
                 $timezone = date_default_timezone_get();

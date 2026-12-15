@@ -262,6 +262,7 @@ struct Application {
     callbacks: Vec<CallbackFn>,
     depth: usize,
     child: Option<Child>,
+    persistent: bool,
     input: Option<Box<dyn Write + Send>>,
     reader: BufReader<Box<dyn std::io::Read + Send>>,
     // Drop the lease after closing both ends of the case's transport.
@@ -284,6 +285,7 @@ impl Application {
                     writeln!(channel.input, "keep {suite}")?;
                     return Ok(Self {
                         child: None,
+                        persistent: true,
                         input: Some(channel.input),
                         reader: channel.reader,
                         lease: Some(channel.lease),
@@ -306,10 +308,24 @@ impl Application {
                 let command = if reuse { "keep" } else { "case" };
                 writeln!(input, "{command} {suite}")?;
                 let output = File::open(dir.join(format!("{i}.out")))?;
+                let mut reader = BufReader::new(Box::new(output) as Box<dyn std::io::Read + Send>);
+                // A failed reusable child may have reverted to per-case forks.
+                let persistent = if reuse {
+                    let mut mode = String::new();
+                    reader.read_line(&mut mode)?;
+                    match mode.as_str() {
+                        "reuse\n" => true,
+                        "isolated\n" => false,
+                        _ => return Err("missing worker mode".into()),
+                    }
+                } else {
+                    false
+                };
                 return Ok(Self {
                     child: None,
+                    persistent,
                     input: Some(Box::new(input)),
-                    reader: BufReader::new(Box::new(output)),
+                    reader,
                     lease: Some(lease),
                     callbacks: Vec::new(),
                     depth: 0,
@@ -333,6 +349,7 @@ impl Application {
         Ok(Self {
             input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
             child: Some(child),
+            persistent: false,
             lease: None,
             reader,
             callbacks: Vec::new(),
@@ -426,6 +443,10 @@ impl Application {
                 self.input.as_mut().ok_or("missing worker stream")?,
                 "finish"
             )?;
+            // Close before the isolated supervisor opens its next FIFO.
+            if !self.persistent {
+                self.input.take();
+            }
             let mut line = String::new();
             self.reader.read_line(&mut line)?;
             if line != "done\n" {
@@ -433,7 +454,7 @@ impl Application {
             }
             line.clear();
             self.reader.read_line(&mut line)?;
-            if line == "ready\n" {
+            if self.persistent && line == "ready\n" {
                 let channel = IdleChannel {
                     input: self.input.take().ok_or("missing worker stream")?,
                     reader: std::mem::replace(
