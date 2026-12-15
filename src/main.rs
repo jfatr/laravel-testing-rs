@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
+    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
 )]
 struct Args {
     #[arg(long)]
@@ -106,35 +106,55 @@ fn main() -> Result<()> {
         "use --server octane for the bundled integration suites"
     );
     let start = Instant::now();
-    let output = Command::new("cargo")
-        .args([
-            "test",
-            "--locked",
-            "--no-run",
-            "--message-format=json-render-diagnostics",
-            "--test",
-            &cfg.suite,
-        ])
-        .args(if lab {
-            vec!["--features", "octane-lab"]
-        } else {
-            vec![]
-        })
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
-    ensure!(output.status.success(), "build failed");
-    let exe = String::from_utf8(output.stdout)?
-        .lines()
-        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        .find_map(|r| {
-            if r["target"]["name"] == cfg.suite && r["target"]["kind"][0] == "test" {
-                r["executable"].as_str().map(PathBuf::from)
+    let impact = tia.then(|| plan::prepare(&cfg.suite, lab)).transpose()?;
+    let planned = impact
+        .as_ref()
+        .map(|plan| plan::target(plan, &cfg.suite))
+        .transpose()?;
+    let (exe, build) = if let Some(path) = planned.and_then(|t| t["executable"].as_str()) {
+        let path = PathBuf::from(path);
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "invalid TIA test binary"
+        );
+        (
+            path,
+            impact
+                .as_ref()
+                .and_then(|p| p["build_s"].as_f64())
+                .unwrap_or_default(),
+        )
+    } else {
+        let output = Command::new("cargo")
+            .args([
+                "test",
+                "--locked",
+                "--no-run",
+                "--message-format=json-render-diagnostics",
+                "--test",
+                &cfg.suite,
+            ])
+            .args(if lab {
+                vec!["--features", "octane-lab"]
             } else {
-                None
-            }
-        })
-        .context("missing suite binary")?;
-    let build = start.elapsed().as_secs_f64();
+                vec![]
+            })
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        ensure!(output.status.success(), "build failed");
+        let exe = String::from_utf8(output.stdout)?
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find_map(|r| {
+                if r["target"]["name"] == cfg.suite && r["target"]["kind"][0] == "test" {
+                    r["executable"].as_str().map(PathBuf::from)
+                } else {
+                    None
+                }
+            })
+            .context("missing suite binary")?;
+        (exe, start.elapsed().as_secs_f64())
+    };
     let listing = Command::new(&exe).arg("--list").output()?;
     ensure!(listing.status.success(), "test listing failed");
     let names = String::from_utf8(listing.stdout)?;
@@ -156,9 +176,8 @@ fn main() -> Result<()> {
         }
     }
     ensure!(!selected.is_empty(), "no matching test for {backend}");
-    let selection_start = Instant::now();
-    if tia {
-        let affected = plan::affected(&cfg.suite, lab, &listed)?;
+    if let Some(plan) = &impact {
+        let affected = plan::validate(plan, &cfg.suite, &listed)?;
         selected.retain(|name| affected.contains(*name));
         if selected.is_empty() {
             eprintln!("No affected tests for {backend}. No servers started.");
@@ -166,7 +185,7 @@ fn main() -> Result<()> {
                 std::fs::write(
                     path,
                     serde_json::to_string_pretty(
-                        &json!({"backend":backend,"tia":true,"outcome":"no_impact","success":null,"candidates":[],"runs":[],"php_pool_size":0,"build_s":build,"selection_s":selection_start.elapsed().as_secs_f64()}),
+                        &json!({"backend":backend,"tia":true,"outcome":"no_impact","success":null,"candidates":[],"runs":[],"php_pool_size":0,"build_s":build,"selection_s":(start.elapsed().as_secs_f64()-build).max(0.)}),
                     )?,
                 )?;
             }
@@ -176,7 +195,7 @@ fn main() -> Result<()> {
     if let Some(spec) = &a.shard {
         plan::shard(&mut selected, spec, a.history.as_deref())?;
     }
-    let selection_s = selection_start.elapsed().as_secs_f64();
+    let selection_s = (start.elapsed().as_secs_f64() - build).max(0.);
     eprintln!(
         "Build/check {build:.3}s, {} candidates, {threads} workers",
         selected.len()

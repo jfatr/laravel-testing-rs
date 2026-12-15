@@ -9,13 +9,17 @@ function pestResults(array $manifest, string $report, string $root): array
     $xml = simplexml_load_file($report, SimpleXMLElement::class, LIBXML_NONET);
     if (!$xml) throw new RuntimeException('Invalid Pest report');
     $labels = [];
+    $byFile = ($manifest['by_file'] ?? false) === true;
     foreach ($manifest['cases'] as $entry) {
         if ($entry['status'] !== 'generated') continue;
         $label = $entry['pest_name'];
-        if (!is_string($label) || $label === '' || isset($labels[$label])) {
+        $file = $byFile ? ($entry['file'] ?? '') : '';
+        if ($byFile && $file === '') throw new RuntimeException('Missing case source path');
+        $key = $file."\0".$label;
+        if (!is_string($label) || $label === '' || isset($labels[$key])) {
             throw new RuntimeException('Duplicate or empty Pest label');
         }
-        $labels[$label] = $entry['rust'];
+        $labels[$key] = $entry['rust'];
     }
     $seen = [];
     $hashes = [];
@@ -23,14 +27,19 @@ function pestResults(array $manifest, string $report, string $root): array
         $label = (string)$case['name'];
         $file = explode('::', (string)$case['file'], 2)[0];
         $path = realpath(str_starts_with($file, '/') ? $file : "$root/$file");
-        if (!$path || !is_file($path) || !str_starts_with($path, $root.'/') ||
-            ($hashes[$path] ??= hash_file('sha256', $path)) !== $manifest['sha256']) {
+        if (!$path || !is_file($path) || !str_starts_with($path, $root.'/')) {
+            throw new RuntimeException("Unknown source for $label");
+        }
+        $relative = substr($path, strlen($root)+1);
+        $expectedHash = $manifest['sources'][$relative] ?? $manifest['sha256'] ?? null;
+        if (!is_string($expectedHash) || ($hashes[$path] ??= hash_file('sha256', $path)) !== $expectedHash) {
             throw new RuntimeException("Unexpected source for $label");
         }
-        if (!isset($labels[$label]) || isset($seen[$labels[$label]])) {
+        $key = ($byFile ? $relative : '')."\0".$label;
+        if (!isset($labels[$key]) || isset($seen[$labels[$key]])) {
             throw new RuntimeException("Unexpected or duplicate Pest test: $label");
         }
-        $seen[$labels[$label]] = !isset($case->failure) && !isset($case->error) && !isset($case->skipped);
+        $seen[$labels[$key]] = !isset($case->failure) && !isset($case->error) && !isset($case->skipped);
     }
     if (!$seen || count($seen) !== count($labels)) throw new RuntimeException('Incomplete Pest inventory');
     return $seen;

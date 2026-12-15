@@ -58,11 +58,21 @@ This runs the upstream Rust port suites and the PHP Octane integration matrix se
 ```bash
 cargo laravel-test migrate baseline/tests/ParityTest.php tests/converted.rs
 cargo laravel-test batch baseline/tests converted_batch
+cargo laravel-test batch baseline/tests grouped --combined baseline
+cargo laravel-test --suite grouped --backend php --pest baseline --workers 4
 cargo laravel-test compare baseline baseline/tests/ParityTest.php converted comparison.json
 bash migration/verify.sh
 ```
 
 Run from this directory. The migration command parses PHP with nikic/php-parser and does not execute the input. It accepts a new file name and writes a JSON manifest next to it. Batch processes files ending in Test.php recursively. Output suites include tests/support/application.rs, which must describe the target application. Do not point the standalone parser at a project and assume it has translated global Pest.php configuration or external traits.
+
+Batch reuses one PHP parser across files. By default it emits a suite per file.
+With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
+module per source file. The manifest matches Pest results by project-relative
+path, file hash and test label. For a Pest comparison, include all tests run
+by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
+compare 30 browser cases across ten files. Check the build time separately
+from the per-round medians.
 
 Supported cases include it/test with a literal name, an ordinary closure, relative visits, press, simple text clicks, fill with explicit selectors, text equality, path, URL and visible or absent text assertions. The known.txt fingerprints describe the included beforeEach, afterEach, one-repeat expression and effect-check closure, in that order. They are recognized by normalized AST for the bundled fixture only. Arbitrary hooks, datasets, factories and unknown calls require review. Exit 2 means at least one review item. No partial test is emitted for an unsupported case. Review generated selectors and adapt project-specific helpers manually or with a coding assistant. No source is sent to an AI service.
 
@@ -104,7 +114,7 @@ Run the dual benchmark on a machine with both repositories available.
 
 Keep all shard inputs identical except the index. The longest historical cases
 are assigned first to the lightest shard. History is optional. TIA requires
-`cargo laravel-tia run --plan-json`. The selection is checked against the
+`cargo laravel-tia run --plan-json`. The runner reuses the executable returned by TIA when available and builds locally for older plans. The selection is checked against the
 current binary before allocating servers. A valid empty plan has outcome
 `no_impact`, null success and no rounds. A missing map runs the full selection.
 

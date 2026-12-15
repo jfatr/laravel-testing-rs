@@ -9,10 +9,10 @@ async fn pest_1_press_button(app: TestApp) {
 #[laravel_test]
 async fn pest_2_click_link(app: TestApp) {
     let page = app.visit("/").await;
-    assert_eq!(page.url(), format!("{}{}",app.url(),"/"));
+    assert_eq!(page.url(), format!("{}{}", app.url(), "/"));
     page.click("text=About Us").await;
     page.assert_path("/about").await;
-    assert_eq!(page.url(), format!("{}{}",app.url(),"/about"));
+    assert_eq!(page.url(), format!("{}{}", app.url(), "/about"));
     page.assert_see("About Page").await;
 }
 #[laravel_test]

@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-pub fn affected(suite: &str, lab: bool, listed: &BTreeSet<&str>) -> Result<BTreeSet<String>> {
+pub fn prepare(suite: &str, lab: bool) -> Result<Value> {
     let mut cmd = Command::new("cargo");
     cmd.args([
         "laravel-tia",
@@ -28,10 +28,10 @@ pub fn affected(suite: &str, lab: bool, listed: &BTreeSet<&str>) -> Result<BTree
         "TIA failed, install a release supporting --plan-json"
     );
     let plan: Value = serde_json::from_slice(&out.stdout)?;
-    validate(&plan, suite, listed)
+    Ok(plan)
 }
 
-fn validate(plan: &Value, suite: &str, listed: &BTreeSet<&str>) -> Result<BTreeSet<String>> {
+pub fn target<'a>(plan: &'a Value, suite: &str) -> Result<&'a Value> {
     ensure!(plan["version"] == 1, "unsupported selection format");
     let mut targets = plan["targets"]
         .as_object()
@@ -40,6 +40,11 @@ fn validate(plan: &Value, suite: &str, listed: &BTreeSet<&str>) -> Result<BTreeS
         .filter(|(id, _)| id.ends_with(&format!("::{suite}")));
     let (_, target) = targets.next().context("missing TIA suite")?;
     ensure!(targets.next().is_none(), "ambiguous TIA suite");
+    Ok(target)
+}
+
+pub fn validate(plan: &Value, suite: &str, listed: &BTreeSet<&str>) -> Result<BTreeSet<String>> {
+    let target = target(plan, suite)?;
     let entries: Vec<String> = serde_json::from_value(target["listed"].clone())?;
     let names = entries.iter().map(String::as_str).collect::<BTreeSet<_>>();
     ensure!(&names == listed, "TIA and libtest inventories differ");

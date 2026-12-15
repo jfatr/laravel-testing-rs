@@ -96,7 +96,7 @@ function scenario($node,$hook){
             $args=argsOf($call,$method==='fill'?2:1);
             if(str_starts_with($method,'assert'))$checks++;
             if($method==='assertUrlIs'){
-                $out[]='assert_eq!(page.url(), format!("{}{}",app.url(),'.quoteRs(pathOf($args[0],$hook)).'));';continue;
+                $out[]='assert_eq!(page.url(), format!("{}{}", app.url(), '.quoteRs(pathOf($args[0],$hook)).'));';continue;
             }
             $values=array_map('lit',$args);
             if($method==='click'){
@@ -109,39 +109,65 @@ function scenario($node,$hook){
     must($checks>0,$node,"no translatable assertions");
     return [$name,$out,$checks,((string)$node->name==='it'?'it ':'').$name];
 }
-if ($argc!==3 || !is_file($argv[1]) || file_exists($argv[2]) || file_exists($argv[2].'.json')) {
-    fwrite(STDERR,"Usage: php migration/migrate.php source.php NEW_FILE.rs\n"); exit(1);
-}
-$source=file_get_contents($argv[1]);
-$rows=[];$cases=[];$hook=false;$block=false;
-try{
-    $ast=$parser->parse($source);
-    foreach($ast as $i=>$stmt){
-        if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
-        if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($ast[$i+1]) && $ast[$i+1] instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after){
-            $hook=true;$skip=$i+1;continue;
+function translatePest(string $source): array
+{
+    global $parser, $before, $after;
+    $code = [];
+    $rows=[];$cases=[];$hook=false;$block=false;
+    try{
+        $ast=$parser->parse($source);
+        foreach($ast as $i=>$stmt){
+            if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
+            if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($ast[$i+1]) && $ast[$i+1] instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after){
+                $hook=true;$skip=$i+1;continue;
+            }
+            if($i===($skip??-1))continue;
+            $x=$stmt instanceof T\Expression?$stmt->expr:$stmt;
+            $base=$x;
+            while($base instanceof E\MethodCall)$base=$base->var;
+            if(!called($base,['it','test']))$block=true;
+            $cases[]=$x;
         }
-        if($i===($skip??-1))continue;
-        $x=$stmt instanceof T\Expression?$stmt->expr:$stmt;
-        $base=$x;
-        while($base instanceof E\MethodCall)$base=$base->var;
-        if(!called($base,['it','test']))$block=true;
-        $cases[]=$x;
+        foreach($cases as $i=>$node){
+            try {
+                must(!$block,$node,"file contains unrecognized setup or top-level statements");
+                [$name,$body,$checks,$label]=scenario($node,$hook);
+                $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
+                $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
+                $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
+            }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
+        }
+    }catch(PhpParser\Error $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
+    if(!$rows)$rows[]=['status'=>'review','reason'=>'no Pest tests'];
+    $pending=count($rows)-count($code);
+    $report=['sha256'=>hash('sha256',$source),'known_lifecycle'=>$hook,'review'=>$pending,'cases'=>$rows];
+    return [$report, implode("\n", $code)];
+}
+
+function saveNew(string $path, string $contents): void
+{
+    $stream = fopen($path, 'xb');
+    if (!$stream) throw new RuntimeException("Cannot create $path");
+    try {
+        if (fwrite($stream, $contents) !== strlen($contents)) throw new RuntimeException("Cannot write $path");
+    } finally {
+        fclose($stream);
     }
-    foreach($cases as $i=>$node){
-        try {
-            must(!$block,$node,"file contains unrecognized setup or top-level statements");
-            [$name,$body,$checks,$label]=scenario($node,$hook);
-            $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
-            $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
-            $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
-        }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
+}
+
+function saveSuite(string $out, array $report, string $body): void
+{
+    if (file_exists($out) || file_exists($out.'.json')) throw new RuntimeException("Suite already exists: $out");
+    saveNew($out.'.json',json_encode($report, JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n");
+    if ($body !== '') saveNew($out, 'include!("support/application.rs");'."\n".$body."\n");
+}
+
+if (realpath($argv[0]) === __FILE__) {
+    if ($argc!==3 || !is_file($argv[1]) || file_exists($argv[2]) || file_exists($argv[2].'.json')) {
+        fwrite(STDERR,"Usage: php migration/migrate.php source.php NEW_FILE.rs\n"); exit(1);
     }
-}catch(PhpParser\Error $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
-if(!$rows)$rows[]=['status'=>'review','reason'=>'no Pest tests'];
-$pending=count($rows)-count($code??[]);
-$report=['sha256'=>hash('sha256',$source),'known_lifecycle'=>$hook,'review'=>$pending,'cases'=>$rows];
-file_put_contents($argv[2].'.json',json_encode($report,JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n",LOCK_EX);
-if($code??[])file_put_contents($argv[2],"include!(\"support/application.rs\");\n".implode("\n",$code)."\n");
-echo json_encode($report)."\n";
-exit($pending?2:0);
+    [$report, $body] = translatePest(file_get_contents($argv[1]));
+    saveSuite($argv[2], $report, $body);
+    echo json_encode($report)."\n";
+    exit($report['review'] ? 2 : 0);
+}
