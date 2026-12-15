@@ -83,3 +83,67 @@ status=0
 php migration/unit.php "$dest/review.php" "$dest/review" || status=$?
 test "$status" = 2
 test ! -f "$dest/review/tests.rs"
+cat >> "$dest/context.php" <<'PHP'
+enum Kind { case First; case Last; }
+final class Pretender {
+    public static function query(): int { return 7; }
+}
+PHP
+cat > "$dest/arguments.php" <<'PHP'
+<?php
+declare(strict_types=1);
+use App\{Item, Kind};
+function entries(string $prefix = 'default', int ...$values): array {
+    return [$prefix,$values];
+}
+test('helper rest arguments retain names and positions',function () {
+    expect(entries())->toBe(['default',[]]);
+    expect(entries('x',2,3,last:4))->toBe(['x',[2,3,'last'=>4]]);
+    expect(entries(values:9))->toBe(['default',['values'=>9]]);
+});
+test('typed callback with named and unpacked arguments',function () {
+    $read = fn(string $first, int ...$args): array => [$first,$args];
+    expect($read('empty'))->toBe(['empty',[]]);
+    $args = ['entry',3,5,'last'=>7];
+    expect($read(...$args))->toBe(['entry',[3,5,'last'=>7]]);
+    $item = new Item(...['number'=>8]);
+    expect($item->number)->toBe(8);
+});
+test('object mutations preserve identity',function () {
+    $state = (object)['history'=>[], 'count'=>0];
+    $alias = $state;
+    $name = 'label';
+    $state->$name = 'original';
+    $state->history['nested'][] = $state->$name;
+    $state->count++;
+    ++$state->count;
+    $alias->count--;
+    expect($alias->count)->toBe(1);
+    expect($alias->history)->toBe(['nested'=>['original']]);
+    expect($alias::class)->toBe(stdClass::class);
+    $class = Kind::class;
+    expect($class::cases())->toBe([Kind::First,Kind::Last]);
+});
+PHP
+compile_suite arguments
+"$dest/arguments/run"
+cat > "$dest/invalid.php" <<'PHP'
+<?php
+declare(strict_types=1);
+use App\Pretender;
+function numbers(int ...$values): array { return $values; }
+test('invalid helper element',function () { expect(numbers(1,'2'))->toHaveCount(2); });
+test('invalid callback element',function () {
+    $read = fn(int ...$args): array => $args;
+    expect($read(1,'2'))->toHaveCount(2);
+});
+test('query requires a model',function () {
+    $type = Pretender::class;
+    expect($type::query())->toBe(7);
+});
+PHP
+compile_suite invalid
+if "$dest/invalid/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/log"
+grep -q 'Invalid service class' "$dest/log"
+grep -q 'TypeError' "$dest/log"

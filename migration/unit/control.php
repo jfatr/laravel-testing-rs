@@ -187,9 +187,10 @@ trait UnitControl
     {
         $path = [];
         for ($root=$target;$root instanceof E\ArrayDimFetch;$root=$root->var) array_unshift($path,$root->dim);
-        must($root instanceof E\Variable && is_string($root->name),$root,'local array required');
-        $values = [null];
-        $slot = '$items';
+        $property = $expr && $root instanceof E\PropertyFetch && $root->name instanceof Identifier;
+        must($property || ($root instanceof E\Variable && is_string($root->name)),$root,'local array required');
+        $values = [$property ? $this->value($root->var) : null];
+        $slot = $property ? '$args[0]->'.$root->name : '$items';
         foreach ($path as $dim) {
             // Removing integer keys loses PHP's next append index during transport.
             if (!$expr) must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
@@ -203,6 +204,10 @@ trait UnitControl
             $statement = $slot.' = $args['.count($values).'];';
             $values[] = $this->value($expr);
         } else $statement = 'unset('.$slot.');';
+        if ($property) {
+            $this->invoke('(static function(array $args) { '.$statement.' })($args)',$values);
+            return;
+        }
         // A callback in the index or RHS may have already modified the same array.
         $values[0] = $this->value($root);
         $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
@@ -447,7 +452,7 @@ trait UnitControl
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
         foreach ($callback->params as $i=>$param) {
-            must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'callback parameter');
+            must(!$param->byRef && !$param->attrGroups,$param,'callback parameter');
             $default = '';
             if ($param->default) {
                 $node = $param->default;
@@ -459,9 +464,14 @@ trait UnitControl
                 }
             }
             $arg = '$'.$param->var->name;
-            $parameters[] = $arg.$default;
+            $prefix = '';
+            if ($param->variadic) {
+                must(!$param->default && $i===count($callback->params)-1,$param,'variadic callback parameter');
+                $prefix = ($param->type ? $this->typeSignature($param->type).' ' : '').'...';
+            }
+            $parameters[] = $prefix.$arg.$default;
             $arguments[] = $arg;
-            $value = $this->checkedType($param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
+            $value = $this->checkedType($param->variadic ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
             $local = '_arg_'.count($this->lines);
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;

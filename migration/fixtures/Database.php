@@ -12,6 +12,8 @@ it('reloads a model and checks the response', function (): void {
     $this->user->update(['name'=>'Bob']);
     $this->getJson('/me')->assertOk()->assertJsonPath('name','Bob');
     expect(Account::query()->count())->toBe(1);
+    $model = $this->user::class;
+    expect($model::query()->first()->name)->toBe('Bob');
 });
 
 it('starts with an isolated account', function (): void {

@@ -79,16 +79,18 @@ trait UnitHelpers
         [$fn,$imports,$strict] = $this->helpers[$name];
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');
-        must(count($call->args)<=count($fn->params),$call,'helper argument count');
+        $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
+        $fixed = count($fn->params)-(int)$variadic;
+        must($variadic || count($call->args)<=$fixed,$call,'helper argument count');
         $actuals = [];
         $positions = [];
-        foreach ($fn->params as $i=>$param) $positions[$param->var->name] = $i;
+        foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
         foreach ($call->args as $i=>$arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'helper argument modifier');
             if ($arg->name) {
                 $named = true;
-                $i = $positions[(string)$arg->name] ?? null;
+                $i = $positions[(string)$arg->name] ?? ($variadic ? (string)$arg->name : null);
             } else must(!$named,$arg,'positional argument after named argument');
             must($i !== null && !isset($actuals[$i]),$arg,'unknown or duplicate helper argument');
             // Evaluate in call order before binding to the declaration's parameter order.
@@ -107,10 +109,20 @@ trait UnitHelpers
                 $this->constants = [];
             }
             foreach ($fn->params as $i=>$param) {
-                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'helper reference or variadic');
-                must(isset($actuals[$i]) || $param->default,$param,'missing helper argument');
-                $val = $actuals[$i] ?? $this->value($param->default);
-                $val = $this->checkedType($param->type,$val);
+                must(!$param->byRef && !$param->attrGroups,$param,'helper reference or attribute');
+                if ($param->variadic) {
+                    $items = [];
+                    foreach ($actuals as $key=>$value) {
+                        if (is_int($key) && $key<$fixed) continue;
+                        $index = is_int($key) ? 'Int('.($key-$fixed).')' : 'text('.quoteRs($key).')';
+                        $items[] = '('.$index.', '.$this->checkedType($param->type,$value).')';
+                    }
+                    $val = 'Array(vec!['.implode(', ',$items).'])';
+                } else {
+                    must(isset($actuals[$i]) || $param->default,$param,'missing helper argument');
+                    $val = $actuals[$i] ?? $this->value($param->default);
+                    $val = $this->checkedType($param->type,$val);
+                }
                 $id = '_param_'.count($this->lines);
                 $this->lines[] = "let $id = $val;";
                 $this->variables[$param->var->name] = $id;

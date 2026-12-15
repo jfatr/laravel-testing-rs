@@ -59,7 +59,9 @@ construction at the same source location preserves class identity.
 Methods containing test assertions, reference parameters or source
 location constants require review. Variable constructors accept only
 the exact names of imported App classes. An unlisted class fails the
-case at runtime. PHP concatenation of strings, integers, booleans and
+case at runtime. Object expressions support ::class. Variable class
+names support zero-argument query() on Eloquent models and cases() on
+enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
 null is evaluated in Rust, preserving binary strings.
 
 Inline tables and file-local dataset registrations accept named rows,
@@ -70,7 +72,10 @@ rows also accept resolvable class-name literals and use compact labels
 with duplicate counters. Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
-binding them to parameters. Unknown or repeated names reject the case.
+binding them to parameters. A variadic parameter collects extra positional
+arguments with zero-based keys and preserves extra named arguments.
+Repeated names and unknown names without a variadic parameter reject
+the case. Service calls can unpack arguments with the PHP spread operator.
 
 Mockery doubles require Mockery in the application's Composer autoloader.
 The adapter verifies outstanding expectations at shutdown. A failed
@@ -86,7 +91,9 @@ test object.
 
 Literal file constants can contain nested arrays. PHP normalizes dynamic
 array keys and handles spread, overwrite and append operations. Writes
-require an existing local array and support nested keys and appends.
+support nested keys and appends on existing local arrays and on object
+properties with literal names. Property assignments can use variable
+names. Standalone increments and decrements can target named properties.
 Unset accepts local variables and literal nonnumeric string keys. Reads
 from ArrayAccess objects use PHP offset semantics. Rust evaluates array
 reads and supports local +=, -=, .= and lazy ??= assignments.
@@ -133,8 +140,8 @@ capture that local by reference. By-value captures keep the value from
 closure creation. Supported writes include assignments, array appends
 and standalone increments and decrements. Unsetting a shared local,
 using it as a loop target or counter, and capturing an unavailable local
-require review. Parameters passed by reference and variadic parameters
-also require review.
+require review. Helpers and callbacks support typed variadic parameters.
+Parameters passed by reference still require review.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and

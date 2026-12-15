@@ -92,8 +92,8 @@ final class UnitCompiler
     {
         $parts = [];
         foreach ($x->args as $arg) {
-            must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'unsupported parameter');
-            $parts[] = ($arg->name ? $arg->name.': ' : '').'$args['.count($values).']';
+            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'unsupported parameter');
+            $parts[] = ($arg->name ? $arg->name.': ' : ($arg->unpack ? '...' : '')).'$args['.count($values).']';
             $values[] = $this->value($arg->value);
         }
         return $this->invoke($target.'('.implode(', ',$parts).')',$values);
@@ -463,6 +463,17 @@ final class UnitCompiler
             }
             return 'Array(vec!['.implode(', ',$entries).'])';
         }
+        if ($x instanceof E\ClassConstFetch && $x->class instanceof E && $x->name instanceof Identifier &&
+            (string)$x->name==='class') {
+            return $this->invoke('$args[0]::class',[$this->value($x->class)]);
+        }
+        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
+            !$x->args && in_array((string)$x->name,['query','cases'],true)) {
+            $base = (string)$x->name==='query' ? '\\Illuminate\\Database\\Eloquent\\Model' : '\\UnitEnum';
+            $guard = 'is_string($args[0]) && is_subclass_of($args[0],'.$base.'::class)';
+            return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\Error("Invalid service class"))',
+                [$this->value($x->class)]);
+        }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             $class = $this->name($x->class);
@@ -618,6 +629,18 @@ final class UnitCompiler
             $local = '_local_'.count($this->lines);
             $this->lines[] = "let $local = $rhs;";
             $this->assignLocal($x->var->name,$local);
+            return;
+        }
+        if (($x instanceof E\PostInc || $x instanceof E\PreInc || $x instanceof E\PostDec || $x instanceof E\PreDec) &&
+            $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
+            $op = $x instanceof E\PostInc || $x instanceof E\PreInc ? '++' : '--';
+            $this->invoke('(static function($object) { '.$op.'$object->'.$x->var->name.'; })($args[0])',
+                [$this->value($x->var->var)]);
+            return;
+        }
+        if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof E\Variable) {
+            $this->invoke('($args[0]->{$args[1]} = $args[2])',
+                [$this->value($x->var->var),$this->value($x->var->name),$this->value($x->expr)]);
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
