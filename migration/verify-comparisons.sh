@@ -32,7 +32,9 @@ test('loose comparison',function () {
     $this->assertStringContainsString('2',$query['n']);
     expect(compact('query'))->toMatchArray(['query'=>['a'=>'b','n'=>2]]);
     expect(['x'=>1])->toEqual(['x'=>'1'])->not->toEqual(['x'=>2]);
-    expect([1,1,2])->not->toEqualCanonicalizing([2,2,1]);
+    expect([1,1,2])->not->toEqualCanonicalizing([2,2,1],'duplicate counts');
+    expect('abc')->toMatch('/^a/', 'prefix');
+    expect(new stdClass)->toBeInstanceOf(stdClass::class,'object type');
 });
 PHP
 compile_suite() {
@@ -44,7 +46,7 @@ compile_suite example
 sed "s/\\[2,2,1\\]/[2,1,1]/" "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q 'toEqualCanonicalizing at PHP line' "$dest/log"
+grep -q 'toEqualCanonicalizing at PHP line .*duplicate counts' "$dest/log"
 grep -q '3 passed; 1 failed' "$dest/log"
 cat > "$dest/delta.php" <<'PHP'
 <?php
@@ -52,7 +54,7 @@ test('inside tolerance',function () {
     expect(1.05)->toEqualWithDelta(1.0,0.1)->not->toEqualWithDelta(1.0,0.01);
 });
 test('outside tolerance',function () {
-    expect(1.2)->toEqualWithDelta(1.0,0.1);
+    expect(1.2)->toEqualWithDelta(1.0,0.1,'tolerance');
 });
 test('explicit failure cannot be swallowed',function () {
     expect(true)->toBeTrue();
@@ -64,3 +66,23 @@ if "$dest/delta/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualWithDelta at PHP line' "$dest/log"
 grep -q 'explicit failure' "$dest/log"
 grep -q '1 passed; 2 failed' "$dest/log"
+cat > "$dest/keys.php" <<'PHP'
+<?php
+test('nested and literal keys',function () {
+    $data = ['a'=>['b'=>1,'n'=>null],'a.b'=>'2'];
+    expect($data)->toHaveKey('a.b',2)->toHaveKey('a.n',null)
+        ->not->toHaveKey('a.missing',null)->not->toHaveKey('a.b',1);
+    expect((object)['items'=>[42]])->toHaveKey('items.0',42);
+});
+test('absent',function () {
+    expect([])->toHaveKey('missing',null,'missing key');
+});
+test('unequal',function () {
+    expect(['a'=>1])->toHaveKey('a',2,'wrong value');
+});
+PHP
+compile_suite keys
+if "$dest/keys/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '1 passed; 2 failed' "$dest/log"
+grep -q 'missing key' "$dest/log"
+grep -q 'wrong value' "$dest/log"

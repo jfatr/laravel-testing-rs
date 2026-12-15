@@ -1000,6 +1000,18 @@ final class UnitCompiler
         return $pair.'.get(&Int(0))?';
     }
 
+    private function assertionDetail(E\MethodCall $call, string $method, ?E $message): string
+    {
+        $detail = '"'.$method.' at PHP line '.$call->getStartLine();
+        if ($message) {
+            $text = $this->value($message);
+            $local = '_message_'.count($this->lines);
+            $this->lines[] = "let Text($local) = $text else { return Err(\"expected assertion message\".into()); };";
+            $detail .= ' - {}", String::from_utf8_lossy(&'.$local.')';
+        } else $detail .= '"';
+        return $detail;
+    }
+
     private function statement($stmt, $owner = null): void
     {
         if ($stmt instanceof T\Nop) return;
@@ -1315,19 +1327,23 @@ final class UnitCompiler
                 continue;
             }
             if ($method==='toMatch') {
-                [$pattern] = argsOf($call,1);
+                $args = argsOf($call,count($call->args)===2 ? 2 : 1);
+                $pattern = $args[0];
                 $matches = $this->invoke('regexMatches($args[0],$args[1])',[$actual.'.clone()',$this->value($pattern)]);
-                $this->lines[] = 'assert_eq!('.$matches.', Bool('.($negated?'false':'true').'), "toMatch at PHP line '.$call->getStartLine().'");';
+                $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
+                $this->lines[] = 'assert_eq!('.$matches.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $negated = false;
                 $this->recordCheck();
                 continue;
             }
             if ($method==='toBeInstanceOf') {
-                [$type] = argsOf($call,1);
+                $args = argsOf($call,count($call->args)===2 ? 2 : 1);
+                $type = $args[0];
                 must($type instanceof E\ClassConstFetch && $type->class instanceof Name && $type->name instanceof Identifier &&
                     (string)$type->name==='class',$call,'instance type');
                 $result = $this->invoke('($args[0] instanceof '.$this->name($type->class,true).')',[$actual.'.clone()']);
-                $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'));';
+                $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
+                $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $this->recordCheck();
                 $negated = false;
                 continue;
@@ -1339,12 +1355,14 @@ final class UnitCompiler
                     default=>'IsEqualCanonicalizing',
                 };
                 $delta = $method==='toEqualWithDelta';
-                $args = argsOf($call,$delta ? 2 : 1);
+                $arity = $delta ? 2 : 1;
+                $args = argsOf($call,count($call->args)===$arity+1 ? $arity+1 : $arity);
                 $values = [$actual.'.clone()',$this->value($args[0])];
                 if ($delta) $values[] = $this->value($args[1]);
                 $params = $delta ? '$args[1],$args[2]' : '$args[1]';
                 $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\'.$class.'('.$params.'))->evaluate($args[0],"",true)',$values);
-                $this->lines[] = 'assert_eq!('.$same.', Bool('.($negated?'false':'true').'), "'.$method.' at PHP line '.$call->getStartLine().'");';
+                $detail = $this->assertionDetail($call,$method,$args[$arity] ?? null);
+                $this->lines[] = 'assert_eq!('.$same.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $negated = false;
                 $this->recordCheck();
                 continue;
@@ -1354,6 +1372,16 @@ final class UnitCompiler
                 must($choices instanceof E\Array_,$call,'literal choices');
                 $list = $this->value($choices);
                 $this->lines[] = 'assert!('.($negated?'!':'').$list.'.check("toContain",&'.$actual.')?);';
+                $negated = false;
+                $this->recordCheck();
+                continue;
+            }
+            if ($method==='toHaveKey' && count($call->args)>1) {
+                $args = argsOf($call,count($call->args)===3 ? 3 : 2);
+                $values = [$actual.'.clone()',$this->value($args[0]),$this->value($args[1])];
+                $detail = $this->assertionDetail($call,$method,$args[2] ?? null);
+                $match = $this->invoke('keyEquals($args[0],$args[1],$args[2])',$values);
+                $this->lines[] = 'assert_eq!('.$match.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $negated = false;
                 $this->recordCheck();
                 continue;
@@ -1421,13 +1449,7 @@ final class UnitCompiler
             $args = argsOf($call,$arity+(int)$hasMessage);
             $message = $hasMessage ? array_pop($args) : null;
             $expected = $args ? $this->value($args[0]) : 'Null';
-            $detail = '"'.$method.' at PHP line '.$call->getStartLine();
-            if ($message) {
-                $text = $this->value($message);
-                $local = '_message_'.count($this->lines);
-                $this->lines[] = "let Text($local) = $text else { return Err(\"expected assertion message\".into()); };";
-                $detail .= ' - {}", String::from_utf8_lossy(&'.$local.')';
-            } else $detail .= '"';
+            $detail = $this->assertionDetail($call,$method,$message);
             $predicate = $actual.'.check("'.$method.'", &'.$expected.')?';
             if (in_array($method,['toHaveKey','toContain'],true)) {
                 $predicate = $this->membership($actual,$method,$expected);
@@ -1621,7 +1643,7 @@ final class UnitCompiler
         $fn = $this->helpers[(string)$value->name][0] ?? null;
         if (!$fn || !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='string') return false;
         foreach ($value->args as $arg) {
-            if ($arg->byRef || $arg->unpack || !$this->literalValue($arg->value)) return false;
+            if ($arg->byRef || $arg->unpack || !$this->constantValue($arg->value)) return false;
         }
         foreach ($fn->params as $param) {
             if ($param->byRef || $param->variadic || !$param->type instanceof Identifier ||
@@ -1900,6 +1922,7 @@ final class UnitCompiler
                 } else $flat[] = $entry;
             }
             $tree = $this->lowerLaravelImports($flat);
+            if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
             foreach (pestDeclarations($tree,[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {

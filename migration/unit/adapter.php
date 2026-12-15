@@ -198,6 +198,18 @@ function containsValue(mixed $subject, mixed $needle): bool
     return false;
 }
 
+function keyEquals(mixed $subject, string|int $key, mixed $expected): bool
+{
+    $current = keySubject($subject);
+    // A literal dotted key takes precedence over a nested path.
+    $path = array_key_exists($key,$current) ? [$key] : explode('.',(string)$key);
+    foreach ($path as $part) {
+        if (!is_array($current) || !array_key_exists($part,$current)) return false;
+        $current = $current[$part];
+    }
+    return (new \PHPUnit\Framework\Constraint\IsEqual($expected))->evaluate($current,'',true);
+}
+
 function keySubject(mixed $value): array
 {
     return is_object($value) && method_exists($value,'toArray') ? $value->toArray() : (array)$value;

@@ -13,6 +13,19 @@ trait UnitHelpers
     private array $expanding = [];
     private array $fixtureHashes = [];
 
+    private function unwrapGuardedHelper(T $stmt): T
+    {
+        if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
+            $stmt->stmts[0] instanceof T\Function_ && $stmt->cond instanceof E\BooleanNot &&
+            called($stmt->cond->expr,['function_exists']) && count($stmt->cond->expr->args)===1 &&
+            !($stmt->cond->expr->args[0]->unpack ?? true) && !($stmt->cond->expr->args[0]->name ?? null) &&
+            ($stmt->cond->expr->args[0]->value ?? null) instanceof S\String_ &&
+            $stmt->cond->expr->args[0]->value->value===(string)$stmt->stmts[0]->name) {
+            return $stmt->stmts[0];
+        }
+        return $stmt;
+    }
+
     // Resolve only the plugin functions which directly forward to the active
     // test case. Apply the aliases to this file before shared helpers enter scope.
     private function lowerLaravelImports(array $tree): array
@@ -109,13 +122,7 @@ trait UnitHelpers
                         if ($this->literalValue($constant->value)) $this->fixtureConstants[$name] = $constant->value;
                     }
                 }
-                if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
-                    $stmt->stmts[0] instanceof T\Function_ && $stmt->cond instanceof E\BooleanNot &&
-                    called($stmt->cond->expr,['function_exists']) && count($stmt->cond->expr->args)===1 &&
-                    ($stmt->cond->expr->args[0]->value ?? null) instanceof S\String_ &&
-                    $stmt->cond->expr->args[0]->value->value===(string)$stmt->stmts[0]->name) {
-                    $stmt = $stmt->stmts[0];
-                }
+                $stmt = $this->unwrapGuardedHelper($stmt);
                 if (!$stmt instanceof T\Function_) continue;
                 $name = (string)$stmt->name;
                 if (isset($this->fixtures[$name])) throw new DomainException("Duplicate helper $name");

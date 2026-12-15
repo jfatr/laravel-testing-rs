@@ -472,6 +472,13 @@ counts an inclusive comparison once. PHPUnit can report two constraints
 for the same comparison (equality or strict ordering). None of these
 requires a Pest runner.
 
+Value-aware toHaveKey checks distinguish absent keys from null values.
+A literal dotted key wins over a nested path. The value comparison uses
+PHPUnit equality. Comparison, regex and instance checks retain optional
+diagnostic messages. File-level helpers in the global namespace can use
+a matching function_exists guard around a single declaration. Named data
+rows can supply constant expressions to supported string builders.
+
 Laravel filesystem adapters handle existence, contents, count and
 directory assertions. The fake checks include batch predicates and
 mail and queue totals. Rust compares computed HTTP status expressions

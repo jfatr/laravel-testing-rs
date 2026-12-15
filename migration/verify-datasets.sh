@@ -83,3 +83,21 @@ status=0
 php migration/unit.php "$dest/InvalidLoop.php" "$dest/invalid-loop" || status=$?
 test "$status" = 2
 test ! -f "$dest/invalid-loop/tests.rs"
+cat > "$dest/Guarded.php" <<'PHP'
+<?php
+const SAMPLE_PREFIX = 'item';
+if (!function_exists('makeLabel')) {
+    function makeLabel(string $prefix): string { return $prefix.'-42'; }
+}
+test('constant argument',function(string $label) {
+    expect($label)->toBe('item-42');
+})->with(['sample'=>[makeLabel(SAMPLE_PREFIX)]]);
+PHP
+php migration/unit.php "$dest/Guarded.php" "$dest/guarded"
+rustc --edition 2021 --test -D warnings "$dest/guarded/tests.rs" -o "$dest/guarded/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/guarded/run"
+sed "s/function_exists('makeLabel')/function_exists('different')/" "$dest/Guarded.php" > "$dest/Mismatch.php"
+status=0
+php migration/unit.php "$dest/Mismatch.php" "$dest/mismatch" || status=$?
+test "$status" = 2
+test ! -f "$dest/mismatch/tests.rs"
