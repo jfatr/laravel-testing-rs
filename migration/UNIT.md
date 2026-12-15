@@ -42,6 +42,11 @@ properties and scalar operations. Simple local and shared helper bodies
 are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
 
+Literal file constants can contain nested arrays. PHP normalizes dynamic
+array keys and handles spread, overwrite and append operations. Writes
+require an existing local array and support one level of indexing.
+The compiler rejects later reads of arrays modified conditionally.
+
 The compiler supports lazy boolean expressions, ternaries, match with
 a default arm, and if branches without conditional assertions. Values
 assigned inside branches cannot be read after the branch. Array spreads

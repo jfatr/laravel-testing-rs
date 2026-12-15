@@ -16,7 +16,7 @@ final class UnitCompiler
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
-        'array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
+        'parse_url','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
     private array $constants = [];
     private array $required = [];
@@ -229,7 +229,8 @@ final class UnitCompiler
             return $base.'.get(&'.$this->key($x->dim).')?';
         }
         if ($x instanceof E\Array_) {
-            if (array_filter($x->items,static fn($item)=>$item?->unpack)) {
+            if (array_filter($x->items,fn($item)=>$item?->unpack ||
+                ($item?->key && !$this->simpleKey($item->key)))) {
                 $values = $parts = [];
                 foreach ($x->items as $item) {
                     must($item && !$item->byRef,$x,'reference in array');
@@ -291,11 +292,30 @@ final class UnitCompiler
         throw new DomainException('unsupported value '.$x->getType());
     }
 
+    private function simpleKey($x): bool
+    {
+        return ($x instanceof S\Int_ && $x->value >= 0 && $x->value < PHP_INT_MAX) ||
+            ($x instanceof S\String_ && !is_numeric($x->value));
+    }
+
     private function key($x): string
     {
-        must(($x instanceof S\Int_ && $x->value >= 0 && $x->value < PHP_INT_MAX) ||
-            ($x instanceof S\String_ && !is_numeric($x->value)),$x,'complex array index');
-        return $this->value($x);
+        $key = $this->value($x);
+        // Let PHP apply its array key conversions, including numeric strings.
+        return $this->simpleKey($x) ? $key : $this->invoke('array_key_first([$args[0] => true])',[$key]);
+    }
+
+    private function literalValue($x): bool
+    {
+        if ($x instanceof S\String_ || $x instanceof S\Int_ || $x instanceof S\Float_) return true;
+        if ($x instanceof E\UnaryMinus) return $x->expr instanceof S\Int_ || $x->expr instanceof S\Float_;
+        if ($x instanceof E\ConstFetch) return in_array(strtolower((string)$x->name),['true','false','null'],true);
+        if (!$x instanceof E\Array_) return false;
+        foreach ($x->items as $item) {
+            if (!$item || $item->byRef || $item->unpack || ($item->key && !$this->literalValue($item->key))
+                || !$this->literalValue($item->value)) return false;
+        }
+        return true;
     }
 
     private function statement($stmt): void
@@ -316,6 +336,15 @@ final class UnitCompiler
             $var = '_local_'.count($this->lines);
             $this->variables[$x->var->name] = $var;
             $this->lines[] = "let $var = $rhs;";
+            return;
+        }
+        if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->var instanceof E\Variable) {
+            $array = $x->var->var;
+            $values = [$this->value($array)];
+            if ($x->var->dim) $values[] = $this->value($x->var->dim);
+            $values[] = $this->value($x->expr);
+            $binding = $x->var->dim ? 'arraySet($args[0],$args[1],$args[2])' : 'arrayAppend($args[0],$args[1])';
+            $this->variables[$array->name] = $this->invoke($binding,$values);
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
@@ -522,8 +551,7 @@ final class UnitCompiler
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {
                         $name = (string)$constant->name;
-                        must(!isset($this->constants[$name]) && ($constant->value instanceof S\String_ ||
-                            $constant->value instanceof S\Int_ || $constant->value instanceof S\Float_),$stmt,'complex constant');
+                        must(!isset($this->constants[$name]) && $this->literalValue($constant->value),$stmt,'complex constant');
                         $this->constants[$name] = $constant->value;
                     }
                     continue;

@@ -58,7 +58,9 @@ trait UnitControl
         // Do not guess which value survives a branch or count conditional checks as unconditional.
         $finder = new PhpParser\NodeFinder;
         foreach ($finder->findInstanceOf([$stmt],E\Assign::class) as $assign) {
-            if ($assign->var instanceof E\Variable && is_string($assign->var->name)) unset($this->variables[$assign->var->name]);
+            $target = $assign->var;
+            if ($target instanceof E\ArrayDimFetch) $target = $target->var;
+            if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
         }
         must($this->checks===$checks,$stmt,'conditional assertions');
     }
@@ -92,10 +94,7 @@ trait UnitControl
             $default = '';
             if ($param->default) {
                 $node = $param->default;
-                must(($node instanceof E\Array_ && !$node->items) ||
-                    $node instanceof PhpParser\Node\Scalar\String_ || $node instanceof PhpParser\Node\Scalar\Int_ ||
-                    ($node instanceof E\ConstFetch && in_array(strtolower((string)$node->name),['true','false','null'],true)),
-                    $node,'dynamic callback default');
+                must($this->literalValue($node),$node,'dynamic callback default');
                 $default = ' = '.(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node);
             }
             $arg = '$'.$param->var->name;

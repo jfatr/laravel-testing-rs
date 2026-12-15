@@ -10,6 +10,18 @@ final class Registry
     public static mixed $context;
 }
 
+function arraySet(array $array, mixed $key, mixed $value): array
+{
+    $array[$key] = $value;
+    return $array;
+}
+
+function arrayAppend(array $array, mixed $value): array
+{
+    $array[] = $value;
+    return $array;
+}
+
 function context(): object
 {
     if (!is_object(Registry::$context)) throw new \RuntimeException('Bootstrap must return a test context');

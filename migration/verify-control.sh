@@ -15,6 +15,22 @@ PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
 use App\Processor;
+const INITIAL = ['nested'=>[true,null,-1], '02'=>'keep'];
+test('array keys and copies', function () {
+    $values = INITIAL;
+    $original = $values;
+    $key = '2';
+    $values[$key] = 'first';
+    $values[] = 'next';
+    $values['02'] = 'updated';
+    expect($original['02'])->toBe('keep');
+    expect($values[$key])->toBe('first');
+    expect($values)->toBe(['nested'=>[true,null,-1],'02'=>'updated',2=>'first',3=>'next']);
+    expect([$key=>'a',2=>'b','c'])->toBe([2=>'b',3=>'c']);
+    $build = fn(array $options = ['x'=>-2]) => $options['x'];
+    expect($build())->toBe(-2);
+    expect(parse_url('https://example.org/path')['path'])->toBe('/path');
+});
 test('nested callbacks capture by value', function () {
     $base = 2;
     $fn = function (int $value) use ($base): array {
@@ -42,3 +58,15 @@ php migration/unit.php "$dest/example.php" "$dest/out"
 export UNIT_BOOTSTRAP="$dest/service.php"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
+cat > "$dest/conditional.php" <<'PHP'
+<?php
+test('mutation in a branch needs review', function () {
+    $values = ['before'];
+    if (true) { $values[0] = 'after'; }
+    expect($values)->toBe(['before']);
+});
+PHP
+status=0
+php migration/unit.php "$dest/conditional.php" "$dest/review" || status=$?
+test "$status" = 2
+test ! -f "$dest/review/tests.rs"
