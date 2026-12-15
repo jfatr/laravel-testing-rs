@@ -5,6 +5,41 @@ use PhpParser\Node\{Expr as E, Name, Identifier};
 
 trait UnitFakes
 {
+    private function spyCheck(E\StaticCall|E\MethodCall $call, string $target): string
+    {
+        must(count($call->args) >= 1 && count($call->args) <= 2,$call,'spy method required');
+        $result = $this->call('mockTarget($args[0])->'.$call->name,$call,[$target]);
+        $this->recordCheck();
+        return $result;
+    }
+
+    private function notificationCheck(E\StaticCall $call, string $class, string $method, array $args): void
+    {
+        $arity = match ($method) {
+            'assertSentOnDemand','assertSentOnDemandTimes' => [1,2],
+            'assertSentOnDemandOnce','assertCount','assertNothingSentTo' => [1],
+            'assertSentTo','assertNotSentTo','assertSentToTimes' => [2,3],
+            'assertSentTimes','assertSentToOnce' => [2],
+            default => [],
+        };
+        must(in_array(count($args),$arity,true),$call,'notification assertion');
+        $position = $method==='assertSentOnDemand' ? 0 : 1;
+        $subject = $args[$position] ?? null;
+        if ($subject instanceof E\Closure || $subject instanceof E\ArrowFunction) {
+            // Laravel normally infers the notification from the first parameter.
+            // Rust callbacks cross the adapter with an untyped PHP wrapper.
+            $type = $subject->params[0]->type ?? null;
+            must(in_array($method,['assertSentOnDemand','assertSentTo','assertNotSentTo'],true) &&
+                count($args)===$position+1 && $type instanceof Name,$subject,'notification matcher type');
+            $call = clone $call;
+            $name = new E\ClassConstFetch($type,new Identifier('class'));
+            array_splice($call->args,$position,0,[new PhpParser\Node\Arg($name)]);
+        }
+        $target = 'notificationFake('.$class.'::getFacadeRoot())->'.$method;
+        $this->call($target,$call);
+        $this->recordCheck();
+    }
+
     private function fakeCheck(E\StaticCall $call): void
     {
         $class = $this->name($call->class);
@@ -13,6 +48,10 @@ trait UnitFakes
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
+        if ($facade==='Notification' && $method!=='assertNothingSent') {
+            $this->notificationCheck($call,$class,$method,$args);
+            return;
+        }
         $want = null;
         $values = [];
         if ($facade==='Http') {

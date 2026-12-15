@@ -122,6 +122,7 @@ trait UnitControl
         $this->variables = array_intersect_key(...array_values($ends));
         $outputs = [];
         foreach ($this->variables as $name=>$value) {
+            if (isset($this->references[$name]) && $value === $this->references[$name]) continue;
             foreach ($ends as $scope) {
                 if (($saved[$name] ?? null) !== $scope[$name]) {
                     $outputs[$name] = '_join_'.$start.'_'.count($outputs);
@@ -187,7 +188,7 @@ trait UnitControl
         $path = [];
         for ($root=$target;$root instanceof E\ArrayDimFetch;$root=$root->var) array_unshift($path,$root->dim);
         must($root instanceof E\Variable && is_string($root->name),$root,'local array required');
-        $values = [$this->value($root)];
+        $values = [null];
         $slot = '$items';
         foreach ($path as $dim) {
             // Removing integer keys loses PHP's next append index during transport.
@@ -202,23 +203,26 @@ trait UnitControl
             $statement = $slot.' = $args['.count($values).'];';
             $values[] = $this->value($expr);
         } else $statement = 'unset('.$slot.');';
+        // A callback in the index or RHS may have already modified the same array.
+        $values[0] = $this->value($root);
         $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
-        $this->variables[$root->name] = $this->invoke($binding,$values);
+        $this->assignLocal($root->name,$this->invoke($binding,$values));
     }
 
     private function forgetWrites($stmt): void
     {
         $finder = new PhpParser\NodeFinder;
         $nodes = is_array($stmt) ? $stmt : [$stmt];
-        foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof T\Unset_) as $write) {
+        foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp ||
+            $n instanceof E\PreInc || $n instanceof E\PostInc || $n instanceof E\PreDec || $n instanceof E\PostDec || $n instanceof T\Unset_) as $write) {
             $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
             foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
-                if (is_string($var->name)) unset($this->variables[$var->name]);
+                if (is_string($var->name) && !isset($this->references[$var->name])) unset($this->variables[$var->name]);
             }
         }
         foreach ($finder->findInstanceOf($nodes,E\FuncCall::class) as $call) {
             if (called($call,['parse_str']) && ($call->args[1]->value ?? null) instanceof E\Variable &&
-                is_string($call->args[1]->value->name)) unset($this->variables[$call->args[1]->value->name]);
+                is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
             if ($catch->var) unset($this->variables[$catch->var->name]);
@@ -250,7 +254,7 @@ trait UnitControl
             elseif ($property) {
                 $object = $this->value($var->var);
                 $this->invoke('($args[0]->'.$var->name.' = $args[1])',[$object,$local]);
-            } else $this->variables[$var->name] = $local;
+            } else $this->assignLocal($var->name,$local);
         }
     }
 
@@ -265,6 +269,8 @@ trait UnitControl
             ($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable) &&
             ($step instanceof E\PostInc || $step instanceof E\PreInc) &&
             $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
+        must(!isset($this->references[$init->var->name]) &&
+            !($cond->right instanceof E\Variable && isset($this->references[$cond->right->name])),$loop,'shared loop counter or limit');
         $outer = $this->variables;
         $this->forgetWrites($loop);
         $id = count($this->lines);
@@ -305,6 +311,7 @@ trait UnitControl
                 }
                 $this->lines[] = ($i?'else ':'').'if '.implode(' || ',$tests).' {';
                 if ($catch->var) {
+                    must(!isset($this->references[$catch->var->name]),$catch,'shared catch target');
                     $local = '_caught_'.count($this->lines);
                     $this->lines[] = "let $local = error.exception.clone();";
                     $this->variables[$catch->var->name] = $local;
@@ -326,6 +333,12 @@ trait UnitControl
     private function eachArray(T\Foreach_ $loop, $owner): void
     {
         must(!$loop->byRef,$loop,'reference iteration');
+        if ($this->references) {
+            $targets = array_filter([$loop->keyVar,$loop->valueVar]);
+            foreach ((new PhpParser\NodeFinder)->findInstanceOf($targets,E\Variable::class) as $target) {
+                must(is_string($target->name) && !isset($this->references[$target->name]),$target,'shared foreach target');
+            }
+        }
         $value = $this->value($loop->expr);
         $outer = $this->variables;
         $this->forgetWrites($loop);
@@ -402,24 +415,34 @@ trait UnitControl
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
         $outer = $this->variables;
-        $captures = [];
+        $outerRefs = $this->references;
+        $captures = $shared = [];
         if ($callback instanceof E\Closure) {
             foreach ($callback->uses as $use) {
-                must(!$use->byRef && isset($outer[$use->var->name]),$use,'reference or unavailable capture');
-                $captures[$use->var->name] = $outer[$use->var->name];
+                $key = $use->var->name;
+                must(isset($outer[$key]),$use,'unavailable capture');
+                if ($use->byRef) {
+                    must(($outerRefs[$key] ?? null)===$outer[$key],$use,'unbound shared capture');
+                    $shared[$key] = $outer[$key];
+                }
+                $captures[$key] = $outer[$key];
             }
         } else {
             $captures = $outer;
         }
         $parameters = $arguments = [];
-        $this->variables = [];
         $name = '_callback_'.count($this->lines);
         $this->lines[] = "let $name = {";
+        $inner = [];
         foreach ($captures as $var=>$id) {
             $local = '_capture_'.count($this->lines);
-            $this->lines[] = "let $local = $id.clone();";
-            $this->variables[$var] = $local;
+            $value = isset($shared[$var]) ? $id.'.clone()' : $this->localValue($var);
+            $this->lines[] = "let $local = $value;";
+            $inner[$var] = $local;
+            if (isset($shared[$var])) $shared[$var] = $local;
         }
+        $this->variables = $inner;
+        $this->references = $shared;
         $this->lines[] = 'let _checks = _checks.clone();';
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
@@ -445,6 +468,7 @@ trait UnitControl
         }
         if ($callback instanceof E\Closure) {
             $stmts = $this->functionBody($callback->stmts);
+            $this->prepareReferences($stmts,$shared);
             $last = end($stmts);
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
             foreach ($stmts as $stmt) $this->statement($stmt,$callback);
@@ -454,6 +478,7 @@ trait UnitControl
         $value = $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
+        $this->references = $outerRefs;
         // A PHP signature preserves named arguments and fills omitted defaults.
         $target = '$args[0]';
         if (in_array('$args',$arguments,true)) {

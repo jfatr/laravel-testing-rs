@@ -97,10 +97,10 @@ trait UnitHelpers
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;
         }
-        $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict];
+        $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
         $this->expanding[$name] = true;
         try {
-            $this->variables = [];
+            $this->references = $this->variables = [];
             if ($imports !== null) {
                 $this->imports = $imports;
                 $this->namespaced = false;
@@ -117,6 +117,7 @@ trait UnitHelpers
             }
             $this->strict = $strict;
             $stmts = $this->functionBody($fn->stmts);
+            $this->prepareReferences($stmts);
             $last = array_pop($stmts);
             if (!$last instanceof T\Return_) {
                 if ($last) $stmts[] = $last;
@@ -136,7 +137,7 @@ trait UnitHelpers
             return $this->checkedType($fn->returnType,$last?->expr ? $this->value($last->expr) : 'Null');
         } finally {
             unset($this->expanding[$name]);
-            [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict] = $saved;
+            [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references] = $saved;
         }
     }
 }

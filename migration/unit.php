@@ -12,9 +12,11 @@ require_once __DIR__.'/unit/fakes.php';
 
 require_once __DIR__.'/unit/objects.php';
 
+require_once __DIR__.'/unit/references.php';
+
 final class UnitCompiler
 {
-    use UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = ['STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
@@ -297,6 +299,9 @@ final class UnitCompiler
                 [$resource] = argsOf($x,1);
                 return $this->invoke('jsonApiType($args[0],$args[1])',[$this->value($x->var),$this->value($resource)]);
             }
+            if ($x instanceof E\MethodCall && in_array($member,['shouldHaveReceived','shouldNotHaveReceived'],true)) {
+                return $this->spyCheck($x,$this->value($x->var));
+            }
             if ($x instanceof E\MethodCall && in_array($member,['shouldReceive','shouldNotReceive','expects','shouldIgnoreMissing','shouldAllowMockingProtectedMethods'],true)) {
                 return $this->call('mockTarget($args[0])->'.$member,$x,[$this->value($x->var)]);
             }
@@ -319,7 +324,7 @@ final class UnitCompiler
             foreach (argsOf($x,count($x->args)) as $arg) {
                 $name = lit($arg);
                 must(isset($this->variables[$name]),$arg,'unknown compact variable');
-                $entries[$name] = '(text('.quoteRs($name).'),'.$this->variables[$name].'.clone())';
+                $entries[$name] = '(text('.quoteRs($name).'),'.$this->localValue($name).')';
             }
             return 'Array(vec!['.implode(',',$entries).'])';
         }
@@ -341,10 +346,16 @@ final class UnitCompiler
                 count($callback->params)===1,$x,'unsupported array_map callback');
             $param = $callback->params[0];
             must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'callback parameter');
+            // PHP creates the arrow function before evaluating the input array.
+            $snapshots = [];
+            foreach ($this->references as $name=>$slot) {
+                if (($this->variables[$name] ?? null)===$slot) $snapshots[$name] = $this->localValue($name);
+            }
             $source = $this->value($array);
             $temp = '_mapped_'.count($this->lines);
             $this->lines[] = "let $temp = $source.map_values(|{$temp}_element| -> Result<Value> {";
             $saved = $this->variables;
+            $this->variables = $snapshots + $saved;
             $value = $this->checkedType($param->type,$temp.'_element');
             $this->variables[$param->var->name] = $value;
             $mapped = $this->checkedType($callback->returnType,$this->value($callback->expr));
@@ -385,21 +396,28 @@ final class UnitCompiler
         }
         if ($x instanceof E\BinaryOp) {
             $symbol = $x->getOperatorSigil();
+            // A plain shared variable is fetched when PHP executes the binary operation.
+            // Calls on the right can change that local before the operation runs.
+            if ($x->left instanceof E\Variable && is_string($x->left->name) && isset($this->references[$x->left->name])) {
+                $rhs = $this->value($x->right);
+                $lhs = $this->value($x->left);
+            } else {
+                $lhs = $this->value($x->left);
+                $rhs = $this->value($x->right);
+            }
             if (in_array($symbol,['*','/','%','**','>','>=','<','<=','==','!=','<=>','|','&','^'],true)) {
-                return $this->invoke('($args[0] '.$symbol.' $args[1])',[$this->value($x->left),$this->value($x->right)]);
+                return $this->invoke('($args[0] '.$symbol.' $args[1])',[$lhs,$rhs]);
             }
             $operation = match ($x->getType()) {
                 'Expr_BinaryOp_Concat'=>'concat','Expr_BinaryOp_Plus'=>'plus','Expr_BinaryOp_Minus'=>'minus',
                 'Expr_BinaryOp_Identical'=>'same','Expr_BinaryOp_NotIdentical'=>'different',default=>null,
             };
             must($operation !== null,$x,'unsupported binary operation');
-            $lhs = $this->value($x->left);
-            $rhs = $this->value($x->right);
             return $lhs.'.binary("'.$operation.'", '.$rhs.')?';
         }
         if ($x instanceof E\Variable && is_string($x->name)) {
             must(isset($this->variables[$x->name]),$x,'unknown variable');
-            return $this->variables[$x->name].'.clone()';
+            return $this->localValue($x->name);
         }
         if ($x instanceof E\ArrayDimFetch && $x->dim) {
             $base = $this->value($x->var);
@@ -446,6 +464,10 @@ final class UnitCompiler
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;
+            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+                in_array((string)$x->name,['shouldHaveReceived','shouldNotHaveReceived'],true)) {
+                return $this->spyCheck($x,$this->invoke($class.'::getFacadeRoot()',[]));
+            }
             if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
                 in_array((string)$x->name,['shouldReceive','shouldNotReceive','expects'],true)) {
                 return $this->call($symbol,$x);
@@ -530,8 +552,10 @@ final class UnitCompiler
         }
         if ($stmt instanceof T\Unset_) {
             foreach ($stmt->vars as $target) {
-                if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
-                elseif ($target instanceof E\ArrayDimFetch) $this->updateArray($target,null);
+                if ($target instanceof E\Variable && is_string($target->name)) {
+                    must(!isset($this->references[$target->name]),$target,'unset shared local');
+                    unset($this->variables[$target->name]);
+                } elseif ($target instanceof E\ArrayDimFetch) $this->updateArray($target,null);
                 else throw new DomainException('unsupported unset target');
             }
             return;
@@ -553,7 +577,7 @@ final class UnitCompiler
         if (called($x,['parse_str'])) {
             [$query,$output] = argsOf($x,2);
             must($output instanceof E\Variable && is_string($output->name),$x,'parse_str target');
-            $this->variables[$output->name] = $this->invoke('queryParams($args[0])',[$this->value($query)]);
+            $this->assignLocal($output->name,$this->invoke('queryParams($args[0])',[$this->value($query)]));
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\List_) {
@@ -563,12 +587,19 @@ final class UnitCompiler
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {
             $rhs = $this->value($x->expr);
             $var = '_local_'.count($this->lines);
-            $this->variables[$x->var->name] = $var;
             $this->lines[] = "let $var = $rhs;";
+            $this->assignLocal($x->var->name,$var);
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch) {
             $this->updateArray($x->var,$x->expr);
+            return;
+        }
+        if (($x instanceof E\PostInc || $x instanceof E\PreInc || $x instanceof E\PostDec || $x instanceof E\PreDec) &&
+            $x->var instanceof E\Variable && is_string($x->var->name)) {
+            $op = $x instanceof E\PostInc || $x instanceof E\PreInc ? '++' : '--';
+            $value = $this->value($x->var);
+            $this->assignLocal($x->var->name,$this->invoke('('.$op.'$args[0])',[$value]));
             return;
         }
         if ($x instanceof E\AssignOp && $x->var instanceof E\Variable && is_string($x->var->name)) {
@@ -583,7 +614,7 @@ final class UnitCompiler
             $rhs = $this->value(new $op($x->var,$x->expr));
             $local = '_local_'.count($this->lines);
             $this->lines[] = "let $local = $rhs;";
-            $this->variables[$x->var->name] = $local;
+            $this->assignLocal($x->var->name,$local);
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
@@ -655,14 +686,22 @@ final class UnitCompiler
                 $this->lines[] = 'check_exception((|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
                     $saved = $this->variables;
+                    $savedRefs = $this->references;
+                    $shared = [];
                     $this->variables = [];
                     foreach ($subject->uses as $use) {
                         $var = $use->var->name;
-                        must(!$use->byRef && isset($saved[$var]),$use,'exception capture');
+                        must(isset($saved[$var]),$use,'exception capture');
                         $this->variables[$var] = $saved[$var];
+                        if ($use->byRef) {
+                            must(($savedRefs[$var] ?? null)===$saved[$var],$use,'unbound exception capture');
+                            $shared[$var] = $saved[$var];
+                        } elseif (isset($savedRefs[$var])) $this->variables[$var] = $this->localValue($var);
                     }
+                    $this->prepareReferences($subject->stmts,$shared);
                     foreach ($subject->stmts as $stmt) $this->statement($stmt);
                     $this->variables = $saved;
+                    $this->references = $savedRefs;
                 } else $this->value($subject->expr);
                 $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
                 $this->recordCheck(count($args));
@@ -845,7 +884,7 @@ final class UnitCompiler
         foreach (array_reverse($parents) as $p) $label = "`$p` → ".$label;
         must($body instanceof E\Closure && count($body->params) === count($params) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
-        $this->variables = $this->lines = [];
+        $this->references = $this->variables = $this->lines = [];
         $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
         foreach ($this->required as $class) {
@@ -853,9 +892,11 @@ final class UnitCompiler
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
         foreach ($hooks as $hook) {
+            $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
             $this->variables = [];
         }
+        $this->references = [];
         $setupChecks = $this->checks;
         $this->lines[] = 'let _setup_checks = _checks.get();';
         if ($dataset !== null) $label .= ' with data set "'.$dataset.'"';
@@ -886,12 +927,14 @@ final class UnitCompiler
             must(!$use->byRef && isset($locals[$use->var->name]),$use,'unknown or reference capture');
             $this->statement($locals[$use->var->name]);
         }
+        $this->prepareReferences($body->stmts);
         foreach ($body->stmts as $stmt) $this->statement($stmt);
         must($this->checks > $setupChecks,$x,'no assertions');
         $this->lines[] = 'if _checks.get() == _setup_checks { return Err("test body executed no checks".into()); }';
         if ($cleanup) {
             $main = $this->lines;
             $this->lines = $this->variables = [];
+            $this->prepareReferences($cleanup[0]);
             foreach ($cleanup[0] as $stmt) $this->statement($stmt);
             $this->lines = [
                 'let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {',

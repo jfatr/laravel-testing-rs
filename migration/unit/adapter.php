@@ -55,6 +55,11 @@ function requireContext(string $type): void
     throw new \RuntimeException("Missing test context requirement: $type");
 }
 
+function notificationFake(\Illuminate\Support\Testing\Fakes\NotificationFake $fake): \Illuminate\Support\Testing\Fakes\NotificationFake
+{
+    return $fake;
+}
+
 function mockTarget(\Mockery\MockInterface $mock): \Mockery\MockInterface
 {
     return $mock;

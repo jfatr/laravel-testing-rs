@@ -1,0 +1,61 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Stmt as T};
+
+trait UnitReferences
+{
+    /** Shared Rust cells in the current PHP function, indexed by local variable name. */
+    private array $references = [];
+
+    // Scan only this lexical scope. A nested closure owns its own locals.
+    private function referenceNames($node): iterable
+    {
+        if (is_array($node)) {
+            foreach ($node as $child) yield from $this->referenceNames($child);
+        } elseif ($node instanceof E\Closure) {
+            foreach ($node->uses as $use) {
+                if ($use->byRef) yield $use->var->name;
+            }
+        } elseif ($node instanceof PhpParser\Node && !$node instanceof PhpParser\Node\FunctionLike && !$node instanceof T\Class_) {
+            foreach ($node->getSubNodeNames() as $key) yield from $this->referenceNames($node->$key);
+        }
+    }
+
+    private function prepareReferences(array $body, array $inherited = []): void
+    {
+        $this->references = $inherited;
+        foreach ($this->referenceNames($body) as $name) {
+            if (isset($this->references[$name])) continue;
+            $slot = '_shared_'.count($this->lines);
+            $initial = 'Null';
+            if (isset($this->variables[$name])) {
+                $initial = $this->variables[$name].'.clone()';
+                $this->variables[$name] = $slot;
+            }
+            // Allocation alone must not make an uninitialized local available.
+            $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+            $this->references[$name] = $slot;
+        }
+    }
+
+    private function assignLocal(string $name, string $value): void
+    {
+        if (isset($this->references[$name])) {
+            $slot = $this->references[$name];
+            $this->lines[] = "$slot.replace($value);";
+            $value = $slot;
+        }
+        $this->variables[$name] = $value;
+    }
+
+    private function localValue(string $name): string
+    {
+        $local = $this->variables[$name];
+        if (($this->references[$name] ?? null) !== $local) return $local.'.clone()';
+        // End the borrow before the next PHP call can re-enter a callback.
+        $temp = '_snapshot_'.count($this->lines);
+        $this->lines[] = "let $temp = $local.borrow().clone();";
+        return $temp;
+    }
+}

@@ -74,8 +74,10 @@ binding them to parameters. Unknown or repeated names reject the case.
 Mockery doubles require Mockery in the application's Composer autoloader.
 The adapter verifies outstanding expectations at shutdown. A failed
 verification fails the Rust test even if its own assertions passed.
-The manifest counts Rust checks only. Mockery verification does not add
-to this count. Set UNIT_REPORT_MOCKERY=1 to print the separate expectation
+Explicit shouldHaveReceived and shouldNotHaveReceived calls on spies
+and facade spies each count as a check. Mockery verifies chained argument
+and call counts. Verification at shutdown remains separate from the
+manifest. Set UNIT_REPORT_MOCKERY=1 to print the separate expectation
 count on standard error before closing each active container. Run one
 case per process when comparing these counts with Pest so facade mocks
 cannot leak across cases. Context mock helpers need a configured Laravel
@@ -118,15 +120,28 @@ A missing else retains the previous value if one exists. Helpers and
 callbacks support if guards ending in an early return, including inside
 loops and nested conditions. Returns across try or finally boundaries
 require review. A helper returning early leaves its caller running.
+
 Array spreads and callbacks with by-value captures are supported.
 PHP binds named arguments and supported defaults including class
-constants, then calls the Rust callback body. Callbacks can check results and call services
-recursively within the same case. Reference captures and variadic
-parameters require review.
+constants, then calls the Rust callback body. Callbacks can check results
+and call services recursively within the same case.
+
+Callbacks may capture initialized locals by reference. Rust shares the
+same value across the enclosing function and all callbacks that explicitly
+capture that local by reference. By-value captures keep the value from
+closure creation. Supported writes include assignments, array appends
+and standalone increments and decrements. Unsetting a shared local,
+using it as a loop target or counter, and capturing an unavailable local
+require review. Parameters passed by reference and variadic parameters
+also require review.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
 HTTP fake queries. It also checks empty notification and queue records.
+Laravel's NotificationFake verifies recipient, on-demand and count
+assertions. A typed callback can supply the notification class. Each
+successful notification assertion counts once, including when multiple
+recipients are checked.
 Bus checks include synchronous and after-response dispatches. Callback
 filters execute against the same fake as the application. Provide a
 test bootstrap with the necessary facade bindings and isolate external
@@ -177,6 +192,7 @@ failure can prevent cleanup.
     bash migration/verify-values.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-control.sh
     bash migration/verify-dynamic.sh
+    bash migration/verify-references.sh
     bash migration/verify-objects.sh
     bash migration/verify-datasets.sh
     bash migration/verify-responses.sh /absolute/path/to/vendor/autoload.php

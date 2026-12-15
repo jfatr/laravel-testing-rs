@@ -25,3 +25,21 @@ rustc --edition 2021 --test -D warnings "$dest/bad/tests.rs" -o "$dest/bad/run"
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'InvalidCountException' "$dest/log"
 grep -q '1 failed' "$dest/log"
+cat > "$dest/spy.php" <<'PHP'
+<?php
+use Mockery as M;
+test('spy receives the expected arguments', function () {
+    $counter = M::spy();
+    $counter->next(3);
+    $counter->shouldHaveReceived('next')->once()->with(3);
+    $counter->shouldNotHaveReceived('reset');
+});
+PHP
+php migration/unit.php "$dest/spy.php" "$dest/spy"
+rustc --edition 2021 --test -D warnings "$dest/spy/tests.rs" -o "$dest/spy/run"
+"$dest/spy/run"
+sed "s/with(3)/with(8)/" "$dest/spy.php" > "$dest/mismatch.php"
+php migration/unit.php "$dest/mismatch.php" "$dest/mismatch"
+rustc --edition 2021 --test -D warnings "$dest/mismatch/tests.rs" -o "$dest/mismatch/run"
+if "$dest/mismatch/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '1 failed' "$dest/log"

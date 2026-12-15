@@ -57,3 +57,46 @@ for n in 0 2; do
     if (set -e; run_case "bad$n") > "$dest/log" 2>&1; then exit 1; fi
     grep -q 'assertSentCount at PHP line' "$dest/log"
 done
+cat >> "$dest/boot.php" <<'PHP'
+final class Recipient {
+    public function getKey(): int { return 12; }
+}
+final class Notice extends \Illuminate\Notifications\Notification {
+    public function via($recipient): array { return ['mail']; }
+}
+\Illuminate\Support\Facades\Log::swap(\Mockery::spy());
+PHP
+cat > "$dest/notices.php" <<'PHP'
+<?php
+use App\{Recipient, Notice};
+use Illuminate\Notifications\AnonymousNotifiable;
+use Illuminate\Support\Facades\{Notification, Log};
+test('recipients and filters',function () {
+    $recipient = new Recipient;
+    Notification::send($recipient,new Notice);
+    Notification::assertSentTo($recipient,Notice::class);
+    Notification::assertSentToOnce($recipient,Notice::class);
+    Notification::assertNotSentTo($recipient,Notice::class,fn($notice,$channels)=>in_array('sms',$channels));
+    Notification::assertSentTo($recipient,fn(Notice $notice,$channels)=>in_array('mail',$channels));
+    Notification::assertCount(1);
+});
+test('on-demand callback shares local state',function () {
+    Notification::send(new AnonymousNotifiable,new Notice);
+    $found = [];
+    Notification::assertSentOnDemand(function (Notice $notice,$channels) use (&$found) {
+        $found = $channels;
+        return true;
+    });
+    expect($found)->toBe(['mail']);
+    Notification::assertSentOnDemandTimes(Notice::class,1);
+});
+test('facade spy',function () {
+    Log::info('saved');
+    Log::shouldHaveReceived('info')->once()->with('saved');
+    Log::shouldNotHaveReceived('error');
+});
+PHP
+run_case notices
+sed -e 's/assertCount(1)/assertCount(2)/' -e 's/Notice::class,1/Notice::class,2/' -e "s/with('saved')/with('other')/" "$dest/notices.php" > "$dest/wrong.php"
+if (set -e; run_case wrong) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/log"
