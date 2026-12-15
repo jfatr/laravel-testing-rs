@@ -131,7 +131,14 @@ final class UnitCompiler
         foreach ($x->args as $arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'unsupported parameter');
             $parts[] = ($arg->name ? $arg->name.': ' : ($arg->unpack ? '...' : '')).'$args['.count($values).']';
-            $values[] = $this->value($arg->value);
+            $expr = $arg->value;
+            if ($expr instanceof E\Assign && $expr->var instanceof E\Variable && is_string($expr->var->name)) {
+                // Capture the value at this argument position, before evaluating later arguments.
+                $this->statement(new T\Expression($expr));
+                $values[] = $this->localValue($expr->var->name);
+            } else {
+                $values[] = $this->value($expr);
+            }
         }
         return $this->invoke($target.'('.implode(', ',$parts).')',$values);
     }
@@ -292,6 +299,26 @@ final class UnitCompiler
         return $response;
     }
 
+    private function membership(string $actual, string $method, string $expected): string
+    {
+        $native = $actual.'.check("'.$method.'", &'.$expected.')?';
+        if (!$this->calls) return $native;
+        $id = count($this->lines);
+        $needle = "_needle_$id";
+        $this->lines[] = "let $needle = $expected;";
+        if ($method==='toContain') {
+            $this->lines[] = 'let _matched = if matches!('.$actual.', Object(_)) || (matches!('.$actual.', Text(_)) && !matches!('.$needle.', Text(_))) {';
+            $found = $this->invoke('containsValue($args[0],$args[1])',[$actual.'.clone()',$needle]);
+            $this->lines[] = $found.' == Bool(true)';
+        } else {
+            $this->lines[] = 'let _matched = if !matches!('.$actual.', Array(_)) {';
+            $array = $this->invoke('keySubject($args[0])',[$actual.'.clone()']);
+            $this->lines[] = $array.'.check("toHaveKey", &'.$needle.')?';
+        }
+        $this->lines[] = '} else { '.$actual.'.check("'.$method.'", &'.$needle.')? };';
+        return '_matched';
+    }
+
     private function value($x): string
     {
         if ($x instanceof E\Isset_ && count($x->vars)===1) {
@@ -428,7 +455,10 @@ final class UnitCompiler
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
-            isset($this->helpers[(string)$x->name])) return $this->helper($x,(string)$x->name);
+            isset($this->helpers[(string)$x->name])) {
+            $name = (string)$x->name;
+            return $x->isFirstClassCallable() ? $this->helperClosure($x,$name) : $this->helper($x,$name);
+        }
         if (called($x,['compact'])) {
             $entries = [];
             foreach (argsOf($x,count($x->args)) as $arg) {
@@ -562,6 +592,10 @@ final class UnitCompiler
             } else {
                 $lhs = $this->value($x->left);
                 $rhs = $this->value($x->right);
+            }
+            if ($this->calls && in_array($symbol,['+','-','.'],true)) {
+                // Preserve PHP numeric strings, array union and Stringable conversions.
+                return $this->invoke('($args[0] '.$symbol.' $args[1])',[$lhs,$rhs]);
             }
             if (in_array($symbol,['*','/','%','**','>','>=','<','<=','==','!=','<=>','|','&','^'],true)) {
                 return $this->invoke('($args[0] '.$symbol.' $args[1])',[$lhs,$rhs]);
@@ -991,6 +1025,11 @@ final class UnitCompiler
                 $actual = $root = 'actual_'.$this->subjects++;
                 $this->lines[] = "let $actual = $expr;";
             }
+            if (isset($this->extensions[$method])) {
+                $this->extension($call,$actual,$negated);
+                $negated = false;
+                continue;
+            }
             if ($method==='toMatch') {
                 [$pattern] = argsOf($call,1);
                 $matches = $this->invoke('regexMatches($args[0],$args[1])',[$actual.'.clone()',$this->value($pattern)]);
@@ -1041,7 +1080,8 @@ final class UnitCompiler
                 foreach ($keys->items as $item) {
                     must($item && !$item->byRef && !$item->unpack && !$item->key && $this->simpleKey($item->value),$call,'simple keys');
                     $key = $this->key($item->value);
-                    $this->lines[] = 'assert!('.($negated?'!':'').$actual.'.check("toHaveKey",&'.$key.')?);';
+                    $predicate = $this->membership($actual,'toHaveKey',$key);
+                    $this->lines[] = 'assert!('.($negated?'!':'').$predicate.');';
                     $this->recordCheck();
                 }
                 $negated = false;
@@ -1078,7 +1118,8 @@ final class UnitCompiler
                     $values[] = $local;
                 }
                 foreach ($values as $needle) {
-                    $this->lines[] = 'assert!('.$actual.'.check("toContain",&'.$needle.')?);';
+                    $predicate = $this->membership($actual,'toContain',$needle);
+                    $this->lines[] = 'assert!('.$predicate.');';
                     $this->recordCheck();
                 }
                 continue;
@@ -1096,6 +1137,18 @@ final class UnitCompiler
                 $detail .= ' - {}", String::from_utf8_lossy(&'.$local.')';
             } else $detail .= '"';
             $predicate = $actual.'.check("'.$method.'", &'.$expected.')?';
+            if (in_array($method,['toHaveKey','toContain'],true)) {
+                $predicate = $this->membership($actual,$method,$expected);
+            }
+            if ($this->calls && in_array($method,['toBeGreaterThan','toBeGreaterThanOrEqual','toBeLessThan','toBeLessThanOrEqual'],true)) {
+                // Compare native PHP strings and dates in their own domain, without a float round-trip.
+                $operator = match ($method) {
+                    'toBeGreaterThan'=>'>','toBeLessThan'=>'<',
+                    'toBeGreaterThanOrEqual'=>'>=','toBeLessThanOrEqual'=>'<=',
+                };
+                $comparison = $this->invoke('(static fn($a,int|float|string|\\DateTimeInterface $b) => $a '.$operator.' $b)($args[0],$args[1])',[$actual.'.clone()',$expected]);
+                $predicate = '('.$comparison.' == Bool(true))';
+            }
             if ($this->calls && in_array($method,['toHaveCount','toBeEmpty'],true)) {
                 // Keep the original object for subsequent assertions in the chain.
                 $this->lines[] = 'let _matched = if matches!('.$actual.', Object(_)) {';

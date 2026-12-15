@@ -400,9 +400,15 @@ impl Application {
             match self.dispatch(request) {
                 Ok(value) => value.encode(&mut answer),
                 Err(error) => {
-                    // Drain no more commands on a broken callback channel.
-                    self.input.take();
-                    return Err(error);
+                    // PHP callers must be able to catch a nested service exception.
+                    // Only transport genuine PHP exceptions, never assertion failures.
+                    if let Some(service) = error.downcast_ref::<ServiceException>() {
+                        answer = String::from("! ");
+                        service.exception.encode(&mut answer);
+                    } else {
+                        self.input.take();
+                        return Err(error);
+                    }
                 }
             }
             writeln!(

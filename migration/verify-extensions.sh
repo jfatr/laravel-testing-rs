@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+cat > "$dest/helper.php" <<'PHP'
+<?php
+throw new RuntimeException('helpers must never execute');
+const DEFAULT_SIZE = 3;
+function triple(int $amount): int { return $amount * DEFAULT_SIZE; }
+function applyValue(Closure $f, int $n): int { return $f($n); }
+expect()->extend('toIncludeCode',function (string $code): object {
+    $codes = array_column($this->value,'code');
+    expect($codes)->toContain($code);
+    return $this;
+});
+expect()->extend('toExcludeCode',function (string $code): object {
+    expect(array_column($this->value,'code'))->not->toContain($code);
+    return $this;
+});
+PHP
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+require getenv('UNIT_TEST_CONTEXT');
+class Values {
+    public function magic() { return 7; }
+    public static function readContext() { return test()->magic(); }
+    public static function invoke($fn) { return $fn(); }
+    public static function bind($fn) { return $fn->call(new self()); }
+    public static function reject() { throw new \DomainException('bad input'); }
+    public static function recover($fn) {
+        try { $fn(); } catch (\DomainException $e) { return $e->getMessage(); }
+        return 'did not throw';
+    }
+    public static function codes() { return [['code'=>'x']]; }
+    public static function identity($value) { return $value; }
+    public function __toString() { return 'item'; }
+    public function toArray() { return ['meta'=>['code'=>null]]; }
+}
+return new Values();
+PHP
+export UNIT_TEST_CONTEXT="$PWD/migration/unit/test-context.php"
+export UNIT_BOOTSTRAP="$dest/context.php"
+cat > "$dest/input.php" <<'PHP'
+<?php
+use App\Values;
+test('extensions retain original subject',function () {
+    expect(Values::codes())->toIncludeCode('x')->not->toIncludeCode('y')->toExcludeCode('y')->toHaveCount(1);
+    expect(Values::codes())->not->toExcludeCode('x');
+});
+test('keeps strict identity and keys',function () {
+    $item = new Values();
+    $values = new ArrayObject([$item,3,'four']);
+    expect($values)->toContain($item,3)->not->toContain('3')->not->toContain(new Values());
+    expect($item)->toHaveKey('meta.code')->toHaveKeys(['meta'])->not->toHaveKey('optional');
+    expect('item:3')->toContain($item,3);
+});
+test('numeric strings and object conversions',function () {
+    $price = Values::identity($raw = '12.5');
+    expect($raw)->toBe('12.5');
+    expect($price)->toBeGreaterThan('9')->toBeLessThan(13)->not->toBeLessThan('9');
+    expect($price+2)->toBe(14.5);
+    expect($price-2)->toBe(10.5);
+    expect('a'.new Values())->toBe('aitem');
+    expect(Values::identity('9007199254740993'))->toBeGreaterThan('9007199254740992');
+});
+test('passes named function as a callback',function () {
+    expect(Values::readContext())->toBe(7);
+    expect(Values::bind(fn() => 5))->toBe(5);
+    expect(Values::recover(fn() => Values::reject()))->toBe('bad input');
+    expect(fn() => Values::invoke(fn() => Values::reject()))->toThrow(DomainException::class, 'bad input');
+    expect(applyValue(triple(...),4))->toBe(12);
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1" "$dest/helper.php"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite input
+"$dest/input/run"
+sed -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
+compile_suite mutant
+if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 4 failed' "$dest/errors"

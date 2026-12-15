@@ -75,6 +75,12 @@ setup and teardown for framework and tenant resources. Protected test
 methods, application-specific helpers, implicit setup, custom assertions,
 reference parameters and object destruction timing require review.
 
+If application support code calls `test()->method()`, an isolated runner
+bootstrap may load `require_once '/absolute/path/migration/unit/test-context.php';`
+before Composer. This opt-in global function returns the current test object.
+It rejects registration arguments and calls outside a session. Do not mix it
+with a test framework or load it in production. It does not run Pest hooks.
+
 ## Reuse a booted Laravel Octane application
 
 Regenerate and recompile the service suites before using this opt-in runner.
@@ -160,6 +166,19 @@ for other libtest flags. Omit --reuse for per-case fork isolation. With
 --reuse, only successful tasks return their open pipes to the pool.
 
 ## Translation scope
+
+Helper inputs can declare literal constants and named functions. Fixed-arity
+functions with required positional parameters can also be passed as first-class
+callables. The compiler reads simple `expect()->extend(...)` definitions from
+the helper AST without running the helper file. Supported bodies project
+`$this->value` through optional local assignments, perform one expectation
+and return `$this`. Negation applies to that check. The original subject
+remains available to subsequent assertions.
+
+In service cases PHP handles comparisons of numeric strings and dates, object
+conversion for string operations, strict iterable membership and conversion
+of array-like objects for key checks. A service exception raised in a Rust
+callback can be caught by the invoking PHP code.
 
 Supported syntax includes simple beforeEach hooks, a single afterEach,
 nested describe groups, literal datasets, array captures by value,

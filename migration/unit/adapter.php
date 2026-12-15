@@ -12,6 +12,24 @@ final class Registry
     public static mixed $output = STDOUT;
 }
 
+function containsValue(mixed $subject, mixed $needle): bool
+{
+    if (is_string($subject)) return str_contains($subject,(string)$needle);
+    if ($subject instanceof \SplObjectStorage) {
+        return is_object($needle) && $subject->offsetExists($needle);
+    }
+    if (!is_iterable($subject)) throw new \Error('Expected iterable for toContain');
+    foreach ($subject as $value) {
+        if ($value === $needle) return true;
+    }
+    return false;
+}
+
+function keySubject(mixed $value): array
+{
+    return is_object($value) && method_exists($value,'toArray') ? $value->toArray() : (array)$value;
+}
+
 function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?string $connection): \Illuminate\Database\Query\Builder
 {
     if (is_string($table) && is_subclass_of($table,\Illuminate\Database\Eloquent\Model::class)) $table = new $table();
@@ -286,6 +304,13 @@ function callback(int $id): \Closure
         foreach ($arguments as $argument) $request .= encode($argument);
         reply($request);
         while (($line = fgets(Registry::$input)) !== false) {
+            if (str_starts_with($line,'! ')) {
+                $words = explode(' ',trim($line));
+                $i = 1;
+                $exception = token($words,$i);
+                if (!$exception instanceof \Exception || $i !== count($words)) throw new \Error('Invalid callback exception');
+                throw $exception;
+            }
             if (str_starts_with($line,'= ')) {
                 $words = explode(' ',trim($line));
                 $i = 1;

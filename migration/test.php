@@ -101,6 +101,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     foreach ([
         ['verify-control.sh'],
         ['verify-datasets.sh'],
+        ['verify-extensions.sh'],
         ['verify-parity.sh'],
         ['verify-comparisons.sh',$phpunit],
         ['verify-fakes.sh',$laravel,$phpunit],

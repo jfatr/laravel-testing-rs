@@ -7,6 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, NullableType, Scalar
 trait UnitHelpers
 {
     private array $fixtures = [];
+    private array $extensions = [];
     private array $fixtureConstants = [];
     private array $helpers = [];
     private array $expanding = [];
@@ -35,6 +36,9 @@ trait UnitHelpers
                 }
             }
             foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
+                    $this->indexExtension($stmt->expr,$imports,$strict);
+                }
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {
                         $name = (string)$constant->name;
@@ -56,6 +60,91 @@ trait UnitHelpers
                 $this->fixtures[$name] = [$stmt,$imports,$strict];
             }
         }
+    }
+
+    // Only inline extensions whose entire body is a sequence of local
+    // projections followed by one expectation and a fluent return.
+    private function indexExtension(E\MethodCall $call, array $imports, bool $strict): void
+    {
+        if (!$call->name instanceof Identifier || (string)$call->name!=='extend' ||
+            !called($call->var,['expect']) || $call->var->args || count($call->args)!==2) return;
+        $method = $call->args[0]->value ?? null;
+        $fn = $call->args[1]->value ?? null;
+        if (!$method instanceof S\String_ || !$fn instanceof E\Closure || $fn->uses ||
+            $fn->static || $fn->byRef || $fn->attrGroups ||
+            ($fn->returnType && !($fn->returnType instanceof Identifier && (string)$fn->returnType==='object'))) return;
+        foreach ($call->args as $arg) if ($arg->name || $arg->unpack || $arg->byRef) return;
+        $body = $this->functionBody($fn->stmts);
+        $return = array_pop($body);
+        if (!$return instanceof T\Return_ || !$return->expr instanceof E\Variable || $return->expr->name!=='this' || !$body) return;
+        $check = end($body);
+        if (!$check instanceof T\Expression || !$check->expr instanceof E\MethodCall) return;
+        $base = $check->expr->var;
+        if ($base instanceof E\PropertyFetch && $base->name instanceof Identifier && (string)$base->name==='not') $base = $base->var;
+        if (!called($base,['expect']) || count($base->args)!==1) return;
+        foreach (array_slice($body,0,-1) as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable) return;
+        }
+        $visitor = new class extends PhpParser\NodeVisitorAbstract {
+            public bool $valid = true;
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof E\PropertyFetch && $node->var instanceof E\Variable &&
+                    $node->var->name==='this' && $node->name instanceof Identifier && (string)$node->name==='value') {
+                    return new E\Variable('@subject');
+                }
+                if (($node instanceof E\Variable && $node->name==='this') || $node instanceof PhpParser\Node\FunctionLike) {
+                    $this->valid = false;
+                }
+                return null;
+            }
+        };
+        $body = (new PhpParser\NodeTraverser($visitor))->traverse($body);
+        if (!$visitor->valid) return;
+        $name = $method->value;
+        if (isset($this->extensions[$name])) throw new DomainException("Duplicate expectation $name");
+        $helper = new T\Function_('extension',[
+            'params'=>[new PhpParser\Node\Param(new E\Variable('@subject')),...$fn->params],
+            'stmts'=>$body,
+        ]);
+        $this->extensions[$name] = [$helper,$imports,$strict];
+    }
+
+    private function extension(E\MethodCall $call, string $actual, bool $negated): void
+    {
+        $name = '@'.(string)$call->name;
+        [$fn,$imports,$strict] = $this->extensions[(string)$call->name];
+        must(!isset($this->expanding[$name]),$call,'recursive extension');
+        if ($negated) {
+            $fn = clone $fn;
+            $index = array_key_last($fn->stmts);
+            $inner = clone $fn->stmts[$index]->expr;
+            $inner->var = $inner->var instanceof E\PropertyFetch ? $inner->var->var : new E\PropertyFetch($inner->var,'not');
+            $fn->stmts[$index] = new T\Expression($inner);
+        }
+        $this->helpers[$name] = [$fn,$imports,$strict];
+        $this->variables[$name] = $actual;
+        $checks = $this->checks;
+        try {
+            $subject = new PhpParser\Node\Arg(new E\Variable($name));
+            $this->helper(new E\FuncCall(new Name('extension'),[$subject,...$call->args]),$name);
+            must($this->checks>$checks,$call,'extension without checks');
+        } finally {
+            unset($this->helpers[$name],$this->variables[$name]);
+        }
+    }
+
+    private function helperClosure(E\FuncCall $call, string $name): string
+    {
+        [$fn] = $this->helpers[$name];
+        $args = $params = [];
+        foreach ($fn->params as $param) {
+            must(!$param->byRef && !$param->variadic && !$param->default && !$param->attrGroups,$param,'helper callable parameter');
+            $params[] = new PhpParser\Node\Param($param->var);
+            $args[] = new PhpParser\Node\Arg($param->var);
+        }
+        $forward = new E\FuncCall($call->name,$args);
+        return $this->callback(new E\Closure(['params'=>$params,'stmts'=>[new T\Return_($forward)]]));
     }
 
     private function typeSignature($type): string
@@ -120,7 +209,7 @@ trait UnitHelpers
             if ($imports !== null) {
                 $this->imports = $imports;
                 $this->namespaced = false;
-                $this->constants = [];
+                $this->constants = $this->fixtureConstants;
             }
             foreach ($fn->params as $i=>$param) {
                 must(!$param->byRef && !$param->attrGroups,$param,'helper reference or attribute');

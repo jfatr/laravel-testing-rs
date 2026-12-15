@@ -523,7 +523,7 @@ trait UnitControl
             $target = '$callback';
             while (in_array($target,$arguments,true)) $target .= '_';
         }
-        $wrapper = 'static fn('.implode(',',$parameters).') => '.$target.'('.implode(',',$arguments).')';
+        $wrapper = ($callback->static ? 'static ' : '').'fn('.implode(',',$parameters).') => '.$target.'('.implode(',',$arguments).')';
         if ($target !== '$args[0]') $wrapper = '(static fn('.$target.') => '.$wrapper.')($args[0])';
         return $this->invoke($wrapper,[$name]);
     }
