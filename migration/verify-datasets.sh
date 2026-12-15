@@ -57,3 +57,29 @@ grep -q "Incomplete suite" "$dest/rejected.log"
 cp "$dest/ExampleTest.php" "$dest/scope/PartialTest.php"
 php migration/unit-check.php "$dest/complete" "$dest/scope"
 grep -q '"compiled_cases":11' "$dest/complete/summary.json"
+
+cat > "$dest/LoopTest.php" <<'PHP'
+<?php
+describe('rows',function(){
+    foreach (['short'=>'a','long'=>'abc'] as $name=>$value) {
+        test("length of {$name}",function() use ($name,$value) {
+            expect(strlen($value))->toBe($name === 'short' ? 1 : 3);
+        });
+    }
+});
+PHP
+php migration/unit.php "$dest/LoopTest.php" "$dest/loop"
+rustc --edition 2021 --test -D warnings "$dest/loop/tests.rs" -o "$dest/loop/run"
+printf '%s\n' '<?php return null;' > "$dest/boot.php"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/loop/run"
+php -r '
+$r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
+if ($r["declared"]!==1 || count($r["cases"])!==2 ||
+    !str_ends_with($r["cases"][0]["name"],"length of short") ||
+    !str_ends_with($r["cases"][1]["name"],"length of long")) exit(1);
+' "$dest/loop/report.json"
+sed "s/'long'=>'abc'/'long'=>makeValue()/" "$dest/LoopTest.php" > "$dest/InvalidLoop.php"
+status=0
+php migration/unit.php "$dest/InvalidLoop.php" "$dest/invalid-loop" || status=$?
+test "$status" = 2
+test ! -f "$dest/invalid-loop/tests.rs"

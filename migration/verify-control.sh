@@ -386,6 +386,19 @@ test('break after writing loop state', function () {
     expect($found)->toBe(3);
     expect($sum)->toBe(3);
 });
+test('continue the outer loop after committing both states', function () {
+    $count = 0;
+    $kept = 0;
+    foreach ([[1,2,3],[],[3]] as $row) {
+        foreach ($row as $item) {
+            $count++;
+            if ($item === 2) continue 2;
+        }
+        $kept++;
+    }
+    expect($count)->toBe(3);
+    expect($kept)->toBe(2);
+});
 test('break only the nested loop', function () {
     $total = 0;
     foreach ([1,2] as $index) {

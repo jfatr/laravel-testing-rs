@@ -67,6 +67,20 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             $locals[$expr->var->name] = $statement;
             continue;
         }
+        if ($capture && $statement instanceof T\Foreach_ && !$statement->byRef &&
+            $statement->expr instanceof E\Array_ && $statement->keyVar instanceof E\Variable &&
+            $statement->valueVar instanceof E\Variable && is_string($statement->keyVar->name) &&
+            is_string($statement->valueVar->name) && count($statement->stmts)===1 &&
+            $statement->stmts[0] instanceof T\Expression && called($statement->stmts[0]->expr,['it','test'])) {
+            // Keep a single declaration. Expansion is transactional in the
+            // unit compiler so one unsupported row rejects the entire loop.
+            $item = clone $statement->stmts[0];
+            $item->expr = clone $item->expr;
+            $item->expr->setAttribute('registrationLoop',$statement);
+            $result[] = [$item, $parents, $locals, $hooks, $cleanup];
+            unset($locals[$statement->keyVar->name],$locals[$statement->valueVar->name]);
+            continue;
+        }
         // PHP functions declared while registering a describe group have file-wide names.
         if ($parents && !($capture && $statement instanceof T\Function_)) {
             $base = $expr;

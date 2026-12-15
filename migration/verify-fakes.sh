@@ -14,6 +14,12 @@ use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, NotificationFake};
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
+final class Rule {
+    public static function assertPositive(int $n): int {
+        if ($n < 1) throw new \DomainException('expected positive');
+        return $n;
+    }
+}
 final class SampleDisk extends \Illuminate\Filesystem\FilesystemAdapter {
     public function __construct() {}
     public function exists($path): bool { return $path==='present'; }
@@ -90,6 +96,38 @@ test('storage paths',function(){
 });
 PHP
 run_case disk
+cat > "$dest/each.php" <<'PHP'
+<?php
+use App\Rule;
+test('collection callbacks',function(){
+    $rows = collect([2,4,6]);
+    $rows->each(fn ($value)=>expect($value)->toBeGreaterThan(1));
+});
+test('application guard',function(){
+    $validate = Rule::assertPositive(...);
+    expect($validate(2))->toBe(2);
+    expect(fn()=>Rule::assertPositive(0))->toThrow(DomainException::class);
+});
+test('chained assignments',function(){
+    $items = [];
+    $items[] = $n = 9;
+    expect($items[0])->toBe($n);
+    expect($n)->toBe(9);
+});
+PHP
+run_case each
+sed -e 's/2,4,6/2,0,6/' -e 's/assertPositive(0)/assertPositive(1)/' -e 's/toBe(9)/toBe(8)/' "$dest/each.php" > "$dest/wrongEach.php"
+if (set -e; run_case wrongEach) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/log"
+cat > "$dest/guard.php" <<'PHP'
+<?php
+use App\Rule;
+test('no assertion',function(){ Rule::assertPositive(2); });
+PHP
+status=0
+php migration/unit.php "$dest/guard.php" "$dest/guard" || status=$?
+test "$status" = 2
+test ! -f "$dest/guard/tests.rs"
 sed "s/assertMissing('absent')/assertMissing('present')/" "$dest/disk.php" > "$dest/missing.php"
 if (set -e; run_case missing) > "$dest/log" 2>&1; then exit 1; fi
 grep -q '0 passed; 1 failed' "$dest/log"

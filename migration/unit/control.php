@@ -205,13 +205,44 @@ trait UnitControl
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
+    // A continue 2 in a direct inner foreach guard is a break followed
+    // by a continue in the enclosing loop. Use an internal local so both
+    // loops finish their state updates, even when the inner loop is empty.
+    private function nestedGuards(array $body): array
+    {
+        $expanded = [];
+        foreach ($body as $i=>$loop) {
+            $flag = null;
+            if ($loop instanceof T\Foreach_) {
+                foreach ($loop->stmts as $j=>$guard) {
+                    if (!$guard instanceof T\If_ || $guard->elseifs || $guard->else || !$guard->stmts) continue;
+                    $prefix = $guard->stmts;
+                    $jump = array_pop($prefix);
+                    if (!$jump instanceof T\Continue_ || !$jump->num instanceof PhpParser\Node\Scalar\Int_ ||
+                        $jump->num->value!==2) continue;
+                    if (!$flag) {
+                        $loop = clone $loop;
+                        $flag = new E\Variable('@skip_'.count($this->lines).'_'.$i);
+                        $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                    }
+                    $prefix[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    $prefix[] = new T\Break_();
+                    $loop->stmts[$j] = new T\If_($guard->cond,['stmts'=>$prefix]);
+                }
+            }
+            $expanded[] = $loop;
+            if ($flag) $expanded[] = new T\If_($flag,['stmts'=>[new T\Continue_()]]);
+        }
+        return $expanded;
+    }
+
     private function loopStatements(array $body, $owner, bool $hasStep): ?string
     {
         // Fold a guard around the rest of the iteration. A guarded break
         // must commit writes to the outer state before exiting the loop.
         $tail = [];
         $flag = null;
-        foreach (array_reverse($body) as $inner) {
+        foreach (array_reverse($this->nestedGuards($body)) as $inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
                 $prefix = $inner->stmts;
                 $jump = array_pop($prefix);

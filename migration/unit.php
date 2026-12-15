@@ -463,6 +463,20 @@ final class UnitCompiler
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
+            if ($member==='each' && $x instanceof E\MethodCall && count($x->args)===1 &&
+                ($x->args[0]->value ?? null) instanceof E\ArrowFunction) {
+                $fn = $x->args[0]->value;
+                $root = $fn->expr;
+                while ($root instanceof E\MethodCall || $root instanceof E\PropertyFetch) $root = $root->var;
+                if (called($root,['expect']) && !$fn->returnType) {
+                    argsOf($x,1);
+                    $collection = $this->value($x->var);
+                    $callback = $this->callback($fn,ignoreExpectationResult:true);
+                    // Laravel stops only for a strict false. A successful
+                    // expectation and the translated void callback both continue.
+                    return $this->invoke('eachCollection($args[0],$args[1])',[$collection,$callback]);
+                }
+            }
             if ($member==='run' && $x instanceof E\MethodCall && !$x->args) {
                 // commandCheck already executes the pending command to read its exit code.
                 $exitCode = $this->commandCheck($x->var,true);
@@ -809,7 +823,11 @@ final class UnitCompiler
             }
             $args = [];
             if ($x instanceof E\StaticCall) {
-                must(!preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
+                // Application guards can throw or return a business value.
+                // They never count as a test assertion on their own.
+                $guard = str_starts_with($class,'\\App\\') && str_starts_with((string)$x->name,'assert');
+                must($guard || !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
+                if ($x->isFirstClassCallable()) return $this->invoke($symbol.'(...)',[]);
                 return $this->call($symbol,$x);
             }
             return $this->invoke($symbol,$args);
@@ -1004,6 +1022,15 @@ final class UnitCompiler
             $this->assignLocal($output->name,$this->invoke('queryParams($args[0])',[$this->value($query)]));
             return;
         }
+        if ($x instanceof E\Assign && $x->expr instanceof E\Assign &&
+            $x->expr->var instanceof E\Variable && is_string($x->expr->var->name) &&
+            ($x->var instanceof E\Variable ||
+                ($x->var instanceof E\PropertyFetch && $x->var->var instanceof E\Variable && $x->var->name instanceof Identifier) ||
+                ($x->var instanceof E\ArrayDimFetch && !$x->var->dim))) {
+            $this->statement(new T\Expression($x->expr),$owner);
+            $x = clone $x;
+            $x->expr = $x->expr->var;
+        }
         if ($x instanceof E\Assign && $x->var instanceof E\List_) {
             $this->unpackList($x->var,$this->value($x->expr));
             return;
@@ -1063,7 +1090,8 @@ final class UnitCompiler
         if ($x instanceof E\Assign && $x->var instanceof E\Variable) throw new DomainException('dynamic assignment');
         if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
             str_starts_with((string)$x->name,'assert')) {
-            $this->fakeCheck($x);
+            if (str_starts_with($this->name($x->class),'\\App\\')) $this->value($x);
+            else $this->fakeCheck($x);
             return;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
@@ -1391,8 +1419,40 @@ final class UnitCompiler
         return [$class,$message,count($args)];
     }
 
+    private function registeredRows(E\FuncCall $case, T\Foreach_ $loop): array
+    {
+        [$title,$body] = argsOf($case,2);
+        $key = $loop->keyVar->name;
+        $value = $loop->valueVar->name;
+        must($key!==$value && $key!=='this' && $value!=='this' && $title instanceof S\InterpolatedString &&
+            $body instanceof E\Closure && !$body->params && $loop->expr->items,$loop,'registration loop shape');
+        $rows = $keys = $labels = [];
+        foreach ($loop->expr->items as $item) {
+            must($item && !$item->byRef && !$item->unpack && $item->key instanceof S\String_ &&
+                !is_numeric($item->key->value) && !isset($keys[$item->key->value]) &&
+                $this->literalValue($item->value),$loop,'registration loop row');
+            $keys[$item->key->value] = true;
+            $label = '';
+            foreach ($title->parts as $part) {
+                if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label .= $part->value;
+                else {
+                    must($part instanceof E\Variable && $part->name===$key,$part,'registration loop label');
+                    $label .= $item->key->value;
+                }
+            }
+            must(!isset($labels[$label]),$loop,'duplicate registration label');
+            $labels[$label] = true;
+            $node = clone $case;
+            $node->args[0] = new PhpParser\Node\Arg(new S\String_($label));
+            $node->setAttribute('rowLocals',[$key=>$item->key,$value=>$item->value]);
+            $rows[] = [$node,null,[],null];
+        }
+        return $rows;
+    }
+
     private function variants($case): array
     {
+        if ($loop = $case->getAttribute('registrationLoop')) return $this->registeredRows($case,$loop);
         $tables = [];
         $exception = null;
         while ($case instanceof E\MethodCall) {
@@ -1839,8 +1899,12 @@ final class UnitCompiler
                 try {
                     $generated = [];
                     foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
-                        $id = $prefix.$i.($dataset===null ? '' : '_'.$j);
-                        $generated[] = $this->compileCase($node,$parents,$locals,$hooks,$cleanup,$id,$dataset,$params,$exception);
+                        $rowLocals = $locals;
+                        foreach ($node->getAttribute('rowLocals',[]) as $name=>$expr) {
+                            $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
+                        }
+                        $id = $prefix.$i.($dataset===null && !$node->hasAttribute('rowLocals') ? '' : '_'.$j);
+                        $generated[] = $this->compileCase($node,$parents,$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
                     }
                     $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
                     foreach ($generated as [$row,$body]) {

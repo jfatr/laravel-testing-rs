@@ -233,6 +233,8 @@ While conditions and computed for-loop bounds are evaluated on every iteration. 
 include updates to the counter and method calls on a mutable calendar
 object. A supported continue guard still runs the step. In foreach and while
 loops a guarded break commits assignments before exiting the inner loop.
+A direct guard ending with continue 2 inside a nested foreach advances
+the outer loop after committing changes in both loops.
 The end and reset helpers read an array endpoint from a value copy.
 Tests depending on a persistent PHP array cursor require review. Common global
 Laravel aliases such as Bus, DB and Str assume Laravel's default mappings.
@@ -259,6 +261,12 @@ follow the anonymous double restrictions below. Static properties and name
 collisions require review. Use separate workers for files that declare
 different doubles under the same global name.
 
+The compiler accepts first-class static method references to supported
+services. Application methods beginning with assert can supply a value
+or throw. Calling one does not count as a test assertion. Laravel
+collection each callbacks can use an assertion as their arrow expression.
+A failed expectation propagates to the Rust test.
+
 Anonymous doubles can also appear inside another double. Regex captures
 used in conditional expressions share a cell with the surrounding function,
 so a skipped match leaves previous captures intact. An empty collect()
@@ -277,6 +285,12 @@ case at runtime. Object expressions support ::class. Variable class
 names support zero-argument query() on Eloquent models and cases() on
 enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
 null is evaluated in Rust, preserving binary strings.
+
+A registration loop can iterate over a literal array with unique string
+keys and register a single test or it call per iteration. Its title can
+interpolate the key. Closures capture row values by value. The audit
+counts one declaration and emits a separate Rust case per row. An invalid
+row leaves that declaration in review.
 
 Inline tables and file-local dataset registrations accept named rows,
 scalar shorthand and positional lists of literal arguments. A literal null

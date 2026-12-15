@@ -56,6 +56,11 @@ final class FixtureStreams
     }
 }
 
+function eachCollection(\Illuminate\Support\Enumerable $items, \Closure $callback): \Illuminate\Support\Enumerable
+{
+    return $items->each($callback);
+}
+
 function filesystemAdapter(\Illuminate\Filesystem\FilesystemAdapter $disk): \Illuminate\Filesystem\FilesystemAdapter
 {
     return $disk;
