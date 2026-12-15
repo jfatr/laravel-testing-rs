@@ -19,6 +19,8 @@ final class UnitCompiler
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
         'http_build_query','rawurlencode','urlencode','urldecode','rawurldecode','bin2hex','hex2bin',
+        'random_bytes','random_int','base64_encode','base64_decode','hash','hash_hmac','hash_equals',
+        'md5','sha1','base_path','app_path','storage_path','resource_path','public_path','database_path',
         'str_pad','str_word_count','substr_count','array_fill','array_intersect_key','array_flip','array_chunk',
         'parse_url','array_filter','is_numeric','is_null','is_int','is_bool','is_float','array_key_first','array_key_last',
         'array_intersect','array_diff_key','array_combine','array_reverse','array_sum','array_replace','array_replace_recursive',
@@ -241,10 +243,17 @@ final class UnitCompiler
             $this->lines[] = 'let '.$temp.' = Bool(('.$left.').truthy()'.$op.'('.$this->block($x->right).').truthy());';
             return $temp;
         }
-        if ($x instanceof E\Ternary && $x->if) {
+        if ($x instanceof E\Ternary) {
             $cond = $this->value($x->cond);
             $temp = '_choice_'.count($this->lines);
-            $this->lines[] = 'let '.$temp.' = if ('.$cond.').truthy() '.$this->block($x->if).' else '.$this->block($x->else).';';
+            if ($x->if) {
+                $yes = $this->block($x->if);
+            } else {
+                $this->lines[] = 'let '.$temp.'_input = '.$cond.';';
+                $cond = $temp.'_input';
+                $yes = '{ '.$cond.' }';
+            }
+            $this->lines[] = 'let '.$temp.' = if ('.$cond.').truthy() '.$yes.' else '.$this->block($x->else).';';
             return $temp;
         }
         if (($x instanceof E\Variable && $x->name === 'this') || (called($x,['test']) && !$x->args)) {
@@ -440,6 +449,7 @@ final class UnitCompiler
             $v = $x instanceof S\Float_ ? $x->value : -$x->expr->value;
             return 'Float(f64::from_bits(0x'.bin2hex(pack('E',$v)).'))';
         }
+        if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
         if ($x instanceof S\String_) {
             if (preg_match('/[\x00-\x1f]/',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
             return 'text('.quoteRs(lit($x)).')';

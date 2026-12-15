@@ -16,6 +16,8 @@ final class Processor {
     public function values(): array { return ['id'=>7]; }
     public function remember(string $key, int $n): void { $this->seen[$key] = $n; }
     public static function apply(array $values, callable $fn): array { return array_map($fn,$values); }
+    public static int $calls = 0;
+    public static function once(): int { return ++self::$calls; }
     public static function twice(int $n): int { return 2*$n; }
     public static function fail(): int { throw new \LogicException('unexpected branch'); }
 }
@@ -113,6 +115,20 @@ test('branches are lazy', function () {
     };
     if ($n !== 2 || (false && Processor::fail())) { Processor::fail(); }
     expect($n === 2 ? $n : Processor::fail())->toBe(2);
+});
+test('shorthand ternary evaluates the input once',function () {
+    expect(Processor::once() ?: Processor::fail())->toBe(1);
+    expect(Processor::once())->toBe(2);
+    expect('0' ?: 'fallback')->toBe('fallback');
+    $number = '12';
+    expect(-$number)->toBe(-12);
+});
+test('binary values survive PHP round trips',function () {
+    $data = random_bytes(24);
+    expect(strlen($data))->toBe(24);
+    expect(base64_decode(base64_encode($data),true))->toBe($data);
+    expect(hash('sha256','abc'))->toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    expect(hash_equals(hash_hmac('sha256','example',$data),hash_hmac('sha256','example',$data)))->toBeTrue();
 });
 PHP
 php migration/unit.php "$dest/example.php" "$dest/out"
