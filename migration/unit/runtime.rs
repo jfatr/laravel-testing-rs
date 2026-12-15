@@ -64,6 +64,8 @@ impl Value {
             }
             ("plus", Int(a), Int(b)) => Int(a.checked_add(b).ok_or("integer overflow")?),
             ("minus", Int(a), Int(b)) => Int(a.checked_sub(b).ok_or("integer overflow")?),
+            ("plus", a, b) => Float(a.number()? + b.number()?),
+            ("minus", a, b) => Float(a.number()? - b.number()?),
             ("same", a, b) => Bool(a == b),
             ("different", a, b) => Bool(a != b),
             _ => return Err("unsupported binary operands".into()),

@@ -116,11 +116,20 @@ trait UnitHelpers
                 $this->variables[$param->var->name] = $id;
             }
             $this->strict = $strict;
-            $stmts = $fn->stmts;
+            $stmts = $this->functionBody($fn->stmts);
             $last = array_pop($stmts);
             if (!$last instanceof T\Return_) {
                 if ($last) $stmts[] = $last;
                 $last = null;
+            }
+            // Inlined helpers must not return from the enclosing test or its caller.
+            if ((new PhpParser\NodeFinder)->findFirstInstanceOf($stmts,T\Return_::class)) {
+                $local = '_helper_'.count($this->lines);
+                $this->lines[] = "let $local = (|| -> Result<Value> {";
+                foreach ($stmts as $stmt) $this->statement($stmt,$fn);
+                $result = $this->functionResult($fn,$last?->expr);
+                $this->lines[] = "Ok($result) })()?;";
+                return $local;
             }
             foreach ($stmts as $stmt) $this->statement($stmt);
             if ((string)($fn->returnType instanceof Identifier ? $fn->returnType : '') === 'void') return 'Null';

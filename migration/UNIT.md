@@ -114,11 +114,13 @@ notice cannot be mistaken for an adapter response.
 The compiler supports lazy boolean expressions, ternaries, match with
 a default arm, and if branches with conditional assertions. Values
 assigned inside branches remain available when defined on every path.
-A missing else retains the previous value if one exists. Callbacks
-support a top-level if guard ending in an early return. Array spreads
-and callbacks with by-value captures are supported. PHP binds named
-arguments and supported defaults including class constants, then calls
-the Rust callback body. Callbacks can check results and call services
+A missing else retains the previous value if one exists. Helpers and
+callbacks support if guards ending in an early return, including inside
+loops and nested conditions. Returns across try or finally boundaries
+require review. A helper returning early leaves its caller running.
+Array spreads and callbacks with by-value captures are supported.
+PHP binds named arguments and supported defaults including class
+constants, then calls the Rust callback body. Callbacks can check results and call services
 recursively within the same case. Reference captures and variadic
 parameters require review.
 
@@ -154,7 +156,9 @@ packages as the source suite. Each document assertion contributes one
 manifest check, regardless of the number of internal PHPUnit checks.
 The toEqual and toEqualCanonicalizing comparisons use PHPUnit constraints
 to preserve PHP equality semantics. Mixed numeric comparisons reject
-integers outside the exactly representable range of a double. Rust
+integers outside the exactly representable range of a double. Addition
+and subtraction of floating-point values use the same conversion limit
+for integer operands. Integer-only arithmetic checks for overflow. Rust
 counts an inclusive comparison once. PHPUnit can report two constraints
 for the same comparison (equality or strict ordering). None of these
 requires a Pest runner.
@@ -170,6 +174,7 @@ failure can prevent cleanup.
 
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh
+    bash migration/verify-values.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-control.sh
     bash migration/verify-dynamic.sh
     bash migration/verify-objects.sh

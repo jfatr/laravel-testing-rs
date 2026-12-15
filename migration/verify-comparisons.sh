@@ -16,6 +16,7 @@ cat > "$dest/example.php" <<'PHP'
 use App\Status;
 const ALLOWED = [Status::Ready,Status::Closed];
 test('enum data',function (Status $state,string $name) {
+    expect($state)->toBeInstanceOf(BackedEnum::class);
     expect($state->value)->toBe($name);
     expect($state)->toBeIn([Status::Ready,Status::Closed]);
     expect(ALLOWED)->toEqualCanonicalizing([Status::Closed,Status::Ready]);

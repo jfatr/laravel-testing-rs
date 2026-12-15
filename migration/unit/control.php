@@ -104,7 +104,7 @@ trait UnitControl
         return $name;
     }
 
-    private function branch(T\If_ $stmt): void
+    private function branch(T\If_ $stmt, $owner): void
     {
         $saved = $this->variables;
         $start = count($this->lines);
@@ -113,7 +113,7 @@ trait UnitControl
             $head = $i ? 'else ' : '';
             if ($branch && !$branch instanceof T\Else_) $head .= 'if ('.$this->block($branch->cond).').truthy() ';
             $this->lines[] = $head.'{';
-            foreach ($branch->stmts ?? [] as $inner) $this->statement($inner);
+            foreach ($branch->stmts ?? [] as $inner) $this->statement($inner,$owner);
             $ends[count($this->lines)] = $this->variables;
             $this->lines[] = '}';
             $this->variables = $saved;
@@ -144,7 +144,7 @@ trait UnitControl
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
-    private function loopBody(array $body, array $outer, array $targets, int $start, ?string $counter = null): void
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null): void
     {
         $saved = $this->variables;
         $slots = [];
@@ -154,7 +154,7 @@ trait UnitControl
             $slots[$name] = $slot;
             if (!isset($targets[$name])) $this->variables[$name] = $slot;
         }
-        $this->loopStatements($body);
+        $this->loopStatements($body,$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
         }
@@ -168,17 +168,17 @@ trait UnitControl
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
-    private function loopStatements(array $body): void
+    private function loopStatements(array $body, $owner): void
     {
         foreach ($body as $i=>$inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && count($inner->stmts)===1 &&
                 $inner->stmts[0] instanceof T\Continue_ && !$inner->stmts[0]->num) {
                 // Skipping the tail still commits assignments before the guard.
                 $tail = array_slice($body,$i+1);
-                $this->branch(new T\If_(new E\BooleanNot($inner->cond),['stmts'=>$tail]));
+                $this->branch(new T\If_(new E\BooleanNot($inner->cond),['stmts'=>$tail]),$owner);
                 return;
             }
-            $this->statement($inner);
+            $this->statement($inner,$owner);
         }
     }
 
@@ -254,7 +254,7 @@ trait UnitControl
         }
     }
 
-    private function countedLoop(T\For_ $loop): void
+    private function countedLoop(T\For_ $loop, $owner): void
     {
         must(count($loop->init)===1 && count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
         [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
@@ -277,7 +277,7 @@ trait UnitControl
         $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$limit.' {';
         $this->lines[count($this->lines)-1] .= "\nlet _counter_$id = Int(_index_$id);";
         $this->variables[$init->var->name] = "_counter_$id";
-        $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$init->var->name);
+        $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$owner,$init->var->name);
         $this->lines[] = '}';
     }
 
@@ -323,7 +323,7 @@ trait UnitControl
         }
     }
 
-    private function eachArray(T\Foreach_ $loop): void
+    private function eachArray(T\Foreach_ $loop, $owner): void
     {
         must(!$loop->byRef,$loop,'reference iteration');
         $value = $this->value($loop->expr);
@@ -362,35 +362,40 @@ trait UnitControl
             $this->unpackList($loop->valueVar,"_value_$id");
             $targets += array_diff_assoc($this->variables,$before);
         }
-        $this->loopBody($loop->stmts,$outer,$targets,$start);
+        $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
         $this->lines[] = '}';
     }
 
-    private function callbackResult($callback, $expr): string
+    private function functionBody(array $body): array
     {
-        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='void') {
-            must(!$expr,$callback,'void callback with value');
-            return 'Null';
-        }
-        return $this->checkedType($callback->returnType,$expr ? $this->value($expr) : 'Null');
+        // The parser can attach trailing comments to an empty statement after a return.
+        return array_values(array_filter($body,static fn($stmt)=>!$stmt instanceof T\Nop));
     }
 
-    private function callbackStatement(E\Closure $callback, $stmt): void
+    private function functionResult($owner, $expr): string
     {
-        // An early return exits this registered Rust callback only.
-        if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && $stmt->stmts &&
-            $stmt->stmts[array_key_last($stmt->stmts)] instanceof T\Return_) {
+        if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='void') {
+            must(!$expr,$owner,'void function with value');
+            return 'Null';
+        }
+        return $this->checkedType($owner->returnType,$expr ? $this->value($expr) : 'Null');
+    }
+
+    private function returnGuard($owner, T\If_ $stmt): bool
+    {
+        // Return only from the Rust closure dedicated to this helper or callback.
+        $body = $this->functionBody($stmt->stmts);
+        if (!$stmt->else && !$stmt->elseifs && end($body) instanceof T\Return_) {
             $saved = $this->variables;
             $this->lines[] = 'if ('.$this->block($stmt->cond).').truthy() {';
-            $body = $stmt->stmts;
             $return = array_pop($body);
-            foreach ($body as $inner) $this->statement($inner);
-            $result = $this->callbackResult($callback,$return->expr);
+            foreach ($body as $inner) $this->statement($inner,$owner);
+            $result = $this->functionResult($owner,$return->expr);
             $this->lines[] = "return Ok($result); }";
             $this->variables = $saved;
-            return;
+            return true;
         }
-        $this->statement($stmt);
+        return false;
     }
 
     private function callback(E\ArrowFunction|E\Closure $callback): string
@@ -439,14 +444,14 @@ trait UnitControl
             $this->variables[$param->var->name] = $local;
         }
         if ($callback instanceof E\Closure) {
-            $stmts = $callback->stmts;
+            $stmts = $this->functionBody($callback->stmts);
             $last = end($stmts);
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
-            foreach ($stmts as $stmt) $this->callbackStatement($callback,$stmt);
+            foreach ($stmts as $stmt) $this->statement($stmt,$callback);
         } else {
             $expr = $callback->expr;
         }
-        $value = $this->callbackResult($callback,$expr);
+        $value = $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         // A PHP signature preserves named arguments and fills omitted defaults.

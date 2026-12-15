@@ -60,6 +60,11 @@ final class UnitCompiler
             'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
             'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
+            'BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
+            'Webklex\\PHPIMAP\\Support\\AttachmentCollection','Webklex\\PHPIMAP\\Connection\\Protocols\\Response',
+            'Symfony\\Component\\Mime\\Email','Symfony\\Component\\Mailer\\SentMessage',
+            'GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
+            'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry',
             'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
@@ -512,10 +517,11 @@ final class UnitCompiler
         return true;
     }
 
-    private function statement($stmt): void
+    private function statement($stmt, $owner = null): void
     {
+        if ($stmt instanceof T\Nop) return;
         if ($stmt instanceof T\For_) {
-            $this->countedLoop($stmt);
+            $this->countedLoop($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\TryCatch) {
@@ -531,11 +537,11 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\Foreach_) {
-            $this->eachArray($stmt);
+            $this->eachArray($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\If_) {
-            $this->branch($stmt);
+            if (!$owner || !$this->returnGuard($owner,$stmt)) $this->branch($stmt,$owner);
             return;
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
