@@ -543,3 +543,5 @@ autoload file also exercises the facade spy and notification fixtures.
 The public parity fixture runs the original Pest declarations and the
 generated Rust suite separately. It compares ordered case names and
 runtime assertion counts. Pest is required only for the reference run.
+
+Dynamic model scopes are checked against the application namespace and Eloquent Scope interface before construction. Variable method names on payload builders are limited to public single-argument with* methods returning the builder type. Enum predicates must be public instance methods returning bool with no required arguments. Invalid targets fail the case. Exception fake callbacks preserve their exception type for Laravel's matching logic. Process assertions use the configured Laravel fake.

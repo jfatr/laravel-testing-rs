@@ -48,6 +48,29 @@ trait UnitFakes
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
+        if ($facade==='Process' && in_array($method,[
+            'assertRan','assertRanTimes','assertRanInOrder','assertDidntRun','assertNotRan','assertNothingRan',
+        ],true)) {
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
+        if ($facade==='Exceptions' && in_array($method,[
+            'assertReported','assertNotReported','assertReportedCount','assertNothingReported',
+        ],true)) {
+            $predicate = $args[0] ?? null;
+            if ($predicate instanceof E\Closure || $predicate instanceof E\ArrowFunction) {
+                $type = $predicate->params[0]->type ?? null;
+                must(count($args)===1 && $type instanceof Name && count($predicate->params)===1 &&
+                    in_array($method,['assertReported','assertNotReported'],true),$call,'exception predicate');
+                // Laravel infers the expected class from the callback signature.
+                $signature = $this->name($type,true);
+                $this->invoke($class.'::'.$method.'(static fn('.$signature.' $e) => $args[0]($e))',
+                    [$this->value($predicate)]);
+            } else $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         if (!$args && in_array([$facade,$method],[
             ['Bus','assertNothingDispatched'],['Bus','assertNothingBatched'],
             ['Mail','assertNothingSent'],['Mail','assertNothingQueued'],['Event','assertNothingDispatched'],

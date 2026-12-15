@@ -459,8 +459,16 @@ final class UnitCompiler
                     $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\Error("Unknown JSON operation") }}';
                     return $this->call($target,$x,[$this->value($x->var),$this->value($x->name)]);
                 }
+                if (!$context && $x->var instanceof E\Variable && $x->name instanceof E\Variable &&
+                    !$x->isFirstClassCallable() && count($x->args)<=1) {
+                    $values = [$this->value($x->var),$this->value($x->name)];
+                    if (!$x->args) return $this->invoke('enumPredicate($args[0],$args[1])',$values);
+                    [$arg] = argsOf($x,1);
+                    $values[] = $this->value($arg);
+                    return $this->invoke('payloadOption(...$args)',$values);
+                }
                 if (!$context && !$x->args && ($x->name instanceof E\Variable || $x->name instanceof E\Ternary) &&
-                    $x->var instanceof E\MethodCall) {
+                    ($x->var instanceof E\MethodCall || $x->var instanceof E\StaticCall)) {
                     $base = $x->var;
                     while ($base instanceof E\MethodCall) $base = $base->var;
                     must($base instanceof E\StaticCall && $base->name instanceof Identifier &&
@@ -808,6 +816,14 @@ final class UnitCompiler
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             in_array((string)$x->name,['addGlobalScope','factory','withoutGlobalScopes'],true)) {
             must(!$x->isFirstClassCallable(),$x,'dynamic model callable');
+            if ((string)$x->name==='addGlobalScope' && count($x->args)===1 &&
+                ($x->args[0]->value ?? null) instanceof E\New_ && $x->args[0]->value->class instanceof E\Variable) {
+                [$scope] = argsOf($x,1);
+                $model = $this->value($x->class);
+                $class = $this->value($scope->class);
+                $instance = $this->call('new (scopeClass($args[0]))',$scope,[$class]);
+                return $this->invoke('modelClass($args[0])::addGlobalScope($args[1])',[$model,$instance]);
+            }
             return $this->call('modelClass($args[0])::'.$x->name,$x,[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&

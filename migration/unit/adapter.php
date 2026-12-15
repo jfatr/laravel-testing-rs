@@ -329,6 +329,36 @@ function apiResponse(\LaravelJsonApi\Testing\TestResponse $response): \LaravelJs
     return $response;
 }
 
+function scopeClass(mixed $class): string
+{
+    if (!is_string($class) || !str_starts_with($class,'App\\') ||
+        !is_subclass_of($class,\Illuminate\Database\Eloquent\Scope::class))
+        throw new \Error('Expected an application model scope');
+    return $class;
+}
+
+function payloadOption(object $payload, string $method, mixed $value): object
+{
+    if (!str_starts_with($payload::class,'Tests\\Support\\Payloads\\') ||
+        !preg_match('/^with[A-Z][a-zA-Z0-9_]*$/D',$method) || !method_exists($payload,$method))
+        throw new \Error('Unknown test payload option');
+    $option = new \ReflectionMethod($payload,$method);
+    if (!$option->isPublic() || $option->isStatic() || $option->getNumberOfParameters()!==1 ||
+        $option->getParameters()[0]->isPassedByReference()) throw new \Error('Invalid test payload option');
+    $result = $payload->$method($value);
+    if (!$result instanceof $payload) throw new \Error('Expected a payload builder');
+    return $result;
+}
+
+function enumPredicate(\UnitEnum $case, string $name): bool
+{
+    if (!method_exists($case,$name) || str_starts_with($name,'__')) throw new \Error('Unknown enum predicate');
+    $method = new \ReflectionMethod($case,$name);
+    if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters() ||
+        (string)$method->getReturnType()!=='bool') throw new \Error('Expected an enum predicate');
+    return $case->$name();
+}
+
 function modelClass(mixed $class): string
 {
     if (!is_string($class) || !is_subclass_of($class,\Illuminate\Database\Eloquent\Model::class))

@@ -189,3 +189,72 @@ run_case notices
 sed -e 's/assertCount(1)/assertCount(2)/' -e 's/Notice::class,1/Notice::class,2/' -e "s/with('saved')/with('other')/" "$dest/notices.php" > "$dest/wrong.php"
 if (set -e; run_case wrong) > "$dest/log" 2>&1; then exit 1; fi
 grep -q '0 passed; 3 failed' "$dest/log"
+
+cat > "$dest/dynamic-boot.php" <<'PHP'
+<?php
+namespace Tests\Support\Payloads;
+final class Sample {
+    public function withCount(int $n): static { $this->count = $n; return $this; }
+    public int $count = 0;
+}
+namespace App;
+require getenv('AUTOLOAD_PATH');
+if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
+final class SampleModel extends \Illuminate\Database\Eloquent\Model {}
+final class SampleScope implements \Illuminate\Database\Eloquent\Scope {
+    public function apply(\Illuminate\Database\Eloquent\Builder $builder, \Illuminate\Database\Eloquent\Model $model): void {}
+}
+enum Flag {
+    case On;
+    public function enabled(): bool { return $this === self::On; }
+}
+PHP
+export UNIT_BOOTSTRAP="$dest/dynamic-boot.php"
+cat > "$dest/dynamic.php" <<'PHP'
+<?php
+use App\{SampleModel,SampleScope,Flag};
+use Tests\Support\Payloads\Sample;
+test('runtime model scope',function(){
+    $model = SampleModel::class;
+    $scope = SampleScope::class;
+    $model::addGlobalScope(new $scope());
+    expect(SampleModel::hasGlobalScope($scope))->toBeTrue();
+});
+test('payload builder and predicate',function(){
+    $method = 'withCount';
+    $builder = new Sample;
+    $builder = $builder->$method(3);
+    expect($builder->count)->toBe(3);
+    $flag = Flag::On;
+    $predicate = 'enabled';
+    expect($flag->{$predicate}())->toBeTrue();
+});
+PHP
+run_case dynamic
+sed -e 's/ = SampleScope::class/ = SampleModel::class/' -e "s/'withCount'/'missing'/" "$dest/dynamic.php" > "$dest/invalid.php"
+if (set -e; run_case invalid) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 2 failed' "$dest/log"
+grep -q 'Expected an application model scope' "$dest/log"
+grep -q 'Unknown test payload option' "$dest/log"
+if php -r 'require getenv("AUTOLOAD_PATH"); exit(class_exists(\Illuminate\Support\Testing\Fakes\ExceptionHandlerFake::class) && class_exists(\Illuminate\Process\Factory::class) ? 0 : 1);'; then
+cat >> "$dest/dynamic-boot.php" <<'PHP'
+final class ReportedSamples extends \Illuminate\Support\Testing\Fakes\ExceptionHandlerFake {
+    public function __construct() { $this->reported = [new \DomainException('sample')]; }
+}
+\Illuminate\Support\Facades\Exceptions::swap(new ReportedSamples);
+\Illuminate\Support\Facades\Process::swap((new \Illuminate\Process\Factory)->fake());
+PHP
+cat > "$dest/reported.php" <<'PHP'
+<?php
+use Illuminate\Support\Facades\{Exceptions, Process};
+test('typed exception matching',function(){
+    Exceptions::assertReportedCount(1);
+    Exceptions::assertReported(fn(DomainException $ex) => $ex->getMessage() === 'sample');
+    Process::assertNothingRan();
+});
+PHP
+run_case reported
+sed "s/'sample'/'other'/" "$dest/reported.php" > "$dest/mismatch.php"
+if (set -e; run_case mismatch) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 1 failed' "$dest/log"
+fi
