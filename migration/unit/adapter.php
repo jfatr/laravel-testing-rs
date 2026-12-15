@@ -24,6 +24,16 @@ function requireContext(string $type): void
     throw new \RuntimeException("Missing test context requirement: $type");
 }
 
+function asClosure(\Closure $value): \Closure
+{
+    return $value;
+}
+
+function jsonApiType(\LaravelJsonApi\Testing\TestBuilder $builder, string $resource): object
+{
+    return $builder->expects($resource);
+}
+
 function responseStatus(mixed $response): int
 {
     if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');
@@ -50,6 +60,7 @@ function token(array $words, int &$index, int $depth = 0): mixed
         return $items;
     }
     return match ($word[0]) {
+        'c'=>callback((int)$data),
         'o'=>Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle'),
         'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
         'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
@@ -78,8 +89,27 @@ function encode(mixed $value, int $depth = 0): string
     };
 }
 
-Registry::$context = require $argv[1];
-while (($line = fgets(STDIN)) !== false) {
+// Service callbacks may themselves call another service before returning.
+function callback(int $id): \Closure
+{
+    return static function (...$arguments) use ($id) {
+        echo "? $id ";
+        foreach ($arguments as $argument) echo encode($argument);
+        echo "\n";
+        while (($line = fgets(STDIN)) !== false) {
+            if (str_starts_with($line,'= ')) {
+                $words = explode(' ',trim($line));
+                $i = 1;
+                return token($words,$i);
+            }
+            dispatch($line);
+        }
+        throw new \Error('Rust callback disconnected');
+    };
+}
+
+function dispatch(string $line): void
+{
     $words = explode(' ',trim($line));
     $args = [];
     $index = 1;
@@ -89,7 +119,10 @@ while (($line = fgets(STDIN)) !== false) {
     } catch (\Exception $e) {
         if ($e->getFile() === __FILE__) throw $e;
         echo "! ", encode([$e::class,...array_values(class_parents($e))]),encode($e->getMessage()),"\n";
-        continue;
+        return;
     }
     echo encode($result),"\n";
 }
+
+Registry::$context = require $argv[1];
+while (($line = fgets(STDIN)) !== false) dispatch($line);

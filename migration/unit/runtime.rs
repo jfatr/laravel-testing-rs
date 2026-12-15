@@ -8,6 +8,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
+    Callback(usize),
     Object(u64),
     Null,
     Bool(bool),
@@ -23,6 +24,16 @@ fn text(s: &str) -> Value {
 }
 
 impl Value {
+    fn truthy(&self) -> bool {
+        match self {
+            Null | Bool(false) | Int(0) => false,
+            Float(f) => *f != 0.0,
+            Text(t) => !t.is_empty() && t != b"0",
+            Array(a) => !a.is_empty(),
+            _ => true,
+        }
+    }
+
     fn map_values(self, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Self> {
         let Array(entries) = self else {
             return Err("array_map needs an array".into());
@@ -62,6 +73,7 @@ impl Value {
     fn encode(&self, out: &mut String) {
         use std::fmt::Write;
         match self {
+            Callback(id) => out.push_str(&format!("c{id} ")),
             Object(id) => out.push_str(&format!("o{id} ")),
             Null => out.push_str("n "),
             Bool(b) => out.push_str(if *b { "t " } else { "f " }),
@@ -194,7 +206,11 @@ fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> 
     Ok(())
 }
 
+type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
+
 struct Application {
+    callbacks: Vec<CallbackFn>,
+    depth: usize,
     child: Child,
     reader: BufReader<ChildStdout>,
 }
@@ -212,7 +228,38 @@ impl Application {
             .stdout(Stdio::piped())
             .spawn()?;
         let reader = BufReader::new(child.stdout.take().ok_or("missing output pipe")?);
-        Ok(Self { child, reader })
+        Ok(Self {
+            child,
+            reader,
+            callbacks: Vec::new(),
+            depth: 0,
+        })
+    }
+
+    fn register(
+        &mut self,
+        callback: impl Fn(&mut Self, Vec<Value>) -> Result<Value> + 'static,
+    ) -> Value {
+        let id = self.callbacks.len();
+        self.callbacks.push(std::rc::Rc::new(callback));
+        Callback(id)
+    }
+
+    fn dispatch(&mut self, request: &str) -> Result<Value> {
+        if self.depth >= 32 {
+            return Err("callback recursion limit".into());
+        }
+        let mut words = request.split_ascii_whitespace();
+        let id: usize = words.next().ok_or("missing callback id")?.parse()?;
+        let handler = self.callbacks.get(id).ok_or("unknown callback")?.clone();
+        let mut args = Vec::new();
+        while words.clone().next().is_some() {
+            args.push(Value::decode(&mut words, 0)?);
+        }
+        self.depth += 1;
+        let result = handler(self, args);
+        self.depth -= 1;
+        result
     }
 
     fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
@@ -225,7 +272,26 @@ impl Application {
             "{input}"
         )?;
         let mut line = String::new();
-        self.reader.read_line(&mut line)?;
+        loop {
+            line.clear();
+            self.reader.read_line(&mut line)?;
+            let Some(request) = line.strip_prefix("? ") else {
+                break;
+            };
+            let mut answer = String::from("= ");
+            match self.dispatch(request) {
+                Ok(value) => value.encode(&mut answer),
+                Err(error) => {
+                    // Drain no more commands on a broken callback channel.
+                    self.child.stdin.take();
+                    return Err(error);
+                }
+            }
+            writeln!(
+                self.child.stdin.as_mut().ok_or("missing callback pipe")?,
+                "{answer}"
+            )?;
+        }
         if let Some(rest) = line.strip_prefix("! ") {
             let mut fields = rest.split_ascii_whitespace();
             let classes = Value::decode(&mut fields, 0)?;

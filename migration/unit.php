@@ -6,9 +6,11 @@ require_once __DIR__.'/audit.php';
 
 require_once __DIR__.'/unit/helpers.php';
 
+require_once __DIR__.'/unit/control.php';
+
 final class UnitCompiler
 {
-    use UnitHelpers;
+    use UnitHelpers, UnitControl;
     private const FUNCTIONS = [
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
@@ -36,7 +38,7 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
-        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone'],true) || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\'),$class,'only application classes may be called');
+        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone'],true) || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called');
         return '\\'.$name;
     }
 
@@ -115,6 +117,26 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if ($x instanceof E\Match_) return $this->selection($x);
+        if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) return $this->callback($x);
+        if ($x instanceof E\Throw_ && $x->expr instanceof E\New_ && $x->expr->class instanceof Name) {
+            $class = $this->name($x->expr->class);
+            return $this->call('throw new '.$class,$x->expr);
+        }
+        if ($x instanceof E\BooleanNot) return 'Bool(!('.$this->value($x->expr).').truthy())';
+        if ($x instanceof E\BinaryOp\BooleanAnd || $x instanceof E\BinaryOp\BooleanOr) {
+            $left = $this->value($x->left);
+            $op = $x instanceof E\BinaryOp\BooleanAnd ? ' && ' : ' || ';
+            $temp = '_boolean_'.count($this->lines);
+            $this->lines[] = 'let '.$temp.' = Bool(('.$left.').truthy()'.$op.'('.$this->block($x->right).').truthy());';
+            return $temp;
+        }
+        if ($x instanceof E\Ternary && $x->if) {
+            $cond = $this->value($x->cond);
+            $temp = '_choice_'.count($this->lines);
+            $this->lines[] = 'let '.$temp.' = if ('.$cond.').truthy() '.$this->block($x->if).' else '.$this->block($x->else).';';
+            return $temp;
+        }
         if (($x instanceof E\Variable && $x->name === 'this') || (called($x,['test']) && !$x->args)) {
             $this->context = true;
             return $this->invoke('context()',[]);
@@ -128,10 +150,18 @@ final class UnitCompiler
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
+            if ($member==='expects' && $x instanceof E\MethodCall && $x->var instanceof E\MethodCall &&
+                $x->var->name instanceof Identifier && (string)$x->var->name==='jsonApi') {
+                [$resource] = argsOf($x,1);
+                return $this->invoke('jsonApiType($args[0],$args[1])',[$this->value($x->var),$this->value($resource)]);
+            }
             must(!preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
             $object = $this->value($x->var);
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
             return $this->call('$args[0]->'.$member,$x,[$object]);
+        }
+        if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch)) {
+            return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
             isset($this->helpers[(string)$x->name])) return $this->helper($x,(string)$x->name);
@@ -199,6 +229,20 @@ final class UnitCompiler
             return $base.'.get(&'.$this->key($x->dim).')?';
         }
         if ($x instanceof E\Array_) {
+            if (array_filter($x->items,static fn($item)=>$item?->unpack)) {
+                $values = $parts = [];
+                foreach ($x->items as $item) {
+                    must($item && !$item->byRef,$x,'reference in array');
+                    $key = '';
+                    if ($item->key) {
+                        $key = '$args['.count($values).'] => ';
+                        $values[] = $this->value($item->key);
+                    }
+                    $parts[] = $key.($item->unpack?'...':'').'$args['.count($values).']';
+                    $values[] = $this->value($item->value);
+                }
+                return $this->invoke('['.implode(',',$parts).']',$values);
+            }
             $entries = [];
             $index = 0;
             $keys = [];
@@ -256,6 +300,10 @@ final class UnitCompiler
 
     private function statement($stmt): void
     {
+        if ($stmt instanceof T\If_) {
+            $this->branch($stmt);
+            return;
+        }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {

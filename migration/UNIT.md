@@ -42,6 +42,14 @@ properties and scalar operations. Simple local and shared helper bodies
 are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
 
+The compiler supports lazy boolean expressions, ternaries, match with
+a default arm, and if branches without conditional assertions. Values
+assigned inside branches cannot be read after the branch. Array spreads
+and callbacks with by-value captures are supported. PHP binds named
+arguments and literal defaults, then calls the Rust callback body.
+Callbacks can call services recursively within the same case. Reference
+captures, variadic parameters and assertions inside callbacks are rejected.
+
 Rust checks selected scalar, string, collection and HTTP expectations.
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks. A failed assertion
@@ -52,6 +60,7 @@ failure can prevent cleanup.
 
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh
+    bash migration/verify-control.sh
     bash migration/verify-lifecycle.sh
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
 
