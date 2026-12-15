@@ -17,13 +17,29 @@ require_once __DIR__.'/unit/references.php';
 final class UnitCompiler
 {
     use UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
-    private const BUILTIN_CONSTANTS = ['STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
+    private const BUILTIN_CONSTANTS = [
+        'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
+        'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
+        'PATHINFO_DIRNAME','ENT_QUOTES','ENT_HTML5',
+        'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const ARRAY_CALLBACKS = ['is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
+        'token_get_all','crc32','e',
+        'bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
+        'trans_choice','serialize','getmypid',
+        'tenancy','tap','event','response','request','view','str','dispatch_sync','trans','url','validator',
+        'preg_quote','preg_split','array_fill_keys','array_search','array_merge_recursive',
+        'array_intersect_assoc','array_diff_assoc','array_count_values','array_product','array_is_list',
+        'array_rand','array_pad','pathinfo','basename','dirname','realpath','is_file','is_dir','file_exists',
+        'filesize','is_readable','strtr','htmlspecialchars','html_entity_decode','strip_tags','str_getcsv',
+        'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
+        'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
+        'property_exists','get_class','get_debug_type','gettype','get_object_vars','date','strtotime',
+        'microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
@@ -59,8 +75,16 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
-        if ($type && $name === 'Closure') return '\\Closure';
-        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone','ReflectionClass','ReflectionMethod','ReflectionProperty','ReflectionFunction','ReflectionException','Symfony\\Component\\Console\\Command\\Command',
+        if ($type) return '\\'.$name;
+        must(in_array($name,[
+            'ZipArchive','RecursiveDirectoryIterator','RecursiveIteratorIterator','FilesystemIterator','SplFileInfo',
+            'Webklex\\PHPIMAP\\Support\\MessageCollection','Webklex\\PHPIMAP\\Folder',
+            'Workflow\\Models\\StoredWorkflow','Workflow\\WorkflowStub','Aws\\MockHandler',
+            'Aws\\DynamoDb\\Exception\\DynamoDbException','LaravelJsonApi\\Core\\Facades\\JsonApi',
+            'Laravel\\Mcp\\Response','Laravel\\Mcp\\Server\\Testing\\TestResponse','Laravel\\Telescope\\Telescope',
+            'Rap2hpoutre\\FastExcel\\FastExcel','Barryvdh\\DomPDF\\Facade\\Pdf','OpenSpout\\Writer\\XLSX\\Writer',
+            'OpenSpout\\Reader\\XLSX\\Reader','Symfony\\Component\\Mime\\Address',
+            'Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone','ReflectionClass','ReflectionMethod','ReflectionProperty','ReflectionFunction','ReflectionException','Symfony\\Component\\Console\\Command\\Command',
             'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
             'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
@@ -164,6 +188,7 @@ final class UnitCompiler
         // Keep the framework's document validation, including JSON:API media
         // types, IDs and ordering. Never reduce these checks to HTTP status.
         $target = $status===null ? 'httpResponse' : 'apiResponse';
+        if (in_array($method,['assertSee','assertDontSee'],true)) $target = 'textResponse';
         $result = $this->call($target.'($args[0])->'.$method,$check,[$response.'.clone()']);
         $this->lines[] = 'assert_eq!('.$result.', '.$response.', "'.$method.' at PHP line '.$check->getStartLine().'");';
         if ($status) {
@@ -199,6 +224,13 @@ final class UnitCompiler
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if (in_array($method,['assertHasErrors','assertHasNoErrors','assertStructuredContent',
+                'assertNotificationCount','assertSentNotification','assertCompletionCount'],true)) {
+                $result = $this->call('mcpResponse($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->lines[] = 'assert_eq!('.$result.', '.$response.');';
+                $this->recordCheck();
+                continue;
+            }
             if ($this->documentCheck($check,$response)) continue;
             if ($method==='assertJsonCount') {
                 must(in_array(count($check->args),[1,2],true),$check,'JSON count signature');
@@ -239,7 +271,9 @@ final class UnitCompiler
                     argsOf($check,0);
                     $want = 'Int('.$status[$method].')';
                 }
-                $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
+                $read = $method==='assertOk' ? 'responseOk' : 'responseStatus';
+                if ($method==='assertOk') $want = 'Bool(true)';
+                $actual = $this->invoke($read.'($args[0])',[$response.'.clone()']);
             }
             $this->lines[] = 'assert_eq!('.$actual.', '.$want.', "'.$method.' at PHP line '.$check->getStartLine().'");';
             $this->recordCheck();
@@ -249,6 +283,35 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if ($x instanceof E\Isset_ && count($x->vars)===1) {
+            $target = $x->vars[0];
+            $access = '';
+            $keys = [];
+            while ($target instanceof E\ArrayDimFetch || $target instanceof E\PropertyFetch) {
+                if ($target instanceof E\ArrayDimFetch) {
+                    must($target->dim && ($this->simpleKey($target->dim) || $target->dim instanceof E\Variable),
+                        $target,'isset index');
+                    $keys[] = $target->dim;
+                    $access = '[$args['.count($keys).']]'.$access;
+                } else {
+                    must($target->name instanceof Identifier,$target,'isset member');
+                    $access = '->'.$target->name.$access;
+                }
+                $target = $target->var;
+            }
+            $base = $this->value($target);
+            if ($access==='') return 'Bool('.$base.' != Null)';
+            $args = [$base];
+            foreach ($keys as $key) $args[] = $this->value($key);
+            return $this->invoke('isset($args[0]'.$access.')',$args);
+        }
+        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
+            called($x->expr,['database_path'])) {
+            [$path] = argsOf($x->expr,1);
+            must($path instanceof S\String_ && preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$path->value),
+                $x,'literal database operation');
+            return $this->invoke('(static fn($path) => require $path)($args[0])',[$this->value($x->expr)]);
+        }
         if ($x instanceof E\Match_) return $this->selection($x);
         if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && (string)$x->name==='value' &&
             $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
@@ -309,6 +372,22 @@ final class UnitCompiler
             if ($x instanceof E\PropertyFetch && $x->name instanceof E\Variable) {
                 return $this->invoke('$args[0]->{$args[1]}',[$this->value($x->var),$this->value($x->name)]);
             }
+            if ($x instanceof E\MethodCall && !$x->name instanceof Identifier) {
+                $context = ($x->var instanceof E\Variable && $x->var->name==='this') ||
+                    (called($x->var,['test']) && !$x->var->args);
+                if ($context && ($x->name instanceof E\Variable || ($x->name instanceof E\BinaryOp\Concat &&
+                    $x->name->right instanceof S\String_ && $x->name->right->value==='Json'))) {
+                    $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\Error("Unknown JSON operation") }}';
+                    return $this->call($target,$x,[$this->value($x->var),$this->value($x->name)]);
+                }
+                if (!$context && !$x->args && $x->name instanceof E\Variable && $x->var instanceof E\MethodCall) {
+                    $base = $x->var;
+                    while ($base instanceof E\MethodCall) $base = $base->var;
+                    must($base instanceof E\StaticCall && $base->name instanceof Identifier &&
+                        in_array((string)$base->name,['factory','new'],true),$x,'dynamic member');
+                    return $this->invoke('factoryState($args[0],$args[1])',[$this->value($x->var),$this->value($x->name)]);
+                }
+            }
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
@@ -329,7 +408,7 @@ final class UnitCompiler
                 (($x->var instanceof E\Variable && $x->var->name==='this') || (called($x->var,['test']) && !$x->var->args))) {
                 return $this->call('$args[0]->'.$member,$x,[$this->value($x->var)]);
             }
-            must(!preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
+            must($x instanceof E\PropertyFetch || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
             $object = $this->value($x->var);
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
             return $this->call('$args[0]->'.$member,$x,[$object]);
@@ -347,6 +426,21 @@ final class UnitCompiler
                 $entries[$name] = '(text('.quoteRs($name).'),'.$this->localValue($name).')';
             }
             return 'Array(vec!['.implode(',',$entries).'])';
+        }
+        if (called($x,['file_get_contents'])) {
+            [$path] = argsOf($x,1);
+            return $this->invoke('readLocalFile($args[0])',[$this->value($path)]);
+        }
+        if (called($x,['var_export']) && count($x->args)===2) {
+            [$input,$flag] = argsOf($x,2);
+            must($flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true',$flag,'output not supported');
+            return $this->call('\\var_export',$x);
+        }
+        if (called($x,['preg_match','preg_match_all']) && count($x->args)===2) {
+            return $this->call('\\'.$x->name,$x);
+        }
+        if (called($x,['preg_replace','str_ireplace']) && count($x->args) <= ((string)$x->name==='preg_replace' ? 4 : 3)) {
+            return $this->call('\\'.$x->name,$x);
         }
         if (called($x,self::ARRAY_CALLBACKS) && $x->isFirstClassCallable()) {
             return $this->invoke('\\'.$x->name.'(...)',[]);
@@ -506,6 +600,9 @@ final class UnitCompiler
         }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
+            if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
+                return $this->invoke($this->name($x->class,true).'::class',[]);
+            }
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;
             if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
@@ -565,6 +662,25 @@ final class UnitCompiler
         return $this->simpleKey($x) ? $key : $this->invoke('array_key_first([$args[0] => true])',[$key]);
     }
 
+    private function constantValue(E $expr): bool
+    {
+        if ($expr instanceof E\ConstFetch && $expr->name->isUnqualified()) {
+            return isset($this->constants[(string)$expr->name]) ||
+                in_array((string)$expr->name,self::BUILTIN_CONSTANTS,true) || $this->literalValue($expr);
+        }
+        if ($expr instanceof E\BinaryOp && in_array($expr->getOperatorSigil(),['.','+','-','*','/','%','|','&'],true)) {
+            return $this->constantValue($expr->left) && $this->constantValue($expr->right);
+        }
+        if ($expr instanceof E\Array_) {
+            foreach ($expr->items as $item) {
+                if (!$item || $item->unpack || $item->byRef || ($item->key && !$this->constantValue($item->key)) ||
+                    !$this->constantValue($item->value)) return false;
+            }
+            return true;
+        }
+        return $this->literalValue($expr,true);
+    }
+
     private function literalValue($x, bool $allowClass = false): bool
     {
         if ($allowClass && $x instanceof E\ClassConstFetch) return $x->class instanceof Name && $x->name instanceof Identifier;
@@ -581,6 +697,23 @@ final class UnitCompiler
                 || !$this->literalValue($item->value,$allowClass)) return false;
         }
         return true;
+    }
+
+    // PHP supplies regex captures by reference. Return both outputs in one call.
+    private function captureMatches(E\FuncCall $call): string
+    {
+        must(count($call->args)<=5,$call,'regex signature');
+        $args = argsOf($call,count($call->args));
+        $target = $args[2];
+        must($target instanceof E\Variable && is_string($target->name),$call,'regex capture target');
+        $values = [$this->value($args[0]),$this->value($args[1])];
+        foreach (array_slice($args,3) as $arg) $values[] = $this->value($arg);
+        $pair = $this->invoke('(static function($args) { $count = \\'.$call->name.
+            '($args[0],$args[1],$matches,...array_slice($args,2)); return [$count,$matches]; })($args)',$values);
+        $local = '_matches_'.count($this->lines);
+        $this->lines[] = "let $local = $pair.get(&Int(1))?;";
+        $this->assignLocal($target->name,$local);
+        return $pair.'.get(&Int(0))?';
     }
 
     private function statement($stmt, $owner = null): void
@@ -609,6 +742,10 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\If_) {
+            if (called($stmt->cond,['preg_match','preg_match_all']) && count($stmt->cond->args)>=3) {
+                $stmt = clone $stmt;
+                $stmt->cond = new E\Variable('matchCount',['rustReceiver'=>$this->captureMatches($stmt->cond)]);
+            }
             if (!$owner || !$this->returnGuard($owner,$stmt)) $this->branch($stmt,$owner);
             return;
         }
@@ -616,6 +753,28 @@ final class UnitCompiler
         $x = $stmt->expr;
         if ($x instanceof E\Throw_) {
             $this->value($x);
+            return;
+        }
+        if (called($x,['preg_match','preg_match_all']) && count($x->args)>=3) {
+            $this->captureMatches($x);
+            return;
+        }
+        if (called($x,['sort','rsort','ksort','krsort','asort','arsort'])) {
+            must(in_array(count($x->args),[1,2],true),$x,'sort signature');
+            $args = argsOf($x,count($x->args));
+            $array = $args[0];
+            must($array instanceof E\Variable && is_string($array->name),$x,'local sort target');
+            $values = [$this->value($array)];
+            if (isset($args[1])) $values[] = $this->value($args[1]);
+            $sorted = $this->invoke('(static function($args) { \\'.$x->name.
+                '($args[0],$args[1] ?? SORT_REGULAR); return $args[0]; })($args)',$values);
+            $this->assignLocal($array->name,$sorted);
+            return;
+        }
+        if (called($x,['assert'])) {
+            [$condition] = argsOf($x,1);
+            $guard = $this->value($condition);
+            $this->lines[] = 'assert!(('.$guard.').truthy(), "assert at PHP line '.$x->getStartLine().'");';
             return;
         }
         if (called($x,['parse_str'])) {
@@ -629,7 +788,8 @@ final class UnitCompiler
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {
-            $rhs = $this->value($x->expr);
+            $rhs = called($x->expr,['preg_match','preg_match_all']) && count($x->expr->args)>=3
+                ? $this->captureMatches($x->expr) : $this->value($x->expr);
             $var = '_local_'.count($this->lines);
             $this->lines[] = "let $var = $rhs;";
             $this->assignLocal($x->var->name,$var);
@@ -699,7 +859,7 @@ final class UnitCompiler
         if ($this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
-        if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {
+        if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\NullsafeMethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {
             $this->value($x);
             return;
         }
@@ -728,21 +888,39 @@ final class UnitCompiler
             $this->eachArray(new T\Foreach_($subject,$item,['stmts'=>[new T\Expression($inner)]]),$owner);
             return;
         }
-        $negated = false;
-        $actual = null;
+        $negated = $pendingProperty = false;
+        $actual = $root = null;
         foreach ($chain as $call) {
             $method = (string)$call->name;
             if ($call instanceof E\PropertyFetch) {
-                must(!$negated && $method === 'not',$call,'unsupported property');
-                $negated = true;
+                must(!$negated,$call,'unsupported property');
+                if ($method==='not') {
+                    $negated = true;
+                    continue;
+                }
+                must(!preg_match('/^(to[A-Z]|__)/',$method) && !in_array($method,[
+                    'each','value','and','json','dump','dd','ddWhen','ddUnless','ray','sequence',
+                    'match','when','unless','any','opposite','expectation','original',
+                ],true) && $actual!=='exception',$call,'unsupported property');
+                if ($root===null) {
+                    $expr = $this->value($subject);
+                    $root = 'actual_'.$this->subjects++;
+                    $this->lines[] = "let $root = $expr;";
+                }
+                // A new path after an assertion starts at the original subject.
+                $source = $pendingProperty ? $actual : $root;
+                $actual = $this->invoke('(is_array($args[0]) ? ($args[0]["'.$method.'"] ?? null) : ($args[0]->'.$method.' ?? null))',
+                    [$source.'.clone()']);
+                $pendingProperty = true;
                 continue;
             }
             if ($method === 'and') {
-                must(!$negated && $actual !== null,$call,'invalid chain');
+                must(!$pendingProperty && !$negated && $actual !== null,$call,'invalid chain');
                 [$subject] = argsOf($call,1);
-                $actual = null;
+                $actual = $root = null;
                 continue;
             }
+            $pendingProperty = false;
             if ($method === 'toThrow' && !$negated && $actual === null) {
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && (string)$subject->returnType==='mixed')) &&
@@ -779,14 +957,22 @@ final class UnitCompiler
             if ($actual === null) {
                 $expr = $this->value($subject);
                 // Expected values can inline a helper with checks before this check is recorded.
-                $actual = 'actual_'.$this->subjects++;
+                $actual = $root = 'actual_'.$this->subjects++;
                 $this->lines[] = "let $actual = $expr;";
+            }
+            if ($method==='toMatch') {
+                [$pattern] = argsOf($call,1);
+                $matches = $this->invoke('regexMatches($args[0],$args[1])',[$actual.'.clone()',$this->value($pattern)]);
+                $this->lines[] = 'assert_eq!('.$matches.', Bool('.($negated?'false':'true').'), "toMatch at PHP line '.$call->getStartLine().'");';
+                $negated = false;
+                $this->recordCheck();
+                continue;
             }
             if ($method==='toBeInstanceOf') {
                 [$type] = argsOf($call,1);
                 must($type instanceof E\ClassConstFetch && $type->class instanceof Name && $type->name instanceof Identifier &&
                     (string)$type->name==='class',$call,'instance type');
-                $result = $this->invoke('($args[0] instanceof '.$this->name($type->class).')',[$actual.'.clone()']);
+                $result = $this->invoke('($args[0] instanceof '.$this->name($type->class,true).')',[$actual.'.clone()']);
                 $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'));';
                 $this->recordCheck();
                 $negated = false;
@@ -896,7 +1082,7 @@ final class UnitCompiler
             $negated = false;
             $this->recordCheck();
         }
-        must(!$negated && $actual !== null,$x,'incomplete expectation');
+        must(!$pendingProperty && !$negated && $actual !== null,$x,'incomplete expectation');
     }
 
     private function rowLabel(array $values): string
@@ -1148,7 +1334,7 @@ final class UnitCompiler
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {
                         $name = (string)$constant->name;
-                        must(!isset($this->constants[$name]) && $this->literalValue($constant->value,true),$stmt,'complex constant');
+                        must(!isset($this->constants[$name]) && $this->constantValue($constant->value),$stmt,'complex constant');
                         $this->constants[$name] = $constant->value;
                     }
                     continue;
@@ -1169,8 +1355,15 @@ final class UnitCompiler
                     $this->datasets[$key] = $table;
                     continue;
                 }
-                if (called($x,['uses'])) {
-                    must($x->args,$x,'empty uses');
+                $grouped = false;
+                while ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='group') {
+                    foreach (argsOf($x,count($x->args)) as $group) lit($group);
+                    $x = $x->var;
+                    $grouped = true;
+                }
+                if (called($x,['uses']) || ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
+                    (string)$x->name==='use' && called($x->var,['pest']) && !$x->var->args)) {
+                    must($grouped || $x->args,$x,'empty uses');
                     foreach (argsOf($x,count($x->args)) as $arg) {
                         must($arg instanceof E\ClassConstFetch && $arg->class instanceof Name &&
                             $arg->name instanceof Identifier && (string)$arg->name === 'class',$arg,'dynamic uses');

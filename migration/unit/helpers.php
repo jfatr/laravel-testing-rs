@@ -86,8 +86,13 @@ trait UnitHelpers
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
+        $spread = false;
         foreach ($call->args as $i=>$arg) {
-            must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'helper argument modifier');
+            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'helper argument modifier');
+            if ($arg->unpack) {
+                must($variadic && !$named && $i===$fixed && $i===count($call->args)-1,$arg,'helper spread position');
+                $spread = true;
+            }
             if ($arg->name) {
                 $named = true;
                 $i = $positions[(string)$arg->name] ?? ($variadic ? (string)$arg->name : null);
@@ -110,7 +115,16 @@ trait UnitHelpers
             }
             foreach ($fn->params as $i=>$param) {
                 must(!$param->byRef && !$param->attrGroups,$param,'helper reference or attribute');
-                if ($param->variadic) {
+                if ($param->variadic && $spread) {
+                    // Let PHP enforce the variadic type and reject duplicate named inputs.
+                    $prefix = [];
+                    foreach (array_keys($positions) as $key) $prefix[] = '$'.$key;
+                    $type = $param->type ? $this->typeSignature($param->type).' ' : '';
+                    $rest = '$'.$param->var->name;
+                    $prefix[] = $type.'...'.$rest;
+                    $inputs = str_repeat('null,',$fixed).'...$args[0]';
+                    $val = $this->invoke('(static fn('.implode(',',$prefix).') => '.$rest.')('.$inputs.')',[$actuals[$fixed]]);
+                } elseif ($param->variadic) {
                     $items = [];
                     foreach ($actuals as $key=>$value) {
                         if (is_int($key) && $key<$fixed) continue;

@@ -40,6 +40,11 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
         }
         $expr = $statement instanceof T\Expression ? $statement->expr : null;
         if ($capture && called($expr,['beforeEach','afterEach'])) continue;
+        if ($capture && $expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
+            (string)$expr->name==='group' && called($expr->var,['describe'])) {
+            foreach (argsOf($expr,count($expr->args)) as $group) lit($group);
+            $expr = $expr->var;
+        }
         if ($expr && called($expr, ['describe'])) {
             [$title, $closure] = argsOf($expr, 2);
             must($closure instanceof E\Closure && !$closure->params && !$closure->uses
@@ -53,7 +58,9 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
                 ($expr->expr instanceof E\Closure && !$expr->expr->uses) ||
                 $expr->expr instanceof PhpParser\Node\Scalar\String_ ||
                 $expr->expr instanceof PhpParser\Node\Scalar\Int_ ||
-                $expr->expr instanceof PhpParser\Node\Scalar\Float_)) {
+                $expr->expr instanceof PhpParser\Node\Scalar\Float_ ||
+                ($expr->expr instanceof E\ClassConstFetch && $expr->expr->class instanceof PhpParser\Node\Name &&
+                    $expr->expr->name instanceof Identifier))) {
             $locals[$expr->var->name] = $statement;
             continue;
         }
@@ -62,7 +69,9 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             $dynamic = (new PhpParser\NodeFinder)->findFirst([$expr->expr], static fn($n) =>
                 !($n instanceof E\Array_ || ($n instanceof PhpParser\Node\ArrayItem && !$n->unpack && !$n->byRef)
                     || $n instanceof PhpParser\Node\Scalar\String_ || $n instanceof PhpParser\Node\Scalar\Int_
-                    || $n instanceof PhpParser\Node\Scalar\Float_));
+                    || $n instanceof PhpParser\Node\Scalar\Float_ || $n instanceof PhpParser\Node\Name
+                    || $n instanceof Identifier || $n instanceof E\ClassConstFetch || $n instanceof E\ConstFetch
+                    || $n instanceof E\UnaryMinus));
             must(!$dynamic,$expr,'dynamic shared fixture');
             $locals[$expr->var->name] = $statement;
             continue;

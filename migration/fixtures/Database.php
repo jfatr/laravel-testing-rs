@@ -18,7 +18,10 @@ it('reloads a model and checks the response', function (): void {
 
 it('starts with an isolated account', function (): void {
     expect($this->user->fresh()->name)->toBe('Alice');
-    $this->getJson('/other')->assertNotFound();
+    $verb = 'get';
+    $this->{$verb.'Json'}('/other')->assertNotFound();
+    $state = 'renamed';
+    expect(Account::factory()->count(1)->{$state}()->create()->first()->name)->toBe('Changed');
 });
 
 it('checks model keys and an explicit connection', function (): void {

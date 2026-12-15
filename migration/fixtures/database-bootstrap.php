@@ -24,6 +24,7 @@ final class Account extends Model
 final class AccountFactory extends Factory
 {
     protected $model = Account::class;
+    public function renamed(): self { return $this->state(['name'=>'Changed']); }
     public function definition(): array { return ['name'=>'Default']; }
 }
 

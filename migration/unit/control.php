@@ -458,6 +458,9 @@ trait UnitControl
                 $node = $param->default;
                 if ($node instanceof E\ClassConstFetch && $node->class instanceof PhpParser\Node\Name && $node->name instanceof Identifier) {
                     $default = ' = '.$this->name($node->class).'::'.$node->name;
+                } elseif ($node instanceof E\PropertyFetch && $node->var instanceof E\ClassConstFetch &&
+                    $this->literalValue($node,true)) {
+                    $default = ' = '.$this->name($node->var->class).'::'.$node->var->name.'->'.$node->name;
                 } else {
                     must($this->literalValue($node),$node,'dynamic callback default');
                     $default = ' = '.(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node);

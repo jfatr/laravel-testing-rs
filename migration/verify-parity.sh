@@ -26,6 +26,51 @@ test('retains the asserted instance',function () {
     $item = expect($source)->toBeInstanceOf(stdClass::class)->value;
     expect($item)->toBe($source);
 });
+test('paths restart at the original subject',function () {
+    $data = ['record'=>(object)['key'=>'AB-123'], 'active'=>true];
+    expect($data)->record->key->toMatch('/^AB-[0-9]+$/')
+        ->active->toBeTrue()->absent->toBeNull();
+    expect((object)['status'=>'ready'])->status->not->toMatch('/^closed$/');
+});
+test('evaluates a property subject once',function () {
+    $calls = 0;
+    $read = function () use (&$calls) {
+        $calls++;
+        return ['number'=>4,'label'=>'four'];
+    };
+    expect($read())->number->toBe(4)->label->toBe('four');
+    expect($calls)->toBe(1);
+});
+function collectLabels(string $head, string ...$labels): array {
+    return [$head,$labels];
+}
+function forwardLabels(string ...$labels): array {
+    return collectLabels('head', ...($labels ?: ['fallback']));
+}
+test('forwards a variadic tail into a helper',function () {
+    expect(forwardLabels())->toBe(['head',['fallback']]);
+    expect(forwardLabels('one',last:'two'))->toBe(['head',[0=>'one','last'=>'two']]);
+});
+test('keeps captures across branches and sorts local arrays',function () {
+    $values = [];
+    if (preg_match('/id=(\d+)/','id=15',$match)) {
+        $values[] = $match[1];
+    }
+    $count = preg_match_all('/[0-9]+/','32 and 8',$all);
+    expect($count)->toBe(2);
+    $items = array_merge($values,$all[0]);
+    sort($items,SORT_NUMERIC);
+    expect($items)->toBe(['8','15','32']);
+    expect(isset($all[0][1]))->toBeTrue();
+    expect(isset($all[2][4]))->toBeFalse();
+    preg_match('/missing/','id=15',$match);
+    expect($match)->toBe([]);
+});
+test('reads nested fields and foreign class names',function () {
+    $object = (object)['items'=>['key'=>null]];
+    expect(isset($object->items['key']))->toBeFalse();
+    expect(External\Record::class)->toBe('External\\Record');
+});
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" || { cat "$dest/out/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
@@ -47,16 +92,22 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==8 || $original!==$actual) {
+if (count($actual)!==13 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 8 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 13 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
 test('later item fails',function () { expect([1,2,3])->each->not->toBe(3); });
+test('wrong sibling',function () {
+    expect(['child'=>['key'=>1],'key'=>2])->child->key->toBe(1)->key->toBe(1);
+});
+test('invalid input cannot pass a negated pattern',function () {
+    expect(7)->not->toMatch('/x/');
+});
 test('wrong type',function () {
     $item = expect(new stdClass())->toBeInstanceOf(DateTime::class)->value;
     expect($item)->not->toBeNull();
@@ -65,4 +116,4 @@ PHP
 php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 2 failed' "$dest/errors"
+grep -q '0 passed; 4 failed' "$dest/errors"

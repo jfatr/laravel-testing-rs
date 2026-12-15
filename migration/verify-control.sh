@@ -274,3 +274,34 @@ if "$dest/invalid/run" > "$dest/invalid.log" 2>&1; then exit 1; fi
 grep -q 'unhandled match expression' "$dest/invalid.log"
 grep -q 'asClosure' "$dest/invalid.log"
 grep -q '0 passed; 2 failed' "$dest/invalid.log"
+mkdir "$dest/operations"
+export UNIT_BOOTSTRAP="$dest/paths.php"
+cat > "$UNIT_BOOTSTRAP" <<'PHP'
+<?php
+function database_path(string $path): string { return __DIR__.'/'.$path; }
+PHP
+echo '<?php return 42;' > "$dest/operations/example.php"
+printf 'sample' > "$dest/input.txt"
+cat > "$dest/paths-test.php" <<'PHP'
+<?php
+uses()->group('fixtures');
+test('reads local fixtures at runtime', function () {
+    $value = require database_path('operations/example.php');
+    assert($value === 42);
+    expect($value)->toBe(42);
+    expect(file_get_contents(database_path('input.txt')))->toBe('sample');
+});
+PHP
+php migration/unit.php "$dest/paths-test.php" "$dest/paths"
+rustc --edition 2021 --test -D warnings "$dest/paths/tests.rs" -o "$dest/paths/run"
+"$dest/paths/run"
+sed 's@operations/example.php@../example.php@' "$dest/paths-test.php" > "$dest/outside.php"
+status=0
+php migration/unit.php "$dest/outside.php" "$dest/outside" || status=$?
+test "$status" = 2
+test ! -f "$dest/outside/tests.rs"
+sed "s@database_path('input.txt')@'php://memory'@" "$dest/paths-test.php" > "$dest/stream.php"
+php migration/unit.php "$dest/stream.php" "$dest/stream"
+rustc --edition 2021 --test -D warnings "$dest/stream/tests.rs" -o "$dest/stream/run"
+if "$dest/stream/run" > "$dest/stream.log" 2>&1; then exit 1; fi
+grep -q 'Expected a local file' "$dest/stream.log"

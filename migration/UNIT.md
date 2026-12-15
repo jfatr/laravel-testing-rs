@@ -14,7 +14,16 @@ Helper files after the output path are optional. Supply the same files to
 both commands. The compiler indexes global function declarations without
 executing the files. It recognizes simple function_exists guards. It does
 not install Pest.php hooks, configure tenants or resolve runtime datasets.
-It records the source and helper hashes in the manifest.
+It records the source and helper hashes in the manifest. Pass the helper
+files referenced by the suite explicitly, as separate arguments after
+Pest.php. The compiler does not follow arbitrary includes. Keep that list
+fixed when comparing compiler versions.
+
+The audit counts declarations for which translation succeeded. A dataset
+may generate multiple Rust cases. Neither count measures executed cases,
+passing cases or code coverage. Compare generated binaries against the
+original suite in an equivalent isolated application environment before
+retiring any Pest tests.
 
 The manifest's checks field counts generated assertion sites. Branches,
 loops and callbacks can execute each site zero or more times. To print
@@ -51,6 +60,25 @@ object construction, class constants, named arguments, method calls,
 properties and scalar operations. Simple local and shared helper bodies
 are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
+
+Property expectations restart from the original subject after a check.
+The PHP adapter uses PCRE for toMatch and rejects invalid patterns even
+when negated. Local capture arrays from preg_match and preg_match_all can
+be used in subsequent checks. A translated PHP assert runs as a Rust
+guard even when PHP assertions are disabled and adds no Pest check.
+
+Run only trusted tests with a trusted bootstrap. Single-argument
+file_get_contents reads existing local files without stream wrappers.
+A require of database_path('operations/example.php') runs in PHP at test
+time. Only literal filenames made of letters, digits, underscores and
+hyphens with a .php extension in that directory are accepted. The
+compiler never executes the operation during analysis.
+
+Dynamic factory states must be public instance methods on a concrete
+factory, take no required arguments and return a factory. Laravel MCP
+response assertions can be exercised with
+
+    bash migration/verify-mcp.sh path/to/vendor/autoload.php
 
 Anonymous test doubles can extend an application class, implement
 interfaces and use traits. Rust evaluates the constructor arguments.

@@ -21,6 +21,11 @@ test('enum data',function (Status $state,string $name) {
     expect($state)->toBeIn([Status::Ready,Status::Closed]);
     expect(ALLOWED)->toEqualCanonicalizing([Status::Closed,Status::Ready]);
 })->with(['first'=>[Status::Ready,Status::Ready->value],'second'=>[Status::Closed,'closed']]);
+test('enum defaults resolve the imported case',function () {
+    $read = fn(string $key = Status::Ready->value, string $label = Status::Closed->name) => [$key,$label];
+    expect($read())->toBe(['ready','Closed']);
+    expect($read('override'))->toBe(['override','Closed']);
+});
 test('loose comparison',function () {
     parse_str('a=b&n=2',$query);
     $this->assertSame('b',$query['a']);
@@ -40,7 +45,7 @@ sed "s/\\[2,2,1\\]/[2,1,1]/" "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualCanonicalizing at PHP line' "$dest/log"
-grep -q '2 passed; 1 failed' "$dest/log"
+grep -q '3 passed; 1 failed' "$dest/log"
 cat > "$dest/delta.php" <<'PHP'
 <?php
 test('inside tolerance',function () {

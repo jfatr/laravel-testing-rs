@@ -85,6 +85,54 @@ function apiResponse(\LaravelJsonApi\Testing\TestResponse $response): \LaravelJs
     return $response;
 }
 
+function factoryState(\Illuminate\Database\Eloquent\Factories\Factory $factory, string $state): object
+{
+    $base = \Illuminate\Database\Eloquent\Factories\Factory::class;
+    if (!method_exists($factory,$state) || method_exists($base,$state) ||
+        preg_match('/^(?:__|assert|expect|should|mock)/i',$state)) {
+        throw new \Error('Unknown factory state');
+    }
+    $method = new \ReflectionMethod($factory,$state);
+    if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters()) {
+        throw new \Error('Invalid factory state');
+    }
+    $result = $factory->$state();
+    if (!$result instanceof $base) throw new \Error('Expected a factory state');
+    return $result;
+}
+
+function readLocalFile(string $path): string|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
+    return file_get_contents($path);
+}
+
+function regexMatches(mixed $value, mixed $pattern): bool
+{
+    if (!is_string($value) || !is_string($pattern)) throw new \Error('Expected strings for toMatch');
+    $result = preg_match($pattern,$value);
+    if ($result===false) throw new \Error('Invalid regular expression');
+    return $result===1;
+}
+
+function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse $response): object
+{
+    return $response;
+}
+
+function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse $response): object
+{
+    return $response;
+}
+
+function responseOk(mixed $response): bool
+{
+    if ($response instanceof \Laravel\Mcp\Server\Testing\TestResponse) {
+        return $response->assertOk() === $response;
+    }
+    return responseStatus($response) === 200;
+}
+
 function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
 {
     return $response;
