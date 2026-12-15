@@ -100,6 +100,8 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     $laravel = __DIR__.'/../tenancy/vendor/autoload.php';
     foreach ([
         ['verify-control.sh'],
+        ['verify-datasets.sh'],
+        ['verify-parity.sh'],
         ['verify-comparisons.sh',$phpunit],
         ['verify-fakes.sh',$laravel,$phpunit],
     ] as $suite) {

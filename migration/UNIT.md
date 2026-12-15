@@ -69,7 +69,11 @@ scalar shorthand and positional lists of literal arguments. Named rows
 can reference class constants, enum cases, names and backing values.
 These are evaluated at runtime by the PHP application. Anonymous
 rows also accept resolvable class-name literals and use compact labels
-with duplicate counters. Dynamic providers,
+with duplicate counters. Multiple with modifiers form a Cartesian product
+in declaration order. Named rows may supply zero-argument arrows for
+explicitly typed parameters. Closure parameters keep the callable.
+Other supported parameters evaluate the expression after setup.
+Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. A variadic parameter collects extra positional
@@ -146,6 +150,10 @@ and standalone increments and decrements. Unsetting a shared local,
 using it as a loop target or counter, and capturing an unavailable local
 require review. Helpers and callbacks support typed variadic parameters.
 Parameters passed by reference still require review.
+
+A single each assertion can check every element of an iterable, including
+a negated assertion with literal arguments. Reading value after a positive
+toBeInstanceOf check retains the original object.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
@@ -244,3 +252,7 @@ With the tenancy and baseline Composer dependencies installed, run
 control-flow, comparison and Laravel fake fixtures used by GitHub Actions.
 The standalone verify-fakes.sh command with a single Laravel and Mockery
 autoload file also exercises the facade spy and notification fixtures.
+
+The public parity fixture runs the original Pest declarations and the
+generated Rust suite separately. It compares ordered case names and
+runtime assertion counts. Pest is required only for the reference run.

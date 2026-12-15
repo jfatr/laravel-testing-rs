@@ -250,6 +250,21 @@ final class UnitCompiler
     private function value($x): string
     {
         if ($x instanceof E\Match_) return $this->selection($x);
+        if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && (string)$x->name==='value' &&
+            $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
+            (string)$x->var->name==='toBeInstanceOf' && called($x->var->var,['expect'])) {
+            // Keep the asserted object, evaluating the subject exactly once.
+            [$subject] = argsOf($x->var->var,1);
+            $expr = $this->value($subject);
+            $local = '_asserted_'.count($this->lines);
+            $this->lines[] = "let $local = $expr;";
+            $check = clone $x->var;
+            $check->var = clone $check->var;
+            $receiver = new E\Variable('receiver',['rustReceiver'=>$local.'.clone()']);
+            $check->var->args = [new PhpParser\Node\Arg($receiver)];
+            $this->statement(new T\Expression($check));
+            return $local;
+        }
         if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) return $this->callback($x);
         if ($x instanceof E\Throw_ && $x->expr instanceof E\New_ && $x->expr->class instanceof Name) {
             $class = $this->name($x->expr->class);
@@ -696,6 +711,23 @@ final class UnitCompiler
         }
         must(called($x,['expect']) && $chain,$x,'expected assertion');
         [$subject] = argsOf($x,1);
+        if ($chain[0] instanceof E\PropertyFetch && (string)$chain[0]->name==='each') {
+            $check = end($chain);
+            $negate = count($chain)===3 && $chain[1] instanceof E\PropertyFetch && (string)$chain[1]->name==='not';
+            must((count($chain)===2 || $negate) && $check instanceof E\MethodCall &&
+                (string)$check->name!=='and',$check,'unsupported each chain');
+            // Effectful arguments would have to be evaluated once before the loop.
+            foreach (argsOf($check,count($check->args)) as $arg) {
+                must($this->literalValue($arg),$arg,'nonliteral each argument');
+            }
+            $item = new E\Variable('@each');
+            $expect = clone $x;
+            $expect->args = [new PhpParser\Node\Arg($item)];
+            $inner = clone $check;
+            $inner->var = $negate ? new E\PropertyFetch($expect,'not') : $expect;
+            $this->eachArray(new T\Foreach_($subject,$item,['stmts'=>[new T\Expression($inner)]]),$owner);
+            return;
+        }
         $negated = false;
         $actual = null;
         foreach ($chain as $call) {
@@ -901,21 +933,48 @@ final class UnitCompiler
 
     private function variants($case): array
     {
-        $table = $exception = null;
+        $tables = [];
+        $exception = null;
         while ($case instanceof E\MethodCall) {
             must($case->name instanceof Identifier,$case,'modifier');
             $modifier = (string)$case->name;
             if ($modifier==='group') {
                 foreach (argsOf($case,count($case->args)) as $group) lit($group);
-            } elseif ($modifier==='with' && !$table) {
+            } elseif ($modifier==='with') {
                 [$table] = argsOf($case,1);
+                array_unshift($tables,$table);
             } elseif ($modifier==='throws' && !$exception) {
                 $exception = $this->exceptionSpec($case);
             } else must(false,$case,'modifier');
             $case = $case->var;
         }
         must(called($case,['it','test']),$case,'modifier');
-        if (!$table) return [[$case,null,[],$exception]];
+        if (!$tables) return [[$case,null,[],$exception]];
+        $rows = [[$case,null,[],$exception]];
+        foreach ($tables as $table) {
+            $options = $this->datasetRows($table);
+            $next = [];
+            foreach ($rows as [, $prefix,$params]) {
+                foreach ($options as [$label,$values]) {
+                    $name = $prefix===null ? $label : $prefix.' / '.$label;
+                    $next[] = [$case,$name,[...$params,...$values],$exception];
+                }
+            }
+            $rows = $next;
+        }
+        $counts = array_count_values(array_column($rows,1));
+        $seen = [];
+        foreach ($rows as $i=>[, $label]) {
+            if ($counts[$label]>1) {
+                $seen[$label] = ($seen[$label] ?? 0)+1;
+                $rows[$i][1] .= ' #'.$seen[$label];
+            }
+        }
+        return $rows;
+    }
+
+    private function datasetRows($table): array
+    {
         if ($table instanceof S\String_) {
             must(isset($this->datasets[$table->value]),$table,'external dataset');
             $table = $this->datasets[$table->value];
@@ -937,7 +996,11 @@ final class UnitCompiler
                     $values[$index] = new S\String_(ltrim($this->name($value->class),'\\'),$value->getAttributes());
                 }
             }
-            foreach ($values as $value) must($this->literalValue($value,$item->key!==null),$item,'literal dataset required');
+            foreach ($values as $value) {
+                if ($item->key && $value instanceof E\ArrowFunction && !$value->params &&
+                    !$value->byRef && !$value->attrGroups) continue;
+                must($this->literalValue($value,$item->key!==null),$item,'literal dataset required');
+            }
             if ($item->key) {
                 must($item->key instanceof S\String_ && !is_numeric($item->key->value),$item,'dataset key');
                 $key = lit($item->key);
@@ -945,15 +1008,7 @@ final class UnitCompiler
                 $keys[$key] = true;
                 $label = 'dataset "'.$key.'"';
             } else $label = '('.$this->rowLabel($values).')';
-            $rows[] = [$case,$label,$values,$exception];
-        }
-        $counts = array_count_values(array_column($rows,1));
-        $seen = [];
-        foreach ($rows as $i=>[, $label]) {
-            if ($counts[$label]>1) {
-                $seen[$label] = ($seen[$label] ?? 0)+1;
-                $rows[$i][1] .= ' #'.$seen[$label];
-            }
+            $rows[] = [$label,$values];
         }
         return $rows;
     }
@@ -985,6 +1040,25 @@ final class UnitCompiler
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
             $value = $params[$j];
+            if ($value instanceof E\ArrowFunction) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
+                    ($type instanceof Name || ($type instanceof Identifier &&
+                    in_array((string)$type,['string','int','bool','float','array'],true))),
+                    $param,'ambiguous bound dataset parameter');
+                // Dataset closures are created outside the test's parameter scope.
+                $saved = $this->variables;
+                $this->variables = [];
+                if ($type instanceof Name && $this->name($type,true)==='\\Closure') {
+                    $bound = $this->callback($value);
+                } else {
+                    $bound = $this->functionResult($value,$value->expr);
+                }
+                $this->variables = $saved;
+                $resolved = $this->checkedType($type,$bound);
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
+                continue;
+            }
             if ($value instanceof E\ClassConstFetch || $value instanceof E\PropertyFetch) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'dataset parameter');
                 $resolved = $this->checkedType($type,$this->value($value));
