@@ -93,3 +93,18 @@ SOURCE);
     foreach(glob("$dir/*") as $file) unlink($file);
     rmdir($dir);
 }
+
+// Public fixtures use separate Composer projects for Laravel and PHPUnit.
+if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
+    $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
+    $laravel = __DIR__.'/../tenancy/vendor/autoload.php';
+    foreach ([
+        ['verify-control.sh'],
+        ['verify-comparisons.sh',$phpunit],
+        ['verify-fakes.sh',$laravel,$phpunit],
+    ] as $suite) {
+        echo "Running $suite[0]\n";
+        $proc = proc_open(['bash',...$suite],[], $pipes,__DIR__);
+        check(proc_close($proc)===0,$suite[0]);
+    }
+}

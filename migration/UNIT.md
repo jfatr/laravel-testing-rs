@@ -236,3 +236,11 @@ Neither includes cases from the hybrid step runner. Exit code 2 from
 unit.php means the source was not completely translated. Compare manifest
 labels, counts, failures and side effects with Pest before accepting a
 migration. Type checking alone cannot verify the application contract.
+
+### Public unit fixtures
+
+With the tenancy and baseline Composer dependencies installed, run
+`VERIFY_RUST_UNITS=1 php migration/test.php` to include the generated Rust
+control-flow, comparison and Laravel fake fixtures used by GitHub Actions.
+The standalone verify-fakes.sh command with a single Laravel and Mockery
+autoload file also exercises the facade spy and notification fixtures.

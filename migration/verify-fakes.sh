@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 dest=$(mktemp -d)
 trap 'rm -rf -- "$dest"' EXIT
 export AUTOLOAD_PATH="${1:?Supply an absolute Composer autoload path with Laravel and Mockery}"
+# An optional separate PHPUnit autoloader runs the public fixtures without Mockery.
+export FIXTURE_PHPUNIT="${2:-}"
 export UNIT_BOOTSTRAP="$dest/boot.php"
 cat > "$dest/boot.php" <<'PHP'
 <?php
@@ -11,11 +13,14 @@ namespace App;
 use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, NotificationFake};
 require getenv('AUTOLOAD_PATH');
+if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
 final class Item { public function __construct(public int $id) {} }
-Bus::swap(new BusFake(\Mockery::mock(\Illuminate\Contracts\Bus\QueueingDispatcher::class)));
+$container = new \Illuminate\Container\Container();
+$container->instance('config',new \Illuminate\Config\Repository(['mail'=>['default'=>'array']]));
+Bus::swap(new BusFake(new \Illuminate\Bus\Dispatcher($container)));
 Event::swap(new EventFake(new \Illuminate\Events\Dispatcher()));
 Queue::swap(new QueueFake(new \Illuminate\Container\Container()));
-Mail::swap(new MailFake(\Mockery::mock(\Illuminate\Mail\MailManager::class,['getDefaultDriver'=>'array'])));
+Mail::swap(new MailFake(new \Illuminate\Mail\MailManager($container)));
 Notification::swap(new NotificationFake());
 Http::swap(new \Illuminate\Http\Client\Factory());
 Http::record();
@@ -67,6 +72,8 @@ for n in 0 2; do
     if (set -e; run_case "bad$n") > "$dest/log" 2>&1; then exit 1; fi
     grep -q 'assertSentCount at PHP line' "$dest/log"
 done
+# The remaining notification fixtures also exercise a Mockery facade spy.
+if [[ -n "$FIXTURE_PHPUNIT" ]]; then exit 0; fi
 cat >> "$dest/boot.php" <<'PHP'
 final class Recipient {
     public function getKey(): int { return 12; }
