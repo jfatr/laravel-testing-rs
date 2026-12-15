@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
+    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
 )]
 struct Args {
     #[arg(long)]

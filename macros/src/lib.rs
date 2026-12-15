@@ -20,11 +20,17 @@ pub fn laravel_test(attr: TokenStream, item: TokenStream) -> TokenStream {
     parse_macro_input!(attr with parser);
     let php = (only != "rust").then(|| {
         quote! {
-          #[tokio::test] async fn php(){let _timer=laravel_testing::Timer::start(module_path!(),"php");laravel_testing::run_php(super::#name).await;}
+            #[test]
+            fn php() {
+                laravel_testing::run_case(module_path!(), None, |app| Box::pin(super::#name(app)));
+            }
         }
     });
-    let rust=(only!="php").then(||quote!{
-   #[tokio::test] async fn rust(){let _timer=laravel_testing::Timer::start(module_path!(),"rust");laravel_testing::run_rust(crate::application,super::#name).await;}
- });
+    let rust = (only != "php").then(|| quote! {
+        #[test]
+        fn rust() {
+            laravel_testing::run_case(module_path!(), Some(crate::application), |app| Box::pin(super::#name(app)));
+        }
+    });
     quote! {#f mod #name {#php #rust}}.into()
 }

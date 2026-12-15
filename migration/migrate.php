@@ -155,11 +155,21 @@ function saveNew(string $path, string $contents): void
     }
 }
 
-function saveSuite(string $out, array $report, string $body): void
+function saveSuite(string $out, array $report, string $body, bool $reuse = false): void
 {
+    $json = json_encode($report, JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n";
+    $rust = $body === '' ? '' : 'include!("support/application.rs");'."\n".$body."\n";
+    if ($reuse) {
+        $manifest = $out.'.json';
+        if (is_link($manifest) || !is_file($manifest) || file_get_contents($manifest) !== $json ||
+            is_link($out) || ($rust === '' ? file_exists($out) : (!is_file($out) || file_get_contents($out) !== $rust))) {
+            throw new RuntimeException("Suite differs, choose a new prefix: $out");
+        }
+        return;
+    }
     if (file_exists($out) || file_exists($out.'.json')) throw new RuntimeException("Suite already exists: $out");
-    saveNew($out.'.json',json_encode($report, JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n");
-    if ($body !== '') saveNew($out, 'include!("support/application.rs");'."\n".$body."\n");
+    saveNew($out.'.json', $json);
+    if ($rust !== '') saveNew($out, $rust);
 }
 
 if (realpath($argv[0]) === __FILE__) {

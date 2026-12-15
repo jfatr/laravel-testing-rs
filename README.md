@@ -74,6 +74,25 @@ by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
 compare 30 browser cases across ten files. Check the build time separately
 from the per-round medians.
 
+For repeated runs, append `--reuse` after `--combined baseline`. This creates
+the suite on first use and preserves file timestamps on a byte-for-byte match
+of the generated Rust, index and manifest. Changed sources or local edits
+require a new prefix. Cargo still checks dependencies on every invocation.
+Each test has its own Tokio runtime and browser context on first visit.
+The macro shares the compiled setup and teardown code across cases.
+
+For a warm benchmark, run the following command twice. The optional Node
+compile cache can reduce Playwright driver startup on supported Node versions.
+Each round still launches a fresh browser process.
+
+```bash
+KEEP_LOAD_SUITE=1 NODE_COMPILE_CACHE="$PWD/target/node-cache" bash bench-load.sh 4 3
+```
+
+This keeps `tests/generated_load.rs`, `tests/generated_load.rs.json` and
+`tests/generated_load.batch.json`. Remove those generated files before
+switching back to the temporary benchmark or running every Cargo test target.
+
 Supported cases include it/test with a literal name, an ordinary closure, relative visits, press, simple text clicks, fill with explicit selectors, text equality, path, URL and visible or absent text assertions. The known.txt fingerprints describe the included beforeEach, afterEach, one-repeat expression and effect-check closure, in that order. They are recognized by normalized AST for the bundled fixture only. Arbitrary hooks, datasets, factories and unknown calls require review. Exit 2 means at least one review item. No partial test is emitted for an unsupported case. Review generated selectors and adapt project-specific helpers manually or with a coding assistant. No source is sent to an AI service.
 
 Compare runs Pest once per source file and the Rust runner once for both backends. It checks the source hash, exact JUnit labels and per-backend identities. Regenerate manifests created before the pest_name field. The PHP CLI requires SimpleXML. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.

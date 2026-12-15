@@ -38,6 +38,15 @@ try {
     check(proc_close($proc) === 2, 'invalid source must require review');
     $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
     check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
+    $reuse = static function () use ($dir): int {
+        $cmd = [PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','grouped','--combined','.','--reuse'];
+        return proc_close(proc_open($cmd, [2=>['file',"$dir/errors",'w']], $pipes, $dir));
+    };
+    $suite = "$dir/tests/grouped.rs";
+    touch($suite, 1234567890);
+    check($reuse() === 2, 'reused suite must preserve review status');
+    clearstatcache();
+    check(filemtime($suite) === 1234567890, 'unchanged suite was rewritten');
     $xml = "$dir/report.xml";
     file_put_contents($xml, '<testsuite><testcase name="it same" file="src/CTest.php"/><testcase name="it same" file="src/BTest.php"/></testsuite>');
     $results = pestResults($manifest, $xml, $dir);
@@ -49,6 +58,11 @@ try {
     } catch (RuntimeException $error) {
         check(str_contains($error->getMessage(),'Unexpected source'), 'source hash mismatch');
     }
+    check($reuse() !== 2 && str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'accepted stale manifest');
+    file_put_contents("$dir/src/CTest.php", $sample."\n");
+    file_put_contents($suite, '// local edit');
+    check($reuse() !== 2 && file_get_contents($suite) === '// local edit' &&
+        str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'overwrote a local edit');
     echo "ok grouped migration\n";
 } finally {
     foreach (['src','tests'] as $folder) {

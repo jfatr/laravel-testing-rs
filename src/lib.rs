@@ -167,6 +167,27 @@ impl TestApp {
         assert_eq!(actual, n, "pushed {class}")
     }
 }
+// Compile the runtime and both server lifecycles once for all macro-generated
+// tests. Only the scenario future itself varies from case to case.
+#[doc(hidden)]
+pub fn run_case(
+    module: &str,
+    factory: Option<fn() -> Application>,
+    test: fn(TestApp) -> std::pin::Pin<Box<dyn Future<Output = ()>>>,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("cannot create test runtime");
+    runtime.block_on(async {
+        let _timer = Timer::start(module, if factory.is_some() { "rust" } else { "php" });
+        match factory {
+            Some(create) => run_rust(create, test).await,
+            None => run_php(test).await,
+        }
+    });
+}
+
 async fn exercise(
     url: &str,
     case_id: Option<String>,

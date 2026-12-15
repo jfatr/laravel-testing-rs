@@ -15,6 +15,10 @@ for i in {2..10}; do
   (set -C; cat baseline/tests/ParityTest.php > "$f")
   files+=("$f")
 done
-php migration/batch.php baseline/tests "$suite" --combined baseline
-files+=("tests/$suite.rs" "tests/$suite.rs.json" "tests/$suite.batch.json")
+if [[ ${KEEP_LOAD_SUITE:-0} == 1 ]]; then
+  php migration/batch.php baseline/tests "$suite" --combined baseline --reuse
+else
+  php migration/batch.php baseline/tests "$suite" --combined baseline
+  files+=("tests/$suite.rs" "tests/$suite.rs.json" "tests/$suite.batch.json")
+fi
 cargo laravel-test --backend php --pest baseline --suite "$suite" --workers "${1:-4}" --repeat "${2:-3}" --report "${3:-load-report.json}"
