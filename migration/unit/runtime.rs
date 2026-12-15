@@ -25,6 +25,21 @@ fn text(s: &str) -> Value {
 }
 
 impl Value {
+    fn numeric(&self) -> bool {
+        match self {
+            Int(_) | Float(_) => true,
+            Text(bytes) => {
+                // PHP accepts decimal exponents and ASCII whitespace, but not
+                // the infinities or NaN spellings accepted by Rust's parser.
+                let Ok(raw) = std::str::from_utf8(bytes) else { return false };
+                let s = raw.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+                s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'))
+                    && s.parse::<f64>().is_ok()
+            }
+            _ => false,
+        }
+    }
+
     fn truthy(&self) -> bool {
         match self {
             Null | Bool(false) | Int(0) => false,
@@ -217,6 +232,13 @@ impl Value {
             ("toBeFalse", _, _) => self == &Bool(false),
             ("toBeNull", _, _) => self == &Null,
             ("toBeString", _, _) => matches!(self, Text(_)),
+            ("toBeNumeric", _, _) => self.numeric(),
+            ("toBeFloat", _, _) => matches!(self, Float(_)),
+            ("toBeScalar", _, _) => matches!(self, Bool(_) | Int(_) | Float(_) | Text(_)),
+            ("toBeObject", _, _) => matches!(self, Object(_) | Callback(_)),
+            ("toBeIterable", _, _) => matches!(self, Array(_)),
+            ("toBeTruthy", _, _) => self.truthy(),
+            ("toBeFalsy", _, _) => !self.truthy(),
             ("toBeInt", _, _) => matches!(self, Int(_)),
             ("toBeArray", _, _) => matches!(self, Array(_)),
             ("toBeBool", _, _) => matches!(self, Bool(_)),

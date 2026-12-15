@@ -7,6 +7,29 @@ suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 dataset('quantities', ['one'=>[1],'two'=>[2]]);
+test('PHPUnit pattern checks',function () {
+    $label = 'wait 15 minutes';
+    $this->assertMatchesRegularExpression('/wait ([1-9]\d*) minutes/', $label, "invalid delay: {$label}");
+    test()->assertDoesNotMatchRegularExpression('/^stop/', $label);
+});
+test('numeric types and numeric strings',function () {
+    expect(1.25)->toBeFloat()->toBeNumeric()->toBeScalar();
+    expect(1)->toBeNumeric()->not->toBeFloat();
+    expect(" \t+.25e-2\n")->toBeNumeric()->toBeString();
+    expect('NaN')->not->toBeNumeric();
+    expect('1_000')->not->toBeNumeric();
+    expect(false)->toBeScalar()->not->toBeNumeric();
+});
+test('PHP truth values',function () {
+    expect('0')->toBeFalsy()->not->toBeFalse();
+    expect('00')->toBeTruthy()->not->toBeTrue();
+    expect([])->toBeFalsy()->toBeIterable()->not->toBeObject();
+    expect(null)->toBeFalsy()->not->toBeScalar();
+});
+test('object and iterable handles',function () {
+    expect(new stdClass())->toBeObject('object expected')->not->toBeIterable();
+    expect([1])->toBeIterable()->not->toBeScalar();
+});
 test('combines rows',function (int $quantity,string $colour) {
     expect($quantity)->toBeGreaterThan(0);
     expect($colour)->toBeString();
@@ -138,15 +161,20 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==20 || $original!==$actual) {
+if (count($actual)!==24 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 20 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 24 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
+test('malformed number',function () { expect('1e+')->toBeNumeric('invalid exponent'); });
+test('pattern mismatch',function () { $this->assertMatchesRegularExpression('/^abc$/','xyz','unexpected label'); });
+test('forbidden match',function () { test()->assertDoesNotMatchRegularExpression('/foo/','foo','forbidden label'); });
+test('numeric zero',function () { expect('0')->toBeTruthy(); });
+test('negated object',function () { expect(new stdClass())->not->toBeObject(); });
 test('later item fails',function () { expect([1,2,3])->each->not->toBe(3); });
 test('wrong sibling',function () {
     expect(['child'=>['key'=>1],'key'=>2])->child->key->toBe(1)->key->toBe(1);
@@ -162,4 +190,7 @@ PHP
 php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/errors"
+grep -q '0 passed; 9 failed' "$dest/errors"
+grep -q 'unexpected label' "$dest/errors"
+grep -q 'forbidden label' "$dest/errors"
+grep -q 'invalid exponent' "$dest/errors"

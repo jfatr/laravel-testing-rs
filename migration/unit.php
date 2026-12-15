@@ -298,22 +298,31 @@ final class UnitCompiler
                 $this->recordCheck();
                 continue;
             }
-            if (in_array($method,['assertSuccessful','assertNoContent'],true)) {
+            $range = match ($method) {
+                'assertSuccessful'=>'200..=299',
+                'assertClientError'=>'400..=499',
+                'assertServerError'=>'500..=599',
+                default=>null,
+            };
+            if ($range !== null) {
+                argsOf($check,0);
+                $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
+                $this->lines[] = 'assert!(matches!('.$actual.', Int('.$range.')), "'.
+                    $method.' at PHP line '.$check->getStartLine().', got {:?}", '.$actual.');';
+                $this->recordCheck();
+                continue;
+            }
+            if ($method==='assertNoContent') {
                 $statusCode = 'Int(204)';
-                if ($method==='assertNoContent' && $check->args) {
+                if ($check->args) {
                     [$code] = argsOf($check,1);
                     $statusCode = $this->value($code);
                 } else argsOf($check,0);
                 $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
-                if ($method === 'assertSuccessful') {
-                    $this->lines[] = 'assert!(matches!('.$actual.', Int(200..=299)));';
-                } else {
-                    $this->lines[] = 'assert_eq!('.$actual.', '.$statusCode.');';
-                    $content = $this->invoke('$args[0]->getContent()',[$response.'.clone()']);
-                    $this->lines[] = 'assert!('.$content.'.check("toBeEmpty",&Null)?);';
-                    $this->recordCheck();
-                }
-                $this->recordCheck();
+                $this->lines[] = 'assert_eq!('.$actual.', '.$statusCode.');';
+                $content = $this->invoke('$args[0]->getContent()',[$response.'.clone()']);
+                $this->lines[] = 'assert!('.$content.'.check("toBeEmpty",&Null)?);';
+                $this->recordCheck(2);
                 continue;
             }
             if ($method === 'assertJsonPath') {
@@ -1177,6 +1186,7 @@ final class UnitCompiler
             in_array((string)$x->name,['assertSame','assertNotSame','assertEquals','assertNotEquals',
                 'fail','assertTrue','assertFalse','assertNull','assertNotNull','assertCount','assertContains','assertNotContains',
                 'assertArrayHasKey','assertArrayNotHasKey','assertStringContainsString','assertStringNotContainsString',
+                'assertMatchesRegularExpression','assertDoesNotMatchRegularExpression',
                 'assertStringStartsWith','assertStringEndsWith','assertInstanceOf','assertNotInstanceOf',
                 'assertGreaterThan','assertGreaterThanOrEqual','assertLessThan','assertLessThanOrEqual'],true)) {
             $this->call('\\PHPUnit\\Framework\\Assert::'.$x->name,$x);
@@ -1418,7 +1428,8 @@ final class UnitCompiler
                 }
                 continue;
             }
-            $zero = ['toBeTrue','toBeFalse','toBeNull','toBeString','toBeInt','toBeArray','toBeBool','toBeEmpty'];
+            $zero = ['toBeTrue','toBeFalse','toBeNull','toBeString','toBeInt','toBeArray','toBeBool','toBeEmpty',
+                'toBeNumeric','toBeFloat','toBeScalar','toBeObject','toBeTruthy','toBeFalsy','toBeIterable'];
             $one = ['toBe','toContain','toStartWith','toEndWith','toHaveCount','toHaveKey','toBeGreaterThan','toBeLessThan','toBeGreaterThanOrEqual','toBeLessThanOrEqual'];
             must(in_array($method,[...$zero,...$one],true),$call,'unsupported '.$method);
             if ($method==='toContain' && count($call->args)>1) {
@@ -1453,6 +1464,11 @@ final class UnitCompiler
             $predicate = $actual.'.check("'.$method.'", &'.$expected.')?';
             if (in_array($method,['toHaveKey','toContain'],true)) {
                 $predicate = $this->membership($actual,$method,$expected);
+            }
+            if ($method==='toBeIterable' && $this->calls) {
+                // Object handles can implement Traversable without being arrays.
+                $iterable = $this->invoke('is_iterable($args[0])',[$actual.'.clone()']);
+                $predicate = '('.$iterable.' == Bool(true))';
             }
             if ($this->calls && in_array($method,['toBeGreaterThan','toBeGreaterThanOrEqual','toBeLessThan','toBeLessThanOrEqual'],true)) {
                 // Compare native PHP strings and dates in their own domain, without a float round-trip.

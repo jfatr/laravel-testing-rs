@@ -14,6 +14,11 @@ use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, NotificationFake};
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
+final class SampleResponse {
+    public static function make(int $status): \Illuminate\Testing\TestResponse {
+        return new \Illuminate\Testing\TestResponse(new \Illuminate\Http\Response('', $status));
+    }
+}
 final class Rule {
     public static function assertPositive(int $n): int {
         if ($n < 1) throw new \DomainException('expected positive');
@@ -77,6 +82,37 @@ run_case() {
     "$dest/$1/run"
 }
 run_case example
+cat > "$dest/ranges.php" <<'PHP'
+<?php
+use App\SampleResponse;
+test('successful limits',function(){
+    SampleResponse::make(200)->assertSuccessful()->assertOk();
+    SampleResponse::make(299)->assertSuccessful();
+});
+test('client limits',function(){
+    SampleResponse::make(400)->assertClientError()->assertBadRequest();
+    SampleResponse::make(499)->assertClientError();
+});
+test('server limits',function(){
+    SampleResponse::make(500)->assertServerError()->assertInternalServerError();
+    SampleResponse::make(599)->assertServerError();
+});
+PHP
+run_case ranges
+cat > "$dest/outside.php" <<'PHP'
+<?php
+use App\SampleResponse;
+test('below success',function(){ SampleResponse::make(199)->assertSuccessful(); });
+test('above success',function(){ SampleResponse::make(300)->assertSuccessful(); });
+test('below client',function(){ SampleResponse::make(399)->assertClientError(); });
+test('above client',function(){ SampleResponse::make(500)->assertClientError(); });
+test('below server',function(){ SampleResponse::make(499)->assertServerError(); });
+PHP
+if (set -e; run_case outside) > "$dest/ranges.log" 2>&1; then exit 1; fi
+grep -q '0 passed; 5 failed' "$dest/ranges.log"
+for method in assertSuccessful assertClientError assertServerError; do
+    grep -q "$method at PHP line" "$dest/ranges.log"
+done
 cat > "$dest/job.php" <<'PHP'
 <?php
 use App\SampleJob;
