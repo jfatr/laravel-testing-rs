@@ -16,7 +16,8 @@ test('checks calls when the case ends', function () {
 PHP
 php migration/unit.php "$dest/example.php" "$dest/out"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
-"$dest/out/run"
+UNIT_REPORT_MOCKERY=1 "$dest/out/run" 2>"$dest/count"
+grep -qx "Mockery expectations: 2" "$dest/count"
 # The Rust assertion still passes but the unfulfilled expectation must fail.
 sed 's/once()/twice()/' "$dest/example.php" > "$dest/mutant.php"
 php migration/unit.php "$dest/mutant.php" "$dest/bad"

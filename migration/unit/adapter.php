@@ -148,6 +148,9 @@ while (($line = fgets(STDIN)) !== false) dispatch($line);
 // Application::finish waits for this exit status before accepting the case.
 if (class_exists(\Mockery::class,false)) {
     try {
+        if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
+            fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
+        }
         \Mockery::close();
     } catch (\Throwable $failure) {
         fwrite(STDERR,$failure::class.': '.$failure->getMessage().PHP_EOL);

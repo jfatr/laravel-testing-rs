@@ -53,7 +53,11 @@ Mockery doubles require Mockery in the application's Composer autoloader.
 The adapter verifies outstanding expectations at shutdown. A failed
 verification fails the Rust test even if its own assertions passed.
 The manifest counts Rust checks only. Mockery verification does not add
-to this count. Context mock helpers need a configured Laravel test object.
+to this count. Set UNIT_REPORT_MOCKERY=1 to print the separate expectation
+count on standard error before closing each active container. Run one
+case per process when comparing these counts with Pest so facade mocks
+cannot leak across cases. Context mock helpers need a configured Laravel
+test object.
 
 Literal file constants can contain nested arrays. PHP normalizes dynamic
 array keys and handles spread, overwrite and append operations. Writes
@@ -74,6 +78,14 @@ Callbacks can call services recursively within the same case. Reference
 captures, variadic parameters and assertions inside callbacks are rejected.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
+Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
+HTTP fake queries. It also checks empty notification and queue records.
+Bus checks include synchronous and after-response dispatches. Callback
+filters execute against the same fake as the application. Provide a
+test bootstrap with the necessary facade bindings and isolate external
+operations before running generated tests. The compiler does not install
+fakes for the application.
+
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks. A failed assertion
 still triggers the generated cleanup block. A process crash or transport
@@ -85,6 +97,7 @@ failure can prevent cleanup.
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
     bash migration/verify-datasets.sh
+    bash migration/verify-fakes.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php

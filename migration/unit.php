@@ -8,9 +8,11 @@ require_once __DIR__.'/unit/helpers.php';
 
 require_once __DIR__.'/unit/control.php';
 
+require_once __DIR__.'/unit/fakes.php';
+
 final class UnitCompiler
 {
-    use UnitHelpers, UnitControl;
+    use UnitHelpers, UnitControl, UnitFakes;
     private const FUNCTIONS = [
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
@@ -278,6 +280,10 @@ final class UnitCompiler
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;
+            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+                in_array((string)$x->name,['shouldReceive','shouldNotReceive','expects'],true)) {
+                return $this->call($symbol,$x);
+            }
             if ($class==='\\Mockery' && $x instanceof E\StaticCall) {
                 must(in_array((string)$x->name,['mock','spy','namedMock','any','type','on','subset','contains',
                     'anyOf','not','notAnyOf','pattern','mustBe','close'],true),$x,'unsupported Mockery operation');
@@ -380,6 +386,11 @@ final class UnitCompiler
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable) throw new DomainException('dynamic assignment');
+        if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
+            str_starts_with((string)$x->name,'assert')) {
+            $this->fakeCheck($x);
+            return;
+        }
         if ($this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
@@ -434,6 +445,16 @@ final class UnitCompiler
                 $expr = $this->value($subject);
                 $actual = 'actual_'.$this->checks;
                 $this->lines[] = "let $actual = $expr;";
+            }
+            if ($method==='toBeInstanceOf') {
+                [$type] = argsOf($call,1);
+                must($type instanceof E\ClassConstFetch && $type->class instanceof Name && $type->name instanceof Identifier &&
+                    (string)$type->name==='class',$call,'instance type');
+                $result = $this->invoke('($args[0] instanceof '.$this->name($type->class).')',[$actual.'.clone()']);
+                $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'));';
+                ++$this->checks;
+                $negated = false;
+                continue;
             }
             if ($method === 'toMatchArray' && !$negated) {
                 [$matches] = argsOf($call,1);
