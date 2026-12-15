@@ -36,6 +36,14 @@ test('assertion returned by a closure',function () {
     $sweep();
     expect(1)->toBe(1);
 });
+test('explicit run returns the checked code without a second invocation',function () {
+    $code = $this->artisan('demo:fail')->assertFailed()->run();
+    expect($code)->toBe(3);
+});
+test('stored command with explicit run',function () {
+    $cmd = $this->artisan('demo:ok');
+    $cmd->assertSuccessful()->run();
+});
 test('explicit code',function () {
     $this->artisan('demo:fail')->assertExitCode(3);
 });
@@ -56,8 +64,8 @@ compile_suite() {
 }
 compile_suite example
 "$dest/example/run"
-sed -e 's/demo:sweep/demo:fail/' -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
+sed -e 's/\$cmd->assertSuccessful/\$cmd->assertFailed/' -e 's/toBe(3)/toBe(4)/' -e 's/demo:sweep/demo:fail/' -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '2 passed; 4 failed' "$dest/log"
+grep -q '2 passed; 6 failed' "$dest/log"
 grep -q 'assertExitCode at PHP line' "$dest/log"

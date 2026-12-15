@@ -49,7 +49,7 @@ trait UnitControl
         return "_optional_$id";
     }
 
-    private function commandCheck($expr): ?string
+    private function commandCheck($expr, bool $returnCode = false): ?string
     {
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
         $method = (string)$expr->name;
@@ -64,7 +64,7 @@ trait UnitControl
         $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
             (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
         // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
-        if (!$direct && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
+        if (!$direct && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
         $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
         foreach ($outputs as $output) {
             [$message] = argsOf($output,1);
@@ -80,7 +80,7 @@ trait UnitControl
         $assert = in_array($method,['assertFailed','assertNotExitCode'],true) ? 'assert_ne!' : 'assert_eq!';
         $this->lines[] = $assert.'('.$actual.', '.$code.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
         $this->recordCheck();
-        return $pending;
+        return $returnCode ? $actual : $pending;
     }
 
     private function selection(E\Match_ $expr): string

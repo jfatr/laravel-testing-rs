@@ -352,7 +352,9 @@ fakes for the application.
 
 For direct artisan calls on the test context, Laravel runs the pending
 command once and verifies supported output expectations, including when
-a closure returns the command assertion. Rust checks
+a closure returns the command assertion. An explicit run() immediately
+after a supported exit assertion returns the checked code without
+invoking the kernel a second time. Rust checks
 the returned exit status for assertSuccessful, assertOk, assertFailed,
 assertExitCode and assertNotExitCode. The two explicit exit code checks
 also accept a wrapped command. The adapter verifies its PendingCommand

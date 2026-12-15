@@ -440,6 +440,11 @@ final class UnitCompiler
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
+            if ($member==='run' && $x instanceof E\MethodCall && !$x->args) {
+                // commandCheck already executes the pending command to read its exit code.
+                $exitCode = $this->commandCheck($x->var,true);
+                if ($exitCode !== null) return $exitCode;
+            }
             if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
                 return $this->commandCheck($x) ?? $this->responseChecks($x);
             }
