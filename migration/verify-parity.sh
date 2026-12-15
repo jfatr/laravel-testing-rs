@@ -28,9 +28,9 @@ test('retains the asserted instance',function () {
 });
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" || { cat "$dest/out/report.json"; exit 1; }
-rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/run"
+rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 export UNIT_BOOTSTRAP="$PWD/baseline/vendor/autoload.php" UNIT_REPORT_CHECKS=1
-"$dest/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+"$dest/out/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
 (
     cd baseline
     php vendor/bin/pest --test-directory="$suite" "$suite/ExampleTest.php" --colors=never --no-coverage --log-junit "$dest/original.xml"
@@ -63,6 +63,6 @@ test('wrong type',function () {
 });
 PHP
 php migration/unit.php "$dest/Negative.php" "$dest/negative"
-rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/bad"
-if "$dest/bad" >"$dest/errors" 2>&1; then exit 1; fi
+rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
+if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 2 failed' "$dest/errors"
