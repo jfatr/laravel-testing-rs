@@ -74,6 +74,15 @@ time. Only literal filenames made of letters, digits, underscores and
 hyphens with a .php extension in that directory are accepted. The
 compiler never executes the operation during analysis.
 
+For tempnam(sys_get_temp_dir(), $prefix), the adapter allocates a private
+directory per test process. The generated two-argument file_put_contents
+and single-argument unlink calls accept only direct files there, including
+names with an extension added to a generated path. The adapter rejects
+links and unrelated paths even with @unlink. It removes remaining files
+on normal PHP shutdown, including after Rust assertion failures. Tests
+that depend on the exact temporary directory or create subdirectories
+need separate review. Application code still has its normal permissions.
+
 Dynamic factory states must be public instance methods on a concrete
 factory, take no required arguments and return a factory. Laravel MCP
 response assertions can be exercised with

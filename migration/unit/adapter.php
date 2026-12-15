@@ -101,6 +101,56 @@ function factoryState(\Illuminate\Database\Eloquent\Factories\Factory $factory, 
     return $result;
 }
 
+// Each test owns one PHP process. Keep temporary fixtures separate even
+// when several binaries use the same prefix at the same time.
+final class TemporaryFiles
+{
+    private static ?string $directory = null;
+
+    public static function create(string $prefix): string
+    {
+        if (self::$directory === null) {
+            $root = realpath(sys_get_temp_dir());
+            if ($root === false) throw new \Error('Missing temporary directory');
+            $dir = $root.'/unit-'.bin2hex(random_bytes(16));
+            if (!mkdir($dir,0700)) throw new \Error('Cannot create temporary directory');
+            self::$directory = $dir;
+            register_shutdown_function(static function () use ($dir) {
+                if (is_link($dir) || !is_dir($dir)) return;
+                foreach (new \FilesystemIterator($dir) as $entry) {
+                    if ($entry->isLink() || $entry->isFile()) unlink($entry->getPathname());
+                }
+                rmdir($dir);
+            });
+        }
+        $path = tempnam(self::$directory,$prefix);
+        if ($path === false || dirname($path) !== self::$directory) throw new \Error('Cannot create temporary file');
+        return $path;
+    }
+
+    private static function check(string $path): void
+    {
+        $dir = self::$directory;
+        if ($dir === null || $path !== $dir.'/'.basename($path) || str_contains($path,"\0") ||
+            is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
+            (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
+            throw new \Error('Expected a case-local temporary file');
+        }
+    }
+
+    public static function write(string $path, string $data): int|false
+    {
+        self::check($path);
+        return file_put_contents($path,$data);
+    }
+
+    public static function remove(string $path, bool $quiet): bool
+    {
+        self::check($path);
+        return $quiet ? @unlink($path) : unlink($path);
+    }
+}
+
 function readLocalFile(string $path): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');

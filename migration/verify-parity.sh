@@ -71,6 +71,14 @@ test('reads nested fields and foreign class names',function () {
     expect(isset($object->items['key']))->toBeFalse();
     expect(External\Record::class)->toBe('External\\Record');
 });
+test('temporary files preserve bytes and unlink results',function () {
+    $base = tempnam(sys_get_temp_dir(),'report');
+    $path = $base.'.csv';
+    expect(file_put_contents($path,"a\0b"))->toBe(3);
+    expect(file_get_contents($path))->toBe("a\0b");
+    expect(unlink($path))->toBeTrue();
+    @unlink($base);
+});
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" || { cat "$dest/out/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
@@ -92,11 +100,11 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==13 || $original!==$actual) {
+if (count($actual)!==14 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 13 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 14 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'

@@ -305,3 +305,32 @@ php migration/unit.php "$dest/stream.php" "$dest/stream"
 rustc --edition 2021 --test -D warnings "$dest/stream/tests.rs" -o "$dest/stream/run"
 if "$dest/stream/run" > "$dest/stream.log" 2>&1; then exit 1; fi
 grep -q 'Expected a local file' "$dest/stream.log"
+
+mkdir "$dest/tmp"
+printf 'unchanged' > "$dest/keep"
+cat > "$dest/files.php" <<'PHP'
+<?php
+test('cleanup after failure', function () {
+    $path = tempnam(sys_get_temp_dir(),'test');
+    file_put_contents($path.'.txt','payload');
+    expect(@unlink($path.".missing"))->toBeFalse();
+    expect(false)->toBeTrue();
+});
+test('reject unrelated writes', function () {
+    $path = tempnam(sys_get_temp_dir(),'test');
+    file_put_contents(database_path('keep'),'changed');
+    expect(true)->toBeTrue();
+});
+test('reject unrelated deletes even with suppression', function () {
+    $path = tempnam(sys_get_temp_dir(),'test');
+    @unlink(database_path('keep'));
+    expect(true)->toBeTrue();
+});
+PHP
+php migration/unit.php "$dest/files.php" "$dest/files"
+rustc --edition 2021 --test -D warnings "$dest/files/tests.rs" -o "$dest/files/run"
+if TMPDIR="$dest/tmp" "$dest/files/run" --nocapture > "$dest/files.log" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/files.log"
+test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 2
+test "$(cat "$dest/keep")" = unchanged
+test -z "$(find "$dest/tmp" -mindepth 1 -print)"

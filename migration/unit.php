@@ -55,6 +55,7 @@ final class UnitCompiler
     ];
     private array $constants = [];
     private array $datasets = [];
+    private bool $hasTemporaryFile = false;
     private array $required = [];
     private array $variables = [];
     private array $bindings = [];
@@ -427,6 +428,26 @@ final class UnitCompiler
             }
             return 'Array(vec!['.implode(',',$entries).'])';
         }
+        if (called($x,['tempnam'])) {
+            [$dir,$prefix] = argsOf($x,2);
+            must(called($dir,['sys_get_temp_dir']) && !$dir->args,$x,'custom temporary directory');
+            $value = $this->invoke('TemporaryFiles::create($args[0])',[$this->value($prefix)]);
+            $this->hasTemporaryFile = true;
+            return $value;
+        }
+        if (called($x,['file_put_contents'])) {
+            [$path,$contents] = argsOf($x,2);
+            $args = [$this->value($path),$this->value($contents)];
+            must($this->hasTemporaryFile,$x,'write outside temporary fixture');
+            return $this->invoke('TemporaryFiles::write($args[0],$args[1])',$args);
+        }
+        if (called($x,['unlink']) || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink']))) {
+            $quiet = $x instanceof E\ErrorSuppress;
+            [$path] = argsOf($quiet ? $x->expr : $x,1);
+            $arg = $this->value($path);
+            must($this->hasTemporaryFile,$x,'unlink outside temporary fixture');
+            return $this->invoke('TemporaryFiles::remove($args[0],'.($quiet?'true':'false').')',[$arg]);
+        }
         if (called($x,['file_get_contents'])) {
             [$path] = argsOf($x,1);
             return $this->invoke('readLocalFile($args[0])',[$this->value($path)]);
@@ -751,7 +772,7 @@ final class UnitCompiler
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
-        if ($x instanceof E\Throw_) {
+        if ($x instanceof E\Throw_ || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink']))) {
             $this->value($x);
             return;
         }
@@ -1208,6 +1229,7 @@ final class UnitCompiler
         must($body instanceof E\Closure && count($body->params) === count($params) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
+        $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
         foreach ($this->required as $class) {
