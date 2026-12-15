@@ -11,4 +11,11 @@ foreach (array_slice($argv,2) as $arg) {
 if (!$paths || file_exists($argv[1])) {
     throw new InvalidArgumentException('unit-batch.php NEW_DIRECTORY [--helper=FILE ...] TEST.php ...');
 }
-writeUnitSuite($argv[1],...(new UnitCompiler($helpers))->compileBatch($paths));
+[$report,$code,$bindings,$strict] = (new UnitCompiler($helpers))->compileBatch($paths);
+$code .= "\n".file_get_contents(__DIR__.'/unit/batch.rs');
+$code .= "\n#[cfg(not(test))]\nfn main() -> Result<()> {\n    run_batch(&[\n";
+foreach ($report['cases'] as ['rust'=>$id]) {
+    $code .= "        (\"$id\", $id),\n";
+}
+$code .= "    ])\n}\n";
+writeUnitSuite($argv[1],$report,$code,$bindings,$strict);

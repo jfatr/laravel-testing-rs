@@ -116,3 +116,23 @@ test -z "$(find "$dest/tmp" -mindepth 1 -print)"
 if "${runner[@]}" 1 --reuse "$dest/bad/run" 2>&1 | cat > "$dest/recovery.log"; then exit 1; fi
 grep -q '1 passed; 3 failed' "$dest/recovery.log"
 echo "Verified packed suites, same-process reuse and recovery"
+
+# Verify cache hits, input invalidation and normal failure propagation.
+build_batch() {
+    php migration/unit-build.php "$dest/cache" "$dest/first.php" "$dest/second.php"
+}
+binary=$(build_batch)
+test "$binary" = "$(build_batch)"
+"${runner[@]}" 2 --reuse "$binary" > "$dest/fast.log"
+grep -q '5 passed; 0 failed' "$dest/fast.log"
+sed 's/toBe(99)/toBe(100)/' "$dest/second.php" > "$dest/changed.php"
+mv "$dest/changed.php" "$dest/second.php"
+changed=$(build_batch)
+test "$changed" != "$binary"
+if "${runner[@]}" 1 --reuse "$changed" 2>&1 | cat > "$dest/changed.log"; then exit 1; fi
+grep -q '4 passed; 1 failed' "$dest/changed.log"
+grep -q 'case_f1_0' "$dest/changed.log"
+echo '// edited' >> "$(dirname "$changed")/bindings.php"
+if build_batch > "$dest/tamper.log" 2>&1; then exit 1; fi
+grep -q 'Incomplete or modified batch' "$dest/tamper.log"
+echo "Verified incremental builds and worker threads"

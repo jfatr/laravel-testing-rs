@@ -115,6 +115,27 @@ depending on these behaviors in separate, isolated runs. Compare with
 the default mode using one worker, then parallel workers, and check the
 original Pest results before opting in. Time compilation separately.
 
+### Incremental builds and fixed worker threads
+
+For the same reviewed stateless batch, use a private cache outside version
+control. Run the build command after editing tests or helpers.
+
+    binary=$(php migration/unit-build.php .unit-cache tests/FirstTest.php tests/SecondTest.php) &&
+        php migration/octane.php migration/unit/octane-bootstrap.php 6 --reuse "$binary"
+
+The builder prints the executable path to stdout. It hashes the ordered
+inputs, helpers, translator, runtime, available parser dependency metadata
+and PHP and Rust versions. It checks generated files on a hit and uses
+rustc incremental compilation on a miss. Test results are never cached.
+Use a dedicated directory trusted by the current user. Delete the cache
+when no builds or tests are running to reclaim old versions or recover
+from an interrupted build.
+
+This binary accepts --list and --test-threads=N. Each thread runs multiple
+cases and reports failures by case ID. Use the rustc --test command above
+for other libtest flags. Omit --reuse for per-case fork isolation. With
+--reuse, only successful tasks return their open pipes to the pool.
+
 ## Translation scope
 
 Supported syntax includes simple beforeEach hooks, a single afterEach,

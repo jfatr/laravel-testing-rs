@@ -249,14 +249,23 @@ fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> 
 
 type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
 
+// Only completed, acknowledged sessions may return their transport to the pool.
+// Each libtest process serves one suite. Never cache callbacks or object handles.
+struct IdleChannel {
+    input: Box<dyn Write + Send>,
+    reader: BufReader<Box<dyn std::io::Read + Send>>,
+    lease: std::fs::File,
+}
+static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
+
 struct Application {
     callbacks: Vec<CallbackFn>,
     depth: usize,
     child: Option<Child>,
-    input: Option<Box<dyn Write>>,
-    reader: BufReader<Box<dyn std::io::Read>>,
+    input: Option<Box<dyn Write + Send>>,
+    reader: BufReader<Box<dyn std::io::Read + Send>>,
     // Drop the lease after closing both ends of the case's transport.
-    _lease: Option<std::fs::File>,
+    lease: Option<std::fs::File>,
 }
 
 impl Application {
@@ -267,10 +276,22 @@ impl Application {
             let dir = std::path::PathBuf::from(dir);
             let suite: usize = std::env::var("UNIT_OCTANE_SUITE")?.parse()?;
             let workers: usize = std::env::var("UNIT_OCTANE_WORKERS")?.parse()?;
-            // Serialize the scan only. Otherwise another test can acquire
-            // a later slot while releasing one we have already passed.
-            static SELECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let selection = SELECT.lock().map_err(|_| "worker selection failed")?;
+            let reuse = std::env::var_os("UNIT_OCTANE_CHANNELS").is_some();
+            let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
+            if reuse {
+                if let Some(mut channel) = idle.pop() {
+                    drop(idle);
+                    writeln!(channel.input, "keep {suite}")?;
+                    return Ok(Self {
+                        child: None,
+                        input: Some(channel.input),
+                        reader: channel.reader,
+                        lease: Some(channel.lease),
+                        callbacks: Vec::new(),
+                        depth: 0,
+                    });
+                }
+            }
             for i in 0..workers {
                 let lease = File::open(dir.join(format!("{i}.lock")))?;
                 match lease.try_lock() {
@@ -278,17 +299,18 @@ impl Application {
                     Err(std::fs::TryLockError::WouldBlock) => continue,
                     Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
                 }
-                drop(selection);
+                drop(idle);
                 let mut input = File::options()
                     .write(true)
                     .open(dir.join(format!("{i}.in")))?;
-                writeln!(input, "case {suite}")?;
+                let command = if reuse { "keep" } else { "case" };
+                writeln!(input, "{command} {suite}")?;
                 let output = File::open(dir.join(format!("{i}.out")))?;
                 return Ok(Self {
                     child: None,
                     input: Some(Box::new(input)),
                     reader: BufReader::new(Box::new(output)),
-                    _lease: Some(lease),
+                    lease: Some(lease),
                     callbacks: Vec::new(),
                     depth: 0,
                 });
@@ -306,13 +328,12 @@ impl Application {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let reader =
-            BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
-                as Box<dyn std::io::Read>);
+        let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
+            as Box<dyn std::io::Read + Send>);
         Ok(Self {
             input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
             child: Some(child),
-            _lease: None,
+            lease: None,
             reader,
             callbacks: Vec::new(),
             depth: 0,
@@ -401,7 +422,10 @@ impl Application {
                 return Err("service failed".into());
             }
         } else {
-            writeln!(self.input.take().ok_or("missing worker stream")?, "finish")?;
+            writeln!(
+                self.input.as_mut().ok_or("missing worker stream")?,
+                "finish"
+            )?;
             let mut line = String::new();
             self.reader.read_line(&mut line)?;
             if line != "done\n" {
@@ -409,7 +433,19 @@ impl Application {
             }
             line.clear();
             self.reader.read_line(&mut line)?;
-            if line != "ok\n" {
+            if line == "ready\n" {
+                let channel = IdleChannel {
+                    input: self.input.take().ok_or("missing worker stream")?,
+                    reader: std::mem::replace(
+                        &mut self.reader,
+                        BufReader::with_capacity(0, Box::new(std::io::empty())),
+                    ),
+                    lease: self.lease.take().ok_or("missing worker lease")?,
+                };
+                IDLE.lock()
+                    .map_err(|_| "worker selection failed")?
+                    .push(channel);
+            } else if line != "ok\n" {
                 return Err("Octane task shutdown failed".into());
             }
         }
@@ -422,7 +458,7 @@ impl Drop for Application {
         self.input.take();
         if let Some(child) = self.child.as_mut() {
             let _ = child.wait();
-        } else if self._lease.is_some() {
+        } else if self.lease.is_some() {
             // Even on a Rust panic, wait for the child's EOF before reusing
             // this pair of FIFOs. Otherwise a late response can cross cases.
             let _ = std::io::copy(&mut self.reader, &mut std::io::sink());

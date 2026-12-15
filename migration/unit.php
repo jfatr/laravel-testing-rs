@@ -1337,7 +1337,8 @@ final class UnitCompiler
         if ($this->calls) array_unshift($this->lines,'let mut app = Application::start()?;');
         $this->lines[] = $this->calls ? 'app.finish()' : 'Ok(())';
         $id = 'case_'.$i;
-        $code = "#[test]\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
+        $attribute = str_starts_with($i,'f') ? '#[cfg_attr(test, test)]' : '#[test]';
+        $code = "$attribute\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,'line'=>$x->getStartLine()],$code];
     }
 

@@ -67,14 +67,16 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
                 fclose($monitor);
             }
         }
+        $keep = false;
         while (true) {
-            $in = fopen("$prefix.in",'rb');
+            if (!$keep) $in = fopen("$prefix.in",'rb');
             $command = fgets($in,64);
-            if ($command === "stop\n") break;
-            $out = fopen("$prefix.out",'wb');
-            if (!preg_match('/^case ([0-9]+)\n$/D',(string)$command,$match) || !isset($files[$match[1]])) {
+            if ($command === "stop\n" || ($keep && $command === false)) break;
+            if (!$keep) $out = fopen("$prefix.out",'wb');
+            if (!preg_match('/^(?:keep|case) ([0-9]+)\n$/D',(string)$command,$match) || !isset($files[$match[1]])) {
                 fclose($in);
                 fclose($out);
+                $keep = false;
                 continue;
             }
             if ($reuse) {
@@ -82,9 +84,14 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
                 serveCase($worker,[$in,$out],$files[$match[1]],$context,true);
                 date_default_timezone_set($timezone);
                 if (class_exists(\Carbon\Carbon::class,false)) \Carbon\Carbon::setTestNow();
-                fclose($in);
-                fwrite($out,"done\nok\n");
-                fclose($out);
+                $keep = str_starts_with($command,'keep ');
+                if ($keep) {
+                    fwrite($out,"done\nready\n");
+                } else {
+                    fclose($in);
+                    fwrite($out,"done\nok\n");
+                    fclose($out);
+                }
                 continue;
             }
             $pid = pcntl_fork();
@@ -167,6 +174,7 @@ try {
     }
     if ($failed) throw new RuntimeException('Octane boot failed');
     putenv('UNIT_BOOTSTRAP');
+    putenv($reuse ? 'UNIT_OCTANE_CHANNELS=1' : 'UNIT_OCTANE_CHANNELS');
     putenv("UNIT_OCTANE_DIR=$dir");
     putenv("UNIT_OCTANE_WORKERS=$argv[2]");
     foreach ($runs as $index=>$run) {
@@ -184,15 +192,18 @@ try {
         else pcntl_waitpid($pid,$status);
         fclose($parent);
     }
+    // Keep stop frames queued while a failed reusable child is being reaped.
+    $stops = [];
     foreach ($children as $i=>$pid) {
         // Open both ends so a worker that already died cannot block cleanup.
         $stop = fopen("$dir/$i.in",'r+b');
         fwrite($stop,"stop\n");
-        fclose($stop);
+        $stops[] = $stop;
     }
     foreach ($children as $pid) {
         if (pcntl_waitpid($pid,$status) !== $pid || !pcntl_wifexited($status) || pcntl_wexitstatus($status)) $exit = 1;
     }
+    foreach ($stops as $stop) fclose($stop);
     foreach (glob("$dir/*") as $path) unlink($path);
     rmdir($dir);
 }
