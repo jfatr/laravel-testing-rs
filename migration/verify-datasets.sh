@@ -8,9 +8,9 @@ cat > "$dest/ExampleTest.php" <<'PHP'
 dataset('sizes', ['zero'=>[0],'a'=>-1,'ok'=>true,'items'=>[[1,2]]]);
 test('rows', function ($n) { expect($n)->toBe($n); })->with('sizes');
 test('plain', function ($n) { expect($n)->toBe($n); })->with([1,'yes',true,null,[[-1]],1]);
-test('typed', function (array $ns, bool $flag, int $n) {
+test('typed', function (array $ns, bool $flag, int $n, string $metadata) {
     expect($ns[0])->toBe($n)->and($flag)->toBeTrue();
-})->with(['sample'=>[[-1],true,-1]]);
+})->with(['sample'=>[[-1],true,-1,'ignored']]);
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"

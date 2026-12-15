@@ -140,6 +140,21 @@ function encode(mixed $value, int $depth = 0): string
     };
 }
 
+// Pull one entry at a time so the loop body runs before the next yield.
+// A pair preserves duplicate keys and distinguishes null elements from exhaustion.
+function iteration(\Traversable $source): \Closure
+{
+    $pairs = (static function () use ($source) {
+        foreach ($source as $key=>$value) yield [$key,$value];
+    })();
+    return static function () use ($pairs): ?array {
+        static $started = false;
+        if ($started) $pairs->next();
+        $started = true;
+        return $pairs->current();
+    };
+}
+
 // Service callbacks may themselves call another service before returning.
 function callback(int $id): \Closure
 {

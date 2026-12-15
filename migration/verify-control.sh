@@ -16,6 +16,12 @@ final class Processor {
     public function values(): array { return ['id'=>7]; }
     public function remember(string $key, int $n): void { $this->seen[$key] = $n; }
     public static function apply(array $values, callable $fn): array { return array_map($fn,$values); }
+    public static function entries(): \Generator {
+        $item = new self;
+        yield 'same' => $item;
+        if ($item->seen !== ['step'=>1]) throw new \LogicException('advanced too early');
+        yield 'same' => null;
+    }
     public static int $calls = 0;
     public static function once(): int { return ++self::$calls; }
     public static function twice(int $n): int { return 2*$n; }
@@ -137,28 +143,103 @@ rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
 cat > "$dest/conditional.php" <<'PHP'
 <?php
-test('conditional unset needs review', function () {
+test('conditional unset must not use a stale value', function () {
     $data = ['key'=>1];
     if (true) { unset($data['key']); }
     expect($data['key'])->toBe(1);
 });
-test('loop carried state needs review', function () {
+test('loop carried state must not use a stale value', function () {
     $sum = 0;
     foreach ([1,2] as $value) { $sum = $sum + $value; }
     expect($sum)->toBe(0);
 });
-test('conditional list assignment needs review', function () {
+test('conditional list assignment must not use a stale value', function () {
     $initial = 1;
     if (true) { [$initial] = [2]; }
     expect($initial)->toBe(1);
 });
-test('mutation in a branch needs review', function () {
+test('mutation in a branch must not use a stale value', function () {
     $values = ['before'];
     if (true) { $values[0] = 'after'; }
     expect($values)->toBe(['before']);
 });
 PHP
+php migration/unit.php "$dest/conditional.php" "$dest/wrong"
+rustc --edition 2021 --test -D warnings "$dest/wrong/tests.rs" -o "$dest/wrong/run"
+if "$dest/wrong/run" > "$dest/negative.log" 2>&1; then exit 1; fi
+grep -q '0 passed; 4 failed' "$dest/negative.log"
+cat > "$dest/state.php" <<'PHP'
+<?php
+use App\Processor;
+test('pulls duplicate keys and null values in order', function () {
+    $keys = [];
+    foreach (Processor::entries() as $key=>$item) {
+        $keys[] = $key;
+        if ($item !== null) { $item->remember('step',1); }
+        else { expect($item)->toBeNull(); }
+    }
+    expect($keys)->toBe(['same','same']);
+});
+test('merges all paths and keeps the original on fallthrough', function () {
+    $items = [];
+    $total = 0;
+    $seen = 0;
+    foreach ([0,1,2,3] as $n) {
+        $seen += 1;
+        if ($n === 1) { continue; }
+        if ($n === 0) { $label = 'first'; }
+        elseif ($n === 2) { $label = 'second'; }
+        else { $label = 'third'; }
+        $items[] = $label;
+        if ($n > 0) { $total += $n; }
+    }
+    expect($items)->toBe(['first','second','third']);
+    expect($total)->toBe(5);
+    expect($seen)->toBe(4);
+});
+test('nested loops preserve the last target and skip empty input', function () {
+    $last = 10;
+    $sum = 0;
+    for ($i=0; $i<2; $i++) {
+        foreach ([[1],[2]] as [$last]) { $sum += $last; }
+    }
+    foreach ([] as $last) { $sum = 0; }
+    expect($sum)->toBe(6);
+    expect($last)->toBe(2);
+});
+test('callback returns before the fallback', function () {
+    $read = function (int $n): int {
+        if ($n === 1) { $n = 9; return $n; }
+        return $n + 2;
+    };
+    expect($read(1))->toBe(9);
+    expect($read(2))->toBe(4);
+});
+PHP
+php migration/unit.php "$dest/state.php" "$dest/state"
+rustc --edition 2021 --test -D warnings "$dest/state/tests.rs" -o "$dest/state/run"
+"$dest/state/run"
+cat > "$dest/rejected.php" <<'PHP'
+<?php
+test('partial initialization',function () {
+    if (false) { $a = 1; }
+    expect($a)->toBe(1);
+});
+test('empty loop cannot initialize a variable',function () {
+    foreach ([] as $v) { $a = $v; }
+    expect($a)->toBe(1);
+});
+test('conditional unset',function () {
+    $a = 1;
+    if (true) { unset($a); }
+    expect($a)->toBe(1);
+});
+test('modified counter',function () {
+    for ($i=0; $i<2; $i++) { $i = 4; }
+    expect(true)->toBeTrue();
+});
+PHP
 status=0
-php migration/unit.php "$dest/conditional.php" "$dest/review" || status=$?
+php migration/unit.php "$dest/rejected.php" "$dest/review" || status=$?
 test "$status" = 2
 test ! -f "$dest/review/tests.rs"

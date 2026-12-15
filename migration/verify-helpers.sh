@@ -67,3 +67,21 @@ status=0
 php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php" || status=$?
 test "$status" = 2
 test ! -f "$dest/blocked/tests.rs"
+cat > "$dest/nested.php" <<'PHP'
+<?php
+function verifiedValue($inner) {
+    expect($inner)->toBe($inner);
+    return 3;
+}
+test('outer subject survives an inner expectation',function () {
+    expect(3)->toBe(verifiedValue(7));
+});
+test('inner subject cannot make an outer mismatch pass',function () {
+    expect(7)->toBe(verifiedValue(3));
+});
+PHP
+php migration/unit.php "$dest/nested.php" "$dest/nested"
+rustc --edition 2021 --test -D warnings "$dest/nested/tests.rs" -o "$dest/nested/run"
+if "$dest/nested/run" > "$dest/nested.log" 2>&1; then exit 1; fi
+grep -q 'case_0 ... ok' "$dest/nested.log"
+grep -q 'case_1 ... FAILED' "$dest/nested.log"

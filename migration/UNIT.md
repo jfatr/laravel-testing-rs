@@ -87,18 +87,23 @@ require an existing local array and support nested keys and appends.
 Unset accepts local variables and literal nonnumeric string keys. Reads
 from ArrayAccess objects use PHP offset semantics. Rust evaluates array
 reads and supports local +=, -=, .= and lazy ??= assignments.
-The compiler rejects later reads of arrays modified conditionally.
+Conditional writes preserve the original array on paths that skip the write.
 List assignments support nested lists, skipped positions and literal
 keys, including destructuring in foreach. Targets can include public
 properties on the test context. Filter callbacks can receive
 the value, the key or both. Dotted key checks look for the literal key
 first, then traverse nested arrays, including integer offsets. The
 right-hand array is evaluated once. A missing key fails the generated
-test. By-value foreach loops over arrays support setup calls and local
-temporaries. Simple increasing for loops accept literal integer bounds
-and local integer limits that the body leaves unchanged.
-Iteration by reference and loop-carried writes to other local variables
-require review.
+test.
+
+By-value foreach loops iterate arrays in Rust. PHP Traversable objects
+are read one entry at a time, preserving duplicate keys and null values.
+Simple increasing for loops accept literal integer bounds and local
+integer limits that the body leaves unchanged. Locals initialized before
+a loop carry their values between iterations and retain their initial
+values on empty input. A simple if guard with a single continue skips
+the remaining statements. Reference iteration and reads of variables
+initialized only inside the loop require review.
 
 Named helpers declared inside describe groups are indexed with the other
 file functions. PHP validates supported union and intersection types in
@@ -108,7 +113,9 @@ notice cannot be mistaken for an adapter response.
 
 The compiler supports lazy boolean expressions, ternaries, match with
 a default arm, and if branches with conditional assertions. Values
-assigned inside branches cannot be read after the branch. Array spreads
+assigned inside branches remain available when defined on every path.
+A missing else retains the previous value if one exists. Callbacks
+support a top-level if guard ending in an early return. Array spreads
 and callbacks with by-value captures are supported. PHP binds named
 arguments and supported defaults including class constants, then calls
 the Rust callback body. Callbacks can check results and call services

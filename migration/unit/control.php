@@ -107,21 +107,79 @@ trait UnitControl
     private function branch(T\If_ $stmt): void
     {
         $saved = $this->variables;
-        foreach ([$stmt,...$stmt->elseifs] as $i=>$branch) {
-            $cond = $this->block($branch->cond);
-            $this->lines[] = ($i ? 'else ' : '').'if ('.$cond.').truthy() {';
-            foreach ($branch->stmts as $inner) $this->statement($inner);
+        $start = count($this->lines);
+        $ends = [];
+        foreach ([$stmt,...$stmt->elseifs,$stmt->else] as $i=>$branch) {
+            $head = $i ? 'else ' : '';
+            if ($branch && !$branch instanceof T\Else_) $head .= 'if ('.$this->block($branch->cond).').truthy() ';
+            $this->lines[] = $head.'{';
+            foreach ($branch->stmts ?? [] as $inner) $this->statement($inner);
+            $ends[count($this->lines)] = $this->variables;
             $this->lines[] = '}';
             $this->variables = $saved;
         }
-        if ($stmt->else) {
-            $this->lines[] = 'else {';
-            foreach ($stmt->else->stmts as $inner) $this->statement($inner);
-            $this->lines[] = '}';
-            $this->variables = $saved;
+        // Only export locals defined on every path, including an implicit else.
+        $this->variables = array_intersect_key(...array_values($ends));
+        $outputs = [];
+        foreach ($this->variables as $name=>$value) {
+            foreach ($ends as $scope) {
+                if (($saved[$name] ?? null) !== $scope[$name]) {
+                    $outputs[$name] = '_join_'.$start.'_'.count($outputs);
+                    break;
+                }
+            }
         }
-        // Do not guess which value survives a branch.
-        $this->forgetWrites($stmt);
+        if (!$outputs) {
+            if (!$stmt->else) array_splice($this->lines,-2);
+            return;
+        }
+        $this->lines[$start] = 'let ('.implode(',',$outputs).',) = '.$this->lines[$start];
+        foreach ($ends as $line=>$scope) {
+            $values = [];
+            foreach ($outputs as $name=>$local) $values[] = $scope[$name].'.clone()';
+            $this->lines[$line] = '('.implode(',',$values).',) }';
+        }
+        $this->lines[count($this->lines)-1] .= ';';
+        $this->variables = $outputs + $this->variables;
+    }
+
+    // Only locals initialized before the loop have a value on the zero-trip path.
+    private function loopBody(array $body, array $outer, array $targets, int $start, ?string $counter = null): void
+    {
+        $saved = $this->variables;
+        $slots = [];
+        foreach ($outer as $name=>$input) {
+            if ($name === $counter || (isset($saved[$name]) && !isset($targets[$name]))) continue;
+            $slot = '_state_'.$start.'_'.count($slots);
+            $slots[$name] = $slot;
+            if (!isset($targets[$name])) $this->variables[$name] = $slot;
+        }
+        $this->loopStatements($body);
+        if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
+            throw new DomainException('modified loop counter');
+        }
+        foreach ($slots as $name=>$slot) {
+            if (!isset($this->variables[$name])) throw new DomainException('undefined loop state');
+            $value = $this->variables[$name];
+            $mut = $value === $slot ? '' : 'mut ';
+            $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
+            if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
+        }
+        $this->variables = $slots + array_diff_key($saved,$targets);
+    }
+
+    private function loopStatements(array $body): void
+    {
+        foreach ($body as $i=>$inner) {
+            if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && count($inner->stmts)===1 &&
+                $inner->stmts[0] instanceof T\Continue_ && !$inner->stmts[0]->num) {
+                // Skipping the tail still commits assignments before the guard.
+                $tail = array_slice($body,$i+1);
+                $this->branch(new T\If_(new E\BooleanNot($inner->cond),['stmts'=>$tail]));
+                return;
+            }
+            $this->statement($inner);
+        }
     }
 
     private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
@@ -207,8 +265,8 @@ trait UnitControl
             ($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable) &&
             ($step instanceof E\PostInc || $step instanceof E\PreInc) &&
             $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
+        $outer = $this->variables;
         $this->forgetWrites($loop);
-        $saved = $this->variables;
         $id = count($this->lines);
         $range = $cond instanceof E\BinaryOp\Smaller ? '..' : '..=';
         if ($cond->right instanceof E\Variable) {
@@ -217,12 +275,10 @@ trait UnitControl
             $this->lines[] = 'let Int('.$limit.') = '.$value.' else { return Err("expected integer loop bound".into()); };';
         } else $limit = $cond->right->value.'i64';
         $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$limit.' {';
-        $this->lines[] = "let _counter_$id = Int(_index_$id);";
+        $this->lines[count($this->lines)-1] .= "\nlet _counter_$id = Int(_index_$id);";
         $this->variables[$init->var->name] = "_counter_$id";
-        foreach ($loop->stmts as $inner) $this->statement($inner);
-        must(($this->variables[$init->var->name] ?? null)==="_counter_$id",$loop,'modified loop counter');
+        $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$init->var->name);
         $this->lines[] = '}';
-        $this->variables = $saved;
     }
 
     private function tryFinally(T\TryCatch $stmt): void
@@ -271,21 +327,70 @@ trait UnitControl
     {
         must(!$loop->byRef,$loop,'reference iteration');
         $value = $this->value($loop->expr);
-        // Reject reads of values that may carry over from earlier iterations.
+        $outer = $this->variables;
         $this->forgetWrites($loop);
-        $saved = $this->variables;
         $id = count($this->lines);
+        $targets = [];
         foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
             if (!$target || ($role==='value' && $target instanceof E\List_)) continue;
             must($target instanceof E\Variable && is_string($target->name),$loop,'loop variable');
+            $targets[$target->name] = true;
             $this->variables[$target->name] = '_'.$role.'_'.$id;
         }
-        $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
-        $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
-        if ($loop->valueVar instanceof E\List_) $this->unpackList($loop->valueVar,"_value_$id");
-        foreach ($loop->stmts as $inner) $this->statement($inner);
+        if (!$this->calls || $loop->expr instanceof E\Array_) {
+            $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
+            $start = count($this->lines);
+            $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
+        } else {
+            // Array values stay in Rust. Only PHP iterators need a round trip per entry.
+            $this->lines[] = "let (mut _items_$id, _pull_$id) = match $value {";
+            $this->lines[] = 'Array(items) => (items.into_iter(), None),';
+            $this->lines[] = 'source @ Object(_) => {';
+            $pull = $this->invoke('iteration($args[0])',['source']);
+            $this->lines[] = "(Vec::new().into_iter(), Some($pull)) },";
+            $this->lines[] = '_ => return Err("expected iterable for foreach".into()), };';
+            $start = count($this->lines);
+            $this->lines[] = 'loop {';
+            $this->lines[] = "let (_key_$id, _value_$id) = if let Some(pull) = &_pull_$id {";
+            $pair = $this->invoke('$args[0]()',['pull.clone()']);
+            $this->lines[] = "if $pair == Null { break; }";
+            $this->lines[] = "($pair.get(&Int(0))?, $pair.get(&Int(1))?)";
+            $this->lines[] = "} else if let Some(pair) = _items_$id.next() { pair } else { break };";
+        }
+        if ($loop->valueVar instanceof E\List_) {
+            $before = $this->variables;
+            $this->unpackList($loop->valueVar,"_value_$id");
+            $targets += array_diff_assoc($this->variables,$before);
+        }
+        $this->loopBody($loop->stmts,$outer,$targets,$start);
         $this->lines[] = '}';
-        $this->variables = $saved;
+    }
+
+    private function callbackResult($callback, $expr): string
+    {
+        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='void') {
+            must(!$expr,$callback,'void callback with value');
+            return 'Null';
+        }
+        return $this->checkedType($callback->returnType,$expr ? $this->value($expr) : 'Null');
+    }
+
+    private function callbackStatement(E\Closure $callback, $stmt): void
+    {
+        // An early return exits this registered Rust callback only.
+        if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && $stmt->stmts &&
+            $stmt->stmts[array_key_last($stmt->stmts)] instanceof T\Return_) {
+            $saved = $this->variables;
+            $this->lines[] = 'if ('.$this->block($stmt->cond).').truthy() {';
+            $body = $stmt->stmts;
+            $return = array_pop($body);
+            foreach ($body as $inner) $this->statement($inner);
+            $result = $this->callbackResult($callback,$return->expr);
+            $this->lines[] = "return Ok($result); }";
+            $this->variables = $saved;
+            return;
+        }
+        $this->statement($stmt);
     }
 
     private function callback(E\ArrowFunction|E\Closure $callback): string
@@ -337,14 +442,11 @@ trait UnitControl
             $stmts = $callback->stmts;
             $last = end($stmts);
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
-            foreach ($stmts as $stmt) $this->statement($stmt);
+            foreach ($stmts as $stmt) $this->callbackStatement($callback,$stmt);
         } else {
             $expr = $callback->expr;
         }
-        $value = $expr ? $this->value($expr) : 'Null';
-        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='void') {
-            must(!$expr,$callback,'void callback with value');
-        } else $value = $this->checkedType($callback->returnType,$value);
+        $value = $this->callbackResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         // A PHP signature preserves named arguments and fills omitted defaults.

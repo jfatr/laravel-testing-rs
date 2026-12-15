@@ -42,6 +42,7 @@ final class UnitCompiler
     private array $lines = [];
     private int $calls = 0;
     private int $checks = 0;
+    private int $subjects = 0;
     private bool $namespaced = false;
     private bool $context = false;
     private bool $strict = false;
@@ -665,7 +666,8 @@ final class UnitCompiler
             must($actual !== 'exception',$call,'unsupported chained exception');
             if ($actual === null) {
                 $expr = $this->value($subject);
-                $actual = 'actual_'.$this->checks;
+                // Expected values can inline a helper with checks before this check is recorded.
+                $actual = 'actual_'.$this->subjects++;
                 $this->lines[] = "let $actual = $expr;";
             }
             if ($method==='toBeInstanceOf') {
@@ -838,7 +840,7 @@ final class UnitCompiler
         must($body instanceof E\Closure && count($body->params) === count($params) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->variables = $this->lines = [];
-        $this->checks = $this->calls = 0;
+        $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
         foreach ($this->required as $class) {
             $this->context = true;
@@ -857,8 +859,8 @@ final class UnitCompiler
             if ($value instanceof E\ClassConstFetch || $value instanceof E\PropertyFetch) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'dataset parameter');
                 $resolved = $this->checkedType($type,$this->value($value));
-                $this->variables[$param->var->name] = 'arg_'.$j;
-                $this->lines[] = 'let arg_'.$j.' = '.$resolved.';';
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
                 continue;
             }
             $null = $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null';
@@ -871,8 +873,8 @@ final class UnitCompiler
                 ((string)$type === 'bool' && $value instanceof E\ConstFetch && !$null) ||
                 ((string)$type === 'int' && ($value instanceof S\Int_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Int_))) ||
                 ((string)$type === 'float' && ($value instanceof S\Float_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Float_)))))),$param,'parameter coercion');
-            $this->variables[$param->var->name] = 'arg_'.$j;
-            $this->lines[] = 'let arg_'.$j.' = '.$this->value($value).';';
+            $this->variables[$param->var->name] = '_dataset_'.$j;
+            $this->lines[] = 'let _dataset_'.$j.' = '.$this->value($value).';';
         }
         foreach ($body->uses as $use) {
             must(!$use->byRef && isset($locals[$use->var->name]),$use,'unknown or reference capture');
