@@ -103,7 +103,7 @@ function factoryState(\Illuminate\Database\Eloquent\Factories\Factory $factory, 
     return $result;
 }
 
-// Each test owns one PHP process. Keep temporary fixtures separate even
+// Give each task a fresh temporary directory even
 // when several binaries use the same prefix at the same time.
 final class TemporaryFiles
 {
@@ -117,17 +117,26 @@ final class TemporaryFiles
             $dir = $root.'/unit-'.bin2hex(random_bytes(16));
             if (!mkdir($dir,0700)) throw new \Error('Cannot create temporary directory');
             self::$directory = $dir;
-            register_shutdown_function(static function () use ($dir) {
-                if (is_link($dir) || !is_dir($dir)) return;
-                foreach (new \FilesystemIterator($dir) as $entry) {
-                    if ($entry->isLink() || $entry->isFile()) unlink($entry->getPathname());
-                }
-                rmdir($dir);
-            });
+            static $registered = false;
+            if (!$registered) {
+                register_shutdown_function(self::clear(...));
+                $registered = true;
+            }
         }
         $path = tempnam(self::$directory,$prefix);
         if ($path === false || dirname($path) !== self::$directory) throw new \Error('Cannot create temporary file');
         return $path;
+    }
+
+    public static function clear(): void
+    {
+        $dir = self::$directory;
+        self::$directory = null;
+        if ($dir === null || is_link($dir) || !is_dir($dir)) return;
+        foreach (new \FilesystemIterator($dir) as $entry) {
+            if ($entry->isLink() || $entry->isFile()) unlink($entry->getPathname());
+        }
+        rmdir($dir);
     }
 
     private static function check(string $path): void
@@ -304,28 +313,33 @@ function dispatch(string $line): void
     reply(encode($result));
 }
 
-if (isset($octaneStream)) {
-    [Registry::$input, Registry::$output] = $octaneStream;
-    Registry::$context = $octaneContext;
-} else {
-    Registry::$context = require $argv[1];
-}
-while (($line = fgets(Registry::$input)) !== false) {
-    if (isset($octaneStream) && $line === "finish\n") break;
-    dispatch($line);
-}
-if (isset($octaneStream) && $line === false) throw new \Error('Incomplete Octane task');
-
-// A missing expected call is reported only when the mock container closes.
-// Application::finish waits for this exit status before accepting the case.
-if (class_exists(\Mockery::class,false)) {
+function runSession(array $streams, mixed $context, bool $octane): void
+{
+    [Registry::$input, Registry::$output] = $streams;
+    Registry::$context = $context;
     try {
-        if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
-            fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
+        while (($line = fgets(Registry::$input)) !== false) {
+            if ($octane && $line === "finish\n") break;
+            dispatch($line);
         }
-        \Mockery::close();
-    } catch (\Throwable $failure) {
-        fwrite(STDERR,$failure::class.': '.$failure->getMessage().PHP_EOL);
-        exit(1);
+        if ($octane && $line === false) throw new \Error('Incomplete Octane task');
+        if (class_exists(\Mockery::class,false)) {
+            if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
+                fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
+            }
+            \Mockery::close();
+        }
+    } finally {
+        Registry::$objects = [];
+        Registry::$context = null;
+        Registry::$input = Registry::$output = null;
+        TemporaryFiles::clear();
     }
+}
+
+if (!isset($octaneStream)) {
+    runSession([STDIN,STDOUT],require $argv[1],false);
+} elseif (!isset($reuseSession)) {
+    // Older launchers run the adapter as part of the first include.
+    runSession($octaneStream,$octaneContext,true);
 }

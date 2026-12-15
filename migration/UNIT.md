@@ -73,7 +73,7 @@ and returns a fresh test object per task. A custom launcher bootstrap can
 instead return [booted Worker, context closure or null]. Send diagnostics
 to stderr. Boot the worker in the testing environment only.
 
-Each task forks from its worker after boot. This isolates PHP statics,
+By default each task forks from its worker after boot. This isolates PHP statics,
 callbacks, generated bindings and Mockery expectations across tests. The
 runner waits for task completion and successful child shutdown. Avoid opening
 database connections, network clients or other fork-sensitive resources
@@ -82,6 +82,38 @@ filesystem isolation. Use the original CLI path if boot cannot be forked
 safely. Run the lifecycle regression with
 
     bash migration/verify-octane.sh /absolute/path/to/vendor/autoload.php
+
+## Batch compilation and optional process reuse
+
+Compile fully translated files from one project into a single binary.
+Use one --helper=PATH argument per shared helper file if needed.
+
+    php migration/unit-batch.php generated tests/FirstTest.php tests/SecondTest.php
+    rustc --test --edition 2021 generated/tests.rs -o generated/run
+    php migration/octane.php migration/unit/octane-bootstrap.php 6 generated/run
+
+Each source retains its own imports, helpers, hooks and datasets. The
+manifest maps case IDs to source indexes and lines. The batch compiler
+rejects partial files. Run unit.php individually to inspect review items.
+Keep generated files and manifests private.
+
+For a reviewed set of stateless cases, the following command also reuses
+the PHP process within each slot. It accepts exactly one service binary.
+
+    php migration/octane.php migration/unit/octane-bootstrap.php 6 --reuse generated/run
+
+Octane creates a task sandbox per case. The runner clones the configuration
+repository, creates a new context, closes Mockery, clears object handles
+and temporary fixtures, restores the time zone and clears Carbon's test
+clock. A disconnected task or worker exception discards that process.
+The slot then continues with the default per-case fork.
+
+Process reuse provides weaker isolation. Arbitrary static properties,
+singletons, global variables, external writes and shutdown handlers can
+survive across cases. Shutdown callbacks run at process exit. Keep tests
+depending on these behaviors in separate, isolated runs. Compare with
+the default mode using one worker, then parallel workers, and check the
+original Pest results before opting in. Time compilation separately.
 
 ## Translation scope
 

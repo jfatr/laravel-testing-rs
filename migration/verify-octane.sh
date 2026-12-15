@@ -19,6 +19,14 @@ cat > "$dest/context.php" <<'PHP'
 return static function ($app) {
     if (app() !== $app) throw new LogicException('Not the task application');
     return new class {
+        public function touchState(): bool {
+            $file = getenv('UNIT_LARAVEL_ROOT').'/workers';
+            file_put_contents($file,getmypid()."\n",FILE_APPEND|LOCK_EX);
+            $fresh = config('probe') === null && !\Carbon\Carbon::hasTestNow();
+            config(['probe'=>42]);
+            \Carbon\Carbon::setTestNow('2001-02-03');
+            return $fresh;
+        }
         public function next(): int { static $count=0; return ++$count; }
         public function apply(Closure $f): int { return $f(41); }
         public function halt(): void { exit(0); }
@@ -73,3 +81,38 @@ if [[ $mockery == 1 ]]; then grep -q InvalidCountException "$dest/bad.log"; fi
 grep -q '1 passed; 3 failed' "$dest/bad.log"
 grep -q '6 passed; 0 failed' "$dest/bad.log"
 echo "Verified Octane worker reuse, callback recovery and task isolation"
+
+# Two files with identical PHP helper names, different dispatch targets
+# and opposite strictness must retain their original behavior.
+cat > "$dest/first.php" <<'PHP'
+<?php
+declare(strict_types=1);
+function localNumber() { return 41; }
+test('shared slot',function (int $row) {
+    expect($this->touchState())->toBeTrue();
+    expect($this->apply(fn(int $n): int => $n+1))->toBe(localNumber()+1);
+    $path = tempnam(sys_get_temp_dir(),'reuse');
+    expect(file_put_contents($path,'x'))->toBe(1);
+})->with([1,2,3,4]);
+PHP
+cat > "$dest/second.php" <<'PHP'
+<?php
+function localNumber() { return 99; }
+test('shared slot',function () {
+    expect($this->touchState())->toBeTrue();
+    expect(localNumber())->toBe(99);
+});
+PHP
+php migration/unit-batch.php "$dest/packed" "$dest/first.php" "$dest/second.php"
+rustc --test --edition=2021 -D warnings "$dest/packed/tests.rs" -o "$dest/packed/run"
+mkdir "$dest/tmp"
+TMPDIR="$dest/tmp" "${runner[@]}" 1 --reuse "$dest/packed/run" > "$dest/packed.log"
+grep -q '5 passed; 0 failed' "$dest/packed.log"
+test "$(wc -l < "$dest/workers")" -eq 5
+test "$(sort -u "$dest/workers" | wc -l)" -eq 1
+test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+# The first failure discards the reusable child. Later cases still run
+# under ordinary isolation, including the shutdown-failure fixture.
+if "${runner[@]}" 1 --reuse "$dest/bad/run" 2>&1 | cat > "$dest/recovery.log"; then exit 1; fi
+grep -q '1 passed; 3 failed' "$dest/recovery.log"
+echo "Verified packed suites, same-process reuse and recovery"

@@ -1343,10 +1343,42 @@ final class UnitCompiler
 
     public function compile(string $source): array
     {
-        global $parser;
+        $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
+        [$report,$code] = $this->compileFile($source,'');
+        return [$report,$code,...$this->bindingSources()];
+    }
+
+    // One dispatch table for the entire binary. All PHP imports, declarations
+    // and dataset labels are still resolved independently for each source.
+    public function compileBatch(array $paths): array
+    {
+        $this->bindings = [];
+        $this->objectSites = new SplObjectStorage;
+        $summary = ['declared'=>0,'standalone'=>0,'service'=>0,'cases'=>[],'files'=>[]];
+        $parts = [];
+        foreach (array_values($paths) as $index=>$path) {
+            $source = file_get_contents($path);
+            if ($source === false) throw new RuntimeException("Cannot read $path");
+            [$report,$code] = $this->compileFile($source,"f{$index}_");
+            if (!$report['declared'] || $report['review'] ||
+                $report['declared'] !== $report['service']+$report['standalone']) {
+                throw new DomainException("Incomplete suite: $path. Review it with unit.php first.");
+            }
+            foreach (['declared','standalone','service'] as $key) $summary[$key] += $report[$key];
+            foreach ($report['cases'] as $case) $summary['cases'][] = ['file'=>$index]+$case;
+            unset($report['cases'],$report['review']);
+            $summary['files'][] = ['path'=>$path]+$report;
+            $parts[] = $code;
+        }
+        return [$summary,implode("\n",$parts),...$this->bindingSources()];
+    }
+
+    private function compileFile(string $source, string $prefix): array
+    {
+        global $parser;
         $this->helpers = $this->fixtures;
-        $this->datasets = $this->constants = $this->bindings = $this->imports = $this->required = [];
+        $this->datasets = $this->constants = $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
         $tree = $parser->parse($source) ?? [];
         $inventory = new PestInventory;
@@ -1438,7 +1470,7 @@ final class UnitCompiler
                 try {
                     $generated = [];
                     foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
-                        $id = (string)$i.($dataset===null ? '' : '_'.$j);
+                        $id = $prefix.$i.($dataset===null ? '' : '_'.$j);
                         $generated[] = $this->compileCase($node,$parents,$locals,$hooks,$cleanup,$id,$dataset,$params,$exception);
                     }
                     $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
@@ -1454,6 +1486,11 @@ final class UnitCompiler
         } catch (DomainException $error) {
             $report['review'][] = ['reason'=>$error->getMessage()];
         }
+        return [$report,implode("\n",$code)];
+    }
+
+    private function bindingSources(): array
+    {
         $sources = [];
         foreach ([0,1] as $mode) {
             $fn = $mode ? 'invokeStrict' : 'invokeService';
@@ -1466,7 +1503,7 @@ final class UnitCompiler
             $default = $mode ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
             $sources[] = $bindings."        default => $default,\n    };\n}\n";
         }
-        return [$report,implode("\n",$code),...$sources];
+        return $sources;
     }
 }
 
@@ -1474,6 +1511,12 @@ if (realpath($argv[0]) === __FILE__) {
     if ($argc<3 || !is_file($argv[1]) || file_exists($argv[2])) throw new RuntimeException('unit.php SOURCE NEW_DIRECTORY [HELPER.php ...]');
     [$report,$code,$bindings,$strict] = (new UnitCompiler(array_slice($argv,3)))->compile(file_get_contents($argv[1]));
     $dest = $argv[2];
+    writeUnitSuite($dest,$report,$code,$bindings,$strict);
+    exit($report['review'] || !$code || $report['standalone']+$report['service']!==$report['declared'] ? 2 : 0);
+}
+
+function writeUnitSuite(string $dest,array $report,string $code,string $bindings,string $strict): void
+{
     if (!mkdir($dest,0700)) throw new RuntimeException('New output directory required');
     saveNew("$dest/report.json",json_encode($report,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT));
     if ($code !== '') {
@@ -1484,6 +1527,5 @@ if (realpath($argv[0]) === __FILE__) {
             saveNew("$dest/strict.php",$strict);
         }
     }
-    echo json_encode(array_slice($report,1,3))."\n";
-    exit($report['review'] || !$code || $report['standalone']+$report['service']!==$report['declared'] ? 2 : 0);
+    echo json_encode(array_intersect_key($report,array_flip(['declared','standalone','service'])))."\n";
 }
