@@ -504,6 +504,19 @@ final class UnitCompiler
             [$path] = argsOf($x,1);
             return $this->invoke('readLocalFile($args[0])',[$this->value($path)]);
         }
+        if (called($x,['str_contains']) && count($x->args)===2 &&
+            !$x->args[0]->name && !$x->args[1]->name && !$x->args[0]->unpack && !$x->args[1]->unpack) {
+            [$haystack,$needle] = argsOf($x,2);
+            $id = count($this->lines);
+            $left = $this->value($haystack);
+            $right = $this->value($needle);
+            $this->lines[] = "let _contains_$id = match ($left, $right) {";
+            $this->lines[] = '(a @ Text(_), b @ Text(_)) => Bool(a.check("toContain", &b)?),';
+            $this->lines[] = '(a, b) => {';
+            $fallback = $this->invoke('\\str_contains($args[0],$args[1])',['a','b']);
+            $this->lines[] = $fallback.' } };';
+            return "_contains_$id";
+        }
         if (called($x,['var_export']) && count($x->args)===2) {
             [$input,$flag] = argsOf($x,2);
             must($flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true',$flag,'output not supported');

@@ -159,7 +159,23 @@ trait UnitControl
             $condition = $this->value($dynamic->cond[0]);
             $this->lines[] = 'if !('.$condition.').truthy() { break; }';
         }
-        $this->loopStatements($body,$owner);
+        // A single keyed write can update the loop's private state in place.
+        // PHP still normalizes the key. Never send the growing array back.
+        $write = count($body)===1 && $body[0] instanceof T\Expression ? $body[0]->expr : null;
+        $target = $write instanceof E\Assign ? $write->var : null;
+        $keyed = $target instanceof E\ArrayDimFetch && $target->dim && $target->var instanceof E\Variable
+            && is_string($target->var->name) ? $target->var->name : null;
+        if ($keyed !== null && isset($slots[$keyed]) && !isset($targets[$keyed]) &&
+            !$dynamic && !$counter && !$this->references) {
+            $key = $this->value($target->dim);
+            $value = $this->value($write->expr);
+            must($this->variables[$keyed]===$slots[$keyed],$target,'array reassigned during loop write');
+            $normalized = $this->invoke('array_key_first([$args[0]=>true])',[$key]);
+            $this->lines[] = $slots[$keyed].'.put('.$normalized.', '.$value.')?;';
+        } else {
+            $keyed = null;
+            $this->loopStatements($body,$owner);
+        }
         if ($dynamic) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
@@ -167,7 +183,7 @@ trait UnitControl
         foreach ($slots as $name=>$slot) {
             if (!isset($this->variables[$name])) throw new DomainException('undefined loop state');
             $value = $this->variables[$name];
-            $mut = $value === $slot ? '' : 'mut ';
+            $mut = $value === $slot && $name !== $keyed ? '' : 'mut ';
             $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
             if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
         }

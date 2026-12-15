@@ -72,6 +72,17 @@ impl Value {
         })
     }
 
+    fn put(&mut self, key: Value, value: Value) -> Result<()> {
+        let Array(items) = self else {
+            return Err("expected array for keyed write".into());
+        };
+        if let Some((_, current)) = items.iter_mut().find(|(k, _)| k == &key) {
+            *current = value;
+        } else {
+            items.push((key, value));
+        }
+        Ok(())
+    }
     fn get(&self, key: &Value) -> Result<Value> {
         let Array(entries) = self else {
             return Err("expected array".into());

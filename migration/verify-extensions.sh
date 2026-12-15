@@ -47,6 +47,19 @@ export UNIT_BOOTSTRAP="$dest/context.php"
 cat > "$dest/input.php" <<'PHP'
 <?php
 use App\Values;
+test('preserves order and PHP key normalization on replacement',function () {
+    $out = ['old'=>0];
+    $copy = $out;
+    foreach (['1','01',1,'old'] as $key) {
+        $out[$key] = $key;
+    }
+    expect($out)->toBe(['old'=>'old',1=>1,'01'=>'01']);
+    expect($copy)->toBe(['old'=>0]);
+    expect(str_contains('abc',''))->toBeTrue();
+    expect(str_contains('abc','bc'))->toBeTrue();
+    expect(str_contains('abc','cd'))->toBeFalse();
+    expect(str_contains('abc',2))->toBeFalse();
+});
 test('extensions retain original subject',function () {
     expect(Values::codes())->toIncludeCode('x')->not->toIncludeCode('y')->toExcludeCode('y')->toHaveCount(1);
     expect(Values::codes())->not->toExcludeCode('x');
@@ -89,7 +102,7 @@ compile_suite() {
 }
 compile_suite input
 "$dest/input/run"
-sed -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
+sed -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 6 failed' "$dest/errors"
+grep -q '0 passed; 7 failed' "$dest/errors"

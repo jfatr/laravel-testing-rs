@@ -288,6 +288,10 @@ test.
 
 By-value foreach loops iterate arrays in Rust. PHP Traversable objects
 are read one entry at a time, preserving duplicate keys and null values.
+For a loop consisting of one keyed assignment to a local array, PHP
+normalizes the key and Rust updates the entry in place, retaining its
+position on overwrite. Two string arguments to str_contains use a byte
+search in Rust. Other argument types retain PHP coercion rules.
 Simple increasing for loops accept literal integer bounds and local
 integer limits that the body leaves unchanged. Locals initialized before
 a loop carry their values between iterations and retain their initial
