@@ -11,7 +11,7 @@ use laravel::{
 use laravel_browser::{Browse, Page, TestServer};
 pub use laravel_testing_macros::laravel_test;
 use serde::Deserialize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::sync::OnceCell;
 use tokio::{
@@ -86,7 +86,7 @@ fn http_client() -> reqwest::Client {
 pub struct TestApp {
     url: String,
     case_id: Option<String>,
-    browser: OnceCell<Browse<()>>,
+    browser: Arc<OnceCell<Browse<()>>>,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
 }
@@ -134,6 +134,17 @@ impl TestApp {
     pub fn assert_php_dispatched(&self, class: &str, n: usize) {
         assert_eq!(self.count("dispatched", class), n, "dispatched {class}")
     }
+    /// Count deliveries to an exact address recorded by the local PHP adapter.
+    pub fn assert_php_recipient(&self, class: &str, address: &str, queued: bool, n: usize) {
+        let Effects::Php(recorder) = &self.effects else {
+            panic!("requires the local PHP recorder")
+        };
+        assert_eq!(
+            recorder.lock().unwrap().recipient(queued, class, address),
+            n,
+            "recipient {class}"
+        );
+    }
     pub fn assert_sent<M: Mailable>(&self, class: &str, n: usize) {
         let actual = match &self.effects {
             Effects::Native(m, _) => m.sent::<M>().len(),
@@ -163,14 +174,19 @@ async fn exercise(
     test: impl AsyncFn(TestApp),
 ) {
     let url = Browse::normalize_url(url);
+    let browser = Arc::new(OnceCell::new());
     test(TestApp {
         case_id,
         url,
-        browser: OnceCell::new(),
+        browser: browser.clone(),
         http: OnceLock::new(),
         effects,
     })
-    .await
+    .await;
+    let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
+    if let Some(context) = cell.into_inner() {
+        context.close().await;
+    }
 }
 fn startup_port(line: &str) -> Option<u16> {
     line.split_once("(http://127.0.0.1:")?
@@ -256,3 +272,32 @@ pub async fn run_rust(factory: fn() -> Application, test: impl AsyncFn(TestApp))
     .await;
 }
 pub mod observations;
+
+/// Optional per-case timings for the CLI. One writer lock per test binary.
+#[doc(hidden)]
+pub struct Timer(Option<(std::path::PathBuf, String, std::time::Instant)>);
+impl Timer {
+    pub fn start(module: &str, side: &str) -> Self {
+        Self(std::env::var_os("LARAVEL_TEST_TIMINGS").map(|path| {
+            let (_, name) = module.split_once("::").expect("scenario module");
+            (
+                path.into(),
+                format!("{name}::{side}"),
+                std::time::Instant::now(),
+            )
+        }))
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some((path, name, start)) = &self.0 {
+            let elapsed = start.elapsed().as_secs_f64();
+            static WRITER: Mutex<()> = Mutex::new(());
+            let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+                let _ = writeln!(file, "{}", serde_json::json!([name, elapsed]));
+            }
+        }
+    }
+}

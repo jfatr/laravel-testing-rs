@@ -1,3 +1,4 @@
+mod plan;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -34,6 +35,14 @@ struct Args {
     workers: Option<usize>,
     #[arg(long)]
     tia: bool,
+    /// Reuse local test servers across rounds in this invocation.
+    #[arg(long, conflicts_with = "pest")]
+    reuse_pool: bool,
+    /// One-based partition, for example 1/4.
+    #[arg(long, conflicts_with = "pest")]
+    shard: Option<String>,
+    #[arg(long, requires = "shard")]
+    history: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     repeat: usize,
     #[arg(long)]
@@ -130,7 +139,7 @@ fn main() -> Result<()> {
     ensure!(listing.status.success(), "test listing failed");
     let names = String::from_utf8(listing.stdout)?;
     let mut selected = vec![];
-    let mut excluded = vec![];
+    let mut listed = BTreeSet::new();
     for name in names.lines().filter_map(|s| s.strip_suffix(": test")) {
         let (scenario, side) = name
             .rsplit_once("::")
@@ -139,15 +148,35 @@ fn main() -> Result<()> {
             matches!(side, "php" | "rust"),
             "unknown test backend {side}"
         );
+        listed.insert(name);
         if (backend == "both" || backend == side)
             && a.filter.as_ref().is_none_or(|f| scenario.contains(f))
         {
             selected.push(name)
-        } else {
-            excluded.push(name)
         }
     }
     ensure!(!selected.is_empty(), "no matching test for {backend}");
+    let selection_start = Instant::now();
+    if tia {
+        let affected = plan::affected(&cfg.suite, lab, &listed)?;
+        selected.retain(|name| affected.contains(*name));
+        if selected.is_empty() {
+            eprintln!("No affected tests for {backend}. No servers started.");
+            if let Some(path) = &a.report {
+                std::fs::write(
+                    path,
+                    serde_json::to_string_pretty(
+                        &json!({"backend":backend,"tia":true,"outcome":"no_impact","success":null,"candidates":[],"runs":[],"php_pool_size":0,"build_s":build,"selection_s":selection_start.elapsed().as_secs_f64()}),
+                    )?,
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    if let Some(spec) = &a.shard {
+        plan::shard(&mut selected, spec, a.history.as_deref())?;
+    }
+    let selection_s = selection_start.elapsed().as_secs_f64();
     eprintln!(
         "Build/check {build:.3}s, {} candidates, {threads} workers",
         selected.len()
@@ -164,6 +193,12 @@ fn main() -> Result<()> {
     let mut times = BTreeMap::<&str, Vec<f64>>::new();
     let mut success = true;
     let mut records = vec![];
+    let mut retained = None;
+    let mut case_times = BTreeMap::<String, Vec<f64>>::new();
+    ensure!(
+        !a.reuse_pool || pool_size > 0,
+        "--reuse-pool requires a PHP pool or Octane"
+    );
     for round in 0..a.repeat {
         let mut order = vec!["rust-runner"];
         if a.pest.is_some() {
@@ -173,45 +208,27 @@ fn main() -> Result<()> {
             order.reverse();
         }
         for runner in order {
+            let scratch = tempfile::tempdir()?;
+            let junit = scratch.path().join("pest.xml");
+            let timing = scratch.path().join("timing.jsonl");
+            std::fs::File::create(&timing)?;
             let mut cmd = if runner == "pest" {
                 let mut c = Command::new("php");
                 c.current_dir(a.pest.as_ref().unwrap())
                     .env("APP_ENV", "testing")
-                    .args([
-                        "vendor/bin/pest",
-                        "--colors=never",
-                        "--fail-on-empty-test-suite",
-                    ]);
+                    .arg("vendor/bin/pest")
+                    .arg("--log-junit")
+                    .arg(&junit)
+                    .args(["--colors=never", "--fail-on-empty-test-suite"]);
                 if threads > 1 {
                     c.arg("--parallel").arg(format!("--processes={threads}"));
                 }
                 c
             } else {
-                let mut c = if tia {
-                    let mut c = Command::new("cargo");
-                    c.args([
-                        "laravel-tia",
-                        "run",
-                        "--runner",
-                        "cargo",
-                        "--cargo-arg",
-                        "--test",
-                        "--cargo-arg",
-                        &cfg.suite,
-                    ]);
-                    if lab {
-                        c.args(["--cargo-arg", "--features", "--cargo-arg", "octane-lab"]);
-                    }
-                    c.arg("--");
-                    for name in &excluded {
-                        c.arg("--skip").arg(name);
-                    }
-                    c
-                } else {
-                    let mut c = Command::new(&exe);
-                    c.arg("--exact").args(&selected);
-                    c
-                };
+                let mut c = Command::new(&exe);
+                c.env("LARAVEL_TEST_TIMINGS", &timing)
+                    .arg("--exact")
+                    .args(&selected);
                 c.arg(format!("--test-threads={threads}"));
                 c
             };
@@ -222,7 +239,9 @@ fn main() -> Result<()> {
                 cmd.env("CHECK_REDIS", "1");
             }
             let mut pool = if runner == "rust-runner" && pool_size > 0 {
-                let pool = if octane {
+                let pool = if let Some(warm) = retained.take() {
+                    warm
+                } else if octane {
                     laravel_testing::pool::Pool::octane(
                         &a.octane_path,
                         pool_size,
@@ -248,9 +267,18 @@ fn main() -> Result<()> {
                 pool.check()?;
             }
             if let Some(pool) = pool {
-                pool.finish()?;
+                if a.reuse_pool && round + 1 < a.repeat && result.status.success() {
+                    retained = Some(pool);
+                } else {
+                    pool.finish()?;
+                }
             }
             let elapsed = t.elapsed().as_secs_f64();
+            let mut durations = BTreeMap::<String, f64>::new();
+            for line in std::fs::read_to_string(&timing)?.lines() {
+                let (name, seconds): (String, f64) = serde_json::from_str(line)?;
+                durations.insert(name, seconds);
+            }
             let stdout = String::from_utf8_lossy(&result.stdout);
             print!("{stdout}");
             eprint!("{}", String::from_utf8_lossy(&result.stderr));
@@ -260,22 +288,22 @@ fn main() -> Result<()> {
                 .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
                 .collect();
             let count = if runner == "pest" {
-                let total = stdout.lines().find_map(|line| {
-                    let mut fields = line.trim().strip_prefix("Tests:")?.split_whitespace();
-                    let n = fields.next()?.parse::<usize>().ok()?;
-                    (fields.next()? == "passed").then_some(n)
-                });
-                if total != Some(selected.len()) {
-                    eprintln!(
-                        "Pest reported {total:?} passed, expected {}",
-                        selected.len()
-                    );
-                    ok = false;
-                }
-                total
+                let manifest = format!("tests/{}.rs.json", cfg.suite);
+                let check = Command::new("php")
+                    .arg("migration/junit.php")
+                    .arg(&manifest)
+                    .arg(&junit)
+                    .arg(a.pest.as_ref().unwrap())
+                    .args(&selected)
+                    .status()?;
+                ok &= check.success();
+                ok.then_some(selected.len())
             } else {
-                if !tia {
-                    ok &= selected.iter().all(|n| passed.contains(n));
+                ok &= passed.len() == selected.len() && selected.iter().all(|n| passed.contains(n));
+                if ok {
+                    for (name, elapsed) in &durations {
+                        case_times.entry(name.clone()).or_default().push(*elapsed);
+                    }
                 }
                 Some(passed.len())
             };
@@ -285,7 +313,7 @@ fn main() -> Result<()> {
             }
             eprintln!("{} {runner} {elapsed:.3}s ok={ok}", round + 1);
             records.push(
-                json!({"round":round+1,"runner":runner,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok}),
+                json!({"round":round+1,"runner":runner,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":a.reuse_pool && round>0}),
             );
         }
     }
@@ -296,11 +324,18 @@ fn main() -> Result<()> {
         median.insert(runner, m);
         eprintln!("{runner} median {m:.3}s");
     }
+    let case_seconds: BTreeMap<_, _> = case_times
+        .into_iter()
+        .map(|(name, mut v)| {
+            v.sort_by(f64::total_cmp);
+            (name, (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.)
+        })
+        .collect();
     if let Some(path) = a.report {
         std::fs::write(
             path,
             serde_json::to_string_pretty(
-                &json!({"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
+                &json!({"outcome":if success {"passed"}else{"failed"},"selection_s":selection_s,"case_seconds":case_seconds,"shard":a.shard,"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
             )?,
         )?;
     }

@@ -107,7 +107,7 @@ function scenario($node,$hook){
         }
     }
     must($checks>0,$node,"no translatable assertions");
-    return [$name,$out,$checks];
+    return [$name,$out,$checks,((string)$node->name==='it'?'it ':'').$name];
 }
 if ($argc!==3 || !is_file($argv[1]) || file_exists($argv[2]) || file_exists($argv[2].'.json')) {
     fwrite(STDERR,"Usage: php migration/migrate.php source.php NEW_FILE.rs\n"); exit(1);
@@ -131,9 +131,9 @@ try{
     foreach($cases as $i=>$node){
         try {
             must(!$block,$node,"file contains unrecognized setup or top-level statements");
-            [$name,$body,$checks]=scenario($node,$hook);
+            [$name,$body,$checks,$label]=scenario($node,$hook);
             $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
-            $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
+            $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
             $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
         }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
     }

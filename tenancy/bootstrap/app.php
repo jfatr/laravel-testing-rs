@@ -4,6 +4,8 @@ use Illuminate\Support\Facades\{Route,Mail,Queue};
 use Composer\InstalledVersions;
 use Illuminate\Foundation\Configuration\Middleware;
 
+require_once __DIR__.'/../../php/src/RecordedMail.php';
+
 class Receipt extends Illuminate\Mail\Mailable {}
 class GeneratePdf {}
 final class Observe {
@@ -38,24 +40,24 @@ final class Observe {
         app()->forgetInstance('queue');
         Mail::clearResolvedInstance('mail.manager');
         Queue::clearResolvedInstance('queue');
-        $mail=Mail::fake();
+        $mail=new TestingBridge\RecordedMail(app('mail.manager'));
+        Mail::swap($mail);
         $queue=Queue::fake();
         $lab = getenv('OCTANE_LAB')==='1' && $request->is('lab/*','api/contract');
         if ($lab) {
 
             $response=Illuminate\Support\Facades\Event::fakeFor(function() use($next,$request,&$events){
                 $result=$next($request);
-                $events=Illuminate\Support\Facades\Event::dispatched(ReceiptIssued::class)->count();
+                $events=array_map('count', Illuminate\Support\Facades\Event::dispatchedEvents());
                 return $result;
             },[ReceiptIssued::class]);
         } else {
             $response=$next($request);
         }
-        $row=['status'=>$response->getStatusCode(),
-         'sent'=>['Receipt'=>$mail->sent(Receipt::class)->count()],
-         'queued'=>['Receipt'=>$mail->queued(Receipt::class)->count()],
-         'pushed'=>['GeneratePdf'=>$queue->pushed(GeneratePdf::class)->count()]];
-        if ($lab) $row['dispatched']=['ReceiptIssued'=>$events];
+        $row=$mail->counts();
+        $row['status']=$response->getStatusCode();
+        $row['pushed']=(object) array_map('count', $queue->pushedJobs());
+        if ($lab) $row['dispatched']=[ReceiptIssued::class=>$events[ReceiptIssued::class]??0];
         if(!file_put_contents($path,json_encode($row, JSON_THROW_ON_ERROR)."\n",FILE_APPEND|LOCK_EX)) abort(500);
         return $response;
     }

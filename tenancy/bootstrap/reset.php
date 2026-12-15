@@ -4,6 +4,9 @@ function slotRedis(): ?Redis {
     if (!$port=(int)getenv('LAB_REDIS')) return null;
     $r=new Redis;
     $r->connect('127.0.0.1',$port,2);
+    $id=basename(dirname(config('session.files')));
+    if (!preg_match('/^case-[a-zA-Z0-9_-]+$/D',$id)) throw new RuntimeException('Invalid Redis lease');
+    $r->setOption(Redis::OPT_PREFIX, $id.':');
     return $r;
 }
 function beginCase(string $dir): void {
@@ -23,7 +26,6 @@ function beginCase(string $dir): void {
             }
             $pdo->commit();
         }
-        slotRedis()?->del('receipt-A','receipt-B');
         if(!touch("$dir/initialized")) throw new RuntimeException('case initialization');
     }
     config(['filesystems.disks.lab'=>['driver'=>'local','root'=>"$dir/files",'throw'=>true],
@@ -60,7 +62,7 @@ function labSnapshot(string $tenant, bool $write, int $count): array {
             $session->put('user',17);
             $disk->put("$key.txt",'issued');
             $cache->put($key,'issued',3600);
-            $redis?->set($key,'issued');
+            $redis?->setex($key,3600,'issued');
             $notify->send($recipient,new ReceiptNotice);
             if ($http->post('https://billing.test/issue')->status()!==201) abort(500);
         }

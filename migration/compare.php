@@ -16,25 +16,43 @@ function execute(array $args,string $dir):array {
     return [$code,$text];
 }
 putenv('APP_ENV=testing');putenv('BENCH_COPIES=1');
-$success=$manifest['review']===0;
-$cases=[];
-foreach($manifest['cases'] as $entry){
-    if($entry['status']!=='generated') {$cases[]=$entry;continue;}
-    $id=$entry['rust'];$name=$entry['source'];
-    if(!preg_match('/^pest_[0-9]+_[a-z0-9_]*$/D',$id))throw new RuntimeException('Invalid case id');
-    [$pest,$log]=execute([PHP_BINARY,'vendor/bin/pest',substr($source,strlen($root)+1),'--colors=never','--fail-on-empty-test-suite','--filter=/'.preg_quote($name,'/').'/u'],$root);
-    $pestOk=$pest===0 && preg_match('/Tests:\s+1 passed\s*\(/',$log);
-    $entry['pest']=$pestOk?'passed':'failed_or_ambiguous';
-    [$code,$text]=execute(['cargo','laravel-test','--suite',$suite,'--server','octane','--backend','both','--filter',$id,'--workers','2'],getcwd());
-    foreach(['php','rust'] as $side){
-        $entry['backends'][$side]=str_contains($text,"test $id::$side ... ok")?'passed':'failed_or_missing';
+require __DIR__.'/junit.php';
+$work = sys_get_temp_dir().'/pest-compare-'.bin2hex(random_bytes(12));
+if (!mkdir($work, 0700)) throw new RuntimeException('Cannot create report directory');
+try {
+    [$pest, $log] = execute([PHP_BINARY, 'vendor/bin/pest', substr($source,strlen($root)+1),
+        '--colors=never', '--fail-on-empty-test-suite', '--log-junit', "$work/pest.xml"], $root);
+    $results = pestResults($manifest, "$work/pest.xml", $root);
+    [$code, $text] = execute(['cargo', 'laravel-test', '--suite', $suite, '--server', 'octane',
+        '--backend', 'both', '--workers', '2', '--report', "$work/run.json"], getcwd());
+    $run = json_decode(file_get_contents("$work/run.json"), true, flags: JSON_THROW_ON_ERROR);
+    $passed = array_fill_keys($run['runs'][0]['passed_names'], true);
+    $success = $manifest['review'] === 0 && !$pest && !$code && $run['success'] === true;
+    $cases = $expected = [];
+    foreach ($manifest['cases'] as $entry) {
+        if ($entry['status'] !== 'generated') { $cases[] = $entry; $success = false; continue; }
+        $id = $entry['rust'];
+        $entry['pest'] = $results[$id] ? 'passed' : 'failed';
+        $ok = $results[$id];
+        foreach (['php','rust'] as $side) {
+            $name = $id.'::'.$side;
+            $expected[] = $name;
+            $entry['backends'][$side] = isset($passed[$name]) ? 'passed' : 'failed_or_missing';
+            $ok = $ok && isset($passed[$name]);
+        }
+        $entry['status'] = $ok ? 'matched' : 'discrepancy';
+        $success = $success && $ok;
+        $cases[] = $entry;
+        echo $id.' '.$entry['status']."\n";
     }
-    $ok=$pestOk && !$code && $entry['backends']['php']==='passed' && $entry['backends']['rust']==='passed';
-    $entry['status']=$ok?'matched':'discrepancy';
-    $cases[]=$entry;
-    $success=$success && $ok;
-    echo $id.' '.$entry['status']."\n";
-    if(!$ok) fwrite(STDERR,substr($log,-700).substr($text,-1200));
+    sort($expected);
+    sort($run['candidates']);
+    $success = $success && $expected === $run['candidates'];
+    if (!$success) fwrite(STDERR, substr($log,-700).substr($text,-1200));
+    $json = json_encode(['source_hash'=>$manifest['sha256'],'success'=>$success,'cases'=>$cases],JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n";
+    if (file_put_contents($output, $json) !== strlen($json)) throw new RuntimeException('Cannot save report');
+} finally {
+    foreach (glob("$work/*") as $file) unlink($file);
+    rmdir($work);
 }
-file_put_contents($output,json_encode(['source_hash'=>$manifest['sha256'],'success'=>$success,'cases'=>$cases],JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n");
-exit($success?0:1);
+exit($success ? 0 : 1);

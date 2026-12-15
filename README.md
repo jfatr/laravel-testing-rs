@@ -6,7 +6,7 @@ Run the same scenario against a PHP server, a Rust application, or both. The def
 
 This project requires a compatible local checkout of the `laravel-browser-rs`
 crate in `../browser`. It must provide `Browse::connect`, `Browse::connect_case`
-and `Browse::normalize_url`. The Browser source is distributed separately and
+`Browse::normalize_url` and `Browse::close`. The Browser source is distributed separately and
 requires access to its repository. Set `BROWSER_REPOSITORY` to an authorized
 clone URL and `BROWSER_REF` to a compatible branch or tag.
 
@@ -39,9 +39,9 @@ The runner invokes Cargo to discover libtest entries. The contract, recovery and
 
 ## Server lifecycle
 
-Rust holds a directory and an exclusive file lock for each slot. A round starts a PHP CLI process to own temporary databases and one FrankenPHP process for each selected PHP slot. Octane processes boot concurrently. Each handles one request at a time. The server validates the Stancl dev-master reference against composer.lock and checks the active lease. The browser and HTTP client carry the same case header. Only use trusted local pages and resources, including redirects, because the header is context-wide.
+Rust holds a directory and an exclusive file lock for each slot. A round starts a PHP CLI process to own temporary databases and one FrankenPHP process for each selected PHP slot. Octane processes boot concurrently. Each handles one request at a time. The server validates the Stancl dev-master reference against composer.lock and checks the active lease. The browser and HTTP client carry the same case header. The leased browser uses a loopback HTTP proxy that injects the identifier on each same-origin request and rejects other origins. Keep fixture assets local. The context closes before a successful test releases its slot.
 
-The coordinator creates one central template with two tenants and one empty receipts template. It clones these to independent central, A and B databases for each slot. PostgreSQL uses TEMPLATE, MySQL uses CREATE TABLE LIKE and INSERT SELECT for these specific tables, and SQLite copies the files. Each new lease restores the two tenant rows and clears receipts before its first request, including after an unwinding Rust panic. Tests reuse primary key 1 and count every row without a case filter. Cache, session and file paths are per lease. Redis uses a separate temporary process per slot and resets the two known keys. The legacy Python benchmark remains a separate experiment and still uses case_id.
+The coordinator creates one central template with two tenants and one empty receipts template. It clones these to independent central, A and B databases for each slot. PostgreSQL uses TEMPLATE, MySQL uses CREATE TABLE LIKE and INSERT SELECT for these specific tables, and SQLite copies the files. Each new lease restores the two tenant rows and clears receipts before its first request, including after an unwinding Rust panic. Tests reuse primary key 1 and count every row without a case filter. Cache, session and file paths are per lease. Redis uses a separate temporary process per slot, per-case key prefixes and a one-hour TTL on fixture writes. The legacy Python benchmark remains a separate experiment and still uses case_id.
 
 Use --database pgsql or --database mysql with explicit LAB_PG_PORT and LAB_PG_USER or LAB_MY_PORT and LAB_MY_USER. Password variables LAB_PG_PASSWORD and LAB_MY_PASSWORD are optional. Use only a disposable local database server with CREATE DATABASE privileges. The coordinator creates randomly named databases and removes its own creations after workers exit. PostgreSQL requires support for DROP DATABASE WITH (FORCE). Hard kills and host crashes can leave processes or databases behind. Normal shutdown and unwinding are covered. Do not expose the fixture routes on a public server.
 
@@ -66,7 +66,7 @@ Run from this directory. The migration command parses PHP with nikic/php-parser 
 
 Supported cases include it/test with a literal name, an ordinary closure, relative visits, press, simple text clicks, fill with explicit selectors, text equality, path, URL and visible or absent text assertions. The known.txt fingerprints describe the included beforeEach, afterEach, one-repeat expression and effect-check closure, in that order. They are recognized by normalized AST for the bundled fixture only. Arbitrary hooks, datasets, factories and unknown calls require review. Exit 2 means at least one review item. No partial test is emitted for an unsupported case. Review generated selectors and adapt project-specific helpers manually or with a coding assistant. No source is sent to an AI service.
 
-Compare executes trusted Pest code and both Rust-generated tests, checking the source hash, a single Pest pass per label and both backend results. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.
+Compare runs Pest once per source file and the Rust runner once for both backends. It checks the source hash, exact JUnit labels and per-backend identities. Regenerate manifests created before the pest_name field. The PHP CLI requires SimpleXML. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.
 
 
 ## Inventory and compare existing projects
@@ -79,3 +79,46 @@ Rust suite and a disposable testing environment.
 python3 projects.py /path/to/app /path/to/second-app --mode inventory
 python3 projects.py /path/to/app --mode compare --workers 4 --repeat 3
 ```
+
+## Selection, scheduling and benchmarks
+
+```bash
+cargo laravel-test --suite migrated --backend php --pest baseline --workers 1 --repeat 5 --report comparison.json
+cargo laravel-test --backend both --report timings.json
+cargo laravel-test --backend both --shard 1/2 --history timings.json
+cargo laravel-test --backend both --shard 2/2 --history timings.json
+cargo laravel-test --tia --backend both --report impact.json
+cargo laravel-test --server octane --suite isolated --redis --repeat 5 --reuse-pool --workers 4
+FIXTURES_ONLY=1 bash tenancy/local.sh
+python3 ci/benchmark.py --output benchmark.json
+```
+
+The benchmark uses PHP CLI for both runners, counts process startup and shutdown,
+and excludes the Rust build. The Pest project must correspond to the single
+suite manifest at `tests/<suite>.rs.json`. Additional tests, ambiguous names,
+a changed source hash and missing results invalidate the comparison.
+Use `--max-seconds` on the Python command to enforce a median budget. The public
+workflow runs the PHP fixture without any private dependencies. Configure
+`PEST_MEDIAN_LIMIT_SECONDS` as a repository variable to enforce its budget.
+Run the dual benchmark on a machine with both repositories available.
+
+Keep all shard inputs identical except the index. The longest historical cases
+are assigned first to the lightest shard. History is optional. TIA requires
+`cargo laravel-tia run --plan-json`. The selection is checked against the
+current binary before allocating servers. A valid empty plan has outcome
+`no_impact`, null success and no rounds. A missing map runs the full selection.
+
+Pool reuse is opt-in within a single invocation. The first round includes
+startup and the last includes teardown. Every round has a new test process
+and every case a new lease. Pool reuse is disabled for Pest comparisons.
+The fixture-only database matrix needs the same MySQL and PostgreSQL binaries
+as the full matrix but does not require the separate Rust tenancy checkout.
+
+## Side-effect capture
+
+Both PHP adapters count mailables and pushed jobs by concrete class.
+Use `app.assert_php_recipient("Receipt", "demo@example.org", false, 1)`
+for a sent message or pass true for queued mail. Only direct To addresses
+are counted. The recorder rejects missing recipient capture and untracked
+event classes, including negative assertions. The example explicitly fakes
+ReceiptIssued so tenancy lifecycle listeners continue to run.

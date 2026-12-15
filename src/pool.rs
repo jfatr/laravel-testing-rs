@@ -131,7 +131,10 @@ impl Lease {
         let slots: Vec<Slot> = serde_json::from_slice(&fs::read(root.join("slots.json"))?)?;
         let start = Instant::now();
         loop {
-            for slot in &slots {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            ensure!(!slots.is_empty(), "no slots available");
+            let first = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % slots.len();
+            for slot in slots[first..].iter().chain(&slots[..first]) {
                 let lock = File::options()
                     .read(true)
                     .write(true)

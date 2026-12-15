@@ -1,4 +1,3 @@
 [[inputs]]
-paths = ["php/**"]
-binaries = ["laravel-testing-rs::parity", "laravel-testing-rs::load", "laravel-testing-rs::http", "laravel-testing-rs::http_load"]
+paths = ["php/**", "tenancy/**", "laravel-test.toml", "migration/**", "baseline/tests/**"]
 tests = ["*::php"]

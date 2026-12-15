@@ -9,6 +9,10 @@ struct Row {
     queued: HashMap<String, usize>,
     #[serde(default)]
     dispatched: Option<HashMap<String, usize>>,
+    #[serde(default)]
+    sent_to: Option<HashMap<String, HashMap<String, usize>>>,
+    #[serde(default)]
+    queued_to: Option<HashMap<String, HashMap<String, usize>>>,
     pushed: HashMap<String, usize>,
 }
 
@@ -18,6 +22,8 @@ pub struct Recorder {
     buffer: Vec<u8>,
     rows: usize,
     event_rows: usize,
+    address_rows: [usize; 2],
+    event_support: HashMap<String, usize>,
 }
 
 impl Recorder {
@@ -34,7 +40,29 @@ impl Recorder {
             buffer: Vec::new(),
             rows: 0,
             event_rows: 0,
+            address_rows: [0; 2],
+            event_support: HashMap::new(),
         }
+    }
+
+    pub fn recipient(&mut self, queued: bool, class: &str, address: &str) -> usize {
+        self.count(if queued { "queued" } else { "sent" }, class);
+        assert_eq!(
+            self.address_rows[queued as usize], self.rows,
+            "PHP recipient capture unavailable"
+        );
+        let groups = if queued {
+            &self.totals.queued_to
+        } else {
+            &self.totals.sent_to
+        };
+        groups
+            .as_ref()
+            .unwrap()
+            .get(class)
+            .and_then(|g| g.get(address))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn count(&mut self, kind: &str, class: &str) -> usize {
@@ -65,10 +93,29 @@ impl Recorder {
                         *map.entry(name).or_default() += n;
                     }
                 }
+                for (i, (dst, src)) in [
+                    (&mut self.totals.sent_to, row.sent_to),
+                    (&mut self.totals.queued_to, row.queued_to),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if let Some(groups) = src {
+                        self.address_rows[i] += 1;
+                        let totals = dst.get_or_insert_with(HashMap::new);
+                        for (class, addresses) in groups {
+                            let group = totals.entry(class).or_default();
+                            for (address, count) in addresses {
+                                *group.entry(address).or_default() += count;
+                            }
+                        }
+                    }
+                }
                 if let Some(events) = row.dispatched {
                     self.event_rows += 1;
                     let counts = self.totals.dispatched.get_or_insert_with(HashMap::new);
                     for (name, n) in events {
+                        *self.event_support.entry(name.clone()).or_default() += 1;
                         *counts.entry(name).or_default() += n;
                     }
                 }
@@ -82,6 +129,11 @@ impl Recorder {
             "pushed" => &self.totals.pushed,
             "dispatched" => {
                 assert_eq!(self.event_rows, self.rows, "PHP event capture unavailable");
+                assert_eq!(
+                    self.event_support.get(class),
+                    Some(&self.rows),
+                    "event not tracked: {class}"
+                );
                 self.totals.dispatched.as_ref().unwrap()
             }
             _ => unreachable!(),
@@ -135,4 +187,20 @@ mod tests {
         .unwrap();
         reader.count("dispatched", "Issued");
     }
+}
+
+#[test]
+#[should_panic(expected = "event not tracked")]
+fn untracked_event_cannot_pass_a_zero_assertion() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let mut reader = Recorder::create(&path);
+    writeln!(
+        File::options().append(true).open(path).unwrap(),
+        "{}",
+        r#"{"status":200,"sent":{},"queued":{},"pushed":{},"dispatched":{"Tracked":0}}"#
+    )
+    .unwrap();
+    reader.count("dispatched", "Other");
 }

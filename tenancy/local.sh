@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${MYSQL_BASE:?Set MYSQL_BASE to the MySQL install directory}"
-: "${TENANCY_RS:?Set TENANCY_RS to a local checkout of laravel-tenancy-rs}"
+if [[ "${FIXTURES_ONLY:-0}" != 1 ]]; then
+    : "${TENANCY_RS:?Set TENANCY_RS to a local checkout of laravel-tenancy-rs}"
+fi
 D=$(mktemp -d /tmp/tenlab.XXXXXXXX)
 cleanup(){
  if [[ -n ${mpid:-} ]]; then kill "$mpid" 2>/dev/null || true; wait "$mpid" || true; fi
@@ -29,6 +31,16 @@ for i in {1..100}; do kill -0 "$mpid" 2>/dev/null || break; if grep -q 'ready fo
 grep -q 'ready for connections' "$D/mysql.log" || { tail "$D/mysql.log";exit 1; }
 export TENANCY_TEST_POSTGRES_URL="postgres://tenlab@127.0.0.1:$LAB_PG_PORT/tenancy_central"
 export TENANCY_TEST_MYSQL_URL="mysql://root@127.0.0.1:$LAB_MY_PORT/tenancy_central"
+unset DATABASE_URL DB_URL PHP_BASE_URL RUST_BASE_URL
+if [[ "${FIXTURES_ONLY:-0}" == 1 ]]; then
+    cd ..
+    mkdir -p results8
+    for db in sqlite pgsql mysql; do
+        cargo laravel-test --server octane --suite recovery --workers 1 --redis --database "$db" --report "results8/recovery-$db.json"
+        cargo laravel-test --server octane --suite isolated --workers 4 --redis --database "$db" --max-requests 13 --repeat 3 --reuse-pool --report "results8/warm-$db.json"
+    done
+    exit 0
+fi
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 args=(--locked --manifest-path "$TENANCY_RS/Cargo.toml" --features testing,database-postgres,database-mysql)
 unset DATABASE_URL DB_URL PHP_BASE_URL

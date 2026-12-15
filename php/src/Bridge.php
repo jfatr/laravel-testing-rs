@@ -4,7 +4,7 @@ namespace TestingBridge;
 
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\{Mail, Queue};
-use Illuminate\Support\Testing\Fakes\MailFake;
+require_once __DIR__.'/RecordedMail.php';
 
 final class Bridge
 {
@@ -14,14 +14,7 @@ final class Bridge
         if (!$path || PHP_SAPI !== 'cli-server' || !$app->environment('testing')) {
             throw new \RuntimeException('Expected an isolated PHP testing server');
         }
-        $mail = new class($app->make('mail.manager')) extends MailFake {
-            public function counts(): array {
-                return [
-                    'sent' => (object) array_count_values(array_map('get_class', $this->mailables)),
-                    'queued' => (object) array_count_values(array_map('get_class', $this->queuedMailables)),
-                ];
-            }
-        };
+        $mail = new RecordedMail($app->make('mail.manager'));
         Mail::swap($mail);
         $queue = Queue::fake();
         register_shutdown_function(static function () use ($path, $mail, $queue) {

@@ -1,0 +1,44 @@
+name: Public fixture checks
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          for dir in php tenancy baseline; do
+            composer install --working-dir="$dir" --no-interaction --prefer-dist
+          done
+          cd baseline
+          npm ci
+          npx playwright install --with-deps chromium
+      - run: |
+          php migration/test.php
+          php ci/test_junit.php
+          php migration/migrate.php baseline/tests/ParityTest.php "$RUNNER_TEMP/generated.rs"
+          cmp "$RUNNER_TEMP/generated.rs" tests/migrated.rs
+          cmp "$RUNNER_TEMP/generated.rs.json" tests/migrated.rs.json
+      - name: Time the verified PHP fixture
+        env:
+          BUDGET: ${{ vars.PEST_MEDIAN_LIMIT_SECONDS }}
+        run: |
+          args=()
+          if [[ -n "$BUDGET" ]]; then args+=(--max-seconds "$BUDGET"); fi
+          python3 ci/benchmark.py --pest-only --output benchmark.json "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pest-benchmark
+          path: benchmark.json

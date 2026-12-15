@@ -139,6 +139,7 @@ impl Pool {
         let mut slots = vec![];
         // Spawn the next slot while earlier Octane processes are booting.
         let mut pending = Vec::new();
+        let mut redis_pending = Vec::new();
         let mut ports = std::collections::BTreeSet::new();
         let mut next_port = || -> Result<u16> {
             loop {
@@ -170,11 +171,7 @@ impl Pool {
                     .spawn()
                     .context("redis-server required by --redis")?;
                 pool.workers.push(Worker(child));
-                let start = Instant::now();
-                while TcpStream::connect(("127.0.0.1", r)).is_err() {
-                    ensure!(start.elapsed() < Duration::from_secs(4), "redis startup");
-                    thread::sleep(Duration::from_millis(20));
-                }
+                redis_pending.push((pool.workers.len() - 1, r, Instant::now()));
                 r
             } else {
                 0
@@ -210,6 +207,18 @@ impl Pool {
                 dir,
                 url: format!("http://127.0.0.1:{p}"),
             });
+        }
+        // Launch all children before polling readiness. No case is leased until
+        // both services for every slot have answered.
+        for (index, port, started) in redis_pending {
+            while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                ensure!(
+                    pool.workers[index].0.try_wait()?.is_none()
+                        && started.elapsed() < Duration::from_secs(4),
+                    "redis startup"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         for (index, p, log) in pending {
             let start = Instant::now();
