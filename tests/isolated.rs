@@ -6,6 +6,8 @@ async fn flow(app: TestApp) {
         let state = app.observe(&format!("/lab/{tenant}/inspect")).await;
         state
             .assert_tenant(tenant)
+            .assert_field("seeded", true)
+            .assert_field("setup_once", true)
             .assert_database_count(0)
             .assert_storage_exists(false)
             .assert_clock(None)
@@ -34,6 +36,7 @@ async fn flow(app: TestApp) {
     app.observe("/lab/A/inspect")
         .await
         .assert_user(Some(17))
+        .assert_field("setup_once", true)
         .assert_database_count(1)
         .assert_clock(None)
         .assert_notifications(0)

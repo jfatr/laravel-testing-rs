@@ -12,6 +12,10 @@ function slotRedis(): ?Redis {
 function beginCase(string $dir): void {
     // Single request at a time per slot. State on disk survives Octane recycling.
     if (!is_file("$dir/initialized")) {
+        if (is_file("$dir/starting") || !touch("$dir/starting")) {
+            throw new RuntimeException('Incomplete case setup');
+        }
+        TestingBridge\WorkerSetup::begin(basename($dir));
         $driver=getenv('LAB_DRIVER');
         $prefix=getenv('LAB_PREFIX');
         foreach (['central','a','b'] as $name) {
@@ -68,6 +72,8 @@ function labSnapshot(string $tenant, bool $write, int $count): array {
         }
         $session->save();
         return [
+            'seeded'=>DB::table('reference_data')->where('id', 42)->count() === 1,
+            'setup_once'=>file_get_contents(dirname($dir).'/callback') === getenv('TEST_TOKEN')."\n",
             'tenant'=>$tenant,'rows'=>$count,'file'=>$disk->exists("$key.txt"),
             'cache'=>$cache->get($key),'session'=>$session->get('user'),
             'redis'=>$redis ? ($redis->get($key) ?: null) : 'disabled',

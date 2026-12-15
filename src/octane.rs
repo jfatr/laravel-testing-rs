@@ -139,6 +139,7 @@ impl Pool {
         let mut slots = vec![];
         // Spawn the next slot while earlier Octane processes are booting.
         let mut pending = Vec::new();
+        let mut setups = Vec::new();
         let mut redis_pending = Vec::new();
         let mut ports = std::collections::BTreeSet::new();
         let mut next_port = || -> Result<u16> {
@@ -191,13 +192,37 @@ impl Pool {
                 ),
             )?;
             let log = dir.join("server.log");
-            let child = cmd()
+            let slot_command = || {
+                let mut c = cmd();
+                c.env(KEY, &root)
+                    .env("LAB_SLOT", &dir)
+                    .env("TEST_TOKEN", (i + 1).to_string())
+                    .env("LAB_PREFIX", prefix)
+                    .env("LAB_REDIS", redis_port.to_string())
+                    .env("VIEW_COMPILED_PATH", dir.join("views"))
+                    .env_remove("LARAVEL_PARALLEL_TESTING_RECREATE_DATABASES")
+                    .env_remove("LARAVEL_PARALLEL_TESTING_DROP_DATABASES");
+                c
+            };
+            // Isolate CLI seeders from Octane's long-lived tenant connections.
+            let setup = Worker(
+                slot_command()
+                    .args(["php-cli", "worker.php"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .spawn()?,
+            );
+            setups.push((setup, slot_command(), cfg, log, dir, p));
+        }
+        for (i, (mut setup, mut worker, cfg, log, dir, p)) in setups.into_iter().enumerate() {
+            ensure!(
+                setup.0.wait()?.success(),
+                "parallel setup failed for worker {}",
+                i + 1
+            );
+            let child = worker
                 .args(["run", "--adapter", "caddyfile", "--config"])
                 .arg(&cfg)
-                .env(KEY, &root)
-                .env("LAB_SLOT", &dir)
-                .env("LAB_PREFIX", prefix)
-                .env("LAB_REDIS", redis_port.to_string())
                 .stderr(File::create(&log)?)
                 .stdout(Stdio::null())
                 .spawn()?;

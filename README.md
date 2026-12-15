@@ -43,6 +43,34 @@ Rust holds a directory and an exclusive file lock for each slot. A round starts 
 
 The coordinator creates one central template with two tenants and one empty receipts template. It clones these to independent central, A and B databases for each slot. PostgreSQL uses TEMPLATE, MySQL uses CREATE TABLE LIKE and INSERT SELECT for these specific tables, and SQLite copies the files. Each new lease restores the two tenant rows and clears receipts before its first request, including after an unwinding Rust panic. Tests reuse primary key 1 and count every row without a case filter. Cache, session and file paths are per lease. Redis uses a separate temporary process per slot, per-case key prefixes and a one-hour TTL on fixture writes. The legacy Python benchmark remains a separate experiment and still uses case_id.
 
+### Parallel testing callbacks in the Octane fixture
+
+Each logical slot has a stable, one-based `ParallelTesting::token()`. The
+runner boots a separate Laravel CLI application per slot before Octane starts.
+Each application invokes `setUpProcess` once. The normal template includes
+reference rows. Only an unprepared slot invokes `setUpTestDatabase` with its
+central database name. Set `LAB_SEED_MODE=worker` to exercise this path with
+an Artisan seeder for each tenant. A failed setup stops the run.
+
+The first request with a valid test lease for each lease invokes `setUpTestCase`
+before resetting fixture rows. The callback receives the token and a small
+object with the lease `id`. Later requests and Octane recycling within that
+lease do not repeat it. Setup failure invalidates the lease. A reused pool
+retains its prepared databases and tokens across rounds.
+
+This covers database-backed setup for the supplied fixture. A callback that
+requires a PHPUnit TestCase, per-request configuration changes, application
+specific database routing or transaction rollback across requests needs
+a project adapter. The CLI setup process does not share in-memory state with
+Octane. The fixture still resets its own mutable tables explicitly.
+
+Run both modes against disposable databases with the prerequisites below.
+
+```bash
+FIXTURES_ONLY=1 bash tenancy/local.sh
+LAB_SEED_MODE=worker FIXTURES_ONLY=1 bash tenancy/local.sh
+```
+
 Use --database pgsql or --database mysql with explicit LAB_PG_PORT and LAB_PG_USER or LAB_MY_PORT and LAB_MY_USER. Password variables LAB_PG_PASSWORD and LAB_MY_PASSWORD are optional. Use only a disposable local database server with CREATE DATABASE privileges. The coordinator creates randomly named databases and removes its own creations after workers exit. PostgreSQL requires support for DROP DATABASE WITH (FORCE). Hard kills and host crashes can leave processes or databases behind. Normal shutdown and unwinding are covered. Do not expose the fixture routes on a public server.
 
 To run all three drivers with temporary clusters, put initdb, createdb and pg_ctl on PATH. Set MYSQL_BASE to the installation directory containing bin/mysqld or sbin/mysqld. Set TENANCY_RS to a local checkout of laravel-tenancy-rs 0.5.0 with its Cargo.lock. Use a single-user environment. The temporary servers bind to loopback without passwords. The upstream tests use migrate:fresh in these disposable clusters. The environment also needs Python 3 for the shell script to pick ports.

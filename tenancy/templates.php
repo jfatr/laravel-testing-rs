@@ -3,6 +3,7 @@
 $driver=getenv('LAB_DRIVER');
 $root=getenv('LAB_ROOT');
 if (getenv('APP_ENV')!=='testing' || !is_dir($root) || !in_array($driver,['sqlite','pgsql','mysql'],true)) exit(2);
+$prepared=getenv('LAB_SEED_MODE') !== 'worker';
 $sqlite=$driver==='sqlite';
 $pg=$driver==='pgsql';
 $connect=fn($db)=>$sqlite ? new PDO("sqlite:$db") : new PDO($driver.':host=127.0.0.1;port='.intval(getenv('LAB_PORT')).';dbname='.$db,getenv('LAB_USER'),getenv('LAB_PASSWORD'));
@@ -22,6 +23,10 @@ try {
             $pdo->exec('CREATE TABLE tenants(id VARCHAR(10) PRIMARY KEY,data JSON)');
             $pdo->exec("INSERT INTO tenants VALUES ('a','{}'),('b','{}')");
         } else {
+            if ($prepared) {
+                $pdo->exec('CREATE TABLE reference_data(id INT PRIMARY KEY)');
+                $pdo->exec('INSERT INTO reference_data VALUES (42)');
+            }
             $pdo->exec('CREATE TABLE receipts(id INT PRIMARY KEY,owner VARCHAR(10))');
         }
         $pdo=null;
@@ -38,12 +43,15 @@ try {
                 $admin->exec("CREATE DATABASE $db".($pg?" TEMPLATE $source":""));
                 $created[]=$db;
                 if (!$pg) {
-                    $table=$name==='central'?'tenants':'receipts';
-                    $admin->exec("CREATE TABLE $db.$table LIKE $source.$table");
-                    $admin->exec("INSERT INTO $db.$table SELECT * FROM $source.$table");
+                    $tables=$name==='central'?['tenants']:($prepared?['receipts','reference_data']:['receipts']);
+                    foreach ($tables as $table) {
+                        $admin->exec("CREATE TABLE $db.$table LIKE $source.$table");
+                        $admin->exec("INSERT INTO $db.$table SELECT * FROM $source.$table");
+                    }
                 }
             }
         }
+        if ($prepared && !touch("$root/$i/prepared")) throw new RuntimeException('worker marker');
     }
     echo json_encode($prefixes,JSON_THROW_ON_ERROR)."\n";
     flush();
