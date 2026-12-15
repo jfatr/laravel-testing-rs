@@ -1,4 +1,5 @@
 mod plan;
+mod startup;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -41,6 +42,9 @@ struct Args {
     /// Share Chromium between browser rounds, with a new context per test.
     #[arg(long, conflicts_with = "pest")]
     reuse_browser: bool,
+    /// Start a fresh Chromium alongside the PHP pool for each browser round.
+    #[arg(long, conflicts_with_all = ["pest", "reuse_browser"])]
+    prewarm_browser: bool,
     /// One-based partition, for example 1/4.
     #[arg(long, conflicts_with = "pest")]
     shard: Option<String>,
@@ -225,6 +229,10 @@ fn main() -> Result<()> {
         !a.reuse_pool || pool_size > 0,
         "--reuse-pool requires a PHP pool or Octane"
     );
+    ensure!(
+        !a.prewarm_browser || pool_size > 0,
+        "--prewarm-browser requires selected PHP tests and a PHP pool or Octane"
+    );
     let mut browser = None;
     for round in 0..a.repeat {
         let mut order = vec!["rust-runner"];
@@ -261,47 +269,64 @@ fn main() -> Result<()> {
             };
             let t = Instant::now();
             let warm_browser = browser.is_some();
-            if a.reuse_browser {
-                if browser.is_none() {
-                    browser = Some(laravel_browser::SharedChromium::launch()?);
-                }
-                browser.as_mut().unwrap().attach(&mut cmd)?;
-            }
-            let browser_start_s = if a.reuse_browser && !warm_browser {
-                t.elapsed().as_secs_f64()
-            } else {
-                0.
+            let warm_pool = retained.is_some();
+            let need_browser = (a.reuse_browser || a.prewarm_browser) && !warm_browser;
+            let need_pool = runner == "rust-runner" && pool_size > 0 && !warm_pool;
+            let launch = || {
+                startup::timed(|| {
+                    laravel_browser::SharedChromium::launch().context("starting Chromium")
+                })
             };
+            let provision = || {
+                startup::timed(|| {
+                    if octane {
+                        laravel_testing::pool::Pool::octane(
+                            &a.octane_path,
+                            pool_size,
+                            &a.database,
+                            a.redis,
+                            a.max_requests,
+                        )
+                    } else {
+                        laravel_testing::pool::Pool::start(&config.php, pool_size)
+                    }
+                })
+            };
+            let mut pool = retained.take();
+            let mut browser_start_s = 0.;
+            let mut pool_start_s = 0.;
+            match (need_browser, need_pool) {
+                (true, true) => {
+                    let ((b, bs), (p, ps)) = startup::together(launch, provision)?;
+                    browser = Some(b);
+                    pool = Some(p);
+                    browser_start_s = bs;
+                    pool_start_s = ps;
+                }
+                (true, false) => {
+                    let (b, bs) = launch()?;
+                    browser = Some(b);
+                    browser_start_s = bs;
+                }
+                (false, true) => {
+                    let (p, ps) = provision()?;
+                    pool = Some(p);
+                    pool_start_s = ps;
+                }
+                _ => {}
+            }
+            if let Some(browser) = browser.as_mut() {
+                browser.attach(&mut cmd)?;
+            }
             cmd.env_remove("LARAVEL_TEST_POOL_DIR");
             cmd.env_remove("CHECK_REDIS");
             if a.redis {
                 cmd.env("CHECK_REDIS", "1");
             }
-            let pool_start = Instant::now();
-            let mut pool = if runner == "rust-runner" && pool_size > 0 {
-                let pool = if let Some(warm) = retained.take() {
-                    warm
-                } else if octane {
-                    laravel_testing::pool::Pool::octane(
-                        &a.octane_path,
-                        pool_size,
-                        &a.database,
-                        a.redis,
-                        a.max_requests,
-                    )?
-                } else {
-                    laravel_testing::pool::Pool::start(&config.php, pool_size)?
-                };
+            if let Some(pool) = &pool {
                 pool.attach(&mut cmd);
-                Some(pool)
-            } else {
-                None
-            };
-            let startup = if pool.is_some() {
-                pool_start.elapsed().as_secs_f64()
-            } else {
-                0.
-            };
+            }
+            let startup_s = t.elapsed().as_secs_f64();
             let result = cmd.output()?;
             if let Some(pool) = pool.as_mut() {
                 pool.check()?;
@@ -313,7 +338,7 @@ fn main() -> Result<()> {
                     pool.finish()?;
                 }
             }
-            if round + 1 == a.repeat || !result.status.success() {
+            if !a.reuse_browser || round + 1 == a.repeat || !result.status.success() {
                 drop(browser.take());
             }
             let elapsed = t.elapsed().as_secs_f64();
@@ -356,7 +381,7 @@ fn main() -> Result<()> {
             }
             eprintln!("{} {runner} {elapsed:.3}s ok={ok}", round + 1);
             records.push(
-                json!({"round":round+1,"runner":runner,"browser_start_s":browser_start_s,"warm_browser":warm_browser,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":a.reuse_pool && round>0}),
+                json!({"round":round+1,"runner":runner,"browser_start_s":browser_start_s,"warm_browser":warm_browser,"pool_start_s":pool_start_s,"startup_s":startup_s,"parallel_start":need_browser && need_pool,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":warm_pool}),
             );
         }
     }
@@ -378,7 +403,7 @@ fn main() -> Result<()> {
         std::fs::write(
             path,
             serde_json::to_string_pretty(
-                &json!({"outcome":if success {"passed"}else{"failed"},"selection_s":selection_s,"case_seconds":case_seconds,"shard":a.shard,"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"reuse_browser":a.reuse_browser,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
+                &json!({"outcome":if success {"passed"}else{"failed"},"selection_s":selection_s,"case_seconds":case_seconds,"shard":a.shard,"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"prewarm_browser":a.prewarm_browser,"reuse_browser":a.reuse_browser,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
             )?,
         )?;
     }

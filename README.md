@@ -137,7 +137,17 @@ are assigned first to the lightest shard. History is optional. TIA requires
 current binary before allocating servers. A valid empty plan has outcome
 `no_impact`, null success and no rounds. A missing map runs the full selection.
 
-For repeated browser tests, use a single Chromium process across rounds.
+For a single browser suite, start Chromium and the PHP workers concurrently.
+
+```bash
+cargo laravel-test --suite parity --backend php --server octane --workers 3 --prewarm-browser --report first.json
+```
+
+`--prewarm-browser` starts a fresh browser for each round. It requires PHP
+tests with Octane or `--php-mode pool`. Keep the default lazy startup for
+HTTP-only tests. For repeated browser tests, `--reuse-browser` automatically
+overlaps the first browser launch with pool creation and retains Chromium
+across rounds. Select only one browser option. Both exclude Pest comparisons.
 
 ```bash
 cargo laravel-test --suite parity --backend both --repeat 5 --reuse-browser --workers 4
@@ -148,8 +158,10 @@ cargo laravel-test --suite load --backend php --server octane --workers 4 --repe
 the first test process and releases it after the last. Each test still opens
 its own context. A failed test process discards the browser before the next round of
 the suite. Reports include `browser_start_s` and `warm_browser` per round.
-Compare the sum of round times to include startup and teardown. Skip this
-option for HTTP-only suites. Pest comparisons require independent launches.
+When `parallel_start` is true, the browser and pool timings overlap.
+Use `startup_s` for elapsed setup time before the test process runs.
+With lazy startup, any browser launch inside that process is included in
+`seconds` only. Sum the round times to include startup and teardown.
 
 Pool reuse is opt-in within a single invocation. The first round includes
 startup and the last includes teardown. Every round has a new test process
