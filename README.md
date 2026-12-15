@@ -81,6 +81,31 @@ R8=1 bash tenancy/local.sh
 
 This runs the upstream Rust port suites and the PHP Octane integration matrix separately. The shared contract exercises real framework database, notification, storage, event and HTTP fake APIs in both applications. TestApp::observe reads a JSON response from a dedicated testing route. Missing fields are failures. Authentication and frozen time are currently observed in the PHP fixture using a request guard and a test clock. Application-specific schemas, domain resolution, user login, extra Redis keys, cache stores and queue consumers require their own adapters. These tests only load the supplied fixtures.
 
+## Audit a Pest suite before migration
+
+```bash
+cargo laravel-test audit /path/to/project/tests inventory.json
+```
+
+The audit parses every regular `*Test.php` file below the supplied directory,
+skips symlinks and never loads the target project. The output path must be
+new. Keep the report private. It contains relative paths, source hashes,
+declaration lines, method names and migration diagnostics.
+
+- `declarations` counts static Pest calls and PHPUnit-style test methods.
+  Datasets, loops, helper-generated cases, aliases and runtime filters mean
+  this can differ from the number of cases executed by Pest.
+- `files_per_call` counts files containing each call spelling. It is not type
+  resolution. For chained Pest modifiers, check each file's `modifiers`.
+- `candidate` means the current translator generated every detected case
+  without review items. `partial` means some output requires further review.
+  `review` means nothing was generated. None of these prove behavioral parity.
+- Parse, read and analysis errors are reported separately and cause exit 2.
+  Review items alone leave the inventory command successful.
+
+Inspect shared configuration, helpers and base classes separately. Verify
+generated cases against Pest before replacing existing tests.
+
 ## Pest migration
 
 ```bash

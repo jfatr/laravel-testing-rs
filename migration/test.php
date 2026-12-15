@@ -64,6 +64,27 @@ try {
     check($reuse() !== 2 && file_get_contents($suite) === '// local edit' &&
         str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'overwrote a local edit');
     echo "ok grouped migration\n";
+    require_once __DIR__.'/audit.php';
+    $report = auditTree("$dir/src");
+    check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
+    check($report['statuses'] === ['parse_error'=>1, 'candidate'=>2], 'audit syntax errors');
+    $nested = auditPest(<<<'SOURCE'
+<?php
+use App\Models\User;
+describe('example', function () {
+    beforeEach(function () { User::factory()->create(); });
+    it('saves', function ($value) { test()->with($value); })->with([true])->group('example');
+    test('other', fn () => expect('it("not a test")')->toBeString());
+});
+class OtherTest { #[Test] public function example() {} }
+SOURCE);
+    check(count($nested['declarations']) === 3 && $nested['generated'] === 0, 'nested declarations');
+    check($nested['calls']['User::factory'] === 1 && $nested['modifiers']['->with'] === 1, 'audit calls');
+    check($nested['top_level']['Stmt_Use'] === 1 && $nested['status'] === 'review', 'audit imports');
+    $unsafe = auditPest('<?php '.$examples[3][1]);
+    check(!file_exists("$dir/executed") && $unsafe['status'] === 'review', 'audit executed source');
+    check(auditPest('<?php '.$examples[7][1])['status'] === 'partial', 'partial migration');
+    echo "ok static inventory\n";
 } finally {
     foreach (['src','tests'] as $folder) {
         foreach (glob("$dir/$folder/*") as $file) unlink($file);

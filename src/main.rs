@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
+    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
 )]
 struct Args {
     #[arg(long)]
@@ -62,7 +62,9 @@ fn main() -> Result<()> {
     if args.get(1).is_some_and(|s| s == "laravel-test") {
         args.remove(1);
     }
-    if let Some(op @ ("migrate" | "compare" | "batch")) = args.get(1).and_then(|s| s.to_str()) {
+    if let Some(op @ ("migrate" | "compare" | "batch" | "audit")) =
+        args.get(1).and_then(|s| s.to_str())
+    {
         let status = Command::new("php")
             .arg(format!("migration/{op}.php"))
             .args(&args[2..])

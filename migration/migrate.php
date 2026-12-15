@@ -109,13 +109,13 @@ function scenario($node,$hook){
     must($checks>0,$node,"no translatable assertions");
     return [$name,$out,$checks,((string)$node->name==='it'?'it ':'').$name];
 }
-function translatePest(string $source): array
+function translatePest(string $source, ?array $tree = null): array
 {
     global $parser, $before, $after;
     $code = [];
     $rows=[];$cases=[];$hook=false;$block=false;
     try{
-        $ast=$parser->parse($source);
+        $ast=$tree ?? $parser->parse($source);
         foreach($ast as $i=>$stmt){
             if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
             if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($ast[$i+1]) && $ast[$i+1] instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after){
