@@ -268,12 +268,17 @@ final class UnitCompiler
                 continue;
             }
             if (in_array($method,['assertSuccessful','assertNoContent'],true)) {
-                argsOf($check,0);
+                $statusCode = 'Int(204)';
+                if ($method==='assertNoContent' && $check->args) {
+                    [$code] = argsOf($check,1);
+                    must($code instanceof S\Int_,$check,'literal HTTP status');
+                    $statusCode = $this->value($code);
+                } else argsOf($check,0);
                 $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
                 if ($method === 'assertSuccessful') {
                     $this->lines[] = 'assert!(matches!('.$actual.', Int(200..=299)));';
                 } else {
-                    $this->lines[] = 'assert_eq!('.$actual.', Int(204));';
+                    $this->lines[] = 'assert_eq!('.$actual.', '.$statusCode.');';
                     $content = $this->invoke('$args[0]->getContent()',[$response.'.clone()']);
                     $this->lines[] = 'assert!('.$content.'.check("toBeEmpty",&Null)?);';
                     $this->recordCheck();
@@ -993,14 +998,20 @@ final class UnitCompiler
                 continue;
             }
             $pendingProperty = false;
-            if ($method === 'toThrow' && !$negated && $actual === null) {
+            if ($method === 'toThrow' && $actual === null) {
+                if ($subject instanceof E\Variable) {
+                    $subject = new E\ArrowFunction(['expr'=>new E\FuncCall($subject)]);
+                }
+                if ($negated) must(count($call->args)===1,$call,'negated exception with message');
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && (string)$subject->returnType==='mixed')) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
                         $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
-                [$class,$message,$checks] = $this->exceptionSpec($call);
-                $this->lines[] = 'check_exception((|| -> Result<()> {';
+                [$class,$message,$checks] = $this->exceptionSpec($call,true);
+                $validator = $negated ? 'check_no_exception' : 'check_exception';
+                $negated = false;
+                $this->lines[] = $validator.'((|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
                     $saved = $this->variables;
                     $savedRefs = $this->references;
@@ -1196,7 +1207,7 @@ final class UnitCompiler
         return implode(', ',$parts);
     }
 
-    private function exceptionSpec(E\MethodCall $call): array
+    private function exceptionSpec(E\MethodCall $call, bool $inline = false): array
     {
         must(in_array(count($call->args),[1,2],true),$call,'unsupported exception signature');
         $args = argsOf($call,count($call->args));
@@ -1204,7 +1215,9 @@ final class UnitCompiler
         must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
             $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
         $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
-        $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
+        if ($inline && isset($args[1]) && $args[1] instanceof E\ClassConstFetch) {
+            $message = 'Some('.$this->invoke('requireMessage($args[0])',[$this->value($args[1])]).')';
+        } else $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
         return [$class,$message,count($args)];
     }
 

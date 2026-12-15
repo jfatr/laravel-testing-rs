@@ -229,6 +229,18 @@ impl std::fmt::Display for ServiceException {
 
 impl std::error::Error for ServiceException {}
 
+fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
+    if let Err(error) = result {
+        // Transport errors must never satisfy a negated expectation.
+        let error = error.downcast::<ServiceException>()?;
+        assert!(
+            !error.classes.check("toContain", &class)?,
+            "unexpected exception type"
+        );
+    }
+    Ok(())
+}
+
 fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     let error = result
         .err()

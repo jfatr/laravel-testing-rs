@@ -24,6 +24,8 @@ cat > "$dest/context.php" <<'PHP'
 namespace App;
 require getenv('UNIT_TEST_CONTEXT');
 class Values {
+    const MESSAGE = 'bad input';
+    const WRONG = 'different';
     public function magic() { return 7; }
     public static function readContext() { return test()->magic(); }
     public static function invoke($fn) { return $fn(); }
@@ -65,6 +67,14 @@ test('numeric strings and object conversions',function () {
     expect('a'.new Values())->toBe('aitem');
     expect(Values::identity('9007199254740993'))->toBeGreaterThan('9007199254740992');
 });
+test('stored callback exception',function () {
+    $fail = fn() => Values::reject();
+    expect($fail)->toThrow(DomainException::class, Values::MESSAGE);
+});
+test('negated exception',function () {
+    expect(fn() => Values::identity(3))->not->toThrow(Throwable::class);
+    expect(fn() => Values::reject())->not->toThrow(RuntimeException::class);
+});
 test('passes named function as a callback',function () {
     expect(Values::readContext())->toBe(7);
     expect(Values::bind(fn() => 5))->toBe(5);
@@ -79,7 +89,7 @@ compile_suite() {
 }
 compile_suite input
 "$dest/input/run"
-sed -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
+sed -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/errors"
+grep -q '0 passed; 6 failed' "$dest/errors"

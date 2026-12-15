@@ -13,6 +13,11 @@ final class Registry
     public static mixed $output = STDOUT;
 }
 
+function requireMessage(string $message): string
+{
+    return $message;
+}
+
 function containsValue(mixed $subject, mixed $needle): bool
 {
     if (is_string($subject)) return str_contains($subject,(string)$needle);

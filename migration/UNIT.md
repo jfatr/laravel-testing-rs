@@ -384,6 +384,11 @@ requires a Pest runner.
 
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks and catch clauses.
+An inline toThrow may use a stored closure and a string class constant
+for the expected message. A negated single-class check rejects that
+exception and its subclasses. Worker or transport failures still fail
+the case. assertNoContent accepts a literal status code (default 204)
+and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test
 body is wrapped. Setup and cleanup failures propagate independently.

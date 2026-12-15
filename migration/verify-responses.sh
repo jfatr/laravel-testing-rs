@@ -18,6 +18,9 @@ return new class {
 PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
+test('accepted with empty body',function () {
+    $this->document('',202)->assertNoContent(202);
+});
 test('single resource',function () {
     $response = $this->document('{"data":{"type":"posts","id":"7"}}')->assertFetchedOne(['type'=>'posts','id'=>'7']);
     expect($response->assertOk()->json('data'))->toHaveKeys(['type','id'])->not->toHaveKeys(['links','meta']);
@@ -37,8 +40,8 @@ compile_suite() {
 }
 compile_suite example
 "$dest/example/run"
-sed -e "s/'id'=>'7'/'id'=>'8'/" -e "s/Count(1,'data')/Count(2,'data')/" -e "s/'title'=>'Invalid'/'title'=>'Other'/" "$dest/example.php" > "$dest/bad.php"
+sed -e "s/assertNoContent(202)/assertNoContent(204)/" -e "s/'id'=>'7'/'id'=>'8'/" -e "s/Count(1,'data')/Count(2,'data')/" -e "s/'title'=>'Invalid'/'title'=>'Other'/" "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '0 passed; 3 failed' "$dest/log"
+grep -q '0 passed; 4 failed' "$dest/log"
 grep -q 'assertJsonCount at PHP line' "$dest/log"
