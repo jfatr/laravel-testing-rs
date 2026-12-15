@@ -60,6 +60,21 @@ test('preserves order and PHP key normalization on replacement',function () {
     expect(str_contains('abc','cd'))->toBeFalse();
     expect(str_contains('abc',2))->toBeFalse();
 });
+test('appends inside branches without changing a previous copy',function () {
+    $out = [0];
+    $copy = $out;
+    $sparse = [4=>0];
+    foreach ([1,2,3] as $entry) {
+        $out[] = $entry;
+        if ($entry === 2) {
+            $out[] = 9;
+        }
+        $sparse[] = $entry;
+    }
+    expect($out)->toBe([0,1,2,9,3]);
+    expect($copy)->toBe([0]);
+    expect($sparse)->toBe([4=>0,5=>1,6=>2,7=>3]);
+});
 test('extensions retain original subject',function () {
     expect(Values::codes())->toIncludeCode('x')->not->toIncludeCode('y')->toExcludeCode('y')->toHaveCount(1);
     expect(Values::codes())->not->toExcludeCode('x');
@@ -102,7 +117,7 @@ compile_suite() {
 }
 compile_suite input
 "$dest/input/run"
-sed -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
+sed -e "s/2,9,3/2,8,3/" -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 7 failed' "$dest/errors"
+grep -q '0 passed; 8 failed' "$dest/errors"

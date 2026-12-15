@@ -72,6 +72,18 @@ impl Value {
         })
     }
 
+    fn is_list(&self) -> bool {
+        matches!(self, Array(items) if items.iter().enumerate().all(|(i, (k, _))| *k == Int(i as i64)))
+    }
+
+    fn push_item(&mut self, item: Value) -> Result<()> {
+        let Array(items) = self else {
+            return Err("expected list for append".into());
+        };
+        items.push((Int(items.len() as i64), item));
+        Ok(())
+    }
+
     fn put(&mut self, key: Value, value: Value) -> Result<()> {
         let Array(items) = self else {
             return Err("expected array for keyed write".into());

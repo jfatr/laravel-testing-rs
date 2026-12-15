@@ -5,6 +5,9 @@ use PhpParser\Node\{Expr as E, Stmt as T, Identifier};
 
 trait UnitControl
 {
+    private array $activeArraySlots = [];
+    private array $appendedSlots = [];
+
     // Build an expression block so PHP calls in unselected arms never run.
     private function block($expr): string
     {
@@ -174,7 +177,17 @@ trait UnitControl
             $this->lines[] = $slots[$keyed].'.put('.$normalized.', '.$value.')?;';
         } else {
             $keyed = null;
-            $this->loopStatements($body,$owner);
+            $outerSlots = $this->activeArraySlots;
+            $outerAppends = $this->appendedSlots;
+            $this->activeArraySlots = array_diff_key($slots,$targets);
+            $this->appendedSlots = [];
+            try {
+                $this->loopStatements($body,$owner);
+                $appended = $this->appendedSlots;
+            } finally {
+                $this->activeArraySlots = $outerSlots;
+                $this->appendedSlots = $outerAppends;
+            }
         }
         if ($dynamic) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
@@ -183,7 +196,7 @@ trait UnitControl
         foreach ($slots as $name=>$slot) {
             if (!isset($this->variables[$name])) throw new DomainException('undefined loop state');
             $value = $this->variables[$name];
-            $mut = $value === $slot && $name !== $keyed ? '' : 'mut ';
+            $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) ? '' : 'mut ';
             $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
             if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
         }
@@ -232,6 +245,19 @@ trait UnitControl
         // A callback in the index or RHS may have already modified the same array.
         $values[0] = $this->value($root);
         $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
+        // A loop's state is already a private copy. Avoid serializing the
+        // whole prefix on every append. PHP assigns keys for sparse arrays.
+        $state = $this->activeArraySlots[$root->name] ?? null;
+        if ($expr && $path===[null] && $state !== null && !$this->references &&
+            ($this->variables[$root->name] ?? null)===$state) {
+            $this->appendedSlots[$state] = true;
+            $item = '_append_'.count($this->lines);
+            $this->lines[] = "let $item = ".$values[1].';';
+            $this->lines[] = "if $state.is_list() { $state.push_item($item)?; } else {";
+            $fallback = $this->invoke($binding,[$state.'.clone()',$item]);
+            $this->lines[] = "$state = $fallback; }";
+            return;
+        }
         $this->assignLocal($root->name,$this->invoke($binding,$values));
     }
 
