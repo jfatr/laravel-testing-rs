@@ -54,7 +54,8 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             $locals[$expr->var->name] = $statement;
             continue;
         }
-        if ($parents) {
+        // PHP functions declared while registering a describe group have file-wide names.
+        if ($parents && !($capture && $statement instanceof T\Function_)) {
             $base = $expr;
             while ($base instanceof E\MethodCall) $base = $base->var;
             must(called($base, ['test','it']), $statement, 'scoped setup requires review');

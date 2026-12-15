@@ -218,6 +218,7 @@ struct Application {
 impl Application {
     fn start() -> Result<Self> {
         let mut child = Command::new("php")
+            .args(["-d", "display_errors=stderr"])
             .arg(std::env::current_exe()?.with_file_name("bindings.php"))
             .arg(
                 std::env::var_os("UNIT_BOOTSTRAP")

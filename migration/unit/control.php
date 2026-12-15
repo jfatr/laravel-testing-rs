@@ -14,6 +14,70 @@ trait UnitControl
         return "{\n".implode("\n",$body)."\n".$value."\n}";
     }
 
+    // Split at the first nullsafe receiver. All later calls, including their
+    // arguments and array offsets, belong inside the non-null branch.
+    private function nullableChain($expr): ?string
+    {
+        $path = [];
+        for ($node=$expr; $node instanceof E\MethodCall || $node instanceof E\PropertyFetch ||
+            $node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch ||
+            $node instanceof E\ArrayDimFetch; $node=$node->var) {
+            $path[] = $node;
+            if ($node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch) {
+                $split = count($path)-1;
+            }
+        }
+        if (!isset($split)) return null;
+        $first = $path[$split];
+        $value = $this->value($first->var);
+        $id = count($this->lines);
+        $receiver = new E\Variable('receiver',['rustReceiver'=>"_receiver_$id"]);
+        $tail = $first instanceof E\NullsafeMethodCall
+            ? new E\MethodCall($receiver,$first->name,$first->args,$first->getAttributes())
+            : new E\PropertyFetch($receiver,$first->name,$first->getAttributes());
+        for ($i=$split-1;$i>=0;--$i) {
+            $parent = clone $path[$i];
+            $parent->var = $tail;
+            $tail = $parent;
+        }
+        $this->lines[] = "let _optional_$id = match $value { Null => Null, _receiver_$id => {";
+        $result = $this->value($tail);
+        $this->lines[] = $result.' } };';
+        return "_optional_$id";
+    }
+
+    private function commandCheck($expr): bool
+    {
+        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return false;
+        $method = (string)$expr->name;
+        if (!in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return false;
+        $base = $expr->var;
+        $outputs = [];
+        while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
+            in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true)) {
+            array_unshift($outputs,$base);
+            $base = $base->var;
+        }
+        if (!$base instanceof E\MethodCall || !$base->name instanceof Identifier || (string)$base->name!=='artisan' ||
+            !(($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args))) return false;
+        $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
+        foreach ($outputs as $output) {
+            [$message] = argsOf($output,1);
+            $pending = $this->invoke('$args[0]->'.$output->name.'($args[1])',[$pending,$this->value($message)]);
+        }
+        $code = 'Int(0)';
+        if (in_array($method,['assertExitCode','assertNotExitCode'],true)) {
+            [$expected] = argsOf($expr,1);
+            must($expected instanceof PhpParser\Node\Scalar\Int_ || $expected instanceof E\ClassConstFetch,$expected,'command exit code');
+            $code = $this->value($expected);
+        } else argsOf($expr,0);
+        $actual = $this->invoke('$args[0]->run()',[$pending]);
+        $assert = in_array($method,['assertFailed','assertNotExitCode'],true) ? 'assert_ne!' : 'assert_eq!';
+        $this->lines[] = $assert.'('.$actual.', '.$code.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
+        ++$this->checks;
+        return true;
+    }
+
     private function selection(E\Match_ $expr): string
     {
         $var = '_subject_'.count($this->lines);
@@ -60,13 +124,36 @@ trait UnitControl
         must($this->checks===$checks,$stmt,'conditional assertions');
     }
 
+    private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
+    {
+        $path = [];
+        for ($root=$target;$root instanceof E\ArrayDimFetch;$root=$root->var) array_unshift($path,$root->dim);
+        must($root instanceof E\Variable && is_string($root->name),$root,'local array required');
+        $values = [$this->value($root)];
+        $slot = '$items';
+        foreach ($path as $dim) {
+            // Removing integer keys loses PHP's next append index during transport.
+            if (!$expr) must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            if (!$dim) $slot .= '[]';
+            else {
+                $slot .= '[$args['.count($values).']]';
+                $values[] = $this->value($dim);
+            }
+        }
+        if ($expr) {
+            $statement = $slot.' = $args['.count($values).'];';
+            $values[] = $this->value($expr);
+        } else $statement = 'unset('.$slot.');';
+        $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
+        $this->variables[$root->name] = $this->invoke($binding,$values);
+    }
+
     private function forgetWrites($stmt): void
     {
         $finder = new PhpParser\NodeFinder;
-        foreach ($finder->findInstanceOf([$stmt],E\Assign::class) as $assign) {
-            $target = $assign->var;
-            if ($target instanceof E\ArrayDimFetch) $target = $target->var;
-            foreach ($finder->findInstanceOf([$target],E\Variable::class) as $var) {
+        foreach ($finder->find([$stmt],static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof T\Unset_) as $write) {
+            $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
+            foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
                 if (is_string($var->name)) unset($this->variables[$var->name]);
             }
         }

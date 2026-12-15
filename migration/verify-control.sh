@@ -8,6 +8,12 @@ cat > "$dest/service.php" <<'PHP'
 namespace App;
 final class Processor {
     public array $seen = [];
+    public static function collection(): \ArrayObject {
+        trigger_error('diagnostic outside the protocol', E_USER_NOTICE);
+        return new \ArrayObject(['left'=>['id'=>42]]);
+    }
+    public function next(int $value): ?self { return $value ? $this : null; }
+    public function values(): array { return ['id'=>7]; }
     public function remember(string $key, int $n): void { $this->seen[$key] = $n; }
     public static function apply(array $values, callable $fn): array { return array_map($fn,$values); }
     public static function twice(int $n): int { return 2*$n; }
@@ -18,6 +24,34 @@ cat > "$dest/example.php" <<'PHP'
 <?php
 use App\Processor;
 const INITIAL = ['nested'=>[true,null,-1], '02'=>'keep'];
+describe('optional calls', function () {
+    function choose(Processor|string $choice): Processor|string { return $choice; }
+    test('skips the rest of the chain on null', function () {
+        $p = new Processor();
+        $absent = null;
+        expect($absent?->next(Processor::fail())->values()[Processor::fail()])->toBeNull();
+        expect($p->next(0)?->next(Processor::fail())?->seen)->toBeNull();
+        expect(choose($p)?->next(1)->values()['id'])->toBe(7);
+        expect(choose('ok'))->toBe('ok');
+        expect($p instanceof Processor)->toBeTrue();
+        expect(parse_url('https://example.org/a', PHP_URL_PATH))->toBe('/a');
+    });
+});
+test('nested writes and offsets', function () {
+    $values = ['before'=>['remove'=>'x']];
+    $values['before']['keep'][] = 'a';
+    unset($values['before']['remove']);
+    $amount = null;
+    $amount ??= 4;
+    $amount ??= Processor::fail();
+    $amount += 2;
+    $amount -= 1;
+    $label = 'a';
+    $label .= 'b';
+    expect($values)->toBe(['before'=>['keep'=>['a']]]);
+    expect($amount)->toBe(5)->and($label)->toBe('ab');
+    expect(Processor::collection()['left']['id'])->toBe(42);
+});
 test('array keys and copies', function () {
     $values = INITIAL;
     $original = $values;
@@ -72,6 +106,11 @@ rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
 cat > "$dest/conditional.php" <<'PHP'
 <?php
+test('conditional unset needs review', function () {
+    $data = ['key'=>1];
+    if (true) { unset($data['key']); }
+    expect($data['key'])->toBe(1);
+});
 test('loop carried state needs review', function () {
     $sum = 0;
     foreach ([1,2] as $value) { $sum = $sum + $value; }

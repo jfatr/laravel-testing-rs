@@ -49,15 +49,28 @@ trait UnitHelpers
         }
     }
 
+    private function typeSignature($type): string
+    {
+        if ($type instanceof NullableType) return '?'.$this->typeSignature($type->type);
+        if ($type instanceof PhpParser\Node\UnionType || $type instanceof PhpParser\Node\IntersectionType) {
+            $union = $type instanceof PhpParser\Node\UnionType;
+            $members = [];
+            foreach ($type->types as $member) {
+                $part = $this->typeSignature($member);
+                $members[] = $member instanceof PhpParser\Node\IntersectionType ? '('.$part.')' : $part;
+            }
+            return implode($union?'|':'&',$members);
+        }
+        must($type instanceof Name || $type instanceof Identifier,$type,'unsupported helper type');
+        $name = $type instanceof Name ? $this->name($type) : (string)$type;
+        must(!in_array($name,['void','never'],true),$type,'unsupported helper type');
+        return $name;
+    }
+
     private function checkedType($type, string $value): string
     {
         if (!$type) return $value;
-        $nullable = $type instanceof NullableType;
-        if ($nullable) $type = $type->type;
-        must($type instanceof Name || $type instanceof Identifier,$type,'unsupported helper type');
-        $name = $type instanceof Name ? $this->name($type) : (string)$type;
-        must(!in_array($name,['void','never','callable'],true),$type,'unsupported helper type');
-        $signature = ($nullable?'?':'').$name;
+        $signature = $this->typeSignature($type);
         return $this->invoke('(static fn('.$signature.' $v) => $v)($args[0])',[$value]);
     }
 

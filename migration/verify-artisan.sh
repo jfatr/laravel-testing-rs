@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export AUTOLOAD_PATH="${1:?Supply an absolute Composer autoload path with Laravel, PHPUnit and Mockery}"
+export UNIT_BOOTSTRAP="$dest/context.php"
+cat > "$dest/context.php" <<'PHP'
+<?php
+require getenv('AUTOLOAD_PATH');
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Foundation\Testing\TestCase;
+use Illuminate\Container\Container;
+$context = new class('testCommand') extends TestCase {
+    public function prepare(): void {
+        $this->app = new Container();
+        $kernel = Mockery::mock(Kernel::class);
+        $kernel->shouldReceive('call')->once()->andReturnUsing(function ($command,$params,$output) {
+            $output->writeln('processed 4 records');
+            return $command === 'demo:fail' ? 3 : 0;
+        });
+        $this->app->instance(Kernel::class,$kernel);
+    }
+};
+$context->prepare();
+return $context;
+PHP
+cat > "$dest/example.php" <<'PHP'
+<?php
+use Symfony\Component\Console\Command\Command;
+test('successful',function () {
+    $this->artisan('demo:ok')->expectsOutputToContain('4 records')->assertSuccessful();
+});
+test('explicit code',function () {
+    $this->artisan('demo:fail')->assertExitCode(3);
+});
+test('failed',function () {
+    $this->artisan('demo:fail')->assertFailed();
+});
+test('unexpected code',function () {
+    $this->artisan('demo:ok')->assertNotExitCode(Command::FAILURE);
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite example
+"$dest/example/run"
+sed -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
+compile_suite bad
+if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '2 passed; 2 failed' "$dest/log"
+grep -q 'assertExitCode at PHP line' "$dest/log"

@@ -41,7 +41,7 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
-        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone',
+        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone','ReflectionClass','ReflectionMethod','ReflectionProperty','ReflectionFunction','ReflectionException','Symfony\\Component\\Console\\Command\\Command',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
             str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
@@ -151,9 +151,11 @@ final class UnitCompiler
         if ($x instanceof E\New_ && $x->class instanceof Name) {
             return $this->call('new '.$this->name($x->class),$x);
         }
-        if ($x instanceof E\NullsafePropertyFetch && $x->name instanceof Identifier) {
-            return $this->invoke('$args[0]?->'.$x->name,[$this->value($x->var)]);
+        if ($x instanceof E\Variable && $x->hasAttribute('rustReceiver')) return $x->getAttribute('rustReceiver');
+        if ($x instanceof E\Instanceof_ && $x->class instanceof Name) {
+            return $this->invoke('($args[0] instanceof '.$this->name($x->class).')',[$this->value($x->expr)]);
         }
+        if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
@@ -240,7 +242,14 @@ final class UnitCompiler
         }
         if ($x instanceof E\ArrayDimFetch && $x->dim) {
             $base = $this->value($x->var);
-            return $base.'.get(&'.$this->key($x->dim).')?';
+            $key = $this->key($x->dim);
+            if (!$this->calls) return $base.'.get(&'.$key.')?';
+            $id = count($this->lines);
+            $this->lines[] = "let _index_$id = $key;";
+            $this->lines[] = "let _offset_$id = match $base { _object_$id @ Object(_) => {";
+            $item = $this->invoke('offsetValue($args[0],$args[1])',["_object_$id","_index_$id"]);
+            $this->lines[] = "$item }, other => other.get(&_index_$id)? };";
+            return "_offset_$id";
         }
         if ($x instanceof E\Array_) {
             if (array_filter($x->items,fn($item)=>$item?->unpack ||
@@ -271,10 +280,6 @@ final class UnitCompiler
                 $entries[] = '('.$key.', '.$this->value($item->value).')';
             }
             return 'Array(vec!['.implode(', ',$entries).'])';
-        }
-        if ($x instanceof E\NullsafeMethodCall && $x->name instanceof Identifier && (string)$x->name==='format') {
-            [$format] = argsOf($x,1);
-            return $this->invoke('$args[0]?->format($args[1])',[$this->value($x->var),$this->value($format)]);
         }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
@@ -307,6 +312,12 @@ final class UnitCompiler
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
+            if (in_array((string)$x->name,['PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
+                'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
+                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
+                'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'],true) && !isset($this->constants[(string)$x->name])) {
+                return $this->invoke('\\'.$x->name,[]);
+            }
             if (isset($this->constants[(string)$x->name])) return $this->value($this->constants[(string)$x->name]);
             $v = strtolower((string)$x->name);
             if ($v === 'null') return 'Null';
@@ -344,6 +355,14 @@ final class UnitCompiler
 
     private function statement($stmt): void
     {
+        if ($stmt instanceof T\Unset_) {
+            foreach ($stmt->vars as $target) {
+                if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
+                elseif ($target instanceof E\ArrayDimFetch) $this->updateArray($target,null);
+                else throw new DomainException('unsupported unset target');
+            }
+            return;
+        }
         if ($stmt instanceof T\Foreach_) {
             $this->eachArray($stmt);
             return;
@@ -370,13 +389,23 @@ final class UnitCompiler
             $this->lines[] = "let $var = $rhs;";
             return;
         }
-        if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->var instanceof E\Variable) {
-            $array = $x->var->var;
-            $values = [$this->value($array)];
-            if ($x->var->dim) $values[] = $this->value($x->var->dim);
-            $values[] = $this->value($x->expr);
-            $binding = $x->var->dim ? 'arraySet($args[0],$args[1],$args[2])' : 'arrayAppend($args[0],$args[1])';
-            $this->variables[$array->name] = $this->invoke($binding,$values);
+        if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch) {
+            $this->updateArray($x->var,$x->expr);
+            return;
+        }
+        if ($x instanceof E\AssignOp && $x->var instanceof E\Variable && is_string($x->var->name)) {
+            $op = match (true) {
+                $x instanceof E\AssignOp\Coalesce => E\BinaryOp\Coalesce::class,
+                $x instanceof E\AssignOp\Concat => E\BinaryOp\Concat::class,
+                $x instanceof E\AssignOp\Plus => E\BinaryOp\Plus::class,
+                $x instanceof E\AssignOp\Minus => E\BinaryOp\Minus::class,
+                default => null,
+            };
+            must($op,$x,'unsupported compound assignment');
+            $rhs = $this->value(new $op($x->var,$x->expr));
+            $local = '_local_'.count($this->lines);
+            $this->lines[] = "let $local = $rhs;";
+            $this->variables[$x->var->name] = $local;
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
@@ -391,7 +420,7 @@ final class UnitCompiler
             $this->fakeCheck($x);
             return;
         }
-        if ($this->responseChecks($x)) return;
+        if ($this->commandCheck($x) || $this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
         if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {

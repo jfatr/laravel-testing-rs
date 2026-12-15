@@ -61,13 +61,22 @@ test object.
 
 Literal file constants can contain nested arrays. PHP normalizes dynamic
 array keys and handles spread, overwrite and append operations. Writes
-require an existing local array and support one level of indexing.
+require an existing local array and support nested keys and appends.
+Unset accepts local variables and literal nonnumeric string keys. Reads
+from ArrayAccess objects use PHP offset semantics. Rust evaluates array
+reads and supports local +=, -=, .= and lazy ??= assignments.
 The compiler rejects later reads of arrays modified conditionally.
 Flat list assignments accept skipped positions and literal keys. The
 right-hand array is evaluated once. A missing key fails the generated
 test. By-value foreach loops over arrays support setup calls and local
 temporaries. Iteration by reference, loop-carried local state and
 variable assertion counts require review.
+
+Named helpers declared inside describe groups are indexed with the other
+file functions. PHP validates supported union and intersection types in
+generated bindings. Nullsafe chains skip arguments, later calls and
+offsets when the receiver is null. PHP diagnostics use stderr so a
+notice cannot be mistaken for an adapter response.
 
 The compiler supports lazy boolean expressions, ternaries, match with
 a default arm, and if branches without conditional assertions. Values
@@ -86,6 +95,12 @@ test bootstrap with the necessary facade bindings and isolate external
 operations before running generated tests. The compiler does not install
 fakes for the application.
 
+For direct artisan calls on the test context, Laravel runs the pending
+command once and verifies supported output expectations. Rust checks
+the returned exit status for assertSuccessful, assertOk, assertFailed,
+assertExitCode and assertNotExitCode. The bootstrap must isolate any
+command side effects. The verification fixture uses a mocked kernel.
+
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks. A failed assertion
 still triggers the generated cleanup block. A process crash or transport
@@ -97,6 +112,7 @@ failure can prevent cleanup.
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
     bash migration/verify-datasets.sh
+    bash migration/verify-artisan.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-fakes.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh

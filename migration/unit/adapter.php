@@ -10,16 +10,9 @@ final class Registry
     public static mixed $context;
 }
 
-function arraySet(array $array, mixed $key, mixed $value): array
+function offsetValue(\ArrayAccess $object, mixed $key): mixed
 {
-    $array[$key] = $value;
-    return $array;
-}
-
-function arrayAppend(array $array, mixed $value): array
-{
-    $array[] = $value;
-    return $array;
+    return $object[$key];
 }
 
 function context(): object
@@ -49,6 +42,11 @@ function asClosure(\Closure $value): \Closure
 function jsonApiType(\LaravelJsonApi\Testing\TestBuilder $builder, string $resource): object
 {
     return $builder->expects($resource);
+}
+
+function pendingCommand(\Illuminate\Testing\PendingCommand $command): \Illuminate\Testing\PendingCommand
+{
+    return $command;
 }
 
 function responseStatus(mixed $response): int
