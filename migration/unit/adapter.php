@@ -1,0 +1,95 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+// Handles are local to one process. Retain objects until the case ends.
+final class Registry
+{
+    public static array $objects = [];
+    public static mixed $context;
+}
+
+function context(): object
+{
+    if (!is_object(Registry::$context)) throw new \RuntimeException('Bootstrap must return a test context');
+    return Registry::$context;
+}
+
+function requireContext(string $type): void
+{
+    $instance = context();
+    if ($instance instanceof $type) return;
+    if (function_exists('class_uses_recursive') && in_array($type, class_uses_recursive($instance),true)) return;
+    throw new \RuntimeException("Missing test context requirement: $type");
+}
+
+function responseStatus(mixed $response): int
+{
+    if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');
+    return $response->getStatusCode();
+}
+
+function responseJson(mixed $response, string $key): mixed
+{
+    responseStatus($response);
+    return $response->json($key);
+}
+
+function token(array $words, int &$index, int $depth = 0): mixed
+{
+    if ($depth > 64 || !isset($words[$index])) throw new \RuntimeException('Invalid input');
+    $word = $words[$index++];
+    $data = substr($word,1);
+    if ($word[0] === 'a') {
+        $items = [];
+        for ($i=0; $i<(int)$data; ++$i) {
+            $key = token($words,$index,$depth+1);
+            $items[$key] = token($words,$index,$depth+1);
+        }
+        return $items;
+    }
+    return match ($word[0]) {
+        'o'=>Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle'),
+        'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
+        'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
+        default=>throw new \RuntimeException('Unknown type'),
+    };
+}
+
+function encode(mixed $value, int $depth = 0): string
+{
+    if ($depth > 64) throw new \RuntimeException('Nested result');
+    if (is_object($value)) {
+        $id = spl_object_id($value);
+        Registry::$objects[$id] = $value;
+        return "o$id ";
+    }
+    if (is_array($value)) {
+        $out = 'a'.count($value).' ';
+        foreach ($value as $key=>$v) $out .= encode($key,$depth+1).encode($v,$depth+1);
+        return $out;
+    }
+    return match (true) {
+        $value === null=>'n ', $value === true=>'t ', $value === false=>'f ',
+        is_int($value)=>"i$value ", is_float($value)=>'d'.bin2hex(pack('E',$value)).' ',
+        is_string($value)=>'s'.bin2hex($value).' ',
+        default=>throw new \RuntimeException('Unsupported service result'),
+    };
+}
+
+Registry::$context = require $argv[1];
+while (($line = fgets(STDIN)) !== false) {
+    $words = explode(' ',trim($line));
+    $args = [];
+    $index = 1;
+    while ($index < count($words)) $args[] = token($words,$index);
+    try {
+        $result = invokeService((int)$words[0],$args);
+    } catch (\Exception $e) {
+        if ($e->getFile() === __FILE__) throw $e;
+        echo "! ", encode([$e::class,...array_values(class_parents($e))]),encode($e->getMessage()),"\n";
+        continue;
+    }
+    echo encode($result),"\n";
+}

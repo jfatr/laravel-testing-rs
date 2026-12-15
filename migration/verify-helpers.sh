@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+cat > "$dest/shared.php" <<'PHP'
+<?php
+use App\Calculator;
+throw new RuntimeException('the generator must never execute this file');
+function calculate(array $input, int $default = 10): int
+{
+    $number = $input['number'] ?? $default;
+    return Calculator::twice($number);
+}
+function recursiveHelper() { return recursiveHelper(); }
+PHP
+cat > "$dest/case.php" <<'PHP'
+<?php
+declare(strict_types=1);
+use App\Calculator;
+test('uses defaults', function () {
+    $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
+    expect($mapped)->toBe(['left'=>2,'right'=>3]);
+    expect(calculate([]))->toBe(20)->and(calculate(['number'=>'5']))->toBe(10);
+    expect(fn()=>Calculator::reject())->toThrow(DomainException::class,'invalid');
+});
+PHP
+cat > "$dest/bootstrap.php" <<'PHP'
+<?php
+namespace App;
+class Calculator {
+    public static function twice(int $n): int { return $n*2; }
+    public static function reject(): void { throw new \DomainException('invalid value'); }
+}
+PHP
+export UNIT_BOOTSTRAP="$dest/bootstrap.php"
+php migration/unit.php "$dest/case.php" "$dest/out" "$dest/shared.php"
+rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
+"$dest/out/run"
+sed 's/invalid value/unexpected/' "$dest/bootstrap.php" > "$dest/mutant.php"
+if UNIT_BOOTSTRAP="$dest/mutant.php" "$dest/out/run" > "$dest/log"; then exit 1; fi
+grep -q 'wrong exception message' "$dest/log"
+echo '<?php test("cycle",function(){ expect(recursiveHelper())->toBeNull(); });' > "$dest/cycle.php"
+status=0
+php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php" || status=$?
+test "$status" = 2
+test ! -f "$dest/blocked/tests.rs"

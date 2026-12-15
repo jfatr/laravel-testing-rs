@@ -1,0 +1,105 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, NullableType, Scalar as S};
+
+// Index declarations only. Never include a test suite or execute its registration code.
+trait UnitHelpers
+{
+    private array $fixtures = [];
+    private array $helpers = [];
+    private array $expanding = [];
+    private array $fixtureHashes = [];
+
+    public function __construct(array $paths = [])
+    {
+        global $parser;
+        foreach ($paths as $path) {
+            if (!is_file($path)) throw new InvalidArgumentException('Missing helper source');
+            $source = file_get_contents($path);
+            $this->fixtureHashes[] = hash('sha256',$source);
+            $tree = $parser->parse($source) ?? [];
+            $imports = [];
+            $strict = false;
+            foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Namespace_) throw new DomainException('Expected global helper file');
+                if ($stmt instanceof T\Declare_ && (string)$stmt->declares[0]->key==='strict_types') {
+                    $strict = $stmt->declares[0]->value->value===1;
+                }
+                if ($stmt instanceof T\Use_ || $stmt instanceof T\GroupUse) {
+                    foreach ($stmt->uses as $use) {
+                        if (($use->type ?: $stmt->type)!==T\Use_::TYPE_NORMAL) continue;
+                        $imports[strtolower((string)$use->getAlias())] = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
+                    }
+                }
+            }
+            foreach ($tree as $stmt) {
+                if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
+                    $stmt->stmts[0] instanceof T\Function_ && $stmt->cond instanceof E\BooleanNot &&
+                    called($stmt->cond->expr,['function_exists']) && count($stmt->cond->expr->args)===1 &&
+                    ($stmt->cond->expr->args[0]->value ?? null) instanceof S\String_ &&
+                    $stmt->cond->expr->args[0]->value->value===(string)$stmt->stmts[0]->name) {
+                    $stmt = $stmt->stmts[0];
+                }
+                if (!$stmt instanceof T\Function_) continue;
+                $name = (string)$stmt->name;
+                if (isset($this->fixtures[$name])) throw new DomainException("Duplicate helper $name");
+                $this->fixtures[$name] = [$stmt,$imports,$strict];
+            }
+        }
+    }
+
+    private function checkedType($type, string $value): string
+    {
+        if (!$type) return $value;
+        $nullable = $type instanceof NullableType;
+        if ($nullable) $type = $type->type;
+        must($type instanceof Name || $type instanceof Identifier,$type,'unsupported helper type');
+        $name = $type instanceof Name ? $this->name($type) : (string)$type;
+        must(!in_array($name,['void','never','callable'],true),$type,'unsupported helper type');
+        $signature = ($nullable?'?':'').$name;
+        return $this->invoke('(static fn('.$signature.' $v) => $v)($args[0])',[$value]);
+    }
+
+    private function helper(E\FuncCall $call, string $name): string
+    {
+        [$fn,$imports,$strict] = $this->helpers[$name];
+        must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
+            $call,'recursive or attributed helper');
+        must(count($call->args)<=count($fn->params),$call,'helper argument count');
+        $actuals = [];
+        foreach (argsOf($call,count($call->args)) as $arg) $actuals[] = $this->value($arg);
+        $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict];
+        $this->expanding[$name] = true;
+        try {
+            $this->variables = [];
+            if ($imports !== null) {
+                $this->imports = $imports;
+                $this->namespaced = false;
+                $this->constants = [];
+            }
+            foreach ($fn->params as $i=>$param) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'helper reference or variadic');
+                must(isset($actuals[$i]) || $param->default,$param,'missing helper argument');
+                $val = $actuals[$i] ?? $this->value($param->default);
+                $val = $this->checkedType($param->type,$val);
+                $id = '_param_'.count($this->lines);
+                $this->lines[] = "let $id = $val;";
+                $this->variables[$param->var->name] = $id;
+            }
+            $this->strict = $strict;
+            $stmts = $fn->stmts;
+            $last = array_pop($stmts);
+            if (!$last instanceof T\Return_) {
+                if ($last) $stmts[] = $last;
+                $last = null;
+            }
+            foreach ($stmts as $stmt) $this->statement($stmt);
+            if ((string)($fn->returnType instanceof Identifier ? $fn->returnType : '') === 'void') return 'Null';
+            return $this->checkedType($fn->returnType,$last?->expr ? $this->value($last->expr) : 'Null');
+        } finally {
+            unset($this->expanding[$name]);
+            [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict] = $saved;
+        }
+    }
+}

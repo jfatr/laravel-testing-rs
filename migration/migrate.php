@@ -2,6 +2,8 @@
 declare(strict_types=1);
 // Only parse source. Never load a tested file or execute its closures.
 use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
+require_once __DIR__.'/groups.php';
+require_once __DIR__.'/expectations.php';
 require __DIR__.'/../tenancy/vendor/autoload.php';
 $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
 $pp=new PhpParser\PrettyPrinter\Standard;
@@ -49,7 +51,7 @@ function scenario($node,$hook){
     must(called($node,['test','it']),$node,"unsupported call, group or modifier");
     [$label,$closure]=argsOf($node,2);
     $name=lit($label);
-    must($closure instanceof E\Closure && !$closure->params && !$closure->uses && !$closure->byRef && !$closure->returnType && !$closure->attrGroups,$node,"nontrivial closure");
+    must($closure instanceof E\Closure && !$closure->params && !$closure->uses && !$closure->byRef && pestVoid($closure) && !$closure->attrGroups,$node,"nontrivial closure");
     $out=[];$page=null;$checks=0;$canCheck=false;
     foreach($closure->stmts as $stmt){
         must($stmt instanceof T\Expression,$stmt,"unsupported statement");
@@ -82,10 +84,11 @@ function scenario($node,$hook){
             $page=$dest;
         }elseif(called($x,['expect'])){
             [$text]=argsOf($x,1);
-            must(!$dest && $page!==null && $text instanceof E\MethodCall && $text->var instanceof E\Variable && $text->var->name===$page && $text->name instanceof Identifier && (string)$text->name==='text' && count($chain)===1 && (string)$chain[0]->name==='toBe',$x,"unsupported expectation");
-            [$selector]=argsOf($text,1);[$want]=argsOf($chain[0],1);
-            $out[]='assert_eq!(page.text('.quoteRs(lit($selector)).').await, '.quoteRs(lit($want)).');';
-            $checks++;continue;
+            must($dest === null,$x,"assigned expectation");
+            $assertions = rustChecks($text, $chain, $page);
+            array_push($out, ...$assertions);
+            $checks += count($assertions);
+            continue;
         }else{
             must(!$dest && $page!==null && $x instanceof E\Variable && $x->name===$page && $chain,$x,"unsupported expression");
         }
@@ -116,9 +119,10 @@ function translatePest(string $source, ?array $tree = null): array
     $rows=[];$cases=[];$hook=false;$block=false;
     try{
         $ast=$tree ?? $parser->parse($source);
-        foreach($ast as $i=>$stmt){
+        $declarations = pestDeclarations($ast);
+        foreach($declarations as $i=>[$stmt,$parents]){
             if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
-            if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($ast[$i+1]) && $ast[$i+1] instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after){
+            if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($declarations[$i+1][0]) && $declarations[$i+1][0] instanceof T\Expression && fingerprint($declarations[$i+1][0]->expr)===$after){
                 $hook=true;$skip=$i+1;continue;
             }
             if($i===($skip??-1))continue;
@@ -126,18 +130,19 @@ function translatePest(string $source, ?array $tree = null): array
             $base=$x;
             while($base instanceof E\MethodCall)$base=$base->var;
             if(!called($base,['it','test']))$block=true;
-            $cases[]=$x;
+            $cases[]=[$x,$parents];
         }
-        foreach($cases as $i=>$node){
+        foreach($cases as $i=>[$node,$parents]){
             try {
                 must(!$block,$node,"file contains unrecognized setup or top-level statements");
                 [$name,$body,$checks,$label]=scenario($node,$hook);
+                foreach (array_reverse($parents) as $parent) $label = "`$parent` → ".$label;
                 $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
                 $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
                 $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
             }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
         }
-    }catch(PhpParser\Error $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
+    }catch(PhpParser\Error|DomainException $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
     if(!$rows)$rows[]=['status'=>'review','reason'=>'no Pest tests'];
     $pending=count($rows)-count($code);
     $report=['sha256'=>hash('sha256',$source),'known_lifecycle'=>$hook,'review'=>$pending,'cases'=>$rows];

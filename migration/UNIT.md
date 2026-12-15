@@ -1,0 +1,69 @@
+# Unit tests without the Pest runner
+
+The compiler reads PHP syntax and emits Rust tests, a manifest and fixed
+PHP bindings. Rust constructs inputs, calls the application, stores results
+and evaluates supported assertions. Tests that use PHP services still
+require PHP. Generated files may contain private application data.
+
+    php migration/unit-audit.php path/to/tests new-report.json path/to/tests/Pest.php
+    php migration/unit.php path/to/ExampleTest.php generated path/to/tests/Pest.php
+    rustc --test --edition 2021 generated/tests.rs -o generated/run
+    UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run
+
+Helper files after the output path are optional. Supply the same files to
+both commands. The compiler indexes global function declarations without
+executing the files. It recognizes simple function_exists guards. It does
+not install Pest.php hooks, configure tenants or resolve runtime datasets.
+It records the source and helper hashes in the manifest.
+
+## Application setup
+
+Keep the binary beside adapter.php, bindings.php and strict.php. The last
+two preserve each source's parameter coercion rules. Standalone cases need
+no PHP at runtime. Otherwise one PHP process serves one case. A bootstrap
+can load an autoloader or return a prepared test object for cases marked
+context. For uses declarations it must provide the requested class or trait.
+Only public members are accessible. PHP retains object handles for the life
+of a case, including models and HTTP responses. The process uses stdout
+for its data protocol. Send application logs to stderr.
+
+Only run trusted generated code with isolated testing infrastructure.
+Process isolation alone does not roll back database writes. Supply equivalent
+setup and teardown for framework and tenant resources. Protected test
+methods, application-specific helpers, implicit setup, custom assertions,
+reference parameters and object destruction timing require review.
+
+## Translation scope
+
+Supported syntax includes simple beforeEach hooks, a single afterEach,
+nested describe groups, named scalar datasets, array captures by value,
+object construction, class constants, named arguments, method calls,
+properties and scalar operations. Simple local and shared helper bodies
+are translated together with their callers. Unsupported steps discard
+the entire case. An unsupported dataset row discards its declaration.
+
+Rust checks selected scalar, string, collection and HTTP expectations.
+The adapter reads status and JSON from Laravel test responses. It reports
+service exceptions to Rust for supported toThrow checks. A failed assertion
+still triggers the generated cleanup block. A process crash or transport
+failure can prevent cleanup.
+
+## Verification
+
+    bash migration/verify-unit.sh
+    bash migration/verify-helpers.sh
+    bash migration/verify-lifecycle.sh
+    bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
+
+The database fixture uses Eloquent, a factory and a fresh in-memory SQLite
+database per case. It supplies a small test context for actingAs and HTTP
+responses. It requires Laravel, Faker and PDO SQLite. It does not exercise
+the full authentication middleware or application router.
+
+The audit counts declarations once, even when datasets generate many cases.
+The standalone count covers tests with no PHP calls. The service count
+covers tests with Rust logic and PHP bindings. Both are static candidates.
+Neither includes cases from the hybrid step runner. Exit code 2 from
+unit.php means the source was not completely translated. Compare manifest
+labels, counts, failures and side effects with Pest before accepting a
+migration. Type checking alone cannot verify the application contract.
