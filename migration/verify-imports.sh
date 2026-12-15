@@ -26,6 +26,52 @@ final class LocalReader implements Reader {
     public function read(): int { return 7; }
 }
 const LIMIT = 3;
+function plusOne(int $n): int { return $n+1; }
+test('helper callback',function(){
+    expect(array_map(plusOne(...),[2,3]))->toBe([3,4]);
+});
+test('typed datasets',function(?Reader $reader, int|string $number){
+    expect($reader)->toBeNull();
+    expect((int)$number)->toBe(5);
+})->with([[null,5],[null,'5']]);
+test('arrow inspector',function(){
+    expect(fn()=>throw new DomainException('sample'))
+        ->toThrow(fn(DomainException $caught)=>expect($caught->getMessage())->toBe('sample'));
+});
+test('regex capture inside a guard',function(){
+    $name = 'label:one';
+    $value = is_string($name) && preg_match('/:(.+)/',$name,$groups) === 1 ? $groups[1] : '';
+    expect($value)->toBe('one');
+    foreach (['bad','code:two'] as $entry) {
+        if (!preg_match('/:(.+)/',$entry,$parts)) continue;
+        expect($parts[1])->toBe('two');
+    }
+});
+test('nested double',function(){
+    $factory = new class {
+        public function make(): Reader {
+            return new class implements Reader {
+                public function read(): int { return 12; }
+            };
+        }
+    };
+    expect($factory->make()->read())->toBe(12);
+});
+test('round trip a CSV row',function(){
+    $handle = fopen('php://temp','r+');
+    fputcsv($handle,['x,y','z'],',','"','\\');
+    rewind($handle);
+    $row = fgetcsv($handle,0,',','"','\\');
+    fclose($handle);
+    expect($row)->toBe(['x,y','z']);
+});
+test('binary stream',function(){
+    $handle = fopen('php://memory','w+');
+    fwrite($handle,"a\x00b");
+    rewind($handle);
+    expect(stream_get_contents($handle))->toBe("a\x00b");
+    fclose($handle);
+});
 const CODES = ['AA'=>1,'BB'=>2];
 function labelFor(string $name, string $unit = ''): string {
     $suffix = $unit === '' ? '' : " ($unit)";
@@ -135,6 +181,11 @@ compile_suite() {
 compile_suite input
 "$dest/input/run"
 sed \
+    -e 's/toBe(\[3,4\])/toBe([3,5])/' -e 's/toBe(5)/toBe(6)/' \
+    -e "s/toBe('sample')/toBe('unexpected')/" \
+    -e "s/toBe('two')/toBe('other')/" -e 's/toBe(12)/toBe(13)/' \
+    -e "s/toBe(\['x,y','z'\])/toBe(['other'])/" \
+    -e 's/fwrite($handle,"a/fwrite($handle,"c/' \
     -e 's/length (cm)/length (m)/' \
     -e 's/strlen($code))->toBe(2)/strlen($code))->toBe(1)/' \
     -e "s/toBe('rejected')/toBe('other')/" \
@@ -150,7 +201,7 @@ sed \
     -e "s/toBe('')/toBe('x')/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 16 failed' "$dest/errors"
+grep -q '0 passed; 24 failed' "$dest/errors"
 
 if php -r 'exit(extension_loaded("gd") ? 0 : 1);'; then
     cat > "$dest/gd.php" <<'PHP'

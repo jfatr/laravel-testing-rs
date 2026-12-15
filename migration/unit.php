@@ -88,6 +88,10 @@ final class UnitCompiler
         if (isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
         must(in_array($name,[
+            'PhpToken','Ramsey\\Uuid\\Uuid','OpenSpout\\Reader\\CSV\\Reader',
+            'DirectoryTree\\ImapEngine\\MessageParser','ZBateson\\MailMimeParser\\MailMimeParser',
+            'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
+            'Intervention\\Image\\Drivers\\Gd\\Driver','Aws\\Exception\\AwsException','Symfony\\Component\\Yaml\\Yaml',
             'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
             'GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
             'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
@@ -255,6 +259,14 @@ final class UnitCompiler
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if (in_array($method,['assertNotFailed','assertFailed','assertFailedWith','assertDeleted',
+                'assertNotDeleted','assertReleased','assertNotReleased'],true)) {
+                must(!$check->isFirstClassCallable(),$check,'job assertion callable');
+                $result = $this->call('queueJob($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->lines[] = 'assert_eq!('.$result.', '.$response.');';
+                $this->recordCheck();
+                continue;
+            }
             if (in_array($method,['assertHasErrors','assertHasNoErrors','assertStructuredContent',
                 'assertNotificationCount','assertSentNotification','assertCompletionCount'],true)) {
                 $result = $this->call('mcpResponse($args[0])->'.$method,$check,[$response.'.clone()']);
@@ -503,6 +515,20 @@ final class UnitCompiler
             [$image] = argsOf($x,1);
             return $this->invoke('FixtureBuffer::output(\\'.$x->name.'(...),$args[0])',[$this->value($image)]);
         }
+        if (called($x,['fopen'])) {
+            [$path,$mode] = argsOf($x,2);
+            must($path instanceof S\String_ && in_array($path->value,['php://memory','php://temp'],true) &&
+                $mode instanceof S\String_ && preg_match('/^[rwa](?:b?\+?|\+b)$/D',$mode->value),
+                $x,'expected a temporary stream');
+            return $this->invoke('FixtureStreams::open($args[0],$args[1])',[$this->value($path),$this->value($mode)]);
+        }
+        if (called($x,['fputcsv','fgetcsv','rewind','stream_get_contents','fclose','fwrite','fread','fseek','ftell','feof'])) {
+            $args = argsOf($x,count($x->args));
+            must((bool)$args,$x,'expected a stream');
+            $parts = ['FixtureStreams::check($args[0])'];
+            foreach (array_keys(array_slice($args,1,null,true)) as $i) $parts[] = '$args['.$i.']';
+            return $this->invoke('\\'.$x->name.'('.implode(',',$parts).')',array_map($this->value(...),$args));
+        }
         if (called($x,['tempnam'])) {
             [$dir,$prefix] = argsOf($x,2);
             must(called($dir,['sys_get_temp_dir']) && !$dir->args,$x,'custom temporary directory');
@@ -545,6 +571,12 @@ final class UnitCompiler
             must($flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true',$flag,'output not supported');
             return $this->call('\\var_export',$x);
         }
+        if (called($x,['preg_match','preg_match_all']) && count($x->args)>=3) {
+            $target = $x->args[2]->value;
+            must($target instanceof E\Variable && is_string($target->name) && isset($this->references[$target->name]),
+                $x,'regex expression requires a shared local');
+            return $this->captureMatches($x);
+        }
         if (called($x,['preg_match','preg_match_all']) && count($x->args)===2) {
             return $this->call('\\'.$x->name,$x);
         }
@@ -575,6 +607,9 @@ final class UnitCompiler
                 must(!$callback || $callback instanceof E\Closure || $callback instanceof E\ArrowFunction ||
                     ($callback instanceof E\ConstFetch && strtolower((string)$callback->name)==='null') ||
                     ($callback instanceof S\String_ && in_array($callback->value,self::ARRAY_CALLBACKS,true)) ||
+                    ($callback instanceof E\FuncCall && $callback->name instanceof Name &&
+                        $callback->name->isUnqualified() && isset($this->helpers[(string)$callback->name]) &&
+                        $callback->isFirstClassCallable()) ||
                     (called($callback,self::ARRAY_CALLBACKS) && $callback->isFirstClassCallable()),$x,'unsupported array callback');
                 return $this->call('\\'.$x->name,$x);
             }
@@ -1075,7 +1110,7 @@ final class UnitCompiler
                     $class = 'text('.quoteRs(ltrim($type,'\\')).')';
                     $message = 'None';
                     $checks = 1;
-                    $inspect = $this->callback($handler);
+                    $inspect = $this->callback($handler,ignoreExpectationResult:true);
                     $caught = '_exception_'.count($this->lines);
                     $validator = "let $caught = checked_exception";
                 } else {
@@ -1458,6 +1493,32 @@ final class UnitCompiler
         return $rows;
     }
 
+    // Accept a literal only when its PHP type already matches a member.
+    // In particular, a nullable class permits a literal null without
+    // constructing an application object or coercing any scalar.
+    private function literalParameter($type, E $value): bool
+    {
+        if (!$type) return true;
+        $null = $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null';
+        if ($type instanceof PhpParser\Node\NullableType) return $null || $this->literalParameter($type->type,$value);
+        if ($type instanceof PhpParser\Node\UnionType) {
+            foreach ($type->types as $member) if ($this->literalParameter($member,$value)) return true;
+            return false;
+        }
+        if (!$type instanceof Identifier) return false;
+        $number = $value instanceof E\UnaryMinus ? $value->expr : $value;
+        return match (strtolower((string)$type)) {
+            'mixed'=>true,
+            'null'=>$null,
+            'string'=>$value instanceof S\String_,
+            'array'=>$value instanceof E\Array_,
+            'bool'=>$value instanceof E\ConstFetch && !$null,
+            'int'=>$number instanceof S\Int_,
+            'float'=>$number instanceof S\Float_,
+            default=>false,
+        };
+    }
+
     private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params, ?array $exception): array
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
@@ -1515,16 +1576,8 @@ final class UnitCompiler
                 $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
                 continue;
             }
-            $null = $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null';
-            $nullable = $type instanceof PhpParser\Node\NullableType;
-            if ($nullable) $type = $type->type;
             must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
-                (!$type || ($type instanceof Identifier && ((string)$type === 'mixed' || ($null && $nullable) ||
-                ((string)$type === 'string' && $value instanceof S\String_) ||
-                ((string)$type === 'array' && $value instanceof E\Array_) ||
-                ((string)$type === 'bool' && $value instanceof E\ConstFetch && !$null) ||
-                ((string)$type === 'int' && ($value instanceof S\Int_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Int_))) ||
-                ((string)$type === 'float' && ($value instanceof S\Float_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Float_)))))),$param,'parameter coercion');
+                $this->literalParameter($type,$value),$param,'parameter coercion');
             $this->variables[$param->var->name] = '_dataset_'.$j;
             $this->lines[] = 'let _dataset_'.$j.' = '.$this->value($value).';';
         }
@@ -1626,7 +1679,8 @@ final class UnitCompiler
                 } else $flat[] = $entry;
             }
             $tree = $this->lowerLaravelImports($flat);
-            foreach (pestDeclarations($tree,[],true,constant:$this->constantValue(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($tree,[],true,constant:fn($expr)=>$this->constantValue($expr) ||
+                (called($expr,['collect']) && !$expr->args)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;

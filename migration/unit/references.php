@@ -18,6 +18,12 @@ trait UnitReferences
                 if ($use->byRef) yield $use->var->name;
             }
         } elseif ($node instanceof PhpParser\Node && !$node instanceof PhpParser\Node\FunctionLike && !$node instanceof T\Class_) {
+            // Match output can be written inside a short-circuited Rust
+            // expression and consumed after its block has gone out of scope.
+            if ($node instanceof E\FuncCall && called($node,['preg_match','preg_match_all']) &&
+                ($node->args[2]->value ?? null) instanceof E\Variable && is_string($node->args[2]->value->name)) {
+                yield $node->args[2]->value->name;
+            }
             foreach ($node->getSubNodeNames() as $key) yield from $this->referenceNames($node->$key);
         }
     }

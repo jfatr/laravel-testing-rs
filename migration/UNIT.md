@@ -200,6 +200,11 @@ time. Only literal filenames made of letters, digits, underscores and
 hyphens with a .php extension in that directory are accepted. The
 compiler never executes the operation during analysis.
 
+Literal fopen calls for php://memory and php://temp create a stream
+owned by the current case. The adapter checks the handle before CSV,
+read, write, seek and close operations and closes leftover handles during
+cleanup. It rejects unregistered streams. Use a fresh handle per test.
+
 For tempnam(sys_get_temp_dir(), $prefix), the adapter allocates a private
 directory per test process. The generated two-argument file_put_contents
 and single-argument unlink calls accept only direct files there, including
@@ -248,6 +253,12 @@ follow the anonymous double restrictions below. Static properties and name
 collisions require review. Use separate workers for files that declare
 different doubles under the same global name.
 
+Anonymous doubles can also appear inside another double. Regex captures
+used in conditional expressions share a cell with the surrounding function,
+so a skipped match leaves previous captures intact. An empty collect()
+captured from a describe group is constructed separately for each test.
+Tests relying on mutations between cases require review.
+
 Anonymous test doubles can extend an application class, implement
 interfaces and use traits. Rust evaluates the constructor arguments.
 PHP runs the double's methods with resolved class imports. Callbacks
@@ -262,7 +273,9 @@ enums. Other dynamic static calls require review. PHP concatenation of strings, 
 null is evaluated in Rust, preserving binary strings.
 
 Inline tables and file-local dataset registrations accept named rows,
-scalar shorthand and positional lists of literal arguments. Named rows
+scalar shorthand and positional lists of literal arguments. A literal null
+can bind to a nullable class. Union types accept a matching literal type
+without scalar conversion. Named rows
 can reference class constants, enum cases, names and backing values.
 These are evaluated at runtime by the PHP application. Anonymous
 rows also accept resolvable class-name literals and use compact labels
@@ -365,6 +378,10 @@ toBeInstanceOf check retains the original object.
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
 HTTP fake queries. It also checks empty notification and queue records.
+Jobs using InteractsWithQueue can check failed, deleted and released
+states with Laravel's queue assertions. Enable fake interactions on the
+job before invoking it. Laravel verifies the state and Rust checks that
+the assertion chain retains the same job instance.
 Laravel's NotificationFake verifies recipient, on-demand and count
 assertions. A typed callback can supply the notification class. Each
 successful notification assertion counts once, including when multiple

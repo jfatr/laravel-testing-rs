@@ -492,7 +492,7 @@ trait UnitControl
         return false;
     }
 
-    private function callback(E\ArrowFunction|E\Closure $callback): string
+    private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false): string
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
         $outer = $this->variables;
@@ -563,6 +563,14 @@ trait UnitControl
             foreach ($stmts as $stmt) $this->statement($stmt,$callback);
         } else {
             $expr = $callback->expr;
+            if ($ignoreExpectationResult && !$callback->returnType) {
+                $base = $expr;
+                while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
+                if (called($base,['expect'])) {
+                    $this->statement(new T\Expression($expr));
+                    $expr = null;
+                }
+            }
         }
         $value = $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";

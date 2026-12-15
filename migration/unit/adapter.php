@@ -13,6 +13,46 @@ final class Registry
     public static mixed $output = STDOUT;
 }
 
+// Stream IDs are separate from object handles. Only streams opened
+// for this case may cross the bridge, including after an explicit close.
+final class FixtureStreams
+{
+    private static array $streams = [];
+
+    public static function open(string $path, string $mode)
+    {
+        if (!in_array($path,['php://memory','php://temp'],true)) throw new \Error('Invalid fixture stream');
+        $stream = fopen($path,$mode);
+        if ($stream !== false) self::$streams[get_resource_id($stream)] = $stream;
+        return $stream;
+    }
+
+    public static function get(int $id)
+    {
+        return self::$streams[$id] ?? throw new \Error('Unknown fixture stream');
+    }
+
+    public static function check($stream)
+    {
+        if (!is_resource($stream) || self::get(get_resource_id($stream)) !== $stream)
+            throw new \Error('Expected an open fixture stream');
+        return $stream;
+    }
+
+    public static function clear(): void
+    {
+        foreach (self::$streams as $stream) if (is_resource($stream)) fclose($stream);
+        self::$streams = [];
+    }
+}
+
+function queueJob(object $job): object
+{
+    if (!in_array(\Illuminate\Queue\InteractsWithQueue::class,class_uses_recursive($job),true))
+        throw new \Error('Expected a Laravel queue job');
+    return $job;
+}
+
 // The protocol writes directly to its stream. Never drain an application
 // buffer or allow a GD encoder to write image bytes into the protocol.
 final class FixtureBuffer
@@ -324,6 +364,7 @@ function token(array $words, int &$index, int $depth = 0): mixed
     }
     return match ($word[0]) {
         'c'=>callback((int)$data),
+        'r'=>FixtureStreams::get((int)$data),
         'o'=>Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle'),
         'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
         'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
@@ -334,6 +375,9 @@ function token(array $words, int &$index, int $depth = 0): mixed
 function encode(mixed $value, int $depth = 0): string
 {
     if ($depth > 64) throw new \RuntimeException('Nested result');
+    if (is_resource($value)) {
+        return 'r'.get_resource_id(FixtureStreams::check($value)).' ';
+    }
     if (is_object($value)) {
         $id = spl_object_id($value);
         Registry::$objects[$id] = $value;
@@ -444,6 +488,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         Registry::$objects = [];
         Registry::$context = null;
         Registry::$input = Registry::$output = null;
+        FixtureStreams::clear();
         TemporaryFiles::clear();
         FixtureBuffer::finish();
     }

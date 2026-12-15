@@ -10,6 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 enum Value {
     Callback(usize),
     Object(u64),
+    Stream(u64),
     Null,
     Bool(bool),
     Int(i64),
@@ -110,6 +111,7 @@ impl Value {
         use std::fmt::Write;
         match self {
             Callback(id) => out.push_str(&format!("c{id} ")),
+            Stream(id) => out.push_str(&format!("r{id} ")),
             Object(id) => out.push_str(&format!("o{id} ")),
             Null => out.push_str("n "),
             Bool(b) => out.push_str(if *b { "t " } else { "f " }),
@@ -142,6 +144,7 @@ impl Value {
         }
         let (tag, data) = word.split_at(1);
         Ok(match tag {
+            "r" => Stream(data.parse()?),
             "o" => Object(data.parse()?),
             "n" if data.is_empty() => Null,
             "t" if data.is_empty() => Bool(true),

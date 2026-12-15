@@ -105,7 +105,9 @@ trait UnitObjects
         }
         if ($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch ||
             $node instanceof E\StaticPropertyFetch || $node instanceof E\Instanceof_) {
-            must($node->class instanceof Name,$node,'dynamic class in double');
+            must($node->class instanceof Name ||
+                ($node instanceof E\New_ && $node->class instanceof T\Class_ && !$node->class->name),
+                $node,'dynamic class in double');
         }
         if ($node instanceof PhpParser\Node\Stmt) {
             must($node instanceof T\Class_ || $node instanceof T\ClassMethod || $node instanceof T\Property ||

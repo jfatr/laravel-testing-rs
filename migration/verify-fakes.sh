@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\{Bus, Event, Http, Queue, Mail, Notification};
 use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, NotificationFake};
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
+final class SampleJob { use \Illuminate\Queue\InteractsWithQueue; }
 final class Item { public function __construct(public int $id) {} }
 $container = new \Illuminate\Container\Container();
 $container->instance('config',new \Illuminate\Config\Repository(['mail'=>['default'=>'array']]));
@@ -62,6 +63,19 @@ run_case() {
     "$dest/$1/run"
 }
 run_case example
+cat > "$dest/job.php" <<'PHP'
+<?php
+use App\SampleJob;
+test('queue interactions',function(){
+    $job = (new SampleJob)->withFakeQueueInteractions();
+    $job->release(10);
+    $job->assertNotFailed()->assertReleased(10)->assertNotDeleted();
+});
+PHP
+run_case job
+sed 's/assertReleased(10)/assertReleased(12)/' "$dest/job.php" > "$dest/delay.php"
+if (set -e; run_case delay) > "$dest/log" 2>&1; then exit 1; fi
+grep -q '0 passed; 1 failed' "$dest/log"
 sed '/Bus::dispatchSync($job);/a\
     Bus::assertNothingDispatched();
 ' "$dest/example.php" > "$dest/unexpected.php"
