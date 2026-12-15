@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export UNIT_BOOTSTRAP="$dest/context.php"
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+interface Reader { public function read(): int; }
+class Item {
+    public function __construct(public int $number) {}
+    public function sameType(object $other): bool { return $this::class === $other::class; }
+}
+trait AddsOne { public function add(int $n): int { return $n+1; } }
+PHP
+cat > "$dest/good.php" <<'PHP'
+<?php
+declare(strict_types=1);
+namespace Tests\Examples;
+use App\{Item as Base, Reader, AddsOne};
+const INCREMENT = 2;
+function makeItem(int $n): Base {
+    return new class(number: $n) extends Base implements Reader {
+        use AddsOne;
+        public function read(): int { return $this->add($this->number); }
+    };
+}
+test('anonymous class identity',function () {
+    $one = makeItem(4);
+    $two = makeItem(8);
+    expect($one->sameType($two))->toBeTrue();
+    expect($one->read())->toBe(5);
+    expect($two->read())->toBe(9);
+    $a = new class(1) extends Base {};
+    $b = new class(1) extends Base {};
+    expect($a->sameType($b))->toBeFalse();
+});
+test('typed callback and constants in a double',function () {
+    $formatter = new class {
+        public function format(\Closure $callback): string {
+            return json_encode(array_map($callback,[INCREMENT]),JSON_THROW_ON_ERROR);
+        }
+    };
+    expect($formatter->format(fn(int $value) => $value + 1))->toBe('[3]');
+});
+test('imported variable constructor',function () {
+    $type = Base::class;
+    $object = new $type(number: 7);
+    expect($object->number)->toBe(7);
+    expect('max:'.$object->number)->toBe('max:7');
+    expect((-2).true.false.null.'end')->toBe('-21end');
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1"
+    php -l "$dest/$1/strict.php"
+    php -l "$dest/$1/bindings.php"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite good
+"$dest/good/run"
+sed "s/Base::class;/'stdClass';/" "$dest/good.php" > "$dest/bad.php"
+compile_suite bad
+if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'Unlisted constructor' "$dest/log"
+cat > "$dest/review.php" <<'PHP'
+<?php
+test('nested assertions',function () {
+    $a = new class { public function run() { expect(2)->toBe(1); } };
+    expect($a)->not->toBeNull();
+});
+test('reference argument',function () {
+    $a = new class { public function write(int &$value) { $value = 2; } };
+    expect($a)->not->toBeNull();
+});
+test('source location',function () {
+    $a = new class { public function path() { return __FILE__; } };
+    expect($a)->not->toBeNull();
+});
+PHP
+status=0
+php migration/unit.php "$dest/review.php" "$dest/review" || status=$?
+test "$status" = 2
+test ! -f "$dest/review/tests.rs"

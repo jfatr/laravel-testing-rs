@@ -74,3 +74,32 @@ compile_suite wrong
 if "$dest/wrong/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'iteration 2' "$dest/log"
 test "$(grep -c '^done$' "$CLEANUP_LOG")" = 2
+cat > "$dest/locals.php" <<'PHP'
+<?php
+test('list targets and callback names',function () {
+    ['value'=>$this->number,'items'=>[$limit]] = ['items'=>[3],'value'=>5];
+    $function = fn(int $args, int $callback = 1): int => $args + $callback;
+    for ($i=0; $i<$limit; $i++) {
+        expect($function(args: $i))->toBe($i+1);
+    }
+    expect($this->number)->toBe(5);
+});
+test('explicit throw reaches the catch',function () {
+    try {
+        throw new RuntimeException('example');
+    } catch (RuntimeException $error) {
+        expect($error->getMessage())->toBe('example');
+    }
+});
+PHP
+echo '<?php return new class { public int $number; };' > "$dest/locals-context.php"
+export UNIT_BOOTSTRAP="$dest/locals-context.php"
+compile_suite locals
+"$dest/locals/run" --nocapture > "$dest/log" 2>&1
+grep -q 'case_0: 4 checks' "$dest/log"
+grep -q 'case_1: 1 checks' "$dest/log"
+sed 's/for ($i=0; $i<$limit; $i++) {/for ($i=0; $i<$limit; $i++) { $limit = 2;/' "$dest/locals.php" > "$dest/mutating.php"
+status=0
+php migration/unit.php "$dest/mutating.php" "$dest/mutating" || status=$?
+test "$status" = 2
+grep -q 'unknown variable' "$dest/mutating/report.json"

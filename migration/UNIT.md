@@ -52,6 +52,16 @@ properties and scalar operations. Simple local and shared helper bodies
 are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
 
+Anonymous test doubles can extend an application class, implement
+interfaces and use traits. Rust evaluates the constructor arguments.
+PHP runs the double's methods with resolved class imports. Repeated
+construction at the same source location preserves class identity.
+Methods containing test assertions, reference parameters or source
+location constants require review. Variable constructors accept only
+the exact names of imported App classes. An unlisted class fails the
+case at runtime. PHP concatenation of strings, integers, booleans and
+null is evaluated in Rust, preserving binary strings.
+
 Inline tables and file-local dataset registrations accept named rows,
 scalar shorthand and positional lists of literal arguments. Named rows
 can reference class constants, enum cases, names and backing values.
@@ -79,12 +89,14 @@ from ArrayAccess objects use PHP offset semantics. Rust evaluates array
 reads and supports local +=, -=, .= and lazy ??= assignments.
 The compiler rejects later reads of arrays modified conditionally.
 List assignments support nested lists, skipped positions and literal
-keys, including destructuring in foreach. Filter callbacks can receive
+keys, including destructuring in foreach. Targets can include public
+properties on the test context. Filter callbacks can receive
 the value, the key or both. Dotted key checks look for the literal key
 first, then traverse nested arrays, including integer offsets. The
 right-hand array is evaluated once. A missing key fails the generated
 test. By-value foreach loops over arrays support setup calls and local
-temporaries. Simple increasing for loops support literal integer bounds.
+temporaries. Simple increasing for loops accept literal integer bounds
+and local integer limits that the body leaves unchanged.
 Iteration by reference and loop-carried writes to other local variables
 require review.
 
@@ -115,7 +127,9 @@ fakes for the application.
 For direct artisan calls on the test context, Laravel runs the pending
 command once and verifies supported output expectations. Rust checks
 the returned exit status for assertSuccessful, assertOk, assertFailed,
-assertExitCode and assertNotExitCode. The bootstrap must isolate any
+assertExitCode and assertNotExitCode. The two explicit exit code checks
+also accept a wrapped command. The adapter verifies its PendingCommand
+type before running it. The bootstrap must isolate any
 command side effects. The verification fixture uses a mocked kernel.
 
 Database checks use the Laravel container's db binding. Rust compares
@@ -151,6 +165,7 @@ failure can prevent cleanup.
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
     bash migration/verify-dynamic.sh
+    bash migration/verify-objects.sh
     bash migration/verify-datasets.sh
     bash migration/verify-responses.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-comparisons.sh /absolute/path/to/vendor/autoload.php

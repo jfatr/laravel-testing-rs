@@ -34,6 +34,10 @@ test('successful',function () {
 test('explicit code',function () {
     $this->artisan('demo:fail')->assertExitCode(3);
 });
+test('wrapped command',function () {
+    $run = fn() => $this->artisan('demo:fail');
+    $run()->assertExitCode(3);
+});
 test('failed',function () {
     $this->artisan('demo:fail')->assertFailed();
 });
@@ -50,5 +54,5 @@ compile_suite example
 sed -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '2 passed; 2 failed' "$dest/log"
+grep -q '2 passed; 3 failed' "$dest/log"
 grep -q 'assertExitCode at PHP line' "$dest/log"

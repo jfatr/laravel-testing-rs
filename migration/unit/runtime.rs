@@ -45,10 +45,21 @@ impl Value {
         Ok(Array(output))
     }
 
+    fn concat_bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Text(bytes) => Ok(bytes),
+            Int(n) => Ok(n.to_string().into_bytes()),
+            Bool(true) => Ok(vec![b'1']),
+            Bool(false) | Null => Ok(Vec::new()),
+            _ => Err("unsupported concatenation operand".into()),
+        }
+    }
+
     fn binary(self, op: &str, rhs: Value) -> Result<Value> {
         Ok(match (op, self, rhs) {
-            ("concat", Text(mut a), Text(b)) => {
-                a.extend(b);
+            ("concat", left, right) => {
+                let mut a = left.concat_bytes()?;
+                a.extend(right.concat_bytes()?);
                 Text(a)
             }
             ("plus", Int(a), Int(b)) => Int(a.checked_add(b).ok_or("integer overflow")?),

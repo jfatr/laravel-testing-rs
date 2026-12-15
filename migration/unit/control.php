@@ -58,8 +58,10 @@ trait UnitControl
             array_unshift($outputs,$base);
             $base = $base->var;
         }
-        if (!$base instanceof E\MethodCall || !$base->name instanceof Identifier || (string)$base->name!=='artisan' ||
-            !(($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args))) return false;
+        $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
+            (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
+        // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
+        if (!$direct && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return false;
         $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
         foreach ($outputs as $output) {
             [$message] = argsOf($output,1);
@@ -178,14 +180,19 @@ trait UnitControl
         foreach ($list->items as $index=>$item) {
             if (!$item) continue;
             $var = $item->value;
-            must(!$item->byRef && !$item->unpack && ($var instanceof E\List_ ||
+            $property = $var instanceof E\PropertyFetch && $var->name instanceof Identifier &&
+                $var->var instanceof E\Variable && $var->var->name==='this';
+            must(!$item->byRef && !$item->unpack && ($property || $var instanceof E\List_ ||
                 ($var instanceof E\Variable && is_string($var->name))),$item,'list target');
             must(!$item->key || $this->simpleKey($item->key),$item,'list index');
             $key = $item->key ? $this->key($item->key) : "Int($index)";
             $local = '_item_'.count($this->lines);
             $this->lines[] = "let $local = $source.get(&$key)?;";
             if ($var instanceof E\List_) $this->unpackList($var,$local);
-            else $this->variables[$var->name] = $local;
+            elseif ($property) {
+                $object = $this->value($var->var);
+                $this->invoke('($args[0]->'.$var->name.' = $args[1])',[$object,$local]);
+            } else $this->variables[$var->name] = $local;
         }
     }
 
@@ -197,14 +204,19 @@ trait UnitControl
             $init->expr instanceof PhpParser\Node\Scalar\Int_ &&
             ($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) &&
             $cond->left instanceof E\Variable && $cond->left->name===$init->var->name &&
-            $cond->right instanceof PhpParser\Node\Scalar\Int_ &&
+            ($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable) &&
             ($step instanceof E\PostInc || $step instanceof E\PreInc) &&
             $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
         $this->forgetWrites($loop);
         $saved = $this->variables;
         $id = count($this->lines);
         $range = $cond instanceof E\BinaryOp\Smaller ? '..' : '..=';
-        $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$cond->right->value.'i64 {';
+        if ($cond->right instanceof E\Variable) {
+            $value = $this->value($cond->right);
+            $limit = "_limit_$id";
+            $this->lines[] = 'let Int('.$limit.') = '.$value.' else { return Err("expected integer loop bound".into()); };';
+        } else $limit = $cond->right->value.'i64';
+        $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$limit.' {';
         $this->lines[] = "let _counter_$id = Int(_index_$id);";
         $this->variables[$init->var->name] = "_counter_$id";
         foreach ($loop->stmts as $inner) $this->statement($inner);
@@ -314,7 +326,6 @@ trait UnitControl
                 }
             }
             $arg = '$'.$param->var->name;
-            must($arg !== '$args',$param,'reserved callback parameter');
             $parameters[] = $arg.$default;
             $arguments[] = $arg;
             $value = $this->checkedType($param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
@@ -337,7 +348,13 @@ trait UnitControl
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         // A PHP signature preserves named arguments and fills omitted defaults.
-        $wrapper = 'static fn('.implode(',',$parameters).') => $args[0]('.implode(',',$arguments).')';
+        $target = '$args[0]';
+        if (in_array('$args',$arguments,true)) {
+            $target = '$callback';
+            while (in_array($target,$arguments,true)) $target .= '_';
+        }
+        $wrapper = 'static fn('.implode(',',$parameters).') => '.$target.'('.implode(',',$arguments).')';
+        if ($target !== '$args[0]') $wrapper = '(static fn('.$target.') => '.$wrapper.')($args[0])';
         return $this->invoke($wrapper,[$name]);
     }
 }

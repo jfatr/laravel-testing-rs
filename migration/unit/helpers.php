@@ -62,7 +62,7 @@ trait UnitHelpers
             return implode($union?'|':'&',$members);
         }
         must($type instanceof Name || $type instanceof Identifier,$type,'unsupported helper type');
-        $name = $type instanceof Name ? $this->name($type) : (string)$type;
+        $name = $type instanceof Name ? $this->name($type,true) : (string)$type;
         must(!in_array($name,['void','never'],true),$type,'unsupported helper type');
         return $name;
     }

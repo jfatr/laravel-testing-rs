@@ -10,9 +10,15 @@ require_once __DIR__.'/unit/control.php';
 
 require_once __DIR__.'/unit/fakes.php';
 
+require_once __DIR__.'/unit/objects.php';
+
 final class UnitCompiler
 {
-    use UnitHelpers, UnitControl, UnitFakes;
+    use UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    private const BUILTIN_CONSTANTS = ['STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
+                'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
+                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
+                'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const FUNCTIONS = [
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
@@ -40,7 +46,7 @@ final class UnitCompiler
     private bool $context = false;
     private bool $strict = false;
 
-    private function name(Name $class): string
+    private function name(Name $class, bool $type = false): string
     {
         $parts = $class->getParts();
         $first = strtolower($parts[0]);
@@ -48,8 +54,12 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
+        if ($type && $name === 'Closure') return '\\Closure';
         must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone','ReflectionClass','ReflectionMethod','ReflectionProperty','ReflectionFunction','ReflectionException','Symfony\\Component\\Console\\Command\\Command',
-            'stdClass','ArrayObject','ArrayIterator','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
+            'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
+            'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
+            'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
+            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
@@ -260,6 +270,8 @@ final class UnitCompiler
             $this->context = true;
             return $this->invoke('context()',[]);
         }
+        if ($x instanceof E\New_ && $x->class instanceof T\Class_) return $this->anonymousConstructor($x);
+        if ($x instanceof E\New_ && $x->class instanceof E\Variable) return $this->variableConstructor($x);
         if ($x instanceof E\New_ && $x->class instanceof Name) {
             return $this->call('new '.$this->name($x->class),$x);
         }
@@ -456,10 +468,7 @@ final class UnitCompiler
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
-            if (in_array((string)$x->name,['STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
-                'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
-                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
-                'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'],true) && !isset($this->constants[(string)$x->name])) {
+            if (in_array((string)$x->name,self::BUILTIN_CONSTANTS,true) && !isset($this->constants[(string)$x->name])) {
                 return $this->invoke('\\'.$x->name,[]);
             }
             if (isset($this->constants[(string)$x->name])) return $this->value($this->constants[(string)$x->name]);
@@ -530,6 +539,10 @@ final class UnitCompiler
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
+        if ($x instanceof E\Throw_) {
+            $this->value($x);
+            return;
+        }
         if (called($x,['parse_str'])) {
             [$query,$output] = argsOf($x,2);
             must($output instanceof E\Variable && is_string($output->name),$x,'parse_str target');
@@ -891,6 +904,7 @@ final class UnitCompiler
     public function compile(string $source): array
     {
         global $parser;
+        $this->objectSites = new SplObjectStorage;
         $this->helpers = $this->fixtures;
         $this->datasets = $this->constants = $this->bindings = $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
