@@ -33,6 +33,7 @@ $container->instance(\Faker\Generator::class,\Faker\Factory::create());
 $db = new Manager($container);
 $db->addConnection(['driver'=>'sqlite','database'=>':memory:']);
 $db->bootEloquent();
+$container->instance('db',$db->getDatabaseManager());
 $db->getConnection()->getSchemaBuilder()->create('accounts',function ($table) {
     $table->id();
     $table->string('name');

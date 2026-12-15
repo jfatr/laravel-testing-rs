@@ -10,6 +10,26 @@ final class Registry
     public static mixed $context;
 }
 
+function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?string $connection): \Illuminate\Database\Query\Builder
+{
+    if (is_string($table) && is_subclass_of($table,\Illuminate\Database\Eloquent\Model::class)) $table = new $table();
+    if (is_object($table)) {
+        $connection = $connection ?: $table->getConnectionName();
+        $table = $table->getTable();
+    }
+    $db = \Illuminate\Container\Container::getInstance()->make('db');
+    return $db->connection($connection ?: $db->getDefaultConnection())->table($table);
+}
+
+function databaseHas($table, array $data, ?string $connection): bool
+{
+    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    if ($table instanceof \Illuminate\Database\Eloquent\Model) {
+        $data = [$table->getKeyName()=>$table->getKey(),...$data];
+    }
+    return databaseQuery($table,$connection)->where($data)->exists();
+}
+
 function offsetValue(\ArrayAccess $object, mixed $key): mixed
 {
     return $object[$key];
@@ -49,13 +69,23 @@ function pendingCommand(\Illuminate\Testing\PendingCommand $command): \Illuminat
     return $command;
 }
 
+function apiResponse(\LaravelJsonApi\Testing\TestResponse $response): \LaravelJsonApi\Testing\TestResponse
+{
+    return $response;
+}
+
+function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
+{
+    return $response;
+}
+
 function responseStatus(mixed $response): int
 {
     if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');
     return $response->getStatusCode();
 }
 
-function responseJson(mixed $response, string $key): mixed
+function responseJson(mixed $response, ?string $key): mixed
 {
     responseStatus($response);
     return $response->json($key);

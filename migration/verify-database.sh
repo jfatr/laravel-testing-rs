@@ -9,3 +9,9 @@ export UNIT_BOOTSTRAP="$PWD/migration/fixtures/database-bootstrap.php"
 php migration/unit.php migration/fixtures/Database.php "$dest/out"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run" --test-threads=2
+sed "s/DatabaseCount(Account::class,1)/DatabaseCount(Account::class,2)/" migration/fixtures/Database.php > "$dest/incorrect.php"
+php migration/unit.php "$dest/incorrect.php" "$dest/bad"
+rustc --edition 2021 --test -D warnings "$dest/bad/tests.rs" -o "$dest/bad/run"
+if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'assertDatabaseCount at PHP line' "$dest/log"
+grep -q '2 passed; 1 failed' "$dest/log"

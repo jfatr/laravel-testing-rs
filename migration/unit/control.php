@@ -158,8 +158,9 @@ trait UnitControl
             }
         }
         foreach ($finder->findInstanceOf([$stmt],T\Foreach_::class) as $loop) {
-            foreach ([$loop->keyVar,$loop->valueVar] as $target) {
-                if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
+            $targets = array_filter([$loop->keyVar,$loop->valueVar]);
+            foreach ($finder->findInstanceOf($targets,E\Variable::class) as $target) {
+                if (is_string($target->name)) unset($this->variables[$target->name]);
             }
         }
     }
@@ -171,12 +172,14 @@ trait UnitControl
         foreach ($list->items as $index=>$item) {
             if (!$item) continue;
             $var = $item->value;
-            must(!$item->byRef && !$item->unpack && $var instanceof E\Variable && is_string($var->name),$item,'list target');
+            must(!$item->byRef && !$item->unpack && ($var instanceof E\List_ ||
+                ($var instanceof E\Variable && is_string($var->name))),$item,'list target');
             must(!$item->key || $this->simpleKey($item->key),$item,'list index');
             $key = $item->key ? $this->key($item->key) : "Int($index)";
             $local = '_item_'.count($this->lines);
             $this->lines[] = "let $local = $source.get(&$key)?;";
-            $this->variables[$var->name] = $local;
+            if ($var instanceof E\List_) $this->unpackList($var,$local);
+            else $this->variables[$var->name] = $local;
         }
     }
 
@@ -190,12 +193,13 @@ trait UnitControl
         $checks = $this->checks;
         $id = count($this->lines);
         foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
-            if (!$target) continue;
+            if (!$target || ($role==='value' && $target instanceof E\List_)) continue;
             must($target instanceof E\Variable && is_string($target->name),$loop,'loop variable');
             $this->variables[$target->name] = '_'.$role.'_'.$id;
         }
         $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
         $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
+        if ($loop->valueVar instanceof E\List_) $this->unpackList($loop->valueVar,"_value_$id");
         foreach ($loop->stmts as $inner) $this->statement($inner);
         $this->lines[] = '}';
         $this->variables = $saved;

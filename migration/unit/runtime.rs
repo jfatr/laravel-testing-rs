@@ -132,6 +132,31 @@ impl Value {
         })
     }
 
+    fn has_key(&self, key: &[u8]) -> bool {
+        fn lookup<'a>(value: &'a Value, segment: &[u8]) -> Option<&'a Value> {
+            let Array(entries) = value else { return None };
+            entries.iter().find_map(|(key, item)| match key {
+                Text(name) if name == segment => Some(item),
+                Int(index) if index.to_string().as_bytes() == segment => Some(item),
+                _ => None,
+            })
+        }
+        // Literal keys win over nested paths, including validation errors.
+        lookup(self, key).is_some()
+            || key
+                .split(|byte| *byte == b'.')
+                .try_fold(self, lookup)
+                .is_some()
+    }
+
+    fn number(&self) -> Result<f64> {
+        match self {
+            Float(n) => Ok(*n),
+            Int(n) if n.unsigned_abs() <= (1 << 53) => Ok(*n as f64),
+            _ => Err("expected a number exactly representable as f64".into()),
+        }
+    }
+
     fn check(&self, method: &str, want: &Value) -> Result<bool> {
         Ok(match (method, self, want) {
             ("subsetEqual", Int(a), Int(b)) => a == b,
@@ -162,13 +187,15 @@ impl Value {
             ("toStartWith", Text(s), Text(t)) => s.starts_with(t),
             ("toEndWith", Text(s), Text(t)) => s.ends_with(t),
             ("toHaveKey", Array(a), Int(_)) => a.iter().any(|(k, _)| k == want),
-            ("toHaveKey", Array(a), Text(key)) if !key.contains(&b'.') && !key.is_empty() => {
-                a.iter().any(|(k, _)| k == want)
-            }
+            ("toHaveKey", Array(_), Text(key)) => self.has_key(key),
             ("toBeGreaterThan", Int(x), Int(y)) => x > y,
             ("toBeLessThan", Int(x), Int(y)) => x < y,
             ("toBeGreaterThanOrEqual", Int(x), Int(y)) => x >= y,
             ("toBeLessThanOrEqual", Int(x), Int(y)) => x <= y,
+            ("toBeGreaterThan", x, y) => x.number()? > y.number()?,
+            ("toBeLessThan", x, y) => x.number()? < y.number()?,
+            ("toBeGreaterThanOrEqual", x, y) => x.number()? >= y.number()?,
+            ("toBeLessThanOrEqual", x, y) => x.number()? <= y.number()?,
             _ => return Err(format!("unsupported operands for {method}").into()),
         })
     }

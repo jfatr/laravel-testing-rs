@@ -18,3 +18,13 @@ it('starts with an isolated account', function (): void {
     expect($this->user->fresh()->name)->toBe('Alice');
     $this->getJson('/other')->assertNotFound();
 });
+
+it('checks model keys and an explicit connection', function (): void {
+    $this->assertDatabaseCount(Account::class,1);
+    $this->assertDatabaseHas('accounts',['name'=>'Alice'],'default');
+    $this->assertDatabaseMissing($this->user,['name'=>'Bob']);
+    $this->assertModelExists($this->user);
+    $this->user->delete();
+    $this->assertModelMissing($this->user);
+    $this->assertDatabaseEmpty('accounts');
+});

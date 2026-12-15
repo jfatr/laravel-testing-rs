@@ -43,7 +43,9 @@ are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
 
 Inline tables and file-local dataset registrations accept named rows,
-scalar shorthand and positional lists of literal arguments. Anonymous
+scalar shorthand and positional lists of literal arguments. Named rows
+can reference class constants, enum cases, names and backing values.
+These are evaluated at runtime by the PHP application. Anonymous
 rows use compact labels with duplicate counters. Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
@@ -66,7 +68,10 @@ Unset accepts local variables and literal nonnumeric string keys. Reads
 from ArrayAccess objects use PHP offset semantics. Rust evaluates array
 reads and supports local +=, -=, .= and lazy ??= assignments.
 The compiler rejects later reads of arrays modified conditionally.
-Flat list assignments accept skipped positions and literal keys. The
+List assignments support nested lists, skipped positions and literal
+keys, including destructuring in foreach. Filter callbacks can receive
+the value, the key or both. Dotted key checks look for the literal key
+first, then traverse nested arrays, including integer offsets. The
 right-hand array is evaluated once. A missing key fails the generated
 test. By-value foreach loops over arrays support setup calls and local
 temporaries. Iteration by reference, loop-carried local state and
@@ -101,6 +106,26 @@ the returned exit status for assertSuccessful, assertOk, assertFailed,
 assertExitCode and assertNotExitCode. The bootstrap must isolate any
 command side effects. The verification fixture uses a mocked kernel.
 
+Database checks use the Laravel container's db binding. Rust compares
+existence and row counts for one table, model class or model at a time.
+Model checks use the model key and connection. Multi-row assertions and
+multiple tables in one check require review. The same isolated database
+must be available to the application and the adapter.
+
+Rust checks JSON counts, status codes and key lists. For selected
+assertions on Laravel HTTP and JSON:API responses it calls the framework's
+original validators, verifies response identity and checks the expected
+fetch or creation status. A failed document check fails the case even
+with the correct status. Use the same Laravel and JSON:API testing
+packages as the source suite. Each document assertion contributes one
+manifest check, regardless of the number of internal PHPUnit checks.
+The toEqual and toEqualCanonicalizing comparisons use PHPUnit constraints
+to preserve PHP equality semantics. Mixed numeric comparisons reject
+integers outside the exactly representable range of a double. Rust
+counts an inclusive comparison once. PHPUnit can report two constraints
+for the same comparison (equality or strict ordering). None of these
+requires a Pest runner.
+
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks. A failed assertion
 still triggers the generated cleanup block. A process crash or transport
@@ -112,12 +137,16 @@ failure can prevent cleanup.
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
     bash migration/verify-datasets.sh
+    bash migration/verify-responses.sh /absolute/path/to/vendor/autoload.php
+    bash migration/verify-comparisons.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-artisan.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-fakes.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
 
+The response fixture requires Laravel JSON API Testing and PHPUnit.
+The comparison fixture only requires PHPUnit.
 The database fixture uses Eloquent, a factory and a fresh in-memory SQLite
 database per case. It supplies a small test context for actingAs and HTTP
 responses. It requires Laravel, Faker and PDO SQLite. It does not exercise

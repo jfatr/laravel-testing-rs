@@ -37,6 +37,21 @@ describe('optional calls', function () {
         expect(parse_url('https://example.org/a', PHP_URL_PATH))->toBe('/a');
     });
 });
+test('literal dotted keys, nested offsets and mixed numeric comparisons', function () {
+    $data = ['errors.0.name'=>null,'items'=>[['value'=>1]]];
+    expect($data)->toHaveKeys(['errors.0.name','items.0.value'])->not->toHaveKey('items.00.value');
+    expect(5.0)->toBeLessThanOrEqual(10)->toBeGreaterThan(4)->toBeGreaterThanOrEqual(5);
+    expect(2)->toBeLessThan(2.5);
+});
+test('keyed filters and nested list targets',function () {
+    $out = new Processor();
+    $values = array_filter(['a'=>1,'b'=>2,'c'=>3],fn(int $v,string $k)=>$v > 1 && $k !== 'c',ARRAY_FILTER_USE_BOTH);
+    expect($values)->toBe(['b'=>2]);
+    foreach ([['a',[2,3]],['b',[4,5]]] as [$name,[$n,$factor]]) {
+        $out->remember($name,$n * $factor);
+    }
+    expect($out->seen)->toBe(['a'=>6,'b'=>20]);
+});
 test('nested writes and offsets', function () {
     $values = ['before'=>['remove'=>'x']];
     $values['before']['keep'][] = 'a';

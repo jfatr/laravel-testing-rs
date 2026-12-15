@@ -18,7 +18,10 @@ final class UnitCompiler
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
-        'parse_url','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
+        'parse_url','array_filter','is_numeric','is_null','is_int','is_bool','is_float','array_key_first','array_key_last',
+        'array_intersect','array_diff_key','array_combine','array_reverse','array_sum','array_replace','array_replace_recursive',
+        'str_split','explode','ltrim','rtrim','mb_strtolower','mb_strtoupper','mb_substr','ucwords','lcfirst',
+        'number_format','intval','floatval','strval','ceil','floor','time','sys_get_temp_dir','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
     private array $constants = [];
     private array $datasets = [];
@@ -69,6 +72,79 @@ final class UnitCompiler
         return $this->invoke($target.'('.implode(', ',$parts).')',$values);
     }
 
+    private function databaseCheck($expr): bool
+    {
+        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier ||
+            !(($expr->var instanceof E\Variable && $expr->var->name==='this') ||
+                (called($expr->var,['test']) && !$expr->var->args))) return false;
+        $method = (string)$expr->name;
+        $arity = match ($method) {
+            'assertDatabaseHas','assertDatabaseMissing'=>[1,2,3],
+            'assertDatabaseCount'=>[2,3],
+            'assertDatabaseEmpty'=>[1,2],
+            'assertModelExists','assertModelMissing'=>[1],
+            default=>null,
+        };
+        if (!$arity) return false;
+        must(in_array(count($expr->args),$arity,true),$expr,'database check arguments');
+        $args = argsOf($expr,count($expr->args));
+        must(!$args[0] instanceof E\Array_,$expr,'multiple database tables');
+        $this->context = true;
+        $table = $this->value($args[0]);
+        if ($method==='assertDatabaseCount' || $method==='assertDatabaseEmpty') {
+            $empty = $method==='assertDatabaseEmpty';
+            $want = $empty ? 'Int(0)' : $this->value($args[1]);
+            $conn = $args[$empty?1:2] ?? null;
+            $actual = $this->invoke('databaseQuery($args[0],$args[1])->count()',[$table,$conn ? $this->value($conn) : 'Null']);
+        } else {
+            if (($args[1] ?? null) instanceof E\Array_) {
+                foreach ($args[1]->items as $item) must($item && ($item->key || $item->unpack),$expr,'multiple database rows');
+            }
+            $data = isset($args[1]) ? $this->value($args[1]) : 'Array(vec![])';
+            $conn = isset($args[2]) ? $this->value($args[2]) : 'Null';
+            $actual = $this->invoke('databaseHas($args[0],$args[1],$args[2])',[$table,$data,$conn]);
+            $want = str_ends_with($method,'Missing') ? 'Bool(false)' : 'Bool(true)';
+        }
+        $this->lines[] = 'assert_eq!('.$actual.', '.$want.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
+        ++$this->checks;
+        return true;
+    }
+
+    private function documentCheck(E\MethodCall $check, string $response): bool
+    {
+        $method = (string)$check->name;
+        $status = match ($method) {
+            'assertFetchedOne','assertFetchedOneExact','assertFetchedMany','assertFetchedManyExact',
+            'assertFetchedManyInOrder','assertFetchedNone','assertFetchedNull','assertFetchedToOne',
+            'assertFetchedToMany','assertFetchedToManyInOrder'=>200,
+            'assertCreatedWithServerId','assertCreatedWithClientId'=>201,
+            'assertError','assertExactError','assertHasError','assertHasExactError','assertErrors',
+            'assertExactErrors','assertErrorStatus','assertExactErrorStatus','assertIsIncluded',
+            'assertIncludes','assertIncluded','assertDoesntHaveIncluded','assertMeta','assertExactMeta',
+            'assertDoesntHaveMeta','assertLinks','assertExactLinks','assertDoesntHaveLinks'=>0,
+            default=>null,
+        };
+        if ($method==='assertJson') {
+            must(count($check->args)>=1 && ($check->args[0]->value ?? null) instanceof E\Array_,$check,'literal JSON subset');
+        }
+        $laravel = ['assertJson','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
+            'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
+            'assertJsonMissingValidationErrors','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
+            'assertSeeText','assertDontSeeText','assertContent','assertRedirect','assertRedirectToRoute'];
+        if ($status===null && !in_array($method,$laravel,true)) return false;
+        // Keep the framework's document validation, including JSON:API media
+        // types, IDs and ordering. Never reduce these checks to HTTP status.
+        $target = $status===null ? 'httpResponse' : 'apiResponse';
+        $result = $this->call($target.'($args[0])->'.$method,$check,[$response.'.clone()']);
+        $this->lines[] = 'assert_eq!('.$result.', '.$response.', "'.$method.' at PHP line '.$check->getStartLine().'");';
+        if ($status) {
+            $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
+            $this->lines[] = 'assert_eq!('.$actual.', Int('.$status.'));';
+        }
+        ++$this->checks;
+        return true;
+    }
+
     private function responseChecks($x): bool
     {
         $checks = [];
@@ -78,13 +154,27 @@ final class UnitCompiler
         }
         if (!$checks) return false;
         $status = ['assertOk'=>200,'assertAccepted'=>202,'assertCreated'=>201,'assertForbidden'=>403,
-            'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
+            'assertMovedPermanently'=>301,'assertFound'=>302,'assertNotModified'=>304,'assertTemporaryRedirect'=>307,
+            'assertPermanentRedirect'=>308,'assertPaymentRequired'=>402,'assertMethodNotAllowed'=>405,
+            'assertNotAcceptable'=>406,'assertRequestTimeout'=>408,'assertGone'=>410,'assertUnsupportedMediaType'=>415,
+            'assertFailedDependency'=>424,'assertServiceUnavailable'=>503,'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
             'assertUnprocessable'=>422,'assertTooManyRequests'=>429,'assertInternalServerError'=>500];
         $value = $this->value($x);
         $response = 'response_'.$this->checks;
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if ($this->documentCheck($check,$response)) continue;
+            if ($method==='assertJsonCount') {
+                must(in_array(count($check->args),[1,2],true),$check,'JSON count signature');
+                $args = argsOf($check,count($check->args));
+                $count = $this->value($args[0]);
+                $path = isset($args[1]) ? $this->value($args[1]) : 'Null';
+                $actual = $this->invoke('responseJson($args[0],$args[1])',[$response.'.clone()',$path]);
+                $this->lines[] = 'assert!('.$actual.'.check("toHaveCount",&'.$count.')?, "assertJsonCount at PHP line '.$check->getStartLine().'");';
+                ++$this->checks;
+                continue;
+            }
             if (in_array($method,['assertSuccessful','assertNoContent'],true)) {
                 argsOf($check,0);
                 $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
@@ -181,6 +271,18 @@ final class UnitCompiler
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
             isset($this->helpers[(string)$x->name])) return $this->helper($x,(string)$x->name);
+        if (called($x,['array_filter'])) {
+            must(in_array(count($x->args),[1,2,3],true),$x,'filter arguments');
+            $args = argsOf($x,count($x->args));
+            if (isset($args[1])) {
+                $fn = $args[1];
+                must($fn instanceof E\ArrowFunction || $fn instanceof E\Closure ||
+                    ($fn instanceof E\ConstFetch && strtolower((string)$fn->name)==='null') ||
+                    ($fn instanceof S\String_ && in_array($fn->value,['is_string','is_numeric','is_array','is_int'],true)),
+                    $fn,'filter callback');
+            }
+            return $this->call('\\array_filter',$x);
+        }
         if (called($x,['array_map'])) {
             [$callback,$array] = argsOf($x,2);
             must($callback instanceof E\ArrowFunction && !$callback->attrGroups && !$callback->byRef &&
@@ -227,6 +329,10 @@ final class UnitCompiler
             return $temp;
         }
         if ($x instanceof E\BinaryOp) {
+            $symbol = $x->getOperatorSigil();
+            if (in_array($symbol,['*','/','%','**','>','>=','<','<=','==','!=','<=>','|','&','^'],true)) {
+                return $this->invoke('($args[0] '.$symbol.' $args[1])',[$this->value($x->left),$this->value($x->right)]);
+            }
             $operation = match ($x->getType()) {
                 'Expr_BinaryOp_Concat'=>'concat','Expr_BinaryOp_Plus'=>'plus','Expr_BinaryOp_Minus'=>'minus',
                 'Expr_BinaryOp_Identical'=>'same','Expr_BinaryOp_NotIdentical'=>'different',default=>null,
@@ -312,7 +418,7 @@ final class UnitCompiler
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
-            if (in_array((string)$x->name,['PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
+            if (in_array((string)$x->name,['ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'],true) && !isset($this->constants[(string)$x->name])) {
@@ -340,15 +446,20 @@ final class UnitCompiler
         return $this->simpleKey($x) ? $key : $this->invoke('array_key_first([$args[0] => true])',[$key]);
     }
 
-    private function literalValue($x): bool
+    private function literalValue($x, bool $allowClass = false): bool
     {
+        if ($allowClass && $x instanceof E\ClassConstFetch) return $x->class instanceof Name && $x->name instanceof Identifier;
+        if ($allowClass && $x instanceof E\PropertyFetch && $x->var instanceof E\ClassConstFetch &&
+            $x->name instanceof Identifier && in_array((string)$x->name,['value','name'],true)) {
+            return $this->literalValue($x->var,true);
+        }
         if ($x instanceof S\String_ || $x instanceof S\Int_ || $x instanceof S\Float_) return true;
         if ($x instanceof E\UnaryMinus) return $x->expr instanceof S\Int_ || $x->expr instanceof S\Float_;
         if ($x instanceof E\ConstFetch) return in_array(strtolower((string)$x->name),['true','false','null'],true);
         if (!$x instanceof E\Array_) return false;
         foreach ($x->items as $item) {
-            if (!$item || $item->byRef || $item->unpack || ($item->key && !$this->literalValue($item->key))
-                || !$this->literalValue($item->value)) return false;
+            if (!$item || $item->byRef || $item->unpack || ($item->key && !$this->literalValue($item->key,$allowClass))
+                || !$this->literalValue($item->value,$allowClass)) return false;
         }
         return true;
     }
@@ -420,7 +531,7 @@ final class UnitCompiler
             $this->fakeCheck($x);
             return;
         }
-        if ($this->commandCheck($x) || $this->responseChecks($x)) return;
+        if ($this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
         if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {
@@ -482,6 +593,37 @@ final class UnitCompiler
                 $result = $this->invoke('($args[0] instanceof '.$this->name($type->class).')',[$actual.'.clone()']);
                 $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'));';
                 ++$this->checks;
+                $negated = false;
+                continue;
+            }
+            if (in_array($method,['toEqual','toEqualCanonicalizing'],true)) {
+                [$expected] = argsOf($call,1);
+                $class = $method==='toEqual' ? 'IsEqual' : 'IsEqualCanonicalizing';
+                $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\'.$class.'($args[1]))->evaluate($args[0],"",true)',
+                    [$actual.'.clone()',$this->value($expected)]);
+                $this->lines[] = 'assert_eq!('.$same.', Bool('.($negated?'false':'true').'), "'.$method.' at PHP line '.$call->getStartLine().'");';
+                $negated = false;
+                ++$this->checks;
+                continue;
+            }
+            if ($method==='toBeIn') {
+                [$choices] = argsOf($call,1);
+                must($choices instanceof E\Array_,$call,'literal choices');
+                $list = $this->value($choices);
+                $this->lines[] = 'assert!('.($negated?'!':'').$list.'.check("toContain",&'.$actual.')?);';
+                $negated = false;
+                ++$this->checks;
+                continue;
+            }
+            if ($method==='toHaveKeys') {
+                [$keys] = argsOf($call,1);
+                must($keys instanceof E\Array_ && $keys->items,$call,'literal key list');
+                foreach ($keys->items as $item) {
+                    must($item && !$item->byRef && !$item->unpack && !$item->key && $this->simpleKey($item->value),$call,'simple keys');
+                    $key = $this->key($item->value);
+                    $this->lines[] = 'assert!('.($negated?'!':'').$actual.'.check("toHaveKey",&'.$key.')?);';
+                    ++$this->checks;
+                }
                 $negated = false;
                 continue;
             }
@@ -551,7 +693,7 @@ final class UnitCompiler
                     $values[] = $arg->value;
                 }
             } else $values[] = $item->value;
-            foreach ($values as $value) must($this->literalValue($value),$item,'literal dataset required');
+            foreach ($values as $value) must($this->literalValue($value,$item->key!==null),$item,'literal dataset required');
             if ($item->key) {
                 must($item->key instanceof S\String_ && !is_numeric($item->key->value),$item,'dataset key');
                 $key = lit($item->key);
@@ -596,6 +738,13 @@ final class UnitCompiler
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
             $value = $params[$j];
+            if ($value instanceof E\ClassConstFetch || $value instanceof E\PropertyFetch) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'dataset parameter');
+                $resolved = $this->checkedType($type,$this->value($value));
+                $this->variables[$param->var->name] = 'arg_'.$j;
+                $this->lines[] = 'let arg_'.$j.' = '.$resolved.';';
+                continue;
+            }
             $null = $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null';
             $nullable = $type instanceof PhpParser\Node\NullableType;
             if ($nullable) $type = $type->type;
@@ -666,7 +815,7 @@ final class UnitCompiler
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {
                         $name = (string)$constant->name;
-                        must(!isset($this->constants[$name]) && $this->literalValue($constant->value),$stmt,'complex constant');
+                        must(!isset($this->constants[$name]) && $this->literalValue($constant->value,true),$stmt,'complex constant');
                         $this->constants[$name] = $constant->value;
                     }
                     continue;

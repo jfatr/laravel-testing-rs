@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export AUTOLOAD_PATH="${1:?Supply Composer autoload with PHPUnit}"
+export UNIT_BOOTSTRAP="$dest/context.php"
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+require getenv('AUTOLOAD_PATH');
+enum Status: string { case Ready = 'ready'; case Closed = 'closed'; }
+PHP
+cat > "$dest/example.php" <<'PHP'
+<?php
+use App\Status;
+const ALLOWED = [Status::Ready,Status::Closed];
+test('enum data',function (Status $state,string $name) {
+    expect($state->value)->toBe($name);
+    expect($state)->toBeIn([Status::Ready,Status::Closed]);
+    expect(ALLOWED)->toEqualCanonicalizing([Status::Closed,Status::Ready]);
+})->with(['first'=>[Status::Ready,Status::Ready->value],'second'=>[Status::Closed,'closed']]);
+test('loose comparison',function () {
+    expect(['x'=>1])->toEqual(['x'=>'1'])->not->toEqual(['x'=>2]);
+    expect([1,1,2])->not->toEqualCanonicalizing([2,2,1]);
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite example
+"$dest/example/run"
+sed "s/\\[2,2,1\\]/[2,1,1]/" "$dest/example.php" > "$dest/bad.php"
+compile_suite bad
+if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toEqualCanonicalizing at PHP line' "$dest/log"
+grep -q '2 passed; 1 failed' "$dest/log"
