@@ -20,7 +20,7 @@ cat > "$dest/example.php" <<'PHP'
 <?php
 test('single resource',function () {
     $response = $this->document('{"data":{"type":"posts","id":"7"}}')->assertFetchedOne(['type'=>'posts','id'=>'7']);
-    expect($response->json('data'))->toHaveKeys(['type','id'])->not->toHaveKeys(['links','meta']);
+    expect($response->assertOk()->json('data'))->toHaveKeys(['type','id'])->not->toHaveKeys(['links','meta']);
 });
 test('collection',function () {
     $this->document('{"data":[{"type":"posts","id":"2"}]}')->assertFetchedMany([['type'=>'posts','id'=>'2']])

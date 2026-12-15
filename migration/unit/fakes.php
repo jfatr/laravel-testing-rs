@@ -65,6 +65,6 @@ trait UnitFakes
         $actual = $this->invoke($facade==='Bus' ? $read : $class.'::'.$read,$values);
         $test = $want===null ? 'assert!(matches!('.$actual.', Int(1..))' : 'assert_eq!('.$actual.', '.$want;
         $this->lines[] = $test.', "'.$method.' at PHP line '.$call->getStartLine().'");';
-        ++$this->checks;
+        $this->recordCheck();
     }
 }

@@ -205,6 +205,7 @@ impl Value {
 struct ServiceException {
     classes: Value,
     message: Value,
+    exception: Value,
 }
 
 impl std::fmt::Display for ServiceException {
@@ -324,10 +325,15 @@ impl Application {
             let mut fields = rest.split_ascii_whitespace();
             let classes = Value::decode(&mut fields, 0)?;
             let message = Value::decode(&mut fields, 0)?;
+            let exception = Value::decode(&mut fields, 0)?;
             if fields.next().is_some() {
                 return Err("invalid exception".into());
             }
-            return Err(Box::new(ServiceException { classes, message }));
+            return Err(Box::new(ServiceException {
+                classes,
+                message,
+                exception,
+            }));
         }
         let mut tokens = line.split_ascii_whitespace();
         let value = Value::decode(&mut tokens, 0)?;

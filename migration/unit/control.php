@@ -74,7 +74,7 @@ trait UnitControl
         $actual = $this->invoke('$args[0]->run()',[$pending]);
         $assert = in_array($method,['assertFailed','assertNotExitCode'],true) ? 'assert_ne!' : 'assert_eq!';
         $this->lines[] = $assert.'('.$actual.', '.$code.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
-        ++$this->checks;
+        $this->recordCheck();
         return true;
     }
 
@@ -105,7 +105,6 @@ trait UnitControl
     private function branch(T\If_ $stmt): void
     {
         $saved = $this->variables;
-        $checks = $this->checks;
         foreach ([$stmt,...$stmt->elseifs] as $i=>$branch) {
             $cond = $this->block($branch->cond);
             $this->lines[] = ($i ? 'else ' : '').'if ('.$cond.').truthy() {';
@@ -119,9 +118,8 @@ trait UnitControl
             $this->lines[] = '}';
             $this->variables = $saved;
         }
-        // Do not guess which value survives a branch or count conditional checks as unconditional.
+        // Do not guess which value survives a branch.
         $this->forgetWrites($stmt);
-        must($this->checks===$checks,$stmt,'conditional assertions');
     }
 
     private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
@@ -151,13 +149,21 @@ trait UnitControl
     private function forgetWrites($stmt): void
     {
         $finder = new PhpParser\NodeFinder;
-        foreach ($finder->find([$stmt],static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof T\Unset_) as $write) {
+        $nodes = is_array($stmt) ? $stmt : [$stmt];
+        foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof T\Unset_) as $write) {
             $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
             foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
                 if (is_string($var->name)) unset($this->variables[$var->name]);
             }
         }
-        foreach ($finder->findInstanceOf([$stmt],T\Foreach_::class) as $loop) {
+        foreach ($finder->findInstanceOf($nodes,E\FuncCall::class) as $call) {
+            if (called($call,['parse_str']) && ($call->args[1]->value ?? null) instanceof E\Variable &&
+                is_string($call->args[1]->value->name)) unset($this->variables[$call->args[1]->value->name]);
+        }
+        foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
+            if ($catch->var) unset($this->variables[$catch->var->name]);
+        }
+        foreach ($finder->findInstanceOf($nodes,T\Foreach_::class) as $loop) {
             $targets = array_filter([$loop->keyVar,$loop->valueVar]);
             foreach ($finder->findInstanceOf($targets,E\Variable::class) as $target) {
                 if (is_string($target->name)) unset($this->variables[$target->name]);
@@ -183,6 +189,72 @@ trait UnitControl
         }
     }
 
+    private function countedLoop(T\For_ $loop): void
+    {
+        must(count($loop->init)===1 && count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
+        [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
+        must($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
+            $init->expr instanceof PhpParser\Node\Scalar\Int_ &&
+            ($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) &&
+            $cond->left instanceof E\Variable && $cond->left->name===$init->var->name &&
+            $cond->right instanceof PhpParser\Node\Scalar\Int_ &&
+            ($step instanceof E\PostInc || $step instanceof E\PreInc) &&
+            $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
+        $this->forgetWrites($loop);
+        $saved = $this->variables;
+        $id = count($this->lines);
+        $range = $cond instanceof E\BinaryOp\Smaller ? '..' : '..=';
+        $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$cond->right->value.'i64 {';
+        $this->lines[] = "let _counter_$id = Int(_index_$id);";
+        $this->variables[$init->var->name] = "_counter_$id";
+        foreach ($loop->stmts as $inner) $this->statement($inner);
+        must(($this->variables[$init->var->name] ?? null)==="_counter_$id",$loop,'modified loop counter');
+        $this->lines[] = '}';
+        $this->variables = $saved;
+    }
+
+    private function tryFinally(T\TryCatch $stmt): void
+    {
+        $id = count($this->lines);
+        $saved = $this->variables;
+        if ($stmt->finally) {
+            $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
+        }
+        if ($stmt->catches) $this->lines[] = "let _attempt_$id = (|| -> Result<()> {";
+        foreach ($stmt->stmts as $inner) $this->statement($inner);
+        $this->variables = $saved;
+        $this->forgetWrites($stmt->stmts);
+        if ($stmt->catches) {
+            $this->lines[] = "Ok(()) })();";
+            $this->lines[] = "if let Err(error) = _attempt_$id {";
+            $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
+            $outer = $this->variables;
+            foreach ($stmt->catches as $i=>$catch) {
+                $tests = [];
+                foreach ($catch->types as $type) {
+                    $class = quoteRs(ltrim($this->name($type),'\\'));
+                    $tests[] = 'error.classes.check("toContain",&text('.$class.'))?';
+                }
+                $this->lines[] = ($i?'else ':'').'if '.implode(' || ',$tests).' {';
+                if ($catch->var) {
+                    $local = '_caught_'.count($this->lines);
+                    $this->lines[] = "let $local = error.exception.clone();";
+                    $this->variables[$catch->var->name] = $local;
+                }
+                foreach ($catch->stmts as $inner) $this->statement($inner);
+                $this->lines[] = '}';
+                $this->variables = $outer;
+            }
+            $this->lines[] = 'else { return Err(error); } }';
+            $this->forgetWrites($stmt->catches);
+        }
+        if ($stmt->finally) {
+            $this->lines[] = 'Ok(()) }));';
+            foreach ($stmt->finally->stmts as $inner) $this->statement($inner);
+            $this->lines[] = "match _outcome_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }";
+        }
+    }
+
     private function eachArray(T\Foreach_ $loop): void
     {
         must(!$loop->byRef,$loop,'reference iteration');
@@ -190,7 +262,6 @@ trait UnitControl
         // Reject reads of values that may carry over from earlier iterations.
         $this->forgetWrites($loop);
         $saved = $this->variables;
-        $checks = $this->checks;
         $id = count($this->lines);
         foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
             if (!$target || ($role==='value' && $target instanceof E\List_)) continue;
@@ -203,7 +274,6 @@ trait UnitControl
         foreach ($loop->stmts as $inner) $this->statement($inner);
         $this->lines[] = '}';
         $this->variables = $saved;
-        must($checks===$this->checks,$loop,'variable assertion count');
     }
 
     private function callback(E\ArrowFunction|E\Closure $callback): string
@@ -228,6 +298,7 @@ trait UnitControl
             $this->lines[] = "let $local = $id.clone();";
             $this->variables[$var] = $local;
         }
+        $this->lines[] = 'let _checks = _checks.clone();';
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
         foreach ($callback->params as $i=>$param) {
@@ -235,8 +306,12 @@ trait UnitControl
             $default = '';
             if ($param->default) {
                 $node = $param->default;
-                must($this->literalValue($node),$node,'dynamic callback default');
-                $default = ' = '.(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node);
+                if ($node instanceof E\ClassConstFetch && $node->class instanceof PhpParser\Node\Name && $node->name instanceof Identifier) {
+                    $default = ' = '.$this->name($node->class).'::'.$node->name;
+                } else {
+                    must($this->literalValue($node),$node,'dynamic callback default');
+                    $default = ' = '.(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node);
+                }
             }
             $arg = '$'.$param->var->name;
             must($arg !== '$args',$param,'reserved callback parameter');
@@ -247,7 +322,6 @@ trait UnitControl
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;
         }
-        $checks = $this->checks;
         if ($callback instanceof E\Closure) {
             $stmts = $callback->stmts;
             $last = end($stmts);
@@ -260,7 +334,6 @@ trait UnitControl
         if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='void') {
             must(!$expr,$callback,'void callback with value');
         } else $value = $this->checkedType($callback->returnType,$value);
-        must($checks===$this->checks,$callback,'callback assertions');
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         // A PHP signature preserves named arguments and fills omitted defaults.

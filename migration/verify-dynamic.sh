@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export UNIT_BOOTSTRAP="$dest/context.php" UNIT_REPORT_CHECKS=1
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+final class Batch {
+    public static function apply(array $items, callable $check): void {
+        foreach ($items as $item) $check($item);
+    }
+}
+PHP
+cat > "$dest/case.php" <<'PHP'
+<?php
+use App\Batch;
+beforeEach(function () { expect(true)->toBeTrue(); });
+test('branches',function () {
+    foreach ([1,2,3] as $n) {
+        if ($n === 1) { expect($n)->toBe(1); }
+        else { expect($n)->toBeGreaterThan(1); }
+    }
+});
+test('callback',function () {
+    Batch::apply([5,6],function (int $n): void { expect($n)->toBeLessThan(7); });
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite case
+"$dest/case/run" --nocapture > "$dest/log" 2>&1
+grep -q 'case_0: 4 checks' "$dest/log"
+grep -q 'case_1: 3 checks' "$dest/log"
+sed -e 's/\[1,2,3\]/[]/' -e 's/\[5,6\]/[5,7]/' "$dest/case.php" > "$dest/bad.php"
+compile_suite bad
+if "$dest/bad/run" > "$dest/bad.log" 2>&1; then exit 1; fi
+grep -q 'test body executed no checks' "$dest/bad.log"
+grep -q 'toBeLessThan at PHP line' "$dest/bad.log"
+grep -q '0 passed; 2 failed' "$dest/bad.log"
+export CLEANUP_LOG="$dest/cleanup"
+cat >> "$dest/context.php" <<'PHP'
+enum Kind { case Example; }
+return new class {
+    public function setup(): void {}
+    public function cleanup(): void { file_put_contents(getenv('CLEANUP_LOG'),"done\n",FILE_APPEND); }
+};
+PHP
+cat > "$dest/loops.php" <<'PHP'
+<?php
+use App\Kind as Label;
+beforeEach(fn() => $this->setup());
+$read = fn(Label $kind = Label::Example) => $kind->name;
+test('range and cleanup',function () use ($read) {
+    try {
+        expect($read())->toBe('Example');
+        for ($i=0; $i<=2; ++$i) {
+            expect(['a','b','c'])->toContain('a','c');
+            expect($i)->toBeLessThan(3, "iteration $i");
+        }
+    } finally {
+        $this->cleanup();
+    }
+})->group('unit');
+PHP
+compile_suite loops
+"$dest/loops/run" --nocapture > "$dest/log" 2>&1
+grep -q 'case_0: 10 checks' "$dest/log"
+sed 's/LessThan(3/LessThan(2/' "$dest/loops.php" > "$dest/wrong.php"
+compile_suite wrong
+if "$dest/wrong/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'iteration 2' "$dest/log"
+test "$(grep -c '^done$' "$CLEANUP_LOG")" = 2

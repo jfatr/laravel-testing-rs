@@ -18,6 +18,22 @@ cat > "$dest/case.php" <<'PHP'
 <?php
 declare(strict_types=1);
 use App\Calculator;
+test('catch and rethrow boundaries', function () {
+    try {
+        Calculator::reject();
+    } catch (InvalidArgumentException $exception) {
+        expect(false)->toBeTrue();
+    } catch (DomainException|RuntimeException $exception) {
+        expect($exception->getMessage())->toContain('value');
+    } finally {
+        expect(Calculator::twice(1))->toBe(2);
+    }
+    $n = 2;
+    expect(function () use ($n) {
+        Calculator::twice($n);
+        Calculator::reject();
+    })->toThrow(DomainException::class);
+});
 test('uses defaults', function () {
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
     expect($mapped)->toBe(['left'=>2,'right'=>3]);

@@ -16,6 +16,16 @@ executing the files. It recognizes simple function_exists guards. It does
 not install Pest.php hooks, configure tenants or resolve runtime datasets.
 It records the source and helper hashes in the manifest.
 
+The manifest's checks field counts generated assertion sites. Branches,
+loops and callbacks can execute each site zero or more times. To print
+the actual counts per case, including hooks, run the binary with
+
+    UNIT_REPORT_CHECKS=1 UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run --nocapture
+
+The counter is printed on stderr when a case reaches the reporting step.
+A test body that executes no checks fails even if a setup hook passed.
+Mockery expectations are reported separately.
+
 ## Application setup
 
 Keep the binary beside adapter.php, bindings.php and strict.php. The last
@@ -74,8 +84,9 @@ the value, the key or both. Dotted key checks look for the literal key
 first, then traverse nested arrays, including integer offsets. The
 right-hand array is evaluated once. A missing key fails the generated
 test. By-value foreach loops over arrays support setup calls and local
-temporaries. Iteration by reference, loop-carried local state and
-variable assertion counts require review.
+temporaries. Simple increasing for loops support literal integer bounds.
+Iteration by reference and loop-carried writes to other local variables
+require review.
 
 Named helpers declared inside describe groups are indexed with the other
 file functions. PHP validates supported union and intersection types in
@@ -84,12 +95,13 @@ offsets when the receiver is null. PHP diagnostics use stderr so a
 notice cannot be mistaken for an adapter response.
 
 The compiler supports lazy boolean expressions, ternaries, match with
-a default arm, and if branches without conditional assertions. Values
+a default arm, and if branches with conditional assertions. Values
 assigned inside branches cannot be read after the branch. Array spreads
 and callbacks with by-value captures are supported. PHP binds named
-arguments and literal defaults, then calls the Rust callback body.
-Callbacks can call services recursively within the same case. Reference
-captures, variadic parameters and assertions inside callbacks are rejected.
+arguments and supported defaults including class constants, then calls
+the Rust callback body. Callbacks can check results and call services
+recursively within the same case. Reference captures and variadic
+parameters require review.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
@@ -127,8 +139,10 @@ for the same comparison (equality or strict ordering). None of these
 requires a Pest runner.
 
 The adapter reads status and JSON from Laravel test responses. It reports
-service exceptions to Rust for supported toThrow checks. A failed assertion
-still triggers the generated cleanup block. A process crash or transport
+service exceptions to Rust for supported toThrow checks and catch clauses.
+Catch clauses match PHP classes and interfaces and can use the exception
+object. Unmatched exceptions propagate. A failed assertion still triggers
+the generated finally and cleanup blocks. A process crash or transport
 failure can prevent cleanup.
 
 ## Verification
@@ -136,6 +150,7 @@ failure can prevent cleanup.
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
+    bash migration/verify-dynamic.sh
     bash migration/verify-datasets.sh
     bash migration/verify-responses.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-comparisons.sh /absolute/path/to/vendor/autoload.php

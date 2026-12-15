@@ -30,6 +30,12 @@ function databaseHas($table, array $data, ?string $connection): bool
     return databaseQuery($table,$connection)->where($data)->exists();
 }
 
+function queryParams(string $query): array
+{
+    parse_str($query,$params);
+    return $params;
+}
+
 function offsetValue(\ArrayAccess $object, mixed $key): mixed
 {
     return $object[$key];
@@ -162,8 +168,8 @@ function dispatch(string $line): void
     try {
         $result = invokeService((int)$words[0],$args);
     } catch (\Exception $e) {
-        if ($e->getFile() === __FILE__) throw $e;
-        echo "! ", encode([$e::class,...array_values(class_parents($e))]),encode($e->getMessage()),"\n";
+        if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
+        echo "! ", encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]),encode($e->getMessage()),encode($e),"\n";
         return;
     }
     echo encode($result),"\n";

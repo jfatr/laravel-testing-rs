@@ -11,6 +11,10 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
         foreach ($tree as $statement) {
             if ($statement instanceof T\Expression && called($statement->expr,['beforeEach','afterEach'])) {
                 [$hook] = argsOf($statement->expr,1);
+                if ($hook instanceof E\ArrowFunction && !$hook->params && !$hook->byRef &&
+                    !$hook->attrGroups && !$hook->returnType) {
+                    $hook = new E\Closure(['stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
+                }
                 must($hook instanceof E\Closure && !$hook->params && !$hook->uses && !$hook->byRef
                     && !$hook->attrGroups && pestVoid($hook),$hook,'complex lifecycle hook');
                 if (called($statement->expr,['beforeEach'])) $hooks[] = $hook->stmts;
@@ -42,6 +46,15 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
                 && !$closure->byRef && !$closure->attrGroups && pestVoid($closure),
                 $expr, 'unsupported describe closure');
             array_push($result, ...pestDeclarations($closure->stmts, [...$parents, lit($title)], $capture, $hooks, $cleanup));
+            continue;
+        }
+        if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable &&
+            is_string($expr->var->name) && ($expr->expr instanceof E\ArrowFunction ||
+                ($expr->expr instanceof E\Closure && !$expr->expr->uses) ||
+                $expr->expr instanceof PhpParser\Node\Scalar\String_ ||
+                $expr->expr instanceof PhpParser\Node\Scalar\Int_ ||
+                $expr->expr instanceof PhpParser\Node\Scalar\Float_)) {
+            $locals[$expr->var->name] = $statement;
             continue;
         }
         if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable

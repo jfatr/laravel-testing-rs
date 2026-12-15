@@ -21,6 +21,10 @@ test('enum data',function (Status $state,string $name) {
     expect(ALLOWED)->toEqualCanonicalizing([Status::Closed,Status::Ready]);
 })->with(['first'=>[Status::Ready,Status::Ready->value],'second'=>[Status::Closed,'closed']]);
 test('loose comparison',function () {
+    parse_str('a=b&n=2',$query);
+    $this->assertSame('b',$query['a']);
+    $this->assertStringContainsString('2',$query['n']);
+    expect(compact('query'))->toMatchArray(['query'=>['a'=>'b','n'=>2]]);
     expect(['x'=>1])->toEqual(['x'=>'1'])->not->toEqual(['x'=>2]);
     expect([1,1,2])->not->toEqualCanonicalizing([2,2,1]);
 });
