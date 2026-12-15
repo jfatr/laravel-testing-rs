@@ -320,12 +320,20 @@ final class UnitCompiler
 
     private function statement($stmt): void
     {
+        if ($stmt instanceof T\Foreach_) {
+            $this->eachArray($stmt);
+            return;
+        }
         if ($stmt instanceof T\If_) {
             $this->branch($stmt);
             return;
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
+        if ($x instanceof E\Assign && $x->var instanceof E\List_) {
+            $this->unpackList($x->var,$this->value($x->expr));
+            return;
+        }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {
             if ($x->expr instanceof E\MethodCall && $x->expr->name instanceof Identifier &&
                 str_starts_with((string)$x->expr->name,'assert')) {

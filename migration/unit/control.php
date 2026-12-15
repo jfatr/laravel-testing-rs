@@ -56,13 +56,63 @@ trait UnitControl
             $this->variables = $saved;
         }
         // Do not guess which value survives a branch or count conditional checks as unconditional.
+        $this->forgetWrites($stmt);
+        must($this->checks===$checks,$stmt,'conditional assertions');
+    }
+
+    private function forgetWrites($stmt): void
+    {
         $finder = new PhpParser\NodeFinder;
         foreach ($finder->findInstanceOf([$stmt],E\Assign::class) as $assign) {
             $target = $assign->var;
             if ($target instanceof E\ArrayDimFetch) $target = $target->var;
-            if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
+            foreach ($finder->findInstanceOf([$target],E\Variable::class) as $var) {
+                if (is_string($var->name)) unset($this->variables[$var->name]);
+            }
         }
-        must($this->checks===$checks,$stmt,'conditional assertions');
+        foreach ($finder->findInstanceOf([$stmt],T\Foreach_::class) as $loop) {
+            foreach ([$loop->keyVar,$loop->valueVar] as $target) {
+                if ($target instanceof E\Variable && is_string($target->name)) unset($this->variables[$target->name]);
+            }
+        }
+    }
+
+    private function unpackList(E\List_ $list, string $value): void
+    {
+        $source = '_list_'.count($this->lines);
+        $this->lines[] = "let $source = $value;";
+        foreach ($list->items as $index=>$item) {
+            if (!$item) continue;
+            $var = $item->value;
+            must(!$item->byRef && !$item->unpack && $var instanceof E\Variable && is_string($var->name),$item,'list target');
+            must(!$item->key || $this->simpleKey($item->key),$item,'list index');
+            $key = $item->key ? $this->key($item->key) : "Int($index)";
+            $local = '_item_'.count($this->lines);
+            $this->lines[] = "let $local = $source.get(&$key)?;";
+            $this->variables[$var->name] = $local;
+        }
+    }
+
+    private function eachArray(T\Foreach_ $loop): void
+    {
+        must(!$loop->byRef,$loop,'reference iteration');
+        $value = $this->value($loop->expr);
+        // Reject reads of values that may carry over from earlier iterations.
+        $this->forgetWrites($loop);
+        $saved = $this->variables;
+        $checks = $this->checks;
+        $id = count($this->lines);
+        foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
+            if (!$target) continue;
+            must($target instanceof E\Variable && is_string($target->name),$loop,'loop variable');
+            $this->variables[$target->name] = '_'.$role.'_'.$id;
+        }
+        $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
+        $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
+        foreach ($loop->stmts as $inner) $this->statement($inner);
+        $this->lines[] = '}';
+        $this->variables = $saved;
+        must($checks===$this->checks,$loop,'variable assertion count');
     }
 
     private function callback(E\ArrowFunction|E\Closure $callback): string

@@ -7,6 +7,8 @@ cat > "$dest/service.php" <<'PHP'
 <?php
 namespace App;
 final class Processor {
+    public array $seen = [];
+    public function remember(string $key, int $n): void { $this->seen[$key] = $n; }
     public static function apply(array $values, callable $fn): array { return array_map($fn,$values); }
     public static function twice(int $n): int { return 2*$n; }
     public static function fail(): int { throw new \LogicException('unexpected branch'); }
@@ -43,6 +45,16 @@ test('named callback arguments and spread', function () {
     $make = fn(string $name = 'guest', array $attributes = []) => ['name'=>$name,...$attributes];
     expect($make(attributes: ['id'=>7]))->toBe(['name'=>'guest','id'=>7]);
 });
+test('destructuring and keyed iteration', function () {
+    $out = new Processor();
+    [$a,,$b] = [2,3,4];
+    ['n'=>$c] = ['n'=>7];
+    foreach (['x'=>$a,'y'=>$b,'z'=>$c] as $key=>$value) {
+        $double = Processor::twice($value);
+        $out->remember($key,$double);
+    }
+    expect($out->seen)->toBe(['x'=>4,'y'=>8,'z'=>14]);
+});
 test('branches are lazy', function () {
     $key = 'two';
     $n = match ($key) {
@@ -60,6 +72,16 @@ rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
 cat > "$dest/conditional.php" <<'PHP'
 <?php
+test('loop carried state needs review', function () {
+    $sum = 0;
+    foreach ([1,2] as $value) { $sum = $sum + $value; }
+    expect($sum)->toBe(0);
+});
+test('conditional list assignment needs review', function () {
+    $initial = 1;
+    if (true) { [$initial] = [2]; }
+    expect($initial)->toBe(1);
+});
 test('mutation in a branch needs review', function () {
     $values = ['before'];
     if (true) { $values[0] = 'after'; }

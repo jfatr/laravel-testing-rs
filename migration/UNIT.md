@@ -46,6 +46,11 @@ Literal file constants can contain nested arrays. PHP normalizes dynamic
 array keys and handles spread, overwrite and append operations. Writes
 require an existing local array and support one level of indexing.
 The compiler rejects later reads of arrays modified conditionally.
+Flat list assignments accept skipped positions and literal keys. The
+right-hand array is evaluated once. A missing key fails the generated
+test. By-value foreach loops over arrays support setup calls and local
+temporaries. Iteration by reference, loop-carried local state and
+variable assertion counts require review.
 
 The compiler supports lazy boolean expressions, ternaries, match with
 a default arm, and if branches without conditional assertions. Values
