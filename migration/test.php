@@ -104,6 +104,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
         ['verify-parity.sh'],
         ['verify-comparisons.sh',$phpunit],
         ['verify-fakes.sh',$laravel,$phpunit],
+        ['verify-octane.sh',$laravel],
     ] as $suite) {
         echo "Running $suite[0]\n";
         $proc = proc_open(['bash',...$suite],[], $pipes,__DIR__);

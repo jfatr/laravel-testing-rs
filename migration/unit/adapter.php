@@ -8,6 +8,8 @@ final class Registry
 {
     public static array $objects = [];
     public static mixed $context;
+    public static mixed $input = STDIN;
+    public static mixed $output = STDOUT;
 }
 
 function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?string $connection): \Illuminate\Database\Query\Builder
@@ -258,14 +260,23 @@ function iteration(\Traversable $source): \Closure
     };
 }
 
+function reply(string $data): void
+{
+    $data .= "\n";
+    for ($i = 0; $i < strlen($data); $i += $written) {
+        $written = fwrite(Registry::$output,substr($data,$i));
+        if (!$written) throw new \Error('Rust client disconnected');
+    }
+}
+
 // Service callbacks may themselves call another service before returning.
 function callback(int $id): \Closure
 {
     return static function (...$arguments) use ($id) {
-        echo "? $id ";
-        foreach ($arguments as $argument) echo encode($argument);
-        echo "\n";
-        while (($line = fgets(STDIN)) !== false) {
+        $request = "? $id ";
+        foreach ($arguments as $argument) $request .= encode($argument);
+        reply($request);
+        while (($line = fgets(Registry::$input)) !== false) {
             if (str_starts_with($line,'= ')) {
                 $words = explode(' ',trim($line));
                 $i = 1;
@@ -287,14 +298,23 @@ function dispatch(string $line): void
         $result = invokeService((int)$words[0],$args);
     } catch (\Exception $e) {
         if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
-        echo "! ", encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]),encode($e->getMessage()),encode($e),"\n";
+        reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }
-    echo encode($result),"\n";
+    reply(encode($result));
 }
 
-Registry::$context = require $argv[1];
-while (($line = fgets(STDIN)) !== false) dispatch($line);
+if (isset($octaneStream)) {
+    [Registry::$input, Registry::$output] = $octaneStream;
+    Registry::$context = $octaneContext;
+} else {
+    Registry::$context = require $argv[1];
+}
+while (($line = fgets(Registry::$input)) !== false) {
+    if (isset($octaneStream) && $line === "finish\n") break;
+    dispatch($line);
+}
+if (isset($octaneStream) && $line === false) throw new \Error('Incomplete Octane task');
 
 // A missing expected call is reported only when the mock container closes.
 // Application::finish waits for this exit status before accepting the case.

@@ -39,7 +39,7 @@ Mockery expectations are reported separately.
 
 Keep the binary beside adapter.php, bindings.php and strict.php. The last
 two preserve each source's parameter coercion rules. Standalone cases need
-no PHP at runtime. Otherwise one PHP process serves one case. A bootstrap
+no PHP at runtime. By default each service case starts PHP from scratch. A bootstrap
 can load an autoloader or return a prepared test object for cases marked
 context. For uses declarations it must provide the requested class or trait.
 Only public members are accessible. PHP retains object handles for the life
@@ -51,6 +51,37 @@ Process isolation alone does not roll back database writes. Supply equivalent
 setup and teardown for framework and tenant resources. Protected test
 methods, application-specific helpers, implicit setup, custom assertions,
 reference parameters and object destruction timing require review.
+
+## Reuse a booted Laravel Octane application
+
+Regenerate and recompile the service suites before using this opt-in runner.
+Use a trusted, disposable Laravel installation with laravel/octane, a
+single-threaded Unix PHP CLI with pcntl and posix, and Rust 1.89 or newer.
+
+    export UNIT_LARAVEL_ROOT=/absolute/path/to/isolated-test-app
+    php migration/octane.php migration/unit/octane-bootstrap.php 6 generated/run another/run
+
+The launcher boots one Laravel application per worker and runs the binaries
+in order, in parallel within each binary. It calls Octane Worker::handleTask
+over private named pipes. This uses Octane's task lifecycle independently of
+the HTTP browser runner and needs no running FrankenPHP server. Directly
+running a binary with UNIT_BOOTSTRAP retains the original CLI path.
+
+For tests using $this, set UNIT_OCTANE_CONTEXT to the absolute path of a
+PHP file returning a closure. The closure receives the sandbox application
+and returns a fresh test object per task. A custom launcher bootstrap can
+instead return [booted Worker, context closure or null]. Send diagnostics
+to stderr. Boot the worker in the testing environment only.
+
+Each task forks from its worker after boot. This isolates PHP statics,
+callbacks, generated bindings and Mockery expectations across tests. The
+runner waits for task completion and successful child shutdown. Avoid opening
+database connections, network clients or other fork-sensitive resources
+during boot. Open them inside the task and provide per-case database and
+filesystem isolation. Use the original CLI path if boot cannot be forked
+safely. Run the lifecycle regression with
+
+    bash migration/verify-octane.sh /absolute/path/to/vendor/autoload.php
 
 ## Translation scope
 
