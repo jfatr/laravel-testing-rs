@@ -1,0 +1,147 @@
+<?php
+declare(strict_types=1);
+// Only parse source. Never load a tested file or execute its closures.
+use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
+require __DIR__.'/../tenancy/vendor/autoload.php';
+$parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
+$pp=new PhpParser\PrettyPrinter\Standard;
+[$before,$after,$repeat,$checker]=file(__DIR__.'/known.txt',FILE_IGNORE_NEW_LINES);
+function fingerprint($e){global $pp;return hash('sha256',$pp->prettyPrintExpr($e));}
+function must($condition,$node,$message){
+    if (!$condition) throw new DomainException("line ".$node->getStartLine()." ".$message);
+}
+function called($e,$names){
+    return $e instanceof E\FuncCall && $e->name instanceof Name && $e->name->isUnqualified() && in_array((string)$e->name,$names,true);
+}
+function argsOf($expr,$n){
+    must(count($expr->args)===$n,$expr,"argument count");
+    $args=[];
+    foreach($expr->args as $arg){
+        must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->unpack && !$arg->byRef,$arg,"argument modifier");
+        $args[]=$arg->value;
+    }
+    return $args;
+}
+function lit($s){
+    must($s instanceof S\String_ && !preg_match('/[\\x00-\\x1f]/',$s->value) && preg_match('//u',$s->value),$s,"expected literal");
+    return $s->value;
+}
+function quoteRs($s){
+    return json_encode($s,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_LINE_TERMINATORS);
+}
+function baseUrl($s){
+    return $s instanceof E\PropertyFetch && $s->var instanceof E\Variable && $s->var->name==='this' && $s->name instanceof Identifier && (string)$s->name==='base';
+}
+function pathOf($s,$hook){
+    if ($hook && baseUrl($s)) return '/';
+    if ($hook && $s instanceof E\BinaryOp\Concat && baseUrl($s->left)) $s=$s->right;
+    $path=lit($s);
+    must(str_starts_with($path,'/') && !str_starts_with($path,'//') && !str_contains($path,chr(92)),$s,"relative path required");
+    return $path;
+}
+function scenario($node,$hook){
+    global $repeat,$checker;
+    if ($node instanceof E\MethodCall && $node->name instanceof Identifier && (string)$node->name==='repeat'){
+        [$times]=argsOf($node,1);
+        must(($times instanceof S\Int_ && $times->value===1) || ($hook && fingerprint($times)===$repeat && (getenv('BENCH_COPIES')?:'1')==='1'),$node,"dataset or repetition");
+        $node=$node->var;
+    }
+    must(called($node,['test','it']),$node,"unsupported call, group or modifier");
+    [$label,$closure]=argsOf($node,2);
+    $name=lit($label);
+    must($closure instanceof E\Closure && !$closure->params && !$closure->uses && !$closure->byRef && !$closure->returnType && !$closure->attrGroups,$node,"nontrivial closure");
+    $out=[];$page=null;$checks=0;$canCheck=false;
+    foreach($closure->stmts as $stmt){
+        must($stmt instanceof T\Expression,$stmt,"unsupported statement");
+        $x=$stmt->expr;
+        if ($hook && $x instanceof E\Assign && fingerprint($x)===$checker){
+            $canCheck=true;continue;
+        }
+        if ($canCheck && $x instanceof E\FuncCall && $x->name instanceof E\Variable && $x->name->name==='check'){
+            [$num]=argsOf($x,1);
+            must($num instanceof S\Int_ && $num->value>=0,$x,"expected literal count");
+            $n=$num->value;
+            $out[]='app.assert_sent::<Message>("Receipt", '.$n.');';
+            $out[]='app.assert_queued::<Message>("Receipt", '.$n.');';
+            $out[]='app.assert_pushed::<GeneratePdf>("GeneratePdf", '.$n.');';
+            $checks+=3;continue;
+        }
+        $dest=null;
+        if ($x instanceof E\Assign){
+            must($x->var instanceof E\Variable && is_string($x->var->name) && !in_array($x->var->name,['check','this'],true),$x,"unsupported assignment");
+            $dest=$x->var->name;$x=$x->expr;
+        }
+        $chain=[];
+        while($x instanceof E\MethodCall){
+            must($x->name instanceof Identifier,$x,"dynamic method");
+            array_unshift($chain,$x);$x=$x->var;
+        }
+        if(called($x,['visit'])){
+            [$url]=argsOf($x,1);
+            $out[]='let page = app.visit('.quoteRs(pathOf($url,$hook)).').await;';
+            $page=$dest;
+        }elseif(called($x,['expect'])){
+            [$text]=argsOf($x,1);
+            must(!$dest && $page!==null && $text instanceof E\MethodCall && $text->var instanceof E\Variable && $text->var->name===$page && $text->name instanceof Identifier && (string)$text->name==='text' && count($chain)===1 && (string)$chain[0]->name==='toBe',$x,"unsupported expectation");
+            [$selector]=argsOf($text,1);[$want]=argsOf($chain[0],1);
+            $out[]='assert_eq!(page.text('.quoteRs(lit($selector)).').await, '.quoteRs(lit($want)).');';
+            $checks++;continue;
+        }else{
+            must(!$dest && $page!==null && $x instanceof E\Variable && $x->name===$page && $chain,$x,"unsupported expression");
+        }
+        foreach($chain as $call){
+            $method=(string)$call->name;
+            $mapping=['press'=>'press','click'=>'click','fill'=>'fill','assertSee'=>'assert_see','assertDontSee'=>'assert_dont_see','assertPathIs'=>'assert_path','assertUrlIs'=>'url'];
+            must(isset($mapping[$method]),$call,"unsupported method ".$method);
+            $args=argsOf($call,$method==='fill'?2:1);
+            if(str_starts_with($method,'assert'))$checks++;
+            if($method==='assertUrlIs'){
+                $out[]='assert_eq!(page.url(), format!("{}{}",app.url(),'.quoteRs(pathOf($args[0],$hook)).'));';continue;
+            }
+            $values=array_map('lit',$args);
+            if($method==='click'){
+                must(preg_match('/^[a-zA-Z0-9 ]+$/D',$values[0]),$call,"ambiguous click selector");
+                $values[0]='text='.$values[0];
+            }
+            $out[]='page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';
+        }
+    }
+    must($checks>0,$node,"no translatable assertions");
+    return [$name,$out,$checks];
+}
+if ($argc!==3 || !is_file($argv[1]) || file_exists($argv[2]) || file_exists($argv[2].'.json')) {
+    fwrite(STDERR,"Usage: php migration/migrate.php source.php NEW_FILE.rs\n"); exit(1);
+}
+$source=file_get_contents($argv[1]);
+$rows=[];$cases=[];$hook=false;$block=false;
+try{
+    $ast=$parser->parse($source);
+    foreach($ast as $i=>$stmt){
+        if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
+        if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($ast[$i+1]) && $ast[$i+1] instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after){
+            $hook=true;$skip=$i+1;continue;
+        }
+        if($i===($skip??-1))continue;
+        $x=$stmt instanceof T\Expression?$stmt->expr:$stmt;
+        $base=$x;
+        while($base instanceof E\MethodCall)$base=$base->var;
+        if(!called($base,['it','test']))$block=true;
+        $cases[]=$x;
+    }
+    foreach($cases as $i=>$node){
+        try {
+            must(!$block,$node,"file contains unrecognized setup or top-level statements");
+            [$name,$body,$checks]=scenario($node,$hook);
+            $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
+            $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
+            $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
+        }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
+    }
+}catch(PhpParser\Error $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
+if(!$rows)$rows[]=['status'=>'review','reason'=>'no Pest tests'];
+$pending=count($rows)-count($code??[]);
+$report=['sha256'=>hash('sha256',$source),'known_lifecycle'=>$hook,'review'=>$pending,'cases'=>$rows];
+file_put_contents($argv[2].'.json',json_encode($report,JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n",LOCK_EX);
+if($code??[])file_put_contents($argv[2],"include!(\"support/application.rs\");\n".implode("\n",$code)."\n");
+echo json_encode($report)."\n";
+exit($pending?2:0);

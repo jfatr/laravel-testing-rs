@@ -1,0 +1,309 @@
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Instant};
+
+#[derive(Parser)]
+#[command(
+    name = "cargo laravel-test",
+    after_help = "Migration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
+)]
+struct Args {
+    #[arg(long)]
+    backend: Option<String>,
+    #[arg(long,value_parser=["cli","octane"],default_value="cli")]
+    server: String,
+    #[arg(long,value_parser=["sqlite","pgsql","mysql"],default_value="sqlite")]
+    database: String,
+    #[arg(long, default_value = "tenancy")]
+    octane_path: PathBuf,
+    #[arg(long)]
+    redis: bool,
+    #[arg(long, default_value_t = 500)]
+    max_requests: usize,
+    #[arg(long)]
+    suite: Option<String>,
+    #[arg(long,value_parser=["pool","isolated"])]
+    php_mode: Option<String>,
+    #[arg(long)]
+    filter: Option<String>,
+    #[arg(long)]
+    parallel: bool,
+    #[arg(long)]
+    workers: Option<usize>,
+    #[arg(long)]
+    tia: bool,
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
+    #[arg(long)]
+    report: Option<PathBuf>,
+    #[arg(long, conflicts_with = "tia")]
+    pest: Option<PathBuf>,
+}
+fn main() -> Result<()> {
+    let mut args = env::args_os().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|s| s == "laravel-test") {
+        args.remove(1);
+    }
+    if let Some(op @ ("migrate" | "compare" | "batch")) = args.get(1).and_then(|s| s.to_str()) {
+        let status = Command::new("php")
+            .arg(format!("migration/{op}.php"))
+            .args(&args[2..])
+            .status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    let a = Args::parse_from(args);
+    let config = laravel_testing::config();
+    let mut cfg = config.testing;
+    if let Some(s) = a.suite {
+        cfg.suite = s;
+    }
+    let octane = a.server == "octane";
+    ensure!(
+        !octane || (a.php_mode.is_none() && a.max_requests > 0),
+        "Octane manages its own pool and requires positive max-requests"
+    );
+    ensure!(
+        octane || (!a.redis && a.database == "sqlite"),
+        "database and Redis require Octane"
+    );
+    let pooled = a
+        .php_mode
+        .as_deref()
+        .map_or(config.php.pool, |v| v == "pool");
+    let backend = a.backend.unwrap_or(cfg.backend);
+    ensure!(
+        matches!(backend.as_str(), "php" | "rust" | "both"),
+        "invalid backend"
+    );
+    let threads = a.workers.unwrap_or(if cfg.parallel || a.parallel {
+        cfg.workers
+    } else {
+        1
+    });
+    ensure!(
+        threads > 0 && a.repeat > 0,
+        "workers and repeat must be positive"
+    );
+    let tia = a.tia || cfg.tia;
+    ensure!(
+        a.pest.is_none() || (!tia && backend == "php" && a.filter.is_none()),
+        "compare Pest only against the full PHP suite"
+    );
+    let lab = matches!(cfg.suite.as_str(), "contract" | "isolated" | "recovery");
+    ensure!(
+        !lab || octane || backend == "rust",
+        "use --server octane for the bundled integration suites"
+    );
+    let start = Instant::now();
+    let output = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+            "--test",
+            &cfg.suite,
+        ])
+        .args(if lab {
+            vec!["--features", "octane-lab"]
+        } else {
+            vec![]
+        })
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    ensure!(output.status.success(), "build failed");
+    let exe = String::from_utf8(output.stdout)?
+        .lines()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find_map(|r| {
+            if r["target"]["name"] == cfg.suite && r["target"]["kind"][0] == "test" {
+                r["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .context("missing suite binary")?;
+    let build = start.elapsed().as_secs_f64();
+    let listing = Command::new(&exe).arg("--list").output()?;
+    ensure!(listing.status.success(), "test listing failed");
+    let names = String::from_utf8(listing.stdout)?;
+    let mut selected = vec![];
+    let mut excluded = vec![];
+    for name in names.lines().filter_map(|s| s.strip_suffix(": test")) {
+        let (scenario, side) = name
+            .rsplit_once("::")
+            .context("expected scenario::backend")?;
+        ensure!(
+            matches!(side, "php" | "rust"),
+            "unknown test backend {side}"
+        );
+        if (backend == "both" || backend == side)
+            && a.filter.as_ref().is_none_or(|f| scenario.contains(f))
+        {
+            selected.push(name)
+        } else {
+            excluded.push(name)
+        }
+    }
+    ensure!(!selected.is_empty(), "no matching test for {backend}");
+    eprintln!(
+        "Build/check {build:.3}s, {} candidates, {threads} workers",
+        selected.len()
+    );
+    let pool_size = if octane || pooled {
+        threads.min(selected.iter().filter(|n| n.ends_with("::php")).count())
+    } else {
+        0
+    };
+    ensure!(
+        pool_size == 0 || env::var_os("PHP_BASE_URL").is_none(),
+        "PHP_BASE_URL cannot be used with a local pool"
+    );
+    let mut times = BTreeMap::<&str, Vec<f64>>::new();
+    let mut success = true;
+    let mut records = vec![];
+    for round in 0..a.repeat {
+        let mut order = vec!["rust-runner"];
+        if a.pest.is_some() {
+            order.push("pest");
+        }
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for runner in order {
+            let mut cmd = if runner == "pest" {
+                let mut c = Command::new("php");
+                c.current_dir(a.pest.as_ref().unwrap())
+                    .env("APP_ENV", "testing")
+                    .args([
+                        "vendor/bin/pest",
+                        "--colors=never",
+                        "--fail-on-empty-test-suite",
+                    ]);
+                if threads > 1 {
+                    c.arg("--parallel").arg(format!("--processes={threads}"));
+                }
+                c
+            } else {
+                let mut c = if tia {
+                    let mut c = Command::new("cargo");
+                    c.args([
+                        "laravel-tia",
+                        "run",
+                        "--runner",
+                        "cargo",
+                        "--cargo-arg",
+                        "--test",
+                        "--cargo-arg",
+                        &cfg.suite,
+                    ]);
+                    if lab {
+                        c.args(["--cargo-arg", "--features", "--cargo-arg", "octane-lab"]);
+                    }
+                    c.arg("--");
+                    for name in &excluded {
+                        c.arg("--skip").arg(name);
+                    }
+                    c
+                } else {
+                    let mut c = Command::new(&exe);
+                    c.arg("--exact").args(&selected);
+                    c
+                };
+                c.arg(format!("--test-threads={threads}"));
+                c
+            };
+            let t = Instant::now();
+            cmd.env_remove("LARAVEL_TEST_POOL_DIR");
+            cmd.env_remove("CHECK_REDIS");
+            if a.redis {
+                cmd.env("CHECK_REDIS", "1");
+            }
+            let mut pool = if runner == "rust-runner" && pool_size > 0 {
+                let pool = if octane {
+                    laravel_testing::pool::Pool::octane(
+                        &a.octane_path,
+                        pool_size,
+                        &a.database,
+                        a.redis,
+                        a.max_requests,
+                    )?
+                } else {
+                    laravel_testing::pool::Pool::start(&config.php, pool_size)?
+                };
+                pool.attach(&mut cmd);
+                Some(pool)
+            } else {
+                None
+            };
+            let startup = if pool.is_some() {
+                t.elapsed().as_secs_f64()
+            } else {
+                0.
+            };
+            let result = cmd.output()?;
+            if let Some(pool) = pool.as_mut() {
+                pool.check()?;
+            }
+            if let Some(pool) = pool {
+                pool.finish()?;
+            }
+            let elapsed = t.elapsed().as_secs_f64();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            print!("{stdout}");
+            eprint!("{}", String::from_utf8_lossy(&result.stderr));
+            let mut ok = result.status.success();
+            let passed: BTreeSet<_> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+                .collect();
+            let count = if runner == "pest" {
+                let total = stdout.lines().find_map(|line| {
+                    let mut fields = line.trim().strip_prefix("Tests:")?.split_whitespace();
+                    let n = fields.next()?.parse::<usize>().ok()?;
+                    (fields.next()? == "passed").then_some(n)
+                });
+                if total != Some(selected.len()) {
+                    eprintln!(
+                        "Pest reported {total:?} passed, expected {}",
+                        selected.len()
+                    );
+                    ok = false;
+                }
+                total
+            } else {
+                if !tia {
+                    ok &= selected.iter().all(|n| passed.contains(n));
+                }
+                Some(passed.len())
+            };
+            success &= ok;
+            if ok {
+                times.entry(runner).or_default().push(elapsed);
+            }
+            eprintln!("{} {runner} {elapsed:.3}s ok={ok}", round + 1);
+            records.push(
+                json!({"round":round+1,"runner":runner,"pool_start_s":startup,"seconds":elapsed,"passed":count,"ok":ok}),
+            );
+        }
+    }
+    let mut median = BTreeMap::new();
+    for (runner, v) in &mut times {
+        v.sort_by(f64::total_cmp);
+        let m = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.;
+        median.insert(runner, m);
+        eprintln!("{runner} median {m:.3}s");
+    }
+    if let Some(path) = a.report {
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(
+                &json!({"backend":backend,"server":a.server,"database":a.database,"redis":a.redis,"php_pool_size":pool_size,"workers":threads,"tia":tia,"candidates":selected,"build_s":build,"runs":records,"median_s":median,"success":success}),
+            )?,
+        )?;
+    }
+    ensure!(success, "failed or incomplete run");
+    Ok(())
+}

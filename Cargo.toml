@@ -1,0 +1,42 @@
+[package]
+name = "laravel-testing-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "laravel_testing"
+
+[[bin]]
+name = "cargo-laravel-test"
+path = "src/main.rs"
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel-browser-rs = { path = "../browser" }
+laravel-testing-macros = { path = "macros" }
+tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+clap = {version="4", features=["derive"]}
+anyhow = "1"
+axum = "0.8"
+reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
+rustls = {version="0.23", default-features=false,features=["ring","std"]}
+
+[features]
+octane-lab = []
+
+[[test]]
+name = "contract"
+required-features = ["octane-lab"]
+
+[[test]]
+name = "isolated"
+required-features = ["octane-lab"]
+
+[[test]]
+name = "recovery"
+required-features = ["octane-lab"]

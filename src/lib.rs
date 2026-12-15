@@ -1,0 +1,258 @@
+//! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
+mod effects;
+#[doc(hidden)]
+pub mod pool;
+use effects::Recorder;
+use laravel::{
+    Application,
+    mail::{self, MailFake, Mailable},
+    queue::{self, Job, QueueFake},
+};
+use laravel_browser::{Browse, Page, TestServer};
+pub use laravel_testing_macros::laravel_test;
+use serde::Deserialize;
+use std::sync::{Mutex, OnceLock};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::sync::OnceCell;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    time::timeout,
+};
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub testing: Settings,
+    pub php: Php,
+}
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub backend: String,
+    pub workers: usize,
+    pub parallel: bool,
+    pub suite: String,
+    pub tia: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            backend: "php".into(),
+            workers: 1,
+            parallel: false,
+            suite: "parity".into(),
+            tia: false,
+        }
+    }
+}
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Php {
+    pub path: PathBuf,
+    pub router: PathBuf,
+    pub pool: bool,
+}
+pub fn config() -> Config {
+    let path = std::env::var_os("LARAVEL_TEST_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "laravel-test.toml".into());
+    toml::from_str(&std::fs::read_to_string(path).expect("missing laravel-test.toml"))
+        .expect("invalid laravel-test.toml")
+}
+
+enum Effects {
+    Native(MailFake, QueueFake),
+    Php(Box<Mutex<Recorder>>),
+    External,
+}
+fn http_client() -> reqwest::Client {
+    // PHP-only tests can run before Laravel Rust initializes the process.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(
+            deprecated,
+            reason = "Match the ring provider enabled by the locked Laravel and Playwright crates"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+pub struct TestApp {
+    url: String,
+    case_id: Option<String>,
+    browser: OnceCell<Browse<()>>,
+    http: OnceLock<reqwest::Client>,
+    effects: Effects,
+}
+impl TestApp {
+    pub async fn visit(&self, path: &str) -> Page {
+        self.browser
+            .get_or_init(|| async {
+                match &self.case_id {
+                    Some(id) => Browse::connect_case(&self.url, id).await,
+                    None => Browse::connect(&self.url).await,
+                }
+            })
+            .await
+            .visit(path)
+            .await
+    }
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    /// Direct requests for API tests. This client has no shared browser cookies.
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        assert!(
+            path.starts_with('/') && !path.starts_with("//"),
+            "expected an application path"
+        );
+        let request = self
+            .http
+            .get_or_init(http_client)
+            .request(method, format!("{}{path}", self.url));
+        match &self.case_id {
+            Some(id) => request.header("x-laravel-test-case", id),
+            None => request,
+        }
+    }
+    pub fn browser_started(&self) -> bool {
+        self.browser.initialized()
+    }
+    fn count(&self, kind: &str, class: &str) -> usize {
+        let Effects::Php(recorder) = &self.effects else {
+            panic!("external URL has no recorder")
+        };
+        recorder.lock().unwrap().count(kind, class)
+    }
+    /// Only available when every recorded PHP response includes event counts.
+    pub fn assert_php_dispatched(&self, class: &str, n: usize) {
+        assert_eq!(self.count("dispatched", class), n, "dispatched {class}")
+    }
+    pub fn assert_sent<M: Mailable>(&self, class: &str, n: usize) {
+        let actual = match &self.effects {
+            Effects::Native(m, _) => m.sent::<M>().len(),
+            _ => self.count("sent", class),
+        };
+        assert_eq!(actual, n, "sent {class}")
+    }
+    pub fn assert_queued<M: Mailable>(&self, class: &str, n: usize) {
+        let actual = match &self.effects {
+            Effects::Native(m, _) => m.queued::<M>().len(),
+            _ => self.count("queued", class),
+        };
+        assert_eq!(actual, n, "queued {class}")
+    }
+    pub fn assert_pushed<J: Job>(&self, class: &str, n: usize) {
+        let actual = match &self.effects {
+            Effects::Native(_, q) => q.pushed::<J>().len(),
+            _ => self.count("pushed", class),
+        };
+        assert_eq!(actual, n, "pushed {class}")
+    }
+}
+async fn exercise(
+    url: &str,
+    case_id: Option<String>,
+    effects: Effects,
+    test: impl AsyncFn(TestApp),
+) {
+    let url = Browse::normalize_url(url);
+    test(TestApp {
+        case_id,
+        url,
+        browser: OnceCell::new(),
+        http: OnceLock::new(),
+        effects,
+    })
+    .await
+}
+fn startup_port(line: &str) -> Option<u16> {
+    line.split_once("(http://127.0.0.1:")?
+        .1
+        .split_once(')')?
+        .0
+        .parse()
+        .ok()
+}
+#[doc(hidden)]
+pub async fn run_php(test: impl AsyncFn(TestApp)) {
+    if let Ok(url) = std::env::var("PHP_BASE_URL") {
+        return exercise(&url, None, Effects::External, test).await;
+    }
+    if let Some(lease) = pool::Lease::acquire()
+        .await
+        .expect("cannot lease PHP worker")
+    {
+        let recorder = Recorder::create(&lease.dir.path().join("effects.jsonl"));
+        exercise(
+            &lease.url,
+            Some(lease.id.clone()),
+            Effects::Php(Box::new(Mutex::new(recorder))),
+            test,
+        )
+        .await;
+        return;
+    }
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    let cfg = &CONFIG.get_or_init(config).php;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("effects.jsonl");
+    let recorder = Recorder::create(&path);
+    let mut child = Command::new("php")
+        .current_dir(&cfg.path)
+        .args(["-S", "127.0.0.1:0"])
+        .arg(&cfg.router)
+        .env_remove("PHP_CLI_SERVER_WORKERS")
+        .env("APP_ENV", "testing")
+        .env("LARAVEL_TEST_EFFECTS", &path)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("cannot start PHP");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let url = timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(port) = startup_port(&line) {
+                return format!("http://127.0.0.1:{port}");
+            }
+            eprintln!("{line}");
+        }
+        panic!("PHP stopped before startup")
+    })
+    .await
+    .expect("PHP startup timeout");
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}")
+        }
+    });
+    exercise(
+        &url,
+        None,
+        Effects::Php(Box::new(Mutex::new(recorder))),
+        test,
+    )
+    .await;
+    child.kill().await.unwrap();
+}
+#[doc(hidden)]
+pub async fn run_rust(factory: fn() -> Application, test: impl AsyncFn(TestApp)) {
+    if let Ok(url) = std::env::var("RUST_BASE_URL") {
+        return exercise(&url, None, Effects::External, test).await;
+    }
+    let app = factory();
+    app.scope(async || {
+        let effects = Effects::Native(mail::fake(), queue::fake());
+        let server = TestServer::start(&app).await;
+        exercise(&server.url(), None, effects, test).await;
+        server.shutdown().await
+    })
+    .await;
+}
+pub mod observations;

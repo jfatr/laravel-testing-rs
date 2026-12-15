@@ -1,0 +1,17 @@
+/target
+/vendor
+**/vendor/
+**/node_modules/
+baseline/tests/Browser/
+baseline/.pest*
+baseline/.phpunit*
+*.profraw
+pool-*.json
+**/bootstrap/cache/
+**/storage/
+**/__pycache__/
+**/results/
+results8/
+tests/migration_control_*
+/projects.json
+/projects.*.json

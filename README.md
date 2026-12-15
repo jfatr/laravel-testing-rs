@@ -1,3 +1,81 @@
 # Laravel Testing for Rust
 
-Run shared test scenarios against PHP and Rust applications.
+Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application. It needs the sibling browser checkout with Browse::connect_case and Browse::normalize_url.
+
+## Prepare the workspace
+
+This project requires a compatible local checkout of the `laravel-browser-rs`
+crate in `../browser`. It must provide `Browse::connect`, `Browse::connect_case`
+and `Browse::normalize_url`. The Browser source is distributed separately and
+requires access to its repository. Set `BROWSER_REPOSITORY` to an authorized
+clone URL and `BROWSER_REF` to a compatible branch or tag.
+
+```bash
+git clone --branch "${BROWSER_REF:?Set BROWSER_REF}" "${BROWSER_REPOSITORY:?Set BROWSER_REPOSITORY}" ../browser
+```
+
+## Install from a trusted checkout
+
+Use Rust 1.99 or later, Composer with PHP 8.4 or later, Node and npm, FrankenPHP with PDO SQLite, PostgreSQL and MySQL, and redis-server for Redis tests. The browser driver needs Chromium and its system libraries. Commands below run from the testing directory.
+
+```bash
+cargo run --locked --manifest-path ../browser/Cargo.toml --example install-browsers
+composer install --working-dir=php
+composer install --working-dir=tenancy
+composer install --working-dir=engines
+composer install --working-dir=baseline
+(cd baseline && npm ci)
+cargo install --locked --path .
+cargo test --locked --lib
+cargo laravel-test --backend both --server octane --workers 2
+cargo laravel-test --backend php --php-mode pool
+cargo laravel-test --backend rust
+cargo laravel-test --suite contract --backend both --server octane
+cargo laravel-test --suite isolated --server octane --redis --workers 4 --max-requests 13
+cargo laravel-test --suite recovery --server octane --redis --workers 1
+```
+
+The runner invokes Cargo to discover libtest entries. The contract, recovery and isolated examples require the octane-lab Cargo feature, enabled automatically by the runner. For standard browser cases use the laravel_test attribute on a function accepting TestApp. Select a single backend with the only argument. See tests/parity.rs, tests/contract.rs and tests/isolated.rs. When using --report, seconds includes server setup and teardown. pool_start_s is part of seconds. Build time is separate.
+
+## Server lifecycle
+
+Rust holds a directory and an exclusive file lock for each slot. A round starts a PHP CLI process to own temporary databases and one FrankenPHP process for each selected PHP slot. Octane processes boot concurrently. Each handles one request at a time. The server validates the Stancl dev-master reference against composer.lock and checks the active lease. The browser and HTTP client carry the same case header. Only use trusted local pages and resources, including redirects, because the header is context-wide.
+
+The coordinator creates one central template with two tenants and one empty receipts template. It clones these to independent central, A and B databases for each slot. PostgreSQL uses TEMPLATE, MySQL uses CREATE TABLE LIKE and INSERT SELECT for these specific tables, and SQLite copies the files. Each new lease restores the two tenant rows and clears receipts before its first request, including after an unwinding Rust panic. Tests reuse primary key 1 and count every row without a case filter. Cache, session and file paths are per lease. Redis uses a separate temporary process per slot and resets the two known keys. The legacy Python benchmark remains a separate experiment and still uses case_id.
+
+Use --database pgsql or --database mysql with explicit LAB_PG_PORT and LAB_PG_USER or LAB_MY_PORT and LAB_MY_USER. Password variables LAB_PG_PASSWORD and LAB_MY_PASSWORD are optional. Use only a disposable local database server with CREATE DATABASE privileges. The coordinator creates randomly named databases and removes its own creations after workers exit. PostgreSQL requires support for DROP DATABASE WITH (FORCE). Hard kills and host crashes can leave processes or databases behind. Normal shutdown and unwinding are covered. Do not expose the fixture routes on a public server.
+
+To run all three drivers with temporary clusters, put initdb, createdb and pg_ctl on PATH. Set MYSQL_BASE to the installation directory containing bin/mysqld or sbin/mysqld. Set TENANCY_RS to a local checkout of laravel-tenancy-rs 0.5.0 with its Cargo.lock. Use a single-user environment. The temporary servers bind to loopback without passwords. The upstream tests use migrate:fresh in these disposable clusters. The environment also needs Python 3 for the shell script to pick ports.
+
+```bash
+R8=1 bash tenancy/local.sh
+```
+
+This runs the upstream Rust port suites and the PHP Octane integration matrix separately. The shared contract exercises real framework database, notification, storage, event and HTTP fake APIs in both applications. TestApp::observe reads a JSON response from a dedicated testing route. Missing fields are failures. Authentication and frozen time are currently observed in the PHP fixture using a request guard and a test clock. Application-specific schemas, domain resolution, user login, extra Redis keys, cache stores and queue consumers require their own adapters. These tests only load the supplied fixtures.
+
+## Pest migration
+
+```bash
+cargo laravel-test migrate baseline/tests/ParityTest.php tests/converted.rs
+cargo laravel-test batch baseline/tests converted_batch
+cargo laravel-test compare baseline baseline/tests/ParityTest.php converted comparison.json
+bash migration/verify.sh
+```
+
+Run from this directory. The migration command parses PHP with nikic/php-parser and does not execute the input. It accepts a new file name and writes a JSON manifest next to it. Batch processes files ending in Test.php recursively. Output suites include tests/support/application.rs, which must describe the target application. Do not point the standalone parser at a project and assume it has translated global Pest.php configuration or external traits.
+
+Supported cases include it/test with a literal name, an ordinary closure, relative visits, press, simple text clicks, fill with explicit selectors, text equality, path, URL and visible or absent text assertions. The known.txt fingerprints describe the included beforeEach, afterEach, one-repeat expression and effect-check closure, in that order. They are recognized by normalized AST for the bundled fixture only. Arbitrary hooks, datasets, factories and unknown calls require review. Exit 2 means at least one review item. No partial test is emitted for an unsupported case. Review generated selectors and adapt project-specific helpers manually or with a coding assistant. No source is sent to an AI service.
+
+Compare executes trusted Pest code and both Rust-generated tests, checking the source hash, a single Pest pass per label and both backend results. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.
+
+
+## Inventory and compare existing projects
+
+Pass project directories explicitly. Inventory only counts files and checks
+configuration. Compare executes trusted project tests and requires a ported
+Rust suite and a disposable testing environment.
+
+```bash
+python3 projects.py /path/to/app /path/to/second-app --mode inventory
+python3 projects.py /path/to/app --mode compare --workers 4 --repeat 3
+```

@@ -1,0 +1,1 @@
+{"name":"local/testing-bridge","require":{"laravel/framework":"^13"},"autoload":{"psr-4":{"TestingBridge\\":"src/"}}}

@@ -1,0 +1,1 @@
+{"name":"local/pest-baseline","require-dev":{"pestphp/pest-plugin-browser":"^5.0"},"config":{"allow-plugins":{"pestphp/pest-plugin":true}}}
