@@ -7,6 +7,8 @@ cat > "$dest/shared.php" <<'PHP'
 <?php
 use App\Calculator;
 throw new RuntimeException('the generator must never execute this file');
+const SHARED_BYTES = "A\nB";
+const SHARED_INPUT = ['value'=>42];
 function calculate(array $input, int $default = 10): int
 {
     $number = $input['number'] ?? $default;
@@ -35,6 +37,8 @@ test('catch and rethrow boundaries', function () {
     })->toThrow(DomainException::class);
 });
 test('uses defaults', function () {
+    expect(SHARED_BYTES)->toBe("A\nB");
+    expect(SHARED_INPUT['value'])->toBe(42);
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
     expect($mapped)->toBe(['left'=>2,'right'=>3]);
     expect(calculate(default: 7, input: []))->toBe(14);

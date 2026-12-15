@@ -7,6 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, NullableType, Scalar
 trait UnitHelpers
 {
     private array $fixtures = [];
+    private array $fixtureConstants = [];
     private array $helpers = [];
     private array $expanding = [];
     private array $fixtureHashes = [];
@@ -34,6 +35,14 @@ trait UnitHelpers
                 }
             }
             foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Const_) {
+                    foreach ($stmt->consts as $constant) {
+                        $name = (string)$constant->name;
+                        if (isset($this->fixtureConstants[$name])) throw new DomainException("Duplicate shared constant $name");
+                        // Only values independent of imports and caller context.
+                        if ($this->literalValue($constant->value)) $this->fixtureConstants[$name] = $constant->value;
+                    }
+                }
                 if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
                     $stmt->stmts[0] instanceof T\Function_ && $stmt->cond instanceof E\BooleanNot &&
                     called($stmt->cond->expr,['function_exists']) && count($stmt->cond->expr->args)===1 &&

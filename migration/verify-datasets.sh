@@ -31,3 +31,29 @@ status=0
 php migration/unit.php "$dest/BlockedTest.php" "$dest/blocked" || status=$?
 test "$status" = 2
 test ! -f "$dest/blocked/tests.rs"
+
+# Check partial suites without running them or silently accepting omissions.
+mkdir "$dest/scope"
+cat > "$dest/shared.php" <<'PHP'
+<?php
+const SAMPLE_ROWS = ['number'=>42];
+throw new RuntimeException('must not include helper files');
+PHP
+cat > "$dest/scope/PartialTest.php" <<'PHP'
+<?php
+test('shared literal',function () { expect(SAMPLE_ROWS['number'])->toBe(0); });
+test('unresolved',function () { expect(missingFunction())->toBeTrue(); });
+PHP
+status=0
+php migration/unit-check.php "$dest/check" --helper="$dest/shared.php" "$dest/scope" || status=$?
+test "$status" = 2
+test ! -e "$dest/check/0/run"
+php -r '
+$r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
+if ($r!==["files"=>1,"incomplete_files"=>1,"declared"=>2,"translated"=>1,"compiled_cases"=>1]) exit(1);
+' "$dest/check/summary.json"
+if php migration/unit-batch.php "$dest/partial" --helper="$dest/shared.php" "$dest/scope/PartialTest.php" > "$dest/rejected.log" 2>&1; then exit 1; fi
+grep -q "Incomplete suite" "$dest/rejected.log"
+cp "$dest/ExampleTest.php" "$dest/scope/PartialTest.php"
+php migration/unit-check.php "$dest/complete" "$dest/scope"
+grep -q '"compiled_cases":11' "$dest/complete/summary.json"

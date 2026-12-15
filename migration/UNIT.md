@@ -11,7 +11,7 @@ require PHP. Generated files may contain private application data.
     UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run
 
 Helper files after the output path are optional. Supply the same files to
-both commands. The compiler indexes global function declarations without
+both commands. The compiler indexes global functions and literal constants without
 executing the files. It recognizes simple function_exists guards. It does
 not install Pest.php hooks, configure tenants or resolve runtime datasets.
 It records the source and helper hashes in the manifest. Pass the helper
@@ -34,6 +34,29 @@ the actual counts per case, including hooks, run the binary with
 The counter is printed on stderr when a case reaches the reporting step.
 A test body that executes no checks fails even if a setup hook passed.
 Mockery expectations are reported separately.
+
+## Compile a suite inventory before attempting execution
+
+Select the directories from the target test configuration explicitly.
+Use non-overlapping directories containing files ending in Test.php.
+
+    php -d memory_limit=1G migration/unit-check.php new-check \
+        --helper=tests/Pest.php tests/Arch tests/Unit tests/Integration tests/Feature
+
+The checker processes 64 files at a time, lints generated PHP, compiles
+Rust with warnings denied and compares the binary's --list output with
+the generated case IDs. It removes the temporary binary after listing.
+It never runs test bodies or boots the application. Keep the output
+directory private as it includes generated source and file paths.
+
+Read summary.json for declaration counts and expanded case counts.
+Each numbered directory contains a report.json with source hashes, case
+IDs and any incomplete file indexes with review reasons. Exit status 2
+means translation is incomplete, including files with zero declarations.
+A compilation or inventory error stops the check without a final summary.
+Even a successful check cannot verify application setup, shared hooks,
+data isolation or parity with Pest. Executable batches still reject
+incomplete files.
 
 ## Application setup
 

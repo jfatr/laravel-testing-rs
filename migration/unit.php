@@ -1352,7 +1352,7 @@ final class UnitCompiler
 
     // One dispatch table for the entire binary. All PHP imports, declarations
     // and dataset labels are still resolved independently for each source.
-    public function compileBatch(array $paths): array
+    public function compileBatch(array $paths, bool $checkOnly = false): array
     {
         $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
@@ -1364,7 +1364,8 @@ final class UnitCompiler
             [$report,$code] = $this->compileFile($source,"f{$index}_");
             if (!$report['declared'] || $report['review'] ||
                 $report['declared'] !== $report['service']+$report['standalone']) {
-                throw new DomainException("Incomplete suite: $path. Review it with unit.php first.");
+                if (!$checkOnly) throw new DomainException("Incomplete suite: $path. Review it with unit.php first.");
+                $summary['incomplete'][] = ['file'=>$index,'review'=>$report['review']];
             }
             foreach (['declared','standalone','service'] as $key) $summary[$key] += $report[$key];
             foreach ($report['cases'] as $case) $summary['cases'][] = ['file'=>$index]+$case;
@@ -1379,7 +1380,8 @@ final class UnitCompiler
     {
         global $parser;
         $this->helpers = $this->fixtures;
-        $this->datasets = $this->constants = $this->imports = $this->required = [];
+        $this->constants = $this->fixtureConstants;
+        $this->datasets = $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
         $tree = $parser->parse($source) ?? [];
         $inventory = new PestInventory;
