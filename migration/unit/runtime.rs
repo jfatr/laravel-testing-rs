@@ -294,6 +294,7 @@ struct IdleChannel {
 static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 
 struct Application {
+    helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
     callbacks: Vec<CallbackFn>,
     depth: usize,
     child: Option<Child>,
@@ -324,6 +325,7 @@ impl Application {
                         input: Some(channel.input),
                         reader: channel.reader,
                         lease: Some(channel.lease),
+                        helper_locals: Default::default(),
                         callbacks: Vec::new(),
                         depth: 0,
                     });
@@ -362,6 +364,7 @@ impl Application {
                     input: Some(Box::new(input)),
                     reader,
                     lease: Some(lease),
+                    helper_locals: Default::default(),
                     callbacks: Vec::new(),
                     depth: 0,
                 });
@@ -387,6 +390,7 @@ impl Application {
             persistent: false,
             lease: None,
             reader,
+            helper_locals: Default::default(),
             callbacks: Vec::new(),
             depth: 0,
         })

@@ -221,11 +221,32 @@ literal str_repeat calls and parameterized callbacks for Closure parameters.
 The callback runs when invoked by the test. A zero-argument arrow function
 for a typed non-Closure parameter still supplies a bound value.
 
-Computed for-loop bounds are evaluated on every iteration. Supported steps
+While conditions and computed for-loop bounds are evaluated on every iteration. Supported steps
 include updates to the counter and method calls on a mutable calendar
 object. A supported continue guard still runs the step. Common global
 Laravel aliases such as Bus, DB and Str assume Laravel's default mappings.
 Verify those mappings before running tests in applications with custom aliases.
+
+The compiler resolves file-local function imports of Pest\Laravel\actingAs,
+getJson, postJson and seed, including grouped imports and aliases, to calls
+on the current context. The bootstrap must provide those methods. A nested
+describe group can pass supported locals by value to its tests. A helper
+can start with one static integer, boolean or null local. Each test owns
+its own cell across repeated calls. State is never shared between tests.
+A helper may return from a catch without finally, or end with a single
+return in a try with cleanup in finally and no catches.
+
+Buffered GD output requires the GD extension. Zero-argument ob_start and
+ob_get_clean manage a stack of fixture buffers. Single-argument imagepng,
+imagegif, imagejpeg and imagewebp require an active fixture buffer.
+Unbalanced buffers fail the case. Install extensions used by your fixtures
+in the PHP worker before execution.
+
+A concrete global test class extending a supported class or implementing
+a supported interface can be loaded on demand after bootstrap. Its methods
+follow the anonymous double restrictions below. Static properties and name
+collisions require review. Use separate workers for files that declare
+different doubles under the same global name.
 
 Anonymous test doubles can extend an application class, implement
 interfaces and use traits. Rust evaluates the constructor arguments.
@@ -249,7 +270,8 @@ with duplicate counters. Multiple with modifiers form a Cartesian product
 in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
-Dynamic providers,
+A parameterless, untyped function or arrow returning a literal table
+can provide rows without running registration code. Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. A variadic parameter collects extra positional

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export UNIT_BOOTSTRAP="$dest/context.php"
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+interface Reader { public function read(): int; }
+return new class {
+    private string $actor;
+    public function seed(): void { $this->actor = 'seed:'; }
+    public function actingAs(string $name): void { $this->actor .= $name; }
+    public function getJson(string $path): string { return $this->actor.$path; }
+    public function postJson(string $path, array $data): int { return $data['v']; }
+};
+PHP
+cat > "$dest/input.php" <<'PHP'
+<?php
+use function Pest\Laravel\{getJson as fetchJson, actingAs, postJson, seed};
+use App\Reader;
+final class LocalReader implements Reader {
+    public bool $done = false;
+    public function clean(): void { $this->done = true; }
+    public function read(): int { return 7; }
+}
+const LIMIT = 3;
+$flag = true;
+describe('outer', function () use ($flag) {
+    test('branches',function () use ($flag) {
+        $state = new LocalReader;
+        match ($flag) {
+            true => $state->clean(),
+            default => null,
+        };
+        $flag ? expect($state->done)->toBeTrue() : expect(false)->toBeTrue();
+    });
+});
+function reason($work): string {
+    try {
+        $work();
+    } catch (DomainException $error) {
+        return $error->getMessage();
+    }
+    throw new RuntimeException('missing exception');
+}
+test('return from catch',function(){
+    expect(reason(fn()=>throw new DomainException('bad')))->toBe('bad');
+});
+function withCleanup($state) {
+    try {
+        return $state->read();
+    } finally {
+        $state->clean();
+    }
+}
+test('cleanup',function(){
+    $state = new LocalReader;
+    expect(withCleanup($state))->toBe(7);
+    expect($state->done)->toBeTrue();
+});
+test('while '.LIMIT,function(){
+    $n = 0;
+    while ($n < LIMIT) {
+        $n++;
+    }
+    expect($n)->toBe(3);
+});
+function nextIndex(): int {
+    static $index = 0;
+    $index++;
+    return $index;
+}
+test('isolated counters',function($n){
+    expect(nextIndex())->toBe(1);
+    expect(nextIndex())->toBe(2);
+    expect($n)->toBeGreaterThan(0);
+})->with(fn()=>[1,2]);
+test('multiple guards',function(){
+    $total = 0;
+    foreach ([1,2,3] as $n) {
+        if ($n === 1) continue;
+        $total += $n;
+        if ($n === 2) continue;
+        $total += $n;
+    }
+    expect($total)->toBe(8);
+});
+test('uses context',function(){
+    seed();
+    actingAs('alice');
+    expect(fetchJson('/a'))->toBe('seed:alice/a');
+    expect(postJson('/p',['v'=>9]))->toBe(9);
+});
+test('double',function(){
+    $reader = new LocalReader;
+    $call = $reader->read(...);
+    expect($call())->toBe(7);
+    expect($reader)->toBeInstanceOf(LocalReader::class);
+});
+test('variadic',function(){
+    expect('foo')->not->toContain('foo','bar')->toBe('foo');
+});
+test('buffers',function(){
+    ob_start();
+    ob_start();
+    expect(ob_get_clean())->toBe('');
+    expect(ob_get_clean())->toBe('');
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1"
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite input
+"$dest/input/run"
+sed -e 's/true => $state->clean()/true => null/' -e "s/toBe('bad')/toBe('other')/" -e 's/n)->toBe(3)/n)->toBe(4)/' -e 's/Index())->toBe(2)/Index())->toBe(3)/' -e 's/total)->toBe(8)/total)->toBe(9)/' -e 's/seed:alice/seed:bob/' -e 's/toBe(7)/toBe(8)/' -e "s/'bar'/'oo'/" -e "s/toBe('')/toBe('x')/" "$dest/input.php" > "$dest/mutant.php"
+compile_suite mutant
+if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 11 failed' "$dest/errors"
+
+if php -r 'exit(extension_loaded("gd") ? 0 : 1);'; then
+    cat > "$dest/gd.php" <<'PHP'
+<?php
+test('buffered png',function(){
+    $image = imagecreatetruecolor(2, 1);
+    ob_start();
+    imagepng($image);
+    $bytes = ob_get_clean();
+    expect(strlen($bytes))->toBeGreaterThan(8);
+    expect(substr($bytes,1,3))->toBe('PNG');
+});
+PHP
+    compile_suite gd
+    "$dest/gd/run"
+fi

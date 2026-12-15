@@ -4,9 +4,9 @@ declare(strict_types=1);
 use PhpParser\Node\{Expr as E, Stmt as T, Identifier};
 
 // Keep the original AST intact for inventory and lifecycle fingerprints.
-function pestDeclarations(array $tree, array $parents = [], bool $capture = false, array $hooks = [], array $cleanup = [], ?callable $constant = null): array
+function pestDeclarations(array $tree, array $parents = [], bool $capture = false, array $hooks = [], array $cleanup = [], ?callable $constant = null, array $locals = []): array
 {
-    $result = $locals = [];
+    $result = [];
     if ($capture) {
         foreach ($tree as $statement) {
             if ($statement instanceof T\Expression && called($statement->expr,['beforeEach','afterEach'])) {
@@ -48,10 +48,16 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
         }
         if ($expr && called($expr, ['describe'])) {
             [$title, $closure] = argsOf($expr, 2);
-            must($closure instanceof E\Closure && !$closure->params && !$closure->uses
+            must($closure instanceof E\Closure && !$closure->params && ($capture || !$closure->uses)
                 && !$closure->byRef && !$closure->attrGroups && pestVoid($closure),
                 $expr, 'unsupported describe closure');
-            array_push($result, ...pestDeclarations($closure->stmts, [...$parents, lit($title)], $capture, $hooks, $cleanup, $constant));
+            $scope = [];
+            foreach ($closure->uses as $use) {
+                $name = $use->var->name;
+                must(!$use->byRef && isset($locals[$name]),$use,'unknown or reference describe capture');
+                $scope[$name] = $locals[$name];
+            }
+            array_push($result, ...pestDeclarations($closure->stmts, [...$parents, lit($title)], $capture, $hooks, $cleanup, $constant, $scope));
             continue;
         }
         if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable &&

@@ -13,6 +13,49 @@ final class Registry
     public static mixed $output = STDOUT;
 }
 
+// The protocol writes directly to its stream. Never drain an application
+// buffer or allow a GD encoder to write image bytes into the protocol.
+final class FixtureBuffer
+{
+    private static array $levels = [];
+
+    public static function start(): bool
+    {
+        if (!ob_start()) return false;
+        self::$levels[] = ob_get_level();
+        return true;
+    }
+
+    private static function check(): void
+    {
+        if (!self::$levels || end(self::$levels)!==ob_get_level()) throw new \Error('Expected a fixture buffer');
+    }
+
+    public static function output(\Closure $encoder, \GdImage $image): bool
+    {
+        self::check();
+        return $encoder($image);
+    }
+
+    public static function take(): string|false
+    {
+        self::check();
+        array_pop(self::$levels);
+        return ob_get_clean();
+    }
+
+    public static function finish(): void
+    {
+        if (!self::$levels) return;
+        try {
+            while (self::$levels) self::take();
+        } finally {
+            self::$levels = [];
+        }
+        throw new \Error('Unclosed fixture buffer');
+    }
+}
+
 function requireMessage(string $message): string
 {
     return $message;
@@ -402,6 +445,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         Registry::$context = null;
         Registry::$input = Registry::$output = null;
         TemporaryFiles::clear();
+        FixtureBuffer::finish();
     }
 }
 

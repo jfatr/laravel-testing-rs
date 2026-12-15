@@ -7,6 +7,33 @@ use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, Scalar as S};
 trait UnitObjects
 {
     private SplObjectStorage $objectSites;
+    private array $namedDoubles = [];
+    private array $doubleLoaders = [];
+    private ?string $doubleLoader = null;
+
+    // A batch can include unrelated application interfaces. Declare each
+    // file's doubles lazily, after bootstrap, preserving their PHP names.
+    private function registerDoubles(): void
+    {
+        global $pp;
+        $body = '';
+        foreach ($this->namedDoubles as $key=>$class) {
+            must(!isset($this->imports[$key]) && ($class->implements || $class->extends) &&
+                !$class->isAbstract(),$class,'expected a concrete named double');
+            foreach ($class->stmts as $stmt) {
+                must(!($stmt instanceof T\Property && $stmt->isStatic()),$stmt,'static property in named double');
+            }
+            $name = (string)$class->name;
+            $body .= "if (class_exists('$name',false) || interface_exists('$name',false) || trait_exists('$name',false)) "
+                ."throw new \\Error('Named double already loaded: $name');\n";
+            $body .= $pp->prettyPrint([$this->doubleNode($class)])."\n";
+        }
+        $mode = (int)$this->strict;
+        $id = 'pestRustDouble_'.hash('sha256',$mode.$body);
+        $this->doubleLoaders[$mode][$id] = "function $id(): void {\n"
+            ."static \$loaded = false;\nif (\$loaded) return;\n".$body."\$loaded = true;\n}";
+        $this->doubleLoader = '\\'.$id;
+    }
 
     private function variableConstructor(E\New_ $new): string
     {

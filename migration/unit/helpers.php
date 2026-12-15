@@ -13,6 +13,47 @@ trait UnitHelpers
     private array $expanding = [];
     private array $fixtureHashes = [];
 
+    // Resolve only the plugin functions which directly forward to the active
+    // test case. Apply the aliases to this file before shared helpers enter scope.
+    private function lowerLaravelImports(array $tree): array
+    {
+        $functions = [];
+        foreach ($tree as $index=>$stmt) {
+            if (!$stmt instanceof T\Use_ && !$stmt instanceof T\GroupUse) continue;
+            $keep = [];
+            foreach ($stmt->uses as $use) {
+                if (($use->type ?: $stmt->type)!==T\Use_::TYPE_FUNCTION) {
+                    $keep[] = $use;
+                    continue;
+                }
+                $name = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
+                $alias = strtolower((string)$use->getAlias());
+                must(!in_array($alias,['test','it','expect','visit','describe','beforeeach','aftereach','getenv'],true),
+                    $use,'import shadows a test or lifecycle function');
+                must(!isset($functions[$alias]),$use,'duplicate function import');
+                if ($name==='collect' && $alias==='collect') continue;
+                must(in_array($name,['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson',
+                    'Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
+                $functions[$alias] = substr($name,strrpos($name,'\\')+1);
+            }
+            if ($keep) $stmt->uses = $keep;
+            else unset($tree[$index]);
+        }
+        if (!$functions) return array_values($tree);
+        $visitor = new class($functions) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $functions) {}
+            public function leaveNode(PhpParser\Node $node) {
+                if (!$node instanceof E\FuncCall || !$node->name instanceof Name ||
+                    !$node->name->isUnqualified()) return null;
+                $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                if (!$method) return null;
+                must(!$node->isFirstClassCallable(),$node,'imported function callable');
+                return new E\MethodCall(new E\FuncCall(new Name('test')), $method, $node->args, $node->getAttributes());
+            }
+        };
+        return (new PhpParser\NodeTraverser($visitor))->traverse(array_values($tree));
+    }
+
     public function __construct(array $paths = [])
     {
         global $parser;
@@ -241,8 +282,40 @@ trait UnitHelpers
             }
             $this->strict = $strict;
             $stmts = $this->functionBody($fn->stmts);
-            $this->prepareReferences($stmts);
+            // One cell per helper and test, shared by every inlined call.
+            $cells = [];
+            if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
+                $decl = $stmts[0]->vars[0];
+                $counter = $decl->var->name;
+                must(!isset($this->variables[$counter]) && ($decl->default instanceof S\Int_ ||
+                    ($decl->default instanceof E\ConstFetch && in_array(strtolower((string)$decl->default->name),
+                        ['null','true','false'],true))),$decl,'expected a scalar static local');
+                $this->usesHelperCells = true;
+                $key = hash('sha256',$name.':'.$counter);
+                $initial = $this->value($decl->default);
+                $slot = '_counter_'.count($this->lines);
+                $this->lines[] = "let $slot = app.helper_locals.entry(\"$key\")"
+                    .".or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new($initial))).clone();";
+                $cells[$counter] = $this->variables[$counter] = $slot;
+                array_shift($stmts);
+            }
+            $this->prepareReferences($stmts,$cells);
             $last = array_pop($stmts);
+            if ($last instanceof T\TryCatch && !$last->catches && $last->finally &&
+                count($last->stmts)===1 && $last->stmts[0] instanceof T\Return_ &&
+                !(new PhpParser\NodeFinder)->findFirstInstanceOf($stmts,T\Return_::class)) {
+                foreach ($stmts as $stmt) $this->statement($stmt);
+                $id = count($this->lines);
+                $savedLocals = $this->variables;
+                $this->lines[] = "let _pending_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {";
+                $result = $this->functionResult($fn,$last->stmts[0]->expr);
+                $this->lines[] = "Ok($result) }));";
+                $this->variables = $savedLocals;
+                $this->forgetWrites($last->stmts);
+                foreach ($last->finally->stmts as $stmt) $this->statement($stmt);
+                $this->lines[] = "let _returned_$id = match _pending_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
+                return "_returned_$id";
+            }
             if (!$last instanceof T\Return_) {
                 if ($last) $stmts[] = $last;
                 $last = null;

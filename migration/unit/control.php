@@ -57,7 +57,8 @@ trait UnitControl
         $base = $expr->var;
         $outputs = [];
         while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
-            in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true)) {
+            in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain',
+                'expectsConfirmation','expectsQuestion','expectsChoice','expectsTable','expectsSearch'],true)) {
             array_unshift($outputs,$base);
             $base = $base->var;
         }
@@ -67,8 +68,8 @@ trait UnitControl
         if (!$direct && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
         $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
         foreach ($outputs as $output) {
-            [$message] = argsOf($output,1);
-            $pending = $this->invoke('$args[0]->'.$output->name.'($args[1])',[$pending,$this->value($message)]);
+            must(!$output->isFirstClassCallable(),$output,'command expectation callable');
+            $pending = $this->call('$args[0]->'.$output->name,$output,[$pending]);
         }
         $code = 'Int(0)';
         if (in_array($method,['assertExitCode','assertNotExitCode'],true)) {
@@ -148,7 +149,7 @@ trait UnitControl
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
-    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, ?T\For_ $dynamic = null): void
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|null $dynamic = null): void
     {
         $saved = $this->variables;
         $slots = [];
@@ -159,7 +160,7 @@ trait UnitControl
             if (!isset($targets[$name])) $this->variables[$name] = $slot;
         }
         if ($dynamic) {
-            $condition = $this->value($dynamic->cond[0]);
+            $condition = $this->value($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
             $this->lines[] = 'if !('.$condition.').truthy() { break; }';
         }
         // A single keyed write can update the loop's private state in place.
@@ -189,7 +190,7 @@ trait UnitControl
                 $this->appendedSlots = $outerAppends;
             }
         }
-        if ($dynamic) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
+        if ($dynamic instanceof T\For_) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
         }
@@ -205,16 +206,16 @@ trait UnitControl
 
     private function loopStatements(array $body, $owner): void
     {
-        foreach ($body as $i=>$inner) {
+        // Fold guards from the end so each skipped tail still commits
+        // earlier assignments and runs the step of a for loop.
+        $tail = [];
+        foreach (array_reverse($body) as $inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && count($inner->stmts)===1 &&
                 $inner->stmts[0] instanceof T\Continue_ && !$inner->stmts[0]->num) {
-                // Skipping the tail still commits assignments before the guard.
-                $tail = array_slice($body,$i+1);
-                $this->branch(new T\If_(new E\BooleanNot($inner->cond),['stmts'=>$tail]),$owner);
-                return;
-            }
-            $this->statement($inner,$owner);
+                $tail = [new T\If_(new E\BooleanNot($inner->cond),['stmts'=>array_reverse($tail)])];
+            } else $tail[] = $inner;
         }
+        foreach (array_reverse($tail) as $inner) $this->statement($inner,$owner);
     }
 
     private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
@@ -359,7 +360,7 @@ trait UnitControl
         $this->lines[] = '}';
     }
 
-    private function tryFinally(T\TryCatch $stmt): void
+    private function tryFinally(T\TryCatch $stmt, $owner): void
     {
         $id = count($this->lines);
         $saved = $this->variables;
@@ -388,7 +389,15 @@ trait UnitControl
                     $this->lines[] = "let $local = error.exception.clone();";
                     $this->variables[$catch->var->name] = $local;
                 }
-                foreach ($catch->stmts as $inner) $this->statement($inner);
+                $body = $this->functionBody($catch->stmts);
+                // Only return from an enclosing helper or callback. A finally
+                // block introduces another Rust closure and owns its cleanup.
+                $return = $owner && !$stmt->finally && end($body) instanceof T\Return_ ? array_pop($body) : null;
+                foreach ($body as $inner) $this->statement($inner);
+                if ($return) {
+                    $result = $this->functionResult($owner,$return->expr);
+                    $this->lines[] = "return Ok($result);";
+                }
                 $this->lines[] = '}';
                 $this->variables = $outer;
             }

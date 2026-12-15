@@ -23,7 +23,7 @@ if ($r["standalone"]!==3 || count($r["cases"])!==11 ||
 ' "$dest/out/report.json"
 cat > "$dest/BlockedTest.php" <<'PHP'
 <?php
-dataset('later', fn()=>[1,2]);
+dataset('later', fn()=>range(1,2));
 test('lazy',function($n){expect($n)->toBe(1);})->with('later');
 test('invalid row',function(int $n){expect($n)->toBe(1);})->with([1,'x']);
 PHP

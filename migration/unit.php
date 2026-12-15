@@ -18,6 +18,8 @@ final class UnitCompiler
 {
     use UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
+        'PHP_BINARY','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
+        'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
         'PATHINFO_DIRNAME','ENT_QUOTES','ENT_HTML5',
@@ -28,7 +30,9 @@ final class UnitCompiler
     private const ARRAY_CALLBACKS = ['is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
-        'token_get_all','crc32','e',
+        'token_get_all','crc32','e','glob',
+        'imagecreatetruecolor','imagecolorallocate','imagefill','imagesetpixel','imagecolorat',
+        'imagesx','imagesy','imagedestroy',
         'bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
         'trans_choice','serialize','getmypid',
         'tenancy','tap','event','response','request','view','str','dispatch_sync','trans','url','validator',
@@ -62,6 +66,7 @@ final class UnitCompiler
     private array $imports = [];
     private array $lines = [];
     private int $calls = 0;
+    private bool $usesHelperCells = false;
     private int $checks = 0;
     private int $subjects = 0;
     private bool $namespaced = false;
@@ -80,9 +85,10 @@ final class UnitCompiler
             return '\\Illuminate\\Support\\Facades\\'.$name;
         }
         if (!$type && $name==='Str') return '\\Illuminate\\Support\\Str';
+        if (isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
         must(in_array($name,[
-            'Imagick','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
+            'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
             'GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
             'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
             'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
@@ -466,6 +472,9 @@ final class UnitCompiler
             }
             must($x instanceof E\PropertyFetch || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
             $object = $this->value($x->var);
+            if ($x instanceof E\MethodCall && $x->isFirstClassCallable()) {
+                return $this->invoke('$args[0]->'.$member.'(...)',[$object]);
+            }
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
             return $this->call('$args[0]->'.$member,$x,[$object]);
         }
@@ -485,6 +494,14 @@ final class UnitCompiler
                 $entries[$name] = '(text('.quoteRs($name).'),'.$this->localValue($name).')';
             }
             return 'Array(vec!['.implode(',',$entries).'])';
+        }
+        if (called($x,['ob_start','ob_get_clean'])) {
+            argsOf($x,0);
+            return $this->invoke((string)$x->name==='ob_start' ? 'FixtureBuffer::start()' : 'FixtureBuffer::take()',[]);
+        }
+        if (called($x,['imagejpeg','imagepng','imagegif','imagewebp'])) {
+            [$image] = argsOf($x,1);
+            return $this->invoke('FixtureBuffer::output(\\'.$x->name.'(...),$args[0])',[$this->value($image)]);
         }
         if (called($x,['tempnam'])) {
             [$dir,$prefix] = argsOf($x,2);
@@ -815,12 +832,21 @@ final class UnitCompiler
     private function statement($stmt, $owner = null): void
     {
         if ($stmt instanceof T\Nop) return;
+        if ($stmt instanceof T\While_) {
+            $outer = $this->variables;
+            $this->forgetWrites($stmt);
+            $start = count($this->lines);
+            $this->lines[] = 'loop {';
+            $this->loopBody($stmt->stmts,$outer,[],$start,$owner,dynamic:$stmt);
+            $this->lines[] = '}';
+            return;
+        }
         if ($stmt instanceof T\For_) {
             $this->countedLoop($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\TryCatch) {
-            $this->tryFinally($stmt);
+            $this->tryFinally($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\Unset_) {
@@ -847,6 +873,18 @@ final class UnitCompiler
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
+        if ($x instanceof E\Match_) {
+            $this->selection($x);
+            return;
+        }
+        if ($x instanceof E\Ternary && $x->if) {
+            $arm = static fn(E $value) => $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null'
+                ? [] : [new T\Expression($value)];
+            $this->statement(new T\If_($x->cond,[
+                'stmts'=>$arm($x->if), 'else'=>new T\Else_($arm($x->else)),
+            ]),$owner);
+            return;
+        }
         if ($x instanceof E\Throw_ || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink']))) {
             $this->value($x);
             return;
@@ -1146,7 +1184,7 @@ final class UnitCompiler
             $zero = ['toBeTrue','toBeFalse','toBeNull','toBeString','toBeInt','toBeArray','toBeBool','toBeEmpty'];
             $one = ['toBe','toContain','toStartWith','toEndWith','toHaveCount','toHaveKey','toBeGreaterThan','toBeLessThan','toBeGreaterThanOrEqual','toBeLessThanOrEqual'];
             must(in_array($method,[...$zero,...$one],true),$call,'unsupported '.$method);
-            if ($method==='toContain' && !$negated && count($call->args)>1) {
+            if ($method==='toContain' && count($call->args)>1) {
                 $values = [];
                 foreach (argsOf($call,count($call->args)) as $arg) {
                     $local = '_needle_'.count($this->lines);
@@ -1154,11 +1192,19 @@ final class UnitCompiler
                     $this->lines[] = "let $local = $value;";
                     $values[] = $local;
                 }
+                // OppositeExpectation negates the entire variadic call.
+                if ($negated) $this->lines[] = 'let mut _all_found = true;';
                 foreach ($values as $needle) {
+                    if ($negated) $this->lines[] = 'if _all_found {';
                     $predicate = $this->membership($actual,'toContain',$needle);
-                    $this->lines[] = 'assert!('.$predicate.');';
+                    $this->lines[] = $negated ? '_all_found = '.$predicate.'; }' : 'assert!('.$predicate.');';
+                    if (!$negated) $this->recordCheck();
+                }
+                if ($negated) {
+                    $this->lines[] = 'assert!(!_all_found);';
                     $this->recordCheck();
                 }
+                $negated = false;
                 continue;
             }
             $arity = in_array($method,$zero,true) ? 0 : 1;
@@ -1282,6 +1328,19 @@ final class UnitCompiler
         return $rows;
     }
 
+    private function testTitle(E $expr): string
+    {
+        if ($expr instanceof E\BinaryOp\Concat) {
+            return $this->testTitle($expr->left).$this->testTitle($expr->right);
+        }
+        if ($expr instanceof E\ConstFetch && $expr->name->isUnqualified() &&
+            isset($this->constants[(string)$expr->name])) {
+            return $this->testTitle($this->constants[(string)$expr->name]);
+        }
+        if ($expr instanceof S\Int_) return (string)$expr->value;
+        return lit($expr);
+    }
+
     private function repeatedString(E $x): bool
     {
         if (!called($x,['str_repeat'])) return false;
@@ -1294,6 +1353,12 @@ final class UnitCompiler
         if ($table instanceof S\String_) {
             must(isset($this->datasets[$table->value]),$table,'external dataset');
             $table = $this->datasets[$table->value];
+        }
+        if (($table instanceof E\Closure || $table instanceof E\ArrowFunction) &&
+            !$table->params && !$table->byRef && !$table->attrGroups && !$table->returnType) {
+            if ($table instanceof E\ArrowFunction) $table = $table->expr;
+            elseif (!$table->uses && count($table->stmts)===1 && $table->stmts[0] instanceof T\Return_ &&
+                $table->stmts[0]->expr) $table = $table->stmts[0]->expr;
         }
         must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
         $rows = $keys = [];
@@ -1334,14 +1399,16 @@ final class UnitCompiler
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
-        $label = ((string)$x->name === 'it'?'it ':'').lit($title);
+        $label = ((string)$x->name === 'it'?'it ':'').$this->testTitle($title);
         foreach (array_reverse($parents) as $p) $label = "`$p` → ".$label;
         must($body instanceof E\Closure && count($body->params) === count($params) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
+        $this->usesHelperCells = false;
         $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
+        if ($this->doubleLoader) $this->invoke($this->doubleLoader.'()',[]);
         foreach ($this->required as $class) {
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
@@ -1426,6 +1493,7 @@ final class UnitCompiler
         }
         array_unshift($this->lines,'let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));');
         $this->lines[] = 'if std::env::var_os("UNIT_REPORT_CHECKS").is_some() { eprintln!("case_'.$i.': {} checks", _checks.get()); }';
+        must(!$this->usesHelperCells || $this->calls,$x,'static helper requires an application');
         if ($this->calls) array_unshift($this->lines,'let mut app = Application::start()?;');
         $this->lines[] = $this->calls ? 'app.finish()' : 'Ok(())';
         $id = 'case_'.$i;
@@ -1436,7 +1504,7 @@ final class UnitCompiler
 
     public function compile(string $source): array
     {
-        $this->bindings = [];
+        $this->doubleLoaders = $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
         [$report,$code] = $this->compileFile($source,'');
         return [$report,$code,...$this->bindingSources()];
@@ -1446,7 +1514,7 @@ final class UnitCompiler
     // and dataset labels are still resolved independently for each source.
     public function compileBatch(array $paths, bool $checkOnly = false): array
     {
-        $this->bindings = [];
+        $this->doubleLoaders = $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
         $summary = ['declared'=>0,'standalone'=>0,'service'=>0,'cases'=>[],'files'=>[]];
         $parts = [];
@@ -1471,6 +1539,8 @@ final class UnitCompiler
     private function compileFile(string $source, string $prefix): array
     {
         global $parser;
+        $this->namedDoubles = [];
+        $this->doubleLoader = null;
         $this->helpers = $this->fixtures;
         $this->constants = $this->fixtureConstants;
         $this->datasets = $this->imports = $this->required = [];
@@ -1492,7 +1562,7 @@ final class UnitCompiler
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
             }
-            $tree = $flat;
+            $tree = $this->lowerLaravelImports($flat);
             foreach (pestDeclarations($tree,[],true,constant:$this->constantValue(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
@@ -1505,6 +1575,12 @@ final class UnitCompiler
                         must(!isset($this->constants[$name]) && $this->constantValue($constant->value),$stmt,'complex constant');
                         $this->constants[$name] = $constant->value;
                     }
+                    continue;
+                }
+                if ($stmt instanceof T\Class_ && !$this->namespaced && $stmt->name) {
+                    $key = strtolower((string)$stmt->name);
+                    must(!isset($this->namedDoubles[$key]),$stmt,'duplicate named double');
+                    $this->namedDoubles[$key] = $stmt;
                     continue;
                 }
                 if ($stmt instanceof T\Function_) {
@@ -1560,6 +1636,7 @@ final class UnitCompiler
                     $this->imports[$alias] = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
                 }
             }
+            if ($this->namedDoubles) $this->registerDoubles();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
                 $saved = $this->bindings;
                 try {
@@ -1590,13 +1667,15 @@ final class UnitCompiler
         foreach ([0,1] as $mode) {
             $fn = $mode ? 'invokeStrict' : 'invokeService';
             $header = $mode ? '' : "require __DIR__.'/strict.php';\nrequire __DIR__.'/adapter.php';\n";
-            $bindings = "<?php\ndeclare(strict_types=$mode);\nnamespace PestRustUnit;\n".$header;
+            $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
+            $scope = $loaders ? "namespace {\n$loaders\n}\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
+            $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;
             $bindings .= "function $fn(int \$id,array \$args): mixed {\n    return match (\$id) {\n";
             foreach ($this->bindings as $symbol=>$id) {
                 if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
             }
             $default = $mode ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
-            $sources[] = $bindings."        default => $default,\n    };\n}\n";
+            $sources[] = $bindings."        default => $default,\n    };\n}\n".($loaders ? "}\n" : '');
         }
         return $sources;
     }
