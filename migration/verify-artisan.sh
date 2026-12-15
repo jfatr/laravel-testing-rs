@@ -31,6 +31,11 @@ use Symfony\Component\Console\Command\Command;
 test('successful',function () {
     $this->artisan('demo:ok')->expectsOutputToContain('4 records')->assertSuccessful();
 });
+test('assertion returned by a closure',function () {
+    $sweep = fn() => $this->artisan('demo:sweep')->assertSuccessful();
+    $sweep();
+    expect(1)->toBe(1);
+});
 test('explicit code',function () {
     $this->artisan('demo:fail')->assertExitCode(3);
 });
@@ -51,8 +56,8 @@ compile_suite() {
 }
 compile_suite example
 "$dest/example/run"
-sed -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
+sed -e 's/demo:sweep/demo:fail/' -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '2 passed; 3 failed' "$dest/log"
+grep -q '2 passed; 4 failed' "$dest/log"
 grep -q 'assertExitCode at PHP line' "$dest/log"

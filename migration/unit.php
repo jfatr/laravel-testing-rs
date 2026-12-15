@@ -441,7 +441,7 @@ final class UnitCompiler
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
-                return $this->responseChecks($x);
+                return $this->commandCheck($x) ?? $this->responseChecks($x);
             }
             if ($member==='expects' && $x instanceof E\MethodCall && $x->var instanceof E\MethodCall &&
                 $x->var->name instanceof Identifier && (string)$x->var->name==='jsonApi') {

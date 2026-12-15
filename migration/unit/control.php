@@ -46,11 +46,11 @@ trait UnitControl
         return "_optional_$id";
     }
 
-    private function commandCheck($expr): bool
+    private function commandCheck($expr): ?string
     {
-        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return false;
+        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
         $method = (string)$expr->name;
-        if (!in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return false;
+        if (!in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
         $base = $expr->var;
         $outputs = [];
         while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
@@ -61,7 +61,7 @@ trait UnitControl
         $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
             (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
         // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
-        if (!$direct && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return false;
+        if (!$direct && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
         $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
         foreach ($outputs as $output) {
             [$message] = argsOf($output,1);
@@ -73,11 +73,11 @@ trait UnitControl
             must($expected instanceof PhpParser\Node\Scalar\Int_ || $expected instanceof E\ClassConstFetch,$expected,'command exit code');
             $code = $this->value($expected);
         } else argsOf($expr,0);
-        $actual = $this->invoke('$args[0]->run()',[$pending]);
+        $actual = $this->invoke('$args[0]->run()',[$pending.'.clone()']);
         $assert = in_array($method,['assertFailed','assertNotExitCode'],true) ? 'assert_ne!' : 'assert_eq!';
         $this->lines[] = $assert.'('.$actual.', '.$code.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
         $this->recordCheck();
-        return true;
+        return $pending;
     }
 
     private function selection(E\Match_ $expr): string
