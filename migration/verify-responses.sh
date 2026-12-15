@@ -11,6 +11,10 @@ use Illuminate\Http\Response;
 use LaravelJsonApi\Testing\TestResponse;
 require getenv('AUTOLOAD_PATH');
 return new class {
+    public function jsonApi() { return new \LaravelJsonApi\Testing\TestBuilder(new class('testQuery') extends \PHPUnit\Framework\TestCase {}); }
+    public function resource($builder) {
+        return (new ReflectionProperty($builder,'expectedResourceType'))->getValue($builder);
+    }
     public function document(string $body,int $status=200): TestResponse {
         return new TestResponse(new Response($body,$status,['Content-Type'=>'application/vnd.api+json']),'posts');
     }
@@ -18,6 +22,12 @@ return new class {
 PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
+test('builder after a query',function () {
+    $request = $this->jsonApi()->query(['page'=>['number'=>1]]);
+    $configured = $request->expects('posts');
+    expect($configured)->toBe($request);
+    expect($this->resource($configured))->toBe('posts');
+});
 test('accepted with empty body',function () {
     $this->document('',202)->assertNoContent(202);
 });
@@ -40,8 +50,8 @@ compile_suite() {
 }
 compile_suite example
 "$dest/example/run"
-sed -e "s/assertNoContent(202)/assertNoContent(204)/" -e "s/'id'=>'7'/'id'=>'8'/" -e "s/Count(1,'data')/Count(2,'data')/" -e "s/'title'=>'Invalid'/'title'=>'Other'/" "$dest/example.php" > "$dest/bad.php"
+sed -e "s/expects('posts')/expects('comments')/" -e "s/assertNoContent(202)/assertNoContent(204)/" -e "s/'id'=>'7'/'id'=>'8'/" -e "s/Count(1,'data')/Count(2,'data')/" -e "s/'title'=>'Invalid'/'title'=>'Other'/" "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/log"
+grep -q '0 passed; 5 failed' "$dest/log"
 grep -q 'assertJsonCount at PHP line' "$dest/log"

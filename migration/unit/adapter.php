@@ -117,6 +117,11 @@ function mockTarget(\Mockery\MockInterface $mock): \Mockery\MockInterface
     return $mock;
 }
 
+function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilder $target): object
+{
+    return $target;
+}
+
 function asClosure(\Closure $value): \Closure
 {
     return $value;

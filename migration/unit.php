@@ -452,7 +452,8 @@ final class UnitCompiler
                 return $this->spyCheck($x,$this->value($x->var));
             }
             if ($x instanceof E\MethodCall && in_array($member,['shouldReceive','shouldNotReceive','expects','shouldIgnoreMissing','shouldAllowMockingProtectedMethods'],true)) {
-                return $this->call('mockTarget($args[0])->'.$member,$x,[$this->value($x->var)]);
+                $guard = $member==='expects' ? 'expectsTarget' : 'mockTarget';
+                return $this->call($guard.'($args[0])->'.$member,$x,[$this->value($x->var)]);
             }
             if ($x instanceof E\MethodCall && in_array($member,['mock','partialMock','spy'],true) &&
                 (($x->var instanceof E\Variable && $x->var->name==='this') || (called($x->var,['test']) && !$x->var->args))) {
