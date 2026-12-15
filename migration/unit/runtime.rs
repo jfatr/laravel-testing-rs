@@ -265,6 +265,10 @@ fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Res
 }
 
 fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
+    checked_exception(result, class, message).map(|_| ())
+}
+
+fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
     let error = result
         .err()
         .ok_or("service did not throw")?
@@ -279,7 +283,7 @@ fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> 
             "wrong exception message"
         );
     }
-    Ok(())
+    Ok(error.exception)
 }
 
 type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;

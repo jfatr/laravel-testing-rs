@@ -271,7 +271,11 @@ in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
 A parameterless, untyped function or arrow returning a literal table
-can provide rows without running registration code. Dynamic providers,
+can provide rows without running registration code. File constants can
+supply tables directly. The compiler also understands array_keys and
+array_values on tables with explicit, unique, nonnumeric string keys.
+Named rows may build strings with local helpers that use literal inputs,
+interpolation, concatenation and conditional expressions. Dynamic providers,
 external datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. A variadic parameter collects extra positional
@@ -415,7 +419,11 @@ requires a Pest runner.
 The adapter reads status and JSON from Laravel test responses. It reports
 service exceptions to Rust for supported toThrow checks and catch clauses.
 An inline toThrow may use a stored closure and a string class constant
-for the expected message. A negated single-class check rejects that
+for the expected message. A single typed inspection closure receives
+the actual exception after the type check. Its assertions run in Rust.
+PHP string values preserve arbitrary bytes, including invalid UTF-8.
+Test names and dataset labels still require valid text.
+A negated single-class check rejects that
 exception and its subclasses. Worker or transport failures still fail
 the case. assertNoContent accepts a literal status code (default 204)
 and checks the body separately.

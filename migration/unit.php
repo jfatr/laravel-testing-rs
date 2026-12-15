@@ -745,7 +745,7 @@ final class UnitCompiler
         }
         if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
         if ($x instanceof S\String_) {
-            if (preg_match('/[\x00-\x1f]/',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
+            if (!preg_match('//u',$x->value) || preg_match('/[\x00-\x1f]/',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
             return 'text('.quoteRs(lit($x)).')';
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
@@ -1065,8 +1065,23 @@ final class UnitCompiler
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
                         $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
-                [$class,$message,$checks] = $this->exceptionSpec($call,true);
-                $validator = $negated ? 'check_no_exception' : 'check_exception';
+                $inspect = null;
+                $first = $call->args[0]->value ?? null;
+                if (!$negated && ($first instanceof E\Closure || $first instanceof E\ArrowFunction)) {
+                    [$handler] = argsOf($call,1);
+                    must(count($handler->params)===1 && $handler->params[0]->type instanceof Name &&
+                        !$handler->params[0]->variadic,$handler,'expected one typed exception parameter');
+                    $type = $this->name($handler->params[0]->type);
+                    $class = 'text('.quoteRs(ltrim($type,'\\')).')';
+                    $message = 'None';
+                    $checks = 1;
+                    $inspect = $this->callback($handler);
+                    $caught = '_exception_'.count($this->lines);
+                    $validator = "let $caught = checked_exception";
+                } else {
+                    [$class,$message,$checks] = $this->exceptionSpec($call,true);
+                    $validator = $negated ? 'check_no_exception' : 'check_exception';
+                }
                 $negated = false;
                 $this->lines[] = $validator.'((|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
@@ -1090,6 +1105,7 @@ final class UnitCompiler
                 } else $this->value($subject->expr);
                 $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
                 $this->recordCheck($checks);
+                if ($inspect !== null) $this->invoke('$args[0]($args[1])',[$inspect,$caught]);
                 $actual = 'exception';
                 continue;
             }
@@ -1348,6 +1364,52 @@ final class UnitCompiler
         return $text instanceof S\String_ && $count instanceof S\Int_ && $count->value >= 0;
     }
 
+    // A named row can build a string from literal arguments. Never run
+    // helper code during discovery or defer side effects until after setup.
+    private function datasetBuilder(E $value): bool
+    {
+        if (!$value instanceof E\FuncCall || !$value->name instanceof Name ||
+            !$value->name->isUnqualified() || $value->isFirstClassCallable()) return false;
+        $fn = $this->helpers[(string)$value->name][0] ?? null;
+        if (!$fn || !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='string') return false;
+        foreach ($value->args as $arg) {
+            if ($arg->byRef || $arg->unpack || !$this->literalValue($arg->value)) return false;
+        }
+        foreach ($fn->params as $param) {
+            if ($param->byRef || $param->variadic || !$param->type instanceof Identifier ||
+                (string)$param->type!=='string' || ($param->default && !$param->default instanceof S\String_)) return false;
+        }
+        $body = $this->functionBody($fn->stmts);
+        if (!end($body) instanceof T\Return_) return false;
+        foreach (array_slice($body,0,-1) as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable) return false;
+        }
+        return !(new PhpParser\NodeFinder)->findFirst($body,static fn($node) =>
+            $node instanceof E && !($node instanceof S\String_ || $node instanceof S\InterpolatedString ||
+                $node instanceof E\Variable || $node instanceof E\BinaryOp\Concat ||
+                $node instanceof E\BinaryOp\Identical || $node instanceof E\Ternary || $node instanceof E\Assign));
+    }
+
+    private function datasetTable(E $expr): E
+    {
+        if ($expr instanceof E\ConstFetch && $expr->name->isUnqualified()) {
+            return $this->constants[(string)$expr->name] ?? $expr;
+        }
+        if (!called($expr,['array_keys','array_values']) || count($expr->args)!==1) return $expr;
+        [$input] = argsOf($expr,1);
+        $table = $this->datasetTable($input);
+        if (!$table instanceof E\Array_ || !$this->constantValue($table)) return $expr;
+        $seen = $rows = [];
+        foreach ($table->items as $item) {
+            if (!$item->key instanceof S\String_ || is_numeric($item->key->value) ||
+                isset($seen[$item->key->value])) return $expr;
+            $seen[$item->key->value] = true;
+            $rows[] = new PhpParser\Node\ArrayItem((string)$expr->name==='array_keys' ? $item->key : $item->value);
+        }
+        return new E\Array_($rows);
+    }
+
     private function datasetRows($table): array
     {
         if ($table instanceof S\String_) {
@@ -1360,6 +1422,7 @@ final class UnitCompiler
             elseif (!$table->uses && count($table->stmts)===1 && $table->stmts[0] instanceof T\Return_ &&
                 $table->stmts[0]->expr) $table = $table->stmts[0]->expr;
         }
+        $table = $this->datasetTable($table);
         must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
         $rows = $keys = [];
         foreach ($table->items as $item) {
@@ -1380,7 +1443,7 @@ final class UnitCompiler
             foreach ($values as $value) {
                 if ($item->key && ($value instanceof E\ArrowFunction || ($value instanceof E\Closure && !$value->uses)) &&
                     !$value->byRef && !$value->attrGroups) continue;
-                if ($item->key && ($this->constantValue($value) || $this->repeatedString($value))) continue;
+                if ($item->key && ($this->constantValue($value) || $this->repeatedString($value) || $this->datasetBuilder($value))) continue;
                 must($this->literalValue($value),$item,'literal dataset required');
             }
             if ($item->key) {

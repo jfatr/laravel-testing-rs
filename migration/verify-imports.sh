@@ -26,6 +26,25 @@ final class LocalReader implements Reader {
     public function read(): int { return 7; }
 }
 const LIMIT = 3;
+const CODES = ['AA'=>1,'BB'=>2];
+function labelFor(string $name, string $unit = ''): string {
+    $suffix = $unit === '' ? '' : " ($unit)";
+    return "{$name}{$suffix}";
+}
+test('keys',function(string $code){
+    expect(strlen($code))->toBe(2);
+})->with(array_keys(CODES));
+test('builder',function(string $label){
+    expect($label)->toBe('length (cm)');
+})->with(['sample'=>[labelFor('length','cm')]]);
+test('inspect the thrown exception',function(){
+    expect(fn()=>throw new DomainException('rejected'))->toThrow(function (DomainException $error): void {
+        expect($error->getMessage())->toBe('rejected');
+    });
+});
+test('binary literal',function(){
+    expect(strlen("\xff\xfe"))->toBe(2);
+});
 $flag = true;
 describe('outer', function () use ($flag) {
     test('branches',function () use ($flag) {
@@ -115,10 +134,23 @@ compile_suite() {
 }
 compile_suite input
 "$dest/input/run"
-sed -e 's/true => $state->clean()/true => null/' -e "s/toBe('bad')/toBe('other')/" -e 's/n)->toBe(3)/n)->toBe(4)/' -e 's/Index())->toBe(2)/Index())->toBe(3)/' -e 's/total)->toBe(8)/total)->toBe(9)/' -e 's/seed:alice/seed:bob/' -e 's/toBe(7)/toBe(8)/' -e "s/'bar'/'oo'/" -e "s/toBe('')/toBe('x')/" "$dest/input.php" > "$dest/mutant.php"
+sed \
+    -e 's/length (cm)/length (m)/' \
+    -e 's/strlen($code))->toBe(2)/strlen($code))->toBe(1)/' \
+    -e "s/toBe('rejected')/toBe('other')/" \
+    -e 's/"))->toBe(2)/"))->toBe(3)/' \
+    -e 's/true => $state->clean()/true => null/' \
+    -e "s/toBe('bad')/toBe('other')/" \
+    -e 's/n)->toBe(3)/n)->toBe(4)/' \
+    -e 's/Index())->toBe(2)/Index())->toBe(3)/' \
+    -e 's/total)->toBe(8)/total)->toBe(9)/' \
+    -e 's/seed:alice/seed:bob/' \
+    -e 's/toBe(7)/toBe(8)/' \
+    -e "s/'bar'/'oo'/" \
+    -e "s/toBe('')/toBe('x')/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 11 failed' "$dest/errors"
+grep -q '0 passed; 16 failed' "$dest/errors"
 
 if php -r 'exit(extension_loaded("gd") ? 0 : 1);'; then
     cat > "$dest/gd.php" <<'PHP'
