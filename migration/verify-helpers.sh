@@ -21,6 +21,7 @@ use App\Calculator;
 test('uses defaults', function () {
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
     expect($mapped)->toBe(['left'=>2,'right'=>3]);
+    expect(calculate(default: 7, input: []))->toBe(14);
     expect(calculate([]))->toBe(20)->and(calculate(['number'=>'5']))->toBe(10);
     expect(fn()=>Calculator::reject())->toThrow(DomainException::class,'invalid');
 });
@@ -41,6 +42,11 @@ sed 's/invalid value/unexpected/' "$dest/bootstrap.php" > "$dest/mutant.php"
 if UNIT_BOOTSTRAP="$dest/mutant.php" "$dest/out/run" > "$dest/log"; then exit 1; fi
 grep -q 'wrong exception message' "$dest/log"
 echo '<?php test("cycle",function(){ expect(recursiveHelper())->toBeNull(); });' > "$dest/cycle.php"
+echo '<?php test("bad name",function(){ expect(calculate(input: [], missing: 1))->toBe(20); });' > "$dest/unknown.php"
+status=0
+php migration/unit.php "$dest/unknown.php" "$dest/unknown" "$dest/shared.php" || status=$?
+test "$status" = 2
+test ! -f "$dest/unknown/tests.rs"
 status=0
 php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php" || status=$?
 test "$status" = 2

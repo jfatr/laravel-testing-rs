@@ -19,6 +19,7 @@ final class UnitCompiler
         'parse_url','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
     private array $constants = [];
+    private array $datasets = [];
     private array $required = [];
     private array $variables = [];
     private array $bindings = [];
@@ -38,7 +39,11 @@ final class UnitCompiler
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
-        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone'],true) || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called');
+        must(in_array($name,['Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone',
+            'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
+            'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
+            str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called');
         return '\\'.$name;
     }
 
@@ -155,6 +160,13 @@ final class UnitCompiler
                 [$resource] = argsOf($x,1);
                 return $this->invoke('jsonApiType($args[0],$args[1])',[$this->value($x->var),$this->value($resource)]);
             }
+            if ($x instanceof E\MethodCall && in_array($member,['shouldReceive','shouldNotReceive','expects'],true)) {
+                return $this->call('mockTarget($args[0])->'.$member,$x,[$this->value($x->var)]);
+            }
+            if ($x instanceof E\MethodCall && in_array($member,['mock','partialMock','spy'],true) &&
+                (($x->var instanceof E\Variable && $x->var->name==='this') || (called($x->var,['test']) && !$x->var->args))) {
+                return $this->call('$args[0]->'.$member,$x,[$this->value($x->var)]);
+            }
             must(!preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
             $object = $this->value($x->var);
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
@@ -264,7 +276,13 @@ final class UnitCompiler
         }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
-            $symbol = $this->name($x->class).'::'.$x->name;
+            $class = $this->name($x->class);
+            $symbol = $class.'::'.$x->name;
+            if ($class==='\\Mockery' && $x instanceof E\StaticCall) {
+                must(in_array((string)$x->name,['mock','spy','namedMock','any','type','on','subset','contains',
+                    'anyOf','not','notAnyOf','pattern','mustBe','close'],true),$x,'unsupported Mockery operation');
+                return $this->call($symbol,$x);
+            }
             $args = [];
             if ($x instanceof E\StaticCall) {
                 must(!preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
@@ -443,28 +461,65 @@ final class UnitCompiler
         must(!$negated && $actual !== null,$x,'incomplete expectation');
     }
 
+    private function rowLabel(array $values): string
+    {
+        $parts = [];
+        foreach ($values as $v) {
+            if (count($parts)===3) {
+                $parts[] = '…';
+                break;
+            }
+            if ($v instanceof S\String_) {
+                must(strlen($v->value)<=36 && !preg_match('/[\x00-\x1f\x7f]/',$v->value),$v,'complex dataset label');
+                $parts[] = "'".str_replace('...','…',$v->value)."'";
+            } elseif ($v instanceof S\Int_) $parts[] = (string)$v->value;
+            elseif ($v instanceof E\UnaryMinus && $v->expr instanceof S\Int_) $parts[] = (string)(-$v->expr->value);
+            elseif ($v instanceof E\ConstFetch) $parts[] = strtolower((string)$v->name);
+            elseif ($v instanceof E\Array_) $parts[] = '['.$this->rowLabel(array_map(fn($i)=>$i->value,$v->items)).']';
+            else throw new DomainException('complex dataset label');
+        }
+        return implode(', ',$parts);
+    }
+
     private function variants($case): array
     {
         if (!$case instanceof E\MethodCall) return [[$case,null,[]]];
         must($case->name instanceof Identifier && (string)$case->name==='with' && called($case->var,['it','test']),$case,'modifier');
         [$table] = argsOf($case,1);
-        must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
-        $rows = [];
-        foreach ($table->items as $item) {
-            must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ &&
-                !is_numeric($item->key->value) && $item->value instanceof E\Array_,$table,'named rows required');
-            $name = lit($item->key);
-            must(!isset($rows[$name]),$item,'duplicate row');
-            $values = [];
-            foreach ($item->value->items as $arg) {
-                must($arg && !$arg->key && !$arg->unpack && !$arg->byRef && ($arg->value instanceof S\String_ ||
-                    $arg->value instanceof S\Int_ || $arg->value instanceof S\Float_ || $arg->value instanceof E\ConstFetch),
-                    $item,'literal dataset required');
-                $values[] = $arg->value;
-            }
-            $rows[$name] = [$case->var,$name,$values];
+        if ($table instanceof S\String_) {
+            must(isset($this->datasets[$table->value]),$table,'external dataset');
+            $table = $this->datasets[$table->value];
         }
-        return array_values($rows);
+        must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
+        $rows = $keys = [];
+        foreach ($table->items as $item) {
+            must($item && !$item->unpack && !$item->byRef,$table,'dataset spread or reference');
+            $values = [];
+            if ($item->value instanceof E\Array_) {
+                foreach ($item->value->items as $arg) {
+                    must($arg && !$arg->key && !$arg->unpack && !$arg->byRef,$item,'dataset argument modifier');
+                    $values[] = $arg->value;
+                }
+            } else $values[] = $item->value;
+            foreach ($values as $value) must($this->literalValue($value),$item,'literal dataset required');
+            if ($item->key) {
+                must($item->key instanceof S\String_ && !is_numeric($item->key->value),$item,'dataset key');
+                $key = lit($item->key);
+                must(!isset($keys[$key]),$item,'duplicate row');
+                $keys[$key] = true;
+                $label = 'dataset "'.$key.'"';
+            } else $label = '('.$this->rowLabel($values).')';
+            $rows[] = [$case->var,$label,$values];
+        }
+        $counts = array_count_values(array_column($rows,1));
+        $seen = [];
+        foreach ($rows as $i=>[, $label]) {
+            if ($counts[$label]>1) {
+                $seen[$label] = ($seen[$label] ?? 0)+1;
+                $rows[$i][1] .= ' #'.$seen[$label];
+            }
+        }
+        return $rows;
     }
 
     private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params): array
@@ -487,7 +542,7 @@ final class UnitCompiler
             $this->variables = [];
         }
         $setupChecks = $this->checks;
-        if ($dataset !== null) $label .= ' with data set "dataset "'.$dataset.'""';
+        if ($dataset !== null) $label .= ' with data set "'.$dataset.'"';
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
             $value = $params[$j];
@@ -497,8 +552,10 @@ final class UnitCompiler
             must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                 (!$type || ($type instanceof Identifier && ((string)$type === 'mixed' || ($null && $nullable) ||
                 ((string)$type === 'string' && $value instanceof S\String_) ||
-                ((string)$type === 'int' && $value instanceof S\Int_) ||
-                ((string)$type === 'float' && $value instanceof S\Float_)))),$param,'parameter coercion');
+                ((string)$type === 'array' && $value instanceof E\Array_) ||
+                ((string)$type === 'bool' && $value instanceof E\ConstFetch && !$null) ||
+                ((string)$type === 'int' && ($value instanceof S\Int_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Int_))) ||
+                ((string)$type === 'float' && ($value instanceof S\Float_ || ($value instanceof E\UnaryMinus && $value->expr instanceof S\Float_)))))),$param,'parameter coercion');
             $this->variables[$param->var->name] = 'arg_'.$j;
             $this->lines[] = 'let arg_'.$j.' = '.$this->value($value).';';
         }
@@ -530,7 +587,7 @@ final class UnitCompiler
     {
         global $parser;
         $this->helpers = $this->fixtures;
-        $this->constants = $this->bindings = $this->imports = $this->required = [];
+        $this->datasets = $this->constants = $this->bindings = $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
         $tree = $parser->parse($source) ?? [];
         $inventory = new PestInventory;
@@ -565,13 +622,21 @@ final class UnitCompiler
                     continue;
                 }
                 if ($stmt instanceof T\Function_) {
-                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','uses',...self::FUNCTIONS],true),$stmt,'shadowed function');
+                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','uses','dataset',...self::FUNCTIONS],true),$stmt,'shadowed function');
                     $name = (string)$stmt->name;
                     must(!isset($this->helpers[$name]),$stmt,'duplicate helper');
                     $this->helpers[$name] = [$stmt,null,$this->strict];
                     continue;
                 }
                 $x = $stmt instanceof T\Expression ? $stmt->expr : null;
+                if (called($x,['dataset'])) {
+                    [$name,$table] = argsOf($x,2);
+                    $key = lit($name);
+                    must(!isset($this->datasets[$key]) && ($table instanceof E\Array_ ||
+                        $table instanceof E\Closure || $table instanceof E\ArrowFunction),$x,'unsupported dataset registration');
+                    $this->datasets[$key] = $table;
+                    continue;
+                }
                 if (called($x,['uses'])) {
                     must($x->args,$x,'empty uses');
                     foreach (argsOf($x,count($x->args)) as $arg) {
@@ -610,7 +675,7 @@ final class UnitCompiler
                         $id = (string)$i.($dataset===null ? '' : '_'.$j);
                         $generated[] = $this->compileCase($node,$parents,$locals,$hooks,$cleanup,$id,$dataset,$params);
                     }
-                    $report[$generated[0][0]['calls'] ? 'service':'standalone']++;
+                    $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
                     foreach ($generated as [$row,$body]) {
                         $report['cases'][] = $row;
                         $code[] = $body;

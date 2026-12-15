@@ -36,11 +36,24 @@ reference parameters and object destruction timing require review.
 ## Translation scope
 
 Supported syntax includes simple beforeEach hooks, a single afterEach,
-nested describe groups, named scalar datasets, array captures by value,
+nested describe groups, literal datasets, array captures by value,
 object construction, class constants, named arguments, method calls,
 properties and scalar operations. Simple local and shared helper bodies
 are translated together with their callers. Unsupported steps discard
 the entire case. An unsupported dataset row discards its declaration.
+
+Inline tables and file-local dataset registrations accept named rows,
+scalar shorthand and positional lists of literal arguments. Anonymous
+rows use compact labels with duplicate counters. Dynamic providers,
+external datasets and labels that require unsupported formatting go to
+review. Named helper arguments are evaluated in source order before
+binding them to parameters. Unknown or repeated names reject the case.
+
+Mockery doubles require Mockery in the application's Composer autoloader.
+The adapter verifies outstanding expectations at shutdown. A failed
+verification fails the Rust test even if its own assertions passed.
+The manifest counts Rust checks only. Mockery verification does not add
+to this count. Context mock helpers need a configured Laravel test object.
 
 Literal file constants can contain nested arrays. PHP normalizes dynamic
 array keys and handles spread, overwrite and append operations. Writes
@@ -71,6 +84,8 @@ failure can prevent cleanup.
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh
     bash migration/verify-control.sh
+    bash migration/verify-datasets.sh
+    bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
 

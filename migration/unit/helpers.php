@@ -68,7 +68,22 @@ trait UnitHelpers
             $call,'recursive or attributed helper');
         must(count($call->args)<=count($fn->params),$call,'helper argument count');
         $actuals = [];
-        foreach (argsOf($call,count($call->args)) as $arg) $actuals[] = $this->value($arg);
+        $positions = [];
+        foreach ($fn->params as $i=>$param) $positions[$param->var->name] = $i;
+        $named = false;
+        foreach ($call->args as $i=>$arg) {
+            must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'helper argument modifier');
+            if ($arg->name) {
+                $named = true;
+                $i = $positions[(string)$arg->name] ?? null;
+            } else must(!$named,$arg,'positional argument after named argument');
+            must($i !== null && !isset($actuals[$i]),$arg,'unknown or duplicate helper argument');
+            // Evaluate in call order before binding to the declaration's parameter order.
+            $value = $this->value($arg->value);
+            $id = '_actual_'.count($this->lines);
+            $this->lines[] = "let $id = $value;";
+            $actuals[$i] = $id;
+        }
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict];
         $this->expanding[$name] = true;
         try {

@@ -36,6 +36,11 @@ function requireContext(string $type): void
     throw new \RuntimeException("Missing test context requirement: $type");
 }
 
+function mockTarget(\Mockery\MockInterface $mock): \Mockery\MockInterface
+{
+    return $mock;
+}
+
 function asClosure(\Closure $value): \Closure
 {
     return $value;
@@ -138,3 +143,14 @@ function dispatch(string $line): void
 
 Registry::$context = require $argv[1];
 while (($line = fgets(STDIN)) !== false) dispatch($line);
+
+// A missing expected call is reported only when the mock container closes.
+// Application::finish waits for this exit status before accepting the case.
+if (class_exists(\Mockery::class,false)) {
+    try {
+        \Mockery::close();
+    } catch (\Throwable $failure) {
+        fwrite(STDERR,$failure::class.': '.$failure->getMessage().PHP_EOL);
+        exit(1);
+    }
+}
