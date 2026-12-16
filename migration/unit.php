@@ -1025,6 +1025,10 @@ final class UnitCompiler
                 '\\Laravel\\Telescope\\Telescope::$hiddenRequestParameters'],true)) return $this->invoke($symbol,[]);
             return $this->invoke($this->doubleProperty($x),[]);
         }
+        if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
+            (string)$x->name==='bind' && $this->name($x->class,true)==='\\Closure') {
+            return $this->boundAccess($x);
+        }
         if ($x instanceof E\FuncCall && $x->name instanceof E\New_ && $x->name->class instanceof Name &&
             str_starts_with($this->name($x->name->class),'\\App\\')) {
             return $this->call('($args[0])',$x,[$this->value($x->name)]);

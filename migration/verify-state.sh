@@ -25,6 +25,7 @@ namespace App;
 require getenv('UNIT_AUTOLOAD');
 final class Sample {
     private string $name = 'bound';
+    private function label(string $suffix): string { return $this->name.$suffix; }
     public function __invoke(): int { return 7; }
     public function pair(array &$a,array &$b): void { $a['key'] = 1; $b[] = 2; }
     public function update(array &$values): void { $values[] = 9; }
@@ -81,6 +82,11 @@ test('mutations',function(){
     $i = 1;
     expect($i++)->toBe(1)->and($i)->toBe(2);
     expect((new Sample)())->toBe(7);
+    $reader = Closure::bind(fn(string $suffix):string=>$this->label($suffix),$object,Sample::class);
+    expect($reader('!'))->toBe('bound!');
+    Closure::bind(function(string $name): void { $this->name = $name; },$object,Sample::class)('written');
+    expect($reader('?'))->toBe('written?');
+    Closure::bind(function(string $name): void { $this->name = $name; },$object,Sample::class)('bound');
     expect(Closure::bind(fn():string=>$this->name,$object,Sample::class)())->toBe('bound');
 });
 function configureRecord(string $method,array &$items): void {

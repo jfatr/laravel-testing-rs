@@ -226,6 +226,35 @@ trait UnitDatasetExpressions
             }
             return new E\Array_($items,$expr->getAttributes());
         }
+        // A values() trait that reads all backing values preserves cases() order.
+        if (called($expr,['array_combine']) && count($expr->args)===2) {
+            [$keys,$map] = argsOf($expr,2);
+            if (!$keys instanceof E\StaticCall || !$keys->class instanceof Name ||
+                !$keys->name instanceof Identifier || (string)$keys->name!=='values' ||
+                $keys->args || !called($map,['array_map'])) return $expr;
+            [$fn,$source] = argsOf($map,2);
+            $cases = $this->enumRows($source);
+            if ($cases===$source || $this->name($source->class,true)!==$this->name($keys->class,true)) return $expr;
+            $class = ltrim($this->name($source->class,true),'\\');
+            [,$enum,$imports] = $this->enumSources[$class];
+            $uses = $enum->getTraitUses();
+            if ($enum->getMethod('values') || count($uses)!==1 || $uses[0]->adaptations ||
+                count($uses[0]->traits)!==1) return $expr;
+            $trait = $uses[0]->traits[0];
+            $name = $trait->isFullyQualified() ? (string)$trait :
+                ($imports[strtolower((string)$trait)] ?? substr($class,0,strrpos($class,'\\')+1).$trait);
+            if (!isset($this->valueTraits[$name])) return $expr;
+            $this->sourceHashes[$name] = $this->valueTraits[$name];
+            $items = [];
+            foreach ($cases->items as $item) {
+                $key = $item->value->getAttribute('backingScalar');
+                must($key instanceof S\String_,$source,'string enum backing');
+                // PHP converts canonical integer strings to positional keys.
+                if (is_int(array_key_first([$key->value=>true]))) $key = null;
+                $items[] = new ArrayItem($this->projectRow($fn,[$item->value]),$key);
+            }
+            return new E\Array_($items,$expr->getAttributes());
+        }
         if (called($expr,['array_map']) && count($expr->args)===2) {
             [$fn,$range] = argsOf($expr,2);
             if (called($range,['array_filter']) && count($range->args)===2) {

@@ -8,7 +8,8 @@ cat > "$dest/sources/context.php" <<'PHP'
 <?php
 namespace Tests\Samples;
 use PHPUnit\Framework\AssertionFailedError;
-enum Kind:string { case Remote='remote'; case Office='office'; }
+trait AllValues { public static function values(): array { return array_column(self::cases(), 'value'); } }
+enum Kind:string { use AllValues; case Remote='remote'; case Office='office'; }
 final class Counter {
     private int $n = 0;
     public function shouldFailWith(int $n): self { $this->n = $n; return $this; }
@@ -38,6 +39,9 @@ trait RecordChecks {
 }
 final class Sample {
     private const SIZE = 2;
+    public static function assertAllowed(array $flags): void {
+        if (in_array('blocked',$flags,true)) { throw new \RuntimeException('blocked flag'); }
+    }
     public static function assertSize(array $items): void {
         expect($items)->toHaveCount(self::SIZE);
     }
@@ -115,6 +119,15 @@ function choices(): array {
 function byKey(string $key): array {
     return collect(choices())->firstOrFail(fn(array $row):bool=>$row[0]===$key);
 }
+test('guard blocks',function(){
+    Tests\Samples\Sample::assertAllowed(['blocked']);
+})->throws(RuntimeException::class,'blocked flag');
+test('guard allows',function(){
+    Tests\Samples\Sample::assertAllowed(['ok']);
+})->throwsNoExceptions();
+test('combined enum keys',function(Kind $kind) {
+    expect(Kind::values())->toContain($kind->value);
+})->with(fn():array=>array_combine(Kind::values(),array_map(fn(Kind $kind):array=>[$kind],Kind::cases())));
 test('tuple assertion callback',function(){
     [, $verify] = byKey('key');
     $this->recordAssertValue(4,fn(int $n)=>$verify($n));
@@ -151,7 +164,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==17 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==21 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php

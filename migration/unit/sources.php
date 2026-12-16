@@ -7,6 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitSources
 {
     private array $enumSources = [];
+    private array $valueTraits = [];
     private array $fakeSources = [];
     private array $traitChecks = [];
     private array $staticAssertions = [];
@@ -65,9 +66,17 @@ trait UnitSources
                     $hash = hash('sha256',$source);
                     if ($node instanceof T\Class_) $this->indexLiterals($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
+                    if ($node instanceof T\Trait_ && ($method=$node->getMethod('values')) &&
+                        $method->isStatic() && $method->isPublic() && !$method->params && !$method->byRef &&
+                        $method->returnType instanceof Identifier && (string)$method->returnType==='array' &&
+                        count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+                        ($body=$method->stmts[0]->expr) instanceof E\FuncCall &&
+                        (new PhpParser\PrettyPrinter\Standard())->prettyPrintExpr($body)==="array_column(self::cases(), 'value')") {
+                        $this->valueTraits[$name] = $hash;
+                    }
                     if ($node instanceof T\Enum_) {
                         if (isset($this->enumSources[$name])) throw new DomainException("Duplicate enum $name");
-                        $this->enumSources[$name] = [$hash,$node];
+                        $this->enumSources[$name] = [$hash,$node,$imports];
                     }
                     if ($node instanceof T\Trait_ && str_starts_with($name,'Tests\\')) {
                         foreach ($node->getMethods() as $method) {
@@ -320,7 +329,12 @@ trait UnitSources
         $checks = $this->checks;
         try {
             $this->helper(new E\FuncCall(new Name('staticAssertion'),$call->args),$key);
-            must($this->checks>$checks,$call,'static helper without checks');
+            // Guard methods may be covered by throws()/throwsNoExceptions().
+            // Keep the enclosing case's check count unchanged for these.
+            $guard = count($copy->stmts)===1 && ($if=$copy->stmts[0]) instanceof T\If_ &&
+                !$if->else && !$if->elseifs && count($if->stmts)===1 &&
+                $if->stmts[0] instanceof T\Expression && $if->stmts[0]->expr instanceof E\Throw_;
+            must($this->checks>$checks || $guard,$call,'static helper without checks');
         } finally {
             unset($this->helpers[$key]);
         }

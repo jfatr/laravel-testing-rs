@@ -6,6 +6,64 @@ use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, Scalar as S};
 // Keep application doubles in PHP. Only the constructor inputs cross the bridge.
 trait UnitObjects
 {
+    // Bound access to application objects. Only typed parameter writes,
+    // service injection and direct method forwarding are admitted.
+    private function boundAccess(E\StaticCall $call): string
+    {
+        [$fn,$object,$scope] = argsOf($call,3);
+        must($scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
+            $scope->name instanceof Identifier && (string)$scope->name==='class' &&
+            str_starts_with($class=$this->name($scope->class),'\\App\\'),$call,'application scope required');
+        must(($fn instanceof E\ArrowFunction || ($fn instanceof E\Closure && !$fn->uses)) &&
+            !$fn->attrGroups && !$fn->static && !$fn->byRef,$fn,'bound access callback');
+        $params = $writes = [];
+        foreach ($fn->params as $p) {
+            must($p->type && !$p->attrGroups && !$p->default && !$p->variadic && !$p->byRef &&
+                $p->var instanceof E\Variable && is_string($p->var->name) &&
+                !in_array($p->var->name,['this','GLOBALS'],true),$p,'bound parameter');
+            $params[$p->var->name] = $this->typeSignature($p->type).' $'.$p->var->name;
+        }
+        $thisMember = static fn($e)=>$e->var instanceof E\Variable &&
+            $e->var->name==='this' && $e->name instanceof Identifier;
+        $result = null;
+        if ($fn instanceof E\ArrowFunction) $result = $fn->expr;
+        else foreach ($fn->stmts as $i=>$stmt) {
+            if ($stmt instanceof T\Return_ && $stmt->expr && $i===count($fn->stmts)-1) {
+                $result = $stmt->expr;
+                break;
+            }
+            must($stmt instanceof T\Expression && ($set=$stmt->expr) instanceof E\Assign &&
+                $set->var instanceof E\PropertyFetch && $thisMember($set->var),$stmt,'bound assignment');
+            $rhs = $set->expr;
+            if (called($rhs,['app'])) {
+                [$type] = argsOf($rhs,1);
+                must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
+                    $type->name instanceof Identifier && (string)$type->name==='class' &&
+                    str_starts_with($service=$this->name($type->class),'\\App\\'),$rhs,'bound application service');
+                $value = '\\app('.$service.'::class)';
+            } else {
+                must($rhs instanceof E\Variable && is_string($rhs->name) && isset($params[$rhs->name]),$rhs,'bound input');
+                $value = '$'.$rhs->name;
+            }
+            $writes[] = '$this->'.$set->var->name.'='.$value.';';
+        }
+        if ($result) {
+            must($result instanceof E\MethodCall && $thisMember($result) &&
+                !preg_match('/^(assert|expect|mock|should|__)/i',(string)$result->name),$result,'bound method');
+            $args = [];
+            foreach (argsOf($result,count($result->args)) as $arg) {
+                must($arg instanceof E\Variable && is_string($arg->name) && isset($params[$arg->name]),$arg,'bound argument');
+                $args[] = '$'.$arg->name;
+            }
+            $writes[] = 'return $this->'.$result->name.'('.implode(',',$args).');';
+        }
+        must($writes && ($result || ($fn->returnType instanceof Identifier && (string)$fn->returnType==='void')),
+            $fn,'bound return');
+        $type = !$result ? ': void' : ($fn->returnType ? ': '.$this->typeSignature($fn->returnType) : '');
+        $body = 'function('.implode(',',$params).')'.$type.'{'.implode('',$writes).'}';
+        return $this->invoke('\\Closure::bind('.$body.',$args[0],'.$class.'::class)',[$this->value($object)]);
+    }
+
     private SplObjectStorage $objectSites;
     private array $namedDoubles = [];
     private array $doubleLoaders = [];
