@@ -51,6 +51,19 @@ test('mutations',function(){
     expect((new Sample)())->toBe(7);
     expect(Closure::bind(fn():string=>$this->name,$object,Sample::class)())->toBe('bound');
 });
+test('lazy memoization',function(){
+    $cache = [];
+    $take = function (string $key,int $value) use (&$cache): int {
+        return $cache[$key] ??= $value;
+    };
+    expect(empty($cache['k']))->toBeTrue();
+    expect($take('k',0))->toBe(0);
+    expect($take('k',1))->toBe(0);
+    expect($cache)->toBe(['k'=>0]);
+});
+test('named data',function(array $values){
+    expect($values)->toBe(['x','x','y']);
+})->with(['spread'=>[[...array_fill(0,2,'x'),'y']]]);
 test('try writes',function(){
     $out = [];
     try {
@@ -100,3 +113,30 @@ PHP
 php migration/unit.php "$dest/TemporaryTest.php" "$dest/temp" || { cat "$dest/temp/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/temp/tests.rs" -o "$dest/temp/run"
 "$dest/temp/run"
+cat > "$dest/CounterTest.php" <<'PHP'
+<?php
+beforeEach(function(){
+    $this->count = 0;
+    $counter = &$this->count;
+    $this->increment = function() use (&$counter) {
+        $counter++;
+        return $counter;
+    };
+});
+test('retains the owner',function(){
+    expect(($this->increment)())->toBe(1);
+    expect(($this->increment)())->toBe(2);
+    expect($this->count)->toBe(2);
+});
+test('throwing callback',function(){
+    $throws = function(): never { throw new RuntimeException('rejected'); };
+    expect(fn() => $throws())->toThrow(RuntimeException::class,'rejected');
+});
+test('availability',function(){
+    exec('command -v pdftk 2>/dev/null && command -v gs 2>/dev/null', $output, $status);
+    expect(in_array($status,[0,1],true))->toBeTrue();
+});
+PHP
+php migration/unit.php "$dest/CounterTest.php" "$dest/counter" --preserve-inactive || { cat "$dest/counter/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/counter/tests.rs" -o "$dest/counter/run"
+"$dest/counter/run"

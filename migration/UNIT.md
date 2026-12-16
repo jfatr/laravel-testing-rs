@@ -64,9 +64,28 @@ Dynamic includes and executable baseline expressions are unsupported.
 
     bash migration/verify-sources.sh
 
-The manifest keeps `todo`, `skip`, skipped groups and architecture
-declarations that need Pest in review. Supported tests alongside those
-declarations can still be inspected with unit-check.php.
+By default the manifest keeps inactive declarations in review. Pass
+`--preserve-inactive` to the audit and generator to retain unconditional
+`skip` and `todo` markers as separate inactive entries. Their Rust
+functions carry `#[ignore]` and fail if forced to run. The reason is
+recorded in the manifest. Unsupported modifiers stay in review.
+
+    php migration/unit-batch.php generated --preserve-inactive --helper=tests/Pest.php tests/ExampleTest.php
+    rustc --edition 2021 generated/tests.rs -o generated/run
+    UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run
+
+Use this batch runner for runtime skip predicates, including supported
+conditional groups and markTestSkipped. It counts a runtime skip as
+ignored. Rust libtest (`rustc --test`) supports static ignores only and
+reports a runtime skip as an error. Neither runner launches Pest.
+
+Supported architecture rules use application reflection and, for
+dependency checks, the architecture object description library. Rust
+checks the resulting facts. Presets and unsupported rules stay in review.
+Run `migration/verify-{inactive,architecture,state}.sh` individually with
+the application vendor autoloader as the first argument. Temporary file
+operations use a private directory per case. Availability checks for gs
+and pdftk inspect executable paths without running a shell.
 
 ### Reading audit results
 
@@ -585,7 +604,7 @@ and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test
 body is wrapped. Setup and cleanup failures propagate independently.
-Exception codes, multiple throws modifiers and skipped tests go to review.
+Exception codes and multiple throws modifiers go to review.
 Property reads can use a variable name. For Countable objects, toHaveCount
 and toBeEmpty inspect the PHP object without replacing the chain subject.
 Catch clauses match PHP classes and interfaces and can use the exception

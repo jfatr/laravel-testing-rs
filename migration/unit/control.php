@@ -681,7 +681,15 @@ trait UnitControl
                 }
             }
         }
-        $value = $this->functionResult($callback,$expr);
+        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='never') {
+            if ($callback instanceof E\Closure) {
+                must($last instanceof T\Expression && $last->expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = 'Null'; // The final throw was emitted by statement().
+            } else {
+                must($expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = $this->value($expr);
+            }
+        } else $value = $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         $this->references = $outerRefs;

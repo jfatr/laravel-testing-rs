@@ -949,12 +949,12 @@ function recordHistory(\Closure $append): callable
     return \GuzzleHttp\Middleware::history($entries);
 }
 
-function ghostscriptStatus(): int
+function pdfToolStatus(string $tool): int
 {
     $path = getenv('PATH');
-    if ($path===false) throw new \Error('Missing PATH for the Ghostscript probe');
+    if ($path===false) throw new \Error('Missing PATH for the PDF tool probe');
     foreach (explode(PATH_SEPARATOR,$path) as $dir) {
-        $binary = ($dir==='' ? '.' : $dir).'/gs';
+        $binary = ($dir==='' ? '.' : $dir).'/'.$tool;
         if (is_file($binary) && is_executable($binary)) return 0;
     }
     return 1;

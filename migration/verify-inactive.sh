@@ -10,6 +10,9 @@ test('unconditional',function(){ expect(false)->toBeTrue(); })->skip('retired');
 describe('disabled',function(){
     test('nested',function(){ expect(false)->toBeTrue(); });
 })->skip('closed');
+describe('conditional group',function(){
+    test('child',function(){ expect(false)->toBeTrue(); });
+})->skip(fn (): bool => true,'not installed');
 test('conditional',function(){ expect(false)->toBeTrue(); })->skip(fn():bool => true,'not available');
 test('runs',function(){ expect(true)->toBeTrue(); })->skip(fn():bool => false);
 test('dynamic',function(){
@@ -20,7 +23,7 @@ PHP
 php migration/unit-batch.php "$dest/out" --preserve-inactive "$dest/ExampleTest.php"
 rustc --edition 2021 -Dwarnings "$dest/out/tests.rs" -o "$dest/batch"
 "$dest/batch" --test-threads=3 > "$dest/log"
-grep -q '5 ignored' "$dest/log"
+grep -q '6 ignored' "$dest/log"
 grep -q '1 passed; 0 failed' "$dest/log"
 grep -q 'skipped: not configured' "$dest/log"
 rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/tests"

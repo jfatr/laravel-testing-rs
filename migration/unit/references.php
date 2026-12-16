@@ -5,6 +5,56 @@ use PhpParser\Node\{Expr as E, Stmt as T};
 
 trait UnitReferences
 {
+    // An initialized counter shared by non-static callbacks through
+    // $alias = &$this->counter must keep the original object as its owner.
+    private function hookAliases(array $hook): array
+    {
+        foreach ($hook as $index=>$statement) {
+            if (!$statement instanceof T\Expression || !$statement->expr instanceof E\AssignRef) continue;
+            $link = $statement->expr;
+            $field = $link->expr;
+            $init = $hook[$index-1]->expr ?? null;
+            must($link->var instanceof E\Variable && is_string($link->var->name) &&
+                $field instanceof E\PropertyFetch && $field->var instanceof E\Variable &&
+                $field->var->name==='this' && $field->name instanceof PhpParser\Node\Identifier &&
+                $init instanceof E\Assign && $init->var instanceof E\PropertyFetch &&
+                $init->var->var instanceof E\Variable && $init->var->var->name==='this' &&
+                $init->var->name instanceof PhpParser\Node\Identifier &&
+                (string)$init->var->name===(string)$field->name &&
+                $init->expr instanceof PhpParser\Node\Scalar\Int_, $link,'unsupported property reference');
+            $alias = $link->var->name;
+            $visitor = new class($alias,$field) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private string $alias,private E\PropertyFetch $field) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if (!$node instanceof E\Closure) return null;
+                    foreach ($node->uses as $use) {
+                        if ($use->var->name!==$this->alias) continue;
+                        must(!$node->static && $use->byRef && count($node->uses)===1 && !$node->params,
+                            $node,'complex property reference capture');
+                        $copy = clone $node;
+                        $copy->uses = [];
+                        $replace = new class($this->alias,$this->field) extends PhpParser\NodeVisitorAbstract {
+                            public function __construct(private string $alias,private E\PropertyFetch $field) {}
+                            public function enterNode(PhpParser\Node $node) {
+                                must(!$node instanceof PhpParser\Node\FunctionLike && !$node instanceof E\AssignRef,
+                                    $node,'nested property reference');
+                                return $node instanceof E\Variable && $node->name===$this->alias ? $this->field : null;
+                            }
+                        };
+                        $copy->stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$replace))->traverse($node->stmts);
+                        return $copy;
+                    }
+                    return PhpParser\NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+            };
+            $rest = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse(array_slice($hook,$index+1));
+            must(!(new PhpParser\NodeFinder)->findFirst([...array_slice($hook,0,$index),...$rest],
+                fn($node)=>$node instanceof E\Variable && $node->name===$alias),$link,'escaping property alias');
+            return [...array_slice($hook,0,$index),...$rest];
+        }
+        return $hook;
+    }
+
     /** Shared Rust cells in the current PHP function, indexed by local variable name. */
     private array $references = [];
 

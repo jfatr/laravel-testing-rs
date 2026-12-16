@@ -7,6 +7,39 @@ trait UnitInactive
 {
     private bool $preserveInactive = false;
 
+    // Lower a simple conditional group to the same runtime predicate on
+    // each direct child. Keep the original tree intact for the inventory.
+    private function conditionalGroups(array $tree): array
+    {
+        if (!$this->preserveInactive) return $tree;
+        foreach ($tree as $index=>$statement) {
+            if (!$statement instanceof T\Expression) continue;
+            $call = $statement->expr;
+            if (!$call instanceof E\MethodCall || !$call->name instanceof Identifier ||
+                (string)$call->name!=='skip' || !called($call->var,['describe']) ||
+                !(($call->args[0]->value ?? null) instanceof E\ArrowFunction)) continue;
+            $closure = $call->var->args[1]->value ?? null;
+            if (!$closure instanceof E\Closure) continue;
+            $body = clone $closure;
+            foreach ($closure->stmts as $i=>$child) {
+                if ($child instanceof T\Nop) continue;
+                if (!$child instanceof T\Expression) continue 2;
+                if (called($child->expr,['beforeEach','afterEach'])) continue;
+                $base = $child->expr;
+                while ($base instanceof E\MethodCall) $base = $base->var;
+                if (!called($base,['it','test'])) continue 2;
+                $predicate = clone $call;
+                $predicate->var = $child->expr;
+                $body->stmts[$i] = new T\Expression($predicate,$child->getAttributes());
+            }
+            $group = clone $call->var;
+            $group->args[1] = clone $group->args[1];
+            $group->args[1]->value = $body;
+            $tree[$index] = new T\Expression($group,$statement->getAttributes());
+        }
+        return $tree;
+    }
+
     private function skipCase(?E $message): void
     {
         $reason = $message ? $this->value($message) : 'text("Skipped by source")';

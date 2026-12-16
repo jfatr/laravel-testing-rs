@@ -35,7 +35,9 @@ final class UnitCompiler
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
         'PATHINFO_DIRNAME','ENT_QUOTES','ENT_HTML5',
-        'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
+        'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','NAN','INF','CURLE_COULDNT_CONNECT','CURLE_COULDNT_RESOLVE_HOST',
+        'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
+        'PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
@@ -44,7 +46,7 @@ final class UnitCompiler
     private const FUNCTIONS = [
         'array_find','array_any','array_all','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
         'pack','substr_replace','preg_replace_callback','getimagesizefromstring','get_declared_classes',
-        'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage',
+        'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage','memory_get_usage','memory_get_peak_usage','getcwd',
         'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_digit','version_compare',
         'strcmp','chr','date_default_timezone_get','stream_get_wrappers','cache','encrypt','decrypt','abort',
         'array_key_first','is_link','is_writable','array_diff_key','array_intersect','array_chunk','gettype',
@@ -134,7 +136,7 @@ final class UnitCompiler
             'ZipArchive','RecursiveDirectoryIterator','RecursiveIteratorIterator','FilesystemIterator','SplFileInfo',
             'Webklex\\PHPIMAP\\Support\\MessageCollection','Webklex\\PHPIMAP\\Folder',
             'Workflow\\Models\\StoredWorkflow','Workflow\\WorkflowStub','Aws\\MockHandler',
-            'Aws\\DynamoDb\\Exception\\DynamoDbException','LaravelJsonApi\\Core\\Facades\\JsonApi',
+            'Aws\\DynamoDb\\Exception\\DynamoDbException','LaravelJsonApi\\Core\\Facades\\JsonApi','LaravelJsonApi\\Validation\\Rules\\AllowedIncludePaths',
             'Laravel\\Mcp\\Response','Laravel\\Mcp\\Server\\Testing\\TestResponse','Laravel\\Telescope\\Telescope',
             'Rap2hpoutre\\FastExcel\\FastExcel','Barryvdh\\DomPDF\\Facade\\Pdf','OpenSpout\\Writer\\XLSX\\Writer',
             'OpenSpout\\Reader\\XLSX\\Reader','Symfony\\Component\\Mime\\Address',
@@ -484,6 +486,23 @@ final class UnitCompiler
         }
         if ($x instanceof E\PropertyFetch && $x->var->getAttribute('fakeReceiver') && $x->name instanceof Identifier)
             return $this->invoke('fakeField($args[0],'.var_export((string)$x->name,true).')',[$this->value($x->var)]);
+        if ($x instanceof E\AssignOp\Coalesce && $x->var instanceof E\ArrayDimFetch && $x->var->dim &&
+            $x->var->var instanceof E\Variable && is_string($name=$x->var->var->name) &&
+            isset($this->references[$name],$this->variables[$name])) {
+            $key = '_memo_key_'.count($this->lines);
+            $index = $this->value($x->var->dim);
+            $this->lines[] = "let $key = $index;";
+            $existing = $this->invoke('($args[0][$args[1]] ?? null)',[$this->localValue($name),$key.'.clone()']);
+            $result = '_memo_'.count($this->lines);
+            $this->lines[] = "let $result = match $existing { Null => {";
+            $value = $this->value($x->expr);
+            $this->lines[] = "let _fresh = $value;";
+            $updated = $this->invoke('(static function($a,$k,$v){$a[$k]=$v;return $a;})(...$args)',
+                [$this->localValue($name),$key,'_fresh.clone()']);
+            $this->assignLocal($name,$updated);
+            $this->lines[] = '_fresh }, found => found };';
+            return $result;
+        }
         if ($x instanceof E\AssignOp\Coalesce && $x->var instanceof E\Variable &&
             is_string($x->var->name) && isset($this->variables[$x->var->name])) {
             $this->statement(new T\Expression($x));
@@ -501,8 +520,9 @@ final class UnitCompiler
             return $this->invoke('literalBaseline($args[0])',[$this->value($x->expr)]);
         }
         if ($x instanceof E\Clone_) return $this->invoke('(clone $args[0])',[$this->value($x->expr)]);
-        if ($x instanceof E\Isset_ && count($x->vars)===1) {
-            $target = $x->vars[0];
+        if ($x instanceof E\Empty_ || ($x instanceof E\Isset_ && count($x->vars)===1)) {
+            $empty = $x instanceof E\Empty_;
+            $target = $empty ? $x->expr : $x->vars[0];
             $access = '';
             $keys = [];
             while ($target instanceof E\ArrayDimFetch || $target instanceof E\PropertyFetch) {
@@ -518,10 +538,10 @@ final class UnitCompiler
                 $target = $target->var;
             }
             $base = $this->value($target);
-            if ($access==='') return 'Bool('.$base.' != Null)';
+            if ($access==='') return $empty ? 'Bool(!('.$base.').truthy())' : 'Bool('.$base.' != Null)';
             $args = [$base];
             foreach ($keys as $key) $args[] = $this->value($key);
-            return $this->invoke('isset($args[0]'.$access.')',$args);
+            return $this->invoke(($empty?'empty':'isset').'($args[0]'.$access.')',$args);
         }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
             called($x->expr,['database_path'])) {
@@ -775,6 +795,11 @@ final class UnitCompiler
                 $mode instanceof S\String_ && preg_match('/^[rwa](?:b?\+?|\+b)$/D',$mode->value),
                 $x,'expected a temporary stream');
             return $this->invoke('FixtureStreams::'.($memory?'open':'openFile').'($args[0],$args[1])',$values);
+        }
+        if (called($x,['fwrite']) && count($x->args)===2 &&
+            ($x->args[0]->value ?? null) instanceof E\ConstFetch && (string)$x->args[0]->value->name==='STDERR') {
+            [, $message] = argsOf($x,2);
+            return $this->invoke('fwrite(STDERR,$args[0])',[$this->value($message)]);
         }
         if (called($x,['ftruncate','fputcsv','fgetcsv','rewind','stream_get_contents','fclose','fwrite','fread','fseek','ftell','feof'])) {
             $args = argsOf($x,count($x->args));
@@ -1595,12 +1620,19 @@ final class UnitCompiler
         }
         if ($this->preserveInactive && called($x,['exec']) && count($x->args)===3) {
             [$cmd,$output,$status] = argsOf($x,3);
-            must($cmd instanceof S\String_ && $cmd->value==='command -v gs 2>/dev/null' &&
+            $probe = $cmd instanceof S\String_ ? match ($cmd->value) {
+                'command -v gs 2>/dev/null' => 'pdfToolStatus("gs")',
+                'command -v pdftk 2>/dev/null' => 'pdfToolStatus("pdftk")',
+                'command -v pdftk 2>/dev/null && command -v gs 2>/dev/null' =>
+                    '(pdfToolStatus("pdftk") ?: pdfToolStatus("gs"))',
+                default => null,
+            } : null;
+            must($probe!==null &&
                 $output instanceof E\Variable && $status instanceof E\Variable && is_string($output->name) &&
                 is_string($status->name) && !isset($this->variables[$output->name]) &&
                 !isset($this->references[$output->name]) && $status->name!==$output->name,$x,'unsupported command');
             // No shell command. Only the probe status is available to the helper.
-            $this->assignLocal($status->name,$this->invoke('ghostscriptStatus()',[]));
+            $this->assignLocal($status->name,$this->invoke($probe,[]));
             return;
         }
         if (called($x,['usleep'])) {
@@ -2420,13 +2452,15 @@ final class UnitCompiler
     private function datasetBuilder(E $value): bool
     {
         if ($this->constantValue($value) || $this->repeatedString($value)) return true;
+        if ($value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
+            $value instanceof E\Cast\Int_ || $value instanceof E\Cast\String_) return $this->datasetBuilder($value->expr);
         if ($value instanceof E\ArrowFunction && !$value->byRef && !$value->attrGroups) return true;
         if ($value instanceof E\BinaryOp && in_array($value->getOperatorSigil(),['+','-','*','/','%','.'],true)) {
             return $this->datasetBuilder($value->left) && $this->datasetBuilder($value->right);
         }
         if ($value instanceof E\Array_) {
             foreach ($value->items as $item) {
-                if (!$item || $item->byRef || $item->unpack || ($item->key && !$this->constantValue($item->key)) ||
+                if (!$item || $item->byRef || ($item->key && !$this->constantValue($item->key)) ||
                     !$this->datasetBuilder($item->value)) return false;
             }
             return true;
@@ -2437,7 +2471,7 @@ final class UnitCompiler
             return true;
         }
         if (called($value,['intdiv','range','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
-            'trim','substr','sprintf','base64_encode']) && !$value->isFirstClassCallable()) {
+            'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return (string)$value->name!=='str_replace' || count($value->args)===3;
         }
@@ -2628,6 +2662,7 @@ final class UnitCompiler
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
         foreach ($hooks as $hook) {
+            $hook = $this->hookAliases($hook);
             $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
             $this->variables = [];
@@ -2819,7 +2854,7 @@ final class UnitCompiler
             }
             $tree = $this->lowerLaravelImports($flat);
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
-            foreach (pestDeclarations($tree,[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($this->conditionalGroups($tree),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;
