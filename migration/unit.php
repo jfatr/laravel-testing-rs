@@ -1601,9 +1601,16 @@ final class UnitCompiler
                 $this->lines[] = '} else { '.$predicate.' };';
                 $predicate = '_matched';
             }
-            $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
-            $negated = false;
+            $id = spl_object_id($call);
             $this->recordCheck();
+            if (isset($this->oppositeChecks[$id])) {
+                $label = $this->oppositeChecks[$id];
+                unset($this->oppositeChecks[$id]);
+                $this->lines[] = 'if '.($negated?'':'!').'('.$predicate.") { break '$label true; }";
+            } else {
+                $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
+            }
+            $negated = false;
         }
         must(!$pendingProperty && !$negated && $actual !== null,$x,'incomplete expectation');
     }

@@ -618,22 +618,37 @@ function formatPredicate(string $method, mixed $value): bool
     };
 }
 
+final class PredicateMismatch extends \Exception {}
+
 // Return the number of constraints actually evaluated, including the first
 // failure on a negated compound check. Rust makes the pass/fail decision.
 function valuePredicate(string $method, mixed $value, mixed ...$args): array
 {
     $assert = \PHPUnit\Framework\Assert::class;
-    $before = $assert::getCount();
+    if ($method==='toContainOnlyInstancesOf' && !is_iterable($value)) throw new \TypeError('Expected iterable');
+    if ($method==='toHaveSameSize' && !is_countable($value) && !is_iterable($value)) throw new \TypeError('Expected countable or iterable');
+    if (($method==='toHaveLength' && $value instanceof \Generator) ||
+        ($method==='toHaveSameSize' && ($value instanceof \Generator || $args[0] instanceof \Generator))) {
+        throw new \TypeError('Cannot count generators');
+    }
+    $count = 0;
+    $check = static function (bool $ok, int $weight = 1) use (&$count): void {
+        $count += $weight;
+        if (!$ok) throw new PredicateMismatch();
+    };
+    $evaluate = static function (\PHPUnit\Framework\Constraint\Constraint $constraint, mixed $actual) use ($check): void {
+        $check($constraint->evaluate($actual,'',true),count($constraint));
+    };
     try {
         switch ($method) {
-            case 'toBeList': $assert::assertIsList($value); break;
-            case 'toBeCallable': $assert::assertIsCallable($value); break;
-            case 'toBeResource': $assert::assertIsResource($value); break;
-            case 'toBeInfinite': $assert::assertInfinite($value); break;
-            case 'toBeNan': $assert::assertNan($value); break;
+            case 'toBeList': $evaluate(new \PHPUnit\Framework\Constraint\IsList(),$value); break;
+            case 'toBeCallable': $check(is_callable($value)); break;
+            case 'toBeResource': $check(is_resource($value)); break;
+            case 'toBeInfinite': $evaluate($assert::isInfinite(),$value); break;
+            case 'toBeNan': $evaluate($assert::isNan(),$value); break;
             case 'toBeJson':
-                $assert::assertIsString($value);
-                $assert::assertJson($value);
+                $check(is_string($value));
+                $evaluate($assert::isJson(),$value);
                 break;
             case 'toBeBetween':
                 foreach ($args as $bound) {
@@ -641,22 +656,22 @@ function valuePredicate(string $method, mixed $value, mixed ...$args): array
                         throw new \TypeError('Expected numeric or date bounds');
                     }
                 }
-                $assert::assertGreaterThanOrEqual($args[0],$value);
-                $assert::assertLessThanOrEqual($args[1],$value);
+                $evaluate($assert::greaterThanOrEqual($args[0]),$value);
+                $evaluate($assert::lessThanOrEqual($args[1]),$value);
                 break;
             case 'toHaveLength':
                 if (!is_int($args[0])) throw new \TypeError('Expected integer length');
-                if (is_string($value)) $assert::assertEquals($args[0],mb_strlen($value));
-                elseif (is_iterable($value)) $assert::assertCount($args[0],$value);
-                elseif (is_object($value)) $assert::assertCount($args[0],method_exists($value,'toArray') ? $value->toArray() : (array)$value);
+                if (is_string($value)) $check($args[0]===mb_strlen($value));
+                elseif (is_iterable($value)) $evaluate(new \PHPUnit\Framework\Constraint\Count($args[0]),$value);
+                elseif (is_object($value)) $evaluate(new \PHPUnit\Framework\Constraint\Count($args[0]),method_exists($value,'toArray') ? $value->toArray() : (array)$value);
                 else throw new \BadMethodCallException('Expected a string, iterable or object');
                 break;
-            case 'toHaveSameSize': $assert::assertSameSize($args[0],$value); break;
-            case 'toContainOnlyInstancesOf': $assert::assertContainsOnlyInstancesOf($args[0],$value); break;
-            case 'toMatchConstraint': $assert::assertThat($value,$args[0]); break;
+            case 'toHaveSameSize': $evaluate(new \PHPUnit\Framework\Constraint\SameSize($args[0]),$value); break;
+            case 'toContainOnlyInstancesOf': $evaluate(\PHPUnit\Framework\Constraint\TraversableContainsOnly::forClassOrInterface($args[0]),$value); break;
+            case 'toMatchConstraint': $evaluate($args[0],$value); break;
             case 'toContainEqual':
                 if (!is_iterable($value)) throw new \TypeError('Expected iterable');
-                foreach ($args as $item) $assert::assertContainsEquals($item,$value);
+                foreach ($args as $item) $evaluate(new \PHPUnit\Framework\Constraint\TraversableContainsEqual($item),$value);
                 break;
             case 'toHaveProperty':
             case 'toHaveProperties':
@@ -673,19 +688,19 @@ function valuePredicate(string $method, mixed $value, mixed ...$args): array
                 foreach ($properties as $key=>$expected) {
                     $compare = $method==='toMatchObject' || !is_int($key);
                     $name = $compare ? $key : $expected;
-                    if ($method!=='toMatchObject') $assert::assertIsObject($value);
-                    $assert::assertTrue(property_exists($value,$name));
-                    if ($compare) $assert::assertEquals($expected,$value->$name);
-                    elseif ($method==='toHaveProperty' && count($args)===2) $assert::assertEquals($args[1],$value->$name);
+                    if ($method!=='toMatchObject') $check(is_object($value));
+                    $check(property_exists($value,$name));
+                    if ($compare) $evaluate($assert::equalTo($expected),$value->$name);
+                    elseif ($method==='toHaveProperty' && count($args)===2) $evaluate($assert::equalTo($args[1]),$value->$name);
                 }
                 break;
             default: throw new \LogicException('Unknown expectation');
         }
         $matched = true;
-    } catch (\PHPUnit\Framework\AssertionFailedError) {
+    } catch (PredicateMismatch) {
         $matched = false;
     }
-    return [$matched,$assert::getCount()-$before];
+    return [$matched,$count];
 }
 
 function responseStatus(mixed $response): int

@@ -273,6 +273,42 @@ trait UnitHelpers
                 if (!$method->isPublic() ||
                     $method->isStatic() || $method->byRef || !$method->returnType instanceof Identifier ||
                     (string)$method->returnType!=='void') continue;
+                if ($name==='assertCalledTimes' && count($method->params)===1 &&
+                    count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\If_) {
+                    $branch = $method->stmts[0];
+                    $param = $method->params[0];
+                    if ($branch->else || $branch->elseifs || count($branch->stmts)!==1 ||
+                        !$branch->cond instanceof E\BinaryOp\NotIdentical ||
+                        !$param->type instanceof Identifier || (string)$param->type!=='int' ||
+                        $param->byRef || $param->variadic || $param->default) continue;
+                    $field = $branch->cond->left;
+                    $expected = $param->var->name;
+                    $throw = $branch->stmts[0]->expr ?? null;
+                    if (!$field instanceof E\PropertyFetch || !$field->var instanceof E\Variable ||
+                        $field->var->name!=='this' || !$field->name instanceof Identifier ||
+                        !$branch->cond->right instanceof E\Variable || $branch->cond->right->name!==$expected ||
+                        !$branch->stmts[0] instanceof T\Expression || !$throw instanceof E\Throw_ ||
+                        !$throw->expr instanceof E\New_ || !$throw->expr->class instanceof Name) continue;
+                    $type = $throw->expr->class;
+                    $className = $type->isFullyQualified() ? (string)$type : ($imports[(string)$type] ?? '');
+                    $property = $stmt->getProperty((string)$field->name);
+                    if ($className!=='PHPUnit\\Framework\\AssertionFailedError' || !$property ||
+                        $property->isStatic() || !$property->type instanceof Identifier ||
+                        (string)$property->type!=='int' || !empty($property->hooks)) continue;
+                    try {
+                        [$format] = argsOf($throw->expr,1);
+                        if (!called($format,['sprintf'])) continue;
+                        [$template,$want,$seen] = argsOf($format,3);
+                    } catch (DomainException) { continue; }
+                    if (!$template instanceof S\String_ || !$want instanceof E\Variable ||
+                        $want->name!==$expected || !$seen instanceof E\PropertyFetch ||
+                        $pp->prettyPrintExpr($seen)!==$pp->prettyPrintExpr($field)) continue;
+                    $read = $pp->prettyPrintExpr($field);
+                    $closure = 'function (int $'.$expected.') { return ['.$read.', $'.$expected.', '.
+                        $read.' !== $'.$expected.' ? \\'.$pp->prettyPrintExpr($format).' : ""]; }';
+                    $this->fakeCounters[$name][$class] = [$hash,$closure];
+                    continue;
+                }
                 if ($name==='assertCounterValue' && count($method->params)===1 &&
                     count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Expression) {
                     $check = $method->stmts[0]->expr;
@@ -489,13 +525,32 @@ trait UnitHelpers
         $this->extensions[$name] = [$helper,$imports,$strict,$single];
     }
 
+    // Only explicit predicates in the extension may satisfy its negation.
+    // Errors evaluating arguments, callbacks or application code still propagate.
+    private array $oppositeChecks = [];
+
     private function extension(E\MethodCall $call, string $actual, bool $negated): void
     {
         $name = '@'.(string)$call->name;
         [$fn,$imports,$strict,$single] = $this->extensions[(string)$call->name];
         must(!isset($this->expanding[$name]),$call,'recursive extension');
-        if ($negated) {
-            must($single,$call,'negated compound extension');
+        $label = null;
+        $guards = [];
+        if ($negated && !$single) {
+            $label = 'opposite_'.count($this->lines);
+            foreach ($fn->stmts as $stmt) {
+                if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign) continue;
+                must($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall,$call,'negated compound extension');
+                $node = $stmt->expr;
+                while ($node instanceof E\MethodCall) {
+                    $guards[spl_object_id($node)] = $label;
+                    $node = $node->var;
+                    if ($node instanceof E\PropertyFetch) $node = $node->var;
+                }
+            }
+            $this->oppositeChecks += $guards;
+            $this->lines[] = "let _$label = '$label: {";
+        } elseif ($negated) {
             $fn = clone $fn;
             $index = array_key_last($fn->stmts);
             $inner = clone $fn->stmts[$index]->expr;
@@ -509,7 +564,13 @@ trait UnitHelpers
             $subject = new PhpParser\Node\Arg(new E\Variable($name));
             $this->helper(new E\FuncCall(new Name('extension'),[$subject,...$call->args]),$name);
             must($this->checks>$checks,$call,'extension without checks');
+            if ($label!==null) {
+                must(!array_intersect_key($guards,$this->oppositeChecks),$call,'negated compound extension');
+                $this->lines[] = 'false };';
+                $this->lines[] = 'assert!(_'.$label.', "unexpected match for '.(string)$call->name.'");';
+            }
         } finally {
+            $this->oppositeChecks = array_diff_key($this->oppositeChecks,$guards);
             unset($this->helpers[$name],$this->variables[$name]);
         }
     }

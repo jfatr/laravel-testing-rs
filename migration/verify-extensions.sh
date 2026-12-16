@@ -60,6 +60,7 @@ class Values {
         return 'did not throw';
     }
     public static function inspect(string $input): array {
+        if ($input==='error') throw new \DomainException('inspection unavailable');
         return ['ok'=>$input==='clean','issues'=>$input==='clean' ? [] : ['first','second']];
     }
     public static function codes() { return [['code'=>'x']]; }
@@ -169,7 +170,7 @@ compile_suite invalid
 if "$dest/invalid/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 3 failed' "$dest/errors"
 grep -q 'Expected 3 rows, got 2' "$dest/errors"
-sed 's/->toIdentify/->not->toIdentify/' "$dest/compound.php" > "$dest/opposite.php"
+sed 's/->toExpose/->not->toExpose/' "$dest/compound.php" > "$dest/opposite.php"
 status=0
 php migration/unit.php "$dest/opposite.php" "$dest/opposite" "$dest/helper.php" || status=$?
 test "$status" = 2
@@ -194,3 +195,25 @@ if "$dest/rejected/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 2 failed' "$dest/errors"
 grep -q 'inspection requires text' "$dest/errors"
 grep -q 'inspection: first, second' "$dest/errors"
+cat > "$dest/negated.php" <<'PHP'
+<?php
+test('stops before typed service call',function(){ expect([])->not->toPassInspection()->toBeArray(); });
+test('fails only the final condition',function(){ expect('bad')->not->toPassInspection()->toBe('bad'); });
+test('short circuit missing key',function(){ expect([])->not->toIdentify('book'); });
+test('opposite chained predicates',function(){ expect([1])->not->toListEntries(2); });
+PHP
+compile_suite negated
+UNIT_REPORT_CHECKS=1 "$dest/negated/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+grep -q 'case_0: 2 checks' "$dest/checks"
+grep -q 'case_1: 3 checks' "$dest/checks"
+grep -q 'case_2: 1 checks' "$dest/checks"
+cat > "$dest/notwrong.php" <<'PHP'
+<?php
+test('all predicates hold',function(){ expect('clean')->not->toPassInspection(); });
+test('propagate service error',function(){ expect('error')->not->toPassInspection(); });
+PHP
+compile_suite notwrong
+if "$dest/notwrong/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 2 failed' "$dest/errors" || { cat "$dest/errors"; exit 1; }
+grep -q 'unexpected match for toPassInspection' "$dest/errors"
+grep -q 'inspection unavailable' "$dest/errors"

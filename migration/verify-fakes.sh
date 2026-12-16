@@ -163,10 +163,17 @@ cat > "$dest/recorder.php" <<'PHP'
 declare(strict_types=1);
 namespace Tests\Support\Fakes\Delivery;
 use App\Channel;
+use PHPUnit\Framework\AssertionFailedError;
 final class Recorder {
+    public int $calls = 0;
+    public function assertCalledTimes(int $expected): void {
+        if ($this->calls !== $expected) {
+            throw new AssertionFailedError(sprintf('wanted %d calls, got %d',$expected,$this->calls));
+        }
+    }
     private array $log = [];
     private int $serial = 10;
-    public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; ++$this->serial; }
+    public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; ++$this->serial; ++$this->calls; }
     public function assertNotGenerated(): void { $this->assertGenerated(0); }
     public function assertGenerated(int $times = 1): void {
         $seen = count($this->log);
@@ -227,6 +234,12 @@ test('generation counts',function(){
     $recorder->send(Channel::Mail);
     $recorder->assertGenerated(times: 2);
 });
+test('explicit assertion error counter',function(){
+    $recorder = new Recorder();
+    $recorder->assertCalledTimes(0);
+    $recorder->send(Channel::Push);
+    $recorder->assertCalledTimes(1);
+});
 test('serial value',function(){
     $recorder = new Recorder();
     $recorder->assertCounterValue(10);
@@ -236,10 +249,10 @@ test('serial value',function(){
 PHP
 compile_counters serial
 "$dest/serial/run"
-sed -e 's/assertGenerated();/assertNotGenerated();/' -e 's/assertCounterValue(11)/assertCounterValue(10)/' "$dest/serial.php" > "$dest/badserial.php"
+sed -e 's/assertCalledTimes(1)/assertCalledTimes(2)/' -e 's/assertGenerated();/assertNotGenerated();/' -e 's/assertCounterValue(11)/assertCounterValue(10)/' "$dest/serial.php" > "$dest/badserial.php"
 compile_counters badserial
 if "$dest/badserial/run" > "$dest/errors" 2>&1; then exit 1; fi
-for detail in '0 passed; 2 failed' 'generated 1 instead of 0' 'serial 11 instead of 10'; do
+for detail in '0 passed; 3 failed' 'wanted 2 calls, got 1' 'generated 1 instead of 0' 'serial 11 instead of 10'; do
     grep -q "$detail" "$dest/errors" || { cat "$dest/errors"; exit 1; }
 done
 sed -e 's/times: 2/times: 1/' -e 's/Channel::Push,0/Channel::Push,1/' "$dest/counters.php" > "$dest/wrong.php"
