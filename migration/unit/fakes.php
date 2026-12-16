@@ -45,6 +45,20 @@ trait UnitFakes
         $class = $this->name($call->class);
         $method = (string)$call->name;
         $prefix = '\\Illuminate\\Support\\Facades\\';
+        // Preserve the framework's own matchers, including request ordering
+        // and disk-specific checks that cannot be reduced to a count.
+        $methods = match ($class) {
+            '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
+            '\\Illuminate\\Support\\Facades\\Storage'=>['assertExists','assertMissing','assertDirectoryEmpty'],
+            '\\Illuminate\\Support\\Sleep'=>['assertSlept','assertNeverSlept','assertSleptTimes','assertSequence'],
+            '\\Laravel\\Ai\\AnonymousAgent'=>['assertPrompted','assertNeverPrompted','assertNotPrompted'],
+            default=>[],
+        };
+        if (in_array($method,$methods,true)) {
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));

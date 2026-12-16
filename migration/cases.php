@@ -200,7 +200,7 @@ trait PestCasePlanning
                 $table->stmts[0]->expr) $table = $table->stmts[0]->expr;
         }
         $table = $this->datasetTable($table);
-        if ($this instanceof UnitCompiler) $table = $this->enumRows($table);
+        if ($this instanceof UnitCompiler) $table = $this->expandDataset($this->enumRows($table));
         must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
         $rows = $keys = [];
         foreach ($table->items as $item) {
