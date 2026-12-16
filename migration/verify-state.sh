@@ -199,6 +199,7 @@ afterEach(function(){
     }
 });
 test('isolated reports',function(){
+    expect(env('TEST_TOKEN','0'))->toBe('17');
     $label = app()['env'];
     app()['env'] = 'staging';
     expect(app()['env'])->toBe('staging');
@@ -220,6 +221,6 @@ test('isolated reports',function(){
 PHP
 php migration/unit.php "$dest/ReportTest.php" "$dest/reports" --preserve-inactive || { cat "$dest/reports/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/reports/tests.rs" -o "$dest/reports/run"
-"$dest/reports/run"
+TEST_TOKEN=17 "$dest/reports/run"
 test "$(cat "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-original")" = preserve
 test ! -e "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-new"

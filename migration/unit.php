@@ -1522,6 +1522,12 @@ final class UnitCompiler
             $hash = $this->sourceHashes[$name.'()'] = $this->applicationFunctions[$name];
             return $this->call('applicationFunction('.var_export($name,true).','.var_export($hash,true).')',$x);
         }
+        if (called($x,['env']) && !$this->namespaced && count($x->args)===2 &&
+            ($x->args[0]->value ?? null) instanceof S\String_ && $x->args[0]->value->value==='TEST_TOKEN' &&
+            ($x->args[1]->value ?? null) instanceof S\String_) {
+            argsOf($x,2);
+            return $this->call('\\env',$x);
+        }
         if ($x instanceof E\FuncCall && $x->name instanceof Name) throw new DomainException('unsupported function '.$x->name);
         throw new DomainException('line '.$x->getStartLine().' unsupported value '.$x->getType().($x instanceof E\ConstFetch ? ' '.$x->name : ''));
     }

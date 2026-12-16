@@ -7,12 +7,18 @@ mkdir "$dest/sources"
 cat > "$dest/sources/context.php" <<'PHP'
 <?php
 namespace Tests\Samples;
+use PHPUnit\Framework\AssertionFailedError;
 enum Kind:string { case Remote='remote'; case Office='office'; }
 final class Counter {
     private int $n = 0;
     public function shouldFailWith(int $n): self { $this->n = $n; return $this; }
     public function assertCalls(int $expected = 0): void {
         expect($this->n)->toBe($expected);
+    }
+    public function assertAtLeast(int $amount): void {
+        if ($this->n < $amount) {
+            throw new AssertionFailedError('Not enough calls');
+        }
     }
     public function assertEmptyCounter(): void { $this->assertCalls(0); }
 }
@@ -68,6 +74,7 @@ test('fake',function() {
     $counter->assertEmptyCounter();
     $counter->shouldFailWith(3);
     $counter->assertCalls(3);
+    $counter->assertAtLeast(2);
 });
 test('filter enum before projection',function(string $label) {
     expect($label)->toBe('office');
@@ -148,6 +155,20 @@ cat > "$dest/negative.php" <<'PHP'
 test('wrong count',function(){ (new Tests\Samples\Counter())->assertCalls(1); });
 PHP
 compile_suite negative
+cat > "$dest/guard-negative.php" <<'PHP'
+<?php
+test('below minimum',function(){ (new Tests\Samples\Counter())->assertAtLeast(1); });
+PHP
+compile_suite guard-negative
+cat > "$dest/failure-boot.php" <<'PHP'
+<?php
+namespace PHPUnit\Framework;
+class AssertionFailedError extends \Exception {}
+return require __DIR__.'/sources/context.php';
+PHP
+if UNIT_BOOTSTRAP="$dest/failure-boot.php" "$dest/guard-negative/run" > "$dest/failure" 2>&1; then exit 1; fi
+grep -q 'Not enough calls' "$dest/failure"
+grep -q '1 failed' "$dest/failure"
 export UNIT_BOOTSTRAP="$dest/sources/context.php"
 if "$dest/negative/run" > "$dest/error" 2>&1; then exit 1; fi
 grep -q '1 failed' "$dest/error"

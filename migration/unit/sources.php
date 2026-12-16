@@ -335,6 +335,20 @@ trait UnitSources
         $checks = $this->checks;
         try {
             $this->helper(new E\FuncCall(new Name('fakeAssertion'),[$arg,...$call->args]),$key);
+            // The helper has already emitted the conditional and the original
+            // failure path. Reaching here at runtime means the guard passed.
+            $guard = $fn->stmts[0] ?? null;
+            if ($this->checks===$checks && count($fn->stmts)===1 && $guard instanceof T\If_ &&
+                !$guard->else && !$guard->elseifs && $guard->stmts &&
+                !(new PhpParser\NodeFinder)->findFirstInstanceOf($guard->stmts,T\Return_::class)) {
+                $last = $guard->stmts[array_key_last($guard->stmts)];
+                if ($last instanceof T\Expression && $last->expr instanceof E\Throw_ &&
+                    $last->expr->expr instanceof E\New_ && $last->expr->expr->class instanceof Name) {
+                    $type = $last->expr->expr->class;
+                    $name = $type->isFullyQualified() ? (string)$type : ($imports[strtolower((string)$type)] ?? null);
+                    if ($name==='PHPUnit\\Framework\\AssertionFailedError') $this->recordCheck();
+                }
+            }
             must($this->checks>$checks,$call,'fake without checks');
         } finally {
             unset($this->helpers[$key]);
