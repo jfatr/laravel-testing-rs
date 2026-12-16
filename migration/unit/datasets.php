@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-use PhpParser\Node\{Expr as E, Scalar as S, Name, Identifier, ArrayItem};
+use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier, ArrayItem};
 
 // Expand finite dataset expressions as syntax. Nothing from a test or its
 // application is loaded during discovery, including collection callbacks.
@@ -10,12 +10,13 @@ trait UnitDatasetExpressions
     private function projectRow(E $fn, array $values): E
     {
         must($fn instanceof E\ArrowFunction && !$fn->byRef && !$fn->attrGroups &&
-            count($fn->params)===count($values),$fn,'dataset projection');
+            count($fn->params)>=count($values),$fn,'dataset projection');
         $bindings = [];
         foreach ($fn->params as $i=>$param) {
-            must(!$param->byRef && !$param->variadic && !$param->default && !$param->attrGroups &&
+            must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                 $param->var instanceof E\Variable && is_string($param->var->name),$param,'dataset parameter');
-            $value = $values[$i];
+            $value = $values[$i] ?? $param->default;
+            must($value instanceof E,$param,'missing projection value');
             must($this->literalParameter($param->type,$value) ||
                 ($value instanceof E\ClassConstFetch && $param->type instanceof Identifier &&
                     (string)$param->type==='int'),$param,'dataset projection type');
@@ -50,6 +51,26 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr): E
     {
+        if ($expr instanceof E\Closure && ($expr->stmts[1] ?? null) instanceof T\Expression && $expr->stmts[1]->expr instanceof E\Yield_ && !$expr->uses && !$expr->params && !$expr->byRef &&
+            ($expr->stmts[0] ?? null) instanceof T\Expression && $expr->stmts[0]->expr instanceof E\Assign) {
+            $assignment = $expr->stmts[0]->expr;
+            must($assignment->var instanceof E\Variable && $assignment->expr instanceof E\ArrowFunction,$expr,'dataset builder');
+            $rows = [];
+            foreach (array_slice($expr->stmts,1) as $stmt) {
+                must($stmt instanceof T\Expression && $stmt->expr instanceof E\Yield_ &&
+                    $stmt->expr->key instanceof S\String_ && $stmt->expr->value instanceof E\Array_,$stmt,'named dataset yield');
+                $row = clone $stmt->expr->value;
+                foreach ($row->items as $i=>$item) {
+                    $call = $item->value;
+                    if (!$call instanceof E\FuncCall || !$call->name instanceof E\Variable ||
+                        $call->name->name!==$assignment->var->name) continue;
+                    $row->items[$i] = clone $item;
+                    $row->items[$i]->value = $this->projectRow($assignment->expr,argsOf($call,count($call->args)));
+                }
+                $rows[] = new ArrayItem($row,$stmt->expr->key);
+            }
+            return new E\Array_($rows,$expr->getAttributes());
+        }
         if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
             (string)$expr->name==='all' && $expr->var instanceof E\MethodCall &&
             $expr->var->name instanceof Identifier && (string)$expr->var->name==='mapWithKeys' &&
@@ -80,6 +101,15 @@ trait UnitDatasetExpressions
             [$first,$last] = argsOf($range,2);
             must($first instanceof S\Int_ && $last instanceof S\Int_ &&
                 abs($last->value-$first->value)<1024,$range,'bounded dataset range');
+            if ($fn instanceof E\ArrowFunction && !$fn->params && $fn->expr instanceof E\Cast\String_ &&
+                $fn->expr->expr instanceof E\StaticCall && $fn->expr->expr->class instanceof Name &&
+                $this->name($fn->expr->expr->class)==='\\Illuminate\\Support\\Str' &&
+                $fn->expr->expr->name instanceof Identifier && (string)$fn->expr->expr->name==='uuid' &&
+                !$fn->expr->expr->args) {
+                $expr = clone $expr;
+                $expr->setAttribute('uuidDataset',true);
+                return $expr;
+            }
             $items = [];
             foreach (range($first->value,$last->value) as $n) {
                 $items[] = new ArrayItem($this->projectRow($fn,[new S\Int_($n)]));
@@ -104,6 +134,10 @@ trait UnitDatasetExpressions
             must($item && !$item->byRef,$expr,'dataset reference');
             $value = $this->expandDataset($item->value);
             if ($item->unpack) {
+                if (!$value instanceof E\Array_ && $value instanceof E\FuncCall && $this->datasetBuilder($value)) {
+                    $items[] = $item;
+                    continue;
+                }
                 must($value instanceof E\Array_,$item,'dynamic dataset spread');
                 foreach ($value->items as $entry) {
                     must(!$entry->key || $entry->key instanceof S\String_ && !is_numeric($entry->key->value),

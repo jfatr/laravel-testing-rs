@@ -11,6 +11,8 @@ trait UnitHelpers
     private array $fixtureConstants = [];
     private array $helpers = [];
     private array $expanding = [];
+    private array $fixtureClasses = [];
+    private array $sharedDatasets = [];
     private array $fixtureHashes = [];
     private array $fakeCounters = [];
     private array $traitSources = [];
@@ -133,8 +135,19 @@ trait UnitHelpers
                 }
             }
             foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Expression && called($stmt->expr,['dataset'])) {
+                    [$key,$rows] = argsOf($stmt->expr,2);
+                    $key = lit($key);
+                    must(!isset($this->sharedDatasets[$key]) && $rows instanceof E\Array_ &&
+                        $this->literalValue($rows),$stmt,'expected unique literal shared dataset');
+                    $this->sharedDatasets[$key] = $rows;
+                }
                 if ($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
                     $this->indexExtension($stmt->expr,$imports,$strict);
+                }
+                if ($stmt instanceof T\Class_ && $stmt->name && $stmt->isFinal() && $stmt->implements) {
+                    // The bootstrap loads explicitly supplied helper files.
+                    $this->fixtureClasses[(string)$stmt->name] = true;
                 }
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {

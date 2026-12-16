@@ -591,6 +591,11 @@ function responseOk(mixed $response): bool
     return responseStatus($response) === 200;
 }
 
+function mailable(\Illuminate\Mail\Mailable $mail): \Illuminate\Mail\Mailable
+{
+    return $mail;
+}
+
 function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
 {
     return $response;
