@@ -2756,11 +2756,11 @@ final class UnitCompiler
         }
         if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
             $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
-        if ($value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
+        if ($value->getAttribute('boundedInputMap') || $value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
         if ($value instanceof E\ArrayDimFetch && $value->var instanceof E\Array_ && $value->dim &&
             $this->constantValue($value->dim)) return $this->datasetBuilder($value->var);
         if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
-            ((str_starts_with($this->name($value->class),'\\Tests\\Support\\Payloads\\') &&
+            ($this->indexedBuilder($value) || (str_starts_with($this->name($value->class),'\\Tests\\Support\\Payloads\\') &&
                 in_array((string)$value->name,['valid','composition','emailAction','finishAction'],true)) ||
              ($this->name($value->class)==='\\Illuminate\\Support\\Arr' && (string)$value->name==='except'))) {
             foreach ($value->args as $arg) {
@@ -2789,7 +2789,7 @@ final class UnitCompiler
             foreach (argsOf($value,2) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return true;
         }
-        if (called($value,['strlen','intdiv','range','str_split','chunk_split','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
+        if (called($value,['date','strtotime','strlen','intdiv','range','str_split','chunk_split','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
             'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','md5','sha1','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return (string)$value->name!=='str_replace' || count($value->args)===3;
@@ -2823,7 +2823,7 @@ final class UnitCompiler
             if ($arg->byRef || $arg->unpack || !$this->constantValue($arg->value)) return false;
         }
         foreach ($fn->params as $param) {
-            if ($param->byRef || $param->variadic || !$param->type instanceof Identifier ||
+            if ($param->byRef || !$param->type instanceof Identifier ||
                 !in_array((string)$param->type,['string','int','array'],true) ||
                 ($param->default && !$this->constantValue($param->default))) return false;
         }
@@ -2837,6 +2837,9 @@ final class UnitCompiler
             $node instanceof E && !($node instanceof S\String_ || $node instanceof S\InterpolatedString ||
                 $node instanceof S\Int_ || $node instanceof S\Float_ || $node instanceof E\Array_ ||
                 $node instanceof E\Variable || $node instanceof E\BinaryOp\Concat || $node instanceof E\BinaryOp\Plus ||
+                ($node instanceof E\ArrowFunction && !$node->attrGroups && !$node->byRef && count($node->params)===1 &&
+                    !$node->params[0]->byRef && $node->static) ||
+                (called($node,['array_map']) && count($node->args)===2 && $node->args[0]->value instanceof E\ArrowFunction) ||
                 (called($node,['pack','crc32','str_repeat','implode','array_merge','array_replace']) &&
                     !$node->isFirstClassCallable()) ||
                 $node instanceof E\BinaryOp\Identical || $node instanceof E\Ternary || $node instanceof E\Assign));

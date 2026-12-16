@@ -7,6 +7,100 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier, ArrayIt
 // Only sorted, zero-argument providers backed by those exact maps qualify.
 trait UnitCatalogues
 {
+    private array $sourceConstants = [];
+    private array $literalLists = [];
+    private array $arrayBuilders = [];
+    private array $scalarBuilders = [];
+
+    // Optional source directories are parsed only. Never autoload a provider
+    // or evaluate arbitrary constants to discover the size of a dataset.
+    private function indexLiterals(T\Class_ $class, string $name, string $hash): void
+    {
+        foreach ($class->getConstants() as $declaration) {
+            if (!$declaration->isPublic()) continue;
+            foreach ($declaration->consts as $constant) {
+                if ($constant->value instanceof S\Int_ || $constant->value instanceof S\String_) {
+                    $this->sourceConstants[$name][(string)$constant->name] = [$hash,$constant->value];
+                }
+            }
+        }
+        foreach ($class->getMethods() as $method) {
+            // Only indexed, single-return value builders. Their calls go
+            // through the normal application binding after case setup.
+            if (str_starts_with($name,'App\\') && $method->isStatic() && $method->isPublic() &&
+                !$method->byRef && !$method->attrGroups && $method->returnType instanceof Identifier &&
+                in_array((string)$method->returnType,['int','string','float'],true) &&
+                count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+                !(new PhpParser\NodeFinder)->findFirst($method,static fn($node)=>
+                    ($node instanceof PhpParser\Node\Param && $node->byRef) ||
+                    ($node instanceof E && !($node instanceof E\Variable || $node instanceof S\String_ ||
+                        $node instanceof S\Int_ || $node instanceof S\Float_ || $node instanceof E\ClassConstFetch ||
+                        $node instanceof E\Cast\Int_ || $node instanceof E\Cast\Double || $node instanceof E\BinaryOp\Mul ||
+                        ($node instanceof E\PropertyFetch && $node->name instanceof Identifier && (string)$node->name==='value') ||
+                        ($node instanceof E\StaticCall && $node->class instanceof Name && $node->name instanceof Identifier &&
+                            preg_match('/(?:Helper|Consts)$/D',$node->class->getLast())) || called($node,['min','max']))))) {
+                $this->scalarBuilders[$name][(string)$method->name] = $hash;
+            }
+            if ($method->isStatic() && $method->isPublic() && !$method->byRef && !$method->attrGroups &&
+                count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+                $method->returnType instanceof Identifier && (string)$method->returnType==='array' &&
+                str_starts_with($name,'Tests\\Support\\Payloads\\') &&
+                !(new PhpParser\NodeFinder)->findFirst($method,static fn($node)=>
+                    ($node instanceof PhpParser\Node\Param && $node->byRef) ||
+                    ($node instanceof E && !($node instanceof E\Array_ || $node instanceof E\Variable ||
+                        $node instanceof S\String_ || $node instanceof S\Int_ || $node instanceof S\Float_ ||
+                        $node instanceof E\ConstFetch || called($node,['array_merge','array_replace']))))) {
+                $this->arrayBuilders[$name][(string)$method->name] = $hash;
+            }
+            if (!$method->isStatic() || !$method->isPublic() || $method->params || $method->byRef ||
+                $method->attrGroups || count($method->stmts ?? [])!==1 ||
+                !$method->returnType instanceof Identifier || (string)$method->returnType!=='array' ||
+                !$method->stmts[0] instanceof T\Return_ || !$method->stmts[0]->expr instanceof E\Array_) continue;
+            $rows = $method->stmts[0]->expr;
+            foreach ($rows->items as $item) {
+                if (!$item || $item->byRef || $item->unpack || $item->key ||
+                    !($item->value instanceof S\Int_ || $item->value instanceof S\String_)) continue 2;
+            }
+            $this->literalLists[$name][(string)$method->name] = [$hash,$rows];
+        }
+    }
+
+    private function indexedBuilder(E $expr, bool $arrayOnly = false): bool
+    {
+        if (!$expr instanceof E\StaticCall || !$expr->class instanceof Name ||
+            $expr->class->isSpecialClassName() || !$expr->name instanceof Identifier) return false;
+        $class = ltrim($this->name($expr->class,true),'\\');
+        $hash = $this->arrayBuilders[$class][(string)$expr->name] ?? null;
+        if (!$arrayOnly) {
+            $hash ??= $this->scalarBuilders[$class][(string)$expr->name] ??
+                ($this->literalLists[$class][(string)$expr->name][0] ?? null);
+        }
+        if (!$hash) return false;
+        $this->sourceHashes[$class] = $hash;
+        return true;
+    }
+
+    private function datasetScalar(E $value): E
+    {
+        if ($value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+            !$value->class->isSpecialClassName() && $value->name instanceof Identifier) {
+            $class = ltrim($this->name($value->class,true),'\\');
+            if ($entry=$this->sourceConstants[$class][(string)$value->name] ?? null) {
+                $this->sourceHashes[$class] = $entry[0];
+                return $entry[1];
+            }
+        }
+        if ($value instanceof E\BinaryOp\Plus || $value instanceof E\BinaryOp\Minus) {
+            $a = $this->datasetScalar($value->left);
+            $b = $this->datasetScalar($value->right);
+            if ($a instanceof S\Int_ && $b instanceof S\Int_) {
+                $n = $value instanceof E\BinaryOp\Plus ? $a->value+$b->value : $a->value-$b->value;
+                if (is_int($n)) return new S\Int_($n,$value->getAttributes());
+            }
+        }
+        return $value;
+    }
+
     private array $catalogues = [];
     private array $fixtureLiterals = [];
 
@@ -49,6 +143,10 @@ trait UnitCatalogues
         if (!$expr instanceof E\StaticCall || !$expr->class instanceof Name ||
             !$expr->name instanceof Identifier || $expr->args) return null;
         $class = ltrim($this->name($expr->class,true),'\\');
+        if ($list = $this->literalLists[$class][(string)$expr->name] ?? null) {
+            $this->sourceHashes[$class] = $list[0];
+            return $list[1];
+        }
         $entry = $this->catalogues[$class][(string)$expr->name] ?? null;
         if (!$entry) return null;
         [$this->sourceHashes[$class],$keys] = $entry;

@@ -50,7 +50,9 @@ trait UnitDatasetExpressions
         };
         $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor(),$visitor);
         $result = $tree->traverse([$fn->expr])[0];
-        must($this->literalParameter($fn->returnType,$result),$fn,'dataset projection result');
+        must($this->literalParameter($fn->returnType,$result) ||
+            ($fn->returnType instanceof Identifier && (string)$fn->returnType==='array' &&
+                $this->indexedBuilder($result,true)),$fn,'dataset projection result');
         return $result;
     }
 
@@ -82,7 +84,7 @@ trait UnitDatasetExpressions
         return $tree->traverse([$last->expr])[0];
     }
 
-    private function expandDataset(E $expr): E
+    private function expandDataset(E $expr, bool $nested = false): E
     {
         if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef &&
             !$expr->attrGroups && !$expr->returnType && count($expr->stmts)===1 &&
@@ -209,9 +211,20 @@ trait UnitDatasetExpressions
                 return new E\Array_($items,$expr->getAttributes());
             }
             if (!called($range,['range'])) return $expr;
-            [$first,$last] = argsOf($range,2);
+            [$first,$last] = array_map($this->datasetScalar(...),argsOf($range,2));
             must($first instanceof S\Int_ && $last instanceof S\Int_ &&
                 abs($last->value-$first->value)<1024,$range,'bounded dataset range');
+            // Keep nested input maps compact. Top-level datasets still need
+            // an explicit row per element to preserve discovery and labels.
+            if ($nested && $range->args[1]->value!==$last && $fn instanceof E\ArrowFunction && count($fn->params)===1 &&
+                ($fn->expr instanceof E\Array_ || $this->indexedBuilder($fn->expr,true))) {
+                $sample = $this->projectRow($fn,[$first]);
+                if ($this->datasetBuilder($sample)) {
+                    $expr = clone $expr;
+                    $expr->setAttribute('boundedInputMap',true);
+                    return $expr;
+                }
+            }
             if ($fn instanceof E\ArrowFunction && !$fn->params && $fn->expr instanceof E\Cast\String_ &&
                 $fn->expr->expr instanceof E\StaticCall && $fn->expr->expr->class instanceof Name &&
                 $this->name($fn->expr->expr->class)==='\\Illuminate\\Support\\Str' &&
@@ -243,7 +256,7 @@ trait UnitDatasetExpressions
         $items = [];
         foreach ($expr->items as $item) {
             must($item && !$item->byRef,$expr,'dataset reference');
-            $value = $this->expandDataset($item->value);
+            $value = $this->expandDataset($item->value,true);
             if ($item->unpack) {
                 // A spread inside a named argument may still be a supported
                 // runtime expression. Keep it intact for datasetBuilder().

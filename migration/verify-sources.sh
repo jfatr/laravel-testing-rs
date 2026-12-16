@@ -238,3 +238,41 @@ sed -e 's/toBe(4)/toBe(5)/g' -e 's/code = 1234/code = 1235/' "$dest/forward.php"
 compile_suite wrong
 if UNIT_BOOTSTRAP="$dest/boot.php" "$dest/wrong/run" > "$dest/wrong.log" 2>&1; then exit 1; fi
 grep -q '3 failed' "$dest/wrong.log"
+mkdir "$dest/maps"
+cat > "$dest/maps/Values.php" <<'PHP'
+<?php
+namespace App;
+final class Price {
+    public static function twice(int $n): int { return $n * 2; }
+}
+namespace Tests\Support\Payloads;
+final class Values {
+    public const int LIMIT = 2;
+    public static function input(array $args): array {
+        return array_merge(['default'=>true], $args);
+    }
+    public static function labels(): array { return ['small','large']; }
+}
+if (!getenv('MAPPING_BOOT')) throw new \RuntimeException('Loaded dataset code during discovery');
+PHP
+cat > "$dest/Bounded.php" <<'PHP'
+<?php
+use Tests\Support\Payloads\Values;
+function formatted(string ...$names): string {
+    return implode(',',array_map(static fn(string $name): string=>'#'.$name,$names));
+}
+test('named builders',function(int $price,string $names) {
+    expect($price)->toBe(10)->and($names)->toBe('#a,#b');
+})->with(['sample'=>[App\Price::twice(5),formatted('a','b')]]);
+test('list from source',function(string $label) {
+    expect(['small','large'])->toContain($label);
+})->with(Values::labels());
+test('bounded input map',function(array $items) {
+    expect($items)->toHaveCount(3);
+    expect($items[2])->toBe(['default'=>true,'position'=>3]);
+})->with(['row'=>[array_map(fn(int $n):array=>Values::input(['position'=>$n]),range(1,Values::LIMIT+1))]]);
+PHP
+php migration/unit.php "$dest/Bounded.php" "$dest/bounded" --sources="$dest/maps"
+rustc --test --edition=2021 -Dwarnings "$dest/bounded/tests.rs" -o "$dest/bounded/run"
+MAPPING_BOOT=1 UNIT_BOOTSTRAP="$dest/maps/Values.php" "$dest/bounded/run" | tee "$dest/maps-log"
+grep -q '4 passed; 0 failed' "$dest/maps-log"
