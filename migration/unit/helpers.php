@@ -507,14 +507,21 @@ trait UnitHelpers
             } elseif ($return->expr && !($return->expr instanceof E\Variable && $return->expr->name==='this')) return;
         } elseif ((string)$fn->returnType==='object') return;
         if (!$body) return;
-        $single = $this->extensionChecks($body);
-        if ($single===null) return;
         $visitor = new class extends PhpParser\NodeVisitorAbstract {
             public bool $valid = true;
             public function enterNode(PhpParser\Node $node) {
                 if ($node instanceof E\PropertyFetch && $node->var instanceof E\Variable &&
                     $node->var->name==='this' && $node->name instanceof Identifier && (string)$node->name==='value') {
                     return new E\Variable('@subject');
+                }
+                // Pest binds the extension to the current expectation. A direct
+                // fluent check starts at its subject, including $this->not.
+                if (($node instanceof E\MethodCall || ($node instanceof E\PropertyFetch &&
+                    $node->name instanceof Identifier && (string)$node->name==='not')) &&
+                    $node->var instanceof E\Variable && $node->var->name==='this') {
+                    $node->var = new E\FuncCall(new Name('expect'),[
+                        new PhpParser\Node\Arg(new E\Variable('@subject')),
+                    ]);
                 }
                 if (($node instanceof E\Variable && $node->name==='this') || $node instanceof PhpParser\Node\FunctionLike) {
                     $this->valid = false;
@@ -524,6 +531,8 @@ trait UnitHelpers
         };
         $body = (new PhpParser\NodeTraverser($visitor))->traverse($body);
         if (!$visitor->valid) return;
+        $single = $this->extensionChecks($body);
+        if ($single===null) return;
         $name = $method->value;
         if (isset($this->extensions[$name])) throw new DomainException("Duplicate expectation $name");
         $helper = new T\Function_('extension',[
