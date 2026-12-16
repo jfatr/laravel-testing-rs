@@ -1190,7 +1190,9 @@ final class UnitCompiler
         if ($x instanceof E\Assign && $x->var instanceof E\Variable) throw new DomainException('dynamic assignment');
         if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
             str_starts_with((string)$x->name,'assert')) {
-            if (str_starts_with($this->name($x->class),'\\App\\')) $this->value($x);
+            $symbol = $this->name($x->class).'::'.$x->name;
+            if (isset($this->architectureChecks[$symbol])) $this->architectureCheck($x,$symbol);
+            elseif (str_starts_with($symbol,'\\App\\')) $this->value($x);
             else $this->fakeCheck($x);
             return;
         }

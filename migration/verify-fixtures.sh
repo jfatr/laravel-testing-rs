@@ -169,3 +169,75 @@ grep -q 'toBe at PHP line' "$dest/errors"
 sed 's/^};$/    public function assertReading(...$args): void {} };/g' "$dest/check-context.php" > "$dest/override.php"
 if UNIT_BOOTSTRAP="$dest/override.php" "$dest/readings/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q 'Test trait method changed' "$dest/errors"
+
+export ARCH_CONTEXT="$PWD/migration/unit/architecture-context.php"
+export UNIT_BOOTSTRAP="$dest/arch-boot.php"
+cat > "$dest/arch-boot.php" <<'PHP'
+<?php
+require getenv('ARCH_CONTEXT');
+require __DIR__.'/helpers/limits.php';
+PHP
+cat > "$dest/helpers/limits.php" <<'PHP'
+<?php
+namespace Tests\Support\Arch;
+use function expect;
+final class Limits {
+    public static function scan(array $files, callable $measure): array {
+        return array_map($measure,$files);
+    }
+    public static function size(string $name): int { return strlen($name); }
+    public static function assertSizes(array $sizes, int $limit = 3): void {
+        if ($limit < 0) return;
+        $long = $short = $blank = [];
+        foreach ($sizes as $length) {
+            if ($length > $limit) $long[] = $length;
+            elseif (!$length) $blank[] = $length;
+            elseif ($length < $limit) $short[] = $length;
+        }
+        expect($long)->toBeEmpty("over $limit");
+        expect($short)->toBeEmpty("below $limit");
+        expect($blank)->toBeEmpty('empty name');
+    }
+    public static function assertMixed(array $sizes): void {
+        expect($sizes)->toBeArray();
+        expect($sizes)->toBeEmpty();
+    }
+}
+PHP
+cat > "$dest/specs/sizes.php" <<'PHP'
+<?php
+use Tests\Support\Arch\Limits;
+test('architecture checks',function() {
+    $sizes = Limits::scan(['abc','xyz'],Limits::size(...));
+    Limits::assertSizes($sizes);
+    Limits::assertSizes([2],limit: 2);
+});
+PHP
+compile_limits() {
+    php migration/unit.php "$dest/specs/$1.php" "$dest/$1" "$dest/helpers/limits.php" || { cat "$dest/$1/report.json"; exit 1; }
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_limits sizes
+UNIT_REPORT_CHECKS=1 "$dest/sizes/run" --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+grep -q 'case_0: 6 checks' "$dest/checks"
+cat > "$dest/specs/bad-sizes.php" <<'PHP'
+<?php
+use Tests\Support\Arch\Limits;
+test('too long',function(){ Limits::assertSizes([4]); });
+test('too short',function(){ Limits::assertSizes([2]); });
+test('empty',function(){ Limits::assertSizes([0]); });
+test('early return',function(){ Limits::assertSizes([], -1); });
+PHP
+compile_limits bad-sizes
+if "$dest/bad-sizes/run" > "$dest/errors" 2>&1; then exit 1; fi
+for detail in '0 passed; 4 failed' 'over 3' 'below 3' 'empty name' 'Unexpected architecture assertion count'; do
+    grep -q "$detail" "$dest/errors" || { cat "$dest/errors"; exit 1; }
+done
+sed 's/::assertSizes/::assertMixed/g' "$dest/specs/sizes.php" > "$dest/specs/mixed.php"
+status=0
+php migration/unit.php "$dest/specs/mixed.php" "$dest/mixed" "$dest/helpers/limits.php" || status=$?
+test "$status" = 2
+test ! -f "$dest/mixed/tests.rs"
+echo '// changed since translation' >> "$dest/helpers/limits.php"
+if "$dest/sizes/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q 'Architecture helper changed' "$dest/errors"

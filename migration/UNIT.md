@@ -552,3 +552,22 @@ generated Rust suite separately. It compares ordered case names and
 runtime assertion counts. Pest is required only for the reference run.
 
 Dynamic model scopes are checked against the application namespace and Eloquent Scope interface before construction. Variable method names on payload builders are limited to public single-argument with* methods returning the builder type. Enum predicates must be public instance methods returning bool with no required arguments. Invalid targets fail the case. Exception fake callbacks preserve their exception type for Laravel's matching logic. Process assertions use the configured Laravel fake.
+
+### Architecture checks in isolated PHP workers
+
+Pass the trusted helper file as an additional input to the compiler and
+audit, or use `--helper=path/to/Limits.php` in batch mode. In the isolated
+worker bootstrap, load `migration/unit/architecture-context.php` before
+Composer and make the helper class available by autoload or require_once.
+Keep this bootstrap separate from Pest. It defines a limited global
+`expect` function and refuses to replace an existing one.
+
+For final classes in `Tests\Support\Arch`, the translator recognizes
+public static void methods named `assert*` ending in a fixed sequence of
+`expect($array)->toBeEmpty($message)` calls. PHP executes the original
+method, including its file operations. Only supply trusted helpers and
+run them in a disposable test environment. Each array and diagnostic
+travels to Rust for immediate validation. A changed helper file or a
+different number of observed checks fails the case. Other assertion
+patterns remain subject to review. See `migration/verify-fixtures.sh`
+for a complete example.

@@ -15,6 +15,7 @@ trait UnitHelpers
     private array $fakeCounters = [];
     private array $traitSources = [];
     private array $activeTraitMethods = [];
+    private array $architectureChecks = [];
 
     private function unwrapGuardedHelper(T $stmt): T
     {
@@ -103,6 +104,10 @@ trait UnitHelpers
             $strict = false;
             foreach ($tree as $stmt) {
                 if ($stmt instanceof T\Namespace_) {
+                    if ($stmt->name && (string)$stmt->name==='Tests\\Support\\Arch') {
+                        $this->indexArchitectureChecks($stmt,hash('sha256',$source));
+                        continue;
+                    }
                     if ($stmt->name && (string)$stmt->name==='Tests\\Support\\Traits') {
                         $this->indexTraitSource($stmt,$strict,hash('sha256',$source));
                         continue;
@@ -142,6 +147,60 @@ trait UnitHelpers
                 $this->fixtures[$name] = [$stmt,$imports,$strict];
             }
         }
+    }
+
+    // Keep source inspection in the explicitly supplied PHP service. Only
+    // accept a fixed, unconditional suffix of empty-list checks. A runtime
+    // count also catches early returns that bypass the suffix.
+    private function indexArchitectureChecks(T\Namespace_ $scope, string $hash): void
+    {
+        $finder = new PhpParser\NodeFinder;
+        foreach ($scope->stmts as $stmt) {
+            if (!$stmt instanceof T\Class_ || !$stmt->name || !$stmt->isFinal()) continue;
+            foreach ($stmt->getMethods() as $method) {
+                if (!$method->isStatic() || !$method->isPublic() || $method->byRef ||
+                    !$method->returnType instanceof Identifier || (string)$method->returnType!=='void' ||
+                    !str_starts_with((string)$method->name,'assert')) continue;
+                foreach ($method->params as $param) if ($param->byRef) continue 2;
+                $body = $this->functionBody($method->stmts);
+                $count = 0;
+                foreach (array_reverse($body) as $line) {
+                    if (!$line instanceof T\Expression || !$line->expr instanceof E\MethodCall) break;
+                    $check = $line->expr;
+                    if (!$check->name instanceof Identifier || (string)$check->name!=='toBeEmpty' ||
+                        !called($check->var,['expect']) || count($check->var->args)!==1 ||
+                        count($check->args)>1 || $check->isFirstClassCallable()) break;
+                    ++$count;
+                }
+                if (!$count || count($finder->find($body,static fn($node)=>called($node,['expect'])))!==$count) continue;
+                $symbol = '\\'.$scope->name.'\\'.$stmt->name.'::'.$method->name;
+                must(!isset($this->architectureChecks[$symbol]),$method,'duplicate architecture check');
+                $this->architectureChecks[$symbol] = [$hash,$count];
+            }
+        }
+    }
+
+    private function architectureCheck(E\StaticCall $call, string $symbol): void
+    {
+        [$hash,$count] = $this->architectureChecks[$symbol];
+        must(!$call->isFirstClassCallable(),$call,'architecture assertion callable');
+        $id = '_arch_'.count($this->lines);
+        $detail = quoteRs($symbol.' at PHP line '.$call->getStartLine());
+        $this->lines[] = "let $id = app.register(|_, args| {";
+        $this->lines[] = 'let [Array(rows), Text(message)] = args.as_slice() else { return Err("expected list and diagnostic".into()); };';
+        $this->lines[] = 'assert!(rows.is_empty(), "{} - {}", '.$detail.', String::from_utf8_lossy(message));';
+        $this->lines[] = 'Ok(Null) });';
+        $target = 'ArchitectureChecks::run('.var_export($symbol,true).','.var_export($hash,true).
+            ','.$count.',$args[0], static fn() => '.$symbol;
+        $arguments = [$id];
+        $parts = [];
+        foreach ($call->args as $arg) {
+            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef && !$arg->unpack,$call,'architecture argument');
+            $parts[] = ($arg->name ? $arg->name.': ' : '').'$args['.count($arguments).']';
+            $arguments[] = $this->value($arg->value);
+        }
+        $this->invoke($target.'('.implode(', ',$parts).'))',$arguments);
+        $this->recordCheck($count);
     }
 
     // Index explicitly supplied trait definitions without importing them into
