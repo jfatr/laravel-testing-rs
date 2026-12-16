@@ -7,6 +7,20 @@ export UNIT_AUTOLOAD="${1:?autoload.php with Guzzle}"
 export UNIT_BOOTSTRAP="$dest/context.php"
 cat > "$UNIT_BOOTSTRAP" <<'PHP'
 <?php
+namespace mikehaertl\pdftk;
+final class DataFields {
+    public function __toArray(): array { return [['FieldName'=>'example']]; }
+}
+final class Pdf {
+    public function getDataFields(): DataFields { return new DataFields; }
+    public function __construct(private string $path) {}
+    public function getData(): array { return ['size'=>filesize($this->path)]; }
+    public function compress(bool $flag): self {
+        if ($flag) throw new \LogicException;
+        return $this;
+    }
+    public function saveAs(string $path): bool { return copy($this->path,$path); }
+}
 namespace App;
 require getenv('UNIT_AUTOLOAD');
 final class Sample {
@@ -22,6 +36,7 @@ PHP
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 use App\Sample;
+use mikehaertl\pdftk\Pdf;
 use GuzzleHttp\{HandlerStack,Middleware,Client};
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
@@ -40,6 +55,14 @@ test('captures history',function(){
 });
 function appendValue(array &$items): void { $items[] = 3; }
 test('mutations',function(){
+    $src = tempnam(sys_get_temp_dir(),'test_src');
+    $dest = tempnam(sys_get_temp_dir(),'test_out');
+    file_put_contents($src,'demo');
+    $fields = (new Pdf($src))->getDataFields();
+    expect($fields->__toArray()[0]['FieldName'])->toBe('example');
+    expect((new Pdf($src))->getData()['size'])->toBe(4);
+    (new Pdf($src))->compress(false)->saveAs($dest);
+    expect(file_get_contents($dest))->toBe('demo');
     $list = [1,2];
     appendValue($list);
     expect(array_shift($list))->toBe(1);

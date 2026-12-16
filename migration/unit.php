@@ -495,6 +495,25 @@ final class UnitCompiler
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
         }
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
+            in_array((string)$x->name,['getData','getDataFields','saveAs'],true)) {
+            $save = (string)$x->name==='saveAs';
+            $pdf = $save && $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
+                (string)$x->var->name==='compress' ? $x->var->var : ($save ? null : $x->var);
+            if ($pdf instanceof E\New_ && $pdf->class instanceof Name &&
+                ($this->imports[strtolower((string)$pdf->class)] ?? null)==='mikehaertl\\pdftk\\Pdf') {
+                [$source] = argsOf($pdf,1);
+                $this->privateTemp = true;
+                $inputs = [$this->value($source)];
+                if ($save) {
+                    [$compress] = argsOf($x->var,1);
+                    must($compress instanceof E\ConstFetch && (string)$compress->name==='false',$x,'PDF compression option');
+                    [$output] = argsOf($x,1);
+                    $inputs[] = $this->value($output);
+                } else argsOf($x,0);
+                return $this->invoke('TemporaryFiles::pdf("'.$x->name.'",...$args)',$inputs);
+            }
+        }
         if (called($x,['set_error_handler'])) {
             [$handler,$level] = argsOf($x,2);
             must($handler instanceof E\Closure && $level instanceof E\ConstFetch && (string)$level->name==='E_DEPRECATED',
@@ -933,6 +952,10 @@ final class UnitCompiler
                 $hash = $this->sourceHashes[$class] = $this->fakeActions[$member][$class];
                 $target = $this->invoke('verifiedFake($args[0],'.var_export($class,true).','.var_export($hash,true).')',[$this->value($x->var)]);
                 return $this->call('$args[0]->'.$member,$x,[$target]);
+            }
+            if ($member==='__toArray' && $x instanceof E\MethodCall && !$x->args) {
+                return $this->invoke('(static fn(\\mikehaertl\\pdftk\\DataFields $fields)=>$fields->__toArray())($args[0])',
+                    [$this->value($x->var)]);
             }
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);

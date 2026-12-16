@@ -189,6 +189,30 @@ trait UnitObjects
             return new E\StaticCall(new Name\FullyQualified('PestRustUnit\\TemporaryFiles'),'write',
                 $this->doubleNode($node->args));
         }
+        if ($node instanceof E\FuncCall && $node->name instanceof Name && $node->name->isUnqualified() &&
+            isset($this->helpers[(string)$node->name])) {
+            // Inline a file-local factory only if its entire body constructs a
+            // double. Visit the body with the same checks as its caller.
+            $name = (string)$node->name;
+            [$factory,$imports] = $this->helpers[$name];
+            must($imports===null && $factory instanceof T\Function_ && !$factory->byRef && !$factory->attrGroups &&
+                count($factory->params)===1 && !$factory->params[0]->byRef && !$factory->params[0]->variadic &&
+                $factory->params[0]->type instanceof Identifier && (string)$factory->params[0]->type==='array' &&
+                !$factory->params[0]->default && !$factory->params[0]->attrGroups &&
+                $factory->returnType instanceof Name && count($factory->stmts)===1 &&
+                $factory->stmts[0] instanceof T\Return_ && $factory->stmts[0]->expr instanceof E\New_ &&
+                $factory->stmts[0]->expr->class instanceof T\Class_ && !isset($this->expanding[$name]),
+                $node,'unsupported double factory');
+            argsOf($node,1);
+            $this->expanding[$name] = true;
+            try {
+                $fn = new E\Closure(['static'=>true,'params'=>$factory->params,
+                    'returnType'=>$factory->returnType,'stmts'=>$factory->stmts]);
+                return new E\FuncCall($this->doubleNode($fn),$this->doubleNode($node->args));
+            } finally {
+                unset($this->expanding[$name]);
+            }
+        }
         if ($node instanceof E\FuncCall) {
             if ($node->name instanceof E\Variable || $node->name instanceof E\PropertyFetch) {
                 $closure = new E\FuncCall(new Name\FullyQualified('PestRustUnit\\asClosure'),[
@@ -214,11 +238,17 @@ trait UnitObjects
                 ($node instanceof E\New_ && $node->class instanceof T\Class_ && !$node->class->name),
                 $node,'dynamic class in double');
         }
+        if ($node instanceof T\Static_ && count($node->vars)===1 && $node->vars[0]->default instanceof S\Int_) {
+            // Method-local statics must start fresh for every test.
+            $this->privateTemp = true;
+            return clone $node;
+        }
         if ($node instanceof PhpParser\Node\Stmt) {
             must($node instanceof T\Class_ || $node instanceof T\ClassMethod || $node instanceof T\Property ||
                 $node instanceof T\ClassConst || $node instanceof T\TraitUse || $node instanceof T\TraitUseAdaptation ||
                 $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
                 $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
+                $node instanceof T\TryCatch || $node instanceof T\Catch_ || $node instanceof T\Finally_ ||
                 $node instanceof T\While_ || $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
         }
         must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||

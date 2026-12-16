@@ -558,6 +558,19 @@ final class TemporaryFiles
         return $encoder($image,$path,...$options);
     }
 
+    public static function pdf(string $operation,string $source,?string $output=null): mixed
+    {
+        self::check($source);
+        if (!is_file($source)) throw new \Error('Missing PDF fixture');
+        if ($output!==null) self::check($output);
+        $pdf = new \mikehaertl\pdftk\Pdf($source);
+        return match ($operation) {
+            'getData'=>$pdf->getData(),
+            'getDataFields'=>$pdf->getDataFields(),
+            'saveAs'=>$pdf->compress(false)->saveAs($output),
+        };
+    }
+
     public static function write(string $path, string $data): int|false
     {
         self::check($path);

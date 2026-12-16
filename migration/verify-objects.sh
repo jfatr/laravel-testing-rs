@@ -26,6 +26,15 @@ function makeItem(int $n): Base {
         public function read(): int { return $this->add($this->number); }
     };
 }
+function nestedReader(array $items): Reader {
+    return new class($items) implements Reader {
+        public function __construct(private array $items) {}
+        public function read(): int {
+            static $index = 0;
+            return $this->items[$index++];
+        }
+    };
+}
 function wrapped(array $items): array {
     $mutator = new class {
         use AddsOne;
@@ -44,6 +53,17 @@ test('trait method with local array reference',function(){
     $obj->{$field.'_type'} = 'value';
     $obj->child->name;
     expect($obj->flag_type)->toBe('value')->and($obj->calls)->toBe(2);
+    $factory = new class {
+        public function make(array $items): Reader {
+            try {
+                return nestedReader($items);
+            } catch (\RuntimeException $error) {
+                throw $error;
+            }
+        }
+    };
+    $reader = $factory->make([7,9]);
+    expect($reader->read())->toBe(7)->and($reader->read())->toBe(9);
     $original = [1];
     $noop = new class { public function validate(array &$data): void {} };
     $noop->validate($original);
