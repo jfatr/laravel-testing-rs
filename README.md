@@ -148,6 +148,15 @@ Inherited self calls resolve from the class that defines the method.
 The Browser adapter checks visibility and enabled or disabled state through
 Playwright. A bounded loop polling visibility on the first locator followed
 by a strict visibility assertion retains the polling interval and timeout.
+A do/while helper that returns when the first match disappears and throws
+on timeout keeps its deadline, including an immediate check for missing nodes.
+
+For same-page navigation through `Tests\Support\BrowserEnv::frontendUrl()`
+plus a relative path, set `PEST_FRONTEND_URL` to the running HTTP(S) origin
+when executing Rust. The adapter reuses the Playwright page and requires
+an explicit origin. Start Next.js separately and supply the correct port
+for each worker. The adapter does not infer a port or start the server.
+
 Other loop bodies, constructor effects and unresolved arguments keep the
 scenario in review. Page classes are parsed without executing them. Source
 hashes invalidate stale comparisons.
@@ -155,7 +164,7 @@ hashes invalidate stale comparisons.
 Run `bash migration/verify-browser.sh` after installing the baseline npm
 dependencies and Chromium with `npx playwright install chromium` inside
 `baseline`. The fixture compiles generated Rust against the pinned
-Playwright version and exercises a local HTML page in Chromium. It supplies
+Playwright version and exercises local HTML pages in Chromium. It supplies
 a minimal application and page handle, without the Laravel server or Next.js.
 
 Batch reuses one PHP parser across files. By default it emits a suite per file.

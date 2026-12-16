@@ -184,6 +184,37 @@ final class BrowserPages
         return $flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true';
     }
 
+    private function handle(array $classes, string $field, E\MethodCall $call): void
+    {
+        argsOf($call,0);
+        $body = $this->method($classes,$call,0)->stmts;
+        $result = array_pop($body);
+        must($result instanceof T\Return_,$call,'unsupported page handle');
+        $read = $result->expr;
+        if ($body) {
+            $set = $body[0]->expr ?? null;
+            must(count($body)===1 && $body[0] instanceof T\Expression && $set instanceof E\Assign &&
+                $set->var instanceof E\Variable && is_string($set->var->name) && $set->var->name!=='this' &&
+                $read instanceof E\Variable && $read->name===$set->var->name,$call,'unsupported page handle');
+            $read = $set->expr;
+        }
+        must($this->onField($read,$field,'page') && !$read->args,$call,'unsupported page handle');
+    }
+
+    private function frontend(E\MethodCall $call, array $classes, string $field, T\Class_ $class, array $params): E
+    {
+        $this->handle($classes,$field,$call->var);
+        [$url] = argsOf($call,1);
+        $base = $url instanceof E\BinaryOp\Concat ? $url->left : null;
+        must($base instanceof E\StaticCall && $base->class instanceof Name &&
+            $this->name($base->class)==='Tests\\Support\\BrowserEnv' &&
+            $base->name instanceof Identifier && (string)$base->name==='frontendUrl' &&
+            !$base->args,$call,'unsupported frontend origin');
+        $step = clone $call;
+        $step->setAttribute('frontendPath',pathOf($this->literal($url->right,$class,$params),false));
+        return $step;
+    }
+
     // Only collapse a probe whose entire body reads visibility on the first
     // locator. A helper name alone cannot establish what the loop does.
     private function firstVisible(array $classes, string $field, E\MethodCall $probe): void
@@ -197,10 +228,7 @@ final class BrowserPages
             $setup->expr->var instanceof E\Variable && is_string($setup->expr->var->name) &&
             $setup->expr->var->name!==$param->var->name && $setup->expr->expr instanceof E\MethodCall &&
             !$setup->expr->expr->args && $result instanceof T\Return_,$probe,'unsupported visibility setup');
-        $getter = $this->method($classes,$setup->expr->expr,0);
-        must(count($getter->stmts)===1 && $getter->stmts[0] instanceof T\Return_ &&
-            $this->onField($getter->stmts[0]->expr,$field,'page') && !$getter->stmts[0]->expr->args,
-            $probe,'unsupported page handle');
+        $this->handle($classes,$field,$setup->expr->expr);
         $local = $setup->expr->var->name;
         $read = $result->expr;
         if ($read instanceof E\Cast\Bool_) $read = $read->expr;
@@ -224,29 +252,59 @@ final class BrowserPages
 
     private function polling(array $body, array $classes, string $field, array $params): array
     {
-        [$init,$loop,$final,$return] = $body;
+        [$init,$loop,$final] = $body;
+        $gone = $loop instanceof T\Do_;
         $set = $init->expr ?? null;
-        $condition = $loop->cond;
+        if ($gone) {
+            $guard = $loop->stmts[0] ?? null;
+            must(count($loop->stmts)===2 && $guard instanceof T\If_ && !$guard->else && !$guard->elseifs &&
+                count($guard->stmts)===1,$loop,'unsupported disappearance guard');
+            $return = $guard->stmts[0];
+            $wait = $loop->stmts[1];
+            $test = $guard->cond;
+            $limit = $loop->cond;
+        } else {
+            must(count($loop->stmts)===1 && $loop->cond instanceof E\BinaryOp\BooleanAnd,
+                $loop,'unsupported wait condition');
+            $return = $body[3];
+            $wait = $loop->stmts[0];
+            $test = $loop->cond->right;
+            $limit = $loop->cond->left;
+        }
         must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
             is_string($set->var->name) && !isset($params[$set->var->name]) &&
             $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $condition instanceof E\BinaryOp\BooleanAnd && $condition->left instanceof E\BinaryOp\Smaller &&
-            $this->clock($condition->left->left) && $condition->left->right instanceof E\Variable &&
-            $condition->left->right->name===$set->var->name && $condition->right instanceof E\BooleanNot &&
-            $condition->right->expr instanceof E\MethodCall,$loop,'unsupported wait condition');
+            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
+            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name &&
+            $test instanceof E\BooleanNot && $test->expr instanceof E\MethodCall,$loop,'unsupported wait condition');
         $timeout = $set->expr->right;
         if ($timeout instanceof E\Variable && is_string($timeout->name)) $timeout = $params[$timeout->name] ?? null;
-        $probe = $condition->right->expr;
+        $probe = $test->expr;
         $this->firstVisible($classes,$field,$probe);
         [$target] = argsOf($probe,1);
-        must(count($loop->stmts)===1 && $loop->stmts[0] instanceof T\Expression &&
-            $this->onField($loop->stmts[0]->expr,$field,'wait') && $final instanceof T\Expression &&
-            $this->onField($final->expr,$field,'assertVisible') && $return instanceof T\Return_ &&
-            $return->expr instanceof E\Variable && $return->expr->name==='this',$loop,'unsupported wait body');
-        [$interval] = argsOf($loop->stmts[0]->expr,1);
-        [$key] = argsOf($final->expr,1);
-        must($target instanceof E\Variable && is_string($target->name) && isset($params[$target->name]) &&
-            $key instanceof E\Variable && $key->name===$target->name,$loop,'different wait selector');
+        must($wait instanceof T\Expression && $this->onField($wait->expr,$field,'wait') &&
+            $return instanceof T\Return_ && $return->expr instanceof E\Variable &&
+            $return->expr->name==='this' && $target instanceof E\Variable && is_string($target->name) &&
+            isset($params[$target->name]) && $final instanceof T\Expression,$loop,'unsupported wait body');
+        [$interval] = argsOf($wait->expr,1);
+        if ($gone) {
+            $error = $final->expr instanceof E\Throw_ ? $final->expr->expr : null;
+            must($error instanceof E\New_ && $error->class instanceof Name &&
+                $this->name($error->class)==='RuntimeException',$final,'expected timeout exception');
+            [$message] = argsOf($error,1);
+            if (!$message instanceof S\String_) {
+                must(called($message,['sprintf']),$final,'unsupported timeout message');
+                [$format,$key,$budget] = argsOf($message,3);
+                must($format instanceof S\String_ && $key instanceof E\Variable && $key->name===$target->name &&
+                    $budget instanceof E\Variable && $set->expr->right instanceof E\Variable &&
+                    $budget->name===$set->expr->right->name,$final,'unsupported timeout arguments');
+            }
+            $final = new T\Expression(new E\MethodCall($wait->expr->var,'assertMissing',[new PhpParser\Node\Arg($target)]));
+        } else {
+            must($this->onField($final->expr,$field,'assertVisible'),$loop,'unsupported wait body');
+            [$key] = argsOf($final->expr,1);
+            must($key instanceof E\Variable && $key->name===$target->name,$loop,'different wait selector');
+        }
         foreach ([$timeout,$interval] as $duration) {
             must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
                 $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported wait duration');
@@ -275,7 +333,7 @@ final class BrowserPages
             $args = argsOf($call,count($call->args));
             $params = $this->parameters($method,$args,$call);
             $body = array_values(array_filter($method->stmts,static fn($s)=>!$s instanceof T\Nop));
-            if (count($body)===4 && $body[1] instanceof T\While_) {
+            if ((count($body)===4 && $body[1] instanceof T\While_) || (count($body)===3 && $body[1] instanceof T\Do_)) {
                 $body = $this->polling($body,$classes,$field,$params);
             }
             $fluent = false;
@@ -285,6 +343,11 @@ final class BrowserPages
                 $x = $stmt->expr;
                 if ($return && $x instanceof E\Variable && $x->name==='this') {
                     $fluent = true;
+                    continue;
+                }
+                if (!$return && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
+                    (string)$x->name==='goto' && $x->var instanceof E\MethodCall) {
+                    $output[] = $this->frontend($x,$classes,$field,$class,$params);
                     continue;
                 }
                 $steps = [];

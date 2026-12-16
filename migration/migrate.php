@@ -114,6 +114,10 @@ function scenario($node,$hook,?BrowserPages $pages=null){
         foreach($chain as $call){
             must($call instanceof E\MethodCall,$call,'unsupported page property');
             $method=(string)$call->name;
+            if ($call->hasAttribute('frontendPath')) {
+                $out[]='app.goto_frontend(&page, '.quoteRs($call->getAttribute('frontendPath')).').await;';
+                continue;
+            }
             if ($method==='navigate') {
                 [$url]=argsOf($call,1);
                 $out[]='page.visit('.quoteRs(pathOf($url,$hook)).').await;';
@@ -133,6 +137,10 @@ function scenario($node,$hook,?BrowserPages $pages=null){
                 $target=lit($selector);
                 must(explicitBrowserSelector($target),$call,'expected explicit state selector');
                 if ($poll=$call->getAttribute('visibilityPoll')) {
+                    if ($method==='assertMissing') {
+                        $out[]='app.wait_until_gone(&page, '.quoteRs($target).', '.$poll[0].', '.$poll[1].').await;';
+                        continue;
+                    }
                     $out[]='app.poll_visibility(&page, '.quoteRs($target).', '.$poll[0].', '.$poll[1].').await;';
                 }
                 $check=in_array($method,['assertVisible','assertMissing'],true) ? 'assert_visibility' : 'assert_enabled';

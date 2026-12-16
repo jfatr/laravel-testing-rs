@@ -21,7 +21,23 @@ abstract class Controls {
     protected static function action(int $index): string {
         return self::row($index).' >> button';
     }
-    protected function handle(): object { return $this->page->page(); }
+    protected function handle(): object {
+        $current = $this->page->page();
+        return $current;
+    }
+    protected function openRoute(string $path): void {
+        $this->handle()->goto(\Tests\Support\BrowserEnv::frontendUrl().$path);
+    }
+    public function gone(string $query, float $budget=2.0): static {
+        $until = microtime(true) + $budget;
+        do {
+            if (!$this->displayed($query)) {
+                return $this;
+            }
+            $this->page->wait(0.025);
+        } while (microtime(true) < $until);
+        throw new \RuntimeException(sprintf('%s visible after %.1f seconds', $query, $budget));
+    }
     public function displayed(string $query): bool {
         $driver = $this->handle();
         return (bool) $driver->unstrict(fn(): bool => $driver->locator($query)->first()->isVisible());
@@ -42,6 +58,10 @@ abstract class Controls {
     }
 }
 final class Panel extends Controls {
+    public function details(int $index): static {
+        $this->openRoute('/details.html?row='.$index);
+        return $this;
+    }
     public function select(int $index): static {
         $this->page->assertDisabled('#locked');
         $this->page->wait(0.01);
@@ -55,19 +75,37 @@ use Tests\Pages\Panel;
 test('real controls',function(): void {
     $screen = visit('/panel');
     $panel = new Panel($screen);
-    $panel->select(2);
+    $panel->select(2)->gone('.busy')->gone('#absent');
+    expect($screen->text('#phase'))->toBe('complete');
     $screen->assertVisible('#done')->assertMissing('#waiting');
     expect($screen->text('#done'))->toBe('second');
+    $panel->details(2);
+    expect($screen->text('#selection'))->toBe('second?row=2');
 });
 PHP
 export LARAVEL_TEST_PAGES="$dest/Panel.php"
 php migration/migrate.php "$dest/FlowTest.php" "$dest/page.rs" || { cat "$dest/page.rs.json"; exit 1; }
 grep -q 'app.poll_visibility(.*2000, 25)' "$dest/page.rs"
+grep -Fq 'app.wait_until_gone(&page, ".busy", 2000, 25)' "$dest/page.rs"
+grep -Fq 'app.goto_frontend(&page, "/details.html?row=2")' "$dest/page.rs"
 sed 's/->first()->isVisible()/->last()->isVisible()/' "$dest/Panel.php" > "$dest/Other.php"
 status=0
 LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
 test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
 grep -q 'unsupported locator operation' "$dest/rejected.rs.json"
+for change in 's|/details.html|//other.test|' 's/BrowserEnv::/Unknown::/' 's/return $current;/return $other;/' 's/throw new/sideEffect(); throw new/'; do
+    sed "$change" "$dest/Panel.php" > "$dest/Other.php"
+    status=0
+    rm -f "$dest/rejected.rs.json"
+    LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
+    test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
+done
+mkdir "$dest/site"
+cat > "$dest/site/details.html" <<'HTML'
+<div id="selection"></div>
+<script>document.querySelector('#selection').textContent = sessionStorage.choice + location.search;</script>
+HTML
+echo '<title>Start</title>' > "$dest/site/index.html"
 python3 - "$dest" <<'PY'
 from pathlib import Path
 import sys, tomllib
@@ -99,10 +137,12 @@ struct TestApp(playwright_rs::protocol::Page);
 impl TestApp {
     async fn visit(&self, path:&str) -> laravel_browser::Page {
         assert_eq!(path, "/panel");
+        self.0.goto(&std::env::var("PEST_FRONTEND_URL").unwrap(), None).await.unwrap();
         self.0.set_content(r#"
           <button id="locked" disabled>Closed</button>
           <div data-row="1"><button>One</button></div>
           <div data-row="2"><button disabled id="choice" hidden>Two</button></div>
+          <div class="busy">Busy</div><div class="busy">Other</div><div id="phase">pending</div>
           <div id="waiting">Waiting</div><div hidden id="done"></div>
           <script>
             const button = document.querySelector('#choice');
@@ -113,6 +153,11 @@ impl TestApp {
                 const result = document.querySelector('#done');
                 result.textContent = 'second';
                 result.hidden = false;
+                sessionStorage.choice = result.textContent;
+                setTimeout(() => {
+                    document.querySelector('.busy').hidden = true;
+                    document.querySelector('#phase').textContent = 'complete';
+                }, 180);
             };
           </script>"#, None).await.unwrap();
         laravel_browser::Page(self.0.clone())
@@ -132,4 +177,13 @@ async fn main() {
 RUST
 cat src/browser.rs >> "$dest/src/main.rs"
 sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" >> "$dest/src/main.rs"
-cargo run --manifest-path "$dest/Cargo.toml"
+python3 - "$dest" <<'PY'
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import functools, os, subprocess, sys, threading
+dest = sys.argv[1]
+handler = functools.partial(SimpleHTTPRequestHandler, directory=dest+'/site')
+with ThreadingHTTPServer(('127.0.0.1',0),handler) as server:
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    os.environ['PEST_FRONTEND_URL'] = f'http://127.0.0.1:{server.server_port}/'
+    subprocess.run(['cargo','run','--manifest-path',dest+'/Cargo.toml'],check=True)
+PY

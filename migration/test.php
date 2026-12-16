@@ -198,6 +198,7 @@ impl Probe for bool {
     async fn is_visible(self) -> Result<bool,()> { Ok(self) }
 }
 impl Driver {
+    async fn goto(&self, _: &str, _: Option<()>) -> Result<(),()> { panic!("unexpected navigation") }
     fn locator(&self, selector:&str) -> bool {
         match selector { "input[type=\"search\"]"=>true, "#pending"=>false, _=>panic!("wrong selector") }
     }
@@ -218,6 +219,8 @@ mod laravel_browser {
 }
 fn main() {
     let _ = TestApp::poll_visibility;
+    let _ = TestApp::wait_until_gone;
+    let _ = TestApp::goto_frontend;
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(std::pin::pin!(pest_1_browser_flow(TestApp)).poll(&mut context).is_ready());
 }
