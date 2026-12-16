@@ -965,8 +965,8 @@ function loadMigration(string $file,bool $base=false): mixed
 {
     if (!\app()->environment('testing')) throw new \LogicException('Migration fixtures require a testing application');
     $path = $base ? base_path('database/'.$file) : database_path($file);
-    if (!preg_match('~^migrations/[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
-        realpath(dirname($path))!==realpath(database_path('migrations'))) throw new \LogicException('Invalid migration path');
+    if (!preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
+        realpath(dirname($path))!==realpath(database_path('migrations')).substr(dirname($file),10)) throw new \LogicException('Invalid migration path');
     return require $path;
 }
 
@@ -1656,8 +1656,9 @@ function localImagePath(string $path): string
     return $path;
 }
 
-function applicationFunction(string $name, string $hash): \Closure
+function applicationFunction(string $name, string $hash,string $scope=''): \Closure
 {
+    if ($scope!=='' && function_exists($scope.'\\'.$name)) throw new \LogicException('Shadowed application function');
     $function = new \ReflectionFunction($name);
     $path = $function->getFileName();
     if (!$path || hash_file('sha256',$path)!==$hash) throw new \LogicException('Application function changed: '.$name);

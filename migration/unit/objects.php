@@ -239,6 +239,8 @@ trait UnitObjects
         return $this->checkedType($fn->returnType,$value);
     }
 
+    private array $forwardOutputs=[];
+
     private function anonymousConstructor(E\New_ $new): string
     {
         global $pp;
@@ -335,6 +337,17 @@ trait UnitObjects
             $node=clone $node;
             foreach ($node->params as $i=>$param) {
                 if (!$param->byRef || $param->flags || $param->variadic || !is_string($name=$param->var->name)) continue;
+                if (count($node->stmts)===1 && $node->stmts[0] instanceof T\Return_ &&
+                    (($forward=$node->stmts[0]->expr) instanceof E\MethodCall || $forward instanceof E\StaticCall) &&
+                    $forward->name instanceof Identifier && !$node->isStatic() &&
+                    (($forward instanceof E\MethodCall && $forward->var instanceof E\Variable && $forward->var->name==='this') ||
+                    ($forward instanceof E\StaticCall && $forward->class instanceof Name && (string)$forward->class==='parent')) &&
+                    ($forward->args[$i]->value ?? null) instanceof E\Variable && $forward->args[$i]->value->name===$name) {
+                    $this->forwardOutputs[(string)$node->name][$i]=true;
+                    $node->params[$i]=clone $param;
+                    $node->params[$i]->setAttribute('boundOutput',true);
+                    continue;
+                }
                 if ((new PhpParser\NodeFinder)->findFirst($node->stmts,static fn($n)=>
                     ($n instanceof E\Variable && (!is_string($n->name) || $n->name===$name)) ||
                     ($n instanceof S\String_ && $n->value===$name) ||
@@ -429,6 +442,8 @@ trait UnitObjects
         if ($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch ||
             $node instanceof E\StaticPropertyFetch || $node instanceof E\Instanceof_) {
             must($node->class instanceof Name ||
+                ($node instanceof E\ClassConstFetch && $node->name instanceof Identifier && (string)$node->name==='class' &&
+                    $node->class instanceof E\StaticCall) ||
                 ($node instanceof E\New_ && $node->class instanceof T\Class_ && !$node->class->name),
                 $node,'dynamic class in double');
         }

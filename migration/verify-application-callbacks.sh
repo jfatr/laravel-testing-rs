@@ -15,6 +15,9 @@ cat > "$dest/context.php" <<'PHP'
 <?php
 namespace App;
 require __DIR__.'/support/Spy.php';
+class Recorder {
+    protected function add(array &$target): int {$target[]=13;return count($target);}
+}
 class Calculator {
     private function append(int $n,array &$out): int {$out[]=$n;return count($out);}
     private function add(int $n): int {return $n+1;}
@@ -75,6 +78,27 @@ test('delayed output',function(){
     $items=[2];
     $later();
     expect($items)->toBe([2,9]);
+});
+function callPrivate(Calculator $service,string $method,array $args): mixed {
+    $ref=new ReflectionMethod(Calculator::class,$method);
+    $ref->setAccessible(true);
+    return $ref->invokeArgs($service,$args);
+}
+test('reference forwarding',function(){
+    $service=new Calculator;
+    $items=[];
+    $size=callPrivate($service,'append',[12,&$items]);
+    expect($size)->toBe(1);
+    expect($items)->toBe([12]);
+    $forwarder=new class extends App\Recorder {
+        public function record(array &$items): int {return $this->add($items);}
+    };
+    expect($forwarder->record($items))->toBe(2);
+    expect($items)->toBe([12,13]);
+    $pairs=['a'=>[]];
+    $pairs['a']['x']=$pairs['a']['y']=5;
+    $pairs['a']['x']-=2;
+    expect($pairs)->toBe(['a'=>['y'=>5,'x'=>3]]);
 });
 test('output positions',function(){
     $service=new Calculator;

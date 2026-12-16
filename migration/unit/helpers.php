@@ -52,7 +52,7 @@ trait UnitHelpers
                 must(!isset($functions[$alias]),$use,'duplicate function import');
                 if ($name==='collect' && $alias==='collect') continue;
                 must(in_array($name,['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson',
-                    'Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
+                    'Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
                 $functions[$alias] = substr($name,strrpos($name,'\\')+1);
             }
             if ($keep) $stmt->uses = $keep;
@@ -63,7 +63,7 @@ trait UnitHelpers
             public function leaveNode(PhpParser\Node $node) {
                 if (!$node instanceof E\FuncCall || !$node->name instanceof Name) return null;
                 if ($node->name instanceof Name\FullyQualified &&
-                    in_array((string)$node->name,['Pest\\Laravel\\seed','Pest\\Laravel\\actingAs',
+                    in_array((string)$node->name,['Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\seed','Pest\\Laravel\\actingAs',
                         'Pest\\Laravel\\postJson','Pest\\Laravel\\getJson'],true)) {
                     $method = $node->name->getLast();
                 } elseif ($node->name->isUnqualified()) {
@@ -113,6 +113,13 @@ trait UnitHelpers
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);
             $tree = $this->sourceTree($source,$path);
+            foreach ($tree as $entry) {
+                if (!$entry instanceof T\Use_ || $entry->type!==T\Use_::TYPE_FUNCTION) continue;
+                foreach ($entry->uses as $use) if ((string)$use->name==='Pest\\Laravel\\assertDatabaseHas') {
+                    $tree=$this->lowerLaravelImports($tree);
+                    break 2;
+                }
+            }
             if ($tree && !array_filter($tree,static fn($s)=>!($s instanceof T\Function_ ||
                 $s instanceof T\Use_ || $s instanceof T\GroupUse || $s instanceof T\Nop ||
                 ($s instanceof T\Declare_ && !$s->stmts && count($s->declares)===1 &&

@@ -71,7 +71,7 @@ final class UnitCompiler
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
         'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
-        'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
+        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
@@ -186,7 +186,7 @@ final class UnitCompiler
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
             'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
             'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry','Laravel\\Telescope\\Watchers\\RequestWatcher',
-            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
+            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
@@ -350,7 +350,7 @@ final class UnitCompiler
         }
         $laravel = ['assertJson','assertJsonPath','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
             'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
-            'assertJsonMissingValidationErrors','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
+            'assertJsonMissingValidationErrors','assertSessionHasNoErrors','assertJsonValidationErrorFor','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
             'assertSeeText','assertDontSeeText','assertViewHas','assertContent','assertRedirect','assertRedirectToRoute'];
         if ($status===null && !in_array($method,$laravel,true)) return false;
         // Keep the framework's document validation, including JSON:API media
@@ -378,7 +378,7 @@ final class UnitCompiler
     private function responseChecks($x): ?string
     {
         $checks = [];
-        while ($x instanceof E\MethodCall && $x->name instanceof Identifier && str_starts_with((string)$x->name,'assert')) {
+        while ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name!=='assertedExpectations' && str_starts_with((string)$x->name,'assert')) {
             array_unshift($checks,$x);
             $x = $x->var;
         }
@@ -851,8 +851,18 @@ final class UnitCompiler
             $this->privateTemp = true;
             return $this->invoke('\\ini_set("default_socket_timeout",$args[0])',[$this->value($setting)]);
         }
-        if (called($x,['array_pop','array_shift','array_push','shuffle'])) {
-            $args = argsOf($x,(string)$x->name==='array_push' ? count($x->args) : 1);
+        if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->dim instanceof S\String_ &&
+            $x->var->var instanceof E\ArrayDimFetch && $x->var->var->dim instanceof S\String_ &&
+            $x->var->var->var instanceof E\Variable) {
+            $this->updateArray($x->var,$x->expr);
+            return $this->value($x->var);
+        }
+        if (called($x,['mock']) && !$this->namespaced && !isset($this->helpers['mock']) &&
+            count($x->args)===1 && ($x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
+            $x->args[0]->value->name instanceof Identifier && (string)$x->args[0]->value->name==='class')
+            return $this->call('\Mockery::mock',$x);
+        if (called($x,['array_pop','array_shift','array_push','shuffle','data_set','data_forget'])) {
+            $args = argsOf($x,in_array((string)$x->name,['array_push','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
             must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
             $values = array_map($this->value(...),$args);
@@ -861,6 +871,35 @@ final class UnitCompiler
                 '($a,...$values); return [$result,$a]; })(...$args)',$values);
             $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
             return $pair.'.get(&Int(0))?';
+        }
+        if ($x instanceof E\FuncCall && $x->name instanceof Name && count($x->args)===3 &&
+            ($array=$x->args[2]->value ?? null) instanceof E\Array_ &&
+            array_filter($array->items,static fn($item)=>$item?->byRef) &&
+            isset($this->helpers[(string)$x->name])) {
+            [$fn,$imports]=$this->helpers[(string)$x->name];
+            if ($imports===null && $fn instanceof T\Function_ && count($fn->params)===3 &&
+                !$fn->byRef && !$fn->attrGroups && count($fn->stmts)===3 &&
+                !array_filter($fn->params,static fn($p)=>$p->byRef || $p->variadic || $p->attrGroups) &&
+                ($new=$fn->stmts[0]->expr->expr ?? null) instanceof E\New_ &&
+                $new->class instanceof Name && $this->name($new->class)==='\ReflectionMethod' &&
+                ($scope=$new->args[0]->value ?? null) instanceof E\ClassConstFetch && $scope->class instanceof Name &&
+                str_starts_with($this->name($scope->class),'\\App\\')) {
+                $printer=new PhpParser\PrettyPrinter\Standard;
+                $local=$fn->stmts[0]->expr->var;
+                must($local instanceof E\Variable && is_string($local->name),$fn,'reflection handle');
+                $ref='$'.$local->name;
+                [$service,$method,$arguments]=array_map(static fn($p)=>'$'.$p->var->name,$fn->params);
+                $expected=$ref.' = '.$printer->prettyPrintExpr($new).';'."\n".$ref.'->setAccessible(true);'."\n".
+                    'return '.$ref.'->invokeArgs('.$service.', '.$arguments.');';
+                must($printer->prettyPrint($fn->stmts)===$expected,$fn,'reflection helper');
+                [$subject,$name,$list]=argsOf($x,3);
+                $reflection=clone $new;
+                [$classArg,$nameArg]=argsOf($new,2);
+                must($nameArg instanceof E\Variable && '$'.$nameArg->name===$method,$fn,'reflection method name');
+                $reflection->args[1]=new PhpParser\Node\Arg($name);
+                return $this->value(new E\MethodCall($reflection,'invokeArgs',
+                    [new PhpParser\Node\Arg($subject),new PhpParser\Node\Arg($list)]));
+            }
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='invokeArgs' &&
             ($x->args[1]->value ?? null) instanceof E\Array_ &&
@@ -1033,7 +1072,7 @@ final class UnitCompiler
                 must($path instanceof S\String_ && str_starts_with($path->value,'database/'),$x,'literal database path');
                 $path=new S\String_(substr($path->value,9));
             }
-            if (($path instanceof S\String_ && preg_match('~^migrations/[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) ||
+            if (($path instanceof S\String_ && preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) ||
                 ($path instanceof S\InterpolatedString && count($path->parts)===2 &&
                 ($path->parts[0]->value ?? null)==='migrations/' && $path->parts[1] instanceof E\Variable)) {
                 $this->privateTemp = true;
@@ -1049,7 +1088,7 @@ final class UnitCompiler
         if ($x instanceof E\Match_) return $this->selection($x);
         if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && (string)$x->name==='value' &&
             $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
-            (string)$x->var->name==='toBeInstanceOf' && called($x->var->var,['expect'])) {
+            in_array((string)$x->var->name,['toBeInstanceOf','toBeString','toBeInt','toBeArray'],true) && called($x->var->var,['expect'])) {
             // Keep the asserted object, evaluating the subject exactly once.
             [$subject] = argsOf($x->var->var,1);
             $expr = $this->value($subject);
@@ -1208,7 +1247,7 @@ final class UnitCompiler
             if ($x instanceof E\MethodCall && in_array($member,['reportBuildXlsxFile','reportBuildFullPdfFile'],true)) {
                 $this->privateTemp = $this->hasTemporaryFile = true;
             }
-            if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
+            if ($x instanceof E\MethodCall && $member!=='assertedExpectations' && str_starts_with($member,'assert')) {
                 return $this->commandCheck($x) ?? $this->responseChecks($x);
             }
             if ($member==='expects' && $x instanceof E\MethodCall && $x->var instanceof E\MethodCall &&
@@ -1258,11 +1297,29 @@ final class UnitCompiler
                     [$this->value($x->var)]);
             }
             if ($x instanceof E\MethodCall && preg_match('/^should[A-Z]/D',$member) &&
-                !preg_match('/^should(?:Not)?(?:Receive|HaveReceived|AllowMocking|IgnoreMissing|DeferMissing)/D',$member) &&
+                !preg_match('/^should(?:Not)?(?:Receive|HaveReceived|AllowMocking|IgnoreMissing|DeferMissing)$/D',$member) &&
                 $member!=='shouldSend' && !$x->isFirstClassCallable()) {
                 return $this->call('applicationPredicate($args[0],'.var_export($member,true).')',$x,[$this->value($x->var)]);
             }
-            if ($x instanceof E\MethodCall && $member==='fail' && count($x->args)>=3)
+            if ($x instanceof E\MethodCall && $member==='assertedExpectations' && !$x->args)
+                return $this->invoke('(static fn(\Illuminate\Database\Eloquent\Model $model): \Illuminate\Database\Eloquent\Relations\Relation=>$model->assertedExpectations())($args[0])',[$this->value($x->var)]);
+            if ($x instanceof E\MethodCall && isset($this->forwardOutputs[$member])) {
+                $values=[$this->value($x->var)];
+                $slots=[];
+                foreach (argsOf($x,count($x->args)) as $i=>$arg) {
+                    $values[]=$this->value($arg);
+                    $slots[]='$args['.($i+1).']';
+                    if (isset($this->forwardOutputs[$member][$i])) {
+                        must($arg instanceof E\Variable && is_string($arg->name),$arg,'forward output variable');
+                        $writes[$i]=$arg->name;
+                    }
+                }
+                $pair=$this->invoke('(static function($args){$out=$args[0]->'.$member.'('.implode(',',$slots).');return [$out,$args];})($args)',$values);
+                foreach ($writes ?? [] as $i=>$name)
+                    $this->assignLocal($name,$this->invoke('$args[0][1]['.($i+1).']',[$pair.'.clone()']));
+                return $pair.'.get(&Int(0))?';
+            }
+            if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))
                 return $this->call('applicationGuard($args[0],"fail")',$x,[$this->value($x->var)]);
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);
@@ -1953,10 +2010,11 @@ final class UnitCompiler
             if ($v === 'true' || $v === 'false') return "Bool($v)";
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
-            !$this->namespaced && isset($this->applicationFunctions[(string)$x->name])) {
+            isset($this->applicationFunctions[(string)$x->name])) {
             $name = (string)$x->name;
             $hash = $this->sourceHashes[$name.'()'] = $this->applicationFunctions[$name];
-            return $this->call('applicationFunction('.var_export($name,true).','.var_export($hash,true).')',$x);
+            return $this->call('applicationFunction('.var_export($name,true).','.var_export($hash,true).','.
+                var_export($this->namespaced?$this->doubleNamespace:'',true).')',$x);
         }
         if (called($x,['env']) && !$this->namespaced && count($x->args)===2 &&
             ($x->args[0]->value ?? null) instanceof S\String_ && $x->args[0]->value->value==='TEST_TOKEN' &&
@@ -2444,6 +2502,9 @@ final class UnitCompiler
                     must(!isset($this->references[$target->name]),$target,'unset shared local');
                     unset($this->variables[$target->name]);
                 } elseif ($target instanceof E\ArrayDimFetch) $this->updateArray($target,null);
+                elseif ($target instanceof E\PropertyFetch && $target->name instanceof Identifier && $target->var instanceof E\Variable &&
+                    $target->var->name!=='this')
+                    $this->invoke('(static function($o){unset($o->'.$target->name.');})($args[0])',[$this->value($target->var)]);
                 else throw new DomainException('unsupported unset target');
             }
             return;
@@ -2664,6 +2725,21 @@ final class UnitCompiler
             $this->assignLocal($x->var->name,$this->invoke('('.$op.'$args[0])',[$value]));
             return;
         }
+        if ($x instanceof E\BinaryOp\Coalesce) {
+            $this->value($x);
+            return;
+        }
+        if (($x instanceof E\AssignOp\Minus || $x instanceof E\AssignOp\Plus) && $x->var instanceof E\ArrayDimFetch) {
+            $root=$x->var;
+            while ($root instanceof E\ArrayDimFetch) {
+                must($root->dim instanceof S\String_ || $root->dim instanceof S\Int_,$root,'constant compound key');
+                $root=$root->var;
+            }
+            must($root instanceof E\Variable,$root,'local compound target');
+            $op=$x instanceof E\AssignOp\Minus ? E\BinaryOp\Minus::class : E\BinaryOp\Plus::class;
+            $this->updateArray($x->var,new $op($x->var,$x->expr));
+            return;
+        }
         if ($x instanceof E\AssignOp && $x->var instanceof E\Variable && is_string($x->var->name)) {
             $op = match (true) {
                 $x instanceof E\AssignOp\Coalesce => E\BinaryOp\Coalesce::class,
@@ -2776,7 +2852,9 @@ final class UnitCompiler
                 $x->name = new Identifier((string)$x->name->value);
             }
             must($x->name instanceof Identifier,$x,'dynamic expectation');
-            array_unshift($chain,$x);
+            $chainItem=$x instanceof E\MethodCall && (string)$x->name==='not' && !$x->args ?
+                new E\PropertyFetch($x->var,'not',$x->getAttributes()) : $x;
+            array_unshift($chain,$chainItem);
             $x = $x->var;
         }
         must(called($x,['expect']) && $chain,$x,'expected assertion');
@@ -3818,6 +3896,7 @@ final class UnitCompiler
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
+        $this->forwardOutputs=[];
         $this->callbackOutputs=[];
         foreach ($hooks as $hook) {
             $hook = $this->testStatements($this->hookAliases($hook),setup:true);
@@ -3937,6 +4016,14 @@ final class UnitCompiler
         $initialize=function($name) use (&$initialize,&$initialized,$locals) {
             if (isset($initialized[$name])) return;
             $value=$locals[$name]->expr->expr;
+            if ($value instanceof E\ArrowFunction) {
+                $params=array_map(static fn($p)=>$p->var->name,$value->params);
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($value->expr,E\Variable::class) as $var) {
+                    $key=$var->name;
+                    if (is_string($key) && isset($locals[$key]) && !in_array($key,$params,true) &&
+                        $locals[$key]->getStartLine()<$locals[$name]->getStartLine()) $initialize($key);
+                }
+            }
             if ($value instanceof E\Closure) foreach ($value->uses as $dependency) {
                 $key=$dependency->var->name;
                 must(!$dependency->byRef && isset($locals[$key]) &&
@@ -4009,7 +4096,16 @@ final class UnitCompiler
                 $x,'expected an assertion-free service call');
             $this->lines[] = 'assert_eq!(_checks.get(), _setup_checks, "unexpected assertion");';
         } else {
-            if ($this->checks===$setupChecks && (new PhpParser\NodeFinder)->findFirst($body->stmts,
+            $invoked=$body->stmts;
+            foreach ((new PhpParser\NodeFinder)->findInstanceOf($body->stmts,E\FuncCall::class) as $call) {
+                if (!$call->name instanceof E\PropertyFetch || !($key=$this->callbackKey($call->name))) continue;
+                foreach ($hooks as $setup) foreach ($setup as $stmt) {
+                    if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
+                        $this->callbackKey($stmt->expr->var)===$key && $stmt->expr->expr instanceof E\Closure)
+                        array_push($invoked,...$stmt->expr->expr->stmts);
+                }
+            }
+            if ($this->checks===$setupChecks && (new PhpParser\NodeFinder)->findFirst($invoked,
                 static fn($node)=>$node instanceof E\MethodCall && $node->name instanceof Identifier &&
                     in_array((string)$node->name,['once','never','shouldNotReceive','twice','times'],true))) {
                 // Only count expectations actually registered. Mockery::close verifies them during teardown.

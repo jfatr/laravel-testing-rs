@@ -1100,6 +1100,12 @@ trait UnitControl
             foreach ($stmts as $stmt) $this->statement($stmt,$callback);
         } else {
             $expr = $callback->expr;
+            if (!$callback->returnType && $expr instanceof E\StaticCall && $expr->class instanceof PhpParser\Node\Name &&
+                $expr->name instanceof Identifier && str_starts_with((string)$expr->name,'assert') &&
+                in_array($this->name($expr->class),['\\Illuminate\\Support\\Facades\\Http','\\Illuminate\\Support\\Facades\\Bus'],true)) {
+                $this->fakeCheck($expr);
+                $expr=null;
+            }
             if ($ignoreExpectationResult && !$callback->returnType) {
                 $base = $expr;
                 while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
