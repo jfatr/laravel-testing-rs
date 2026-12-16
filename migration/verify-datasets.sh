@@ -32,6 +32,39 @@ php migration/unit.php "$dest/BlockedTest.php" "$dest/blocked" || status=$?
 test "$status" = 2
 test ! -f "$dest/blocked/tests.rs"
 
+cat > "$dest/Providers.php" <<'PHP'
+<?php
+function impureRows(): array {
+    file_put_contents(getenv('DATASET_MARKER'),'executed');
+    return ['row'=>[1]];
+}
+function recursiveRows(): array { return recursiveRows(); }
+function argumentRows(int $n): array { return ['row'=>[$n]]; }
+function dynamicRows(): array { return ['row'=>[random_int(1,2)]]; }
+function duplicateRows(): array { return ['row'=>[1],'row'=>[2]]; }
+test('impure',function(int $n){ expect($n)->toBe(1); })->with(impureRows());
+test('recursive',function(int $n){ expect($n)->toBe(1); })->with(fn(): array => recursiveRows());
+test('argument',function(int $n){ expect($n)->toBe(1); })->with(argumentRows(1));
+test('dynamic',function(int $n){ expect($n)->toBe(1); })->with(dynamicRows());
+test('duplicate',function(int $n){ expect($n)->toBe(1); })->with(duplicateRows());
+test('wrong type',function(int $n){ expect($n)->toBe(1); })->with(fn(): string => [1]);
+PHP
+export DATASET_MARKER="$dest/marker"
+status=0
+php migration/unit.php "$dest/Providers.php" "$dest/review" || status=$?
+test "$status" = 2
+test ! -f "$dest/review/tests.rs"
+php -r '
+$r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
+if ($r["declared"]!==6 || count($r["review"])!==6 || $r["cases"]) exit(1);
+' "$dest/review/report.json"
+echo "dataset('unused',impureRows());" >> "$dest/Providers.php"
+status=0
+php migration/unit.php "$dest/Providers.php" "$dest/unused" || status=$?
+test "$status" = 2
+grep -q 'dynamic dataset registration' "$dest/unused/report.json"
+test ! -e "$DATASET_MARKER"
+
 # Check partial suites without running them or silently accepting omissions.
 mkdir "$dest/scope"
 cat > "$dest/shared.php" <<'PHP'

@@ -1690,8 +1690,25 @@ final class UnitCompiler
                 $node instanceof E\BinaryOp\Identical || $node instanceof E\Ternary || $node instanceof E\Assign));
     }
 
+    // Only inline a same-file provider with a single literal table. Shared
+    // helpers have their own imports and must not inherit this file's scope.
+    private function datasetProvider(E $expr): ?E\Array_
+    {
+        if (!$expr instanceof E\FuncCall || !$expr->name instanceof Name ||
+            !$expr->name->isUnqualified() || $expr->args) return null;
+        $entry = $this->helpers[(string)$expr->name] ?? null;
+        if (!$entry || $entry[1]!==null) return null;
+        $fn = $entry[0];
+        if ($fn->params || $fn->byRef || $fn->attrGroups ||
+            !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='array' ||
+            count($fn->stmts)!==1 || !$fn->stmts[0] instanceof T\Return_ ||
+            !$fn->stmts[0]->expr instanceof E\Array_) return null;
+        return $fn->stmts[0]->expr;
+    }
+
     private function datasetTable(E $expr): E
     {
+        if ($provider = $this->datasetProvider($expr)) return $provider;
         if ($expr instanceof E\ConstFetch && $expr->name->isUnqualified()) {
             return $this->constants[(string)$expr->name] ?? $expr;
         }
@@ -1716,7 +1733,8 @@ final class UnitCompiler
             $table = $this->datasets[$table->value];
         }
         if (($table instanceof E\Closure || $table instanceof E\ArrowFunction) &&
-            !$table->params && !$table->byRef && !$table->attrGroups && !$table->returnType) {
+            !$table->params && !$table->byRef && !$table->attrGroups &&
+            (!$table->returnType || ($table->returnType instanceof Identifier && (string)$table->returnType==='array'))) {
             if ($table instanceof E\ArrowFunction) $table = $table->expr;
             elseif (!$table->uses && count($table->stmts)===1 && $table->stmts[0] instanceof T\Return_ &&
                 $table->stmts[0]->expr) $table = $table->stmts[0]->expr;
@@ -1983,7 +2001,7 @@ final class UnitCompiler
                 if (called($x,['dataset'])) {
                     [$name,$table] = argsOf($x,2);
                     $key = lit($name);
-                    must(!isset($this->datasets[$key]) && ($table instanceof E\Array_ ||
+                    must(!isset($this->datasets[$key]) && ($table instanceof E\Array_ || $table instanceof E\FuncCall ||
                         $table instanceof E\Closure || $table instanceof E\ArrowFunction),$x,'unsupported dataset registration');
                     $this->datasets[$key] = $table;
                     continue;
@@ -2024,6 +2042,15 @@ final class UnitCompiler
                     must(!isset($this->imports[$alias]),$use,'duplicate alias');
                     $this->imports[$alias] = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
                 }
+            }
+            // A direct call in dataset() runs at registration even if unused.
+            // Resolve after indexing all functions, including later declarations.
+            foreach ($this->datasets as $key=>$table) {
+                if (!$table instanceof E\FuncCall) continue;
+                $provider = $this->datasetProvider($table);
+                must($provider!==null,$table,'dynamic dataset registration');
+                $this->datasetRows($provider);
+                $this->datasets[$key] = $provider;
             }
             if ($this->namedDoubles) $this->registerDoubles();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {

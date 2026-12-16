@@ -7,6 +7,29 @@ suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 dataset('quantities', ['one'=>[1],'two'=>[2]]);
+function parityTransforms(): array {
+    return [
+        'double'=>[3,fn(int $n): int => $n * 2,fn(int $n): int => $n - 1,5],
+        'increment'=>[1,fn(int $n): int => $n + 1,fn(int $n): int => $n * 3,6],
+    ];
+}
+function parityWords(): array {
+    return ['first'=>['ab','AB'],'second'=>['cd','CD']];
+}
+test('local callable rows',function(int $initial, Closure $first, Closure $next, int $expected) {
+    expect($next($first($initial)))->toBe($expected);
+})->with(fn (): array => parityTransforms());
+test('direct table',function(string $word,string $upper) {
+    expect(strtoupper($word))->toBe($upper);
+})->with(parityWords());
+dataset('provided words',parityWords());
+test('registered table',function(string $word,string $upper) {
+    expect(strtolower($upper))->toBe($word);
+})->with('provided words');
+test('typed lazy product',function(string $word,string $upper,int $n) {
+    expect(strtoupper($word))->toBe($upper);
+    expect($n)->toBeGreaterThan(0);
+})->with(function (): array { return parityWords(); })->with('quantities');
 test('PHPUnit pattern checks',function () {
     $label = 'wait 15 minutes';
     $this->assertMatchesRegularExpression('/wait ([1-9]\d*) minutes/', $label, "invalid delay: {$label}");
@@ -161,11 +184,11 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==24 || $original!==$actual) {
+if (count($actual)!==34 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 24 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 34 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
