@@ -131,6 +131,9 @@ final class UnitCompiler
             'ReflectionEnum','ReflectionEnumUnitCase','ReflectionEnumBackedCase','Laravel\\Octane\\CurrentApplication',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Collections\\MediaCollection',
             'PHPUnit\\Framework\\AssertionFailedError','PhpToken','Ramsey\\Uuid\\Uuid','OpenSpout\\Reader\\CSV\\Reader',
+            'DirectoryTree\\ImapEngine\\Testing\\FakeFolder','DirectoryTree\\ImapEngine\\Testing\\FakeMailbox',
+            'DirectoryTree\\ImapEngine\\Message','LaravelJsonApi\\Core\\Document\\ErrorList','LaravelJsonApi\\Core\\Document\\Error','UnhandledMatchError',
+            'Normalizer','League\\Flysystem\\Config','Laravel\\Passport\\Bridge\\RefreshTokenRepository',
             'DirectoryTree\\ImapEngine\\MessageParser','ZBateson\\MailMimeParser\\MailMimeParser',
             'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
             'Intervention\\Image\\Drivers\\Gd\\Driver','Aws\\Exception\\AwsException','Symfony\\Component\\Yaml\\Yaml',
@@ -969,6 +972,10 @@ final class UnitCompiler
             $args = argsOf($x,count($x->args)===2 ? 2 : 1);
             return $this->invoke('readLocalLines(...$args)',array_map($this->value(...),$args));
         }
+        if (called($x,['md5_file'])) {
+            [$path] = argsOf($x,1);
+            return $this->invoke('localFileDigest($args[0])',[$this->value($path)]);
+        }
         if (called($x,['file_get_contents'])) {
             if (count($x->args)===2 && (string)$x->args[1]->name==='length' && !$x->args[0]->name &&
                 !$x->args[0]->unpack && !$x->args[1]->unpack && !$x->args[0]->byRef && !$x->args[1]->byRef) {
@@ -1210,7 +1217,8 @@ final class UnitCompiler
             $x->name instanceof Identifier && (string)$x->name==='query' && !$x->args) {
             return $this->invoke('modelClass($args[0])::query()',[$this->value($x->class)]);
         }
-        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable &&
+        if ($x instanceof E\StaticCall && ($x->class instanceof E\Variable ||
+            ($x->class instanceof E\MethodCall && $x->class->name instanceof Identifier && (string)$x->class->name==='schemaFor')) &&
             $x->name instanceof Identifier && in_array((string)$x->name,['model','type'],true) && !$x->args) {
             return $this->invoke('schemaClass($args[0])::'.$x->name.'()',[$this->value($x->class)]);
         }
@@ -1651,6 +1659,14 @@ final class UnitCompiler
     private function statement($stmt, $owner = null): void
     {
         if ($stmt instanceof T\Nop) return;
+        if ($mutation = $stmt->getAttribute('boundMutation')) {
+            [$instance,$array,$method,$class] = $mutation;
+            $updated = $this->invoke('\\Closure::bind(function(array $data) { $this->'.$method.
+                '($data); return $data; },$args[0],'.$class.'::class)($args[1])',
+                [$this->value($instance),$this->value($array)]);
+            $this->assignLocal($array->name,$updated);
+            return;
+        }
         if ($stmt instanceof T\Global_) {
             foreach ($stmt->vars as $var) {
                 must($var instanceof E\Variable && is_string($var->name) &&
@@ -2103,6 +2119,7 @@ final class UnitCompiler
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
+                        $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ ||
                         $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
                 $inspect = null;
@@ -2142,7 +2159,23 @@ final class UnitCompiler
                     foreach ($subject->stmts as $stmt) $this->statement($stmt);
                     $this->variables = $saved;
                     $this->references = $savedRefs;
-                } else $this->value($subject->expr);
+                } else {
+                    // Arrow functions capture by value. References required by
+                    // a nested helper must point at copies in this scope.
+                    $outer = $this->variables;
+                    $outerRefs = $this->references;
+                    $inherited = $outerRefs;
+                    foreach ($this->referenceNames($subject->expr) as $name) {
+                        unset($inherited[$name]);
+                        if (isset($outerRefs[$name],$outer[$name]) && $this->variables[$name]===$outer[$name]) {
+                            $this->variables[$name] = $this->localValue($name);
+                        }
+                    }
+                    $this->prepareReferences([$subject->expr],$inherited);
+                    $this->value($subject->expr);
+                    $this->variables = $outer;
+                    $this->references = $outerRefs;
+                }
                 $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
                 $this->recordCheck($checks);
                 if ($inspect !== null) $this->invoke('$args[0]($args[1])',[$inspect,$caught]);

@@ -13,6 +13,8 @@ final class Sample {
     private string $name = 'bound';
     public function __invoke(): int { return 7; }
     public function update(array &$values): void { $values[] = 9; }
+    private function configureList(array &$values): void { $values[] = 11; }
+    private function configureFail(array &$values): void { $values[] = 12; throw new \RuntimeException('failed'); }
 }
 return new \stdClass;
 PHP
@@ -50,6 +52,24 @@ test('mutations',function(){
     expect($i++)->toBe(1)->and($i)->toBe(2);
     expect((new Sample)())->toBe(7);
     expect(Closure::bind(fn():string=>$this->name,$object,Sample::class)())->toBe('bound');
+});
+function configureRecord(string $method,array &$items): void {
+    $mutator = function(string $action,array &$data): void { $this->{$action}($data); };
+    Closure::bind($mutator,new Sample,Sample::class)($method,$items);
+}
+function configured(): array {
+    $items = [];
+    $mutator = function(array &$data): void { $this->configureList($data); };
+    Closure::bind($mutator,new Sample,Sample::class)($items);
+    return $items;
+}
+test('bound array mutations',function(){
+    $items = configured();
+    expect($items)->toBe([11]);
+    configureRecord('configureList',$items);
+    expect($items)->toBe([11,11]);
+    expect(fn()=>configureRecord('configureFail',$items))->toThrow(RuntimeException::class,'failed');
+    expect($items)->toBe([11,11]);
 });
 test('lazy memoization',function(){
     $cache = [];

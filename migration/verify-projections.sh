@@ -66,6 +66,7 @@ test('default',function(string $key,int $n = 2){
 test('local slice',function(){
     $file = tempnam(sys_get_temp_dir(),'read');
     file_put_contents($file,'abcd');
+    expect(md5_file($file))->toBe(md5('abcd'));
     expect(file_get_contents($file,length:2))->toBe('ab');
     expect(file_get_contents($file,false,null,1,2))->toBe('bc');
 });

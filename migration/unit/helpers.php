@@ -653,6 +653,62 @@ trait UnitHelpers
         return $this->invoke('(static fn('.$signature.' $v) => $v)($args[0])',[$value]);
     }
 
+    // Keep an immediately bound, single-method array mutator on its
+    // original application scope. Transfer its resulting array back to
+    // the same Rust local, including when that local is a helper alias.
+    private function boundMutators(array $body, $fn, E\FuncCall $call): array
+    {
+        foreach ($body as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || !$stmt->expr->expr instanceof E\Closure) continue;
+            $invoke = $body[$i+1]->expr ?? null;
+            if (!$invoke instanceof E\FuncCall || !$invoke->name instanceof E\StaticCall ||
+                !$invoke->name->class instanceof Name || !$invoke->name->name instanceof Identifier ||
+                (string)$invoke->name->name!=='bind' || $this->name($invoke->name->class,true)!=='\\Closure') continue;
+            [$local,$instance,$scope] = argsOf($invoke->name,3);
+            $closure = $stmt->expr->expr;
+            if (!$local instanceof E\Variable || $local->name!==$stmt->expr->var->name ||
+                !$scope instanceof E\ClassConstFetch || !$scope->class instanceof Name ||
+                !$scope->name instanceof Identifier || (string)$scope->name!=='class' ||
+                $closure->static || $closure->uses || $closure->byRef || $closure->attrGroups ||
+                !pestVoid($closure) || count($closure->stmts)!==1 ||
+                !$closure->stmts[0] instanceof T\Expression) continue;
+            $method = $closure->stmts[0]->expr;
+            if (!$method instanceof E\MethodCall || !$method->var instanceof E\Variable ||
+                $method->var->name!=='this' || !in_array(count($closure->params),[1,2],true)) continue;
+            $args = argsOf($invoke,count($closure->params));
+            $array = array_pop($args);
+            $param = $closure->params[array_key_last($closure->params)];
+            [$input] = argsOf($method,1);
+            if (!$array instanceof E\Variable || !is_string($array->name) ||
+                !$param->byRef || $param->variadic || $param->default || $param->attrGroups ||
+                !$param->type instanceof Identifier || (string)$param->type!=='array' ||
+                !$input instanceof E\Variable || $input->name!==$param->var->name) continue;
+            if ($args) {
+                $selector = $closure->params[0];
+                if (!$method->name instanceof E\Variable || $method->name->name!==$selector->var->name ||
+                    !$selector->type instanceof Identifier || (string)$selector->type!=='string' ||
+                    $selector->byRef || $selector->variadic || $selector->default || $selector->attrGroups ||
+                    !$args[0] instanceof E\Variable || !isset($fn->params[0]) ||
+                    $args[0]->name!==$fn->params[0]->var->name || $i!==0 ||
+                    !isset($call->args[0]) || $call->args[0]->name || !$call->args[0]->value instanceof S\String_) continue;
+                $name = $call->args[0]->value->value;
+            } elseif ($method->name instanceof Identifier) $name = (string)$method->name;
+            else continue;
+            $class = $this->name($scope->class);
+            must(str_starts_with($class,'\\App\\') && preg_match('/^configure[A-Z][a-zA-Z0-9_]*$/D',$name),
+                $invoke,'unsupported bound method');
+            $refs = (new PhpParser\NodeFinder)->find($body,static fn($node)=>
+                $node instanceof E\Variable && $node->name===$local->name);
+            must(count($refs)===2,$invoke,'bound callback escapes');
+            $copy = clone $stmt;
+            $copy->setAttribute('boundMutation',[$instance,$array,$name,$class]);
+            $body[$i] = $copy;
+            unset($body[$i+1]);
+        }
+        return array_values($body);
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         [$fn,$imports,$strict] = $this->helpers[$name];
@@ -741,7 +797,7 @@ trait UnitHelpers
                 $this->variables[$param->var->name] = $id;
             }
             $this->strict = $strict;
-            $stmts = $this->functionBody($fn->stmts);
+            $stmts = $this->boundMutators($this->functionBody($fn->stmts),$fn,$call);
             // One cell per helper and test, shared by every inlined call.
             $cells = [];
             foreach ($aliases as $index=>$cell) $cells[$fn->params[$index]->var->name] = $cell;

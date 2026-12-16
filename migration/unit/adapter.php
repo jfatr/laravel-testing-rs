@@ -574,6 +574,12 @@ final class TemporaryFiles
     }
 }
 
+function localFileDigest(string $path): string|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
+    return md5_file($path);
+}
+
 function readLocalFile(string $path,int $offset = 0,?int $length = null): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
@@ -1071,6 +1077,7 @@ function readLocalLines(string $path,int $flags = 0): array|false
 
 function schemaClass(mixed $class): string
 {
+    if (is_object($class)) $class = $class::class;
     if (!is_string($class) || !is_subclass_of($class,\LaravelJsonApi\Contracts\Schema\Schema::class))
         throw new \Error('Expected a JSON:API schema class');
     return $class;
