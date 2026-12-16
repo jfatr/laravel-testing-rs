@@ -167,6 +167,7 @@ final class UnitCompiler
     private function invoke(string $symbol, array $args): string
     {
         $operation = match ($symbol) {
+            '(static fn(string $v) => $v)($args[0])' => 'string',
             '\\is_array($args[0])' => 'array',
             '\\in_array($args[0], $args[1], $args[2])' => 'contains',
             '($args[0] . $args[1])' => 'concat',

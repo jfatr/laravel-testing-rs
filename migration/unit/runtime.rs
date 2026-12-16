@@ -147,7 +147,6 @@ impl Value {
     }
 
     fn encode(&self, out: &mut String) {
-        use std::fmt::Write;
         match self {
             Callback(id) => out.push_str(&format!("c{id} ")),
             Stream(id) => out.push_str(&format!("r{id} ")),
@@ -158,8 +157,11 @@ impl Value {
             Float(v) => out.push_str(&format!("d{:016x} ", v.to_bits())),
             Text(bytes) => {
                 out.push('s');
-                for byte in bytes {
-                    let _ = write!(out, "{byte:02x}");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.reserve(bytes.len() * 2 + 1);
+                for &byte in bytes {
+                    out.push(HEX[(byte >> 4) as usize] as char);
+                    out.push(HEX[(byte & 15) as usize] as char);
                 }
                 out.push(' ');
             }
@@ -191,9 +193,13 @@ impl Value {
             "i" => Int(data.parse()?),
             "d" => Float(f64::from_bits(u64::from_str_radix(data, 16)?)),
             "s" if data.len() % 2 == 0 => Text(
-                (0..data.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&data[i..i + 2], 16))
+                data.as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        let hi = (pair[0] as char).to_digit(16).ok_or("invalid hex")?;
+                        let lo = (pair[1] as char).to_digit(16).ok_or("invalid hex")?;
+                        Ok::<u8, &'static str>(((hi << 4) | lo) as u8)
+                    })
                     .collect::<std::result::Result<_, _>>()?,
             ),
             "a" => {
@@ -551,6 +557,14 @@ impl Application {
 
     // Keep common token-loop operations local. PHP handles coercions and overflow.
     fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        // PHP accepts an existing string unchanged even in strict mode.
+        // Leave non-strings to the original binding for coercion or rejection.
+        if op == "string" && matches!(args.as_slice(), [Text(_)]) {
+            return args
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing string argument".into());
+        }
         let local = match (op, args.as_slice()) {
             ("token", []) => {
                 if let Some(value) = self.tokens.get(&id) {
