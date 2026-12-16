@@ -9,6 +9,7 @@ final class Registry
     public static array $objects = [];
     public static array $environment = [];
     public static array $queryCounts = [];
+    public static array $testGlobals = [];
     public static mixed $context;
     public static mixed $input = STDIN;
     public static mixed $output = STDOUT;
@@ -349,6 +350,11 @@ final class FixtureStreams
     {
         TemporaryFiles::check($path);
         return self::register(fopen($path,$mode));
+    }
+
+    public static function listener()
+    {
+        return self::register(stream_socket_server('tcp://127.0.0.1:0'));
     }
 
     private static function register($stream)
@@ -778,6 +784,23 @@ final class TemporaryFiles
         return self::$directory;
     }
 
+    private static ?string $cwd = null;
+
+    public static function changeDirectory(string $path): bool
+    {
+        if (self::$cwd!==null && $path===self::$cwd) {
+            $ok=chdir($path);
+            if ($ok) self::$cwd=null;
+            return $ok;
+        }
+        if (self::$cwd!==null || !str_starts_with($path,self::directory().'/') ||
+            realpath($path)!==$path || !is_dir($path)) throw new \LogicException('Expected private working directory');
+        $previous=getcwd();
+        if ($previous===false || !chdir($path)) return false;
+        self::$cwd=$previous;
+        return true;
+    }
+
     private static ?string $originalBase = null;
 
     public static function fixtureRoot(string $dir): void
@@ -802,6 +825,7 @@ final class TemporaryFiles
 
     public static function clear(): void
     {
+        if (self::$cwd!==null) self::changeDirectory(self::$cwd);
         if (self::$originalBase!==null) {
             \app()->setBasePath(self::$originalBase);
             self::$originalBase = null;
@@ -1242,7 +1266,7 @@ function token(array $words, int &$index, int $depth = 0): mixed
     return match ($word[0]) {
         'c'=>callback((int)$data),
         'r'=>FixtureStreams::get((int)$data),
-        'o'=>Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle'),
+        'o'=>FixtureEnvironment::resolve(Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle')),
         'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
         'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
         default=>throw new \RuntimeException('Unknown type'),
@@ -1342,6 +1366,23 @@ function dispatch(string $line): void
 // Keep superglobal snapshots inside the worker. Only opaque handles cross the bridge.
 final class FixtureEnvironment
 {
+    private static ?\WeakMap $options=null;
+
+    public static function option(string $name,string $setting): mixed
+    {
+        $value=\env($name,\config($setting));
+        if (empty($value)) return $value;
+        $key=new \stdClass;
+        self::$options ??= new \WeakMap;
+        self::$options[$key]=$value;
+        return $key;
+    }
+
+    public static function resolve(object $key): mixed
+    {
+        return self::$options[$key] ?? $key;
+    }
+
     private static ?object $application = null;
 
     // Change only the container label on an already booted testing app.
@@ -1445,6 +1486,14 @@ final class FixtureEnvironment
         return $name;
     }
 
+    // Keep host values inside the adapter. A test can temporarily install a
+    // literal fake, then restore the original without exporting it to Rust.
+    public static function reserve(string $name): false
+    {
+        if (!array_key_exists($name,Registry::$environment)) Registry::$environment[$name]=getenv($name,true);
+        return false;
+    }
+
     public static function read(string $name): string|false
     {
         return getenv(self::key($name));
@@ -1452,6 +1501,11 @@ final class FixtureEnvironment
 
     public static function put(string $setting): bool
     {
+        if (array_key_exists($setting,Registry::$environment) &&
+            (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$setting) || in_array($setting,['CODEX_HOME','ALL_PROXY'],true))) {
+            $saved=Registry::$environment[$setting];
+            return putenv($saved===false ? $setting : $setting.'='.$saved);
+        }
         $name = self::key(explode('=',$setting,2)[0]);
         if ($name==='PATH' && !isset(Registry::$environment[$name])) {
             TemporaryFiles::check(substr($setting,5).'/.check');
@@ -1503,7 +1557,7 @@ final class FixtureEnvironment
         self::$timezone = self::$numericLocale = null;
         while (self::$handlers) self::restoreHandler();
         foreach (self::$original as $name=>$values) $GLOBALS[$name] = $values;
-        self::$snapshots = null;
+        self::$options = self::$snapshots = null;
         self::$original = self::$executables = [];
     }
 }
@@ -1545,6 +1599,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         FixtureEnvironment::clear();
         Registry::$environment = [];
         Registry::$queryCounts = [];
+        Registry::$testGlobals = [];
         Registry::$objects = [];
         Registry::$context = null;
         Registry::$input = Registry::$output = null;

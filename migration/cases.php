@@ -149,8 +149,8 @@ trait PestCasePlanning
                 } else must(!$this->literalValue($condition) && isset($args[1]),$case,'conditional skip required');
                 $skip[] = [$condition,$reason];
             } elseif ($modifier==='with') {
-                [$table] = argsOf($case,1);
-                array_unshift($tables,$table);
+                must(count($case->args)>0,$case,'empty dataset list');
+                array_unshift($tables,...argsOf($case,count($case->args)));
             } elseif ($modifier==='throwsNoExceptions' && $exception===null) {
                 argsOf($case,0);
                 $exception = [];

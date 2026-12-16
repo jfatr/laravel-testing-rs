@@ -327,6 +327,9 @@ trait UnitObjects
     {
         if (is_array($node)) return array_map(fn($item)=>$this->doubleNode($item,$type),$node);
         if (!$node instanceof PhpParser\Node) return $node;
+        if ($node instanceof E\ArrayDimFetch && $node->var instanceof E\Variable && $node->var->name==='GLOBALS' &&
+            $node->dim instanceof S\String_ && preg_match('/^__[a-z][a-z0-9_]+$/D',$node->dim->value))
+            return new E\ArrayDimFetch(new E\StaticPropertyFetch(new Name\FullyQualified('PestRustUnit\Registry'),'testGlobals'),$node->dim);
         if ($node instanceof E\New_ && $node->class instanceof T\Class_ &&
             $node->class->extends && $this->name($node->class->extends,true)==='\PDO' && count($node->args)===1 &&
             $node->args[0]->value instanceof S\String_ && $node->args[0]->value->value==='sqlite::memory:' &&
@@ -408,6 +411,20 @@ trait UnitObjects
             // double. Visit the body with the same checks as its caller.
             $name = (string)$node->name;
             [$factory,$imports] = $this->helpers[$name];
+            if ($imports===null && $factory instanceof T\Function_ && !$factory->byRef && !$factory->attrGroups &&
+                count($factory->params)<=1 && $factory->returnType && count($factory->stmts)===1 &&
+                $factory->stmts[0] instanceof T\Return_ && ($factory->stmts[0]->expr instanceof E\MethodCall ||
+                    $factory->stmts[0]->expr instanceof E\PropertyFetch) && !isset($this->expanding[$name]) &&
+                !array_filter($factory->params,fn($p)=>$p->byRef || $p->variadic || $p->attrGroups || $p->default)) {
+                argsOf($node,count($factory->params));
+                $this->expanding[$name]=true;
+                try {
+                    $fn=new E\Closure(['static'=>true,'params'=>$factory->params,
+                        'returnType'=>$factory->returnType,'stmts'=>$factory->stmts]);
+                    $closure=$this->doubleNode($fn);
+                } finally { unset($this->expanding[$name]); }
+                return new E\FuncCall($closure,$this->doubleNode($node->args));
+            }
             must($imports===null && $factory instanceof T\Function_ && !$factory->byRef && !$factory->attrGroups &&
                 count($factory->params)===1 && !$factory->params[0]->byRef && !$factory->params[0]->variadic &&
                 $factory->params[0]->type instanceof Identifier && (string)$factory->params[0]->type==='array' &&

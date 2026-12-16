@@ -169,7 +169,8 @@ trait UnitReferences
             if ($node instanceof T\Catch_) {
                 if ($node->var) yield $node->var->name;
                 yield from $this->tryWrites($node->stmts);
-
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->stmts,E\PostInc::class) as $inc)
+                    if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
             }
             // Match output can be written inside a short-circuited Rust
             // expression and consumed after its block has gone out of scope.
@@ -187,6 +188,8 @@ trait UnitReferences
             if ($inner instanceof T\Foreach_ || $inner instanceof T\If_) yield from $this->tryWrites($inner->stmts);
             if (!$inner instanceof T\Expression || !$inner->expr instanceof E\Assign) continue;
             $target = $inner->expr->var;
+            if ($target instanceof E\List_) foreach ($target->items as $item)
+                if ($item && $item->value instanceof E\Variable && is_string($item->value->name)) yield $item->value->name;
             while ($target instanceof E\ArrayDimFetch) $target = $target->var;
             if ($target instanceof E\Variable && is_string($target->name)) yield $target->name;
         }

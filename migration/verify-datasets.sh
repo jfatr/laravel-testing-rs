@@ -181,3 +181,17 @@ PHP
 php migration/unit.php "$dest/tests/Arch/FixtureTest.php" "$dest/fixtures"
 rustc --edition 2021 --test -Dwarnings "$dest/fixtures/tests.rs" -o "$dest/fixtures/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/fixtures/run"
+
+cat > "$dest/products.php" <<'PHP'
+<?php
+dataset('values', ['one'=>[1],'two'=>[2]]);
+dataset('words', ['cat'=>['cat'],'dog'=>['dog']]);
+test('cartesian',function(int $value,string $word) {
+    expect($value)->toBeGreaterThan(0);
+    expect(strlen($word))->toBe(3);
+})->with('values','words');
+PHP
+php migration/unit.php "$dest/products.php" "$dest/products"
+rustc --edition 2021 --test -Dwarnings "$dest/products/tests.rs" -o "$dest/products/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/products/run" > "$dest/products/result"
+grep -q '4 passed; 0 failed' "$dest/products/result"

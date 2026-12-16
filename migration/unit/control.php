@@ -317,21 +317,42 @@ trait UnitControl
                 $expanded[]=new T\If_($stop,['stmts'=>[$jump]]);
                 continue;
             }
+            // A chain of terminal guards can share a single continue flag.
+            $cursor=$loop;
+            $guards=[];
+            while ($cursor instanceof T\If_ && !$cursor->elseifs && !$cursor->else && $cursor->stmts) {
+                $guards[]=$cursor;
+                $cursor=$cursor->stmts[array_key_last($cursor->stmts)];
+            }
+            if (count($guards)>2 && $cursor instanceof T\Continue_ && !$cursor->num) {
+                $skip=new E\Variable('@skip_tail_'.count($this->lines).'_'.$i);
+                $expanded[]=new T\Expression(new E\Assign($skip,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                $end=new T\Expression(new E\Assign($skip,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                foreach (array_reverse($guards) as $guard) {
+                    $copy=clone $guard;
+                    $copy->stmts[array_key_last($copy->stmts)]=$end;
+                    $end=$copy;
+                }
+                $expanded[]=$end;
+                $expanded[]=new T\If_($skip,['stmts'=>[$cursor]]);
+                continue;
+            }
             $flag = null;
             if ($loop instanceof T\TryCatch && !$loop->finally && count($loop->catches)===1) {
                 $catch = $loop->catches[0];
                 $exit = $loop->stmts[array_key_last($loop->stmts)] ?? null;
-                $retry = count($catch->stmts)===1 && $catch->stmts[0] instanceof T\Continue_ && !$catch->stmts[0]->num;
+                $last=$catch->stmts[array_key_last($catch->stmts)] ?? null;
+                $retry=$last instanceof T\Continue_ && !$last->num;
                 if (($exit instanceof T\Break_ && !$exit->num && !$retry) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\Expression &&
-                        $exit->expr instanceof E\Assign && $exit->expr->var instanceof E\Variable) ||
+                        $exit->expr instanceof E\Assign && ($exit->expr->var instanceof E\Variable || $exit->expr->var instanceof E\List_)) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\If_ && $exit->else && !$exit->elseifs)) {
                     $loop = clone $loop;
                     $jump = new E\Variable('@attempt_'.count($this->lines).'_'.$i);
                     $loop->setAttribute('loopResult',$jump->name);
                     if ($retry) {
                         $loop->catches[0] = clone $catch;
-                        $loop->catches[0]->stmts = [];
+                        array_pop($loop->catches[0]->stmts);
                         $loop->setAttribute('retryOnError',true);
                     } else array_pop($loop->stmts);
                     $expanded[] = $loop;
@@ -490,6 +511,12 @@ trait UnitControl
 
     private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
     {
+        if ($target->var instanceof E\Variable && $target->var->name==='GLOBALS' &&
+            $target->dim instanceof S\String_ && preg_match('/^__[a-z][a-z0-9_]+$/D',$target->dim->value)) {
+            if ($expr) $this->invoke('(Registry::$testGlobals[$args[0]]=$args[1])',[$this->value($target->dim),$this->value($expr)]);
+            else $this->invoke('(static function($k){unset(Registry::$testGlobals[$k]);})($args[0])',[$this->value($target->dim)]);
+            return;
+        }
         $path = [];
         for ($root=$target;$root instanceof E\ArrayDimFetch;$root=$root->var) array_unshift($path,$root->dim);
         $property = $expr && $root instanceof E\PropertyFetch && $root->name instanceof Identifier;

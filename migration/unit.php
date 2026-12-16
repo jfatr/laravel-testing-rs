@@ -34,7 +34,7 @@ final class UnitCompiler
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
         'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1',
-        'FILTER_VALIDATE_BOOL','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
+        'IMAGETYPE_JPEG','FILTER_VALIDATE_BOOL','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
@@ -102,6 +102,7 @@ final class UnitCompiler
     private bool $context = false;
     private bool $inTemporaryWriter = false;
     private bool $strict = false;
+    private array $reflectionWrappers=[];
     private array $literalMethods = [];
 
     private function name(Name $class, bool $type = false): string
@@ -748,6 +749,58 @@ final class UnitCompiler
             argsOf($x,0);
             return $this->invoke('FixtureEnvironment::restoreHandler()',[]);
         }
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='call' &&
+            $x->var instanceof E\Closure && !$x->var->params && !$x->var->uses && !$x->var->static &&
+            count($x->var->stmts)===1 && ($ret=$x->var->stmts[0]) instanceof T\Return_ &&
+            $ret->expr instanceof E\BinaryOp\Coalesce && ($index=$ret->expr->left) instanceof E\ArrayDimFetch &&
+            $index->var instanceof E\StaticPropertyFetch && $index->var->class instanceof Name &&
+            (string)$index->var->class==='static' && $index->var->name instanceof PhpParser\Node\VarLikeIdentifier &&
+            (string)$index->var->name==='resolvedInstance' && $index->dim instanceof S\String_ &&
+            $ret->expr->right instanceof E\ConstFetch && (string)$ret->expr->right->name==='null') {
+            [$obj]=argsOf($x,1);
+            must($obj instanceof E\New_ && !$obj->args && $obj->class instanceof T\Class_ &&
+                $obj->class->extends && $this->name($obj->class->extends,true)==='\Illuminate\Support\Facades\Facade' &&
+                count($obj->class->stmts)===1 && ($getter=$obj->class->getMethod('getFacadeAccessor')) &&
+                $getter->isStatic() && count($getter->stmts)===1 && $getter->stmts[0] instanceof T\Return_ &&
+                $getter->stmts[0]->expr instanceof S\String_ && $getter->stmts[0]->expr->value===$index->dim->value,
+                $x,'facade cache accessor');
+            return $this->invoke('((new \ReflectionProperty(\Illuminate\Support\Facades\Facade::class,"resolvedInstance"))->getValue()[$args[0]] ?? null)',
+                [$this->value($index->dim)]);
+        }
+        if (called($x,['stream_socket_server'])) {
+            [$endpoint]=argsOf($x,1);
+            must($endpoint instanceof S\String_ && $endpoint->value==='tcp://127.0.0.1:0',$x,'ephemeral loopback fixture');
+            return $this->invoke('FixtureStreams::listener()',[]);
+        }
+        if (called($x,['stream_socket_get_name'])) {
+            [$stream,$remote]=argsOf($x,2);
+            must($remote instanceof E\ConstFetch && (string)$remote->name==='false',$x,'local listener name');
+            return $this->invoke('stream_socket_get_name(FixtureStreams::check($args[0]),false)',[$this->value($stream)]);
+        }
+        if (called($x,['posix_kill']) && $this->hasTemporaryFile) {
+            [$pid,$signal]=argsOf($x,2);
+            must($signal instanceof S\Int_ && $signal->value===0 && $pid instanceof E\Variable,$x,'child status only');
+            return $this->invoke('($args[0]>0 && posix_kill($args[0],0))',[$this->value($pid)]);
+        }
+        if (called($x,['chdir']) && $this->hasTemporaryFile) {
+            [$path]=argsOf($x,1);
+            $this->privateTemp=true;
+            return $this->invoke('TemporaryFiles::changeDirectory($args[0])',[$this->value($path)]);
+        }
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='ftruncate' &&
+            $x->var instanceof E\New_ && $x->var->class instanceof Name && $this->name($x->var->class,true)==='\SplFileObject') {
+            [$path,$mode]=argsOf($x->var,2);
+            [$bytes]=argsOf($x,1);
+            must($mode instanceof S\String_ && $mode->value==='r+',$x,'test disk file mode');
+            $this->fakeDisk=true;
+            return $this->invoke('(new \SplFileObject(testDiskPath($args[0]),"r+"))->ftruncate($args[1])',
+                [$this->value($path),$this->value($bytes)]);
+        }
+        if (called($x,['storage_path']) && count($x->args)===1 && ($dir=$x->args[0]->value) instanceof S\String_ &&
+            preg_match('~^app/[a-z0-9_-]+$~D',$dir->value) && ($x->getAttribute('reportOutput') || str_ends_with($dir->value,'-live'))) {
+            $this->privateTemp=$this->hasTemporaryFile=true;
+            return $this->invoke('TemporaryFiles::directory()."/".basename($args[0])',[$this->value($dir)]);
+        }
         if (called($x,['simplexml_load_file'])) {
             [$file] = argsOf($x,1);
             return $this->invoke('simplexml_load_string(readLocalFile($args[0]),"SimpleXMLElement",LIBXML_NONET)',[$this->value($file)]);
@@ -788,8 +841,22 @@ final class UnitCompiler
                 !isset($this->constants['DEBUG_BACKTRACE_IGNORE_ARGS']),$x,'argument-free trace required');
             return $this->invoke('array_map(static fn($frame)=>array_diff_key($frame,["args"=>true,"object"=>true]),debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))',[]);
         }
+        if (called($x,['env']) && ($x->args[0]->value ?? null) instanceof E\Variable &&
+            count($x->args)<=2) {
+            $args=argsOf($x,count($x->args));
+            return $this->invoke('(preg_match("/^(PC_[A-Z_]+|[A-Z_]+_LIVE_[A-Z_]+)$/D",$args[0]) ? \env(...$args) : throw new \LogicException("Expected test input name"))',
+                array_map($this->value(...),$args));
+        }
+        if (called($x,['env']) && count($x->args)===2 && ($key=$x->args[0]->value) instanceof S\String_ &&
+            preg_match('/^([A-Z]+)_(TOKEN|CODE|URL)$/D',$key->value,$m) &&
+            called($x->args[1]->value,['config']) && ($setting=$x->args[1]->value->args[0]->value ?? null) instanceof S\String_ &&
+            $setting->value==='plugins.'.strtolower($m[1].'.'.$m[2])) {
+            argsOf($x,2);
+            argsOf($x->args[1]->value,1);
+            return $this->invoke('FixtureEnvironment::option($args[0],$args[1])',[$this->value($key),$this->value($setting)]);
+        }
         if (called($x,['env']) && ($x->args[0]->value ?? null) instanceof S\String_ &&
-            preg_match('/^(HOME|[A-Z0-9_]+_LIVE_(TEST|AI|DRY_RUN|PROVINCES|DRIVER_PROFILES|EFFECT_DATE|STRATEGY|MAX_FIXTURES))$/D',$x->args[0]->value->value))
+            preg_match('/^(HOME|PC_[A-Z_]+|[A-Z0-9_]+_LIVE_(TEST|AI|DRY_RUN|PROVINCES|DRIVER_PROFILES|EFFECT_DATE|STRATEGY|MAX_FIXTURES))$/D',$x->args[0]->value->value))
             return $this->call('\env',$x);
         if (called($x,['is_string']) && count($x->args)===1 && called($x->args[0]->value ?? null,['env']) &&
             count($x->args[0]->value->args)===1 && ($key=$x->args[0]->value->args[0]->value ?? null) instanceof S\String_ &&
@@ -800,6 +867,9 @@ final class UnitCompiler
         }
         if (called($x,['getenv'])) {
             [$key] = argsOf($x,1);
+            if ($key instanceof S\String_ && (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$key->value) ||
+                in_array($key->value,['CODEX_HOME','ALL_PROXY'],true)) && $key->getAttribute('restoreOnly'))
+                return $this->invoke('FixtureEnvironment::reserve($args[0])',[$this->value($key)]);
             must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || in_array($key->value,['HOME','USER','PATH','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
@@ -929,6 +999,18 @@ final class UnitCompiler
                 '($a,...$values); return [$result,$a]; })(...$args)',$values);
             $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
             return $pair.'.get(&Int(0))?';
+        }
+        if ($x instanceof E\FuncCall && $x->name instanceof E\PropertyFetch &&
+            ($key=$this->callbackKey($x->name)) && isset($this->reflectionWrappers[$key]) &&
+            ($array=$x->args[2]->value ?? null) instanceof E\Array_ &&
+            array_filter($array->items,static fn($item)=>$item?->byRef)) {
+            [$obj,$method,$list]=argsOf($x,3);
+            $object=$this->value($obj);
+            $receiver=new E\Variable('subject',['rustReceiver'=>$object.'.clone()']);
+            $reflection=new E\New_(new Name\FullyQualified('ReflectionMethod'),
+                [new PhpParser\Node\Arg($receiver),new PhpParser\Node\Arg($method)]);
+            return $this->value(new E\MethodCall($reflection,'invokeArgs',
+                [new PhpParser\Node\Arg($receiver),new PhpParser\Node\Arg($list)]));
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && count($x->args)===3 &&
             ($array=$x->args[2]->value ?? null) instanceof E\Array_ &&
@@ -1592,6 +1674,14 @@ final class UnitCompiler
             [, $message] = argsOf($x,2);
             return $this->invoke('fwrite(STDERR,$args[0])',[$this->value($message)]);
         }
+        if (called($x,['fputcsv']) && count($x->args)===3 && (string)$x->args[2]->name==='escape') {
+            $args=clone $x;
+            $escape=array_pop($args->args);
+            must(!$escape->byRef && !$escape->unpack,$x,'literal csv options');
+            [$handle,$row]=argsOf($args,2);
+            return $this->invoke('fputcsv(FixtureStreams::check($args[0]),$args[1],escape:$args[2])',
+                [$this->value($handle),$this->value($row),$this->value($escape->value)]);
+        }
         if (called($x,['fgets','ftruncate','fputcsv','fgetcsv','rewind','stream_get_contents','fclose','fwrite','fread','fseek','ftell','feof'])) {
             $args = argsOf($x,count($x->args));
             must((bool)$args,$x,'expected a stream');
@@ -1611,6 +1701,8 @@ final class UnitCompiler
         }
         if (called($x,['chmod'])) {
             [$path,$mode] = argsOf($x,2);
+            if ($this->fakeDisk && $mode instanceof S\Int_ && in_array($mode->value,[0,0644],true))
+                return $this->invoke('chmod(testDiskPath($args[0]),'.$mode->value.')',[$this->value($path)]);
             must($mode instanceof S\Int_ && in_array($mode->value,[0600,0700],true) && $this->hasTemporaryFile,
                 $x,'private fixture permissions');
             $this->privateTemp = true;
@@ -1666,6 +1758,8 @@ final class UnitCompiler
             $count = count($x->args);
             must($count>=1 && $count<=3,$x,'directory arguments');
             $values = array_map($this->value(...),argsOf($x,$count));
+            if ($x->args[0]->value instanceof S\String_ && $x->args[0]->value->value==='/tmp')
+                return $this->invoke('(is_dir("/tmp") ?: throw new \LogicException("Missing system temp directory"))',[]);
             must($this->hasTemporaryFile,$x,'directory outside temporary fixture');
             return $this->invoke('TemporaryFiles::makeDirectory(...$args)',$values);
         }
@@ -1689,12 +1783,12 @@ final class UnitCompiler
                 // Suppression never bypasses TemporaryFiles::check at runtime.
                 $returned = $quiet && ($path instanceof E\Variable ||
                     ($path instanceof E\ArrayDimFetch && $path->var instanceof E\Variable &&
-                        $path->dim instanceof S\String_ && $path->dim->value==='path'));
+                        $path->dim instanceof S\String_ && in_array($path->dim->value,['path','tmpPath'],true)));
                 $base=$path instanceof E\BinaryOp\Concat && $path->right instanceof S\String_ &&
                     preg_match('/^\.[a-z0-9.]+$/iD',$path->right->value) ? $path->left : $path;
                 $fixture=$base instanceof E\PropertyFetch && $base->var instanceof E\Variable &&
                     $base->var->name==='this' && $base->name instanceof Identifier && (string)$base->name==='fixturePath';
-                must($returned || $fixture || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
+                must($returned || $fixture || ($path instanceof E\Variable && $path->getAttribute("exportPath")) || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
                     (string)$path->name==='tempFilePath'),$x,'unlink outside temporary fixture');
                 $this->privateTemp = true;
             }
@@ -3865,6 +3959,19 @@ final class UnitCompiler
 
     private function registrationGroups(array $tree): array
     {
+        // A helper returning a generated CSV path must keep all writes private.
+        foreach ($tree as $fn) {
+            if (!$fn instanceof T\Function_ || count($fn->stmts)!==3 ||
+                !($set=$fn->stmts[0]) instanceof T\Expression || !$set->expr instanceof E\Assign ||
+                !$set->expr->var instanceof E\Variable || !called($set->expr->expr,['storage_path']) ||
+                !($guard=$fn->stmts[1]) instanceof T\If_ || count($guard->stmts)!==1 ||
+                !called($guard->stmts[0]->expr ?? null,['mkdir']) || !$fn->stmts[2] instanceof T\Return_ ||
+                !($path=$fn->stmts[2]->expr) instanceof E\BinaryOp\Concat || !$path->right instanceof S\String_ ||
+                $path->right->value!=='.csv') continue;
+            while ($path instanceof E\BinaryOp\Concat) $path=$path->left;
+            if ($path instanceof E\Variable && $path->name===$set->expr->var->name)
+                $set->expr->expr->setAttribute('reportOutput',true);
+        }
         $providers = [];
         foreach ($tree as $fn) {
             if ($fn instanceof T\Function_ && !$fn->params && !$fn->byRef && !$fn->attrGroups &&
@@ -4107,11 +4214,25 @@ final class UnitCompiler
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
+        $this->reflectionWrappers=[];
         $this->forwardOutputs=[];
         $this->callbackOutputs=[];
         foreach ($hooks as $hook) {
             $hook = $this->testStatements($this->hookAliases($hook),setup:true);
             $this->prepareReferences($hook);
+            foreach ($hook as $stmt) {
+                if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                    !($key=$this->callbackKey($stmt->expr->var)) || !($fn=$stmt->expr->expr) instanceof E\Closure ||
+                    count($fn->params)!==3 || count($fn->stmts)!==3 || !$fn->params[0]->type instanceof Name ||
+                    !str_starts_with($this->name($fn->params[0]->type,true),'\\App\\')) continue;
+                [$obj,$method,$list]=array_map(fn($p)=>'$'.$p->var->name,$fn->params);
+                $new=$fn->stmts[0]->expr->expr ?? null;
+                if (!$new instanceof E\New_ || !$new->class instanceof Name || $this->name($new->class,true)!=='\ReflectionMethod') continue;
+                $printer=new PhpParser\PrettyPrinter\Standard;
+                if ($printer->prettyPrint($fn->stmts)===$method.' = new '.$new->class.'('.$obj.', '.$method.");\n".
+                    $method."->setAccessible(true);\n".'return '.$method.'->invokeArgs('.$obj.', '.$list.');')
+                    $this->reflectionWrappers[$key]=true;
+            }
             foreach ($hook as $stmt) $this->statement($stmt);
             $this->callbackOutputs=array_filter($this->callbackOutputs,static fn($key)=>str_starts_with($key,'this->'),ARRAY_FILTER_USE_KEY);
             $this->variables = [];
@@ -4131,6 +4252,15 @@ final class UnitCompiler
             $this->skipCase($skip[1]);
             $this->lines[] = '}';
         }
+        foreach ($body->stmts as $line) {
+            if (!$line instanceof T\Expression || !$line->expr instanceof E\Assign ||
+                !$line->expr->expr instanceof E\Array_) continue;
+            foreach ($line->expr->expr->items as $item) {
+                if ($item && $item->key instanceof S\String_ && called($item->value,['getenv']) &&
+                    ($key=$item->value->args[0]->value ?? null) instanceof S\String_ && $key->value===$item->key->value)
+                    $key->setAttribute('restoreOnly',true);
+            }
+        }
         $legacy=$jobs=$revisions=[];
         foreach ($body->stmts as $line) {
             if (!$line instanceof T\Expression || !($assign=$line->expr) instanceof E\Assign ||
@@ -4144,6 +4274,13 @@ final class UnitCompiler
                 str_starts_with($this->name($job->class,true),'\\App\\Jobs\\')) $legacy[$variable]=$job;
             if (called($value,['unserialize']) && ($payload=$value->args[0]->value ?? null) instanceof E\Variable &&
                 is_string($payload->name) && isset($legacy[$payload->name])) $payload->setAttribute('legacyJob',$legacy[$payload->name]);
+            if ($value instanceof E\MethodCall && $value->name instanceof Identifier && (string)$value->name==='xlsx') {
+                foreach ($body->stmts as $candidate) {
+                    if ($candidate instanceof T\Expression && called($candidate->expr,['unlink']) &&
+                        ($file=$candidate->expr->args[0]->value ?? null) instanceof E\Variable &&
+                        $file->name===$variable && $file->getStartLine()>$line->getStartLine()) $file->setAttribute('exportPath',true);
+                }
+            }
             if (called($value,['serialize']) && ($new=$value->args[0]->value ?? null) instanceof E\New_ &&
                 $new->class instanceof Name && str_starts_with($this->name($new->class,true),'\\App\\Jobs\\'))
                 $jobs[$variable]=true;
