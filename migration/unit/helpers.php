@@ -370,7 +370,12 @@ trait UnitHelpers
         $compound = false;
         foreach ($body as $stmt) {
             if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
-                $stmt->expr->var instanceof E\Variable && !$checks) continue;
+                $stmt->expr->var instanceof E\Variable) {
+                // A local computation may depend on an earlier assertion.
+                // Keep it in order and require a subsequent check.
+                if ($checks && $stmt === $body[array_key_last($body)]) return null;
+                continue;
+            }
             if (!$inLoop && $stmt instanceof T\Foreach_ && !$stmt->byRef &&
                 $stmt->expr instanceof E\Variable && $stmt->valueVar instanceof E\Variable &&
                 $this->extensionChecks($this->functionBody($stmt->stmts),true)!==null) {

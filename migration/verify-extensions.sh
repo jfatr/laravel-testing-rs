@@ -9,6 +9,13 @@ throw new RuntimeException('helpers must never execute');
 const DEFAULT_SIZE = 3;
 function triple(int $amount): int { return $amount * DEFAULT_SIZE; }
 function applyValue(Closure $f, int $n): int { return $f($n); }
+expect()->extend('toPassInspection',function (): object {
+    $input = $this->value;
+    expect($input)->toBeString('inspection requires text');
+    $result = \App\Values::inspect($input);
+    expect($result['ok'])->toBeTrue('inspection: '.implode(', ', $result['issues'] ?: ['none']));
+    return $this;
+});
 expect()->extend('toIdentify',function (string $kind): object {
     $row = $this->value;
     expect($row)->toHaveKey('kind')->toHaveKey('code')->toHaveKey('details');
@@ -51,6 +58,9 @@ class Values {
     public static function recover($fn) {
         try { $fn(); } catch (\DomainException $e) { return $e->getMessage(); }
         return 'did not throw';
+    }
+    public static function inspect(string $input): array {
+        return ['ok'=>$input==='clean','issues'=>$input==='clean' ? [] : ['first','second']];
     }
     public static function codes() { return [['code'=>'x']]; }
     public static function identity($value) { return $value; }
@@ -164,3 +174,23 @@ status=0
 php migration/unit.php "$dest/opposite.php" "$dest/opposite" "$dest/helper.php" || status=$?
 test "$status" = 2
 grep -q 'negated compound extension' "$dest/opposite/report.json"
+
+cat > "$dest/inspection.php" <<'PHP'
+<?php
+test('computed result preserves subject',function(){
+    expect('clean')->toPassInspection()->toBe('clean');
+});
+PHP
+compile_suite inspection
+UNIT_REPORT_CHECKS=1 "$dest/inspection/run" --nocapture 2>"$dest/checks"
+grep -q 'case_0: 3 checks' "$dest/checks"
+cat > "$dest/rejected.php" <<'PHP'
+<?php
+test('rejects before inspection',function(){ expect([])->toPassInspection(); });
+test('reports all issues',function(){ expect('bad')->toPassInspection(); });
+PHP
+compile_suite rejected
+if "$dest/rejected/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 2 failed' "$dest/errors"
+grep -q 'inspection requires text' "$dest/errors"
+grep -q 'inspection: first, second' "$dest/errors"
