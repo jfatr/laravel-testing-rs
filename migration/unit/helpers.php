@@ -762,20 +762,9 @@ trait UnitHelpers
             }
             $this->prepareReferences($stmts,$cells);
             $last = array_pop($stmts);
-            if ($last instanceof T\TryCatch && !$last->catches && $last->finally &&
-                count($last->stmts)===1 && $last->stmts[0] instanceof T\Return_ &&
-                !(new PhpParser\NodeFinder)->findFirstInstanceOf($stmts,T\Return_::class)) {
+            if ($this->terminalTry($last,$stmts)) {
                 foreach ($stmts as $stmt) $this->statement($stmt);
-                $id = count($this->lines);
-                $savedLocals = $this->variables;
-                $this->lines[] = "let _pending_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {";
-                $result = $this->functionResult($fn,$last->stmts[0]->expr);
-                $this->lines[] = "Ok($result) }));";
-                $this->variables = $savedLocals;
-                $this->forgetWrites($last->stmts);
-                foreach ($last->finally->stmts as $stmt) $this->statement($stmt);
-                $this->lines[] = "let _returned_$id = match _pending_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
-                return "_returned_$id";
+                return $this->guardedReturn($last,$fn);
             }
             if (!$last instanceof T\Return_) {
                 if ($last) $stmts[] = $last;

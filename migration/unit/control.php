@@ -347,6 +347,9 @@ trait UnitControl
         foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp ||
             $n instanceof E\PreInc || $n instanceof E\PostInc || $n instanceof E\PreDec || $n instanceof E\PostDec || $n instanceof T\Unset_) as $write) {
             $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
+            // A property assignment mutates the object behind its handle.
+            // The local holding that handle remains valid outside the block.
+            $targets = array_filter($targets,static fn($target)=>!$target instanceof E\PropertyFetch);
             foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
                 if (is_string($var->name) && !isset($this->references[$var->name])) unset($this->variables[$var->name]);
             }
@@ -438,6 +441,33 @@ trait UnitControl
         $this->variables[$init->var->name] = "_counter_$id";
         $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$owner,$init->var->name);
         $this->lines[] = '}';
+    }
+
+    private function terminalTry($last,array $prefix): bool
+    {
+        if (!$last instanceof T\TryCatch || $last->catches || !$last->finally) return false;
+        $body = $this->functionBody($last->stmts);
+        return end($body) instanceof T\Return_ &&
+            !(new PhpParser\NodeFinder)->findFirstInstanceOf([...$prefix,...array_slice($body,0,-1)],T\Return_::class);
+    }
+
+    // Compute the return value before cleanup, and run cleanup on both
+    // service errors and failed Rust assertions.
+    private function guardedReturn(T\TryCatch $last,$owner): string
+    {
+        $id = count($this->lines);
+        $savedLocals = $this->variables;
+        $this->lines[] = "let _pending_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {";
+        $body = $this->functionBody($last->stmts);
+        $exit = array_pop($body);
+        foreach ($body as $stmt) $this->statement($stmt);
+        $result = $this->functionResult($owner,$exit->expr);
+        $this->lines[] = "Ok($result) }));";
+        $this->variables = $savedLocals;
+        $this->forgetWrites($last->stmts);
+        foreach ($last->finally->stmts as $stmt) $this->statement($stmt);
+        $this->lines[] = "let _returned_$id = match _pending_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
+        return "_returned_$id";
     }
 
     private function tryFinally(T\TryCatch $stmt, $owner): void
@@ -599,7 +629,17 @@ trait UnitControl
         $body = $this->functionBody($stmt->stmts);
         if (!$stmt->else && !$stmt->elseifs && end($body) instanceof T\Return_) {
             $saved = $this->variables;
-            $this->lines[] = 'if ('.$this->block($stmt->cond).').truthy() {';
+            $condition = $this->block($stmt->cond);
+            // Regex outputs in an unconditional comparison are available
+            // on both branches. A short-circuited RHS is not guaranteed.
+            $test = $stmt->cond;
+            if ($test instanceof E\BinaryOp && in_array($test->getOperatorSigil(),['===','!==','==','!=','>','>=','<','<='],true))
+                $test = $test->left;
+            if (called($test,['preg_match','preg_match_all']) && ($test->args[2]->value ?? null) instanceof E\Variable) {
+                $name = $test->args[2]->value->name;
+                if (isset($this->references[$name])) $saved[$name] = $this->references[$name];
+            }
+            $this->lines[] = 'if ('.$condition.').truthy() {';
             $return = array_pop($body);
             foreach ($body as $inner) $this->statement($inner,$owner);
             $result = $this->functionResult($owner,$return->expr);
@@ -692,6 +732,11 @@ trait UnitControl
         if ($callback instanceof E\Closure) {
             $this->prepareReferences($stmts,$shared);
             $last = end($stmts);
+            if ($this->terminalTry($last,array_slice($stmts,0,-1))) {
+                foreach (array_slice($stmts,0,-1) as $stmt) $this->statement($stmt);
+                $guarded = $this->guardedReturn($last,$callback);
+                $stmts = [];
+            }
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
             foreach ($stmts as $stmt) $this->statement($stmt,$callback);
         } else {
@@ -713,7 +758,7 @@ trait UnitControl
                 must($expr instanceof E\Throw_,$callback,'never callback must throw');
                 $value = $this->value($expr);
             }
-        } else $value = $this->functionResult($callback,$expr);
+        } else $value = $guarded ?? $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         $this->references = $outerRefs;

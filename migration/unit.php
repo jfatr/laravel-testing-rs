@@ -36,7 +36,7 @@ final class UnitCompiler
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
-        'PATHINFO_DIRNAME','ENT_QUOTES','ENT_HTML5',
+        'PATHINFO_DIRNAME','ENT_QUOTES','ENT_HTML5','ENT_XML1',
         'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','NAN','INF','CURLE_COULDNT_CONNECT','CURLE_COULDNT_RESOLVE_HOST',
         'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
         'PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
@@ -598,6 +598,11 @@ final class UnitCompiler
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
             called($x->expr,['database_path'])) {
             [$path] = argsOf($x->expr,1);
+            if ($path instanceof S\String_ && preg_match('~^migrations/\d{4}_\d{2}_\d{2}_\d{6}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) {
+                $this->privateTemp = true;
+                return $this->invoke('(\app()->environment("testing") ? (static fn($path) => require $path)($args[0])'.
+                    ' : throw new \LogicException("Migration fixtures require a testing application"))',[$this->value($x->expr)]);
+            }
             must($path instanceof S\String_ && preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$path->value),
                 $x,'literal database operation');
             return $this->invoke('(static fn($path) => require $path)($args[0])',[$this->value($x->expr)]);
@@ -2799,7 +2804,7 @@ final class UnitCompiler
                     $this->privateTemp = $this->hasTemporaryFile = true;
             }
             $this->prepareReferences($cleanup[0]);
-            foreach ($cleanup[0] as $stmt) $this->statement($stmt);
+            foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->statement($stmt);
             $this->lines = [
                 'let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {',
                 ...$main, 'Ok(())', '}));',
