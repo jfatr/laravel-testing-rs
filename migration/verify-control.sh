@@ -33,6 +33,11 @@ PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
 use App\Processor;
+function labelledItems(string $prefix='id'): iterable {
+    foreach ((new Processor())->values() as $row) {
+        yield $prefix.$row => $row + 1;
+    }
+}
 const INITIAL = ['nested'=>[true,null,-1], '02'=>'keep'];
 describe('optional calls', function () {
     function choose(Processor|string $choice): Processor|string { return $choice; }
@@ -137,6 +142,11 @@ test('shorthand ternary evaluates the input once',function () {
     expect(-$number)->toBe(-12);
 });
 test('break does not run the for step',function() {
+    $collected = [];
+    foreach (labelledItems() as $key=>$value) {
+        $collected[$key] = $value;
+    }
+    expect($collected)->toBe(['id7'=>8]);
     $items = [0,1,2,3];
     $seen = [];
     for ($n = 0; $n < count($items); $n++) {

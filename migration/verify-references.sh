@@ -24,6 +24,15 @@ function record(int $n): array {
     return [$n,$items];
 }
 test('captures survive calls and keep snapshots separate',function () {
+    $seen = [];
+    $visit = function(int $n) use (&$visit,&$seen): void {
+        $seen[] = $n;
+        if ($n > 0) { $visit($n-1); }
+    };
+    $visit(3);
+    expect($seen)->toBe([3,2,1,0]);
+    expect(true xor false)->toBeTrue();
+    expect(1 xor 'yes')->toBeFalse();
     $n = 3;
     $read = fn() => $n;
     $next = function () use (&$n) { ++$n; return $n; };

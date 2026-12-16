@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-use PhpParser\Node\{Expr as E, Stmt as T, Identifier};
+use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Identifier};
 
 trait UnitControl
 {
@@ -646,9 +646,50 @@ trait UnitControl
         }
     }
 
+    // Fuse a local, single-yield projection into its consumer. Evaluate the
+    // value before the consumer body even when that body immediately continues.
+    private function projectedIteration(T\Foreach_ $loop,$owner): bool
+    {
+        $call = $loop->expr;
+        if (!$call instanceof E\FuncCall || !$call->name instanceof PhpParser\Node\Name ||
+            !$call->name->isUnqualified() || !$loop->keyVar instanceof E\Variable ||
+            !$loop->valueVar instanceof E\Variable) return false;
+        $entry = $this->helpers[(string)$call->name] ?? null;
+        if (!$entry || $entry[1]!==null) return false;
+        $fn = $entry[0];
+        if (!$fn instanceof T\Function_ || count($fn->params)!==1 || $fn->attrGroups || $fn->byRef ||
+            !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='iterable' || count($fn->stmts)!==1 ||
+            !($inner=$fn->stmts[0]) instanceof T\Foreach_ || $inner->keyVar || $inner->byRef ||
+            !$inner->valueVar instanceof E\Variable || count($inner->stmts)!==1 ||
+            !$inner->stmts[0] instanceof T\Expression || !($yield=$inner->stmts[0]->expr) instanceof E\Yield_ ||
+            !$yield->key || !$yield->value || !$inner->expr instanceof E\MethodCall) return false;
+        $param = $fn->params[0];
+        must(!$param->byRef && !$param->variadic && !$param->attrGroups && $param->type instanceof Identifier &&
+            (string)$param->type==='string',$param,'generator parameter');
+        $arg = $call->args ? argsOf($call,1)[0] : $param->default;
+        must($arg instanceof S\String_,$call,'literal generator argument');
+        $item = '@item_'.count($this->lines);
+        $visitor = new class($param->var->name,$inner->valueVar->name,$item,$arg) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private string $input,private string $entry,private string $local,private E $arg) {}
+            public function enterNode(PhpParser\Node $node) {
+                if (!$node instanceof E\Variable) return null;
+                if ($node->name===$this->input) return clone $this->arg;
+                must($node->name===$this->entry,$node,'generator scope');
+                return new E\Variable($this->local);
+            }
+        };
+        [$source,$key,$value] = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))
+            ->traverse([$inner->expr,$yield->key,$yield->value]);
+        $body = [new T\Expression(new E\Assign($loop->keyVar,$key)),
+            new T\Expression(new E\Assign($loop->valueVar,$value)),...$loop->stmts];
+        $this->eachArray(new T\Foreach_($source,new E\Variable($item),['stmts'=>$body]),$owner);
+        return true;
+    }
+
     private function eachArray(T\Foreach_ $loop, $owner): void
     {
         must(!$loop->byRef,$loop,'reference iteration');
+        if ($this->projectedIteration($loop,$owner)) return;
         if ($this->references) {
             $targets = array_filter([$loop->keyVar,$loop->valueVar]);
             foreach ((new PhpParser\NodeFinder)->findInstanceOf($targets,E\Variable::class) as $target) {

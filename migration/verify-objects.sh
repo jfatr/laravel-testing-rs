@@ -35,6 +35,15 @@ function wrapped(array $items): array {
     return $items;
 }
 test('trait method with local array reference',function(){
+    $obj = new class {
+        public string $flag_type = '';
+        public int $calls = 0;
+        public function __get($key) { $this->calls++; return $this; }
+    };
+    $field = 'flag';
+    $obj->{$field.'_type'} = 'value';
+    $obj->child->name;
+    expect($obj->flag_type)->toBe('value')->and($obj->calls)->toBe(2);
     $original = [1];
     $noop = new class { public function validate(array &$data): void {} };
     $noop->validate($original);

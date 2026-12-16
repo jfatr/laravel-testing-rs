@@ -781,6 +781,11 @@ final class UnitCompiler
         }
         if ($x instanceof E\Throw_) return $this->invoke('(throw $args[0])',[$this->value($x->expr)]);
         if ($x instanceof E\BooleanNot) return 'Bool(!('.$this->value($x->expr).').truthy())';
+        if ($x instanceof E\BinaryOp\LogicalXor) {
+            $left = $this->value($x->left);
+            $right = $this->value($x->right);
+            return 'Bool(('.$left.').truthy() ^ ('.$right.').truthy())';
+        }
         if ($x instanceof E\BinaryOp\BooleanAnd || $x instanceof E\BinaryOp\BooleanOr) {
             $left = $this->value($x->left);
             $op = $x instanceof E\BinaryOp\BooleanAnd ? ' && ' : ' || ';
@@ -2095,6 +2100,13 @@ final class UnitCompiler
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {
+            // PHP creates the self-reference before assigning the closure.
+            $name = $x->var->name;
+            if ($x->expr instanceof E\Closure && !isset($this->variables[$name]) && isset($this->references[$name])) {
+                foreach ($x->expr->uses as $use) {
+                    if ($use->byRef && $use->var->name===$name) $this->variables[$name] = $this->references[$name];
+                }
+            }
             $rhs = called($x->expr,['preg_match','preg_match_all']) && count($x->expr->args)>=3
                 ? $this->captureMatches($x->expr) : $this->value($x->expr);
             $var = '_local_'.count($this->lines);
@@ -2160,7 +2172,9 @@ final class UnitCompiler
                 [$this->value($x->var->var)]);
             return;
         }
-        if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch && $x->var->name instanceof E\Variable) {
+        if ($x instanceof E\Assign && $x->var instanceof E\PropertyFetch &&
+            ($x->var->name instanceof E\Variable || ($x->var->name instanceof E\BinaryOp\Concat &&
+                $x->var->name->left instanceof E\Variable && $x->var->name->right instanceof S\String_))) {
             $this->invoke('($args[0]->{$args[1]} = $args[2])',
                 [$this->value($x->var->var),$this->value($x->var->name),$this->value($x->expr)]);
             return;
@@ -2231,6 +2245,12 @@ final class UnitCompiler
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
         if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\NullsafeMethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {
+            $this->value($x);
+            return;
+        }
+        if ($x instanceof E\PropertyFetch && $x->var instanceof E\PropertyFetch &&
+            $x->var->var instanceof E\Variable && $x->name instanceof Identifier && $x->var->name instanceof Identifier) {
+            // Accessors and lazy-loaded relations can have observable side effects.
             $this->value($x);
             return;
         }
