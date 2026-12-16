@@ -31,6 +31,14 @@ without executing it. The application bootstrap must load the functions.
 At runtime the adapter checks the declaring file digest before calling
 a function. By-reference signatures are excluded.
 
+Pass each shared JSON dataset as an explicit `--sources=FILE.json`.
+Directory scans skip JSON. A named provider can select a list by key,
+pair its labels with its records, or partition records by a negative
+line value. The compiler embeds those rows and records the input SHA-256
+in the report. Regenerate the suite after changing an input file.
+Run `bash migration/verify-json-datasets.sh` to check both registration
+and the rejection of undeclared files.
+
 Explicit lists of indexed enum cases keep their selected order.
 Dynamic unset keys must be non-integer strings at the final level to
 preserve PHP append indices. Literal usleep statements of up to two

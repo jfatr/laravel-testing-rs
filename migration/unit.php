@@ -16,6 +16,7 @@ require_once __DIR__.'/unit/references.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
+require_once __DIR__.'/unit/json-datasets.php';
 require_once __DIR__.'/unit/catalogues.php';
 
 require_once __DIR__.'/unit/inactive.php';
@@ -24,7 +25,7 @@ require_once __DIR__.'/unit/architecture.php';
 
 final class UnitCompiler
 {
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',

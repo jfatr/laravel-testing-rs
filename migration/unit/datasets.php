@@ -322,6 +322,8 @@ trait UnitDatasetExpressions
             }
             return new E\Array_($items,$expr->getAttributes());
         }
+        if ($json=$this->partitionRows($expr)) return $json;
+        if ($json=$this->jsonRows($expr)) return $json;
         // A values() trait that reads all backing values preserves cases() order.
         if (called($expr,['array_combine']) && count($expr->args)===2) {
             [$keys,$map] = argsOf($expr,2);

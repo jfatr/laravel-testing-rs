@@ -39,6 +39,13 @@ trait UnitSources
 
     private function indexSources(string $directory): void
     {
+        if (is_file($directory) && !is_link($directory) && str_ends_with($directory,'.json')) {
+            $source = file_get_contents($directory);
+            $table = json_decode($source,true,512,JSON_THROW_ON_ERROR);
+            if (!is_array($table)) throw new InvalidArgumentException('Expected JSON dataset');
+            $this->jsonSources[realpath($directory)] = [hash('sha256',$source),$table];
+            return;
+        }
         if (is_file($directory) && str_ends_with($directory,'.php')) {
             $this->indexFunctions($directory);
             return;
@@ -65,6 +72,8 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\') && $node->getMethod('all'))
+                        $this->jsonProviders[$name] = [$node,dirname($path),$hash];
                     if ($node instanceof T\Class_) $this->indexLiterals($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'App\\Data\\') &&
