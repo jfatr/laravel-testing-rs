@@ -5,6 +5,12 @@ dest=$(mktemp -d)
 trap 'rm -rf -- "$dest"' EXIT
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+test('finite repeated strings',function(string $value) {
+    expect($value)->toHaveLength(50);
+})->with([str_repeat('ab',25)]);
+test('indexed literal',function(array $arg) {
+    expect($arg)->toBe(['x'=>2]);
+})->with(['first'=>[[['x'=>2]][0]]]);
 test('map rows',function(string $key,array $fields) {
     expect($fields[$key])->toBe('xx');
 })->with([
@@ -38,7 +44,7 @@ echo '<?php return new stdClass();' > "$dest/boot.php"
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/out/run" | tee "$dest/results"
-grep -q '8 passed; 0 failed' "$dest/results"
+grep -q '10 passed; 0 failed' "$dest/results"
 cat > "$dest/UnsupportedTest.php" <<'PHP'
 <?php
 test('never run callback at discovery',function(string $name) {

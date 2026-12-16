@@ -265,6 +265,12 @@ trait PestCasePlanning
                 }
             } else $values[] = $item->value;
             foreach ($values as $index=>$value) {
+                if (!$item->key && $this instanceof UnitCompiler && $this->repeatedString($value)) {
+                    [$text,$times] = argsOf($value,2);
+                    if ($times->value <= 65536 && strlen($text->value)*$times->value <= 65536) {
+                        $values[$index] = new S\String_(str_repeat($text->value,$times->value),$value->getAttributes());
+                    }
+                }
                 if (isset($this->enumSources) && !$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&
                     $value->name instanceof Identifier && (string)$value->name!=='class' &&
                     isset($this->enumSources[ltrim($this->name($value->class,true),'\\')])) {

@@ -48,6 +48,7 @@ trait UnitFakes
         // Preserve the framework's own matchers, including request ordering
         // and disk-specific checks that cannot be reduced to a count.
         $methods = match ($class) {
+            $prefix.'Log'=>['assertLogged'],
             '\\Illuminate\\Support\\Facades\\Queue'=>['assertPushedOn'],
             '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
             '\\Illuminate\\Support\\Facades\\Storage'=>['assertExists','assertMissing','assertDirectoryEmpty'],

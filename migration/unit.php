@@ -2717,7 +2717,7 @@ final class UnitCompiler
             in_array($this->name($value->class),['\\Carbon\\CarbonImmutable','\\Illuminate\\Support\\Carbon'],true) &&
             (string)$value->name==='parse') ||
             ($value instanceof E\MethodCall && $value->name instanceof Identifier &&
-            in_array((string)$value->name,['encode','subDays','addDays','toIso8601ZuluString','message'],true) &&
+            in_array((string)$value->name,['encode','subDays','addDays','subYear','addYear','toDateString','toArray','toIso8601ZuluString','message'],true) &&
             $this->datasetBuilder($value->var))) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return true;
@@ -2725,7 +2725,16 @@ final class UnitCompiler
         if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
             $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
         if ($value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
-        if ($value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
+        if ($value instanceof E\ArrayDimFetch && $value->var instanceof E\Array_ && $value->dim &&
+            $this->constantValue($value->dim)) return $this->datasetBuilder($value->var);
+        if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
+            ((str_starts_with($this->name($value->class),'\\Tests\\Support\\Payloads\\') &&
+                in_array((string)$value->name,['valid','composition','emailAction','finishAction'],true)) ||
+             ($this->name($value->class)==='\\Illuminate\\Support\\Arr' && (string)$value->name==='except'))) {
+            foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
+            return true;
+        }
+        if ($value instanceof E\Cast\Double || $value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
             $value instanceof E\Cast\Int_ || $value instanceof E\Cast\String_) return $this->datasetBuilder($value->expr);
         if ($value instanceof E\ArrowFunction && !$value->byRef && !$value->attrGroups) return true;
         if ($value instanceof E\BinaryOp && in_array($value->getOperatorSigil(),['+','-','*','/','%','.'],true)) {

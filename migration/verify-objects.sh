@@ -26,6 +26,18 @@ function makeItem(int $n): Base {
         public function read(): int { return $this->add($this->number); }
     };
 }
+function wrapped(array $items): array {
+    $mutator = new class {
+        use AddsOne;
+        public function change(array &$input): void { $input[] = $this->add(4); }
+    };
+    $mutator->change($items);
+    return $items;
+}
+test('trait method with local array reference',function(){
+    $original = [1];
+    expect(wrapped($original))->toBe([1,5])->and($original)->toBe([1]);
+});
 test('anonymous class identity',function () {
     $one = makeItem(4);
     $two = makeItem(8);

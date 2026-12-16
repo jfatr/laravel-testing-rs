@@ -73,6 +73,39 @@ trait UnitObjects
         return $this->call($target,$new,[$this->value($new->class)]);
     }
 
+    // Keep an array reference inside the adapter when a helper creates
+    // a trait wrapper, mutates its only input and returns that array.
+    private function traitMutation(array $body, T\Function_ $fn): ?string
+    {
+        if (count($body)!==3 || count($fn->params)!==1 || $fn->params[0]->byRef ||
+            !$body[0] instanceof T\Expression || !$body[1] instanceof T\Expression ||
+            !$body[2] instanceof T\Return_) return null;
+        $input = $fn->params[0]->var->name;
+        $init = $body[0]->expr;
+        $call = $body[1]->expr;
+        if (!$init instanceof E\Assign || !$init->var instanceof E\Variable || !is_string($init->var->name) ||
+            $init->var->name===$input || !$init->expr instanceof E\New_ || $init->expr->args ||
+            !($class=$init->expr->class) instanceof T\Class_ || $class->extends || $class->implements ||
+            count($class->getTraitUses())!==1 || count($class->getMethods())!==1 ||
+            !$call instanceof E\MethodCall || !$call->name instanceof Identifier ||
+            !$call->var instanceof E\Variable || $call->var->name!==$init->var->name ||
+            !$body[2]->expr instanceof E\Variable || $body[2]->expr->name!==$input) return null;
+        $method = $class->getMethod((string)$call->name);
+        if (!$method || !$method->isPublic() || $method->isStatic() || count($method->params)!==1 ||
+            !$method->params[0]->byRef || $method->params[0]->variadic ||
+            !$method->params[0]->type instanceof Identifier || (string)$method->params[0]->type!=='array' ||
+            !$method->returnType instanceof Identifier || (string)$method->returnType!=='void') return null;
+        [$arg] = argsOf($call,1);
+        if (!$arg instanceof E\Variable || $arg->name!==$input) return null;
+        $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor());
+        [$new] = $tree->traverse([$init->expr]);
+        $new->class->getMethod((string)$call->name)->params[0]->setAttribute('localArrayOutput',true);
+        $object = $this->anonymousConstructor($new);
+        $value = $this->invoke('(static function($object,$items){ $object->'.$call->name.'($items); return $items; })(...$args)',
+            [$object,$this->localValue($input)]);
+        return $this->checkedType($fn->returnType,$value);
+    }
+
     private function anonymousConstructor(E\New_ $new): string
     {
         global $pp;
@@ -123,7 +156,8 @@ trait UnitObjects
             $node->params[3] = clone $node->params[3];
             $node->params[3]->setAttribute('streamOutput',true);
         }
-        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput'),
+        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput') ||
+            $node->getAttribute('localArrayOutput'),
             $node,'reference parameter in double');
         if ($node instanceof Name) {
             if ($node->isSpecialClassName()) return clone $node;

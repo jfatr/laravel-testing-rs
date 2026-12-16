@@ -817,6 +817,7 @@ trait UnitHelpers
                 array_shift($stmts);
             }
             $this->prepareReferences($stmts,$cells);
+            if ($fn instanceof T\Function_ && ($mutation=$this->traitMutation($stmts,$fn))!==null) return $mutation;
             $last = array_pop($stmts);
             if ($this->terminalTry($last,$stmts)) {
                 foreach ($stmts as $stmt) $this->statement($stmt);
