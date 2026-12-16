@@ -63,3 +63,27 @@ sed 's/127.0.0.1:0/0.0.0.0:0/' "$dest/ChildrenTest.php" > "$dest/Rejected.php"
 compile_suite Rejected
 if "$dest/Rejected/run" --exact case_3 > "$dest/negative" 2>&1; then exit 1; fi
 grep -q 'Unsupported loopback fixture' "$dest/negative"
+cat > "$dest/probe.php" <<'PHP'
+<?php
+namespace App;
+require getenv('UNIT_AUTOLOAD');
+final class Sample {
+    public static function isolatedCommand(array $cmd,string $value): array {
+        return ['/usr/bin/env','-i','TEST_PROBE='.$value,...$cmd];
+    }
+}
+PHP
+cat > "$dest/ProbeTest.php" <<'PHP'
+<?php
+use Symfony\Component\Process\Process;
+test('only artificial values reach the command',function(){
+    $_ENV['SECRET_SAMPLE'] = 'example';
+    $_SERVER['SECRET_SAMPLE'] = 'example';
+    $probe = new Process(App\Sample::isolatedCommand(['/usr/bin/env'],'ok'));
+    $probe->run();
+    expect(trim($probe->getOutput()))->toBe('TEST_PROBE=ok');
+    unset($_ENV['SECRET_SAMPLE'],$_SERVER['SECRET_SAMPLE']);
+});
+PHP
+compile_suite ProbeTest
+UNIT_BOOTSTRAP="$dest/probe.php" "$dest/ProbeTest/run"

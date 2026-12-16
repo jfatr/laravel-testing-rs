@@ -136,6 +136,35 @@ test('rejected enum',function(?Kind $kind){
     expect($kind)->not->toBe(Kind::Office);
 })->with(fn():array=>collect(Kind::cases())->reject(fn(Kind $k):bool=>$k->onsite())
     ->mapWithKeys(fn(Kind $k):array=>[$k->value=>[$k]])->put('none',[null])->all());
+function combinations(): array {
+    $groups = [[Kind::class,'kind',Kind::cases()]];
+    $cases = [];
+    foreach ($groups as [$type,$column,$members]) {
+        foreach ($members as $member) {
+            $cases[class_basename($type).' '.$column.' '.$member->value] = [$type,$column,$member];
+        }
+    }
+    return $cases;
+}
+test('tuple and enum',function(string $type,string $column,Kind $member){
+    expect($type)->toBe(Kind::class);
+    expect($column)->toBe('kind');
+    expect($member)->toBeInstanceOf(Kind::class);
+})->with(combinations());
+const LABELS = ['x'=>1,'y'=>2];
+dataset('product',function(): array {
+    $rows = [];
+    foreach (['a','b'] as $left) {
+        foreach (array_keys(LABELS) as $right) {
+            $rows["{$left} - {$right}"] = [$left,$right];
+        }
+    }
+    return $rows;
+});
+test('cartesian rows',function(string $left,string $right){
+    expect(['a','b'])->toContain($left);
+    expect(['x','y'])->toContain($right);
+})->with('product');
 test('combined enum keys',function(Kind $kind) {
     expect(Kind::values())->toContain($kind->value);
 })->with(fn():array=>array_combine(Kind::values(),array_map(fn(Kind $kind):array=>[$kind],Kind::cases())));
@@ -175,7 +204,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==24 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==30 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php

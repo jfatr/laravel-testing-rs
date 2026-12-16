@@ -650,6 +650,17 @@ final class UnitCompiler
         if ($x instanceof E\New_ && $x->class instanceof Name &&
             ($this->imports[strtolower((string)$x->class)] ?? null)==='Symfony\\Component\\Process\\Process') {
             [$command] = argsOf($x,1);
+            if ($command instanceof E\StaticCall && $command->class instanceof Name &&
+                str_starts_with($this->name($command->class),'\\App\\') && $command->name instanceof Identifier &&
+                (string)$command->name==='isolatedCommand') {
+                [$probe] = argsOf($command,2);
+                must($probe instanceof E\Array_ && count($probe->items)===1 && !$probe->items[0]->key &&
+                    !$probe->items[0]->unpack && !$probe->items[0]->byRef &&
+                    $probe->items[0]->value instanceof S\String_ && $probe->items[0]->value->value==='/usr/bin/env',
+                    $command,'isolated environment probe');
+                $this->privateTemp = true;
+                return $this->invoke('FixtureEnvironment::probe($args[0])',[$this->value($command)]);
+            }
             must($command instanceof E\Array_ && $command->items,$x,'literal fixture command');
             foreach ($command->items as $item) must($item && !$item->unpack && !$item->key && $item->value instanceof S\String_,$x,'literal argument');
             return $this->invoke('FixtureEnvironment::process($args[0])',[$this->value($command)]);
@@ -2157,13 +2168,23 @@ final class UnitCompiler
                     must($value instanceof E\Variable,$write,'chained environment assignment');
                 }
                 $this->privateTemp = true;
-                if ($write->var->var->name==='_ENV' && $write->var->dim instanceof S\String_ && $write->expr instanceof S\String_) {
-                    $this->invoke('FixtureEnvironment::literalFixture($args[0],$args[1])',[$key,$this->value($value)]);
+                if ($write->var->dim instanceof S\String_ && $write->expr instanceof S\String_) {
+                    $this->invoke('FixtureEnvironment::literalFixture("'.$write->var->var->name.'",$args[0],$args[1])',[$key,$this->value($value)]);
                 } else {
                     $this->invoke('FixtureEnvironment::set("'.$write->var->var->name.'",$args[0],$args[1])',[$key,$this->value($value)]);
                 }
                 return;
             }
+        }
+        if ($stmt instanceof T\Unset_ && count($stmt->vars)===2 &&
+            ($stmt->vars[0]->var->name ?? null)==='_ENV' && ($stmt->vars[1]->var->name ?? null)==='_SERVER') {
+            foreach ($stmt->vars as $target) {
+                must($target instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
+                    $target->dim instanceof S\String_,$target,'literal fixture unset');
+                $this->invoke('FixtureEnvironment::literalFixture("'.$target->var->name.'",$args[0],null)',
+                    [$this->value($target->dim)]);
+            }
+            return;
         }
         if ($stmt instanceof T\Unset_ && count($stmt->vars)===1 && ($target=$stmt->vars[0]) instanceof E\ArrayDimFetch &&
             $target->var instanceof E\Variable && $target->var->name==='_SERVER' && $target->dim) {

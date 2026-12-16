@@ -1211,6 +1211,22 @@ final class FixtureEnvironment
         return chmod($path,0755);
     }
 
+    public static function probe(array $command): \Symfony\Component\Process\Process
+    {
+        if (!defined('UNIT_PRIVATE_TEMP') || !array_is_list($command) || count($command)<3 ||
+            $command[0]!=='/usr/bin/env' || $command[1]!=='-i' || end($command)!=='/usr/bin/env')
+            throw new \LogicException('Expected an empty starting environment');
+        foreach (array_slice($command,2,-1) as $entry) {
+            if (!is_string($entry) || !preg_match('/^[A-Z][A-Z_0-9]*=[^\x00\r\n]*$/D',$entry) ||
+                !in_array(explode('=',$entry,2)[0],['HOME','USER','PATH','TEST_PROBE',
+                    'ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+                    'CLAUDE_CODE_MAX_RETRIES','CLAUDE_CONFIG_DIR','DISABLE_AUTOUPDATER','DISABLE_ERROR_REPORTING',
+                    'DISABLE_TELEMETRY'],true))
+                throw new \LogicException('Invalid environment fixture');
+        }
+        return new \Symfony\Component\Process\Process($command);
+    }
+
     public static function process(array $command): \Symfony\Component\Process\Process
     {
         if (!preg_match('/^[a-zA-Z0-9_-]+$/D',$command[0]) || !isset(Registry::$environment['PATH'])) {
@@ -1263,11 +1279,13 @@ final class FixtureEnvironment
 
     // A literal fixture may simulate a credential. Never expose the previous
     // value to Rust or change the process environment.
-    public static function literalFixture(string $name, string $value): void
+    public static function literalFixture(string $bag, string $name, ?string $value): void
     {
         if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name)) throw new \LogicException('Invalid fixture name');
-        self::$original['_ENV'] ??= $_ENV;
-        $_ENV[$name] = $value;
+        if (!in_array($bag,['_ENV','_SERVER'],true)) throw new \LogicException('Invalid fixture bag');
+        self::$original[$bag] ??= $GLOBALS[$bag];
+        if ($value===null) unset($GLOBALS[$bag][$name]);
+        else $GLOBALS[$bag][$name] = $value;
     }
 
     public static function set(string $bag, string $key, ?string $value): void

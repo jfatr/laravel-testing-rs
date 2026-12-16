@@ -54,8 +54,8 @@ trait UnitDatasetExpressions
                     (string)$param->type==='int'),$param,'dataset projection type');
             $bindings[$param->var->name] = $value;
         }
-        $visitor = new class($bindings) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private array $bindings) {}
+        $visitor = new class($bindings,$this->name(...)) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $bindings,private Closure $resolve) {}
             public function enterNode(PhpParser\Node $node) {
                 must(!$node instanceof E\Closure && !$node instanceof E\ArrowFunction,$node,'nested projection');
                 if ($node instanceof E\Variable) {
@@ -68,6 +68,12 @@ trait UnitDatasetExpressions
                 if ($node instanceof E\PropertyFetch && $node->var->hasAttribute('enumLabel') &&
                     $node->name instanceof Identifier && (string)$node->name==='value' &&
                     $node->var->getAttribute('backingScalar')) return clone $node->var->getAttribute('backingScalar');
+                if ($node instanceof E\BinaryOp\Concat && $node->left instanceof S\String_ &&
+                    $node->right instanceof S\String_) return new S\String_($node->left->value.$node->right->value);
+                if (called($node,['class_basename']) && count($node->args)===1 &&
+                    ($class=$node->args[0]->value ?? null) instanceof E\ClassConstFetch &&
+                    $class->class instanceof Name && $class->name instanceof Identifier && (string)$class->name==='class')
+                    return new S\String_(basename(str_replace('\\','/',($this->resolve)($class->class,true))));
                 if (!$node instanceof S\InterpolatedString) return null;
                 $text = '';
                 foreach ($node->parts as $part) {
@@ -175,6 +181,84 @@ trait UnitDatasetExpressions
         return new E\Array_($items,$source->getAttributes());
     }
 
+    // Fold two finite provider loops into the named rows they append.
+    private function loopDataset(E $expr): ?E\Array_
+    {
+        $fn = $expr;
+        if ($expr instanceof E\FuncCall && $expr->name instanceof Name && $expr->name->isUnqualified() && !$expr->args) {
+            [$fn,$imports] = $this->helpers[(string)$expr->name] ?? [null,null];
+            if (!$fn instanceof T\Function_ || $imports!==null) return null;
+        } elseif (!$expr instanceof E\Closure || $expr->uses) return null;
+        if ($fn->params || $fn->attrGroups || $fn->byRef || !$fn->returnType instanceof Identifier ||
+            (string)$fn->returnType!=='array' || !in_array(count($fn->stmts),[3,4],true)) return null;
+        $body = $fn->stmts;
+        $end = array_pop($body);
+        $outer = array_pop($body);
+        $init = array_pop($body);
+        if (!$outer instanceof T\Foreach_ || count($outer->stmts)!==1 ||
+            !($inner=$outer->stmts[0]) instanceof T\Foreach_ || count($inner->stmts)!==1 ||
+            !$inner->stmts[0] instanceof T\Expression || !($write=$inner->stmts[0]->expr) instanceof E\Assign ||
+            !$write->var instanceof E\ArrayDimFetch || !$write->var->dim || !$write->var->var instanceof E\Variable ||
+            !$write->expr instanceof E\Array_ || !$end instanceof T\Return_ || !$end->expr instanceof E\Variable ||
+            !$init instanceof T\Expression || !$init->expr instanceof E\Assign || !$init->expr->var instanceof E\Variable ||
+            !$init->expr->expr instanceof E\Array_ || $init->expr->expr->items ||
+            $init->expr->var->name!==$end->expr->name || $write->var->var->name!==$end->expr->name ||
+            $inner->keyVar || $inner->byRef || !$inner->valueVar instanceof E\Variable ||
+            $outer->keyVar || $outer->byRef) return null;
+        $source = $outer->expr;
+        if ($body) {
+            $first = $body[0];
+            if (!$source instanceof E\Variable || !$first instanceof T\Expression || !$first->expr instanceof E\Assign ||
+                !$first->expr->var instanceof E\Variable || $first->expr->var->name!==$source->name) return null;
+            $source = $first->expr->expr;
+        }
+        if (!$source instanceof E\Array_) return null;
+        $result = [];
+        foreach ($source->items as $item) {
+            must($item && !$item->key && !$item->unpack && !$item->byRef,$source,'indexed outer row');
+            $bindings = [];
+            if ($outer->valueVar instanceof E\List_) {
+                must($item->value instanceof E\Array_ && count($item->value->items)===count($outer->valueVar->items),
+                    $outer,'outer row arity');
+                foreach ($outer->valueVar->items as $i=>$target) {
+                    $cell = $item->value->items[$i];
+                    must($target && !$target->key && !$target->byRef && $target->value instanceof E\Variable &&
+                        is_string($target->value->name) && $cell && !$cell->key && !$cell->byRef && !$cell->unpack,
+                        $outer,'outer row cell');
+                    $bindings[$target->value->name] = $cell->value;
+                }
+            } elseif ($outer->valueVar instanceof E\Variable && $item->value instanceof S\String_) {
+                $bindings[$outer->valueVar->name] = $item->value;
+            } else return null;
+            if ($inner->expr instanceof E\Variable && isset($bindings[$inner->expr->name])) {
+                $input = $bindings[$inner->expr->name];
+                $entries = $this->enumRows($input);
+                if ($entries===$input) return null;
+                unset($bindings[$inner->expr->name]);
+            } else $entries = $this->datasetTable($inner->expr);
+            if (!$entries instanceof E\Array_) return null;
+            foreach ($entries->items as $entry) {
+                must($entry && !$entry->key && !$entry->unpack && !$entry->byRef && count($result)<4096,
+                    $inner,'finite inner row');
+                $bindings[$inner->valueVar->name] = $entry->value;
+                $params = [];
+                foreach ($bindings as $name=>$value) {
+                    must($value instanceof S\String_ || $value->hasAttribute('enumLabel') ||
+                        ($value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+                        $value->name instanceof Identifier && (string)$value->name==='class'),$value,'provider literal');
+                    $params[] = new PhpParser\Node\Param(new E\Variable($name));
+                }
+                $projection = new E\ArrowFunction(['params'=>$params,'expr'=>$write->expr]);
+                $row = $this->projectRow($projection,array_values($bindings));
+                $projection->expr = $write->var->dim;
+                $key = $this->projectRow($projection,array_values($bindings));
+                must($key instanceof S\String_,$key,'provider label');
+                $result[] = new ArrayItem($row,$key);
+            }
+        }
+        return new E\Array_($result,$expr->getAttributes());
+    }
+
     private function expandDataset(E $expr, bool $nested = false): E
     {
         if ($expr instanceof E\Variable && is_string($expr->name) && isset($this->datasetLocals[$expr->name])) {
@@ -217,6 +301,7 @@ trait UnitDatasetExpressions
             }
             return new E\Array_($rows,$expr->getAttributes());
         }
+        if ($loop=$this->loopDataset($expr)) return $loop;
         if ($closures = $this->closureRows($expr)) return $closures;
         if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
         if (called($expr,['array_map']) && count($expr->args)===3) {
