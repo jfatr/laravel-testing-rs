@@ -156,7 +156,14 @@ trait UnitReferences
             }
             if ($node instanceof E\PreDec && $node->var instanceof E\Variable && is_string($node->var->name))
                 yield $node->var->name;
-            if ($node instanceof T\TryCatch) yield from $this->tryWrites($node->stmts);
+            if ($node instanceof E\BinaryOp\BooleanAnd || $node instanceof E\BinaryOp\BooleanOr) {
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->right,E\PostInc::class) as $inc)
+                    if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
+            }
+            if ($node instanceof T\TryCatch) {
+                yield from $this->tryWrites($node->stmts);
+                if ($node->finally) yield from $this->tryWrites($node->finally->stmts);
+            }
             // A write in a catch can outlive the Rust branch that handled
             // the exception. Keep the prior value on a successful call.
             if ($node instanceof T\Catch_) {

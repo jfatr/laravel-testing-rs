@@ -45,7 +45,7 @@ final class UnitCompiler
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
-    private const ARRAY_CALLBACKS = ['basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
+    private const ARRAY_CALLBACKS = ['count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
@@ -71,7 +71,7 @@ final class UnitCompiler
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
         'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
-        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','sha1_file','key','blank','gzencode','is_executable','stream_get_meta_data','logger','data_get','__',
+        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','filter_var','sha1_file','key','blank','gzencode','is_executable','stream_get_meta_data','logger','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
@@ -789,7 +789,7 @@ final class UnitCompiler
             return $this->invoke('array_map(static fn($frame)=>array_diff_key($frame,["args"=>true,"object"=>true]),debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))',[]);
         }
         if (called($x,['env']) && ($x->args[0]->value ?? null) instanceof S\String_ &&
-            preg_match('/^(HOME|[A-Z0-9_]+_LIVE_(TEST|AI|DRY_RUN))$/D',$x->args[0]->value->value))
+            preg_match('/^(HOME|[A-Z0-9_]+_LIVE_(TEST|AI|DRY_RUN|PROVINCES|DRIVER_PROFILES|EFFECT_DATE|STRATEGY|MAX_FIXTURES))$/D',$x->args[0]->value->value))
             return $this->call('\env',$x);
         if (called($x,['is_string']) && count($x->args)===1 && called($x->args[0]->value ?? null,['env']) &&
             count($x->args[0]->value->args)===1 && ($key=$x->args[0]->value->args[0]->value ?? null) instanceof S\String_ &&
@@ -862,6 +862,9 @@ final class UnitCompiler
                 [$object] = argsOf($payload,1);
                 return $this->invoke('unserialize(serialize($args[0]))',[$this->value($object)]);
             }
+            if ($payload instanceof E\Variable && ($job=$payload->getAttribute('legacyJob')))
+                return $this->invoke('(is_subclass_of($args[1],\Illuminate\Contracts\Queue\ShouldQueue::class) ? unserialize($args[0],["allowed_classes"=>[$args[1]]]) : throw new \LogicException("expected queued job"))',
+                    [$this->value($payload),$this->value($job)]);
             if ($payload instanceof E\Variable && $payload->getAttribute('jobRevision'))
                 return $this->invoke('FixtureJobs::revision($args[0])',[$this->value($payload)]);
             must($payload instanceof E\ArrayDimFetch && $payload->var instanceof E\PropertyFetch &&
@@ -980,6 +983,11 @@ final class UnitCompiler
             }
             return $pair.'.get(&Int(0))?';
         }
+        if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && called($x->var,['invade'])) {
+            [$obj]=argsOf($x->var,1);
+            return $this->invoke('(new \ReflectionProperty($args[0],'.var_export((string)$x->name,true).'))->getValue($args[0])',
+                [$this->value($obj)]);
+        }
         if ($x instanceof E\PropertyFetch && $x->var->getAttribute('fakeReceiver') && $x->name instanceof Identifier)
             return $this->invoke('fakeField($args[0],'.var_export((string)$x->name,true).')',[$this->value($x->var)]);
         if ($x instanceof E\AssignOp\Coalesce && $x->var instanceof E\ArrayDimFetch && $x->var->dim &&
@@ -1019,6 +1027,9 @@ final class UnitCompiler
         if ($x instanceof E\Assign && $x->var instanceof E\StaticPropertyFetch) {
             return $this->invoke('('.$this->doubleProperty($x->var).' = $args[0])',[$this->value($x->expr)]);
         }
+        if ($x instanceof E\StaticPropertyFetch && $x->class instanceof E\Variable &&
+            $x->name instanceof PhpParser\Node\VarLikeIdentifier)
+            return $this->invoke('$args[0]::$'.$x->name,[$this->value($x->class)]);
         if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
             $x->name instanceof PhpParser\Node\VarLikeIdentifier &&
             in_array((string)$x->name,['filterUsing','tagUsing','afterRecordingHook'],true) &&
@@ -1094,7 +1105,7 @@ final class UnitCompiler
                 if ($target instanceof E\ArrayDimFetch) {
                     $index = $target->dim;
                     if ($index instanceof E\Cast\Int_) $index = $index->expr;
-                    must($this->simpleKey($index) || $index instanceof E\Variable ||
+                    must($this->simpleKey($index) || $index instanceof E\Variable || $index instanceof E\BinaryOp\Concat ||
                         ($index instanceof E\PropertyFetch && ($index->var instanceof E\Variable || $index->var instanceof E\PropertyFetch) &&
                             $index->name instanceof Identifier && in_array((string)$index->name,['value','name','alias','id'],true)) ||
                         ($index instanceof E\BinaryOp\Plus && $index->left instanceof E\Variable &&
@@ -2071,6 +2082,16 @@ final class UnitCompiler
                 return $this->call($symbol,$x);
             }
             if ($class==='\\Mockery' && $x instanceof E\StaticCall) {
+                if ((string)$x->name==='capture') {
+                    [$var]=argsOf($x,1);
+                    must($var instanceof E\Variable && is_string($key=$var->name) &&
+                        !isset($this->references[$key]),$x,'local mock capture');
+                    $box=$this->invoke('(object)["value"=>$args[0]]',[isset($this->variables[$key])?$this->localValue($key):'Null']);
+                    $cell='_promoted_'.count($this->lines);
+                    $this->lines[]="let $cell = $box;";
+                    $this->variables[$key]=$cell;
+                    return $this->invoke('\Mockery::capture($args[0]->value)',[$cell.'.clone()']);
+                }
                 must(in_array((string)$x->name,['mock','spy','namedMock','any','type','on','subset','contains',
                     'anyOf','not','notAnyOf','pattern','mustBe','close'],true),$x,'unsupported Mockery operation');
                 return $this->call($symbol,$x);
@@ -2572,6 +2593,16 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\Expression && $stmt->expr instanceof E\AssignOp\Coalesce &&
+            ($target=$stmt->expr->var) instanceof E\ArrayDimFetch && $target->var instanceof E\ArrayDimFetch &&
+            $target->var->var instanceof E\Variable && $target->var->dim && $target->dim &&
+            $stmt->expr->expr instanceof E\Array_ && !$stmt->expr->expr->items) {
+            $root=$target->var->var;
+            $result=$this->invoke('(static function(array $a,$i,$j){$a[$i][$j] ??= [];return $a;})(...$args)',
+                [$this->value($root),$this->value($target->var->dim),$this->value($target->dim)]);
+            $this->assignLocal($root->name,$result);
+            return;
+        }
+        if ($stmt instanceof T\Expression && $stmt->expr instanceof E\AssignOp\Coalesce &&
             $stmt->expr->var instanceof E\ArrayDimFetch && $stmt->expr->var->var instanceof E\Variable &&
             ($this->simpleKey($stmt->expr->var->dim) || $stmt->expr->var->dim instanceof E\Variable)) {
             $target = $stmt->expr->var;
@@ -2636,6 +2667,11 @@ final class UnitCompiler
                 $stmt->cond = new E\Variable('matchCount',['rustReceiver'=>$this->captureMatches($stmt->cond)]);
             }
             if (!$owner || !$this->returnGuard($owner,$stmt)) $this->branch($stmt,$owner);
+            return;
+        }
+        if ($stmt instanceof T\Echo_ && $owner instanceof E\Closure && count($stmt->exprs)===1 &&
+            called($stmt->exprs[0],['str_repeat'])) {
+            $this->invoke('(static function($text){echo $text;})($args[0])',[$this->value($stmt->exprs[0])]);
             return;
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
@@ -2801,6 +2837,11 @@ final class UnitCompiler
             $items = $this->value($x->var->var);
             $updated = $this->invoke('(static function(array $items,$key) { '.$op.'$items[$key]; return $items; })($args[0],$args[1])',[$items,$key]);
             $this->assignLocal($x->var->var->name,$updated);
+            return;
+        }
+        if ($x instanceof E\Assign && $x->var instanceof E\StaticPropertyFetch &&
+            $x->var->class instanceof E\Variable && $x->var->name instanceof PhpParser\Node\VarLikeIdentifier) {
+            $this->invoke('($args[0]::$'.$x->var->name.' = $args[1])',[$this->value($x->var->class),$this->value($x->expr)]);
             return;
         }
         if ($x instanceof E\Assign && ($x->var instanceof E\StaticPropertyFetch ||
@@ -3096,6 +3137,8 @@ final class UnitCompiler
                 continue;
             }
             if ($method === 'and') {
+                if ($actual===null && $subject instanceof E\Variable && !$pendingProperty && !$negated)
+                    $actual=$this->value($subject);
                 must(!$pendingProperty && !$negated && $actual !== null,$call,'invalid chain');
                 [$subject] = argsOf($call,1);
                 $actual = $root = null;
@@ -4088,12 +4131,19 @@ final class UnitCompiler
             $this->skipCase($skip[1]);
             $this->lines[] = '}';
         }
-        $jobs=$revisions=[];
+        $legacy=$jobs=$revisions=[];
         foreach ($body->stmts as $line) {
             if (!$line instanceof T\Expression || !($assign=$line->expr) instanceof E\Assign ||
                 !$assign->var instanceof E\Variable || !is_string($variable=$assign->var->name)) continue;
             $value=$assign->expr;
-            unset($jobs[$variable],$revisions[$variable]);
+            unset($jobs[$variable],$revisions[$variable],$legacy[$variable]);
+            if (called($value,['sprintf']) && count($value->args)===5 && ($format=$value->args[0]->value) instanceof S\String_ &&
+                preg_match('~^O:%d:"%s":1:\{s:\d+:"[A-Za-z_]\w*";s:%d:"%s";\}$~D',$format->value) &&
+                ($job=$value->args[2]->value) instanceof E\ClassConstFetch && $job->class instanceof Name &&
+                $job->name instanceof Identifier && (string)$job->name==='class' &&
+                str_starts_with($this->name($job->class,true),'\\App\\Jobs\\')) $legacy[$variable]=$job;
+            if (called($value,['unserialize']) && ($payload=$value->args[0]->value ?? null) instanceof E\Variable &&
+                is_string($payload->name) && isset($legacy[$payload->name])) $payload->setAttribute('legacyJob',$legacy[$payload->name]);
             if (called($value,['serialize']) && ($new=$value->args[0]->value ?? null) instanceof E\New_ &&
                 $new->class instanceof Name && str_starts_with($this->name($new->class,true),'\\App\\Jobs\\'))
                 $jobs[$variable]=true;
@@ -4145,7 +4195,9 @@ final class UnitCompiler
             if ($value instanceof S\String_) $this->fixtureLiterals['_dataset_'.$j] = $this->literalMethods['_dataset_'.$j] = $value->value;
             if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
-                    ($type instanceof Name || $type instanceof PhpParser\Node\NullableType || ($type instanceof Identifier &&
+                    ($type instanceof Name || $type instanceof PhpParser\Node\NullableType ||
+                    ($type instanceof PhpParser\Node\UnionType && !array_filter($type->types,fn($t)=>
+                        !$t instanceof Name || $this->name($t,true)==='\\Closure')) || ($type instanceof Identifier &&
                     in_array((string)$type,['string','int','bool','float','array','callable','mixed'],true))),
                     $param,'ambiguous bound dataset parameter');
                 // Dataset closures are created outside the test's parameter scope.
@@ -4413,7 +4465,7 @@ final class UnitCompiler
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
             }
-            $tree = $this->localTestTraits($this->lowerLaravelImports($flat));
+            $tree = $this->enumFileRows($this->localTestTraits($this->lowerLaravelImports($flat)));
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
             foreach (pestDeclarations($this->registrationGroups($this->environmentCleanup($this->conditionalGroups($tree))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&

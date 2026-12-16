@@ -418,6 +418,78 @@ trait UnitDatasetExpressions
         return new E\Array_($result,$expr->getAttributes());
     }
 
+    // Resolve a recursive enum-file provider only inside an opt-in
+    // source tree. Match declarations textually, including misnamed files:
+    // the test itself checks whether the declared class can be loaded.
+    private function enumFileRows(array $tree): array
+    {
+        foreach ($tree as $i=>$loop) {
+            if (!$loop instanceof T\Foreach_ || $i<3 || $loop->keyVar || $loop->byRef ||
+                !$loop->expr instanceof E\Variable || !$loop->valueVar instanceof E\Variable ||
+                count($loop->stmts)!==6) continue;
+            $dir=$tree[$i-3]->expr ?? null;
+            $files=$tree[$i-2]->expr ?? null;
+            $table=$tree[$i-1]->expr ?? null;
+            if (!$dir instanceof E\Assign || !$dir->var instanceof E\Variable || !called($dir->expr,['realpath']) ||
+                !($path=$dir->expr->args[0]->value ?? null) instanceof E\BinaryOp\Concat ||
+                !$path->left instanceof S\String_ || !$path->left->getAttribute('sourceDirectory') ||
+                !$path->right instanceof S\String_ || !$files instanceof E\Assign || !$files->var instanceof E\Variable ||
+                $files->var->name!==$loop->expr->name || !$table instanceof E\Assign || !$table->var instanceof E\Variable ||
+                !$table->expr instanceof E\Array_ || $table->expr->items) continue;
+            $root=realpath($path->left->value.$path->right->value);
+            if (!$root || !isset($this->indexedTrees[$root])) continue;
+            $printer=new PhpParser\PrettyPrinter\Standard;
+            $folder='$'.$dir->var->name;
+            $pipeline=$printer->prettyPrintExpr($files->expr);
+            $expected=$folder." === false ? [] : collect(new RecursiveIteratorIterator(new RecursiveDirectoryIterator(".
+                $folder.")))->filter(fn(SplFileInfo \$f) => \$f->isFile() && \$f->getExtension() === 'php')".
+                '->map(fn(SplFileInfo $f) => $f->getPathname())->values()->all()';
+            if ($pipeline!==$expected) continue;
+            [$read,$namespace,$enum,$fq,$short,$append]=$loop->stmts;
+            if (!$read instanceof T\Expression || !$read->expr instanceof E\Assign ||
+                !$read->expr->var instanceof E\Variable || !called($read->expr->expr,['file_get_contents']) ||
+                !$namespace instanceof T\If_ || !$enum instanceof T\If_ ||
+                !$fq instanceof T\Expression || !$fq->expr instanceof E\Assign || !$fq->expr->var instanceof E\Variable ||
+                !$short instanceof T\Expression || !$short->expr instanceof E\Assign || !$short->expr->var instanceof E\Variable ||
+                !$append instanceof T\Expression || !$append->expr instanceof E\Assign) continue;
+            [$input]=argsOf($read->expr->expr,1);
+            if (!$input instanceof E\Variable || $input->name!==$loop->valueVar->name) continue;
+            $matches=[];
+            foreach ([$namespace,$enum] as $idx=>$if) {
+                if ($if->else || $if->elseifs || count($if->stmts)!==1 || !$if->stmts[0] instanceof T\Continue_ ||
+                    $if->stmts[0]->num || !$if->cond instanceof E\BooleanNot ||
+                    !called($if->cond->expr,['preg_match'])) continue 2;
+                [$pattern,$content,$output]=argsOf($if->cond->expr,3);
+                if (!$pattern instanceof S\String_ || $pattern->value!==['/^namespace\s+(.+);/m','/^enum\s+(\w+)/m'][$idx] ||
+                    !$content instanceof E\Variable || $content->name!==$read->expr->var->name ||
+                    !$output instanceof E\Variable) continue 2;
+                $matches[]='$'.$output->name.'[1]';
+            }
+            $strip=$short->expr->expr;
+            if ($printer->prettyPrintExpr($fq->expr->expr)!=='trim('.$matches[0].") . '\\\\' . ".$matches[1] ||
+                !$strip instanceof E\StaticCall || !$strip->class instanceof Name || !$strip->name instanceof Identifier ||
+                (string)$strip->name!=='after' || (string)$strip->class!=='Str' ||
+                $printer->prettyPrintExpr($append->expr)!=='$'.$table->var->name.'[] = [$'.$short->expr->var->name.
+                    ', $'.$fq->expr->var->name.', $'.$input->name.']') continue;
+            [$class,$prefix]=argsOf($strip,2);
+            if (!$class instanceof E\Variable || $class->name!==$fq->expr->var->name ||
+                !$prefix instanceof S\String_ || $prefix->value==='') continue;
+            $rows=[];
+            foreach ($this->indexedTrees[$root] as $file) {
+                $text=file_get_contents($file);
+                if (!preg_match('/^namespace\s+(.+);/m',$text,$ns) || !preg_match('/^enum\s+(\w+)/m',$text,$ident)) continue;
+                $name=trim($ns[1]).'\\'.$ident[1];
+                $this->sourceHashes[$name]=hash('sha256',$text);
+                $label=explode($prefix->value,$name,2)[1] ?? $name;
+                $rows[]=new ArrayItem(new E\Array_(array_map(static fn($v)=>new ArrayItem(new S\String_($v)),[$label,$name,$file])));
+            }
+            array_splice($tree,$i-3,4,[new T\Expression(new E\Assign($dir->var,new S\String_($root))),
+                new T\Expression(new E\Assign($table->var,new E\Array_($rows)))]);
+            break;
+        }
+        return $tree;
+    }
+
     private function staticMapRows(E $expr): ?E\Array_
     {
         if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier && (string)$expr->name==='all' &&

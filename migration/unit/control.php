@@ -101,7 +101,8 @@ trait UnitControl
         $receiver = new E\Variable('subject',['rustReceiver'=>$local.'.clone()']);
         $branch = $default = null;
         foreach ($expr->arms as $arm) {
-            $body = [new T\Expression($arm->body)];
+            $body = $arm->body instanceof E\ConstFetch && strtolower((string)$arm->body->name)==='null'
+                ? [] : [new T\Expression($arm->body)];
             if ($arm->conds===null) {
                 must(!$default,$arm,'multiple defaults');
                 $default = new T\Else_($body);
@@ -301,6 +302,21 @@ trait UnitControl
     {
         $expanded = [];
         foreach ($body as $i=>$loop) {
+            // Publish the outer block's writes before exiting on a nested break.
+            if ($loop instanceof T\If_ && !$loop->elseifs && !$loop->else && $loop->stmts &&
+                ($guard=$loop->stmts[array_key_last($loop->stmts)]) instanceof T\If_ &&
+                !$guard->elseifs && !$guard->else && $guard->stmts &&
+                ($jump=$guard->stmts[array_key_last($guard->stmts)]) instanceof T\Break_ && !$jump->num) {
+                $stop=new E\Variable('@nested_break_'.count($this->lines).'_'.$i);
+                $expanded[]=new T\Expression(new E\Assign($stop,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                $outer=clone $loop;
+                $inner=clone $guard;
+                $inner->stmts[array_key_last($inner->stmts)]=new T\Expression(new E\Assign($stop,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                $outer->stmts[array_key_last($outer->stmts)]=$inner;
+                $expanded[]=$outer;
+                $expanded[]=new T\If_($stop,['stmts'=>[$jump]]);
+                continue;
+            }
             $flag = null;
             if ($loop instanceof T\TryCatch && !$loop->finally && count($loop->catches)===1) {
                 $catch = $loop->catches[0];
@@ -484,7 +500,7 @@ trait UnitControl
             // Removing integer keys loses PHP's next append index during transport.
             $lastUnset = !$expr && $index===count($path)-1;
             if ($lastUnset && $dim instanceof PhpParser\Node\Scalar) {
-                must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+                must($dim instanceof PhpParser\Node\Scalar\String_ && ($this->simpleKey($dim) || $target->getAttribute('noAppend')),$target,'unset string keys only');
             }
             if (!$dim) $slot .= '[]';
             else {
@@ -854,6 +870,16 @@ trait UnitControl
 
     private function eachArray(T\Foreach_ $loop, $owner): void
     {
+        if ($loop->byRef && !$loop->stmts && !$loop->keyVar && $loop->valueVar instanceof E\Variable &&
+            is_string($key=$loop->valueVar->name) && !isset($this->variables[$key]) &&
+            $loop->expr instanceof E\PropertyFetch && $loop->expr->name instanceof Identifier) {
+            $box=$this->invoke('(static function($o){$b=new \stdClass;foreach($o->'.$loop->expr->name.' as &$v){} $b->value=&$v;return $b;})($args[0])',
+                [$this->value($loop->expr->var)]);
+            $cell='_promoted_'.count($this->lines);
+            $this->lines[]="let $cell = $box;";
+            $this->variables[$key]=$cell;
+            return;
+        }
         must(!$loop->byRef,$loop,'reference iteration');
         if ($this->projectedIteration($loop,$owner)) return;
         if ($this->references) {
@@ -927,6 +953,21 @@ trait UnitControl
     // statements in the else arm so cleanup and the check counter still run.
     private function testStatements(array $body, bool $setup = false): array
     {
+        foreach ($body as $i=>$stmt) {
+            if ($stmt instanceof T\Unset_ && count($stmt->vars)===1 &&
+                ($target=$stmt->vars[0]) instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
+                $target->dim instanceof PhpParser\Node\Scalar\String_ && ctype_digit($target->dim->value) &&
+                !(new PhpParser\NodeFinder)->findFirst(array_slice($body,$i+1),static fn($n)=>
+                    ($n instanceof E\ArrayDimFetch && !$n->dim) || $n instanceof E\AssignRef ||
+                    called($n,['array_push']))) $target->setAttribute('noAppend',true);
+            if (!$setup && $i>0 && $stmt instanceof T\If_ && !$stmt->elseifs && !$stmt->else &&
+                count($stmt->stmts)===1 && $stmt->stmts[0] instanceof T\Return_ && !$stmt->stmts[0]->expr &&
+                $stmt->cond instanceof E\BooleanNot && called($stmt->cond->expr,['is_array'])) {
+                $body[$i]=new T\If_($stmt->cond->expr,['stmts'=>array_slice($body,$i+1)]);
+                $body=array_slice($body,0,$i+1);
+                break;
+            }
+        }
         // A short-lived alias for a scalar array entry, updated on the
         // next line and never read again, can be written through directly.
         foreach ($body as $i=>$stmt) {

@@ -8,6 +8,7 @@ trait UnitSources
 {
     private array $enumSources = [];
     private array $datasetModels = [];
+    private array $indexedTrees = [];
     private array $dataFactories = [];
     private array $valueTraits = [];
     private array $fakeSources = [];
@@ -89,6 +90,7 @@ trait UnitSources
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory)) as $path) {
             if ($path->isFile() && !$path->isLink() && $path->getExtension()==='php') $paths[] = $path->getRealPath();
         }
+        $this->indexedTrees[realpath($directory)]=$paths;
         sort($paths,SORT_STRING);
         foreach ($paths as $path) {
             $source = file_get_contents($path);

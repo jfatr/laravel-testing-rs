@@ -580,3 +580,38 @@ php migration/unit.php "$dest/private-stream.php" "$dest/private-stream"
 rustc --edition 2021 --test -D warnings "$dest/private-stream/tests.rs" -o "$dest/private-stream/run"
 TMPDIR="$dest/tmp" "$dest/private-stream/run"
 test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+
+cat > "$dest/loops.php" <<'PHP'
+<?php
+test('nested break publishes writes',function(){
+    $found=false;
+    for ($i=0;$i<5;$i++) {
+        if ($i>0) {
+            $value=$i*2;
+            if ($value===4) {
+                $found=true;
+                break;
+            }
+        }
+    }
+    expect($found)->toBeTrue()->and($i)->toBe(2);
+});
+test('increment inside a lazy condition',function(){
+    $guard=0;
+    $left=3;
+    while ($left>0 && $guard++<10) {
+        $left--;
+    }
+    expect($guard)->toBe(3);
+});
+test('last reference stays attached to an object',function(){
+    $box=(object)['letters'=>['a','b']];
+    foreach ($box->letters as &$letter) {}
+    $letter='c';
+    unset($letter);
+    expect($box->letters)->toBe(['a','c']);
+});
+PHP
+php migration/unit.php "$dest/loops.php" "$dest/loops" || { cat "$dest/loops/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/loops/tests.rs" -o "$dest/loops/run"
+UNIT_BOOTSTRAP="$dest/service.php" "$dest/loops/run"
