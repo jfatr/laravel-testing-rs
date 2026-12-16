@@ -65,7 +65,7 @@ final class UnitCompiler
         'tenancy','tap','event','response','request','view','str','dispatch_sync','trans','url','validator',
         'preg_quote','preg_split','array_fill_keys','array_search','array_merge_recursive',
         'array_intersect_assoc','array_diff_assoc','array_count_values','array_product','array_is_list',
-        'mt_rand','mt_srand','array_rand','array_pad','pathinfo','basename','dirname','realpath','is_file','is_dir','file_exists',
+        'mt_rand','mt_srand','unpack','filled','array_rand','array_pad','pathinfo','basename','dirname','realpath','is_file','is_dir','file_exists',
         'filesize','is_readable','strtr','htmlspecialchars','html_entity_decode','strip_tags','str_getcsv',
         'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
@@ -121,6 +121,21 @@ final class UnitCompiler
         if (isset($this->fixtureClasses[$name]) || isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
         must(in_array($name,[
+            'Stancl\\Tenancy\\Resolvers\\DomainTenantResolver','Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper','setasign\\Fpdi\\PdfParser\\StreamReader','FPDF','Atrinium\\Operations\\Enums\\OperationModeEnum','OpenSpout\\Common\\Entity\\Cell\\FormulaCell',
+            'Atrinium\\Operations\\Targets\\Target','Symfony\\Component\\Mailer\\Exception\\TransportException',
+            'Symfony\\Component\\ExpressionLanguage\\ExpressionFunction','Aws\\DynamoDb\\Marshaler',
+            'LaravelJsonApi\\Testing\\MakesJsonApiRequests','Stancl\\Tenancy\\Events\\TenancyInitialized',
+            'Sentry\\EventId','Webklex\\PHPIMAP\\Config',
+            'Atrinium\\Operations\\Enums\\OperationScopeEnum','Laravel\\SerializableClosure\\Exceptions\\InvalidSignatureException',
+            'Symfony\\Component\\Process\\Exception\\ProcessTimedOutException','Webklex\\PHPIMAP\\Exceptions\\ImapServerErrorException',
+            'Arcanist\\Exception\\CannotUpdateStepException','Faker\\Factory',
+            'ArgumentCountError','setasign\\Fpdi\\PdfParser\\CrossReference\\CrossReferenceException',
+            'Laravel\\Telescope\\Watchers\\QueryWatcher','Laravel\\Fortify\\Fortify',
+            'OpenSpout\\Common\\Entity\\Cell\\StringCell','League\\Flysystem\\UnableToGenerateTemporaryUrl',
+            'setasign\\Fpdi\\Fpdi','Webklex\\PHPIMAP\\Exceptions\\ConnectionFailedException',
+            'Arcanist\\Exception\\UnknownStepException','Symfony\\Component\\ExpressionLanguage\\SyntaxError',
+            'JsonSerializable','NumberToWords\\Exception\\InvalidArgumentException',
+            'OpenSpout\\Common\\Exception\\IOException',
             'PHPUnit\\Framework\\Constraint\\IsEqual','PHPUnit\\Framework\\Constraint\\IsIdentical',
             'Aws\\SecretsManager\\SecretsManagerClient','Aws\\SecretsManager\\Exception\\SecretsManagerException',
             'Symfony\\Component\\Mime\\Crypto\\DkimSigner','Laravel\\Passport\\Token','Laravel\\Telescope\\EntryType',
@@ -376,7 +391,7 @@ final class UnitCompiler
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
-            if (count($checks)===1 && preg_match('/^assert(?:[A-Z]\w*Within(?:Batch)?Limits?|Usable|[A-Z]\w*(?:May|Can|Fits)[A-Z]\w*)$/D',$method)) {
+            if (count($checks)===1 && preg_match('/^assert(?:[A-Z]\w*Within(?:Batch)?Limits?|Usable|(?:Installments)?WithinPeriod|NoForeignSchema|Open(?:ForReceipts?|OnOwnPeriods)?|MayAuthor|Eligible|IssuableFromPublicEntry|Present|Readable|InstallmentsAddUp|InstallmentHistoryKept|SlotsAvailable|[A-Z]\w*(?:May|Can|Fits)[A-Z]\w*)$/D',$method)) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
             }
@@ -632,6 +647,14 @@ final class UnitCompiler
                 foreach ($values as $key=>$value) $pairs[]=var_export($key,true).'=>'.$value;
                 return $this->invoke('\config(['.var_export($disk->key->value,true).'=>['.implode(',',$pairs).']])',[]);
             }
+        }
+        if ($x instanceof E\Assign && ($x->var instanceof E\PropertyFetch ||
+            ($x->var instanceof E\ArrayDimFetch && !$x->var->dim && $x->var->var instanceof E\PropertyFetch))) {
+            $append=$x->var instanceof E\ArrayDimFetch;
+            $target=$append ? $x->var->var : $x->var;
+            must($target->var instanceof E\Variable && $target->name instanceof Identifier,$target,'property assignment');
+            return $this->invoke('($args[0]->'.$target->name.($append?'[]':'').'=$args[1])',
+                [$this->value($target->var),$this->value($x->expr)]);
         }
         if ($x instanceof E\FuncCall && $x->getAttribute('localHealth')) return 'Bool(local_store_unavailable())';
         if ($x instanceof E\Closure && ($race=$x->getAttribute('lockRace'))) {
@@ -1215,6 +1238,11 @@ final class UnitCompiler
                 return $this->invoke('(static fn(\\mikehaertl\\pdftk\\DataFields $fields)=>$fields->__toArray())($args[0])',
                     [$this->value($x->var)]);
             }
+            if ($x instanceof E\MethodCall && preg_match('/^should[A-Z]/D',$member) &&
+                !preg_match('/^should(?:Not)?(?:Receive|HaveReceived|AllowMocking|IgnoreMissing|DeferMissing)/D',$member) &&
+                $member!=='shouldSend' && !$x->isFirstClassCallable()) {
+                return $this->call('applicationPredicate($args[0],'.var_export($member,true).')',$x,[$this->value($x->var)]);
+            }
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);
             if ($x instanceof E\MethodCall && $member==='certificateBuildAs' && count($x->args)===4 &&
@@ -1255,6 +1283,19 @@ final class UnitCompiler
             $this->name($x->name->class,true)==='\\Closure' && $x->name->name instanceof Identifier &&
             (string)$x->name->name==='bind' && !$x->args) {
             [$reader,$object,$scope] = argsOf($x->name,3);
+            if ($reader instanceof E\ArrowFunction && !$reader->params && !$reader->static &&
+                !$reader->byRef && !$reader->attrGroups && !$reader->returnType &&
+                ($method=$reader->expr) instanceof E\MethodCall && $method->var instanceof E\Variable &&
+                $method->var->name==='this' && $method->name instanceof E\Variable && count($method->args)===1 &&
+                $method->args[0] instanceof PhpParser\Node\Arg && $method->args[0]->unpack &&
+                $method->args[0]->value instanceof E\Variable && $scope instanceof E\ClassConstFetch &&
+                $scope->class instanceof Name && $scope->name instanceof Identifier && (string)$scope->name==='class' &&
+                str_starts_with($class=$this->name($scope->class),'\\App\\')) {
+                return $this->invoke('boundApplicationCall('.$class.'::class,...$args)',
+                    [$this->value($object),$this->value($method->name),$this->value($method->args[0]->value)]);
+            }
+            if ($reader instanceof E\Closure || ($reader instanceof E\ArrowFunction && $reader->expr instanceof E\MethodCall))
+                return $this->invoke('asClosure($args[0])()',[$this->boundService($reader,$object,$scope)]);
             must($reader instanceof E\ArrowFunction && !$reader->params && !$reader->static &&
                 !$reader->byRef && !$reader->attrGroups && $reader->expr instanceof E\PropertyFetch &&
                 $reader->expr->var instanceof E\Variable && $reader->expr->var->name==='this' &&

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+mkdir "$dest/support"
+cat > "$dest/support/Spy.php" <<'PHP'
+<?php
+namespace Tests\Support;
+final class Spy {
+    public static array $values=[];
+}
+PHP
+cat > "$dest/context.php" <<'PHP'
+<?php
+namespace App;
+require __DIR__.'/support/Spy.php';
+class Calculator {
+    private function add(int $n): int {return $n+1;}
+    private static function plus(int $n,int $offset): int {return $n+$offset;}
+    public function shouldContinue(int $n): bool {return $n>0;}
+    public function assertWithinPeriod(int $n): void {
+        if ($n<0) throw new \LogicException('negative');
+    }
+}
+return new \stdClass;
+PHP
+cat > "$dest/ExampleTest.php" <<'PHP'
+<?php
+use App\Calculator;
+use Tests\Support\Spy;
+function sampleEntries(?string $add=null): array {
+    static $list=[];
+    if ($add!==null) {
+        $list[]=$add;
+        return $list;
+    }
+    $output=$list;
+    $list=[];
+    return $output;
+}
+test('local history',function(){
+    sampleEntries('alpha');
+    sampleEntries('beta');
+    expect(sampleEntries())->toBe(['alpha','beta']);
+    expect(sampleEntries())->toBe([]);
+});
+test('bound service',function(){
+    $service=new Calculator;
+    $n=5;
+    $name='add';
+    $args=[$n];
+    expect(Closure::bind(fn()=>$this->add($n),$service,Calculator::class)())->toBe(6);
+    expect(Closure::bind(fn()=>$this->{$name}(...$args),$service,Calculator::class)())->toBe(6);
+    expect(Closure::bind(static fn(int $amount):int=>Calculator::plus($amount,$n),null,Calculator::class)(4))->toBe(9);
+    expect($service->shouldContinue(1))->toBeTrue();
+    expect(fn()=>$service->assertWithinPeriod(-1))->toThrow(LogicException::class);
+});
+test('context reference',function(){
+    $this->items=[];
+    $model=new class($this->items) {
+        public function __construct(public array &$items){}
+        public function take(): string {return array_shift($this->items);}
+    };
+    $this->items=['one','two'];
+    expect($model->take())->toBe('one');
+    expect($this->items)->toBe(['two']);
+    Spy::$values=$this->items;
+    expect(Spy::$values)->toBe(['two']);
+});
+PHP
+php migration/unit.php "$dest/ExampleTest.php" "$dest/out" --sources="$dest/support" || { cat "$dest/out/report.json"; exit 1; }
+rustc --test --edition=2021 -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
+UNIT_BOOTSTRAP="$dest/context.php" "$dest/out/run"

@@ -44,6 +44,7 @@ trait UnitSources
     }
 
     private array $sourceHashes = [];
+    private array $publicFixtureProperties = [];
     private array $concurrencyProbes = [];
 
     private array $applicationFunctions = [];
@@ -106,6 +107,10 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\Support\\')) {
+                        foreach ($node->getProperties() as $property) if ($property->isPublic() && $property->isStatic())
+                            foreach ($property->props as $prop) $this->publicFixtureProperties[$name][(string)$prop->name]=$hash;
+                    }
                     if ($node instanceof T\Class_ && ($node->getMethod('getKind') || $node->getMethod('getIntegrationSystem') ||
                         ($node->getMethod('kinds') && $node->getMethod('load'))))
                         $this->definitionSources[$name]=[$hash,$node,$imports];

@@ -830,3 +830,10 @@ A real lock test requires a dedicated test Redis store.
 Run `bash migration/verify-infrastructure.sh` to test registry expansion,
 a synthetic subprocess, source drift and a simulated unavailable endpoint.
 It needs neither Redis nor MinIO.
+
+Bound service expressions run in the declared application class scope.
+The generated Rust case checks the returned value. Public boolean predicates
+on application services and void domain guards do not count as assertions.
+Indexed public static fixture properties use isolated CLI processes.
+Use `bash migration/verify-application-callbacks.sh` to exercise shared
+constructor inputs, private calls and helper state.

@@ -1611,6 +1611,26 @@ function pdfToolStatus(string $tool): int
     return 1;
 }
 
+function boundApplicationCall(string $scope,object $subject,string $method,array $args): mixed
+{
+    if (!$subject instanceof $scope || !str_starts_with($scope,'App\\') ||
+        preg_match('/^(assert|expect|mock|should|__|test)/i',$method))
+        throw new \LogicException('Expected an application operation');
+    $ref=new \ReflectionMethod($scope,$method);
+    if ($ref->isStatic() || !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
+        throw new \LogicException('Expected an application instance method');
+    return \Closure::bind(fn()=>$this->{$method}(...$args),$subject,$scope)();
+}
+
+function applicationPredicate(object $service, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($service,$method);
+    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!=='bool' ||
+        !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
+        throw new \Error('Expected an application predicate');
+    return $ref->getClosure($service);
+}
+
 function applicationGuard(object $service, string $method): \Closure
 {
     $ref = new \ReflectionMethod($service,$method);
@@ -1715,12 +1735,12 @@ function applicationDependencies(string $class): array
 {
     if (!preg_match('/^App(?:\\\\[A-Za-z_][A-Za-z_0-9]*)+$/D',$class))
         throw new \RuntimeException('Expected application class');
-    return architectureFacts([[$class],[],false,null,['toUse']]);
+    return architectureFacts([[$class],[],false,null,['toUse'],false]);
 }
 
 function architectureFacts(array $filters,array ...$extra): array
 {
-    [$targets,$ignore,$classes,$parent,$methods] = $filters;
+    [$targets,$ignore,$classes,$parent,$methods,$enums] = $filters;
     $ignore=array_merge($ignore,...$extra);
     $uses = in_array('toUse',$methods,true);
     $interfaces = in_array('toImplement',$methods,true);
@@ -1744,7 +1764,7 @@ function architectureFacts(array $filters,array ...$extra): array
             if ($reflection->getName()!==$name || realpath($reflection->getFileName())!==$file->getRealPath())
                 throw new \RuntimeException("Architecture symbol does not match $name");
             $class = !$reflection->isTrait() && !$reflection->isInterface() && !$reflection->isEnum();
-            if (($classes && !$class) || ($parent && !$reflection->isSubclassOf($parent))) continue;
+            if (($enums && !$reflection->isEnum()) || ($classes && !$class) || ($parent && !$reflection->isSubclassOf($parent))) continue;
             $dependencies = [];
             if ($uses) {
                 $description = \PHPUnit\Architecture\Elements\ObjectDescription::make($file->getPathname());
@@ -1761,7 +1781,8 @@ function architectureFacts(array $filters,array ...$extra): array
                 }
             }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
-                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits];
+                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits,
+                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : []];
         }
     }
     return $rows;

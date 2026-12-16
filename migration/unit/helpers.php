@@ -934,7 +934,7 @@ trait UnitHelpers
             if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
                 $decl = $stmts[0]->vars[0];
                 $counter = $decl->var->name;
-                must(!isset($this->variables[$counter]) && ($decl->default instanceof S\Int_ ||
+                must(!isset($this->variables[$counter]) && (($decl->default instanceof E\Array_ && !$decl->default->items) || $decl->default instanceof S\Int_ ||
                     ($decl->default instanceof E\ConstFetch && in_array(strtolower((string)$decl->default->name),
                         ['null','true','false'],true))),$decl,'expected a scalar static local');
                 $this->usesHelperCells = true;

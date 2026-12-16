@@ -35,6 +35,10 @@ spl_autoload_register(function($class){
 PHP
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+arch('inheritance')->expect('App\Models')->toExtend(ArrayObject::class);
+arch('only enums')->expect('App\Enums')->enums()->toHaveMethod('cases');
+arch('reverse dependency')->expect('App\Services')->not->toBeUsedIn('App\Models');
+arch('unused')->expect('App\Services\Worker')->not->toBeUsed()->ignoring('App\Services');
 arch('dependencies')->expect('App\Models')->not->toUse('App\Services');
 test('local dependencies',function() {
     $blocked = [App\Services\Worker::class];
@@ -51,7 +55,7 @@ rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
 sed 's/public function fields()/public function changed(\\App\\Services\\Worker $worker)/' "$dest/app/Models/UserModel.php" > "$dest/change"
 mv "$dest/change" "$dest/app/Models/UserModel.php"
 if "$dest/out/run" > "$dest/negative" 2>&1; then exit 1; fi
-grep -q '3 passed; 3 failed' "$dest/negative"
+grep -q '5 passed; 5 failed' "$dest/negative"
 grep -q 'toUse' "$dest/negative"
 grep -q 'toHaveMethod' "$dest/negative"
 cat > "$dest/scan.php" <<'PHP'

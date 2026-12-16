@@ -8,12 +8,60 @@ trait UnitObjects
 {
     // Bound access to application objects. Only typed parameter writes,
     // service injection and direct method forwarding are admitted.
+    // Keep application-private access on the PHP side of the bridge.
+    // The returned value is still checked by the generated Rust case.
+    private function boundService(E $fn,E $object,E $scope): string
+    {
+        must(($fn instanceof E\ArrowFunction || $fn instanceof E\Closure) && !$fn->attrGroups &&
+            !$fn->byRef && $scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
+            $scope->name instanceof Identifier && (string)$scope->name==='class' &&
+            str_starts_with($class=$this->name($scope->class),'\\App\\'),$fn,'bound service scope');
+        $params=['$__subject'];
+        $values=[$this->value($object)];
+        $inputs=[];
+        foreach ($fn->params as $p) {
+            must(!$p->byRef && !$p->variadic && !$p->attrGroups && is_string($p->var->name),$p,'bound input');
+            $inputs[]=$p->var->name;
+        }
+        $finder=new PhpParser\NodeFinder;
+        $body=$fn instanceof E\Closure ? $fn->stmts : [$fn->expr];
+        must(!$finder->findFirst($body,static fn($node)=>$node instanceof E\Closure || $node instanceof E\ArrowFunction ||
+            $node instanceof E\New_ || $node instanceof E\FuncCall || $node instanceof E\StaticPropertyFetch ||
+            $node instanceof E\AssignRef || $node instanceof E\StaticCall && (!$node->class instanceof Name ||
+                !str_starts_with((string)$node->class,'\\') && $node->class->isSpecialClassName())),
+            $fn,'bound application expression');
+        foreach ($finder->findInstanceOf($body,E\StaticCall::class) as $call)
+            must(str_starts_with($this->name($call->class),'\\App\\'),$call,'bound application class');
+        foreach ($finder->findInstanceOf($body,E\Variable::class) as $var)
+            must(is_string($var->name) && !in_array($var->name,['__subject','GLOBALS','_SERVER','_ENV','_SESSION','_POST','_GET','_REQUEST','_COOKIE','_FILES'],true),
+                $var,'bound variable');
+        if ($fn instanceof E\Closure) {
+            $captures=[];
+            foreach ($fn->uses as $use) {
+                must(!$use->byRef,$use,'bound shared capture');
+                $captures[]=$use->var;
+            }
+        } else $captures=$finder->findInstanceOf($body,E\Variable::class);
+        foreach ($captures as $var) {
+            if ($var->name==='this' || in_array($var->name,$inputs,true)) continue;
+            $inputs[]=$var->name;
+            $params[]='$'.$var->name;
+            $values[]=$this->value($var);
+        }
+        $printed=(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($this->doubleNode($fn));
+        return $this->invoke('(static fn('.implode(',',$params).')=>\Closure::bind('.$printed.
+            ',$__subject,'.$class.'::class))(...$args)',$values);
+    }
+
     private function boundAccess(E\StaticCall $call): string
     {
         [$fn,$object,$scope] = argsOf($call,3);
         must($scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
             $scope->name instanceof Identifier && (string)$scope->name==='class' &&
             str_starts_with($class=$this->name($scope->class),'\\App\\'),$call,'application scope required');
+        if ($fn instanceof E\ArrowFunction && $fn->static && $object instanceof E\ConstFetch &&
+            (string)$object->name==='null' && $fn->expr instanceof E\StaticCall)
+            return $this->boundService($fn,$object,$scope);
         must(($fn instanceof E\ArrowFunction || ($fn instanceof E\Closure && !$fn->uses)) &&
             !$fn->attrGroups && !$fn->static && !$fn->byRef,$fn,'bound access callback');
         $params = $writes = [];
@@ -110,8 +158,18 @@ trait UnitObjects
         must($property->class instanceof Name && $property->class->isUnqualified() &&
             $property->name instanceof PhpParser\Node\VarLikeIdentifier,$property,'literal static property');
         if ($this->name($property->class)==='\\Laravel\\Telescope\\Telescope' &&
-            in_array((string)$property->name,['entriesQueue','hiddenRequestParameters'],true)) {
+            in_array((string)$property->name,['entriesQueue','hiddenRequestParameters','tagUsing'],true)) {
             return $this->name($property->class).'::$'.$property->name;
+        }
+        $owner=ltrim($this->name($property->class),'\\');
+        $field=(string)$property->name;
+        $hash=$this->publicFixtureProperties[$owner][$field] ?? null;
+        if ($hash || ($owner==='Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper' && $field==='storageToConfigMap') ||
+            ($owner==='Stancl\\Tenancy\\Resolvers\\DomainTenantResolver' && $field==='currentDomain') ||
+            (str_starts_with($owner,'App\\') && in_array($field,['storageToConfigMap','databaseNameGenerator'],true))) {
+            if ($hash) $this->sourceHashes[$owner]=$hash;
+            $this->privateTemp=true;
+            return '\\'.$owner.'::$'.$field;
         }
         $class = $this->namedDoubles[strtolower((string)$property->class)] ?? null;
         $member = $class?->getProperty((string)$property->name);
@@ -179,6 +237,16 @@ trait UnitObjects
             must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'constructor argument');
             $input = new E\ArrayDimFetch(new E\Variable('args'),new S\Int_(count($values)));
             $param = $ctor->params[$index] ?? null;
+            if ($param && $param->byRef && $param->flags && !$param->variadic && !$arg->name &&
+                $arg->value instanceof E\PropertyFetch && $arg->value->var instanceof E\Variable &&
+                $arg->value->var->name==='this' && $arg->value->name instanceof Identifier &&
+                !array_filter($new->args,static fn($a)=>$a->name!==null)) {
+                // A reference to a context property stays inside PHP.
+                $values[]=$this->value($arg->value->var);
+                $arguments[]=new PhpParser\Node\Arg(new E\PropertyFetch($input,$arg->value->name));
+                $promoted[$index]=true;
+                continue;
+            }
             if ($param && $param->byRef) {
                 must(!$arg->name && $param->flags && !$param->variadic && !$param->default &&
                     $arg->value instanceof E\Variable && is_string($key=$arg->value->name) &&
@@ -248,6 +316,20 @@ trait UnitObjects
             $node->params[3] = clone $node->params[3];
             $node->params[3]->setAttribute('streamOutput',true);
         }
+        // A method can keep an unused reference required by its interface.
+        // Parameter names referenced indirectly via compact are excluded.
+        if ($node instanceof T\ClassMethod && !$node->byRef && $node->stmts) {
+            $node=clone $node;
+            foreach ($node->params as $i=>$param) {
+                if (!$param->byRef || $param->flags || $param->variadic || !is_string($name=$param->var->name)) continue;
+                if ((new PhpParser\NodeFinder)->findFirst($node->stmts,static fn($n)=>
+                    ($n instanceof E\Variable && (!is_string($n->name) || $n->name===$name)) ||
+                    ($n instanceof S\String_ && $n->value===$name) ||
+                    called($n,['func_get_args','func_get_arg','get_defined_vars']))) continue;
+                $node->params[$i]=clone $param;
+                $node->params[$i]->setAttribute('unusedReference',true);
+            }
+        }
         // A no-op implementation can keep the interface's array reference.
         // No write can escape into a copy held by Rust.
         if ($node instanceof T\ClassMethod && $node->stmts===[] && !$node->byRef &&
@@ -259,7 +341,7 @@ trait UnitObjects
             $node->params[0] = clone $node->params[0];
             $node->params[0]->setAttribute('localArrayOutput',true);
         }
-        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput') ||
+        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('unusedReference') || $node->getAttribute('streamOutput') ||
             $node->getAttribute('localArrayOutput') || $node->getAttribute('promotedCell'),
             $node,'reference parameter in double');
         if ($node instanceof Name) {

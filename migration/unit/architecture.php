@@ -93,7 +93,7 @@ trait UnitArchitecture
         $label = $this->testTitle($title);
         foreach (array_reverse($parents) as $p) $label = "$p → ".$label;
         $targets = $ignore = $rules = $dynamic = [];
-        $classes = $not = false;
+        $classes = $enums = $not = false;
         $parent = $preset = null;
         foreach ($chain as $step) {
             must($step->name instanceof Identifier,$step,'dynamic architecture operation');
@@ -131,9 +131,23 @@ trait UnitArchitecture
                 }
                 continue;
             }
+            if ($not && $targets && !$rules && !$classes && !$enums && !$parent &&
+                in_array($method,['toBeUsed','toBeUsedIn'],true)) {
+                if ($method==='toBeUsed') argsOf($step,0);
+                $scope=$method==='toBeUsed' ? ['App'] : $this->archValues(argsOf($step,1)[0]);
+                foreach ($targets as $target) $rules[]=['toUse',$target,true];
+                $targets=$scope;
+                $not=false;
+                continue;
+            }
+            if ($method==='enums' && !$not && !$rules && !$classes && !$parent) {
+                argsOf($step,0);
+                $enums=true;
+                continue;
+            }
             $values = in_array($method,['classes','toBeClasses','toBeEnums'],true)
                 ? argsOf($step,0) : $this->archValues(argsOf($step,1)[0]);
-            if (in_array($method,['toBeClasses','toBeEnums','toHaveSuffix','toHaveMethod','toImplement','toUseTrait','toUse'],true)) {
+            if (in_array($method,['toBeClasses','toBeEnums','toHaveSuffix','toHaveMethod','toImplement','toUseTrait','toExtend','toUse'],true)) {
                 must($targets && ($method!=='toUse' || $not) && ($method!=='toHaveSuffix' || count($values)===1),
                     $step,'unsupported architecture rule');
                 foreach ($values ?: [''] as $value) $rules[] = [$method,$value,$not];
@@ -164,12 +178,12 @@ trait UnitArchitecture
         if ($preset || $targets===['App']) {
             $specs = $preset ? $this->presetRules($preset,$ignore,$expr) :
                 array_map(static fn($rule)=>[$targets,$ignore,$classes,$rule[0],[$rule[1]],$rule[2]],$rules);
-            must(!$parent,$expr,'application scope parent');
+            must(!$parent && !$enums && !$dynamic,$expr,'application scope filter');
             $facts = $this->invoke('presetFacts('.var_export($specs,true).')',[]);
             $this->lines[] = 'check_preset(&'.$facts.')?;';
             $rules = $specs;
         } else {
-            $flags = [$targets,$ignore,$classes,$parent,array_column($rules,0)];
+            $flags = [$targets,$ignore,$classes,$parent,array_column($rules,0),$enums];
             $extra=[];
             foreach ($dynamic as $stmt) {
                 $this->statement($stmt);
