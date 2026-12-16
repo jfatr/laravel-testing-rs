@@ -208,6 +208,16 @@ final class FixtureBuffer
     }
 }
 
+function applicationUrl(string $class,string $name): string
+{
+    if (!str_starts_with($class,'App\\') || !str_ends_with($name,'_URL'))
+        throw new \LogicException('Expected application URL constant');
+    $constant = new \ReflectionClassConstant($class,$name);
+    if (!$constant->isPublic() || !is_string($url=$constant->getValue()))
+        throw new \LogicException('Expected public URL');
+    return $url;
+}
+
 function invokeEnumMethod(string $class,string $name): mixed
 {
     if (!str_starts_with($class,'App\\') || !enum_exists($class))

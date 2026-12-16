@@ -71,6 +71,15 @@ test('trait method with local array reference',function(){
     expect(wrapped($original))->toBe([1,5])->and($original)->toBe([1]);
 });
 test('anonymous class identity',function () {
+    $count = 0;
+    $counter = new class($count) {
+        public function __construct(public int &$count) {}
+        public function bump(): void { $this->count++; }
+    };
+    $counter->bump();
+    expect($count)->toBe(1);
+    $count = 4;
+    expect($counter->count)->toBe(4);
     $one = makeItem(4);
     $two = makeItem(8);
     expect($one->sameType($two))->toBeTrue();

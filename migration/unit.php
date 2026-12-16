@@ -495,6 +495,25 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if (called($x,['tap']) && count($x->args)===2 &&
+            ($fn=$x->args[1]->value ?? null) instanceof E\Closure && count($fn->params)===1 &&
+            $fn->params[0]->byRef && !$fn->params[0]->type && !$fn->params[0]->variadic &&
+            !$fn->params[0]->attrGroups && !$fn->params[0]->default && !$fn->uses &&
+            !$fn->returnType && !$fn->attrGroups && !$fn->byRef && count($fn->stmts)===1 &&
+            $fn->stmts[0] instanceof T\Unset_ && count($fn->stmts[0]->vars)===1) {
+            [$input] = argsOf($x,2);
+            $offset = $fn->stmts[0]->vars[0];
+            $path = '';
+            while ($offset instanceof E\ArrayDimFetch && ($offset->dim instanceof S\String_ ||
+                $offset->dim instanceof S\Int_)) {
+                $path = '['.var_export($offset->dim->value,true).']'.$path;
+                $offset = $offset->var;
+            }
+            must($path!=='' && $offset instanceof E\Variable &&
+                $offset->name===$fn->params[0]->var->name,$fn,'tap input path');
+            return $this->invoke('(static function(array $v) { unset($v'.$path.'); return $v; })($args[0])',
+                [$this->value($input)]);
+        }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable && is_string($x->var->name)) {
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
@@ -556,6 +575,12 @@ final class UnitCompiler
             must($command instanceof E\Array_ && $command->items,$x,'literal fixture command');
             foreach ($command->items as $item) must($item && !$item->unpack && !$item->key && $item->value instanceof S\String_,$x,'literal argument');
             return $this->invoke('FixtureEnvironment::process($args[0])',[$this->value($command)]);
+        }
+        if (called($x,['debug_backtrace'])) {
+            [$flags] = argsOf($x,1);
+            must($flags instanceof E\ConstFetch && (string)$flags->name==='DEBUG_BACKTRACE_IGNORE_ARGS' &&
+                !isset($this->constants['DEBUG_BACKTRACE_IGNORE_ARGS']),$x,'argument-free trace required');
+            return $this->invoke('array_map(static fn($frame)=>array_diff_key($frame,["args"=>true,"object"=>true]),debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))',[]);
         }
         if (called($x,['getenv'])) {
             [$key] = argsOf($x,1);
@@ -1560,6 +1585,10 @@ final class UnitCompiler
                 $x->name instanceof E\Variable && !$x->args) {
                 return $this->invoke('invokeEnumMethod($args[0],$args[1])',
                     [$this->value($x->class),$this->value($x->name)]);
+            }
+            if ($x instanceof E\ClassConstFetch && $x->class instanceof E\Variable &&
+                $x->name instanceof Identifier && str_ends_with((string)$x->name,'_URL')) {
+                return $this->invoke('applicationUrl($args[0],'.var_export((string)$x->name,true).')',[$this->value($x->class)]);
             }
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {

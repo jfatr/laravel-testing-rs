@@ -8,6 +8,7 @@ cat > "$dest/context.php" <<'PHP'
 <?php
 namespace App;
 final class Batch {
+    public const SERVICE_URL = 'https://example.test/';
     public static function apply(array $items, callable $check): void {
         foreach ($items as $item) $check($item);
     }
@@ -24,7 +25,14 @@ test('branches',function () {
     }
 });
 test('callback',function () {
-    Batch::apply([5,6],function (int $n): void { expect($n)->toBeLessThan(7); });
+    $client = Batch::class;
+    expect($client::SERVICE_URL)->toBe('https://example.test/');
+    Batch::apply([5,6],function (int $n): void {
+        $frames = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+        expect(array_column($frames,'class'))->toContain(Batch::class);
+        expect(array_column($frames,'args'))->toBe([]);
+        expect($n)->toBeLessThan(7);
+    });
 });
 PHP
 compile_suite() {
@@ -32,9 +40,9 @@ compile_suite() {
     rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
 }
 compile_suite case
-"$dest/case/run" --nocapture > "$dest/log" 2>&1
+"$dest/case/run" --nocapture > "$dest/log" 2>&1 || { head -c680 "$dest/log"; exit 1; }
 grep -q 'case_0: 4 checks' "$dest/log"
-grep -q 'case_1: 3 checks' "$dest/log"
+grep -q 'case_1: 8 checks' "$dest/log"
 sed -e 's/\[1,2,3\]/[]/' -e 's/\[5,6\]/[5,7]/' "$dest/case.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/bad.log" 2>&1; then exit 1; fi

@@ -166,6 +166,10 @@ trait UnitReferences
 
     private function assignLocal(string $name, string $value): void
     {
+        if (str_starts_with($this->variables[$name] ?? '','_promoted_')) {
+            $this->invoke('$args[0]->value = $args[1]',[$this->variables[$name].'.clone()',$value]);
+            return;
+        }
         if (isset($this->references[$name])) {
             $slot = $this->references[$name];
             $this->lines[] = "$slot.replace($value);";
@@ -177,6 +181,7 @@ trait UnitReferences
     private function localValue(string $name): string
     {
         $local = $this->variables[$name];
+        if (str_starts_with($local,'_promoted_')) return $this->invoke('$args[0]->value',[$local.'.clone()']);
         if (($this->references[$name] ?? null) !== $local) return $local.'.clone()';
         // End the borrow before the next PHP call can re-enter a callback.
         $temp = '_snapshot_'.count($this->lines);

@@ -173,16 +173,46 @@ trait UnitObjects
         global $pp;
         $arguments = [];
         $values = [];
-        foreach ($new->args as $arg) {
+        $ctor = $new->class->getMethod('__construct');
+        $promoted = [];
+        foreach ($new->args as $index=>$arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'constructor argument');
-            $arguments[] = new PhpParser\Node\Arg(
-                new E\ArrayDimFetch(new E\Variable('args'),new S\Int_(count($values))),name:$arg->name
-            );
-            $values[] = $this->value($arg->value);
+            $input = new E\ArrayDimFetch(new E\Variable('args'),new S\Int_(count($values)));
+            $param = $ctor->params[$index] ?? null;
+            if ($param && $param->byRef) {
+                must(!$arg->name && $param->flags && !$param->variadic && !$param->default &&
+                    $arg->value instanceof E\Variable && is_string($key=$arg->value->name) &&
+                    isset($this->variables[$key]) && !isset($this->references[$key]) &&
+                    !array_filter($new->args,static fn($a)=>$a->name!==null),$arg,'promoted constructor input');
+                // Retain a PHP object handle so an application callback can
+                // mutate the promoted property after the constructor returns.
+                $cell = $this->variables[$key];
+                if (!str_starts_with($cell,'_promoted_')) {
+                    $boxed = $this->invoke('(object)["value"=>$args[0]]',[$this->value($arg->value)]);
+                    $cell = '_promoted_'.count($this->lines);
+                    $this->lines[] = "let $cell = $boxed;";
+                    $this->variables[$key] = $cell;
+                }
+                $input = new E\PropertyFetch($input,'value');
+                $values[] = $cell.'.clone()';
+                $promoted[$index] = true;
+            } else $values[] = $this->value($arg->value);
+            $arguments[] = new PhpParser\Node\Arg($input,name:$arg->name);
         }
         // Identical class bodies at distinct source sites have different PHP identities.
         $site = $this->objectSites[$new] ??= count($this->objectSites);
         $source = $new->class;
+        if ($promoted) {
+            $source = clone $source;
+            foreach ($source->stmts as $index=>$member) if ($member===$ctor) {
+                $copy = clone $member;
+                foreach ($promoted as $position=>$_) {
+                    $copy->params[$position] = clone $member->params[$position];
+                    $copy->params[$position]->setAttribute('promotedCell',true);
+                }
+                $source->stmts[$index] = $copy;
+            }
+        }
         // A wrapper around an application trait may invoke its own domain
         // guards. These calls do not count as assertions in the Rust test.
         $uses = $source->getTraitUses();
@@ -230,7 +260,7 @@ trait UnitObjects
             $node->params[0]->setAttribute('localArrayOutput',true);
         }
         if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput') ||
-            $node->getAttribute('localArrayOutput'),
+            $node->getAttribute('localArrayOutput') || $node->getAttribute('promotedCell'),
             $node,'reference parameter in double');
         if ($node instanceof Name) {
             if ($node->isSpecialClassName()) return clone $node;

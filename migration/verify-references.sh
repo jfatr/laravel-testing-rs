@@ -54,6 +54,10 @@ test('captures survive calls and keep snapshots separate',function () {
     };
     $visit(3);
     expect($seen)->toBe([3,2,1,0]);
+    $rows = [['name'=>'sample','id'=>1]];
+    $clean = tap($rows,function(&$items){ unset($items[0]['name']); });
+    expect($clean)->toBe([['id'=>1]]);
+    expect($rows[0]['name'])->toBe('sample');
     expect(true xor false)->toBeTrue();
     expect(1 xor 'yes')->toBeFalse();
     $n = 3;
