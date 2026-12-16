@@ -99,6 +99,11 @@ test('ephemeral certificate',function(){
     $named = openssl_csr_sign($request,null,$key,days: 1);
     expect($named)->not->toBeFalse();
     openssl_x509_export($cert,$pem);
+    expect(openssl_x509_parse($pem)['subject']['CN'])->toBe('example.invalid');
+    $public = openssl_pkey_get_details($key)['key'];
+    openssl_sign('fixture',$signature,$key,OPENSSL_ALGO_SHA256);
+    expect(openssl_verify('fixture',$signature,$public,OPENSSL_ALGO_SHA256))->toBe(1);
+    expect(openssl_verify('other',$signature,$public,OPENSSL_ALGO_SHA256))->toBe(0);
     expect(strlen($pem))->toBeGreaterThan(0);
     openssl_pkey_export($key,$data);
     expect(strlen($data))->toBeGreaterThan(0);

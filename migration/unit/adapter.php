@@ -20,6 +20,8 @@ final class FixtureCertificates
 {
     private static ?\WeakMap $owned = null;
     private static array $exports = [];
+    private static array $publicKeys = [];
+    private static array $certificates = [];
 
     private static function options(array $options): array
     {
@@ -60,13 +62,29 @@ final class FixtureCertificates
                 $value = openssl_pkey_get_private($args[0]);
                 break;
             case 'openssl_pkey_get_details':
-                return openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
+                $details = openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
+                if ($details) self::$publicKeys[hash('sha256',$details['key'])] = true;
+                return $details;
+            case 'openssl_sign':
+                if ($args[2]!==OPENSSL_ALGO_SHA256) throw new \Error('Expected SHA256 fixture');
+                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
+                $ok = openssl_sign($args[0],$output,$key,OPENSSL_ALGO_SHA256);
+                return [$ok,$output];
+            case 'openssl_verify':
+                if ($args[3]!==OPENSSL_ALGO_SHA256 || !is_string($args[2]) ||
+                    !isset(self::$publicKeys[hash('sha256',$args[2])])) throw new \Error('Expected a case-local public key');
+                return openssl_verify($args[0],$args[1],$args[2],OPENSSL_ALGO_SHA256);
+            case 'openssl_x509_parse':
+                if (!is_string($args[0]) || !isset(self::$certificates[hash('sha256',$args[0])]))
+                    throw new \Error('Expected a case-local certificate');
+                return openssl_x509_parse($args[0],$args[1] ?? true);
             case 'openssl_pkey_export':
                 $ok = openssl_pkey_export(self::owned($args[0],\OpenSSLAsymmetricKey::class),$output,$args[1] ?? null);
                 if ($ok && !isset($args[1])) self::$exports[hash('sha256',$output)] = true;
                 return [$ok,$output];
             case 'openssl_x509_export':
                 $ok = openssl_x509_export(self::owned($args[0],\OpenSSLCertificate::class),$output,$args[1] ?? true);
+                if ($ok) self::$certificates[hash('sha256',$output)] = true;
                 return [$ok,$output];
             case 'openssl_pkcs12_export':
                 $cert = self::owned($args[0],\OpenSSLCertificate::class);
@@ -83,7 +101,7 @@ final class FixtureCertificates
     public static function clear(): void
     {
         self::$owned = null;
-        self::$exports = [];
+        self::$exports = self::$certificates = self::$publicKeys = [];
     }
 }
 

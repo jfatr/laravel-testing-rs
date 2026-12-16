@@ -985,7 +985,7 @@ final class UnitCompiler
             return $this->invoke('\\libxml_set_external_entity_loader(null)',[]);
         }
         if (called($x,['openssl_pkey_new','openssl_pkey_get_private','openssl_pkey_get_details','openssl_csr_new','openssl_csr_sign',
-            'openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export'])) {
+            'openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export','openssl_sign','openssl_verify','openssl_x509_parse'])) {
             return $this->fixtureCertificate($x);
         }
         if (called($x,['ob_start','ob_get_clean'])) {
@@ -1560,10 +1560,11 @@ final class UnitCompiler
             'openssl_pkey_get_details','openssl_pkey_get_private'=>[1,1],
             'openssl_csr_new','openssl_pkey_export','openssl_x509_export'=>[2,3],
             'openssl_csr_sign'=>[4,6],
-            'openssl_pkcs12_export'=>[4,4],
+            'openssl_x509_parse'=>[1,2],
+            'openssl_verify','openssl_sign','openssl_pkcs12_export'=>[4,4],
         };
         must(count($call->args)>=$min && count($call->args)<=$max,$call,'certificate fixture signature');
-        $output = in_array($op,['openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export'],true);
+        $output = in_array($op,['openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export','openssl_sign'],true);
         if ($op==='openssl_csr_sign' && count($call->args)===4 && ($call->args[3]->name ?? null) instanceof Identifier &&
             (string)$call->args[3]->name==='days') {
             $call = clone $call;
