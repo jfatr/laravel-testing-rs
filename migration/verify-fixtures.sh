@@ -109,6 +109,26 @@ test('ephemeral certificate',function(){
     expect(strlen($data))->toBeGreaterThan(0);
     openssl_pkcs12_export($cert,$bundle,$key,'fixture');
     expect(strlen($bundle))->toBeGreaterThan(0);
+    expect(openssl_pkcs12_read($bundle,$parts,'fixture'))->toBeTrue();
+    expect(openssl_pkcs12_export($parts['cert'],$copy,$parts['pkey'],'1234'))->toBeTrue();
+    expect(openssl_pkcs12_read($copy,$again,'1234'))->toBeTrue();
+    expect($again['cert'])->toBe($parts['cert']);
+    $pair = sodium_crypto_sign_keypair();
+    expect(strlen(sodium_crypto_sign_publickey($pair)))->toBe(32);
+    $signed = sodium_crypto_sign_detached('sample',sodium_crypto_sign_secretkey($pair));
+    expect(strlen($signed))->toBe(64);
+});
+final class BrokenTestStream {
+    public $context;
+    public function stream_open(string $path,string $mode,int $options,?string &$opened): bool { return true; }
+    public function stream_read(int $count): string { throw new RuntimeException('sample read failure'); }
+    public function stream_eof(): bool { return false; }
+}
+test('local read failure',function(){
+    stream_wrapper_register('brokenfixture',BrokenTestStream::class);
+    $stream=fopen('brokenfixture://sample','rb');
+    expect(fn()=>fread($stream,1))->toThrow(RuntimeException::class,'sample read failure');
+    stream_wrapper_unregister('brokenfixture');
 });
 PHP
 compile_fixture fixtures
@@ -120,10 +140,52 @@ test('unregistered object',function(){
     openssl_pkey_export($external,$data);
     expect(true)->toBeTrue();
 });
+test('unregistered pair',function(){
+    expect(sodium_crypto_sign_publickey('outside'))->toBeString();
+});
+test('unregistered certificate bundle',function(){
+    expect(openssl_pkcs12_read('outside',$parts,'fixture'))->toBeFalse();
+});
+test('unregistered protocol',function(){
+    expect(fopen('outsidefixture://sample','rb'))->toBeFalse();
+});
 PHP
 compile_fixture reject
 if "$dest/reject/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q 'Expected a certificate fixture from this case' "$dest/errors"
+
+grep -q 'Expected a local signing pair' "$dest/errors"
+grep -q 'Expected a local test bundle' "$dest/errors"
+grep -q 'Not a fixture protocol' "$dest/errors"
+
+cat > "$dest/jobs.php" <<'PHP'
+<?php
+namespace Illuminate\Contracts\Queue { interface ShouldQueue {} }
+namespace App\Jobs {
+    final class Sample implements \Illuminate\Contracts\Queue\ShouldQueue {
+        private string $currentAt='2020-01-02';
+        private ?string $priorAt;
+        public function prior(): ?string { return $this->priorAt; }
+    }
+}
+PHP
+cat > "$dest/specs/job.php" <<'PHP'
+<?php
+use App\Jobs\Sample;
+test('legacy field',function(){
+    $wire=serialize(new Sample());
+    $previous=preg_replace_callback('/s:(\d+):"\x00([^\x00]+)\x00currentAt";s:10:"2020-01-02";/',
+        fn(array $m): string=>'s:'.(strlen($m[2])+9).":\"\x00{$m[2]}\x00priorAt\";s:10:\"2020-01-03\";",$wire);
+    $job=unserialize($previous);
+    expect($job->prior())->toBe('2020-01-03');
+});
+PHP
+compile_fixture job
+UNIT_BOOTSTRAP="$dest/jobs.php" "$dest/job/run"
+sed 's/2020-01-03/invalid!!!/g' "$dest/specs/job.php" > "$dest/specs/invalid.php"
+compile_fixture invalid
+if UNIT_BOOTSTRAP="$dest/jobs.php" "$dest/invalid/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q 'Expected a local queued job' "$dest/errors"
 
 cat > "$dest/helpers/checks.php" <<'PHP'
 <?php

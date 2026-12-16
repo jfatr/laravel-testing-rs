@@ -33,7 +33,7 @@ final class UnitCompiler
         'T_DOUBLE_ARROW','T_DOUBLE_COLON','T_ELSEIF','T_FINAL','T_FN','T_FUNCTION','T_IF','T_LNUMBER',
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
-        'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256',
+        'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1',
         'PHP_BINARY','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
@@ -140,7 +140,7 @@ final class UnitCompiler
             'DirectoryTree\\ImapEngine\\MessageParser','ZBateson\\MailMimeParser\\MailMimeParser',
             'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
             'Intervention\\Image\\Drivers\\Gd\\Driver','Aws\\Exception\\AwsException','Symfony\\Component\\Yaml\\Yaml',
-            'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
+            'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','Error','TypeError','ValueError',
             'ExpoSDK\\Expo','GuzzleHttp\\Middleware','GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
             'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
             'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
@@ -727,12 +727,19 @@ final class UnitCompiler
             return $this->checkedType($fn->returnType,$raw);
         }
         if (called($x,['throw_unless','function_exists'])) return $this->call('\\'.$x->name,$x);
+        if (called($x,['serialize']) && count($x->args)===1 && ($new=$x->args[0]->value ?? null) instanceof E\New_ &&
+            $new->class instanceof Name && str_starts_with($this->name($new->class,true),'\\App\\Jobs\\')) {
+            argsOf($x,1);
+            return $this->invoke('FixtureJobs::remember($args[0])',[$this->value($new)]);
+        }
         if (called($x,['unserialize'])) {
             [$payload] = argsOf($x,1);
             if (called($payload,['serialize'])) {
                 [$object] = argsOf($payload,1);
                 return $this->invoke('unserialize(serialize($args[0]))',[$this->value($object)]);
             }
+            if ($payload instanceof E\Variable && $payload->getAttribute('jobRevision'))
+                return $this->invoke('FixtureJobs::revision($args[0])',[$this->value($payload)]);
             must($payload instanceof E\ArrayDimFetch && $payload->var instanceof E\PropertyFetch &&
                 (string)$payload->var->name==='chained',$x,'expected serialized queued job');
             return $this->invoke('unserialize($args[0],["allowed_classes"=>array_values(array_filter(get_declared_classes(),static fn($class)=>is_subclass_of($class,\\Illuminate\\Contracts\\Queue\\ShouldQueue::class)))])',[$this->value($payload)]);
@@ -1145,6 +1152,14 @@ final class UnitCompiler
             }
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);
+            if ($x instanceof E\MethodCall && $member==='certificateBuildAs' && count($x->args)===4 &&
+                ($x->args[3]->value ?? null) instanceof S\String_ && $x->args[3]->value->value==='PKCS12') {
+                return $this->invoke('FixtureCertificates::build(...$args)',[$object,...array_map($this->value(...),argsOf($x,4))]);
+            }
+            if ($x instanceof E\MethodCall && $member==='retrieve' && count($x->args)===1 &&
+                ($x->args[0]->value ?? null) instanceof S\String_ && str_starts_with($x->args[0]->value->value,'arn:aws:secretsmanager:')) {
+                return $this->invoke('FixtureCertificates::fromFake(...$args)',[$object,$this->value(argsOf($x,1)[0])]);
+            }
             if ($x instanceof E\MethodCall && $x->var->getAttribute('fakeReceiver')) {
                 must(!$x->isFirstClassCallable(),$x,'fake callable');
                 return $this->call('fakeMethod($args[0],'.var_export($member,true).')',$x,[$object]);
@@ -1219,7 +1234,8 @@ final class UnitCompiler
             must($loader instanceof E\ConstFetch && strtolower((string)$loader->name)==='null',$x,'expected loader reset');
             return $this->invoke('\\libxml_set_external_entity_loader(null)',[]);
         }
-        if (called($x,['openssl_pkey_new','openssl_pkey_get_private','openssl_pkey_get_details','openssl_csr_new','openssl_csr_sign',
+        if (called($x,['sodium_crypto_sign_keypair','sodium_crypto_sign_publickey','sodium_crypto_sign_secretkey',
+            'sodium_crypto_sign_detached','openssl_pkcs12_read','openssl_pkey_new','openssl_pkey_get_private','openssl_pkey_get_details','openssl_csr_new','openssl_csr_sign',
             'openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export','openssl_sign','openssl_verify','openssl_x509_parse'])) {
             return $this->fixtureCertificate($x);
         }
@@ -1264,9 +1280,26 @@ final class UnitCompiler
             must($this->hasTemporaryFile && !$args[1] instanceof S\String_,$x,'image outside temporary fixture');
             return $this->invoke('TemporaryFiles::image(\\'.$x->name.'(...),...$args)',$values);
         }
+        if (called($x,['stream_wrapper_register','stream_wrapper_unregister'])) {
+            $register=called($x,['stream_wrapper_register']);
+            $args=argsOf($x,$register?2:1);
+            must($args[0] instanceof S\String_ && preg_match('/^[a-z][a-z0-9]{2,40}$/D',$args[0]->value),
+                $x,'fixture protocol');
+            if (!$register) return $this->invoke('FixtureStreams::remove($args[0])',[$this->value($args[0])]);
+            $class=$args[1];
+            must($class instanceof E\ClassConstFetch && $class->class instanceof Name && $class->class->isUnqualified() &&
+                $class->name instanceof Identifier && (string)$class->name==='class' &&
+                ($double=$this->namedDoubles[strtolower((string)$class->class)] ?? null) &&
+                $double->isFinal() && !$double->extends && $double->getMethod('stream_open') &&
+                $double->getMethod('stream_read'),$x,'local stream double');
+            return $this->invoke('FixtureStreams::install($args[0],$args[1])',array_map($this->value(...),$args));
+        }
         if (called($x,['fopen'])) {
             [$path,$mode] = argsOf($x,2);
             $values = [$this->value($path),$this->value($mode)];
+            if ($path instanceof S\String_ && preg_match('~^[a-z][a-z0-9]{2,40}://[a-zA-Z0-9_-]+$~D',$path->value) &&
+                !str_starts_with($path->value,'php://') && $mode instanceof S\String_ && $mode->value==='rb')
+                return $this->invoke('FixtureStreams::readFixture($args[0])',[$values[0]]);
             $memory = $path instanceof S\String_ && in_array($path->value,['php://memory','php://temp'],true);
             must(($memory || ($this->hasTemporaryFile && !$path instanceof S\String_)) &&
                 $mode instanceof S\String_ && preg_match('/^[rwa](?:b?\+?|\+b)$/D',$mode->value),
@@ -1842,6 +1875,10 @@ final class UnitCompiler
     {
         $op = (string)$call->name;
         [$min,$max] = match ($op) {
+            'sodium_crypto_sign_keypair'=>[0,0],
+            'sodium_crypto_sign_publickey','sodium_crypto_sign_secretkey'=>[1,1],
+            'sodium_crypto_sign_detached'=>[2,2],
+            'openssl_pkcs12_read'=>[3,3],
             'openssl_pkey_new'=>[0,1],
             'openssl_pkey_get_details','openssl_pkey_get_private'=>[1,1],
             'openssl_csr_new','openssl_pkey_export','openssl_x509_export'=>[2,3],
@@ -1850,7 +1887,7 @@ final class UnitCompiler
             'openssl_verify','openssl_sign','openssl_pkcs12_export'=>[4,4],
         };
         must(count($call->args)>=$min && count($call->args)<=$max,$call,'certificate fixture signature');
-        $output = in_array($op,['openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export','openssl_sign'],true);
+        $output = in_array($op,['openssl_pkcs12_read','openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export','openssl_sign'],true);
         if ($op==='openssl_csr_sign' && count($call->args)===4 && ($call->args[3]->name ?? null) instanceof Identifier &&
             (string)$call->args[3]->name==='days') {
             $call = clone $call;
@@ -3593,6 +3630,20 @@ final class UnitCompiler
             $this->lines[] = 'if ('.$test.').truthy() {';
             $this->skipCase($skip[1]);
             $this->lines[] = '}';
+        }
+        $jobs=$revisions=[];
+        foreach ($body->stmts as $line) {
+            if (!$line instanceof T\Expression || !($assign=$line->expr) instanceof E\Assign ||
+                !$assign->var instanceof E\Variable || !is_string($variable=$assign->var->name)) continue;
+            $value=$assign->expr;
+            unset($jobs[$variable],$revisions[$variable]);
+            if (called($value,['serialize']) && ($new=$value->args[0]->value ?? null) instanceof E\New_ &&
+                $new->class instanceof Name && str_starts_with($this->name($new->class,true),'\\App\\Jobs\\'))
+                $jobs[$variable]=true;
+            if (called($value,['preg_replace_callback']) && ($source=$value->args[2]->value ?? null) instanceof E\Variable &&
+                is_string($source->name) && isset($jobs[$source->name])) $revisions[$variable]=true;
+            if (called($value,['unserialize']) && ($payload=$value->args[0]->value ?? null) instanceof E\Variable &&
+                is_string($payload->name) && isset($revisions[$payload->name])) $payload->setAttribute('jobRevision',true);
         }
         $setupChecks = $this->checks;
         $this->lines[] = 'let _setup_checks = _checks.get();';

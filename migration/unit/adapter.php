@@ -23,6 +23,31 @@ final class FixtureCertificates
     private static array $publicKeys = [];
     private static array $certificates = [];
 
+    private static array $pairs = [];
+    private static array $signers = [];
+    private static array $bundles = [];
+
+    public static function build(object $service,mixed $cert,mixed $key,string $password,string $format): mixed
+    {
+        $bundle=$service->certificateBuildAs($cert,$key,$password,$format);
+        if (is_string($bundle) && is_string($cert) && is_string($key) &&
+            isset(self::$certificates[hash('sha256',$cert)],self::$exports[hash('sha256',$key)]))
+            self::$bundles[hash('sha256',$bundle)]=true;
+        return $bundle;
+    }
+
+    public static function fromFake(object $store,string $identifier): array
+    {
+        $class=$store::class;
+        if (!str_starts_with($class,'Tests\\Support\\Fakes\\') || !str_ends_with($class,'\\FakeSecretStore'))
+            throw new \Error('Expected the local test store');
+        $fixture=$store->retrieve($identifier);
+        if (isset($fixture['certificate']) && ($fixture['format'] ?? null)==='PKCS12' &&
+            ($bytes=base64_decode($fixture['certificate'],true))!==false)
+            self::$bundles[hash('sha256',$bytes)]=true;
+        return $fixture;
+    }
+
     private static function options(array $options): array
     {
         if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg']))
@@ -42,6 +67,28 @@ final class FixtureCertificates
         self::$owned ??= new \WeakMap;
         $output = null;
         switch ($operation) {
+            case 'sodium_crypto_sign_keypair':
+                $pair=sodium_crypto_sign_keypair();
+                self::$pairs[hash('sha256',$pair)]=true;
+                return $pair;
+            case 'sodium_crypto_sign_publickey':
+            case 'sodium_crypto_sign_secretkey':
+                if (!isset(self::$pairs[hash('sha256',$args[0])])) throw new \Error('Expected a local signing pair');
+                if ($operation==='sodium_crypto_sign_publickey') return sodium_crypto_sign_publickey($args[0]);
+                $key=sodium_crypto_sign_secretkey($args[0]);
+                self::$signers[hash('sha256',$key)]=true;
+                return $key;
+            case 'sodium_crypto_sign_detached':
+                if (!isset(self::$signers[hash('sha256',$args[1])])) throw new \Error('Expected a local signing fixture');
+                return sodium_crypto_sign_detached($args[0],$args[1]);
+            case 'openssl_pkcs12_read':
+                if (!isset(self::$bundles[hash('sha256',$args[0])])) throw new \Error('Expected a local test bundle');
+                $ok=openssl_pkcs12_read($args[0],$output,$args[1]);
+                if ($ok) {
+                    self::$certificates[hash('sha256',$output['cert'])]=true;
+                    self::$exports[hash('sha256',$output['pkey'])]=true;
+                }
+                return [$ok,$output];
             case 'openssl_pkey_new':
                 $value = openssl_pkey_new(self::options($args[0] ?? []));
                 break;
@@ -66,9 +113,12 @@ final class FixtureCertificates
                 if ($details) self::$publicKeys[hash('sha256',$details['key'])] = true;
                 return $details;
             case 'openssl_sign':
-                if ($args[2]!==OPENSSL_ALGO_SHA256) throw new \Error('Expected SHA256 fixture');
-                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
-                $ok = openssl_sign($args[0],$output,$key,OPENSSL_ALGO_SHA256);
+                if (!in_array($args[2],[OPENSSL_ALGO_SHA256,OPENSSL_ALGO_SHA1],true))
+                    throw new \Error('Unsupported test digest');
+                $key=$args[1];
+                if (!is_string($key) || !isset(self::$exports[hash('sha256',$key)]))
+                    $key=self::owned($key,\OpenSSLAsymmetricKey::class);
+                $ok=openssl_sign($args[0],$output,$key,$args[2]);
                 return [$ok,$output];
             case 'openssl_verify':
                 if ($args[3]!==OPENSSL_ALGO_SHA256 || !is_string($args[2]) ||
@@ -87,9 +137,13 @@ final class FixtureCertificates
                 if ($ok) self::$certificates[hash('sha256',$output)] = true;
                 return [$ok,$output];
             case 'openssl_pkcs12_export':
-                $cert = self::owned($args[0],\OpenSSLCertificate::class);
-                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
-                $ok = openssl_pkcs12_export($cert,$output,$key,$args[2]);
+                [$cert,$key,$password]=$args;
+                if (!is_string($cert) || !isset(self::$certificates[hash('sha256',$cert)]))
+                    $cert=self::owned($cert,\OpenSSLCertificate::class);
+                if (!is_string($key) || !isset(self::$exports[hash('sha256',$key)]))
+                    $key=self::owned($key,\OpenSSLAsymmetricKey::class);
+                $ok=openssl_pkcs12_export($cert,$output,$key,$password);
+                if ($ok) self::$bundles[hash('sha256',$output)]=true;
                 return [$ok,$output];
             default:
                 throw new \Error('Unknown certificate fixture operation');
@@ -101,6 +155,7 @@ final class FixtureCertificates
     public static function clear(): void
     {
         self::$owned = null;
+        self::$pairs = self::$signers = self::$bundles = [];
         self::$exports = self::$certificates = self::$publicKeys = [];
     }
 }
@@ -192,6 +247,31 @@ final class FixtureStreams
 {
     private static array $streams = [];
 
+    private static array $protocols = [];
+
+    public static function install(string $protocol,string $class): bool
+    {
+        if (in_array($protocol,stream_get_wrappers(),true) || !class_exists($class,false))
+            throw new \Error('Expected an unused fixture protocol and local class');
+        if (!stream_wrapper_register($protocol,$class)) return false;
+        self::$protocols[$protocol]=true;
+        return true;
+    }
+
+    public static function remove(string $protocol): bool
+    {
+        if (!isset(self::$protocols[$protocol])) throw new \Error('Not a fixture protocol');
+        if (!stream_wrapper_unregister($protocol)) return false;
+        unset(self::$protocols[$protocol]);
+        return true;
+    }
+
+    public static function readFixture(string $path)
+    {
+        if (!isset(self::$protocols[explode('://',$path,2)[0]])) throw new \Error('Not a fixture protocol');
+        return self::register(fopen($path,'rb'));
+    }
+
     public static function child(string $code,bool $output): array
     {
         [$child,$pipes] = FixtureChild::start($code,$output);
@@ -233,6 +313,7 @@ final class FixtureStreams
     {
         foreach (self::$streams as $stream) if (is_resource($stream)) fclose($stream);
         self::$streams = [];
+        foreach (array_keys(self::$protocols) as $protocol) self::remove($protocol);
     }
 }
 
@@ -244,6 +325,34 @@ function eachCollection(\Illuminate\Support\Enumerable $items, \Closure $callbac
 function filesystemAdapter(\Illuminate\Filesystem\FilesystemAdapter $disk): \Illuminate\Filesystem\FilesystemAdapter
 {
     return $disk;
+}
+
+// Accept only a renamed, scalar private timestamp in a job created here.
+// The rest of the serialized bytes, including the class, must match exactly.
+final class FixtureJobs
+{
+    public static array $originals=[];
+
+    public static function remember(object $job): string
+    {
+        $wire=serialize($job);
+        if ($job instanceof \Illuminate\Contracts\Queue\ShouldQueue) self::$originals[$wire]=$job::class;
+        return $wire;
+    }
+
+    public static function revision(string $wire): object
+    {
+        foreach (self::$originals as $original=>$class) {
+            $pattern='~s:(\d+):"\x00'.preg_quote($class,'~').'\x00([A-Za-z_]\w*At)";s:(\d+):"([0-9T: .+-]+)";~';
+            if (preg_match_all($pattern,$original,$a)!==1 || preg_match_all($pattern,$wire,$b)!==1 ||
+                $a[2][0]===$b[2][0] || (int)$b[1][0]!==strlen($class)+2+strlen($b[2][0]) ||
+                (int)$b[3][0]!==strlen($b[4][0]) ||
+                preg_replace($pattern,'#',$wire)!==preg_replace($pattern,'#',$original)) continue;
+            $result=unserialize($wire,['allowed_classes'=>[$class]]);
+            if ($result instanceof $class) return $result;
+        }
+        throw new \Error('Expected a local queued job with one revised timestamp');
+    }
 }
 
 function queueJob(object $job): object
@@ -1370,6 +1479,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         Registry::$context = null;
         Registry::$input = Registry::$output = null;
         FixtureCertificates::clear();
+        FixtureJobs::$originals=[];
         FixtureStreams::clear();
         TemporaryFiles::clear();
         FixtureBuffer::finish();

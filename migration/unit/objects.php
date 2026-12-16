@@ -312,6 +312,13 @@ trait UnitObjects
                 ]);
                 return new E\FuncCall($closure,$this->doubleNode($node->args));
             }
+            if (called($node,['fopen'])) {
+                [$path,$mode]=argsOf($node,2);
+                must($path instanceof S\String_ && preg_match('~^[a-z][a-z0-9]{2,40}://[a-zA-Z0-9_-]+$~D',$path->value) &&
+                    $mode instanceof S\String_ && $mode->value==='rb',$node,'fixture stream read');
+                return new E\StaticCall(new Name\FullyQualified('PestRustUnit\\FixtureStreams'),'readFixture',
+                    [new PhpParser\Node\Arg($path)]);
+            }
             must(called($node,[...self::FUNCTIONS,'hash_init','hash_update','hash_final','array_shift','abort','compact','end','reset']) &&
                 !isset($this->helpers[(string)$node->name]),$node,'unsupported function in double');
             $copy = clone $node;
