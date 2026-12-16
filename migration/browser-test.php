@@ -1,0 +1,763 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/browser-audit.php';
+
+$chainedSource=<<<'SOURCE'
+<?php
+it('checks two labels', function () {
+    $screen=visit('/');
+    expect($screen->text('button'))->toContain('Save')
+        ->and($screen->text('label'))
+        ->not->toContain('Draft');
+});
+SOURCE;
+[$report,$code]=translatePest($chainedSource);
+check(!$report['review'] && str_contains($code,'toContain at PHP line 4') &&
+    str_contains($code,'toContain at PHP line 6'),'report the actual failing method in a multiline expectation');
+
+$helperSample=<<<'SOURCE'
+<?php
+it('uses a shared extension', function () {
+    $screen=visit('/');
+    $flag=$screen->script('true');
+    expect(panelRecord($flag))->toBeRemoved();
+    expect(panelRecord(false))->not->toBeRemoved();
+});
+SOURCE;
+$helperSource=file_get_contents(__DIR__.'/fixtures/BrowserHelpers.php');
+file_put_contents("$dir/Shared.php",$helperSource."\nthrow new RuntimeException('must not execute');");
+putenv("LARAVEL_TEST_BROWSER_HELPERS=$dir/Shared.php");
+try {
+    $inputs=browserPageInputs();
+    [$compiled,$generated]=translatePest($helperSample,null,$inputs);
+    check(!$compiled['review'] && $compiled['cases'][0]['assertions']===2 &&
+        translatePest($helperSample,null,$inputs)===[$compiled,$generated],'shared browser expectations and independent compilation');
+    check(browserSourceHashes(browserPageSources())===$compiled['page_sources'],'shared helper digest');
+    file_put_contents("$dir/Shared.php",str_replace('toBeTrue(', 'toBeFalse(', $helperSource));
+    try {
+        pestResults($compiled,$xml,$dir);
+        throw new RuntimeException('accepted changed expectation');
+    } catch (RuntimeException $error) {
+        check($error->getMessage()==='Page object source changed','stale browser expectation detection');
+    }
+} finally {
+    putenv('LARAVEL_TEST_BROWSER_HELPERS');
+}
+[$missing,$empty]=translatePest($helperSample);
+check($missing['review']===1 && $empty==='','browser extension must be explicitly provided');
+
+$panel=file_get_contents(__DIR__.'/fixtures/BrowserPanel.php');
+$operations=file_get_contents(__DIR__.'/fixtures/BrowserOperations.php');
+$pages=[new BrowserPages([$panel]),[hash('sha256',$panel)]];
+[$report,$rust]=translatePest($operations,null,$pages);
+check(!$report['review'] && $report['generated_declarations']===8 &&
+    str_contains($rust,'browser wait failed at PHP line') && str_contains($rust,'browser_script(') && str_contains($rust,'press_sequentially') &&
+    str_contains($rust,'page_errors()') && str_contains($rust,'browser_capture('),'browser operation fixture');
+foreach ([
+    str_replace("return trim(\$this->titleOf('#description'));","return trim(unknownText());",$panel),
+    str_replace('if (!$on)', 'if (!$otherSwitch)', $panel),
+    str_replace("=> \$h !== ''","=> \$h === ''",$panel),
+    str_replace('preg_quote($label, \'/\')','preg_quote($label, delimiter())',$panel),
+    str_replace('$this->ready($selector);','$this->clickControl($selector);',$panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_3_reuses_live_arguments'),
+        'reject dynamic regex delimiters and unexpected actions before text reads');
+}
+$forward='<?php '.substr($operations,strpos($operations,'$readLabel = static function'));
+[$valid,$code]=translatePest($forward);
+check(!$valid['review'] && $valid['cases'][0]['assertions']===2 &&
+    substr_count($code,'document.querySelector(\"b\").innerText')>=2,'forward live tab with original lexical binding');
+foreach ([
+    str_replace('use ($labelFor)','use (&$labelFor)',$forward),
+    str_replace('$labelFor($screen,',' $labelFor("other",',$forward),
+    str_replace('$screen=visit',' $labelFor=unknown(); $screen=visit',$forward),
+    str_replace('$screen=visit',' $other=fn()=> $labelFor($screen,"test"); $screen=visit',$forward),
+    str_replace('PendingAwaitablePage','OtherType',$forward),
+    str_replace('return $label.', 'return $this->value().',$forward),
+] as $mutant) {
+    [$failed,$code]=translatePest($mutant);
+    check($failed['review']===1 && $code==='','reject unsafe forwarding or invalid page type');
+}
+$mutant=str_replace('$expected,$selector,$seconds,$this->titleOf($selector)', '$expected,$selector,$seconds,logAccess()', $panel);
+[$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+check($failed['review'] && !str_contains($code,'fn pest_1_browser_operations'),'reject side effects in timeout reads');
+$mutant=str_replace('Missing exact option %s for %s','Missing exact option %s for %f',$panel);
+[$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+check($failed['review']===1 && !str_contains($code,'fn pest_1_browser_operations'),
+    'reject unsupported conversion in a menu retry diagnostic');
+$mutant=str_replace("'Still visible '.\$selector","logAccess()",$panel);
+[$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+check($failed['review']===1 && !str_contains($code,'fn pest_3_reuses_live_arguments'),
+    'reject side effects in the final visibility exception');
+$fallback=str_replace("return '/start';","return '/exception';",$panel);
+$fallback=str_replace("? '/start' : \$path","? '/empty' : \$path",$fallback);
+[$result,$routes]=translatePest($operations,null,[new BrowserPages([$fallback]),[]]);
+check(!$result['review'] && str_contains($routes,'Ok("")=>"/empty"') &&
+    str_contains($routes,'Err(_)=>"/exception"') && str_contains($routes,'path=="/start" || path.starts_with("/loading/")'),
+    'preserve distinct error and empty pathname fallbacks');
+foreach ([
+    str_replace('if (!$present)', 'if (!$different)', $panel),
+    str_replace('$this->page->click($close);', 'unknown(); $this->page->click($close);', $panel),
+    str_replace('!==$before','===$before',$panel),
+    str_replace('!==$before','!==$other',$panel),
+    str_replace('return $this->waitForChange($unchanged,0.06);','return $this->waitForChange("fake",0.06);',$panel),
+    str_replace("return '/start';", "return unknown();", $panel),
+    str_replace("str_starts_with(\$route,", "str_starts_with(\$other,", $panel),
+    str_replace("window.location.pathname", "window.location.href", $panel),
+    str_replace("catch (\\Throwable)", "catch (\\RuntimeException)", $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_3_reuses_live_arguments'),
+        'reject unrelated pathname predicates');
+}
+[$dataset,$generated]=translatePest(<<<'SOURCE'
+<?php
+test('dataset panel',function(string $selector) {
+    $screen=visit('/');
+    $panel=new \Tests\Pages\BrowserPanel($screen);
+    $panel->clickControl($selector);
+    expect($panel->occurrences(selector: $selector))->toBe(1);
+})->with([['#live-button']]);
+SOURCE,null,$pages);
+check(!$dataset['review'] && substr_count($generated,'#live-button')>=3,'dataset arguments in page actions and trait reads');
+[$shots,$generated]=translatePest('<?php test("a photo",function(){visit("/")->assertScreenshotMatches();});',
+    filename:'/project/tests/Browser/Group/PhotoTest.php');
+check(!$shots['review'] && str_contains($generated,'ScreenshotSnapshots::new("Browser/Group/PhotoTest", "a_photo")'),
+    'preserve nested Pest screenshot paths');
+foreach ([
+    '$p->navigate("/",["timeout"=>-1])',
+    '$p->navigate("/",["waitUntil"=>"unavailable"])',
+    '$p->assertScreenshotMatches(fullPage:"yes")',
+    '$p->assertScreenshotMatches(openDiff:42)',
+    '$p->screenshot(filename: "../outside")',
+    '$p->screenshot(filename: "one", filename: "two")',
+    '$p->screenshotElement()',
+    '$p->withKeyDown("Shift",fn ($tab)=>$other->click("Save"))',
+    '$p->withKeyDown("Shift",function (&$tab){ $tab->click("Save"); })',
+    '$p->withKeyDown("Shift",function ($tab){ helper(); })',
+    '$p->withKeyDown("Shift",function ($tab){ $tab->click($unknown); })',
+    '$p->withKeyDown("Shift",function ($tab) use (&$name){ $tab->click($name); })',
+    '$p->withinFrame("#child",fn ($tab)=>$other->click("#save"))',
+    '$p->withinFrame("#child",fn ($tab)=>$tab->navigate("/"))',
+    '$p->withinFrame("#child",fn ($tab)=>$tab->unknownAction())',
+    '$p->assertNoAccessibilityIssues(-1)',
+    '$p->assertNoAccessibilityIssues(4)',
+    '$p->assertNoAccessibilityIssues(1,2)',
+    '$p->assertNoAccessibilityIssues(other:1)',
+    '$p->page()->locator("#field")->assertNoAccessibilityIssues()',
+    '$p->page()->keyUp("")',
+    '$p->pressAndWaitFor("#send",-1)',
+    '$p->pressAndWaitFor("#send",3601)',
+    '$p->waitForText("a","b")',
+    '$p->assertRoute("a", [], true)',
+    '$p->resize(0, 10)',
+    '$p->typeSlowly("#field", "a", -10)',
+    '$p->script("true")->assertSee("bad")',
+    '$p->script("true", "extra")',
+    '$p->page()->locator("#field")->click(["unknown"=>true])',
+    '$p->page()->unstrict(fn () => unexpected())',
+    '$p->assertAttribute("#one", "class")',
+    '$p->assertNoJavaScriptErrors(1)',
+    '$p->assertQueryStringHas()',
+    '$p->press("#field", unknown())',
+    '$p->attach("#file", $unknown)',
+    '$p->waitForEvent("unknown")',
+    '$this->waitForBrowserText($other,"needle")',
+    '$this->waitForBrowserText($p,"needle",-1)',
+    '$p->select("#one", ["key"=>"value"])',
+    '$p->keys("#one", [...$keys])',
+    '$p->page()->goto("https://example.test/")',
+    '$p->page()->goto("about:blank#extra")',
+    '$p->page()->goto(\Tests\Support\BrowserEnv::frontendUrl()."/"."/example.test")',
+    '$p->page()->goto(\Tests\Support\BrowserEnv::frontendUrl()."/prefix".sideEffect())',
+    '$p->page()->goto("//example.test")',
+    '$p->page()->goto("about:blank",["waitUntil"=>"not-an-event"])',
+    '$p->page()->goto("about:blank",["waitUntil"=>"load","timeout"=>0])',
+    '$p->page()->goto("about:blank",["waitUntil"=>sideEffect()])',
+    '$p->page()->goto("about:blank",["timeout"=>500,"timeout"=>100])',
+    '$p->page()->goto("about:blank",["timeout"=>3600001])',
+    '$p->page()->goto("about:blank",["url"=>"/elsewhere"])',
+    '$p->page()->locator("#field")->goto("about:blank")',
+] as $operation) {
+    [$failed,$code]=translatePest('<?php test("bad",function(){ $p=visit("/"); $p->assertSee("start"); '.$operation.'; });');
+    check($failed['review']===1 && $code==='', 'atomic browser rejection '.$operation);
+}
+foreach ([
+    str_replace('if ($this->tryChoose($label,exact:true,seconds:0.1))',
+        'if ($this->maybeVisible($label))',$panel),
+    str_replace('if ($remaining===0) return;', 'if ($remaining===1) return;', $panel),
+    str_replace('if ($seen===$expected)', 'if ($different===$expected)', $panel),
+    str_replace('if (str_contains($text,$expected))', 'if (str_contains($expected,$text))', $panel),
+    str_replace('if ($this->visibleNow(\'#menu\')) {', 'if ($this->visibleNow(\'#other\')) {', $panel),
+    str_replace('return self::LABEL;', 'logAccess(); return self::LABEL;', $panel),
+    str_replace('foreach ($labels as $label) {','foreach ($labels as $label) { recordVisit();',$panel),
+    str_replace('array_map(trim(...)','array_map(strtoupper(...)',$panel),
+    str_replace('if ($this->visibleNow($selector)) return true;', 'if ($this->visibleNow($selector)) return false;', $panel),
+    str_replace('if ($found) return true;', 'if ($found) return false;', $panel),
+    str_replace('$i=0;$i<$attempts','$i=1;$i<$attempts',$panel),
+    str_replace('if ($option!==null)', 'if ($option===null)', $panel),
+    str_replace('&& !$this->visibleNow($other)', '|| !$this->visibleNow($other)', $panel),
+    str_replace('return $this->ready($first);', 'return $this->unknown($first);', $panel),
+    str_replace('$i<=$attempts','$i<$attempts',$panel),
+    str_replace('$matches[2]','$matches[1]',$panel),
+    str_replace('if ($value!==null && $value!==false)', 'if ($value)', $panel),
+    str_replace('return (string) $driver->unstrict', 'unknown(); return (string) $driver->unstrict', $panel),
+    str_replace('->click([\'force\'=>true])','->click([\'force\'=>false])',$panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
+    $shared=str_contains($mutant,"->click(['force'=>false])") || str_contains($mutant,'array_map(strtoupper(...)') || str_contains($mutant,'|| !$this->visibleNow($other)') || str_contains($mutant,'return $this->unknown($first)') ||
+        str_contains($mutant,'unknown(); return (string) $driver->unstrict');
+    check($failed['review']===($shared ? 2 : 1) && !str_contains($code,'fn pest_1_browser_operations') &&
+        str_contains($code,'fn pest_3_reuses_live_arguments')!==$shared,'preserve unsupported Page Object logic');
+}
+foreach ([
+    'visit("/"); Feature::define(Flag::class, fn (): bool => true);',
+    'Feature::define(Flag::class, fn (): bool => dynamicValue()); visit("/");',
+    'Feature::define(Flag::class, fn ($user): bool => true); visit("/");',
+] as $body) {
+    [$failed,$code]=translatePest('<?php use Laravel\Pennant\Feature; use App\Flag; test("bad",function(){ '.$body.' });');
+    check($failed['review']===1 && $code==='', 'reject late or nonconstant feature resolver');
+}
+$replyCheck= <<<'SOURCE'
+<?php
+use Illuminate\Support\Facades\Http;
+it('uses fixed replies', function () {
+    Http::fake(['*'=>Http::response('ok',200)]);
+    visit('/')->assertSee('OK');
+});
+SOURCE;
+[$report,$code]=translatePest($replyCheck);
+check(!$report['review'] && str_contains($code,'browserHttpResponses('),'compile an ordered response map');
+foreach ([
+    str_replace("'ok'",'$body',$replyCheck),
+    str_replace("'ok'",'[$body]',$replyCheck),
+    str_replace("['*'=>Http::response('ok',200)]",'[]',$replyCheck),
+    str_replace("['*'=>", "['*'=>Http::response('first'),'*'=>",$replyCheck),
+    str_replace('200','600',$replyCheck),
+    str_replace('Http::response','Other::response',$replyCheck),
+] as $mutant) {
+    [$failed,$code]=translatePest($mutant);
+    check($failed['review']===1 && $code==='','reject ambiguous or dynamic response maps');
+}
+
+$recipientCheck= <<<'SOURCE'
+<?php
+use Illuminate\Support\Facades\Mail;
+it('tracks an exact recipient', function () {
+    Mail::fake();
+    visit('/')->assertSee('OK');
+    Mail::assertQueued(Receipt::class, fn (Receipt $letter): bool => $letter->hasTo('demo@example.org'));
+});
+SOURCE;
+[$report,$code]=translatePest($recipientCheck);
+check(!$report['review'] && str_contains($code,'php_mail_recipient_count('),'combine local and HTTP recipient counts');
+foreach ([
+    str_replace('hasTo','hasCc',$recipientCheck),
+    str_replace('Receipt $letter','Other $letter',$recipientCheck),
+    str_replace('$letter->hasTo','$other->hasTo',$recipientCheck),
+    str_replace("'demo@example.org'",'$letter->address',$recipientCheck),
+    str_replace("'demo@example.org'","'demo@example.org', 'Guest'",$recipientCheck),
+] as $mutant) {
+    [$failed,$code]=translatePest($mutant);
+    check($failed['review']===1 && $code==='','reject recipient conditions absent from recorded deliveries');
+}
+
+$recordedRequest= <<<'SOURCE'
+<?php
+use Illuminate\Support\Facades\Http;
+it('checks a local provider', function () {
+    Http::fake();
+    visit('/')->assertSee('OK');
+    Http::assertSent(fn ($request): bool => str_contains($request->url(), '/provider/mock'));
+});
+SOURCE;
+[$report,$code]=translatePest($recordedRequest);
+check(!$report['review'] && str_contains($code,'::recorded('),'check local HTTP fake through Laravel');
+foreach (['assertNotSent','assertSentCount','assertSentInOrder'] as $name) {
+    [$failed,$code]=translatePest(str_replace('assertSent(',$name.'(',$recordedRequest));
+    check($failed['review']===1 && $code==='','a local HTTP fake cannot establish absence, totals or order');
+}
+[$failed,$code]=translatePest(str_replace('Http::fake();','',$recordedRequest));
+check($failed['review']===1 && $code==='','require a fixture worker or fake for recorded HTTP assertions');
+
+$zero=preg_replace('/Http::assertSent\(.*;/','Http::assertNothingSent();',$recordedRequest);
+[$valid,$code]=translatePest($zero);
+check(!$valid['review'] && str_contains($code,'browser.php_http_total()') && str_contains($code,'::recorded()->count()'),
+    'HTTP absence requires both processes');
+[$failed,$code]=translatePest(str_replace('Http::fake();','',$zero));
+check($failed['review']===1 && $code==='','missing HTTP plan cannot establish absence');
+
+[$helpers,$generated]=translatePest('<?php test("helpers",function(){visit("/")->pressAndWaitFor("#send")->waitForText(12)->assertRoute("show",["id"=>3]);});');
+check(!$helpers['review'] && $helpers['cases'][0]['assertions']===2 &&
+    str_contains($generated,'page.click("#send").await;') && str_contains($generated,'from_millis(1000)') &&
+    str_contains($generated,'page.assert_path(&browser_string('),'button delay, numeric text and named route');
+[$smoke,$generated]=translatePest('<?php test("smoke",function(){ $page=visit("/"); $page->assertNoSmoke(); });');
+check(!$smoke['review'] && $smoke['cases'][0]['assertions']===2 &&
+    str_contains($generated,'browser_check_document(&page, true, true)'), 'smoke checks both event lists');
+
+[$conditions,$generated]=translatePest(<<<'SOURCE'
+<?php
+test('counts conditional webpage checks',function(){
+    $screen=visit('/');
+    $screen->assertQueryStringHas('mode')->assertQueryStringHas('mode','draft')
+        ->assertAttributeContains('#memo','class','field')
+        ->assertAttributeDoesntContain('#memo','missing','hidden')
+        ->assertIndeterminate('#partial')->assertRadioNotSelected('group',null);
+});
+SOURCE);
+check(!$conditions['review'] && $conditions['cases'][0]['assertions']===11 &&
+    str_contains($generated,'if let Some(attribute)') && str_contains($generated,'group.all().await?'),
+    'count potential checks, including a conditional attribute check and a complete radio group');
+
+$gotoRoutes= <<<'SOURCE'
+<?php
+use Tests\Support\BrowserEnv;
+test('raw routes',function(){
+    $p=visit($this->frontendUrl('/home'));
+    $p->page()->goto(BrowserEnv::frontendUrl().'/de'.'tails');
+    $driver=$p->page();
+    $driver->goto($this->frontendUrl('/reports'),[]);
+    $driver->goto('about:blank');
+    expect($driver->url())->toBe('about:blank');
+});
+SOURCE;
+[$report,$code]=translatePest($gotoRoutes);
+check(!$report['review'] && $report['cases'][0]['frontend_routes']===['/home','/details','/reports'] &&
+    substr_count($code,'browser.goto_frontend(')===2 && str_contains($code,'tab.goto("about:blank", None)'),
+    'track direct and aliased driver routes without warming blank documents');
+
+$withOptions=str_replace("'/reports'),[]","'/reports'),['timeout'=>3500,'waitUntil'=>'networkidle']",$gotoRoutes);
+[$report,$code]=translatePest($withOptions);
+check(!$report['review'] && str_contains($code,'browser.goto_frontend_with_options(&page, "/reports"') &&
+    str_contains($code,'from_millis(3500)') && str_contains($code,'pw::WaitUntil::NetworkIdle'),
+    'preserve frontend navigation options');
+[$report,$code]=translatePest(str_replace('$driver->goto($this', '$p->navigate($this', $withOptions));
+check(!$report['review'] && $report['cases'][0]['frontend_routes']===['/home','/details','/reports'] &&
+    str_contains($code,'browser.goto_frontend_with_options(&page, "/reports"') &&
+    str_contains($code,'from_millis(3500)') && str_contains($code,'pw::WaitUntil::NetworkIdle'),
+    'navigate preserves frontend route inventory and load settings');
+$inlineVisit= <<<'SOURCE'
+<?php
+use Tests\Pages\BrowserPanel;
+test('inline',function(){
+    $panel=new BrowserPanel(visit($this->frontendUrl('/about')));
+    expect($panel->currentPath())->toBe('/about');
+});
+SOURCE;
+[$report,$code]=translatePest($inlineVisit,null,$pages);
+check(!$report['review'] && $report['cases'][0]['frontend_routes']===['/about'] &&
+    substr_count($code,'browser.visit_frontend(')===1,'preserve inline page origin and route');
+foreach (['visit(...$urls)','visit("//invalid")','visit("/a-{$segment}")','visit("/{$segment}/../b")'] as $bad) {
+    $source=str_replace("visit(\$this->frontendUrl('/about'))",$bad,$inlineVisit);
+    [$failed,$code]=translatePest(str_replace('$panel=new', '$segment="a"; $panel=new',$source),null,$pages);
+    check($failed['review']===1 && $code==='','invalid inline visit');
+}
+$dynamicVisit=str_replace("frontendUrl('/about')",'frontendUrl("/details/{$record->uuid}/step1")',$inlineVisit);
+$dynamicVisit=str_replace('$panel=new','$record=\App\Models\Invoice::first(); $panel=new',$dynamicVisit);
+[$report,$code]=translatePest($dynamicVisit,null,$pages);
+check(!$report['review'] && !isset($report['cases'][0]['frontend_routes']) &&
+    str_contains($code,'browser.visit_frontend(&format!') && str_contains($code,'browser_route_segment('),
+    'dynamic frontend uses the observed field without static warmup');
+$routeSource='<?php test("route", function(){ visit($this->frontendUrl(RoutePage::PATH))->assertSee("Hi"); });';
+[$routes]=translatePest($routeSource,null,[new BrowserPages(["<?php class RoutePage { public const PATH='/route'; }"]),[]]);
+check(($routes['cases'][0]['frontend_routes'] ?? null)===['/route'],'record static frontend routes for warmup');
+foreach (["private const PATH='/route';","public const PATH='//example.test';","public const PATH='https://example.test/';"] as $member) {
+    [$failed,$code]=translatePest($routeSource,null,[new BrowserPages(["<?php class RoutePage { $member }"]),[]]);
+    check($failed['review']===1 && $code==='','reject non-public or external frontend paths');
+}
+// Load the service functions without starting a CLI session.
+(static function () {
+    $octaneStream=$reuseSession=true;
+    require_once __DIR__.'/unit/adapter.php';
+})();
+try {
+    PestRustUnit\browserCellCounts(['name','7'],3,['pending'=>1,'issued'=>2]);
+    throw new RuntimeException('accepted a short table row');
+} catch (RuntimeException $error) {
+    check($error->getMessage()==='Expected at least 3 table cells','validate width before indexing');
+}
+
+check(PestRustUnit\localSha256(__FILE__)===hash_file('sha256',__FILE__),'local digest');
+try {
+    PestRustUnit\decodeBrowserBlob('not base64!');
+    throw new RuntimeException('accepted invalid browser file');
+} catch (RuntimeException $error) {
+    check($error->getMessage()==='Invalid recorded browser file','strict base64 decoding');
+}
+$numbers=file_get_contents(__DIR__.'/fixtures/BrowserEnumTest.php');
+[$withChecks]=translatePest($numbers,null,[new BrowserPages([$panel]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+check(!$withChecks['review'] && $withChecks['cases'][4]['assertions']===4,'count embedded page expectations once');
+$textPoll="<?php\nuse Tests\\Pages\\BrowserPanel;\n".substr($numbers,strpos($numbers,"it('polls a captured page"));
+$textPoll=substr($textPoll,0,strpos($textPoll,"
+});")+4);
+[$valid,$code]=translatePest($textPoll,null,[new BrowserPages([$panel]),[]]);
+check(!$valid['review'] && count($valid['cases'])===1 && $code!=='','translate captured page text alone');
+foreach ([
+    str_replace('use ($panel)', 'use (&$panel)', $textPoll),
+    str_replace('$panel->sampleTitle()', '$other->sampleTitle()', $textPoll),
+    str_replace('str_contains($title,','str_contains($other,',$textPoll),
+    str_replace('? $title : null','? $title : false',$textPoll),
+    str_replace('? $title : null','? $other : null',$textPoll),
+    str_replace('): ?string {','): ?int {',$textPoll),
+] as $mutant) {
+    [$failed,$code]=translatePest($mutant,null,[new BrowserPages([$panel]),[]]);
+    check($failed['review']===1 && $code==='','reject mismatched browser closure captures and returns');
+}
+foreach ([
+    str_replace("return (string)\$this->page->text('#failure');","return logResult();",$panel),
+    str_replace("filename:'missing-failure'","filename:unknown()",$panel),
+    str_replace('Unexpected width \'.count($cells)', 'Unexpected width \'.count($other)', $panel),
+    str_replace('trim($cells[2])','trim($cells[3])',$panel),
+    str_replace('if (!$this->visibleNow($trigger)) return false;', 'if (!$this->visibleNow($trigger)) return true;', $panel),
+    str_replace("'second'=>\$this->fieldText('#second')","'first'=>\$this->fieldText('#second')",$panel),
+    str_replace("'second'=>\$this->fieldText('#second')","'second'=>unknown()",$panel),
+    str_replace('$attempt=0;$attempt<3;', '$attempt=1;$attempt<3;', $panel),
+    str_replace('$this->page->click($toggle);', '$this->other->click($toggle);', $panel),
+    str_replace('$label=$count===1', '$count=$count===1', $panel),
+    str_replace('return (new EditorPanel($this->page))->awaitEditor();'."\n    }",'return (new EditorPanel($this->other))->awaitEditor();'."\n    }",$panel),
+    str_replace('function finishEdit(): BrowserPanel','function finishEdit(): EditorPanel',$panel),
+    str_replace("str_contains(\$observedUrl,'/list/edit')","str_contains(\$otherUrl,'/list/edit')",$panel),
+    str_replace("return \$this->ready('#done');",'return unexpected();',$panel),
+    str_replace("if (\$sample!=='')","if (\$other!=='')",$panel),
+    str_replace('return (int)$matches[1];','return (int)$matches[0];',$panel),
+    str_replace('json_decode($measured,true','json_decode($measured,false',$panel),
+    str_replace('return $this->currentHref();','return $this->loadedSource();',$panel),
+    str_replace('str_replace("\\n",\' / \',','str_replace("\\n",sideEffect(),',$panel),
+    str_replace('if (str_contains($label,$amount)) return $label;', 'if (str_contains($label,$amount)) return $amount;', $panel),
+    str_replace('base64_decode($recordedBase64,true)','base64_decode($recordedBase64,false)',$panel),
+    str_replace('FixtureBlobFiles::startRecording($this->page)','FixtureBlobFiles::startRecording($this->other)',$panel),
+    str_replace('$media->getPathRelativeToRoot()', '$other->getPathRelativeToRoot()', $panel),
+    str_replace('self::HEADERS,true','self::HEADERS,false',$panel),
+    str_replace('$current!==0 && $current!==$previous','$current===0 && $current!==$previous',$panel),
+    str_replace('use ($previous): ?int', 'use ($previous): ?string', $panel),
+    str_replace('awaitPreview(int $previous,float $seconds=2.0): int', 'awaitPreview(int $previous,float $seconds=2.0): bool', $panel),
+    str_replace('driver()->url(), PHP_URL_PATH', 'driver()->url(), PHP_URL_QUERY', $panel),
+    str_replace('currentHref(), PHP_URL_PATH', 'currentHref(), PHP_URL_FRAGMENT', $panel),
+    str_replace("return \$this->clickControl('#confirm');", "return \$other->clickControl('#confirm');", $panel),
+    str_replace('$position<$matches','$position<=$matches',$panel),
+    str_replace('$matches===0','$matches===1',$panel),
+    str_replace('$position++)','$matches++)',$panel),
+    str_replace('$inputs->count()-1','$inputs->count()+1',$panel),
+    str_replace('$inputs->nth($slot)','$inputs->nth(0)',$panel),
+    str_replace('$amountShown=0;', '$amountShown=1;', $panel),
+    str_replace('$amountShown===$expected', '$amountShown!==$expected', $panel),
+    str_replace('? $primary : $fallback;', '? $primary : unknown();', $panel),
+    str_replace('$rejected!==null', '$rejected===null', $panel),
+    str_replace('if (!$this->visibleNow(\'#rejection\')) return null;', 'return null;', $panel),
+    str_replace('var_export($chosen,true)', 'var_export($chosen,false)', $panel),
+    str_replace('var_export($locale,true)', 'var_export($other,true)', $panel),
+    str_replace('var_export($countEditors,true)', 'var_export($wrong,true)', $panel),
+    str_replace('$headerSelector=', '$label=', $panel),
+    str_replace('!$this->rowIncludes($id,$value)', '!$this->rowIncludes($id,$missing)', $panel),
+    str_replace("shift()') ===", "shift()') ==", $panel),
+    str_replace('is_array($snapshot)','is_array($other)',$panel),
+    str_replace('return $snapshot;', 'return $other;', $panel),
+    str_replace('PendingJobs::tick();', 'PendingJobs::tick(2);', $panel),
+    str_replace("preg_replace('/\\D+/', '', \$shown)", "preg_replace('/\\d+/', '', \$shown)", $panel),
+    str_replace('if ($note!==null)', 'if ($note!==false)', $panel),
+    str_replace('$this->itemCount()>=$before','$this->itemCount()>=$missing',$panel),
+    str_replace("filename:'still-open'","filename:unknown()",$panel),
+    str_replace('end($lines)','reset($lines)',$panel),
+    str_replace('return $shown;', 'return $other;', $panel),
+    str_replace('$shown=$this->maybeVisible', '$shown=$this->unexpected', $panel),
+] as $mutant) {
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1,'reject changed toast reads and menu probes');
+}
+foreach ([
+    str_replace("sprintf('-%d'", "sprintf('-%s'", $panel),
+    str_replace('private string $activeSelector', 'public string $activeSelector', $panel),
+    str_replace('$this->missingRowDetail()', '$this->missingRowDetail(unexpected())', $panel),
+    str_replace('public static function item(', 'private static function item(', $panel),
+    str_replace('parent::checkLast($count)', 'parent::checkLast(unexpected())', $panel),
+    str_replace('if ($shown !== $expected)', 'if ($shown === $expected)', $panel),
+    str_replace("'Unexpected title '.\$shown", "unexpected()", $panel),
+    str_replace('static::PREFIX', 'static::UNKNOWN_PREFIX', $panel),
+    str_replace("protected const PREFIX='#item'", "private const PREFIX='#item'", $panel),
+    str_replace('return $this->occurrences(\'.card\');', 'return $this->titleOf(\'.card\');', $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    $alsoUsesIndex=str_contains($mutant,"sprintf('-%s'") || str_contains($mutant,'static::UNKNOWN_PREFIX') ||
+        str_contains($mutant,"private const PREFIX='#item'");
+    check($failed['review']===($alsoUsesIndex ? 2 : 1) && !str_contains($code,'fn pest_1_uses_a_page_enum') &&
+        str_contains($code,'fn pest_36_binds_arithmetic')!==$alsoUsesIndex,
+        'reject invalid late-bound selectors or non-count reads after tab setup');
+}
+foreach ([
+    str_replace('BrowserPanel $view', 'AbstractOther $view',$helperSource),
+    str_replace('$screen->script', '$page->script',$helperSource),
+    str_replace('$tab->wait', '$screen->wait',$helperSource),
+    str_replace('microtime(true)<$deadline','microtime(true)>$deadline',$helperSource),
+    str_replace('$tab->wait(0.02)', '$tab->wait(0)',$helperSource),
+] as $mutant) {
+    file_put_contents("$dir/BrowserMutant.php",$mutant);
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$panel]),[],new PestCompiler(["$dir/BrowserMutant.php"])]);
+    $bothPolls=str_contains($mutant,'$screen->wait') || str_contains($mutant,'microtime(true)>$deadline') ||
+        str_contains($mutant,'$tab->wait(0)');
+    check($failed['review']===($bothPolls ? 2 : 1),'reject incorrect page types, implicit caller captures and malformed helper polls');
+}
+unlink("$dir/BrowserMutant.php");
+foreach ([
+    str_replace('private readonly string $branch', 'private string $branch', $panel),
+    str_replace('parent::__construct($page);', 'parent::__construct($other);', $panel),
+    str_replace('parent::__construct($page);', 'unknown(); parent::__construct($page);', $panel),
+] as $mutant) {
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1,'reject mutable, misdirected or side-effecting constructors');
+}
+foreach ([
+    str_replace('return $reason;', 'return $selector;', $panel),
+    str_replace('if ($this->visibleNow($selector)) return $reason;', 'if ($this->otherProbe($selector)) return $reason;', $panel),
+    str_replace("return 'Loading';", 'return unknown();', $panel),
+] as $mutant) {
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===3,'reject unexpected message lookup and diagnostic side effects');
+}
+foreach ([
+    str_replace('if ($enabled) throw', 'if (!$enabled) throw', $panel),
+    str_replace('if ($this->readField($selector) !== \'\')', 'if ($this->readField($selector) !== unexpected())', $panel),
+    str_replace('$this->maybeVisible($selector,0.12)', '$this->maybeVisible($selector,-1)', $panel),
+    str_replace('if ($value===null)', 'if (!$value)', $panel),
+    str_replace("'/[^\\d-]/u'", "'/[^0-9]/u'", $panel),
+    str_replace('return (int)$digits;', 'return (int)$raw;', $panel),
+    str_replace('$this->ready($selector);'.PHP_EOL.'        $driver=', '$this->unknown($selector);'.PHP_EOL.'        $driver=', $panel),
+] as $index=>$mutant) {
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1,'reject changed read guards, filters or unknown waits '.($index+1).' ('.$failed['review'].')');
+}
+foreach ([
+    str_replace('foreach ($selectors as $selector)', 'foreach ($selectors as &$selector)', $panel),
+    str_replace('foreach ($selectors as $selector)', 'foreach ($selectors as $name)', $panel),
+    str_replace('$this->page->click(\'#reveal\')', '$this->other->click(\'#reveal\')', $panel),
+] as $mutant) {
+    [$failed]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1,'reject aliased loop variables or unrelated conditional receivers');
+}
+foreach ([
+    str_replace('return $this->visibleNow(self::statusQuery($label));','return $this->unknownStatus($label);',$panel),
+    str_replace("script('document.body.innerText')","script('mutate()')",$panel),
+    str_replace("filename:'missing-status'", "filename:'../unsafe'", $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_8_uses_a_bound'),
+        'reject changes to delegated visibility or timeout diagnostics');
+}
+foreach ([
+    str_replace('<0.005','<0.05',$panel),
+    str_replace('catch (RuntimeException) {}','catch (RuntimeException) { recordFailure(); }',$panel),
+    str_replace('$decimales===2','$decimales===3',$panel),
+    str_replace('self::toAmount((string)$raw)','self::toAmount("999")',$panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    $both=str_contains($mutant,'$decimales===3');
+    check($failed['review']===($both ? 3 : 2) && !str_contains($code,'fn pest_7_polls_the_displayed') &&
+        !str_contains($code,'fn pest_36_binds_arithmetic') &&
+        str_contains($code,'fn pest_17_compares_live')!==$both,
+        'reject changes to amount normalization, input or tolerance');
+}
+foreach ([
+    str_replace('$status===PanelStatus::Issued;', '$status===Unknown::Issued;', $panel),
+    str_replace("'Details required'", 'recordDetails()', $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_6_waits_for_visibility'),
+        'reject unrelated enum cases and dynamic argument diagnostics');
+}
+foreach ([
+    str_replace('!is_numeric($number)','is_numeric($number)',$panel),
+    str_replace("['.',',']","[',','.']",$panel),
+    str_replace('$capture[1]','$capture[0]',$panel),
+    str_replace('return (float)$number;', 'recordRead(); return (float)$number;', $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_2_reads_decimal'),'preserve numeric validation');
+}
+foreach ([
+    str_replace("if (\$alert!=='')", "if (\$alert)",$panel),
+    str_replace('return $alert;', 'return $deadline;',$panel),
+    str_replace('PendingJobs::advance();','PendingJobs::advance(1);',$panel),
+    str_replace('PendingJobs::advance();','PendingJobs::advance(); unknown();',$panel),
+    str_replace('PendingJobs::advance();','\App\Jobs::advance();',$panel),
+    str_replace('return $check();','return $check(1);',$panel),
+    str_replace('use ($check)','use (&$check)',$panel),
+    str_replace('},$description,$budget);','},$description,0.01);',$panel),
+    str_replace('parent::waitForBackend(', 'parent::other(', $panel),
+    str_replace("filename:'missing-label'", "filename:'../invalid'",$panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_4_runs_fixture_steps'),
+        'reject changes to the observed value, fixture step or screenshot');
+}
+foreach ([
+    str_replace('explode("\n",$joined)','explode("\n",$unknown)',$panel),
+    str_replace('implode(\', \', $this->entries())','unknown()',$panel),
+    str_replace("return \$joined==='' ? []", "return \$joined==='' ? ['']",$panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_5_runs_page_expectations'),
+        'reject changes to list reads and expectation diagnostics');
+}
+$paused= <<<'SOURCE'
+<?php
+const PAUSED = 'Pending';
+$reason = 'not '.'available';
+test('disabled',function(){ unsupported(); })->skip(PAUSED);
+test('paused',function(){ unsupported(); })->skip($reason);
+todo('future');
+test('active',function(){ visit('/')->assertSee('OK'); });
+SOURCE;
+[$report,$code]=translatePest($paused,preserveInactive:true);
+check(!$report['review'] && $report['generated_declarations']===1 &&
+    array_column($report['inactive'],'reason')===['Pending','not available',''] &&
+    substr_count($code,'#[ignore = ')===3 && !str_contains($code,'unsupported()'),'browser inactive declarations');
+[$report]=translatePest($paused);
+check($report['review']===3 && !isset($report['inactive']),'default browser inactive review');
+[$report]=translatePest('<?php test("dynamic",function(){visit("/");})->skip(fn () => true);',preserveInactive:true);
+check($report['review']===1 && !isset($report['inactive']),'dynamic browser skip requires review');
+$disabledPanel=str_replace('[%s] still disabled after %.0f s.', '[%s] still disabled after %d s.', $panel);
+[$failed,$code]=translatePest($numbers,null,[new BrowserPages([$disabledPanel]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+check($failed['review']===1 && !str_contains($code,'reports_the_bound_disabled_button'),
+    'reject invalid enabled timeout conversions instead of discarding the diagnostic');
+$unbound=str_replace('$panel->selectRow($row)->assertSelectedRow();',
+    '$panel->selectRow($row); $panel->assertSelectedRow();',$numbers);
+[$failed]=translatePest($unbound,null,[new BrowserPages([$panel]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+check($failed['review']===1,'mutable page properties must stay in the same fluent chain');
+foreach ([
+    str_replace('foreach ($labels as $label)', 'foreach ($labels as &$label)', $panel),
+    str_replace('$this->hasGroup()', '$this->hasGroup(unknown())', $panel),
+] as $mutant) {
+    [$failed,$code]=translatePest($numbers,null,[new BrowserPages([$mutant]),[],new PestCompiler([__DIR__.'/fixtures/BrowserHelpers.php'])]);
+    check($failed['review']===1 && !str_contains($code,'fn pest_22_waits_for_one'),'reject non-literal visibility loops');
+}
+$oldRoleSource=getenv('LARAVEL_TEST_BROWSER_ROLES');
+$oldRoleMode=getenv('LARAVEL_TEST_ROLE_MODELS');
+putenv('LARAVEL_TEST_BROWSER_ROLES='.__DIR__.'/flesip/browser_roles.rs');
+putenv('LARAVEL_TEST_ROLE_MODELS=before');
+$contextSource=file_get_contents(__DIR__.'/fixtures/BrowserContext.php');
+[$pair,$pairCode]=translatePest($contextSource);
+check(!$pair['review'] && array_column($pair['cases'],'assertions')===[1,2] &&
+    $pair['cases'][1]['prerequisite_line']===$pair['cases'][0]['line'] &&
+    str_contains($pairCode,'previous.goto("about:blank", None)') &&
+    !str_contains($pairCode,'previous.is_closed()'),'replay the previous browser case and try a real navigation');
+foreach ([
+    ['new stdClass', 'new UnknownClass'],
+    ['$shared->page = null', '$shared->other = null'],
+    ['use ($shared)', 'use (&$shared)'],
+    ['->page->url()', '->other->url()'],
+    ['Throwable $failure','Exception $failure'],
+    ['about:blank','/other'],
+    ['$usable = false;', '$usable = true;'],
+    ['$usable = false;', '$usable = false; other();'],
+    ['expect($usable)', 'expect(true)'],
+    ['->toBeFalse(', '->toBeTrue('],
+    ['visit(\'/\')->page()', 'visit($unknown)->page()'],
+    ['    visit(\'/\');', '    visit($unknown);'],
+] as [$from,$to]) {
+    $mutant=str_replace($from,$to,$contextSource);
+    [$failed,$code]=translatePest($mutant);
+    check($contextSource!==$mutant && $failed['review'] && $code==='','reject incomplete context pair '.$to);
+}
+$adminPair=str_replace('$shared->page = visit', '$this->browsingAs($this->fabricateAdmin()); $shared->page = visit',$contextSource);
+[$pair,$pairCode]=translatePest($adminPair);
+check(!$pair['review'] && array_column($pair['cases'],'backend')===['php','php'] &&
+    str_contains($pairCode,'browser_roles::prepare_panel_admin') &&
+    !str_contains($pairCode,'laravel_testing::run_rust('),'preserve PHP fixture requirements in both context rows');
+[$unrelated]=translatePest('<?php it("role",function(){ $this->browsingAs($this->fabricateAdmin()); visit("/")->assertPathIs("/"); });');
+check($unrelated['review']===1,'keep authentication helper tests distinct from context setup');
+$entitySource=<<<'SOURCE'
+<?php
+test('active company',function(){
+    $screen=visit($this->frontendSignInEntrypoint());
+    $this->browsingAsCompanyUser($screen);
+    expect($this->frontendSession($screen)['activeContext']['entity']['kind'] ?? null)->toBe('company');
+    expect($this->frontendOwnsActiveEntity($screen))->toBeTrue();
+    $entity=$this->frontendActiveEntity($screen);
+    expect($entity['settings'])->toHaveKey('exportPlugin');
+});
+SOURCE;
+[$report,$code]=translatePest($entitySource);
+check(!$report['review'] && substr_count($code,'browser_roles::observe_entity(')===3,
+    'translate active company assertions with the configured role adapter');
+foreach ([
+    str_replace("['kind']","['other']",$entitySource),
+    str_replace('?? null',"?? 'company'",$entitySource),
+    str_replace('frontendActiveEntity($screen)','frontendActiveEntity($other)',$entitySource),
+    str_replace('$this->browsingAsCompanyUser($screen);','',$entitySource),
+] as $mutant) {
+    [$failed,$code]=translatePest($mutant);
+    check($failed['review']===1 && $code==='','reject unsupported entity reads atomically');
+}
+$diskSource=<<<'SOURCE'
+<?php
+use Illuminate\Support\Facades\Storage;
+test('direct report',function(){
+    $screen=visit($this->frontendSignInEntrypoint());
+    $owner=$this->browsingAsCompanyUser($screen);
+    $screen->click('#report');
+    Storage::fake('s3');
+    $this->actingAs($owner)->get('/report')->assertRedirect();
+    expect(Storage::disk('s3')->allFiles())->not->toBeEmpty();
+    $this->parkBrowserPage($screen);
+});
+SOURCE;
+[$report,$code]=translatePest($diskSource);
+check(!$report['review'] && str_contains($code,'Storage::fake') &&
+    !str_contains($code,'browser_fake_plan('),'keep the late report disk in the direct Laravel request');
+foreach (['$screen->click("#other");','expect($screen->text("#status"))->toBe("ok");'] as $late) {
+    [$failed,$code]=translatePest(str_replace('$this->parkBrowserPage($screen);',$late,$diskSource));
+    check($failed['review']===1 && $code==='','reject a later browser action after a local report fake');
+}
+$staffSource=<<<'SOURCE'
+<?php
+use App\Enums\Permission\PlatformRoleEnum;
+test('staff fixture',function(){
+    $screen=visit($this->frontendSignInEntrypoint());
+    $this->browsingAsPlatformStaff($screen,PlatformRoleEnum::COMMERCIAL,'member@example.test');
+    $screen->navigate($this->platformFrontendUrl('/desk'))->assertDontSee('Team');
+});
+SOURCE;
+[$report,$code]=translatePest($staffSource);
+check(!$report['review'] && ($report['cases'][0]['platform_host'] ?? false) &&
+    str_contains($code,'browserPlatformModel') && str_contains($code,'/desk'),'provision an isolated platform role');
+foreach (['PlatformRoleEnum::OTHER','dynamicRole()','OtherEnum::COMMERCIAL'] as $invalid) {
+    [$failed,$code]=translatePest(str_replace('PlatformRoleEnum::COMMERCIAL',$invalid,$staffSource));
+    check($failed['review']===1 && $code==='','reject unknown platform fixtures');
+}
+putenv('LARAVEL_TEST_BROWSER_ROLES'.($oldRoleSource===false ? '' : '='.$oldRoleSource));
+putenv('LARAVEL_TEST_ROLE_MODELS'.($oldRoleMode===false ? '' : '='.$oldRoleMode));
+$inventory=new BrowserInventory();
+(new PhpParser\NodeTraverser($inventory))->traverse($parser->parse(<<<'SOURCE'
+<?php
+test('scan',function(){
+    $screen=visit('/');
+    $this->browsingAsAdmin(page:$screen);
+    $screen->notSupported('private-value');
+    $screen->script('true');
+    $screen->resize(0,0);
+    $screen->screenshot(filename:'private-value');
+    $screen->withKeyDown('Shift',fn ($pressed)=>$pressed->click('#save'));
+    $screen->page()->keyUp('Control');
+});
+SOURCE));
+check(array_column($inventory->rows,'status')===['project','review','emitted','needs_context','emitted','emitted','emitted','emitted','emitted'] &&
+    !str_contains(json_encode($inventory->rows),'private-value'),'independent browser audit');
+$scopes=new BrowserInventory();
+(new PhpParser\NodeTraverser($scopes))->traverse($parser->parse(<<<'SOURCE'
+<?php
+$tab=visit('/');
+test('scope',function () use ($tab) {
+    $tab->assertVisible('#a');
+    $hidden=function () { $tab->notCaptured(); };
+    $captured=function () use ($tab) { $tab->assertMissing('#b'); };
+    $implicit=fn ()=>$tab->assertDisabled('#c');
+    $shadow=fn ($tab)=>$tab->notAPage();
+    $typed=function (?PendingAwaitablePage $other) { $other->assertEnabled('#d'); };
+});
+$tab->assertSee('outside');
+SOURCE));
+check(array_column($scopes->rows,'method')===['assertVisible','assertMissing','assertDisabled','assertEnabled','assertSee']
+    && array_column($scopes->rows,'owner')===['test@3','test@3','test@3','test@3',''],
+    'inventory respects closure use lists, shadowed parameters and registration scope');
+echo "Verified browser operations, atomic rejection and inventory after unknown calls\n";

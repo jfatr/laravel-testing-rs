@@ -1,0 +1,5 @@
+--- a/tests/Browser/Projects/ProjectVocabularyTest.php
++++ b/tests/Browser/Projects/ProjectVocabularyTest.php
+@@ -57 +57 @@
+-    $project = ProjectSeeding::project($company, $companyOwner, [
++    $project = \App\Models\Project::factory()->forCompany($company)->handledBy($companyOwner)->create([

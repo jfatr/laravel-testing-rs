@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+cat > "$dest/ExampleTest.php" <<'PHP'
+<?php
+test('map rows',function(string $key,array $fields) {
+    expect($fields[$key])->toBe('xx');
+})->with([
+    ...collect(['title'=>1,'body'=>1])->mapWithKeys(fn(int $limit,string $field):array=>[
+        "long {$field}"=>[$field,['title'=>'old',$field=>str_repeat('x',$limit+1)]],
+    ])->all(),
+]);
+test('range rows',function(array $rows) {
+    expect($rows)->toBe(['name'=>'base','r1'=>true,'r2'=>true]);
+})->with(['reviewers'=>[['name'=>'base',...array_fill_keys(array_map(fn(int $n):string=>"r{$n}",range(1,2)),true)]]]);
+test('spread inside a named input',function(array $items) {
+    expect($items)->toBe(['x','x','y']);
+})->with(['row'=>[[...array_fill(0,2,'x'),'y']]]);
+test('static counter',function() {
+    $counter = function(): int { static $i=10; return $i++; };
+    expect($counter())->toBe(10)->and($counter())->toBe(11);
+});
+test('bound parameter',function(callable $fn,int $n) {
+    expect($fn($n))->toBe(6);
+})->with(['two'=>[fn(int $x):int=>$x*2,3]]);
+test('resolve a closure',function(string $x) {
+    expect($x)->toBe('yes');
+})->with(['ok'=>[function():string { return 'yes'; }]]);
+test('indexed isset',function() {
+    $values = [42=>'yes'];
+    $captures = ['match','42'];
+    expect(isset($values[(int)$captures[1]]))->toBeTrue();
+});
+PHP
+echo '<?php return new stdClass();' > "$dest/boot.php"
+php migration/unit.php "$dest/ExampleTest.php" "$dest/out"
+rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/out/run" | tee "$dest/results"
+grep -q '8 passed; 0 failed' "$dest/results"
+cat > "$dest/UnsupportedTest.php" <<'PHP'
+<?php
+test('never run callback at discovery',function(string $name) {
+    expect($name)->toBe('x');
+})->with(['row'=>[array_map(fn(int $n)=>file_put_contents('marker','ran'),range(1,2))]]);
+PHP
+status=0
+(cd "$dest"; php "$OLDPWD/migration/unit.php" UnsupportedTest.php unsupported) || status=$?
+test "$status" = 2
+test ! -e "$dest/marker"
+cat > "$dest/GroupsTest.php" <<'PHP'
+<?php
+$rows = ['first'=>['a',1],'second'=>['b',2]];
+foreach ($rows as $name=>[$key,$n]) {
+    describe("resource {$name}",function() use ($key,$n){
+        test('tuple',function() use ($key,$n){
+            expect(['a'=>1,'b'=>2])->toHaveKeys(['a','b'],"missing {$key}");
+            expect(['a'=>1,'b'=>2][$key])->toBe($n);
+        });
+    });
+}
+test('default',function(string $key,int $n = 2){
+    expect(strlen($key))->toBe($n);
+})->with(['default'=>['bb'],'explicit'=>['a',1]]);
+test('local slice',function(){
+    $file = tempnam(sys_get_temp_dir(),'read');
+    file_put_contents($file,'abcd');
+    expect(file_get_contents($file,length:2))->toBe('ab');
+    expect(file_get_contents($file,false,null,1,2))->toBe('bc');
+});
+PHP
+php migration/unit.php "$dest/GroupsTest.php" "$dest/groups" || { cat "$dest/groups/report.json"; exit 1; }
+grep -q 'resource first' "$dest/groups/report.json"
+grep -q 'resource second' "$dest/groups/report.json"
+rustc --edition 2021 --test -Dwarnings "$dest/groups/tests.rs" -o "$dest/groups/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/groups/run" | tee "$dest/groups.log"
+grep -q '5 passed; 0 failed' "$dest/groups.log"

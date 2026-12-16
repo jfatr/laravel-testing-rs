@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+mkdir "$dest/sources"
+cat > "$dest/sources/context.php" <<'PHP'
+<?php
+namespace Tests\Samples;
+enum Kind:string { case Remote='remote'; case Office='office'; }
+final class Counter {
+    private int $n = 0;
+    public function shouldFailWith(int $n): self { $this->n = $n; return $this; }
+    public function assertCalls(int $expected = 0): void {
+        expect($this->n)->toBe($expected);
+    }
+    public function assertEmptyCounter(): void { $this->assertCalls(0); }
+}
+trait RecordChecks {
+    protected function recordAssertValue(int $n, \Closure $verify): void {
+        expect($this->readValue($n))->toBe(5);
+        $verify($n);
+    }
+    private function readValue(int $n): int { return $n+1; }
+}
+final class Sample {
+    private const SIZE = 2;
+    public static function assertSize(array $items): void {
+        expect($items)->toHaveCount(self::SIZE);
+    }
+}
+class Export {
+    public static function make(): object {
+        $path = tempnam(sys_get_temp_dir(),'export');
+        file_put_contents($path,'output');
+        return (object)['tempFilePath'=>$path];
+    }
+}
+if (!getenv('UNIT_BOOTSTRAP')) throw new \LogicException('executed during discovery');
+return new class { use RecordChecks; };
+PHP
+cat > "$dest/source.php" <<'PHP'
+<?php
+use Tests\Samples\{Kind,Counter,Export};
+const DAY = 420;
+function shares(): array { return ['exact'=>[intdiv(30 * DAY,100),true],'below'=>[intdiv(30 * DAY,100)-1,false]]; }
+test('shares',function(int $units,bool $expected) {
+    expect($units >= 126)->toBe($expected);
+})->with(shares());
+test('enum',function(Kind $kind) {
+    expect(['office','remote'])->toContain($kind->value);
+})->with(Kind::cases());
+test('fake',function() {
+    $counter = new Counter();
+    $counter->assertEmptyCounter();
+    $counter->shouldFailWith(3);
+    $counter->assertCalls(3);
+});
+test('first row',function() {
+    $found = null;
+    foreach ([3,4] as $n) { $found = $n; break; }
+    expect($found)->toBe(3);
+});
+test('service export',function() {
+    $result = Export::make();
+    expect(file_get_contents($result->tempFilePath))->toBe('output');
+    @unlink($result->tempFilePath);
+    expect(file_exists($result->tempFilePath))->toBeFalse();
+});
+test('spread',function(){
+    $needles = [2,3];
+    expect([1,2,3])->toContain(...$needles);
+    expect([2])->not->toContain(...$needles);
+    expect('día')->toHaveLength(3);
+});
+test('traits',function(){
+    $this->recordAssertValue(4,fn(int $n)=>expect($n)->toBe(4));
+});
+test('static',function(){
+    Tests\Samples\Sample::assertSize([1,2]);
+    $counts = ['one'=>0];
+    $counts['one']++;
+    $expected = [1,2];
+    expect([1,2])->not->toBeEmpty()->each->toBeInt()->toBeGreaterThan(0)
+        ->and([1])->each->toBeIn($expected)
+        ->and([['one'=>1]])->each->toMatchArray(['one'=>1])
+        ->and($counts['one'])->toBe(1);
+});
+test('guard',function(){
+    if (true) { expect(7)->toBe(7); return; }
+    expect(1)->toBe(2);
+});
+PHP
+compile_suite() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1" --sources="$dest/sources"
+    rustc --test --edition=2021 -Dwarnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_suite source
+php -r '
+$r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
+if (count($r["cases"])!==11 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+' "$dest/source/report.json"
+cat > "$dest/boot.php" <<'PHP'
+<?php
+function class_uses_recursive($object) { return class_uses($object); }
+return require __DIR__.'/sources/context.php';
+PHP
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/source/run"
+cat > "$dest/negative.php" <<'PHP'
+<?php
+test('wrong count',function(){ (new Tests\Samples\Counter())->assertCalls(1); });
+PHP
+compile_suite negative
+export UNIT_BOOTSTRAP="$dest/sources/context.php"
+if "$dest/negative/run" > "$dest/error" 2>&1; then exit 1; fi
+grep -q '1 failed' "$dest/error"
+echo '// changed' >> "$dest/sources/context.php"
+if "$dest/source/run" --exact case_2 > "$dest/stale" 2>&1; then exit 1; fi
+grep -q '1 failed' "$dest/stale"
+
+cat > "$dest/functions.php" <<'PHP'
+<?php
+if (!getenv('UNIT_BOOTSTRAP')) throw new LogicException('executed during discovery');
+if (!function_exists('caseUpper')) {
+    function caseUpper(string $input): string { return strtoupper($input); }
+}
+function caseAdd(int $a, int $b = 3): int { return $a+$b; }
+PHP
+cat > "$dest/app.php" <<'PHP'
+<?php
+namespace App;
+require __DIR__.'/functions.php';
+require __DIR__.'/sources/context.php';
+class Policy {
+    public function assertSizeWithinLimit(int $size): void {
+        if ($size>5) throw new \LengthException('too long');
+    }
+}
+PHP
+cat > "$dest/more.php" <<'PHP'
+<?php
+use Tests\Samples\Kind;
+test('global functions', function () {
+    expect(caseUpper('ready'))->toBe('READY');
+    expect(caseAdd(b:4,a:2))->toBe(6);
+    usleep(1);
+});
+test('dynamic unset', function () {
+    $rows = [['a'=>1,'b'=>2]];
+    $key = 'a';
+    unset($rows[0][$key]);
+    expect($rows)->toBe([['b'=>2]]);
+});
+test('selected enum cases',function (Kind $kind) {
+    expect($kind->value)->toBe('office');
+})->with([Kind::Office]);
+test('application precondition',function () {
+    $policy = new App\Policy();
+    $policy->assertSizeWithinLimit(3);
+    expect(fn()=>$policy->assertSizeWithinLimit(6))->toThrow(LengthException::class);
+});
+PHP
+export UNIT_BOOTSTRAP="$dest/app.php"
+php migration/unit.php "$dest/more.php" "$dest/more" --sources="$dest/sources" --sources="$dest/functions.php"
+rustc --test --edition=2021 -Dwarnings "$dest/more/tests.rs" -o "$dest/more/run"
+"$dest/more/run"
+echo '// changed' >> "$dest/functions.php"
+if "$dest/more/run" --exact case_0 > "$dest/changed" 2>&1; then exit 1; fi
+grep -q '1 failed' "$dest/changed"
+
+cat > "$dest/disk.php" <<'PHP'
+<?php
+use Illuminate\Support\Facades\Storage;
+test('protected disk', function () {
+    Storage::fake('local');
+    expect(true)->toBeTrue();
+});
+test('independent', function () { expect(true)->toBeTrue(); });
+PHP
+compile_suite disk
+test "$(grep -c 'FAKE_DISK.lock()' "$dest/disk/tests.rs")" -eq 1

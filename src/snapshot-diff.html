@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Screenshot comparison</title>
+<style>
+body { margin: 2rem; background: #17191f; color: #eee; font: 16px system-ui }
+main { display: flex; flex-wrap: wrap; gap: 1.5rem }
+figure { margin: 0; min-width: 240px; flex: 1 }
+img, canvas { max-width: 100%; display: block; margin-top: .75rem; background: white }
+</style>
+<h1>Screenshot comparison</h1>
+<p id="summary">Changed pixels are highlighted in pink.</p>
+<main>
+<figure>Expected<img id="expected" alt="Pest reference" src="data:image/png;base64,EXPECTED_PNG"></figure>
+<figure>Actual<img id="actual" alt="Current screenshot" src="data:image/png;base64,ACTUAL_PNG"></figure>
+<figure>Changes<canvas></canvas></figure>
+</main>
+<script>
+const images = Array.from(document.images);
+Promise.all(images.map(image => image.decode())).then(() => {
+    const canvas = document.querySelector('canvas');
+    const width = canvas.width = Math.max(...images.map(i => i.naturalWidth));
+    const height = canvas.height = Math.max(...images.map(i => i.naturalHeight));
+    const ctx = canvas.getContext('2d');
+    const [before, after] = images.map(image => {
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(image, 0, 0);
+        return ctx.getImageData(0, 0, width, height);
+    });
+    let count = 0;
+    const a = before.data, b = after.data;
+    for (let i = 0; i < a.length; i += 4) {
+        if (a[i] !== b[i] || a[i+1] !== b[i+1] || a[i+2] !== b[i+2] || a[i+3] !== b[i+3]) {
+            b.set([238, 30, 106, 255], i);
+            count++;
+        } else b[i+3] *= 0.18;
+    }
+    ctx.putImageData(after, 0, 0);
+    document.querySelector('#summary').textContent =
+        images.map(i => i.naturalWidth + ' × ' + i.naturalHeight).join(' → ') +
+        ' · ' + count.toLocaleString() + ' changed pixels in pink';
+});
+</script>
+</html>

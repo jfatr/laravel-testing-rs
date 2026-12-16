@@ -21,7 +21,6 @@ if ($report['review'] || $report['cases'][0]['assertions'] !== 5 ||
 foreach ([
     'use function Custom\\expect;' . substr($input, strpos($input, 'describe')),
     'describe("a",function(){ beforeEach(fn()=>foo()); it("b",function(){expect(1)->toBe(1);}); });',
-    'it("c",function(){expect(1)->toBe("1");});',
     'it("d",function(){expect(true)->toBeTrue()->and(foo())->toBeNull();});',
     'it("e",function(){expect(true)->toBeTrue()->unknown();});',
 ] as $source) {
@@ -31,12 +30,20 @@ foreach ([
 $dir = sys_get_temp_dir().'/pest-native-'.bin2hex(random_bytes(6));
 mkdir($dir,0700);
 try {
-    foreach ([0,1] as $negative) {
-        $source = $negative ? str_replace('toBe(42)', 'toBe(41)', $input) : $input;
+    foreach (['42','41','"42"'] as $negative=>$expected) {
+        $source = str_replace('toBe(42)', "toBe($expected)", $input);
         [, $body] = translatePest($source);
-        $body = str_replace("#[laravel_test]\nasync fn", "#[test]\nfn", $body);
-        file_put_contents("$dir/native.rs",str_replace('app: TestApp','',$body));
-        if (proc_close(proc_open(['rustc','--test',"$dir/native.rs",'-o',"$dir/test"], [],$pipes))) throw new RuntimeException('compile');
+        $driver = <<<'RUST'
+use std::future::Future;
+struct TestApp;
+#[test]
+fn scalars() {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::pin::pin!(pest_1_scalars(TestApp)).poll(&mut cx).is_ready());
+}
+RUST;
+        file_put_contents("$dir/native.rs",$driver."\n".str_replace('#[laravel_test]','',$body));
+        if (proc_close(proc_open(['rustc','--edition=2021','--test',"$dir/native.rs",'-o',"$dir/test"], [],$pipes))) throw new RuntimeException('compile');
         $exit = proc_close(proc_open(["$dir/test"], [1=>['file',"$dir/log",'w']],$pipes));
         if ($exit !== ($negative ? 101 : 0)) throw new RuntimeException('Rust assertion result');
     }

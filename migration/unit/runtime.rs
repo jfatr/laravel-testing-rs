@@ -1,6 +1,4 @@
-//! Data-only transport for standalone Rust tests of trusted PHP application services.
-#![forbid(unsafe_code)]
-#![allow(dead_code)] // A generated suite may use only part of the shared runtime.
+// Data-only transport for standalone Rust tests of trusted PHP application services.
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
@@ -31,9 +29,12 @@ impl Value {
             Text(bytes) => {
                 // PHP accepts decimal exponents and ASCII whitespace, but not
                 // the infinities or NaN spellings accepted by Rust's parser.
-                let Ok(raw) = std::str::from_utf8(bytes) else { return false };
+                let Ok(raw) = std::str::from_utf8(bytes) else {
+                    return false;
+                };
                 let s = raw.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
-                s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'))
+                s.bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'))
                     && s.parse::<f64>().is_ok()
             }
             _ => false,
@@ -112,9 +113,30 @@ impl Value {
         Ok(())
     }
     fn get(&self, key: &Value) -> Result<Value> {
+        // PHP indexes strings by byte, including negative offsets from the end.
+        if let (Text(bytes), Int(offset)) = (self, key) {
+            let index = if *offset < 0 {
+                bytes.len().checked_sub(offset.unsigned_abs() as usize)
+            } else {
+                Some(*offset as usize)
+            };
+            return index
+                .and_then(|i| bytes.get(i))
+                .map(|&byte| Text(vec![byte]))
+                .ok_or_else(|| "string offset out of bounds".into());
+        }
         let Array(entries) = self else {
             return Err("expected array".into());
         };
+        // Packed lists have their integer key at the corresponding position.
+        // Sparse and reordered PHP arrays still need a key lookup.
+        if let Int(index) = key {
+            if let Some((stored, value)) = entries.get(*index as usize) {
+                if stored == key {
+                    return Ok(value.clone());
+                }
+            }
+        }
         entries
             .iter()
             .find(|(k, _)| k == key)
@@ -262,20 +284,61 @@ impl Value {
     }
 }
 
-#[derive(Debug)]
 struct ServiceException {
+    binding: usize,
     classes: Value,
     message: Value,
     exception: Value,
 }
 
+// Keep the full PHP values for exception matching and callbacks, but never
+// dump the exception message or object into libtest and batch diagnostics.
+impl std::fmt::Debug for ServiceException {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, out)
+    }
+}
+
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("unexpected exception from PHP service")
+        write!(out, "ServiceException at PHP binding {}", self.binding)?;
+        let Array(classes) = &self.classes else {
+            return Ok(());
+        };
+        let Some((Int(0), Text(bytes))) = classes.first() else {
+            return Ok(());
+        };
+        if bytes.len() <= 160
+            && !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\\'))
+        {
+            write!(out, " ({})", String::from_utf8_lossy(bytes))?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for ServiceException {}
+
+#[derive(Debug)]
+struct Skipped(String);
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "skipped: {}", self.0)
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+fn skip_case(reason: Value) -> Result<()> {
+    let Text(bytes) = reason else {
+        return Err("skip reason must be text".into());
+    };
+    Err(Box::new(Skipped(String::from_utf8(bytes)?)))
+}
 
 fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
     if let Err(error) = result {
@@ -320,9 +383,40 @@ struct IdleChannel {
     reader: BufReader<Box<dyn std::io::Read + Send>>,
     lease: std::fs::File,
 }
+// Storage::fake clears a disk shared by all PHP workers of this test binary.
+static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 
+// Application-created exports use PHP's own sys_get_temp_dir(). Only a
+// fresh CLI process can give it a case-local root before PHP starts.
+struct CaseDirectory(std::path::PathBuf);
+
+impl CaseDirectory {
+    fn create() -> Result<Self> {
+        let root = std::env::temp_dir().canonicalize()?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = root.join(format!("unit-{}-{id}", std::process::id()));
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for CaseDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Application {
+    tokens: std::collections::HashMap<usize, Value>,
+    _directory: Option<CaseDirectory>,
     helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
     callbacks: Vec<CallbackFn>,
     depth: usize,
@@ -335,6 +429,13 @@ struct Application {
 }
 
 impl Application {
+    fn isolated() -> Result<Self> {
+        if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
+            return Err("application temporary files require a fresh PHP CLI process".into());
+        }
+        Self::cli(Some(CaseDirectory::create()?))
+    }
+
     fn start() -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
@@ -349,11 +450,13 @@ impl Application {
                     drop(idle);
                     writeln!(channel.input, "keep {suite}")?;
                     return Ok(Self {
+                        _directory: None,
                         child: None,
                         persistent: true,
                         input: Some(channel.input),
                         reader: channel.reader,
                         lease: Some(channel.lease),
+                        tokens: Default::default(),
                         helper_locals: Default::default(),
                         callbacks: Vec::new(),
                         depth: 0,
@@ -388,11 +491,13 @@ impl Application {
                     false
                 };
                 return Ok(Self {
+                    _directory: None,
                     child: None,
                     persistent,
                     input: Some(Box::new(input)),
                     reader,
                     lease: Some(lease),
+                    tokens: Default::default(),
                     helper_locals: Default::default(),
                     callbacks: Vec::new(),
                     depth: 0,
@@ -400,9 +505,29 @@ impl Application {
             }
             return Err("No free Octane slot".into());
         }
-        let mut child = Command::new("php")
+        Self::cli(None)
+    }
+
+    fn cli(directory: Option<CaseDirectory>) -> Result<Self> {
+        let bindings = std::env::current_exe()?.with_file_name("bindings.php");
+        Self::spawn(directory, bindings, Command::new("php"))
+    }
+
+    fn spawn(
+        directory: Option<CaseDirectory>,
+        bindings: std::path::PathBuf,
+        mut command: Command,
+    ) -> Result<Self> {
+        command.env_remove("UNIT_CASE_TEMP");
+        if let Some(dir) = &directory {
+            command
+                .arg("-d")
+                .arg(format!("sys_temp_dir={}", dir.0.display()))
+                .env("UNIT_CASE_TEMP", &dir.0);
+        }
+        let mut child = command
             .args(["-d", "display_errors=stderr"])
-            .arg(std::env::current_exe()?.with_file_name("bindings.php"))
+            .arg(bindings)
             .arg(
                 std::env::var_os("UNIT_BOOTSTRAP")
                     .ok_or("set UNIT_BOOTSTRAP to a trusted PHP autoloader")?,
@@ -415,10 +540,12 @@ impl Application {
             as Box<dyn std::io::Read + Send>);
         Ok(Self {
             input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
+            _directory: directory,
             child: Some(child),
             persistent: false,
             lease: None,
             reader,
+            tokens: Default::default(),
             helper_locals: Default::default(),
             callbacks: Vec::new(),
             depth: 0,
@@ -449,6 +576,42 @@ impl Application {
         let result = handler(self, args);
         self.depth -= 1;
         result
+    }
+
+    // Keep common token-loop operations local. PHP handles coercions and overflow.
+    fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        let local = match (op, args.as_slice()) {
+            ("token", []) => {
+                if let Some(value) = self.tokens.get(&id) {
+                    return Ok(value.clone());
+                }
+                let value = self.call(id, args)?;
+                self.tokens.insert(id, value.clone());
+                return Ok(value);
+            }
+            ("array", [v]) => Some(Bool(matches!(v, Array(_)))),
+            ("contains", [v @ (Int(_) | Text(_)), Array(items), Bool(true)]) => {
+                Some(Bool(items.iter().any(|(_, item)| item == v)))
+            }
+            ("concat", [Text(left), Text(right)]) => {
+                let mut bytes = Vec::with_capacity(left.len() + right.len());
+                bytes.extend_from_slice(left);
+                bytes.extend_from_slice(right);
+                Some(Text(bytes))
+            }
+            ("key", [Int(i)]) => Some(Int(*i)),
+            ("inc", [Int(i)]) => i.checked_add(1).map(Int),
+            ("dec", [Int(i)]) => i.checked_sub(1).map(Int),
+            ("add", [Int(a), Int(b)]) => a.checked_add(*b).map(Int),
+            ("sub", [Int(a), Int(b)]) => a.checked_sub(*b).map(Int),
+            ("lt", [Int(a), Int(b)]) => Some(Bool(a < b)),
+            ("ge", [Int(a), Int(b)]) => Some(Bool(a >= b)),
+            _ => None,
+        };
+        if let Some(value) = local {
+            return Ok(value);
+        }
+        self.call(id, args)
     }
 
     fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
@@ -493,6 +656,7 @@ impl Application {
                 return Err("invalid exception".into());
             }
             return Err(Box::new(ServiceException {
+                binding: id,
                 classes,
                 message,
                 exception,
@@ -559,4 +723,42 @@ impl Drop for Application {
             let _ = std::io::copy(&mut self.reader, &mut std::io::sink());
         }
     }
+}
+
+fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
+    let Array(rows) = rows else {
+        return Err("invalid architecture facts".into());
+    };
+    if rows.is_empty() {
+        return Err("empty architecture selection".into());
+    }
+    for (_, row) in rows {
+        let name = row.get(&Int(0))?;
+        let Text(bytes) = &name else {
+            return Err("missing architecture name".into());
+        };
+        let class = std::str::from_utf8(bytes)?;
+        let matches = match rule {
+            "toBeClasses" => row.get(&Int(1))? == Bool(true),
+            "toBeEnums" => row.get(&Int(2))? == Bool(true),
+            "toHaveSuffix" => class.ends_with(target),
+            "toImplement" => row.get(&Int(3))?.check("toContain", &text(target))?,
+            "toHaveMethod" => row
+                .get(&Int(4))?
+                .check("toContain", &text(target.to_ascii_lowercase().as_str()))?,
+            "toUse" => {
+                let Array(uses) = row.get(&Int(5))? else {
+                    return Err("missing dependencies".into());
+                };
+                let namespace = format!("{target}\\");
+                uses.iter().any(|(_,v)| matches!(v, Text(dep) if dep==target.as_bytes() || dep.starts_with(namespace.as_bytes())))
+            }
+            _ => return Err("unsupported architecture predicate".into()),
+        };
+        assert_ne!(
+            matches, negative,
+            "{class}: {rule} {target} (negated={negative})"
+        );
+    }
+    Ok(())
 }

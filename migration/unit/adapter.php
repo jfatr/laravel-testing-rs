@@ -3,10 +3,20 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+// Optional integration supplied only by the trusted CLI bootstrap. No
+// methods or class names are taken from the browser request.
+interface BrowserFixtureSync
+{
+    public function beforeService(): void;
+    public function afterService(mixed $result): void;
+}
+
 // Handles are local to one process. Retain objects until the case ends.
 final class Registry
 {
+    public static ?BrowserFixtureSync $browserSync = null;
     public static array $objects = [];
+    public static array $environment = [];
     public static array $queryCounts = [];
     public static mixed $context;
     public static mixed $input = STDIN;
@@ -18,6 +28,7 @@ final class Registry
 final class FixtureCertificates
 {
     private static ?\WeakMap $owned = null;
+    private static array $exports = [];
 
     private static function options(array $options): array
     {
@@ -51,10 +62,17 @@ final class FixtureCertificates
                 $key = self::owned($args[2],\OpenSSLAsymmetricKey::class);
                 $value = openssl_csr_sign($request,$issuer,$key,$args[3],self::options($args[4] ?? []),$args[5] ?? 0);
                 break;
+            case 'openssl_pkey_get_private':
+                // Only re-import unencrypted material exported by this case.
+                if (!is_string($args[0]) || !isset(self::$exports[hash('sha256',$args[0])]))
+                    throw new \Error('Expected an exported case fixture');
+                $value = openssl_pkey_get_private($args[0]);
+                break;
             case 'openssl_pkey_get_details':
                 return openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
             case 'openssl_pkey_export':
                 $ok = openssl_pkey_export(self::owned($args[0],\OpenSSLAsymmetricKey::class),$output,$args[1] ?? null);
+                if ($ok && !isset($args[1])) self::$exports[hash('sha256',$output)] = true;
                 return [$ok,$output];
             case 'openssl_x509_export':
                 $ok = openssl_x509_export(self::owned($args[0],\OpenSSLCertificate::class),$output,$args[1] ?? true);
@@ -74,6 +92,7 @@ final class FixtureCertificates
     public static function clear(): void
     {
         self::$owned = null;
+        self::$exports = [];
     }
 }
 
@@ -291,6 +310,16 @@ function offsetValue(\ArrayAccess $object, mixed $key): mixed
     return $object[$key];
 }
 
+function browserModules(array $values): array
+{
+    if (!array_is_list($values)) throw new \InvalidArgumentException('Expected browser module list');
+    return array_map(static function ($value): string {
+        if ($value instanceof \BackedEnum) return (string)$value->value;
+        if (is_string($value)) return $value;
+        throw new \InvalidArgumentException('Expected browser module name or backed enum');
+    },$values);
+}
+
 function context(): object
 {
     if (!is_object(Registry::$context)) throw new \RuntimeException('Bootstrap must return a test context');
@@ -334,6 +363,116 @@ function traitFixture(string $name, array $requirements): mixed
         return (function () use ($name) { return static::$name(); })->call($instance);
     }
     throw new \Error('Expected a method from a declared test trait');
+}
+
+function browserFooterAmount(mixed $raw, string $format): ?float
+{
+    if ($raw===null || $raw==='') return null;
+    $value=preg_replace('/[^\d.,-]/','',(string)$raw) ?? '';
+    if ($format==='spanish') return (float)str_replace(['.',','],['','.'],$value);
+    if ($format!=='mixed') throw new \LogicException('Unknown footer format');
+    $comma=strrpos($value,',');
+    $point=strrpos($value,'.');
+    if ($comma!==false && $point!==false) {
+        $value=str_replace($comma>$point ? '.' : ',','',$value);
+        return (float)str_replace(',','.',$value);
+    }
+    $position=$comma!==false ? $comma : $point;
+    if ($position===false) return (float)$value;
+    $replacement=strlen($value)-$position===3 ? '.' : '';
+    return (float)str_replace($value[$position],$replacement,$value);
+}
+
+function browserCellCounts(array $cells, int $width, array $indices): array
+{
+    if (count($cells)<$width) throw new \RuntimeException("Expected at least $width table cells");
+    return array_map(static fn(int $index): int => (int)$cells[$index],$indices);
+}
+
+function browserNumber(string $raw, string $mode): int|float
+{
+    if ($mode==='integer') return (int)$raw;
+    if ($mode==='digits') {
+        $digits=preg_replace('/[^\d-]/u','',$raw) ?? '';
+        if ($digits==='') throw new \RuntimeException('Expected a signed integer in the displayed text');
+        return (int)$digits;
+    }
+    if ($mode==='total') {
+        if (preg_match('/de\s+([\d.]+)/u',$raw,$matches)!==1) throw new \RuntimeException('Missing pagination total');
+        return (int)str_replace('.','',$matches[1]);
+    }
+    if ($mode!=='amount') throw new \LogicException('Unknown browser number format');
+    $number=preg_replace('/[^\d,.-]/u','',$raw) ?? '';
+    $number=str_replace(['.',','],['','.'],$number);
+    if ($number==='' || !is_numeric($number)) throw new \RuntimeException('Invalid localized amount');
+    return (float)$number;
+}
+
+function browserNotificationFile(): string
+{
+    $path=getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !app()->environment('testing')) throw new \Error('Expected isolated browser notifications');
+    return dirname($path).'/notifications.jsonl';
+}
+
+function browserNotifications(): void
+{
+    \Illuminate\Support\Facades\Notification::fake();
+    if (file_put_contents(browserNotificationFile(),'',LOCK_EX)===false) throw new \Error('Cannot prepare notifications');
+}
+
+function browserAssertSentTo(object $recipient, string $notification): void
+{
+    $fake=notificationFake(\Illuminate\Support\Facades\Notification::getFacadeRoot());
+    if ($fake->sent($recipient,$notification)->isNotEmpty()) return;
+    $expected=[$recipient::class,(string)$recipient->getKey(),$notification];
+    $file=fopen(browserNotificationFile(),'rb');
+    if (!$file) throw new \Error('Cannot read notifications');
+    try {
+        if (!flock($file,LOCK_SH)) throw new \Error('Cannot lock notifications');
+        while (($line=fgets($file))!==false) {
+            if (json_decode($line,true,flags:JSON_THROW_ON_ERROR)===$expected) return;
+        }
+    } finally {
+        fclose($file);
+    }
+    throw new \AssertionError("Expected $notification for ".$recipient::class);
+}
+
+function browserHttpResponses(array $responses): void
+{
+    $path=getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !app()->environment('testing')) throw new \Error('Expected isolated browser HTTP fixtures');
+    $plan=json_encode($responses,JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+    if (file_put_contents(dirname($path).'/http-responses.json',$plan,LOCK_EX)!==strlen($plan)) {
+        throw new \Error('Cannot write browser HTTP responses');
+    }
+    \Illuminate\Support\Facades\Http::preventStrayRequests();
+    \Illuminate\Support\Facades\Http::fake(array_map(
+        static fn (array $reply)=>\Illuminate\Support\Facades\Http::response(...$reply),$responses));
+}
+
+// Define the same constant Pennant resolver in both Laravel applications.
+// Never transfer closures or executable PHP between processes.
+function browserFeature(string $feature, bool $enabled): void
+{
+    $path=getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !app()->environment('testing')) throw new \Error('Expected an isolated browser feature');
+    \Laravel\Pennant\Feature::define($feature,static fn (): bool => $enabled);
+    $line=json_encode([$feature,$enabled],JSON_THROW_ON_ERROR)."\n";
+    if (file_put_contents(dirname($path).'/features.jsonl',$line,FILE_APPEND|LOCK_EX)!==strlen($line)) {
+        throw new \Error('Cannot write browser feature');
+    }
+}
+
+// Use the same isolated root as TestingBridge across requests and the CLI.
+function browserDisk(string $disk): void
+{
+    $path = getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !preg_match('/^[A-Za-z0-9_-]+$/D',$disk)) throw new \Error('Invalid browser disk');
+    \Illuminate\Support\Facades\Storage::set($disk, \Illuminate\Support\Facades\Storage::build([
+        'driver'=>'local','root'=>dirname($path).'/disks/'.$disk,
+    ]));
 }
 
 function notificationFake(\Illuminate\Support\Testing\Fakes\NotificationFake $fake): \Illuminate\Support\Testing\Fakes\NotificationFake
@@ -432,6 +571,7 @@ final class TemporaryFiles
 
     public static function directory(): string
     {
+        if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
         if (self::$directory === null) {
             $root = realpath(sys_get_temp_dir());
             if ($root === false) throw new \Error('Missing temporary directory');
@@ -447,6 +587,21 @@ final class TemporaryFiles
         return self::$directory;
     }
 
+    private static ?string $originalBase = null;
+
+    public static function fixtureRoot(string $dir): void
+    {
+        if (!defined('UNIT_PRIVATE_TEMP') || self::$originalBase!==null ||
+            !preg_match('~^tests/Support/Fixtures/[a-zA-Z0-9_-]+/$~D',$dir))
+            throw new \Error('Expected an isolated fixture directory');
+        $base = self::directory().'/application';
+        if (file_exists($base) || is_link($base) || !mkdir($base.'/'.$dir,0700,true))
+            throw new \Error('Cannot prepare temporary application root');
+        self::$originalBase = \app()->basePath();
+        \app()->setBasePath($base);
+        if (\base_path()!==$base) throw new \Error('Cannot redirect fixture output');
+    }
+
     public static function create(string $prefix): string
     {
         $path = tempnam(self::directory(),$prefix);
@@ -456,8 +611,13 @@ final class TemporaryFiles
 
     public static function clear(): void
     {
+        if (self::$originalBase!==null) {
+            \app()->setBasePath(self::$originalBase);
+            self::$originalBase = null;
+        }
         $dir = self::$directory;
         self::$directory = null;
+        if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
         if ($dir === null || is_link($dir) || !is_dir($dir)) return;
         $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
         foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
@@ -471,6 +631,8 @@ final class TemporaryFiles
     {
         $dir = self::$directory;
         $parent = dirname($path);
+        if (defined('UNIT_PRIVATE_TEMP') && ($parent===UNIT_PRIVATE_TEMP ||
+            (dirname($parent)===UNIT_PRIVATE_TEMP && !is_link($parent)))) $dir = UNIT_PRIVATE_TEMP;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
@@ -513,6 +675,27 @@ final class TemporaryFiles
         return file_put_contents($path,$data);
     }
 
+    public static function permissions(string $path,int $mode): bool
+    {
+        self::check($path);
+        if (!defined('UNIT_PRIVATE_TEMP') || !is_file($path) || !in_array($mode,[0600,0700],true))
+            throw new \Error('Expected an isolated fixture');
+        return chmod($path,$mode);
+    }
+
+    public static function copyLocal(string $from, string $to): bool
+    {
+        self::check($to);
+        if (!stream_is_local($from) || str_contains($from,'://') || !is_file($from)) throw new \Error('Expected a local source');
+        return copy($from,$to);
+    }
+
+    public static function touch(string $path): bool
+    {
+        self::check($path);
+        return touch($path);
+    }
+
     public static function remove(string $path, bool $quiet): bool
     {
         self::check($path);
@@ -520,10 +703,23 @@ final class TemporaryFiles
     }
 }
 
-function readLocalFile(string $path): string|false
+function decodeBrowserBlob(string $encoded): string
+{
+    $bytes=base64_decode($encoded,true);
+    if ($bytes===false) throw new \RuntimeException('Invalid recorded browser file');
+    return $bytes;
+}
+
+function localSha256(string $path): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
-    return file_get_contents($path);
+    return hash_file('sha256',$path);
+}
+
+function readLocalFile(string $path,int $offset = 0,?int $length = null): string|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
+    return file_get_contents($path,false,null,$offset,$length);
 }
 
 function instanceMatches(mixed $value, mixed $type): bool
@@ -834,13 +1030,23 @@ function dispatch(string $line): void
     $index = 1;
     while ($index < count($words)) $args[] = token($words,$index);
     try {
+        Registry::$browserSync?->beforeService();
         $result = invokeService((int)$words[0],$args);
+        Registry::$browserSync?->afterService($result);
     } catch (\Exception $e) {
         if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }
     reply(encode($result));
+}
+
+// A reused worker must restore even a variable explicitly removed by a test.
+function setTestEnvironment(string $setting): bool
+{
+    $name = explode('=', $setting, 2)[0];
+    Registry::$environment[$name] ??= getenv($name, true);
+    return putenv($setting);
 }
 
 function runSession(array $streams, mixed $context, bool $octane): void
@@ -865,7 +1071,12 @@ function runSession(array $streams, mixed $context, bool $octane): void
             \Mockery::close();
         }
     } finally {
+        foreach (Registry::$environment as $name=>$value) {
+            putenv($value===false ? $name : "$name=$value");
+        }
+        Registry::$environment = [];
         Registry::$queryCounts = [];
+        Registry::$browserSync = null;
         Registry::$objects = [];
         Registry::$context = null;
         Registry::$input = Registry::$output = null;
@@ -877,8 +1088,166 @@ function runSession(array $streams, mixed $context, bool $octane): void
 }
 
 if (!isset($octaneStream)) {
+    $root = getenv('UNIT_CASE_TEMP');
+    if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
+        realpath($root)===$root && !is_link($root)) define('UNIT_PRIVATE_TEMP',$root);
     runSession([STDIN,STDOUT],require $argv[1],false);
 } elseif (!isset($reuseSession)) {
     // Older launchers run the adapter as part of the first include.
     runSession($octaneStream,$octaneContext,true);
+}
+
+function verifiedFake(object $object, string $class, string $hash): object
+{
+    $file = (new \ReflectionClass($object))->getFileName();
+    if ($object::class!==$class || !$file || hash_file('sha256',$file)!==$hash)
+        throw new \LogicException('Unexpected test double or changed assertion source');
+    return $object;
+}
+
+function fakeField(object $object, string $field): mixed
+{
+    $property = new \ReflectionProperty($object,$field);
+    if ($property->isStatic() || $property->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance field on the test double');
+    return $property->getValue($object);
+}
+
+function recordHistory(\Closure $append): callable
+{
+    $entries = new class($append) extends \ArrayObject {
+        public function __construct(private \Closure $append) { parent::__construct(); }
+        public function offsetSet(mixed $key, mixed $value): void
+        {
+            if ($key!==null) throw new \LogicException('Expected an appended transaction');
+            ($this->append)($value);
+        }
+    };
+    return \GuzzleHttp\Middleware::history($entries);
+}
+
+function pdfToolStatus(string $tool): int
+{
+    $path = getenv('PATH');
+    if ($path===false) throw new \Error('Missing PATH for the PDF tool probe');
+    foreach (explode(PATH_SEPARATOR,$path) as $dir) {
+        $binary = ($dir==='' ? '.' : $dir).'/'.$tool;
+        if (is_file($binary) && is_executable($binary)) return 0;
+    }
+    return 1;
+}
+
+function applicationGuard(object $service, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($service,$method);
+    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!=='void' ||
+        !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
+        throw new \Error('Expected an application precondition');
+    return $ref->getClosure($service);
+}
+
+function localImagePath(string $path): string
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local image');
+    return $path;
+}
+
+function applicationFunction(string $name, string $hash): \Closure
+{
+    $function = new \ReflectionFunction($name);
+    $path = $function->getFileName();
+    if (!$path || hash_file('sha256',$path)!==$hash) throw new \LogicException('Application function changed: '.$name);
+    return $function->getClosure();
+}
+
+function stringOffset(mixed $key): string
+{
+    if (!is_string($key) || !is_string(array_key_first([$key=>true])))
+        throw new \Error('Expected a non-integer string key for unset');
+    return $key;
+}
+
+function fakeMethod(object $object, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($object,$method);
+    if ($ref->isStatic() || $ref->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance method on the test double');
+    return $ref->getClosure($object);
+}
+
+// Read a frozen count map as data only. Do not execute a PHP include.
+function literalBaseline(string $path): array
+{
+    $root = realpath(\base_path('tests/Support/Arch/Baselines'));
+    $file = realpath($path);
+    if (!$root || !$file || !str_starts_with($file,$root.'/') || !str_ends_with($file,'.php'))
+        throw new \LogicException('Expected a local test baseline');
+    $parser = (new \PhpParser\ParserFactory)->createForNewestSupportedVersion();
+    $body = $parser->parse(readLocalFile($file));
+    if (count($body)!==1 || !$body[0] instanceof \PhpParser\Node\Stmt\Return_ ||
+        !$body[0]->expr instanceof \PhpParser\Node\Expr\Array_)
+        throw new \LogicException('Expected a literal return array');
+    $result = [];
+    foreach ($body[0]->expr->items as $item) {
+        if (!$item || $item->byRef || $item->unpack || !$item->key instanceof \PhpParser\Node\Scalar\String_ ||
+            !$item->value instanceof \PhpParser\Node\Scalar\Int_)
+            throw new \LogicException('Expected literal baseline counts');
+        $result[$item->key->value] = $item->value->value;
+    }
+    return $result;
+}
+
+function readLocalLines(string $path,int $flags = 0): array|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path) ||
+        ($flags & ~(FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES))) throw new \Error('Expected local text file');
+    return file($path,$flags);
+}
+
+function schemaClass(mixed $class): string
+{
+    if (!is_string($class) || !is_subclass_of($class,\LaravelJsonApi\Contracts\Schema\Schema::class))
+        throw new \Error('Expected a JSON:API schema class');
+    return $class;
+}
+
+// Read symbols and references from the application at execution time.
+// This uses the underlying architecture parser, never the Pest plugin.
+function architectureFacts(array $filters): array
+{
+    [$targets,$ignore,$classes,$parent,$methods] = $filters;
+    $uses = in_array('toUse',$methods,true);
+    $interfaces = in_array('toImplement',$methods,true);
+    $methodNames = in_array('toHaveMethod',$methods,true);
+    if ($uses) \PHPUnit\Architecture\Services\ServiceContainer::init();
+    $root = realpath(\app_path());
+    if (!$root) throw new \RuntimeException('Application directory not found');
+    $rows = [];
+    foreach ($targets as $target) {
+        $path = $root.'/'.str_replace('\\','/',substr($target,4));
+        if (is_dir($path)) {
+            $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path,\FilesystemIterator::SKIP_DOTS));
+        } elseif (is_file($path.'.php')) {
+            $files = [new \SplFileInfo($path.'.php')];
+        } else throw new \RuntimeException("Missing architecture target $target");
+        foreach ($files as $file) {
+            if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php') continue;
+            $name = 'App\\'.str_replace('/','\\',substr($file->getPathname(),strlen($root)+1,-4));
+            foreach ($ignore as $prefix) if (str_starts_with($name,$prefix)) continue 2;
+            $reflection = new \ReflectionClass($name);
+            if ($reflection->getName()!==$name || realpath($reflection->getFileName())!==$file->getRealPath())
+                throw new \RuntimeException("Architecture symbol does not match $name");
+            $class = !$reflection->isTrait() && !$reflection->isInterface() && !$reflection->isEnum();
+            if (($classes && !$class) || ($parent && !$reflection->isSubclassOf($parent))) continue;
+            $dependencies = [];
+            if ($uses) {
+                $description = \PHPUnit\Architecture\Elements\ObjectDescription::make($file->getPathname());
+                if (!$description || $description->name!==$name) throw new \RuntimeException("Cannot inspect $name");
+                $dependencies = array_values(array_unique(iterator_to_array($description->uses)));
+            }
+            $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
+                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies];
+        }
+    }
+    return $rows;
 }

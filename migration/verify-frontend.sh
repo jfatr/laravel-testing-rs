@@ -13,8 +13,14 @@ test('frontend role', function(): void {
     expect($tab->text('#status'))->toBe('owner reports');
 });
 test('frontend relative', function(): void {
-    $tab = visit($this->frontendUrl('details.html?row=3'));
+    $tab = visit($this->frontendUrl(\Tests\Pages\Panel::DETAILS));
     $tab->assertVisible('#selection');
+});
+test('frontend variable path', function(): void {
+    $label='chosen';
+    $path='details.html?label='.$label;
+    $tab=visit($this->frontendUrl($path));
+    expect($tab->text('#selection'))->toBe('second?label=chosen');
 });
 PHP
 translator="$PWD/migration/migrate.php"
@@ -35,12 +41,25 @@ pub async fn sign_in(_: &crate::TestApp, page: &crate::laravel_browser::Page, ro
     email: Option<&str>, modules: &[&str]) -> Result<(), String> {
     assert_eq!(role, "browsingAsCompanyUser");
     assert_eq!(email, Some("owner@example.test"));
-    assert_eq!(modules, &["reports"]);
+    assert!(matches!(modules, ["reports"] | ["reports", "exports"]));
     page.click("#choose-owner").await;
     assert_eq!(page.text("#status").await, "owner reports");
     Ok(())
 }
 RUST
+    cat > ModelTest.php <<'PHP'
+<?php
+test('frontend model', function () {
+    $screen = visit($this->frontendSignInEntrypoint());
+    $modules = ['reports'];
+    $address = 'owner@example.test';
+    $owner = $this->browsingAsCompanyUser(page: $screen, contractedModules: [...$modules, 'exports'], email: $address);
+    expect($owner->fresh()->name)->toBe('owner@example.test');
+    $owner->forceDelete();
+    $this->parkBrowserPage($screen);
+});
+PHP
+    LARAVEL_TEST_ROLE_MODELS=1 php "$translator" ModelTest.php model.rs
     php "$translator" RoleTest.php roles.rs
     for change in 's/assets/..\/other/' 's/Http::fake();/Http::fake([]);/' 's/($tab, /($other, /' 's/CompanyUser/Unknown/' 's/Outbox::fake();/Other::fake();/' 's/expect($tab/Http::fake(); expect($tab/' 's/expect($tab/expect($owner/'; do
         sed "$change" RoleTest.php > Bad.php
@@ -54,6 +73,13 @@ cat > "$dest/router.php" <<'PHP'
 <?php
 use Illuminate\Support\Facades\{Facade,Mail,Http,Storage};
 $path = parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if ($path==='/account') {
+    $db = new PDO('sqlite:'.dirname(getenv('LARAVEL_TEST_EFFECTS')).'/accounts.sqlite');
+    $name = $db->query('SELECT name FROM accounts')->fetchColumn();
+    $db->exec("UPDATE accounts SET name='seen'");
+    echo '<div id="name">'.htmlspecialchars($name).'</div>';
+    return;
+}
 if (!in_array($path,['/api/auth/csrf','/selected'],true)) return false;
 require getenv('BRIDGE_ROOT').'/php/vendor/autoload.php';
 $app = new Illuminate\Foundation\Application(__DIR__);

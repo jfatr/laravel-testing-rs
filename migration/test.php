@@ -7,7 +7,7 @@ try {
     $examples=[
         ['literal', 'it("ok",function(){visit("/")->assertSee("A")->assertDontSee("B");});',0,1],
         ['dynamic', 'it("dynamic",function(){visit("/")->assertSee($s);});',2,0],
-        ['partial', 'it("partial",function(){visit("/")->assertSee("A")->screenshot();});',2,0],
+        ['partial', 'it("partial",function(){visit("/")->assertSee("A")->unsupportedAction();});',2,0],
         ['side effect', 'file_put_contents("'.$dir.'/executed","x");it("bad",function(){visit("/")->assertSee("A");});',2,0],
         ['hooks', 'beforeEach(function(){seed();});it("bad",function(){visit("/")->assertSee("A");});',2,0],
         ['dataset', 'it("bad",function(){visit("/")->assertSee("A");})->with("data");',2,0],
@@ -38,6 +38,16 @@ try {
     check(proc_close($proc) === 2, 'invalid source must require review');
     $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
     check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
+    $subset = static function (array $files) use ($dir): int {
+        $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
+        return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));
+    };
+    check($subset(['src/../src/BTest.php'])!==0 && !file_exists("$dir/tests/selected.rs"),'reject paths absent from the source inventory');
+    check($subset(['src/BTest.php'])===0,'compile only the requested file');
+    $selected=json_decode(file_get_contents("$dir/tests/selected.rs.json"),true,flags:JSON_THROW_ON_ERROR);
+    check($selected['filtered'] && array_keys($selected['sources'])===['src/BTest.php'] &&
+        $selected['cases']===array_values(array_filter($manifest['cases'],fn ($r)=>$r['file']==='src/BTest.php')),
+        'filtered suites keep the same names, source hashes and line numbers');
     $reuse = static function () use ($dir): int {
         $cmd = [PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','grouped','--combined','.','--reuse'];
         return proc_close(proc_open($cmd, [2=>['file',"$dir/errors",'w']], $pipes, $dir));
@@ -81,8 +91,8 @@ SOURCE;
     check($plan['review']===0 && $plan['cases'][0]['assertions']===6,'browser assertion count');
     check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
         str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
-        str_contains($rust,'app.assert_visibility(&page, "#pending", false)') && str_contains($rust,'assert!(!page.text('),'browser actions');
-    // The page-object version must produce the exact same executable body.
+        str_contains($rust,'browser.assert_visibility(&page, "#pending", false)') && str_contains($rust,'.text_content().await'),'browser actions');
+    // Ignore source locations and how adjacent actions batch their counters.
     $basePage = <<<'SOURCE'
 <?php
 namespace Tests\Pages;
@@ -144,8 +154,12 @@ SOURCE;
     file_put_contents("$dir/Shop.php",$shopPage);
     putenv("LARAVEL_TEST_PAGES=$dir/Form.php".PATH_SEPARATOR."$dir/Shop.php");
     [$compiled,$pageRust] = translatePest($pageTest);
+    // Compare the expanded operations independently of the async scopes
+    // introduced for Page Object chains in debug builds.
+    $pageRust=str_replace(["    Box::pin(async {\n","    Result::Ok(()) }).await?;\n"],'',$pageRust);
     check($compiled['review']===0 && count($compiled['page_sources'])===2 &&
-        $pageRust===$rust,'page method expansion: '.json_encode($compiled));
+        preg_replace('/at PHP line [0-9]+|pest_cases_[a-f0-9]+|    _checks\.set\(.*\n/','',$pageRust)===
+        preg_replace('/at PHP line [0-9]+|pest_cases_[a-f0-9]+|    _checks\.set\(.*\n/','',$rust),'page method expansion: '.json_encode($compiled));
     foreach (['recursiveSelector()','impureSelector()','unsupported()','again()','submit()->open()','search($dynamic)','enter("a","b")'] as $invalid) {
         [$bad,$code] = translatePest(str_replace("search('strawberry')->submit()",$invalid,$pageTest));
         check($bad['review']===1 && $code==='','invalid page method: '.$invalid);
@@ -175,6 +189,7 @@ struct Page;
 struct Driver;
 impl TestApp {
     async fn visit(&self, url:&str) -> Page { assert_eq!(url,"/start"); Page }
+    async fn pest_desktop(&self, _: &Page) -> Result<(), &'static str> { Ok(()) }
 }
 impl Page {
     async fn visit(&self, url:&str) { assert_eq!(url,"/shop?tab=1"); }
@@ -183,18 +198,19 @@ impl Page {
         assert_eq!((field,text),("input[type=\"search\"]","strawberry"));
     }
     async fn click(&self, target:&str) { assert_eq!(target,"internal:role=button[name=\"Search\"i]"); }
-    async fn text(&self, field:&str) -> String { assert_eq!(field,"#result"); "blueberry".into() }
     fn url(&self) -> String { "/shop?tab=1".into() }
 }
 mod tokio {
     pub mod time { pub async fn sleep(_:std::time::Duration) { panic!("unexpected wait"); } }
 }
 trait Probe {
+    async fn text_content(self) -> Result<Option<String>, &'static str>;
     fn first(self) -> Self;
     async fn is_enabled(self) -> Result<bool,()>;
     async fn is_visible(self) -> Result<bool,()>;
 }
 impl Probe for bool {
+    async fn text_content(self) -> Result<Option<String>, &'static str> { Ok(Some("blueberry".into())) }
     async fn is_enabled(self) -> Result<bool,()> { Ok(self) }
     fn first(self) -> Self { self }
     async fn is_visible(self) -> Result<bool,()> { Ok(self) }
@@ -202,20 +218,22 @@ impl Probe for bool {
 impl Driver {
     async fn goto(&self, _: &str, _: Option<()>) -> Result<(),()> { panic!("unexpected navigation") }
     fn locator(&self, selector:&str) -> bool {
-        match selector { "input[type=\"search\"]"=>true, "#pending"=>false, _=>panic!("wrong selector") }
+        match selector { "input[type=\"search\"]"=>true, "#pending"=>false, "#result"=>true, _=>panic!("wrong selector") }
     }
 }
 mod laravel_browser {
     pub(crate) use super::Page;
     pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
     pub mod playwright_rs {
+        pub mod protocol { pub type GotoOptions = (); }
         pub struct Check(bool);
         pub fn expect(visible:bool) -> Check { Check(visible) }
         impl Check {
+            pub fn with_timeout(self, _:std::time::Duration) -> Self { self }
             pub fn not(self) -> Self { Check(!self.0) }
             pub async fn to_be_enabled(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
             pub async fn to_be_disabled(self) -> Result<(),()> { (!self.0).then_some(()).ok_or(()) }
-            pub async fn to_be_visible(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
+            pub async fn to_be_visible(self) -> Result<(),&'static str> { self.0.then_some(()).ok_or("hidden") }
         }
     }
 }
@@ -246,6 +264,10 @@ test('needs application context',function(){
 });
 SOURCE;
     $review = auditPest($blocked);
+    $site=$review['review_sites'][0];
+    check($site['declaration_line']===$review['declarations'][0]['line'] &&
+        $site['diagnostic_line']>$site['declaration_line'] && isset($review['reasons'][$site['reason']]) &&
+        !str_contains(json_encode($site),'private-form-value'),'review item retains location without arguments');
     $details = $review['browser'][0];
     check($review['generated']===0 && !$details['visits'][0]['literal'] &&
         $details['context_methods']===['prepareData','entryPoint','finish'] &&
@@ -261,6 +283,7 @@ SOURCE;
         check($bad['review']===1 && $code==='','partial browser scenario');
     }
     echo "ok browser navigation, selectors, text and dependencies\n";
+    require __DIR__.'/browser-test.php';
     require_once __DIR__.'/unit.php';
     $shared = <<<'SOURCE'
 <?php
@@ -326,12 +349,16 @@ SOURCE);
 // Public fixtures use separate Composer projects for Laravel and PHPUnit.
 if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
-    $laravel = __DIR__.'/../tenancy/vendor/autoload.php';
+    $laravel = getenv('FIXTURE_LARAVEL') ?: __DIR__.'/../tenancy/vendor/autoload.php';
     foreach ([
         ['verify-plan.sh'],
         ['verify-browser.sh'],
+        ['verify-browser-operations.sh'],
+        ['verify-snapshots.sh'],
+        ['verify-webpage.sh'],
         ['verify-control.sh'],
         ['verify-datasets.sh'],
+        ['verify-projections.sh'],
         ['verify-extensions.sh'],
         ['verify-imports.sh'],
         ['verify-fixtures.sh'],

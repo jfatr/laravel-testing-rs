@@ -20,10 +20,13 @@ require __DIR__.'/junit.php';
 $work = sys_get_temp_dir().'/pest-compare-'.bin2hex(random_bytes(12));
 if (!mkdir($work, 0700)) throw new RuntimeException('Cannot create report directory');
 try {
-    [$pest, $log] = execute([PHP_BINARY, 'vendor/bin/pest', substr($source,strlen($root)+1),
+    $binary = getenv('PEST_BIN') ?: 'vendor/bin/pest';
+    [$pest, $log] = execute([PHP_BINARY, $binary, substr($source,strlen($root)+1),
         '--colors=never', '--fail-on-empty-test-suite', '--log-junit', "$work/pest.xml"], $root);
     $results = pestResults($manifest, "$work/pest.xml", $root);
-    [$code, $text] = execute(['cargo', 'laravel-test', '--suite', $suite, '--server', 'octane',
+    $isolated = array_column($manifest['cases'],'backend') || getenv('PEST_COMPARE_PHP_MODE')==='isolated';
+    $server = $isolated ? ['--php-mode','isolated'] : ['--server','octane'];
+    [$code, $text] = execute(['cargo', 'laravel-test', '--suite', $suite, ...$server,
         '--backend', 'both', '--workers', '2', '--report', "$work/run.json"], getcwd());
     $run = json_decode(file_get_contents("$work/run.json"), true, flags: JSON_THROW_ON_ERROR);
     $passed = array_fill_keys($run['runs'][0]['passed_names'], true);
@@ -34,7 +37,7 @@ try {
         $id = $entry['rust'];
         $entry['pest'] = $results[$id] ? 'passed' : 'failed';
         $ok = $results[$id];
-        foreach (['php','rust'] as $side) {
+        foreach (isset($entry['backend']) ? [$entry['backend']] : ['php','rust'] as $side) {
             $name = $id.'::'.$side;
             $expected[] = $name;
             $entry['backends'][$side] = isset($passed[$name]) ? 'passed' : 'failed_or_missing';

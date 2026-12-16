@@ -3,10 +3,24 @@ declare(strict_types=1);
 // Reuse the parser but keep hooks, assignments and review state local to each file.
 require_once __DIR__.'/migrate.php';
 
+$onlyFiles=null;
+if ($argc===7 && $argv[3]==='--combined' && $argv[5]==='--only-files') {
+    $onlyFiles=json_decode($argv[6],true,flags:JSON_THROW_ON_ERROR);
+    if (!is_array($onlyFiles) || !array_is_list($onlyFiles) || !$onlyFiles ||
+        array_filter($onlyFiles,fn ($file)=>!is_string($file) || $file==='')) {
+        throw new RuntimeException('Expected browser test filenames');
+    }
+    $onlyFiles=array_fill_keys($onlyFiles,true);
+    $argv=array_slice($argv,0,5);
+    $argc=5;
+}
+$preserveInactive=end($argv)==='--preserve-inactive';
+if ($preserveInactive) { array_pop($argv); --$argc; }
+$inactive=[];
 $reuse = $argc === 6 && $argv[5] === '--reuse';
 $combined = ($argc === 5 || $reuse) && $argv[3] === '--combined';
 if ((!$combined && $argc !== 3) || !is_dir($argv[1]) || !preg_match('/^[a-z][a-z0-9_]*$/D',$argv[2])) {
-    fwrite(STDERR,"Usage: batch TEST_DIRECTORY NEW_SUITE_PREFIX [--combined PEST_ROOT [--reuse]]\n");
+    fwrite(STDERR,"Usage: batch TEST_DIRECTORY NEW_SUITE_PREFIX [--combined PEST_ROOT [--reuse | --only-files JSON]] [--preserve-inactive]\n");
     exit(1);
 }
 $dir = realpath($argv[1]);
@@ -17,9 +31,17 @@ $index = "tests/$prefix.batch.json";
 $files = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir,FilesystemIterator::SKIP_DOTS)) as $file) {
     if (!$file->isLink() && $file->isFile() && str_ends_with($file->getFilename(),'Test.php')) {
+        // Intersect with discovered sources. A retry report never supplies
+        // a path to open or a new root to traverse.
+        if ($onlyFiles!==null) {
+            $name=substr($file->getPathname(),strlen($root)+1);
+            if (!isset($onlyFiles[$name])) continue;
+            unset($onlyFiles[$name]);
+        }
         $files[] = $file->getPathname();
     }
 }
+if ($onlyFiles) throw new RuntimeException('Retry files outside the selected test inventory');
 sort($files,SORT_STRING);
 $existing = file_exists($index) || ($combined && (file_exists("tests/$prefix.rs") || file_exists("tests/$prefix.rs.json")));
 if (!$files || ($existing && !$reuse) || glob("tests/{$prefix}_*.rs*")) {
@@ -33,11 +55,16 @@ foreach ($files as $path) {
     $id = substr(hash('sha256',$relative),0,16);
     $suite = $combined ? $prefix : $prefix.'_'.$id;
     $out = "tests/$suite.rs";
-    [$result, $body] = translatePest(file_get_contents($path),null,$pageInputs);
+    [$result, $body] = translatePest(file_get_contents($path),null,$pageInputs,$preserveInactive,$path);
     $review += $result['review'];
     if ($combined) {
         $module = "file_$id";
         $sources[$relative] = $result['sha256'];
+        foreach ($result['inactive'] ?? [] as $entry) {
+            $entry['file']=$relative;
+            $entry['rust']=$module.'::'.$entry['rust'];
+            $inactive[]=$entry;
+        }
         foreach ($result['cases'] as $case) {
             $case['file'] = $relative;
             if (isset($case['rust'])) $case['rust'] = $module.'::'.$case['rust'];
@@ -62,6 +89,8 @@ if ($existing) {
 }
 if ($combined) {
     $extra = $pageInputs[1] ? ['page_sources'=>$pageInputs[1]] : [];
+    if ($onlyFiles!==null) $extra['filtered']=true;
+    if ($inactive) $extra['inactive']=$inactive;
     saveSuite("tests/$prefix.rs", $extra + ['sources'=>$sources, 'by_file'=>true, 'review'=>$review, 'cases'=>$cases],
         implode("\n", $modules), $existing);
 }

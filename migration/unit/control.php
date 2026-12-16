@@ -53,8 +53,9 @@ trait UnitControl
     {
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
         $method = (string)$expr->name;
-        if (!in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
-        $base = $expr->var;
+        $outputOnly = in_array($method,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true);
+        if (!$outputOnly && !in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
+        $base = $outputOnly ? $expr : $expr->var;
         $outputs = [];
         while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
             in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain',
@@ -70,6 +71,12 @@ trait UnitControl
         foreach ($outputs as $output) {
             must(!$output->isFirstClassCallable(),$output,'command expectation callable');
             $pending = $this->call('$args[0]->'.$output->name,$output,[$pending]);
+        }
+        if ($outputOnly) {
+            // Laravel normally runs the command when the pending object is dropped.
+            $exit = $this->invoke('$args[0]->run()',[$pending.'.clone()']);
+            $this->recordCheck(count($outputs));
+            return $returnCode ? $exit : $pending;
         }
         $code = 'Int(0)';
         if (in_array($method,['assertExitCode','assertNotExitCode'],true)) {
@@ -108,6 +115,22 @@ trait UnitControl
         return $name;
     }
 
+    // Branches and loops can use existing pages. Creating a handle in a
+    // conditional scope would leak it to paths that never constructed it.
+    private function nestedStatement(T $inner, $owner): void
+    {
+        if ($this->browser && !$owner && $inner instanceof T\Expression && $inner->expr instanceof E\MethodCall) {
+            $root=$inner->expr;
+            while ($root instanceof E\MethodCall) $root=$root->var;
+            if ($this->browser->browserArgument($root)) {
+                must(!isset($this->variables[$root->name]),$inner,'shadowed browser handle');
+                $this->caseStatement($inner);
+                return;
+            }
+        }
+        $this->statement($inner,$owner);
+    }
+
     private function branch(T\If_ $stmt, $owner): void
     {
         $saved = $this->variables;
@@ -117,7 +140,7 @@ trait UnitControl
             $head = $i ? 'else ' : '';
             if ($branch && !$branch instanceof T\Else_) $head .= 'if ('.$this->block($branch->cond).').truthy() ';
             $this->lines[] = $head.'{';
-            foreach ($branch->stmts ?? [] as $inner) $this->statement($inner,$owner);
+            foreach ($branch->stmts ?? [] as $inner) $this->nestedStatement($inner,$owner);
             $ends[count($this->lines)] = $this->variables;
             $this->lines[] = '}';
             $this->variables = $saved;
@@ -149,7 +172,7 @@ trait UnitControl
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
-    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|null $dynamic = null): void
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|T\Do_|null $dynamic = null): void
     {
         $saved = $this->variables;
         $slots = [];
@@ -159,7 +182,7 @@ trait UnitControl
             $slots[$name] = $slot;
             if (!isset($targets[$name])) $this->variables[$name] = $slot;
         }
-        if ($dynamic) {
+        if ($dynamic && !$dynamic instanceof T\Do_) {
             $condition = $this->value($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
             $this->lines[] = 'if !('.$condition.').truthy() { break; }';
         }
@@ -201,7 +224,24 @@ trait UnitControl
             $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
             if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
         }
-        if (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
+        if ($dynamic instanceof T\Do_) {
+            // Every exit executes the body at least once. Publish the
+            // locals assigned on every path, including a guarded break.
+            $end=$this->variables;
+            $condition=$this->block($dynamic->cond);
+            must($end===$this->variables,$dynamic,'assignment in post-test condition');
+            $exit=isset($stop) ? '('.$stop.').truthy() || ' : '';
+            $this->lines[]='if '.$exit.'!('.$condition.').truthy() {';
+            foreach (array_diff_key($end,$outer) as $name=>$value) {
+                if (str_starts_with((string)$name,'@')) continue;
+                must(!isset($this->references[$name]),$dynamic,'reference in post-test loop');
+                $slot='_exit_'.$start.'_'.count($slots);
+                $this->lines[$start]="let $slot;\n".$this->lines[$start];
+                $this->lines[]="$slot = $value.clone();";
+                $slots[$name]=$slot;
+            }
+            $this->lines[]='break; }';
+        } elseif (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
@@ -236,10 +276,17 @@ trait UnitControl
         return $expanded;
     }
 
+    // A terminal break still has to publish the iteration's writes.
     private function loopStatements(array $body, $owner, bool $hasStep): ?string
     {
         // Fold a guard around the rest of the iteration. A guarded break
         // must commit writes to the outer state before exiting the loop.
+        $last = end($body);
+        $terminal = !$hasStep && $last instanceof T\Break_ && !$last->num;
+        if ($terminal) {
+            array_pop($body);
+            must(!(new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\Continue_::class),$last,'continue before terminal break');
+        }
         $tail = [];
         $flag = null;
         foreach (array_reverse($this->nestedGuards($body)) as $inner) {
@@ -265,7 +312,10 @@ trait UnitControl
             $tail[] = $inner;
         }
         if ($flag !== null) $this->variables[$flag] = 'Bool(false)';
-        foreach (array_reverse($tail) as $inner) $this->statement($inner,$owner);
+        foreach (array_reverse($tail) as $inner) {
+            $this->nestedStatement($inner,$owner);
+        }
+        if ($terminal) return 'Bool(true)';
         return $flag === null ? null : $this->localValue($flag);
     }
 
@@ -277,13 +327,20 @@ trait UnitControl
         must($property || ($root instanceof E\Variable && is_string($root->name)),$root,'local array required');
         $values = [$property ? $this->value($root->var) : null];
         $slot = $property ? '$args[0]->'.$root->name : '$items';
-        foreach ($path as $dim) {
+        foreach ($path as $index=>$dim) {
             // Removing integer keys loses PHP's next append index during transport.
-            if (!$expr) must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            $lastUnset = !$expr && $index===count($path)-1;
+            if ($lastUnset && $dim instanceof PhpParser\Node\Scalar) {
+                must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            }
             if (!$dim) $slot .= '[]';
             else {
                 $slot .= '[$args['.count($values).']]';
-                $values[] = $this->value($dim);
+                $key = $this->value($dim);
+                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar) {
+                    $key = $this->invoke('stringOffset($args[0])',[$key]);
+                }
+                $values[] = $key;
             }
         }
         if ($expr) {
@@ -329,7 +386,7 @@ trait UnitControl
                 is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
-            if ($catch->var) unset($this->variables[$catch->var->name]);
+            if ($catch->var && !isset($this->references[$catch->var->name])) unset($this->variables[$catch->var->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Foreach_::class) as $loop) {
             $targets = array_filter([$loop->keyVar,$loop->valueVar]);
@@ -368,13 +425,15 @@ trait UnitControl
         [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
         // A computed bound must be read after each step, including after continue.
         if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            (!($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
+            ($step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
+                !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
                 !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
                 !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
             $name = $init->var->name;
             $target = $step instanceof E\MethodCall ? $step->var :
                 (($step instanceof E\PostInc || $step instanceof E\PreInc ||
-                    $step instanceof E\PostDec || $step instanceof E\PreDec) ? $step->var : null);
+                    $step instanceof E\PostDec || $step instanceof E\PreDec ||
+                    $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
             must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
                 $loop,'unsupported loop step');
             $this->statement(new T\Expression($init),$owner);
@@ -415,8 +474,12 @@ trait UnitControl
     {
         $id = count($this->lines);
         $saved = $this->variables;
+        // A browser action may suspend. Retain the active page through
+        // cleanup and resume the original error or panic afterwards.
+        $async=$this->browser && !$owner && $stmt->finally && !$stmt->catches;
         if ($stmt->finally) {
-            $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
+            $this->lines[] = $async ? "let _outcome_$id = catch_case(async {"
+                : "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
         }
         $tryBody = $this->functionBody($stmt->stmts);
         $return = $owner && !$stmt->finally && $stmt->catches && end($tryBody) instanceof T\Return_
@@ -425,7 +488,10 @@ trait UnitControl
             $type = $return ? 'Value' : '()';
             $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
         }
-        foreach ($tryBody as $inner) $this->statement($inner);
+        foreach ($tryBody as $inner) {
+            if ($async) $this->nestedStatement($inner,$owner);
+            else $this->statement($inner);
+        }
         if ($return) $result = $this->functionResult($owner,$return->expr);
         $this->variables = $saved;
         $this->forgetWrites($stmt->stmts);
@@ -443,10 +509,9 @@ trait UnitControl
                 }
                 $this->lines[] = ($i?'else ':'').'if '.implode(' || ',$tests).' {';
                 if ($catch->var) {
-                    must(!isset($this->references[$catch->var->name]),$catch,'shared catch target');
                     $local = '_caught_'.count($this->lines);
                     $this->lines[] = "let $local = error.exception.clone();";
-                    $this->variables[$catch->var->name] = $local;
+                    $this->assignLocal($catch->var->name,$local);
                 }
                 $body = $this->functionBody($catch->stmts);
                 // Only return from an enclosing helper or callback. A finally
@@ -464,8 +529,11 @@ trait UnitControl
             $this->forgetWrites($stmt->catches);
         }
         if ($stmt->finally) {
-            $this->lines[] = 'Ok(()) }));';
-            foreach ($stmt->finally->stmts as $inner) $this->statement($inner);
+            $this->lines[] = $async ? 'Ok(()) }).await;' : 'Ok(()) }));';
+            foreach ($stmt->finally->stmts as $inner) {
+                if ($async) $this->nestedStatement($inner,$owner);
+                else $this->statement($inner);
+            }
             $this->lines[] = "match _outcome_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }";
         }
     }
@@ -487,6 +555,7 @@ trait UnitControl
         foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
             if (!$target || ($role==='value' && $target instanceof E\List_)) continue;
             must($target instanceof E\Variable && is_string($target->name),$loop,'loop variable');
+            must(!$this->browser?->browserArgument($target),$loop,'loop shadows browser handle');
             $targets[$target->name] = true;
             $this->variables[$target->name] = '_'.$role.'_'.$id;
         }
@@ -523,6 +592,26 @@ trait UnitControl
             $this->lines[] = "} else if let Some(pair) = _items_$id.next() { pair } else { break };";
         }
         return $start;
+    }
+
+    // A successful guard can finish a test early. Keep the remaining
+    // statements in the else arm so cleanup and the check counter still run.
+    private function testStatements(array $body, bool $setup = false): array
+    {
+        $tail = [];
+        foreach (array_reverse($body) as $stmt) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>($setup ? 0 : 1)) {
+                $prefix = $stmt->stmts;
+                $last = array_pop($prefix);
+                if ($last instanceof T\Return_ && !$last->expr) {
+                    $tail = [new T\If_($stmt->cond,['stmts'=>$prefix,
+                        'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $stmt;
+        }
+        return array_reverse($tail);
     }
 
     private function functionBody(array $body): array
@@ -589,6 +678,22 @@ trait UnitControl
         }
         $this->variables = $inner;
         $this->references = $shared;
+        // A PHP closure owns its static locals. Allocate once per constructed
+        // closure, outside the Rust callback, rather than once per invocation.
+        if ($callback instanceof E\Closure) {
+            $stmts = $this->functionBody($callback->stmts);
+            while (($stmts[0] ?? null) instanceof T\Static_) {
+                foreach (array_shift($stmts)->vars as $decl) {
+                    $key = $decl->var->name;
+                    must(!isset($inner[$key]) && (!$decl->default || $this->literalValue($decl->default)),
+                        $decl,'closure static initializer');
+                    $initial = $decl->default ? $this->value($decl->default) : 'Null';
+                    $slot = '_static_'.count($this->lines);
+                    $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+                    $shared[$key] = $this->variables[$key] = $slot;
+                }
+            }
+        }
         $this->lines[] = 'let _checks = _checks.clone();';
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
@@ -621,7 +726,6 @@ trait UnitControl
             $this->variables[$param->var->name] = $local;
         }
         if ($callback instanceof E\Closure) {
-            $stmts = $this->functionBody($callback->stmts);
             $this->prepareReferences($stmts,$shared);
             $last = end($stmts);
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
@@ -637,7 +741,15 @@ trait UnitControl
                 }
             }
         }
-        $value = $this->functionResult($callback,$expr);
+        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='never') {
+            if ($callback instanceof E\Closure) {
+                must($last instanceof T\Expression && $last->expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = 'Null'; // The final throw was emitted by statement().
+            } else {
+                must($expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = $this->value($expr);
+            }
+        } else $value = $this->functionResult($callback,$expr);
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         $this->references = $outerRefs;

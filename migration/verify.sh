@@ -9,8 +9,7 @@ test ! -e "tests/$suite.rs.json"
 trap 'rm -rf -- "$dest"; rm -f -- "tests/$suite.rs" "tests/$suite.rs.json"' EXIT
 php migration/test.php
 cargo laravel-test migrate baseline/tests/ParityTest.php "tests/$suite.rs"
-cmp "tests/$suite.rs" tests/migrated.rs
-cmp "tests/$suite.rs.json" tests/migrated.rs.json
+bash ci/check-example.sh "tests/$suite.rs"
 mkdir -p results8
 cargo laravel-test compare baseline baseline/tests/ParityTest.php migrated "$dest/check.json"
 cp "$dest/check.json" results8/check.json

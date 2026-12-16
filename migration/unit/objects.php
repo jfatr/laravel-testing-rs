@@ -64,7 +64,27 @@ trait UnitObjects
         }
         // Identical class bodies at distinct source sites have different PHP identities.
         $site = $this->objectSites[$new] ??= count($this->objectSites);
-        $class = $this->doubleNode($new->class);
+        $source = $new->class;
+        // A wrapper around an application trait may invoke its own domain
+        // guards. These calls do not count as assertions in the Rust test.
+        $uses = $source->getTraitUses();
+        if (!$source->extends && count($uses)===1 && count($uses[0]->traits)===1 &&
+            !$uses[0]->adaptations && str_starts_with($this->name($uses[0]->traits[0]),'\\App\\')) {
+            $visitor = new class($source) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private T\Class_ $source) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof T\Class_) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                    if ($node instanceof E\MethodCall && $node->var instanceof E\Variable &&
+                        $node->var->name==='this' && $node->name instanceof Identifier &&
+                        str_starts_with((string)$node->name,'assert') && !$this->source->getMethod((string)$node->name))
+                        $node->setAttribute('domainGuard',true);
+                    return null;
+                }
+            };
+            $source = clone $source;
+            $source->stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse($source->stmts);
+        }
+        $class = $this->doubleNode($source);
         $body = $pp->prettyPrintExpr(new E\New_($class,$arguments));
         return $this->invoke("/* double $site */ ".$body,$values);
     }
@@ -95,6 +115,12 @@ trait UnitObjects
             must(in_array(strtolower((string)$node->name),['true','false','null'],true),$node,'external constant in double');
             return clone $node;
         }
+        if (called($node,['file_put_contents'])) {
+            argsOf($node,2);
+            $this->privateTemp = true;
+            return new E\StaticCall(new Name\FullyQualified('PestRustUnit\\TemporaryFiles'),'write',
+                $this->doubleNode($node->args));
+        }
         if ($node instanceof E\FuncCall) {
             if ($node->name instanceof E\Variable || $node->name instanceof E\PropertyFetch) {
                 $closure = new E\FuncCall(new Name\FullyQualified('PestRustUnit\\asClosure'),[
@@ -111,7 +137,7 @@ trait UnitObjects
         }
         if ($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall || $node instanceof E\StaticCall) {
             must($node->name instanceof Identifier &&
-                !preg_match('/^(assert|expect|mock|should|markTest|fail$|toHave|toBe|toContain|toMatch)/i',(string)$node->name),
+                ($node->getAttribute('domainGuard') || !preg_match('/^(assert|expect|mock|should|markTest|fail$|toHave|toBe|toContain|toMatch)/i',(string)$node->name)),
                 $node,'test operation in double');
         }
         if ($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch ||
@@ -124,7 +150,7 @@ trait UnitObjects
             must($node instanceof T\Class_ || $node instanceof T\ClassMethod || $node instanceof T\Property ||
                 $node instanceof T\ClassConst || $node instanceof T\TraitUse || $node instanceof T\TraitUseAdaptation ||
                 $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
-                $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
+                $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
                 $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
         }
         must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||

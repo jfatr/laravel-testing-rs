@@ -92,10 +92,20 @@ trait UnitHelpers
         return (new PhpParser\NodeTraverser($visitor))->traverse($tree);
     }
 
+    public function helperHashes(): array
+    {
+        return $this->fixtureHashes;
+    }
+
     public function __construct(array $paths = [])
     {
         global $parser;
         foreach ($paths as $path) {
+            if ($path==='--preserve-inactive') { $this->preserveInactive = true; continue; }
+            if (str_starts_with($path,'--sources=')) {
+                $this->indexSources(substr($path,10));
+                continue;
+            }
             if (!is_file($path)) throw new InvalidArgumentException('Missing helper source');
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);
@@ -343,8 +353,8 @@ trait UnitHelpers
                     $this->fakeCounters[$name][$class] = [$hash,$closure];
                     continue;
                 }
-                if (!preg_match('/^assert(?:[A-Z].*Called(?:For)?|Generated)$/D',$name) ||
-                    ($name==='assertGenerated' && count($method->params)!==1) ||
+                if (!preg_match('/^assert(?:[A-Z].*Called(?:For)?|Generated|Notified)$/D',$name) ||
+                    (in_array($name,['assertGenerated','assertNotified'],true) && count($method->params)!==1) ||
                     count($method->stmts ?? [])!==2 || !in_array(count($method->params),[1,2],true)) continue;
                 [$first,$last] = $method->stmts;
                 $set = $first->expr ?? null;
@@ -635,15 +645,121 @@ trait UnitHelpers
         return $this->invoke('(static fn('.$signature.' $v) => $v)($args[0])',[$value]);
     }
 
+    // A standalone browser helper can poll a refreshed model and return a
+    // projection of the first matching row. Keep the read inside the loop.
+    private function browserHelperPoll($fn, array $stmts): ?string
+    {
+        if (count($stmts)!==3 || !$stmts[1] instanceof T\Do_) return null;
+        [$start,$loop,$failure]=$stmts;
+        $clock=static function ($call): bool {
+            if (!called($call,['microtime'])) return false;
+            [$flag]=argsOf($call,1);
+            return $flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true';
+        };
+        $deadline=$start->expr ?? null;
+        must($start instanceof T\Expression && $deadline instanceof E\Assign &&
+            $deadline->var instanceof E\Variable && is_string($deadline->var->name) &&
+            $deadline->expr instanceof E\BinaryOp\Plus && $clock($deadline->expr->left) &&
+            $loop->cond instanceof E\BinaryOp\Smaller && $clock($loop->cond->left) &&
+            $loop->cond->right instanceof E\Variable && $loop->cond->right->name===$deadline->var->name &&
+            count($loop->stmts)===3,$loop,'expected bounded helper poll');
+        [$read,$test,$pause]=$loop->stmts;
+        $wait=$pause->expr ?? null;
+        must($read instanceof T\Expression && $read->expr instanceof E\Assign &&
+            $read->expr->var instanceof E\Variable && is_string($read->expr->var->name) &&
+            $test instanceof T\If_ && !$test->else && !$test->elseifs && count($test->stmts)===1 &&
+            $test->stmts[0] instanceof T\Return_ && $test->stmts[0]->expr &&
+            $pause instanceof T\Expression && $wait instanceof E\MethodCall && $wait->name instanceof Identifier &&
+            (string)$wait->name==='wait' && isset($this->browser->browserArgument($wait->var)['Pest\Browser\Api\PendingAwaitablePage']),
+            $loop,'expected helper poll read and wait');
+        [$delay]=argsOf($wait,1);
+        $error=$failure->expr->expr ?? null;
+        must(($delay instanceof S\Float_ || $delay instanceof S\Int_) && $delay->value>=0.001 && $delay->value<=3600 &&
+            $failure instanceof T\Expression && $failure->expr instanceof E\Throw_ && $error instanceof E\New_ &&
+            $error->class instanceof Name && $this->name($error->class)==='\RuntimeException',
+            $failure,'expected helper timeout exception');
+        [$message]=argsOf($error,1);
+        $observed=$read->expr->var->name;
+        must($observed!==$deadline->var->name && !isset($this->variables[$observed]) &&
+            !isset($this->variables[$deadline->var->name]),$loop,'expected fresh helper locals');
+        $budget=$this->value($deadline->expr->right);
+        $id='_helper_poll_'.count($this->lines);
+        $this->lines[]="let $id = { let seconds=($budget).number()?;";
+        $this->lines[]='if !(0.001..=3600.0).contains(&seconds) { return Err("invalid helper timeout".into()); }';
+        $this->lines[]='let deadline=std::time::Instant::now()+std::time::Duration::from_secs_f64(seconds); loop {';
+        $this->statement($read);
+        $condition=$this->value($test->cond);
+        $this->lines[]="if ($condition).truthy() {";
+        $result=$this->functionResult($fn,$test->stmts[0]->expr);
+        $this->lines[]="break $result; }";
+        $this->lines[]='tokio::time::sleep(std::time::Duration::from_secs_f64('.(float)$delay->value.'f64)).await;';
+        $this->lines[]='if std::time::Instant::now() >= deadline {';
+        $reason=$this->value($message);
+        $this->lines[]='return Err(String::from_utf8(('.$reason.').concat_bytes()?)?.into()); } } };';
+        return $id;
+    }
+
+    // A captured forwarding arrow must execute in the browser task. PHP
+    // callbacks cannot receive a live tab. Keep both parameter lists so the
+    // usual argument evaluation, defaults and return checks still apply.
+    private function browserForwarders(E\Closure $body, array $locals): E\Closure
+    {
+        $finder=new PhpParser\NodeFinder();
+        foreach ($body->uses as $index=>$use) {
+            $name=$use->var->name;
+            $decl=$locals[$name] ?? null;
+            $target=$decl?->getAttribute('capturedCallee');
+            if (!$target instanceof E\Closure || !$target->static || $target->uses) continue;
+            $arrow=$decl->expr->expr;
+            $inner=$arrow->expr;
+            $first=$inner->args[0]->value ?? null;
+            if (!$first instanceof E\Variable || $first->name!==($arrow->params[0]->var->name ?? null)) continue;
+            $reads=$finder->findInstanceOf($target->stmts,E\MethodCall::class);
+            if (!array_filter($reads,static fn($read)=>$read->var instanceof E\Variable &&
+                $read->var->name===($target->params[0]->var->name ?? null) &&
+                $read->name instanceof Identifier && in_array((string)$read->name,['script','text','url'],true))) continue;
+            must(!$use->byRef && !$arrow->attrGroups && !$arrow->byRef && !$target->attrGroups && !$target->byRef,
+                $use,'invalid browser forwarder');
+            foreach ($arrow->params as $param) must($param->var->name!==$inner->name->name,$param,'shadowed browser helper');
+            foreach ($finder->findInstanceOf($body->stmts,PhpParser\Node\FunctionLike::class) as $nested) {
+                must(!$finder->findFirst([$nested],static fn($node)=>$node instanceof E\Variable && $node->name===$name),
+                    $nested,'nested browser forwarder');
+            }
+            must(!$finder->findFirst([$target,$arrow],static fn($node)=>$node instanceof E\Variable && $node->name==='this'),
+                $use,'static browser helper cannot access this');
+            $body=clone $body;
+            $body->stmts=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor()))->traverse($body->stmts);
+            $inner=clone $inner;
+            $inner->setAttribute('pageClosure',$target);
+            $wrapper=new E\Closure(['static'=>true,'params'=>$arrow->params,'returnType'=>$arrow->returnType,
+                'stmts'=>[new T\Return_($inner,$inner->getAttributes())]],$arrow->getAttributes());
+            $calls=[];
+            foreach ($finder->findInstanceOf($body->stmts,E\FuncCall::class) as $call) {
+                if (!$call->name instanceof E\Variable || $call->name->name!==$name) continue;
+                $calls[]=$call->name;
+                $call->setAttribute('pageClosure',$wrapper);
+            }
+            foreach ($finder->findInstanceOf($body->stmts,E\Variable::class) as $var) {
+                must($var->name!==$name || in_array($var,$calls,true),$var,'browser forwarder must be called directly');
+            }
+            unset($body->uses[$index]);
+        }
+        return $body;
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
-        [$fn,$imports,$strict] = $this->helpers[$name];
+        if ($local=$call->getAttribute('pageClosure')) {
+            must($this->browser && ($call->args[0] ?? null) instanceof PhpParser\Node\Arg &&
+                $this->browser->browserArgument($call->args[0]->value),$call,'expected a live browser argument');
+            [$fn,$imports,$strict]=[$local,null,$this->strict];
+        } else [$fn,$imports,$strict] = $this->helpers[$name];
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
         $fixed = count($fn->params)-(int)$variadic;
         must($variadic || count($call->args)<=$fixed,$call,'helper argument count');
-        $actuals = [];
+        $actuals = $aliases = $handles = $handleTypes = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
@@ -659,6 +775,21 @@ trait UnitHelpers
                 $i = $positions[(string)$arg->name] ?? ($variadic ? (string)$arg->name : null);
             } else must(!$named,$arg,'positional argument after named argument');
             must($i !== null && !isset($actuals[$i]),$arg,'unknown or duplicate helper argument');
+            if (($fn->params[$i]->byRef ?? false)) {
+                $local = $arg->value;
+                must($local instanceof E\Variable && is_string($local->name) && isset($this->references[$local->name]) &&
+                    $this->references[$local->name]===($this->variables[$local->name] ?? null),$arg,'expected shared helper argument');
+                $aliases[$i] = $this->references[$local->name];
+            }
+            if ($types=$this->browser?->browserArgument($arg->value)) {
+                must(is_int($i) && $i<$fixed && !$arg->unpack && !$fn->params[$i]->byRef,
+                    $arg,'expected a fixed browser parameter');
+                must(!in_array($arg->value->name,$handles,true),$arg,'duplicate browser handle');
+                $actuals[$i]=$arg->value;
+                $handles[$fn->params[$i]->var->name]=$arg->value->name;
+                $handleTypes[$i]=$types;
+                continue;
+            }
             // Evaluate in call order before binding to the declaration's parameter order.
             $value = $this->value($arg->value);
             $id = '_actual_'.count($this->lines);
@@ -666,6 +797,7 @@ trait UnitHelpers
             $actuals[$i] = $id;
         }
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
+        $browserScope=$this->browser?->enterHelper($handles);
         $this->expanding[$name] = true;
         try {
             $this->references = $this->variables = [];
@@ -675,7 +807,17 @@ trait UnitHelpers
                 $this->constants = $this->fixtureConstants;
             }
             foreach ($fn->params as $i=>$param) {
-                must(!$param->byRef && !$param->attrGroups,$param,'helper reference or attribute');
+                must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
+                    $param->type instanceof Identifier && (string)$param->type==='array')),$param,'helper reference or attribute');
+                if (isset($handleTypes[$i])) {
+                    $types=$param->type instanceof PhpParser\Node\UnionType ? $param->type->types : [$param->type];
+                    $matches=!$param->type;
+                    foreach ($types as $type) {
+                        if ($type instanceof Name && isset($handleTypes[$i][ltrim($this->name($type,true),'\\')])) $matches=true;
+                    }
+                    must($matches,$param,'unexpected browser helper type');
+                    continue;
+                }
                 if ($param->variadic && $spread) {
                     // Let PHP enforce the variadic type and reject duplicate named inputs.
                     $prefix = [];
@@ -700,12 +842,20 @@ trait UnitHelpers
                 }
                 $id = '_param_'.count($this->lines);
                 $this->lines[] = "let $id = $val;";
+                if ($param->byRef) {
+                    if (!isset($aliases[$i])) {
+                        $aliases[$i] = '_default_ref_'.count($this->lines);
+                        $this->lines[] = 'let '.$aliases[$i]." = std::rc::Rc::new(std::cell::RefCell::new($id));";
+                    }
+                    $id = $aliases[$i];
+                }
                 $this->variables[$param->var->name] = $id;
             }
             $this->strict = $strict;
             $stmts = $this->functionBody($fn->stmts);
             // One cell per helper and test, shared by every inlined call.
             $cells = [];
+            foreach ($aliases as $index=>$cell) $cells[$fn->params[$index]->var->name] = $cell;
             if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
                 $decl = $stmts[0]->vars[0];
                 $counter = $decl->var->name;
@@ -721,7 +871,16 @@ trait UnitHelpers
                 $cells[$counter] = $this->variables[$counter] = $slot;
                 array_shift($stmts);
             }
+            if ($handles) {
+                $finder=new PhpParser\NodeFinder();
+                foreach ($finder->findInstanceOf($stmts,E\Assign::class) as $assignment) {
+                    must(!$assignment->var instanceof E\Variable || !is_string($assignment->var->name) ||
+                        !isset($handles[$assignment->var->name]),$assignment,'reassigned browser parameter');
+                }
+                must(!$finder->findFirstInstanceOf($stmts,T\TryCatch::class),$fn,'browser helper with exception handling');
+            }
             $this->prepareReferences($stmts,$cells);
+            if ($handles && ($result=$this->browserHelperPoll($fn,$stmts))!==null) return $result;
             $last = array_pop($stmts);
             if ($last instanceof T\TryCatch && !$last->catches && $last->finally &&
                 count($last->stmts)===1 && $last->stmts[0] instanceof T\Return_ &&
@@ -744,6 +903,7 @@ trait UnitHelpers
             }
             // Inlined helpers must not return from the enclosing test or its caller.
             if ((new PhpParser\NodeFinder)->findFirstInstanceOf($stmts,T\Return_::class)) {
+                must(!$handles,$fn,'early return from browser helper');
                 $local = '_helper_'.count($this->lines);
                 $this->lines[] = "let $local = (|| -> Result<Value> {";
                 foreach ($stmts as $stmt) $this->statement($stmt,$fn);
@@ -751,10 +911,20 @@ trait UnitHelpers
                 $this->lines[] = "Ok($result) })()?;";
                 return $local;
             }
-            foreach ($stmts as $stmt) $this->statement($stmt);
+            foreach ($stmts as $stmt) {
+                if ($handles && $stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
+                    $this->caseStatement($stmt);
+                } else $this->statement($stmt);
+            }
+            if ($handles && $last?->expr && $this->browser->poll($last->expr)) {
+                $target=new E\Variable('@helperPoll:'.count($this->lines));
+                $this->caseStatement(new T\Expression(new E\Assign($target,$last->expr)));
+                return $this->checkedType($fn->returnType,$this->localValue($target->name));
+            }
             if ((string)($fn->returnType instanceof Identifier ? $fn->returnType : '') === 'void') return 'Null';
             return $this->checkedType($fn->returnType,$last?->expr ? $this->value($last->expr) : 'Null');
         } finally {
+            if ($browserScope!==null) $this->browser->leaveHelper($browserScope);
             unset($this->expanding[$name]);
             [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references] = $saved;
         }

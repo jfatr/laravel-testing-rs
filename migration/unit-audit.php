@@ -18,7 +18,8 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir,Files
     try {
         [$result] = $compiler->compile(file_get_contents($path->getPathname()),$path->getPathname());
         foreach (['declared','standalone','service'] as $key) $summary[$key] += $result[$key];
-        if ($result['declared'] && !$result['review'] && $result['declared']===$result['standalone']+$result['service']) ++$summary['complete_files'];
+        if (isset($result['inactive'])) $summary['inactive'] = ($summary['inactive'] ?? 0)+count($result['inactive']);
+        if ($result['declared'] && !$result['review'] && $result['declared']===$result['standalone']+$result['service']+count($result['inactive'] ?? [])) ++$summary['complete_files'];
         $files[$name] = $result;
     } catch (Throwable $e) {
         ++$summary['analysis_errors'];

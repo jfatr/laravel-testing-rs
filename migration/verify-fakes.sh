@@ -174,6 +174,10 @@ final class Recorder {
     private array $log = [];
     private int $serial = 10;
     public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; ++$this->serial; ++$this->calls; }
+    public function assertNotified(int $times = 1): void {
+        $seen = count($this->log);
+        expect($seen)->toBe($times,"notified $seen instead of $times");
+    }
     public function assertNotGenerated(): void { $this->assertGenerated(0); }
     public function assertGenerated(int $times = 1): void {
         $seen = count($this->log);
@@ -230,6 +234,7 @@ test('generation counts',function(){
     $recorder = new Recorder();
     $recorder->assertNotGenerated();
     $recorder->send(Channel::Push);
+    $recorder->assertNotified();
     $recorder->assertGenerated();
     $recorder->send(Channel::Mail);
     $recorder->assertGenerated(times: 2);

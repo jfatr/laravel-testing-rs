@@ -1,0 +1,12 @@
+--- a/tests/Browser/Support/AdvisoryDesk/AdvisorNotificationsPage.php
++++ b/tests/Browser/Support/AdvisoryDesk/AdvisorNotificationsPage.php
+@@ -67,7 +67,9 @@
+     public function search(string $searchText): static
+     {
+         $this->waitUntilVisible(self::SEARCH);
++        $previousSignature = $this->tableSignature();
+         $this->page->fill(self::SEARCH, $searchText);
++        $this->waitUntilTableChanged($previousSignature);
+ 
+         return $this->waitUntilTableSettled();
+     }

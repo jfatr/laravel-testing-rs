@@ -19,6 +19,76 @@ files referenced by the suite explicitly, as separate arguments after
 Pest.php. The compiler does not follow arbitrary includes. Keep that list
 fixed when comparing compiler versions.
 
+### Additional source directories
+
+Pass one or more `--sources=DIR` arguments to unit-audit.php, unit.php,
+unit-batch.php or unit-check.php to index PHP declarations recursively.
+Use the same paths for discovery, generation and verification.
+An explicit --sources=FILE.php indexes global application functions
+from a Composer autoload file, including declarations guarded by
+function_exists. Supply only trusted files. Discovery parses the source
+without executing it. The application bootstrap must load the functions.
+At runtime the adapter checks the declaring file digest before calling
+a function. By-reference signatures are excluded.
+
+Explicit lists of indexed enum cases keep their selected order.
+Dynamic unset keys must be non-integer strings at the final level to
+preserve PHP append indices. Literal usleep statements of up to two
+seconds compile to Rust delays. Application methods named assert…WithinLimit,
+assert…WithinLimits or assert…WithinBatchLimits must be public, non-static
+void methods declared under App. Calling one adds no assertion by itself.
+
+Tests calling Storage::fake directly take a shared lock for the entire
+case, including cleanup. The lock covers one Rust binary. Separate binaries
+still need separate disk roots or serial execution.
+
+    php migration/unit-audit.php "$APP/tests" report.json "$APP/tests/Pest.php" \
+        --sources="$APP/app/Enums" --sources="$APP/tests/Support/Fakes" \
+        --sources="$APP/tests/Support/Traits" --sources="$APP/tests/Support/Arch"
+
+An enum's cases can supply dataset rows in source order. The compiler also
+recognizes literal array tables returned by local parameterless helpers
+and integer arithmetic in named rows. An unresolved row still rejects
+the whole declaration. Rebuild whenever the indexed sources change.
+The manifest records the SHA-256 digests of referenced source declarations
+under `source_sha256`.
+
+For test classes under the Tests namespace, supported assertion methods
+are inlined into the Rust test. Instance assertions require an unambiguous
+method name. The adapter checks the receiver's class and source digest
+before accessing fields declared by the fake. Trait checks require a
+bootstrap context using the same trait. Static checks can read frozen
+string-to-integer count maps under `tests/Support/Arch/Baselines` with
+nikic/php-parser at runtime. The adapter parses those files as data.
+Dynamic includes and executable baseline expressions are unsupported.
+
+    bash migration/verify-sources.sh
+
+By default the manifest keeps inactive declarations in review. Pass
+`--preserve-inactive` to the audit and generator to retain unconditional
+`skip` and `todo` markers as separate inactive entries. Their Rust
+functions carry `#[ignore]` and fail if forced to run. The reason is
+recorded in the manifest. Unsupported modifiers stay in review.
+
+    php migration/unit-batch.php generated --preserve-inactive --helper=tests/Pest.php tests/ExampleTest.php
+    rustc --edition 2021 generated/tests.rs -o generated/run
+    UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run
+
+Use this batch runner for runtime skip predicates, including supported
+conditional groups and markTestSkipped. It counts a runtime skip as
+ignored. Rust libtest (`rustc --test`) supports static ignores only and
+reports a runtime skip as an error. Neither runner launches Pest.
+
+Supported architecture rules use application reflection and, for
+dependency checks, the architecture object description library. Rust
+checks the resulting facts. Presets and unsupported rules stay in review.
+Run `migration/verify-{inactive,architecture,state}.sh` individually with
+the application vendor autoloader as the first argument. Temporary file
+operations use a private directory per case. Availability checks for gs
+and pdftk inspect executable paths without running a shell.
+
+### Reading audit results
+
 The audit counts declarations for which translation succeeded. A dataset
 may generate multiple Rust cases. Neither count measures executed cases,
 passing cases or code coverage. Compare generated binaries against the
@@ -214,6 +284,10 @@ directories are supported. Writes require a canonical parent and reject
 links. Cleanup removes residual entries without following symbolic links,
 including after a Rust assertion fails. Application code still has its
 normal permissions and sees the original system temporary directory.
+For tests using Tests\\Support\\TemporaryTestDirectory::path or cleaning
+up an export's tempFilePath, the Rust runner starts a fresh PHP CLI process
+with a dedicated sys_temp_dir. This also isolates application-created
+files. These tests require UNIT_BOOTSTRAP and reject Octane execution.
 Review tests that expect application and fixture paths to match.
 
 Dynamic factory states must be public instance methods on a concrete
@@ -228,6 +302,14 @@ nested arrays, string concatenation, selected string and array builders,
 and parameterized callbacks for Closure parameters.
 The callback runs when invoked by the test. A zero-argument arrow function
 for a typed non-Closure parameter still supplies a bound value.
+
+A nested offset read with `??` evaluates the fallback only when an
+intermediate key is absent or the final value is null. A present false,
+zero or empty string is preserved. Direct reads still require the key.
+
+A do-while loop runs the body before evaluating the condition. Locals
+assigned on every exit path remain available after the loop, including
+the last observation made by a polling loop.
 
 While conditions and computed for-loop bounds are evaluated on every iteration. Supported steps
 include updates to the counter and method calls on a mutable calendar
@@ -256,7 +338,9 @@ source location constants.
 
 Certificate fixtures require the PHP OpenSSL extension. The adapter tracks
 keys, signing requests and certificates created by this case. It accepts
-only those objects for inspection and export to a local variable. Custom
+only those objects for inspection and export to a local variable.
+An unencrypted export can be re-imported within the same case after
+matching its digest against the local fixture registry. Custom
 OpenSSL config files and caller-supplied keys are unsupported. Use synthetic
 data only and keep fixture output out of logs.
 
@@ -302,7 +386,9 @@ location constants require review. Variable constructors accept only
 the exact names of imported App classes. An unlisted class fails the
 case at runtime. Object expressions support ::class. Variable class
 names support zero-argument query(), factory(), withoutGlobalScopes()
-and addGlobalScope() on Eloquent models and cases() on enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
+and addGlobalScope() on Eloquent models, cases() on enums and zero-argument
+model() and type() calls on JSON:API schema classes. Other dynamic static
+calls require review. PHP concatenation of strings, integers, booleans and
 null is evaluated in Rust, preserving binary strings.
 
 A registration loop can iterate over a literal array with unique string
@@ -322,7 +408,7 @@ with duplicate counters. Multiple with modifiers form a Cartesian product
 in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
-A parameterless, untyped function or arrow returning a literal table
+A parameterless function or arrow returning a literal table with an optional array return type
 can provide rows without running registration code. File constants can
 supply tables directly. The compiler also understands array_keys and
 array_values on tables with explicit, unique, nonnumeric string keys.
@@ -526,7 +612,7 @@ and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test
 body is wrapped. Setup and cleanup failures propagate independently.
-Exception codes, multiple throws modifiers and skipped tests go to review.
+Exception codes and multiple throws modifiers go to review.
 Property reads can use a variable name. For Countable objects, toHaveCount
 and toBeEmpty inspect the PHP object without replacing the chain subject.
 Catch clauses match PHP classes and interfaces and can use the exception
@@ -599,3 +685,12 @@ travels to Rust for immediate validation. A changed helper file or a
 different number of observed checks fails the case. Other assertion
 patterns remain subject to review. See `migration/verify-fixtures.sh`
 for a complete example.
+
+For commands that clean up a literal `tests/Support/Fixtures/<folder>/`
+glob with a named `tmp-` prefix, the isolated adapter redirects the
+booted application's base path to a fresh temporary tree. This requires
+a Laravel application with `setBasePath`. The original root is restored
+at session cleanup. Tests reading unrelated files through the base path
+may require additional fixtures. Explicit UUID test directories under
+`storage_path('app/...-test-'.Str::uuid()->toString())` are also placed
+in private temporary storage. The file adapter checks every removal.

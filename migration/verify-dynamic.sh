@@ -167,4 +167,5 @@ test('cannot swallow a setup error',function () {})->throws(RuntimeException::cl
 PHP
 compile_suite setup
 if "$dest/setup/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q 'Error: ServiceException' "$dest/log"
+grep -Eq 'Error: ServiceException at PHP binding [0-9]+ [(]RuntimeException[)]$' "$dest/log"
+if grep -Eq 'setup failed|Text\(\[' "$dest/log"; then exit 1; fi

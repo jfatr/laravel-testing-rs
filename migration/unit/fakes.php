@@ -13,6 +13,28 @@ trait UnitFakes
         return $result;
     }
 
+    // Only the mailable class and recipient travel from HTTP to the test.
+    // Never approximate an arbitrary callback by checking the class alone.
+    private function browserRecipient(E\ArrowFunction $matcher, E $subject): E
+    {
+        $param=$matcher->params[0] ?? null;
+        $test=$matcher->expr;
+        must(count($matcher->params)===1 && !$matcher->byRef && !$param->byRef && !$param->variadic &&
+            !$param->default && $param->var instanceof E\Variable && is_string($param->var->name) &&
+            (!$matcher->returnType || ($matcher->returnType instanceof Identifier && (string)$matcher->returnType==='bool')) &&
+            $subject instanceof E\ClassConstFetch && $subject->class instanceof Name &&
+            $subject->name instanceof Identifier && strtolower((string)$subject->name)==='class' &&
+            (!$param->type || ($param->type instanceof Name && $this->name($param->type,true)===$this->name($subject->class,true))) &&
+            $test instanceof E\MethodCall && $test->var instanceof E\Variable && $test->var->name===$param->var->name &&
+            $test->name instanceof Identifier && (string)$test->name==='hasTo',$matcher,'expected mail recipient matcher');
+        [$address]=argsOf($test,1);
+        $root=$address instanceof E\PropertyFetch && $address->name instanceof Identifier ? $address->var : $address;
+        must($address instanceof PhpParser\Node\Scalar\String_ || ($root instanceof E\Variable &&
+            is_string($root->name) && $root->name!==$param->var->name && $root->name!=='this'),
+            $address,'expected a captured recipient');
+        return $address;
+    }
+
     private function notificationCheck(E\StaticCall $call, string $class, string $method, array $args): void
     {
         $arity = match ($method) {
@@ -45,9 +67,65 @@ trait UnitFakes
         $class = $this->name($call->class);
         $method = (string)$call->name;
         $prefix = '\\Illuminate\\Support\\Facades\\';
+        // Preserve the framework's own matchers, including request ordering
+        // and disk-specific checks that cannot be reduced to a count.
+        $methods = match ($class) {
+            '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
+            '\\Illuminate\\Support\\Facades\\Storage'=>['assertExists','assertMissing','assertDirectoryEmpty'],
+            '\\Illuminate\\Support\\Sleep'=>['assertSlept','assertNeverSlept','assertSleptTimes','assertSequence'],
+            '\\Laravel\\Ai\\AnonymousAgent'=>['assertPrompted','assertNeverPrompted','assertNotPrompted'],
+            default=>[],
+        };
+        if (in_array($method,$methods,true)) {
+            must(!$this->browser?->visited(),$call,'unrecorded browser fake assertion');
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
+        $browser = $this->browser?->visited();
+        if ($browser && $facade==='Http' && $this->browser->hasFake('Http') &&
+            (($method==='assertNothingSent' && !$args) || ($method==='assertSentCount' && count($args)===1 &&
+                $args[0] instanceof PhpParser\Node\Scalar\Int_))) {
+            $want=$args ? $args[0]->value : 0;
+            $local=$this->invoke($class.'::recorded()->count()',[]);
+            $this->lines[]='let Int(_requests) = '.$local.' else { return Err("invalid HTTP count".into()); };';
+            $this->lines[]='assert_eq!(_requests + i64::try_from(browser.php_http_total())?, '.$want.
+                ', "'.$method.' at PHP line '.$call->getStartLine().'");';
+            $this->recordCheck();
+            return;
+        }
+        // One matching request from the local queue worker is sufficient
+        // evidence for assertSent. Absence, exact totals and ordering cannot
+        // be inferred from this process alone.
+        if ($browser && $facade==='Http' && $method==='assertSent' &&
+            ($this->browser->pollsFixture || $this->browser->hasFake('Http'))) {
+            $browser=false;
+        }
+        if ($browser && $facade==='Notification' && $method==='assertSentTo' && count($args)===2 &&
+            $this->browser->hasFake('Notification') && $args[1] instanceof E\ClassConstFetch &&
+            $args[1]->name instanceof Identifier && (string)$args[1]->name==='class') {
+            $this->invoke('browserAssertSentTo($args[0], $args[1])',array_map($this->value(...),$args));
+            $this->recordCheck();
+            return;
+        }
+        if ($browser && $facade==='Mail' && !$args && $this->browser->hasFake('Mail') &&
+            in_array($method,['assertNothingQueued','assertNothingSent'],true)) {
+            $this->call($class.'::'.$method,$call);
+            $queued=$method==='assertNothingQueued' ? 'true' : 'false';
+            $this->lines[]='assert_eq!(browser.php_mail_total('.$queued.'), 0, "'.$method.' at PHP line '.$call->getStartLine().'");';
+            $this->recordCheck();
+            return;
+        }
+        if ($browser) {
+            // HTTP requests have their own Laravel container. Only the counts
+            // captured by the isolated bridge can be combined with CLI state.
+            must(in_array($facade,['Mail','Queue','Bus'],true) && $this->browser->hasFake($facade) &&
+                preg_match('/^assert(?:Not)?(?:Sent|Queued|Pushed|Dispatched)(?:Once|Times)?$/D',$method),
+                $call,'unrecorded browser fake assertion');
+        }
         if ($facade==='Process' && in_array($method,[
             'assertRan','assertRanTimes','assertRanInOrder','assertDidntRun','assertNotRan','assertNothingRan',
         ],true)) {
@@ -134,7 +212,9 @@ trait UnitFakes
                 if ($method!==$base) $want = 'Int(0)';
                 if (isset($args[1])) {
                     must($args[1] instanceof E\Closure || $args[1] instanceof E\ArrowFunction,$call,'fake matcher');
-                    $values[] = $this->value($args[1]);
+                    if ($browser && $facade==='Mail' && $method===$base && $args[1] instanceof E\ArrowFunction) {
+                        $recipient=$this->value($this->browserRecipient($args[1],$args[0]));
+                    } else $values[] = $this->value($args[1]);
                 }
             }
             $params = count($values)===2 ? '$args[0],$args[1]' : '$args[0]';
@@ -148,7 +228,32 @@ trait UnitFakes
                 if (count($values)===2) $read = '(int)'.$read;
             }
         }
+        if ($browser) {
+            must(count($values)===1,$call,'browser fake matcher');
+            $this->lines[] = 'let _subject = '.$values[0].';';
+            $values[0] = '_subject.clone()';
+        }
+        if (isset($recipient)) {
+            $this->lines[]='let _recipient = '.$recipient.';';
+            $values[]='_recipient.clone()';
+            $read=lcfirst($action).'($args[0], static fn ($mail) => $mail->hasTo($args[1]))->count()';
+        }
         $actual = $this->invoke($facade==='Bus' ? $read : $class.'::'.$read,$values);
+        if ($browser) {
+            $count = match ($action) {
+                'Sent'=>'php_mail_count(_class, false)',
+                'Queued'=>'php_mail_count(_class, true)',
+                'Pushed'=>'php_pushed_count(_class)',
+                'Dispatched'=>'php_bus_count(_class)',
+            };
+            $this->lines[] = 'let (Text(_class), Int(_local)) = (_subject, '.$actual.') else { return Err("invalid fake count".into()); };';
+            $this->lines[] = 'let _class = std::str::from_utf8(&_class)?;';
+            if (isset($recipient)) {
+                $this->lines[]='let Text(_address) = _recipient else { return Err("expected mail address".into()); };';
+                $count='php_mail_recipient_count(_class, std::str::from_utf8(&_address)?, '.($action==='Queued'?'true':'false').')';
+            }
+            $actual = 'Int(_local + i64::try_from(browser.'.$count.')?)';
+        }
         $test = $want===null ? 'assert!(matches!('.$actual.', Int(1..))' : 'assert_eq!('.$actual.', '.$want;
         $this->lines[] = $test.', "'.$method.' at PHP line '.$call->getStartLine().'");';
         $this->recordCheck();

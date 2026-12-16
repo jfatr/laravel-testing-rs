@@ -1,7 +1,10 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
-mod frontend;
+mod download;
 mod effects;
+mod frontend;
+mod snapshots;
+pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
 pub mod pool;
 use effects::Recorder;
@@ -133,17 +136,50 @@ impl TestApp {
         };
         recorder.lock().unwrap().count(kind, class)
     }
+    /// Outgoing HTTP requests recorded by the isolated Laravel HTTP fake.
+    ///
+    /// # Panics
+    /// Panics if any server response lacks an HTTP recording.
+    pub fn php_http_total(&self) -> usize {
+        let Effects::Php(recorder) = &self.effects else {
+            panic!("requires the local PHP recorder")
+        };
+        recorder.lock().unwrap().http_total()
+    }
+    /// Deliveries recorded by the isolated PHP HTTP server for a mailable.
+    pub fn php_mail_count(&self, class: &str, queued: bool) -> usize {
+        self.count(if queued { "queued" } else { "sent" }, class)
+    }
+    /// Deliveries across all recorded mailable classes in the isolated PHP server.
+    pub fn php_mail_total(&self, queued: bool) -> usize {
+        let Effects::Php(recorder) = &self.effects else {
+            panic!("requires the local PHP recorder")
+        };
+        recorder.lock().unwrap().mail_total(queued)
+    }
+    /// Jobs recorded by the isolated PHP HTTP server.
+    pub fn php_pushed_count(&self, class: &str) -> usize {
+        self.count("pushed", class)
+    }
+    /// Count a job across normal, synchronous and after-response bus dispatches.
+    pub fn php_bus_count(&self, class: &str) -> usize {
+        self.count("bus", class)
+    }
     /// Only available when every recorded PHP response includes event counts.
     pub fn assert_php_dispatched(&self, class: &str, n: usize) {
         assert_eq!(self.count("dispatched", class), n, "dispatched {class}")
     }
-    /// Count deliveries to an exact address recorded by the local PHP adapter.
-    pub fn assert_php_recipient(&self, class: &str, address: &str, queued: bool, n: usize) {
+    /// Deliveries to an exact address recorded by the local PHP adapter.
+    pub fn php_mail_recipient_count(&self, class: &str, address: &str, queued: bool) -> usize {
         let Effects::Php(recorder) = &self.effects else {
             panic!("requires the local PHP recorder")
         };
+        recorder.lock().unwrap().recipient(queued, class, address)
+    }
+    /// Assert the number of deliveries to an exact address.
+    pub fn assert_php_recipient(&self, class: &str, address: &str, queued: bool, n: usize) {
         assert_eq!(
-            recorder.lock().unwrap().recipient(queued, class, address),
+            self.php_mail_recipient_count(class, address, queued),
             n,
             "recipient {class}"
         );
@@ -200,22 +236,34 @@ async fn exercise(
 ) {
     let url = Browse::normalize_url(url);
     let browser = Arc::new(OnceCell::new());
-    test(TestApp {
-        fixture_dir: fixture_dir.clone(),
-        case_id,
-        url,
-        browser: browser.clone(),
-        http: OnceLock::new(),
-        effects,
+    // A panic would otherwise leave Browse::drop to schedule cleanup in
+    // the background, racing the next case on the same Playwright driver.
+    use futures_util::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        test(TestApp {
+            fixture_dir: fixture_dir.clone(),
+            case_id,
+            url,
+            browser: browser.clone(),
+            http: OnceLock::new(),
+            effects,
+        })
+        .await;
+        if let Some(dir) = fixture_dir {
+            assert!(
+                !dir.join("browser.json").exists() || dir.join("browser.ready").exists(),
+                "PHP did not acknowledge the browser fake plan"
+            );
+        }
     })
+    .catch_unwind()
     .await;
-    if let Some(dir) = fixture_dir {
-        assert!(!dir.join("browser.json").exists() || dir.join("browser.ready").exists(),
-            "PHP did not acknowledge the browser fake plan");
-    }
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
         context.close().await;
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
     }
 }
 fn startup_port(line: &str) -> Option<u16> {
@@ -251,9 +299,13 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("effects.jsonl");
     let recorder = Recorder::create(&path);
+    // A single-worker Next.js lane may have a fixed rewrite target.
+    let port = std::env::var("PEST_PHP_PORT")
+        .map(|value| value.parse::<u16>().expect("invalid PEST_PHP_PORT"))
+        .unwrap_or(0);
     let mut child = Command::new("php")
         .current_dir(&cfg.path)
-        .args(["-S", "127.0.0.1:0"])
+        .args(["-S", &format!("127.0.0.1:{port}")])
         .arg(&cfg.router)
         .env_remove("PHP_CLI_SERVER_WORKERS")
         .env("APP_ENV", "testing")

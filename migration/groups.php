@@ -64,12 +64,22 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             is_string($expr->var->name) && ($expr->expr instanceof E\ArrowFunction ||
                 ($expr->expr instanceof E\Closure && !$expr->expr->uses) ||
                 ($constant && $constant($expr->expr)))) {
+            // Arrow functions capture the current callee by value, even if a
+            // later declaration reuses its name before the test is registered.
+            $fn=$expr->expr;
+            if ($fn instanceof E\ArrowFunction && $fn->static && $fn->expr instanceof E\FuncCall &&
+                $fn->expr->name instanceof E\Variable && is_string($fn->expr->name->name) &&
+                isset($locals[$fn->expr->name->name])) {
+                $statement=clone $statement;
+                $statement->setAttribute('capturedCallee',$locals[$fn->expr->name->name]->expr->expr);
+            }
             $locals[$expr->var->name] = $statement;
             continue;
         }
         if ($capture && $statement instanceof T\Foreach_ && !$statement->byRef &&
-            $statement->expr instanceof E\Array_ && $statement->keyVar instanceof E\Variable &&
-            $statement->valueVar instanceof E\Variable && is_string($statement->keyVar->name) &&
+            $statement->expr instanceof E\Array_ && (!$statement->keyVar ||
+            ($statement->keyVar instanceof E\Variable && is_string($statement->keyVar->name))) &&
+            $statement->valueVar instanceof E\Variable &&
             is_string($statement->valueVar->name) && count($statement->stmts)===1 &&
             $statement->stmts[0] instanceof T\Expression && called($statement->stmts[0]->expr,['it','test'])) {
             // Keep a single declaration. Expansion is transactional in the
@@ -78,7 +88,8 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
             $item->expr = clone $item->expr;
             $item->expr->setAttribute('registrationLoop',$statement);
             $result[] = [$item, $parents, $locals, $hooks, $cleanup];
-            unset($locals[$statement->keyVar->name],$locals[$statement->valueVar->name]);
+            if ($statement->keyVar) unset($locals[$statement->keyVar->name]);
+            unset($locals[$statement->valueVar->name]);
             continue;
         }
         // PHP functions declared while registering a describe group have file-wide names.

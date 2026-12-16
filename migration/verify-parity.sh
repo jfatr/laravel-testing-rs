@@ -358,7 +358,7 @@ export UNIT_BOOTSTRAP="$PWD/baseline/vendor/autoload.php" UNIT_REPORT_CHECKS=1
 "$dest/out/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
 (
     cd baseline
-    php vendor/bin/pest --test-directory="$suite" "$suite/ExampleTest.php" --colors=never --no-coverage --log-junit "$dest/original.xml"
+    php "${PEST_BIN:-vendor/bin/pest}" --test-directory="$suite" "$suite/ExampleTest.php" --colors=never --no-coverage --log-junit "$dest/original.xml"
 )
 cat > "$dest/compare.php" <<'PHP'
 <?php
