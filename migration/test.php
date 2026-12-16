@@ -191,9 +191,11 @@ mod tokio {
 }
 trait Probe {
     fn first(self) -> Self;
+    async fn is_enabled(self) -> Result<bool,()>;
     async fn is_visible(self) -> Result<bool,()>;
 }
 impl Probe for bool {
+    async fn is_enabled(self) -> Result<bool,()> { Ok(self) }
     fn first(self) -> Self { self }
     async fn is_visible(self) -> Result<bool,()> { Ok(self) }
 }
@@ -218,6 +220,8 @@ mod laravel_browser {
     }
 }
 fn main() {
+    let _ = TestApp::first_visible;
+    let _ = TestApp::first_enabled;
     let _ = TestApp::poll_visibility;
     let _ = TestApp::wait_until_gone;
     let _ = TestApp::goto_frontend;

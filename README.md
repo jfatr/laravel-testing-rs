@@ -151,6 +151,14 @@ by a strict visibility assertion retains the polling interval and timeout.
 A do/while helper that returns when the first match disappears and throws
 on timeout keeps its deadline, including an immediate check for missing nodes.
 
+Private instance helpers can be expanded from their declaring class.
+For a bounded loop returning the page object on success, the translator
+supports first-locator visibility probes combined with `&&`, `||` and `!`.
+Conditions short-circuit in source order. The enabled-state do/while form
+checks the first match immediately, then retries at the specified interval.
+Both forms require a timeout exception and preserve explicit time budgets.
+The generated timeout reports the wait location and budget.
+
 For same-page navigation through `Tests\Support\BrowserEnv::frontendUrl()`
 plus a relative path, set `PEST_FRONTEND_URL` to the running HTTP(S) origin
 when executing Rust. The adapter reuses the Playwright page and requires

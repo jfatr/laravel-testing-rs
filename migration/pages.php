@@ -230,7 +230,11 @@ final class BrowserPages
             !$setup->expr->expr->args && $result instanceof T\Return_,$probe,'unsupported visibility setup');
         $this->handle($classes,$field,$setup->expr->expr);
         $local = $setup->expr->var->name;
-        $read = $result->expr;
+        $this->locatorRead($result->expr,$local,$param->var->name,'isVisible',$probe);
+    }
+
+    private function locatorRead($read, string $local, string $selector, string $operation, E $probe): void
+    {
         if ($read instanceof E\Cast\Bool_) $read = $read->expr;
         if ($read instanceof E\MethodCall && $read->name instanceof Identifier && (string)$read->name==='unstrict') {
             must($read->var instanceof E\Variable && $read->var->name===$local,$probe,'unexpected visibility scope');
@@ -238,16 +242,122 @@ final class BrowserPages
             must($arrow instanceof E\ArrowFunction && !$arrow->params && !$arrow->byRef,$probe,'unsupported visibility callback');
             $read = $arrow->expr;
         }
-        foreach (['isVisible','first','locator'] as $name) {
+        foreach ([$operation,'first','locator'] as $name) {
             must($read instanceof E\MethodCall && $read->name instanceof Identifier &&
                 (string)$read->name===$name,$probe,'unsupported locator operation');
             if ($name==='locator') {
                 [$key] = argsOf($read,1);
-                must($key instanceof E\Variable && $key->name===$param->var->name,$probe,'different locator argument');
+                must($key instanceof E\Variable && $key->name===$selector,$probe,'different locator argument');
             } else argsOf($read,0);
             $read = $read->var;
         }
         must($read instanceof E\Variable && $read->name===$local,$probe,'different locator receiver');
+    }
+
+    // Emit native Rust boolean expressions to retain PHP short-circuit order.
+    private function condition(E $test, array $classes, string $field, T\Class_ $class, array $params, int $depth=0): string
+    {
+        must($depth<24,$test,'deep browser condition');
+        if ($test instanceof E\BinaryOp\BooleanAnd || $test instanceof E\BinaryOp\BooleanOr) {
+            $op = $test instanceof E\BinaryOp\BooleanAnd ? ' && ' : ' || ';
+            $expression = $this->condition($test->left,$classes,$field,$class,$params,$depth+1).
+                $op.$this->condition($test->right,$classes,$field,$class,$params,$depth+1);
+            return $depth ? '('.$expression.')' : $expression;
+        }
+        if ($test instanceof E\BooleanNot) {
+            return '!'.$this->condition($test->expr,$classes,$field,$class,$params,$depth+1);
+        }
+        must($test instanceof E\MethodCall,$test,'unsupported browser condition');
+        $this->firstVisible($classes,$field,$test);
+        [$arg] = argsOf($test,1);
+        $query = lit($this->literal($arg,$class,$params));
+        must($query!=='',$test,'empty locator');
+        return 'app.first_visible(&page, '.quoteRs($query).').await';
+    }
+
+    private function guardedWait(array $body, array $classes, string $field, T\Class_ $class, array $params): E\MethodCall
+    {
+        $enabled = count($body)===4;
+        $locals = $params;
+        if ($enabled) {
+            $setup = array_shift($body);
+            $handle = $setup->expr ?? null;
+            must($setup instanceof T\Expression && $handle instanceof E\Assign &&
+                $handle->var instanceof E\Variable && is_string($handle->var->name) &&
+                !isset($locals[$handle->var->name]) && $handle->expr instanceof E\MethodCall,
+                $setup,'invalid wait handle');
+            $this->handle($classes,$field,$handle->expr);
+            $locals[$handle->var->name] = true;
+        }
+        [$init,$loop,$final] = $body;
+        $set = $init->expr ?? null;
+        $limit = $loop->cond;
+        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
+            is_string($set->var->name) && !isset($locals[$set->var->name]) &&
+            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
+            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
+            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name,
+            $loop,'invalid wait deadline');
+        $locals[$set->var->name] = true;
+        $steps = $loop->stmts;
+        if ($enabled) $assign = array_shift($steps);
+        must(count($steps)===2,$loop,'unexpected wait actions');
+        [$guard,$wait] = $steps;
+        must($guard instanceof T\If_ && !$guard->else && !$guard->elseifs && count($guard->stmts)===1 &&
+            $guard->stmts[0] instanceof T\Return_ && $guard->stmts[0]->expr instanceof E\Variable &&
+            $guard->stmts[0]->expr->name==='this' && $wait instanceof T\Expression &&
+            $this->onField($wait->expr,$field,'wait'),$loop,'unsupported wait actions');
+        if ($enabled) {
+            $check = $assign->expr ?? null;
+            must($assign instanceof T\Expression && $check instanceof E\Assign && $check->var instanceof E\Variable &&
+                is_string($check->var->name) && !isset($locals[$check->var->name]) &&
+                $guard->cond instanceof E\Variable && $guard->cond->name===$check->var->name,
+                $loop,'invalid enabled guard');
+            $strings = array_filter($params,static fn($arg)=>$arg instanceof S\String_);
+            must(count($strings)===1,$loop,'expected one enabled selector');
+            $key = array_key_first($strings);
+            $this->locatorRead($check->expr,$handle->var->name,$key,'isEnabled',$check);
+            $query = lit($params[$key]);
+            must($query!=='',$loop,'empty enabled selector');
+            $predicate = 'app.first_enabled(&page, '.quoteRs($query).').await';
+        } else {
+            $predicate = $this->condition($guard->cond,$classes,$field,$class,$params);
+        }
+        $error = $final instanceof T\Expression && $final->expr instanceof E\Throw_ ? $final->expr->expr : null;
+        must($error instanceof E\New_ && $error->class instanceof Name &&
+            $this->name($error->class)==='RuntimeException',$final,'expected wait timeout');
+        [$message] = argsOf($error,1);
+        $budget = $set->expr->right;
+        if ($enabled && called($message,['sprintf'])) {
+            [$format,$selector,$seconds] = argsOf($message,3);
+            must($format instanceof S\String_ && $selector instanceof E\Variable && $selector->name===$key &&
+                $seconds instanceof E\Variable && $budget instanceof E\Variable && $seconds->name===$budget->name,
+                $final,'unexpected enabled timeout arguments');
+        } else {
+            // Timeout diagnostics may concatenate scalar parameters, never call application code.
+            $this->diagnostic($message,$params);
+        }
+        [$interval] = argsOf($wait->expr,1);
+        $timeout = $this->literal($budget,$class,$params);
+        foreach ([$timeout,$interval] as $duration) {
+            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
+                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported wait duration');
+        }
+        $action = clone $wait->expr;
+        $action->setAttribute('guardedWait',[$predicate,(int)round($timeout->value*1000),
+            (int)round($interval->value*1000),$enabled]);
+        return $action;
+    }
+
+    private function diagnostic(E $value, array $params): void
+    {
+        if ($value instanceof E\BinaryOp\Concat) {
+            $this->diagnostic($value->left,$params);
+            $this->diagnostic($value->right,$params);
+            return;
+        }
+        must($value instanceof S\String_ || ($value instanceof E\Variable &&
+            is_string($value->name) && isset($params[$value->name])),$value,'unsupported timeout message');
     }
 
     private function polling(array $body, array $classes, string $field, array $params): array
@@ -315,7 +425,7 @@ final class BrowserPages
         return [$final,$return];
     }
 
-    public function expand(array $object, array $chain, bool $assigned, int $depth=0): array
+    public function expand(array $object, array $chain, bool $assigned, int $depth=0, ?T\Class_ $caller=null): array
     {
         [$classes,$field] = $object;
         $output = [];
@@ -323,16 +433,22 @@ final class BrowserPages
             must($depth<12 && $call instanceof E\MethodCall && $call->name instanceof Identifier,
                 $call,'unsupported or recursive page method');
             $method = null;
-            foreach ($classes as $class) {
+            $scope = $caller?->getMethod((string)$call->name)?->isPrivate() ? [$caller] : $classes;
+            foreach ($scope as $class) {
                 $method = $class->getMethod((string)$call->name);
                 if ($method) break;
             }
             must($method && !$method->isStatic() && !$method->byRef && !$method->isAbstract() &&
-                ($method->isPublic() || ($depth && $method->isProtected())) &&
+                ($method->isPublic() || ($depth && ($method->isProtected() || $class===$caller))) &&
                 !str_starts_with((string)$method->name,'__'),$call,'unsupported page method '.$call->name);
             $args = argsOf($call,count($call->args));
             $params = $this->parameters($method,$args,$call);
             $body = array_values(array_filter($method->stmts,static fn($s)=>!$s instanceof T\Nop));
+            if ((count($body)===3 && $body[1] instanceof T\While_) ||
+                (count($body)===4 && $body[2] instanceof T\Do_)) {
+                $output[] = $this->guardedWait($body,$classes,$field,$class,$params);
+                continue;
+            }
             if ((count($body)===4 && $body[1] instanceof T\While_) || (count($body)===3 && $body[1] instanceof T\Do_)) {
                 $body = $this->polling($body,$classes,$field,$params);
             }
@@ -362,7 +478,7 @@ final class BrowserPages
                 }
                 must($steps,$stmt,'unsupported page statement');
                 if ($x instanceof E\Variable && $x->name==='this') {
-                    array_push($output,...$this->expand($object,$steps,$return,$depth+1));
+                    array_push($output,...$this->expand($object,$steps,$return,$depth+1,$class));
                     $fluent = $return;
                 } else {
                     must(!$return && $x instanceof E\PropertyFetch && $x->var instanceof E\Variable &&

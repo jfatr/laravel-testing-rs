@@ -40,6 +40,21 @@ impl crate::TestApp {
         });
     }
 
+    /// Evaluate only the requested branch of a generated wait predicate.
+    pub async fn first_visible(&self, page: &laravel_browser::Page, selector: &'static str) -> bool {
+        let handle = page.playwright().clone();
+        laravel_browser::run(async move { handle.locator(selector).first().is_visible().await })
+            .await
+            .unwrap_or_else(|error| panic!("checking visibility of {selector}: {error:?}"))
+    }
+
+    pub async fn first_enabled(&self, page: &laravel_browser::Page, selector: &'static str) -> bool {
+        let handle = page.playwright().clone();
+        laravel_browser::run(async move { handle.locator(selector).first().is_enabled().await })
+            .await
+            .unwrap_or_else(|error| panic!("checking enabled state of {selector}: {error:?}"))
+    }
+
     /// Poll the first locator without consuming the final strict assertion.
     pub async fn poll_visibility(
         &self,

@@ -114,6 +114,20 @@ function scenario($node,$hook,?BrowserPages $pages=null){
         foreach($chain as $call){
             must($call instanceof E\MethodCall,$call,'unsupported page property');
             $method=(string)$call->name;
+            if ($guard = $call->getAttribute('guardedWait')) {
+                [$condition,$timeout,$interval,$immediate] = $guard;
+                $deadline = 'assert!(std::time::Instant::now() < deadline, "browser wait timed out after '.$timeout.' ms at PHP line '.$call->getStartLine().'");';
+                $out[]='{';
+                $out[]='    let deadline = std::time::Instant::now() + std::time::Duration::from_millis('.$timeout.');';
+                $out[]='    loop {';
+                if (!$immediate) $out[]='        '.$deadline;
+                $out[]='        if '.$condition.' { break; }';
+                $out[]='        tokio::time::sleep(std::time::Duration::from_millis('.$interval.')).await;';
+                if ($immediate) $out[]='        '.$deadline;
+                $out[]='    }';
+                $out[]='}';
+                continue;
+            }
             if ($call->hasAttribute('frontendPath')) {
                 $out[]='app.goto_frontend(&page, '.quoteRs($call->getAttribute('frontendPath')).').await;';
                 continue;

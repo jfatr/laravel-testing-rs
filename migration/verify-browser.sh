@@ -50,14 +50,38 @@ abstract class Controls {
         $this->page->assertVisible($query);
         return $this;
     }
+    protected function active(string $query, float $budget=1.0): static {
+        $driver = $this->handle();
+        $until = microtime(true) + $budget;
+        do {
+            $ok = (bool) $driver->unstrict(fn(): bool => $driver->locator($query)->first()->isEnabled());
+            if ($ok) {
+                return $this;
+            }
+            $this->page->wait(0.03);
+        } while (microtime(true) < $until);
+        throw new \RuntimeException(sprintf('%s disabled after %.1f', $query, $budget));
+    }
     protected function choose(string $selector): static {
         $this->ready($selector);
+        $this->active($selector, 2.5);
         $this->page->assertEnabled($selector);
         $this->page->click($selector);
         return $this;
     }
 }
 final class Panel extends Controls {
+    private function settled(float $budget=2.0): static {
+        $until = microtime(true) + $budget;
+        while (microtime(true) < $until) {
+            if (($this->displayed('#empty') && $this->displayed('[')) ||
+                ($this->displayed('#done') && !$this->displayed('#pending'))) {
+                return $this;
+            }
+            $this->page->wait(0.02);
+        }
+        throw new \RuntimeException('List pending for '.$budget.' seconds');
+    }
     public function details(int $index): static {
         $this->openRoute('/details.html?row='.$index);
         return $this;
@@ -65,7 +89,8 @@ final class Panel extends Controls {
     public function select(int $index): static {
         $this->page->assertDisabled('#locked');
         $this->page->wait(0.01);
-        return $this->choose(self::action($index));
+        $this->choose(self::action($index));
+        return $this->settled();
     }
 }
 PHP
@@ -75,7 +100,9 @@ use Tests\Pages\Panel;
 test('real controls',function(): void {
     $screen = visit('/panel');
     $panel = new Panel($screen);
-    $panel->select(2)->gone('.busy')->gone('#absent');
+    $panel->select(2);
+    expect($screen->text('#state'))->toBe('settled');
+    $panel->gone('.busy')->gone('#absent');
     expect($screen->text('#phase'))->toBe('complete');
     $screen->assertVisible('#done')->assertMissing('#waiting');
     expect($screen->text('#done'))->toBe('second');
@@ -88,12 +115,21 @@ php migration/migrate.php "$dest/FlowTest.php" "$dest/page.rs" || { cat "$dest/p
 grep -q 'app.poll_visibility(.*2000, 25)' "$dest/page.rs"
 grep -Fq 'app.wait_until_gone(&page, ".busy", 2000, 25)' "$dest/page.rs"
 grep -Fq 'app.goto_frontend(&page, "/details.html?row=2")' "$dest/page.rs"
+grep -Fq 'app.first_enabled(&page,' "$dest/page.rs"
+grep -Fq 'from_millis(2500)' "$dest/page.rs"
+grep -Fq 'from_millis(30)' "$dest/page.rs"
+grep -Fq '&& !app.first_visible' "$dest/page.rs"
+sed 's/->select(2)/->settled()/' "$dest/FlowTest.php" > "$dest/Private.php"
+status=0
+php migration/migrate.php "$dest/Private.php" "$dest/private.rs" || status=$?
+test "$status" = 2 && test ! -f "$dest/private.rs" || exit 1
+grep -q 'unsupported page method settled' "$dest/private.rs.json"
 sed 's/->first()->isVisible()/->last()->isVisible()/' "$dest/Panel.php" > "$dest/Other.php"
 status=0
 LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
 test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
 grep -q 'unsupported locator operation' "$dest/rejected.rs.json"
-for change in 's|/details.html|//other.test|' 's/BrowserEnv::/Unknown::/' 's/return $current;/return $other;/' 's/throw new/sideEffect(); throw new/'; do
+for change in 's/->first()->isEnabled()/->last()->isEnabled()/' 's/if ($ok)/if (!$ok)/' 's/->wait(0.02);/->wait(0.02); extra();/' 's|/details.html|//other.test|' 's/BrowserEnv::/Unknown::/' 's/return $current;/return $other;/' 's/throw new/sideEffect(); throw new/'; do
     sed "$change" "$dest/Panel.php" > "$dest/Other.php"
     status=0
     rm -f "$dest/rejected.rs.json"
@@ -143,6 +179,7 @@ impl TestApp {
           <div data-row="1"><button>One</button></div>
           <div data-row="2"><button disabled id="choice" hidden>Two</button></div>
           <div class="busy">Busy</div><div class="busy">Other</div><div id="phase">pending</div>
+          <div id="state">initial</div><div id="pending">Loading</div>
           <div id="waiting">Waiting</div><div hidden id="done"></div>
           <script>
             const button = document.querySelector('#choice');
@@ -154,6 +191,10 @@ impl TestApp {
                 result.textContent = 'second';
                 result.hidden = false;
                 sessionStorage.choice = result.textContent;
+                setTimeout(() => {
+                    document.querySelector('#pending').remove();
+                    document.querySelector('#state').textContent = 'settled';
+                }, 100);
                 setTimeout(() => {
                     document.querySelector('.busy').hidden = true;
                     document.querySelector('#phase').textContent = 'complete';
