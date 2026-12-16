@@ -1,25 +1,33 @@
 # Laravel Testing for Rust
 
-Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application. It needs the sibling browser checkout with Browse::connect_case and Browse::normalize_url.
+Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application.
 
-## Prepare the workspace
+## Integration versions
 
-This project requires a compatible local checkout of the `laravel-browser-rs`
-crate in `../browser`. It must provide `Browse::connect`, `Browse::connect_case`,
-`Browse::normalize_url`, `Browse::close` and `SharedChromium`. The Browser source is distributed separately and
-requires access to its repository. Set `BROWSER_REPOSITORY` to an authorized
-clone URL and `BROWSER_REF` to a compatible branch or tag.
+Cargo fetches the Browser revision pinned in Cargo.toml and Cargo.lock.
+Use an account with read access to the private Browser repository. If you
+already use the Git CLI for private repositories, Cargo supports
+`CARGO_NET_GIT_FETCH_WITH_CLI=true`. No sibling checkout is required.
+
+The optional TIA integration uses a separate Cargo subcommand. Install the
+compatible revision with read access to its repository.
 
 ```bash
-git clone --branch "${BROWSER_REF:?Set BROWSER_REF}" "${BROWSER_REPOSITORY:?Set BROWSER_REPOSITORY}" ../browser
+cargo install --locked --git https://github.com/jfatr/laravel-tia-rs.git --rev 4f60333c9ee2a262d52904436c9a2f0f8f61e91a laravel-tia-rs
+cargo laravel-tia run --help
 ```
+
+The runner expects the version 1 JSON plan, including listed and selected
+tests per binary. Browser owns the Chromium process and context APIs. The
+runner requests a context on first visit and closes it at case completion.
+Update the pinned revisions only after checking these interfaces.
 
 ## Install from a trusted checkout
 
 Use Rust 1.99 or later, Composer with PHP 8.4 or later, Node and npm, FrankenPHP with PDO SQLite, PostgreSQL and MySQL, and redis-server for Redis tests. The browser driver needs Chromium and its system libraries. Commands below run from the testing directory.
 
 ```bash
-cargo run --locked --manifest-path ../browser/Cargo.toml --example install-browsers
+cargo run --locked --example install-browsers
 composer install --working-dir=php
 composer install --working-dir=tenancy
 composer install --working-dir=engines

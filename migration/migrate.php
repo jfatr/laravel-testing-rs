@@ -114,11 +114,8 @@ function scenario($node,$hook){
                 [$selector]=argsOf($call,1);
                 $target=lit($selector);
                 must(explicitBrowserSelector($target),$call,'expected explicit visibility selector');
-                $opposite=$method==='assertMissing' ? '.not()' : '';
-                $out[]='{ let browser_page = page.playwright().clone(); '.
-                    'laravel_browser::run(async move { laravel_browser::playwright_rs::expect('.
-                    'browser_page.locator('.quoteRs($target).'))'.$opposite.
-                    '.to_be_visible().await }).await.expect("'.$method.' failed"); }';
+                $visible=$method==='assertVisible' ? 'true' : 'false';
+                $out[]='app.assert_visibility(&page, '.quoteRs($target).', '.$visible.').await;';
                 ++$checks;
                 continue;
             }

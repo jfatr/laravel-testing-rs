@@ -81,7 +81,7 @@ SOURCE;
     check($plan['review']===0 && $plan['cases'][0]['assertions']===5,'browser assertion count');
     check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
         str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
-        str_contains($rust,'.not().to_be_visible()') && str_contains($rust,'assert!(!page.text('),'browser actions');
+        str_contains($rust,'app.assert_visibility(&page, "#pending", false)') && str_contains($rust,'assert!(!page.text('),'browser actions');
     // Compile the actual emitted body against a test double. This
     // tests argument escaping, selectors and negation without a server.
     if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
@@ -110,6 +110,7 @@ impl Driver {
     }
 }
 mod laravel_browser {
+    pub(crate) use super::Page;
     pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
     pub mod playwright_rs {
         pub struct Check(bool);
@@ -125,6 +126,7 @@ fn main() {
     assert!(std::pin::pin!(pest_1_browser_flow(TestApp)).poll(&mut context).is_ready());
 }
 RUST;
+        $driver .= "\n".file_get_contents(__DIR__.'/../src/browser.rs');
         file_put_contents("$dir/driver.rs",$driver."\n".str_replace('#[laravel_test]','',$rust));
         $compile = proc_open(['rustc','--edition','2021','-D','warnings',"$dir/driver.rs",'-o',"$dir/driver"],[],$pipes);
         check(proc_close($compile)===0,'compile browser output');
@@ -190,6 +192,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
     $laravel = __DIR__.'/../tenancy/vendor/autoload.php';
     foreach ([
+        ['verify-plan.sh'],
         ['verify-control.sh'],
         ['verify-datasets.sh'],
         ['verify-extensions.sh'],
