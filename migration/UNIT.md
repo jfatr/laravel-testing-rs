@@ -798,3 +798,10 @@ syntax without loading Pest. Unsupported rule chains remain in review.
 Run `migration/verify-architecture.sh path/to/vendor/autoload.php` to check
 both conforming and deliberately failing examples. Setup callbacks must execute
 a check in the test body, even when their assertions were defined in a hook.
+
+Bounded integer ranges can use `max(1, (int) env(...))` with integer defaults
+and process variables ending in `_SEED` or `_SEEDS`. Export overrides before
+translation and regenerate when they change. The compiler does not read
+Laravel's .env file. Each generated case seeds the application process when
+the source calls `mt_srand`. Nested literal registration providers produce one
+Rust test per combination and reject duplicate labels.

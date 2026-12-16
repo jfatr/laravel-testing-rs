@@ -261,6 +261,13 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr, bool $nested = false): E
     {
+        if (!$nested && called($expr,['range']) && count($expr->args)===2) {
+            [$first,$last] = array_map($this->datasetScalar(...),argsOf($expr,2));
+            must($first instanceof S\Int_ && $last instanceof S\Int_ &&
+                abs($last->value-$first->value)<1024,$expr,'bounded dataset range');
+            return new E\Array_(array_map(static fn($n)=>new ArrayItem(new S\Int_($n)),
+                range($first->value,$last->value)),$expr->getAttributes());
+        }
         if ($expr instanceof E\Variable && is_string($expr->name) && isset($this->datasetLocals[$expr->name])) {
             $assignment = $this->datasetLocals[$expr->name]->expr;
             if ($assignment instanceof E\Assign && $assignment->expr instanceof E\Array_ &&

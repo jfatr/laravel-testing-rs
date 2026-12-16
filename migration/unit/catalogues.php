@@ -151,6 +151,20 @@ trait UnitCatalogues
 
     private function datasetScalar(E $value): E
     {
+        // A seed range is frozen when the suite is generated.
+        if (called($value,['max']) && count($value->args)===2) {
+            [$minimum,$cast] = argsOf($value,2);
+            if ($minimum instanceof S\Int_ && $minimum->value===1 && $cast instanceof E\Cast\Int_ &&
+                called($cast->expr,['env']) && count($cast->expr->args)===2) {
+                [$key,$default] = argsOf($cast->expr,2);
+                if ($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*_SEEDS?$/D',$key->value) &&
+                    $default instanceof S\Int_) {
+                    $raw = getenv($key->value);
+                    must($raw===false || preg_match('/^-?[0-9]{1,15}$/D',$raw),$value,'integer seed');
+                    return new S\Int_(max(1,$raw===false ? $default->value : (int)$raw));
+                }
+            }
+        }
         if ($value instanceof E\ClassConstFetch && $value->class instanceof Name &&
             !$value->class->isSpecialClassName() && $value->name instanceof Identifier) {
             $class = ltrim($this->name($value->class,true),'\\');

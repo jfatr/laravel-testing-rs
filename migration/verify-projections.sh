@@ -148,3 +148,30 @@ PHP
 php migration/unit.php "$dest/EnumTest.php" "$dest/enums" || { cat "$dest/enums/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/enums/tests.rs" -o "$dest/enums/run"
 UNIT_BOOTSTRAP="$dest/enum-boot.php" "$dest/enums/run"
+cat > "$dest/RegistrationTest.php" <<'PHP'
+<?php
+function routes(): array {return ['one'=>[1,2],'two'=>[2,3]];}
+function actions(): array {return ['add'=>fn(int $n): int=>$n+1,'other'=>function(int $n): int{return 1+$n;}];}
+foreach(routes() as $name=>[$value,$expected]){
+    foreach(actions() as $title=>$action){
+        test("{$name} {$title}",function() use ($value,$expected,$action){
+            expect($action($value))->toBe($expected);
+        });
+    }
+}
+test('seed',function(int $seed){
+    mt_srand($seed);
+    $first=mt_rand(1,1000);
+    mt_srand($seed);
+    expect(mt_rand(1,1000))->toBe($first);
+    expect($seed)->toBeGreaterThan(3);
+})->with(range(max(1,(int)env('SPEC_FIRST_SEED',1)),
+    max(1,(int)env('SPEC_FIRST_SEED',1))+max(1,(int)env('SPEC_SEEDS',2))-1));
+PHP
+SPEC_FIRST_SEED=4 SPEC_SEEDS=3 php migration/unit.php "$dest/RegistrationTest.php" "$dest/registration" || {
+    cat "$dest/registration/report.json"; exit 1;
+}
+rustc --edition 2021 --test -Dwarnings "$dest/registration/tests.rs" -o "$dest/registration/run"
+echo '<?php return new stdClass;' > "$dest/plain.php"
+UNIT_BOOTSTRAP="$dest/plain.php" "$dest/registration/run" | tee "$dest/registration.log"
+grep -q '7 passed' "$dest/registration.log"

@@ -13,6 +13,36 @@ trait UnitSources
     private array $traitChecks = [];
     private array $staticAssertions = [];
     private array $fakeActions = [];
+    private array $connectionGuards = [];
+
+    // A read-only connection guard throws a domain error. Never treat a
+    // helper that delegates to a testing API as an application guard.
+    private function connectionGuard(T\Class_ $class,array $imports): bool
+    {
+        $guard=$class->getMethod('assertDefaultConnectionIsTestDatabase');
+        $read=$class->getMethod('defaultDatabase');
+        $check=$class->getMethod('isTestDatabaseName');
+        if (!$guard || !$read || !$check || !$guard->isPublic() || !$guard->isStatic() || $guard->params ||
+            !$read->isStatic() || $read->params || !$check->isStatic() || count($check->params)!==1 ||
+            $check->params[0]->var->name!=='database' || count($guard->stmts ?? [])!==2 ||
+            ($imports['db'] ?? null)!=='Illuminate\\Support\\Facades\\DB' ||
+            ($imports['runtimeexception'] ?? null)!=='RuntimeException') return false;
+        $printer=new PhpParser\PrettyPrinter\Standard;
+        [$first,$if]=$guard->stmts;
+        if ($printer->prettyPrint($read->stmts ?? [])!=='return (string) DB::connection()->getDatabaseName();' ||
+            $printer->prettyPrint($check->stmts ?? [])!=="return str_contains(\$database, 'testing');" ||
+            $printer->prettyPrint([$first])!=='$database = self::defaultDatabase();' ||
+            !$if instanceof T\If_ || $if->else || $if->elseifs || count($if->stmts)!==1 ||
+            $printer->prettyPrintExpr($if->cond)!=='!self::isTestDatabaseName($database)' ||
+            !$if->stmts[0] instanceof T\Expression || !($throw=$if->stmts[0]->expr) instanceof E\Throw_ ||
+            !($new=$throw->expr) instanceof E\New_ || !$new->class instanceof Name ||
+            (string)$new->class!=='RuntimeException' || count($new->args)!==1) return false;
+        $message=$new->args[0]->value;
+        return !(new PhpParser\NodeFinder)->findFirst([$message],static fn($n)=>$n instanceof E &&
+            !$n instanceof E\BinaryOp\Concat && !$n instanceof S\String_ &&
+            !($n instanceof E\Variable && $n->name==='database'));
+    }
+
     private array $sourceHashes = [];
 
     private array $applicationFunctions = [];
@@ -72,6 +102,8 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\Support\\') &&
+                        $this->connectionGuard($node,$imports)) $this->connectionGuards[$name]=$hash;
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\') && $node->getMethod('all'))
                         $this->jsonProviders[$name] = [$node,dirname($path),$hash];
                     if ($node instanceof T\Class_ && (string)$stmt->name==='Pest\\ArchPresets' &&
@@ -213,6 +245,38 @@ trait UnitSources
     private function tupleCallbacks(T\Expression $stmt, E\Closure $body): T\Expression
     {
         $assign = $stmt->expr;
+        if ($assign instanceof E\Assign && $assign->var instanceof E\Variable && is_string($assign->var->name) &&
+            $assign->expr instanceof E\FuncCall && $assign->expr->name instanceof Name &&
+            isset($this->helpers[(string)$assign->expr->name])) {
+            $refs = (new PhpParser\NodeFinder)->find($body->stmts,static fn($node)=>
+                $node instanceof E\Variable && $node!==$assign->var && $node->name===$assign->var->name);
+            $slots = $used = [];
+            foreach ($body->stmts as $line) {
+                if (!$line instanceof T\Expression || !($call=$line->expr) instanceof E\MethodCall ||
+                    !$call->var instanceof E\Variable || $call->var->name!=='this' ||
+                    !$call->name instanceof Identifier) continue;
+                $choices = $this->traitChecks[(string)$call->name] ?? [];
+                if (count($choices)!==1) continue;
+                $scope = reset($choices)[1];
+                $method = $scope->getMethod((string)$call->name);
+                foreach ($call->args as $i=>$arg) {
+                    if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !isset($method->params[$i]) ||
+                        !($cell=$arg->value) instanceof E\ArrayDimFetch || !$cell->dim instanceof S\Int_ ||
+                        !$cell->var instanceof E\ArrayDimFetch || !$cell->var->dim instanceof S\String_) continue;
+                    $index = array_search($cell->var->var,$refs,true);
+                    if ($index===false) continue;
+                    unset($refs[$index]);
+                    if ($this->discardedCallback($method,$method->params[$i]->var->name,$scope)) $slots[]=$cell->dim->value;
+                    else $used[]=$cell->dim->value;
+                }
+            }
+            if ($refs || !($slots=array_diff($slots,$used))) return $stmt;
+            $stmt = clone $stmt;
+            $stmt->expr = clone $assign;
+            $stmt->expr->expr = clone $assign->expr;
+            $stmt->expr->expr->setAttribute('discardRows',$slots);
+            return $stmt;
+        }
         if (!$assign instanceof E\Assign || !$assign->var instanceof E\List_ ||
             !$assign->expr instanceof E\FuncCall || !$assign->expr->name instanceof Name ||
             !isset($this->helpers[(string)$assign->expr->name])) return $stmt;

@@ -105,6 +105,16 @@ trait PestCasePlanning
 
     private function variants($case): array
     {
+        if ($named=$case->getAttribute('namedRows')) {
+            $rows=[];
+            foreach ($named as $label=>$locals) {
+                $node=clone $case;
+                $node->args[0]=new PhpParser\Node\Arg(new S\String_((string)$label));
+                $node->setAttribute('rowLocals',$locals);
+                $rows[]=[$node,null,[],null];
+            }
+            return $rows;
+        }
         if ($groups = $case->getAttribute('groupRows')) {
             $rows = [];
             foreach ($groups as [$label,$locals]) {

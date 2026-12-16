@@ -65,7 +65,7 @@ final class UnitCompiler
         'tenancy','tap','event','response','request','view','str','dispatch_sync','trans','url','validator',
         'preg_quote','preg_split','array_fill_keys','array_search','array_merge_recursive',
         'array_intersect_assoc','array_diff_assoc','array_count_values','array_product','array_is_list',
-        'array_rand','array_pad','pathinfo','basename','dirname','realpath','is_file','is_dir','file_exists',
+        'mt_rand','mt_srand','array_rand','array_pad','pathinfo','basename','dirname','realpath','is_file','is_dir','file_exists',
         'filesize','is_readable','strtr','htmlspecialchars','html_entity_decode','strip_tags','str_getcsv',
         'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
@@ -838,6 +838,13 @@ final class UnitCompiler
             $hook->name instanceof PhpParser\Node\VarLikeIdentifier && (string)$hook->name==='afterRecordingHook' &&
             $this->name($hook->class)==='\\Laravel\\Telescope\\Telescope') {
             return $this->call('\\call_user_func',$x);
+        }
+        if (called($x,['env']) && count($x->args)===2 && !$this->namespaced &&
+            ($x->args[0]->value ?? null) instanceof S\String_ && str_ends_with($x->args[0]->value->value,"_STEPS")) {
+            [$key,$default] = argsOf($x,2);
+            must($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*_STEPS$/D',$key->value),
+                $x,'simulation step count');
+            return $this->invoke('(int) \env($args[0],$args[1])',[$this->value($key),$this->value($default)]);
         }
         if (called($x,['putenv'])) {
             [$setting] = argsOf($x,1);
@@ -1741,6 +1748,11 @@ final class UnitCompiler
                 // Application guards can throw or return a business value.
                 // They never count as a test assertion on their own.
                 $guard = str_starts_with($class,'\\App\\') && str_starts_with((string)$x->name,'assert');
+                if ((string)$x->name==='assertDefaultConnectionIsTestDatabase' && !$x->args &&
+                    isset($this->connectionGuards[$key=ltrim($class,'\\')])) {
+                    $this->sourceHashes[$key]=$this->connectionGuards[$key];
+                    $guard=true;
+                }
                 must($guard || !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
                 if ($x->isFirstClassCallable()) return $this->invoke($symbol.'(...)',[]);
                 return $this->call($symbol,$x);
@@ -3383,11 +3395,81 @@ final class UnitCompiler
 
     private function registrationGroups(array $tree): array
     {
+        $providers = [];
+        foreach ($tree as $fn) {
+            if ($fn instanceof T\Function_ && !$fn->params && !$fn->byRef && !$fn->attrGroups &&
+                $fn->returnType instanceof Identifier && (string)$fn->returnType==='array' &&
+                count($fn->stmts)===1 && $fn->stmts[0] instanceof T\Return_ &&
+                $fn->stmts[0]->expr instanceof E\Array_) $providers[(string)$fn->name]=$fn->stmts[0]->expr;
+        }
         $tables = $result = [];
         foreach ($tree as $statement) {
             if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
                 $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
                 $tables[$statement->expr->var->name] = $statement->expr->expr;
+            }
+            if ($statement instanceof T\Foreach_ && count($statement->stmts)===1 &&
+                ($inner=$statement->stmts[0]) instanceof T\Foreach_ && count($inner->stmts)===1 &&
+                ($child=$inner->stmts[0]) instanceof T\Expression && called($child->expr,['test','it'])) {
+                [$title,$body] = argsOf($child->expr,2);
+                must($title instanceof S\InterpolatedString && $body instanceof E\Closure,$child,'nested registration');
+                $rows = [[]];
+                $keys = [];
+                foreach ([$statement,$inner] as $loop) {
+                    must(!$loop->byRef && $loop->keyVar instanceof E\Variable && is_string($loop->keyVar->name) &&
+                        $loop->expr instanceof E\FuncCall && $loop->expr->name instanceof Name &&
+                        $loop->expr->name->isUnqualified() && !$loop->expr->args &&
+                        ($table=$providers[(string)$loop->expr->name] ?? null) && $table->items &&
+                        count($table->items)*count($rows)<=1024,$loop,'literal registration provider');
+                    $keys[] = $key = $loop->keyVar->name;
+                    $next = [];
+                    foreach ($rows as $values) {
+                        $seen = [];
+                        foreach ($table->items as $item) {
+                            must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ &&
+                                !is_numeric($item->key->value) && !isset($seen[$item->key->value]) &&
+                                !isset($values[$key]) && $key!=='this',$loop,'registration key');
+                            $seen[$item->key->value] = true;
+                            $row = $values + [$key=>$item->key];
+                            $target = $loop->valueVar;
+                            if ($target instanceof E\List_) {
+                                must($item->value instanceof E\Array_ && $this->constantValue($item->value) &&
+                                    count($target->items)===count($item->value->items),$loop,'registration tuple');
+                                foreach ($target->items as $i=>$col) {
+                                    must($col && !$col->key && !$col->byRef && !$item->value->items[$i]->key &&
+                                        $col->value instanceof E\Variable && is_string($name=$col->value->name) &&
+                                        $name!=='this' && !isset($row[$name]),$loop,'registration column');
+                                    $row[$name]=$item->value->items[$i]->value;
+                                }
+                            } else {
+                                must($target instanceof E\Variable && is_string($target->name) && $target->name!=='this' &&
+                                    !isset($row[$target->name]) && ($item->value instanceof E\ArrowFunction ||
+                                    ($item->value instanceof E\Closure && !$item->value->uses)),$loop,'registration callback');
+                                $row[$target->name]=$item->value;
+                            }
+                            $next[]=$row;
+                        }
+                    }
+                    $rows=$next;
+                }
+                $labels=[];
+                foreach ($rows as $row) {
+                    $label='';
+                    foreach ($title->parts as $part) {
+                        if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label.=$part->value;
+                        else {
+                            must($part instanceof E\Variable && in_array($part->name,$keys,true),$title,'registration title');
+                            $label.=$row[$part->name]->value;
+                        }
+                    }
+                    must(!isset($labels[$label]),$title,'duplicate registration label');
+                    $labels[$label]=$row;
+                }
+                $copy=clone $child;
+                $copy->expr=clone $child->expr;
+                $copy->expr->setAttribute('namedRows',$labels);
+                $result[]=$copy;
+                continue;
             }
             if (!$statement instanceof T\Foreach_ || $statement->byRef ||
                 !$statement->expr instanceof E\Variable || !is_string($statement->expr->name) ||
@@ -3620,7 +3702,7 @@ final class UnitCompiler
                     continue;
                 }
             }
-            if ($stmt instanceof T\Expression && $op instanceof E\Assign && $op->var instanceof E\List_) {
+            if ($stmt instanceof T\Expression && $op instanceof E\Assign && ($op->var instanceof E\List_ || $op->var instanceof E\Variable)) {
                 $stmt = $this->tupleCallbacks($stmt,$body);
             }
             $this->statement($stmt);
