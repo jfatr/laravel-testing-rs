@@ -69,6 +69,9 @@ test('fake',function() {
     $counter->shouldFailWith(3);
     $counter->assertCalls(3);
 });
+test('filter enum before projection',function(string $label) {
+    expect($label)->toBe('office');
+})->with(array_map(fn(Kind $kind)=>[$kind->value],array_filter(Kind::cases(),fn(Kind $kind)=>$kind!==Kind::Remote)));
 test('first row',function() {
     $found = null;
     foreach ([3,4] as $n) { $found = $n; break; }
@@ -111,7 +114,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==14 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==15 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php

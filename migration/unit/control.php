@@ -219,7 +219,7 @@ trait UnitControl
             $this->activeArraySlots = array_diff_key($slots,$targets);
             $this->appendedSlots = [];
             try {
-                $stop = $this->loopStatements($body,$owner,$dynamic instanceof T\For_);
+                $stop = $this->loopStatements($body,$owner);
                 $appended = $this->appendedSlots;
             } finally {
                 $this->activeArraySlots = $outerSlots;
@@ -230,7 +230,17 @@ trait UnitControl
             $tail = $this->value($dynamic->cond);
             $this->lines[] = "let _again_$start = ($tail).truthy();";
         }
-        if ($dynamic instanceof T\For_) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
+        if ($dynamic instanceof T\For_) {
+            $step = new T\Expression($dynamic->loop[0]);
+            if (isset($stop)) {
+                $guard = '@step_'.$start;
+                $local = '_step_'.$start;
+                $this->lines[] = "let $local = Bool(!($stop).truthy());";
+                $this->variables[$guard] = $local;
+                $this->branch(new T\If_(new E\Variable($guard),['stmts'=>[$step]]),$owner);
+                unset($this->variables[$guard]);
+            } else $this->statement($step,$owner);
+        }
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
         }
@@ -278,12 +288,13 @@ trait UnitControl
     }
 
     // A terminal break still has to publish the iteration's writes.
-    private function loopStatements(array $body, $owner, bool $hasStep): ?string
+    private function loopStatements(array $body, $owner): ?string
     {
         // Fold a guard around the rest of the iteration. A guarded break
         // must commit writes to the outer state before exiting the loop.
+        $body = $this->functionBody($body);
         $last = end($body);
-        $terminal = !$hasStep && $last instanceof T\Break_ && !$last->num;
+        $terminal = $last instanceof T\Break_ && !$last->num;
         $tail = [];
         $flag = null;
         if ($terminal) {
@@ -298,13 +309,13 @@ trait UnitControl
         }
         foreach (array_reverse($this->nestedGuards($body)) as $inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
-                $prefix = $inner->stmts;
+                $prefix = $this->functionBody($inner->stmts);
                 $jump = array_pop($prefix);
                 if ($jump instanceof T\Continue_ && !$jump->num && !$prefix) {
                     $tail = [new T\If_(new E\BooleanNot($inner->cond),['stmts'=>array_reverse($tail)])];
                     continue;
                 }
-                $break = !$hasStep && $jump instanceof T\Break_ && !$jump->num;
+                $break = $jump instanceof T\Break_ && !$jump->num;
                 if ($break || ($jump instanceof T\Continue_ && !$jump->num)) {
                     if ($break) {
                         $flag ??= '@stop_'.count($this->lines);
@@ -543,6 +554,11 @@ trait UnitControl
         if ($stmt->catches) {
             $this->lines[] = $return ? "Ok($result) })();" : "Ok(()) })();";
             if ($return) $this->lines[] = "let _attempt_$id: Result<()> = match _attempt_$id { Ok(v) => return Ok(v), Err(e) => Err(e) };";
+            if ($failure = $stmt->getAttribute('successFailure')) {
+                $this->lines[] = "if _attempt_$id.is_ok() {";
+                $this->statement($failure);
+                $this->lines[] = '}';
+            }
             $this->lines[] = "if let Err(error) = _attempt_$id {";
             $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
             $outer = $this->variables;
@@ -653,6 +669,25 @@ trait UnitControl
     // statements in the else arm so cleanup and the check counter still run.
     private function testStatements(array $body, bool $setup = false): array
     {
+        $body = $this->functionBody($body);
+        $n = count($body);
+        // A terminal catch that checks the exception and returns skips the
+        // failure on the success path. Keep that failure outside the try.
+        if (!$setup && $n>=2 && ($attempt=$body[$n-2]) instanceof T\TryCatch &&
+            !$attempt->finally && count($attempt->catches)===1 && $body[$n-1] instanceof T\Expression) {
+            $failure = $body[$n-1]->expr;
+            $catch = clone $attempt->catches[0];
+            $catch->stmts = $this->functionBody($catch->stmts);
+            $last = array_pop($catch->stmts);
+            if ($last instanceof T\Return_ && !$last->expr && $catch->stmts &&
+                ($failure instanceof E\Throw_ || ($failure instanceof E\MethodCall &&
+                    $failure->var instanceof E\Variable && $failure->var->name==='this' &&
+                    $failure->name instanceof Identifier && (string)$failure->name==='fail'))) {
+                $body[$n-2] = clone $attempt;
+                $body[$n-2]->catches = [$catch];
+                $body[$n-2]->setAttribute('successFailure',array_pop($body));
+            }
+        }
         $tail = [];
         foreach (array_reverse($body) as $stmt) {
             if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>($setup ? 0 : 1)) {

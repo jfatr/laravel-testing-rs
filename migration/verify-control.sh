@@ -129,6 +129,26 @@ test('shorthand ternary evaluates the input once',function () {
     $number = '12';
     expect(-$number)->toBe(-12);
 });
+test('break does not run the for step',function() {
+    $items = [0,1,2,3];
+    $seen = [];
+    for ($n = 0; $n < count($items); $n++) {
+        if ($n === 0) {
+            continue; // leading item
+        }
+        $seen[] = $n;
+        if ($n === 2) break;
+    }
+    expect($seen)->toBe([1,2])->and($n)->toBe(2);
+});
+test('return after verifying a caught service exception',function() {
+    try { Processor::fail(); }
+    catch (LogicException $error) {
+        expect($error->getMessage())->toBe('unexpected branch');
+        return;
+    }
+    throw new LogicException('missing exception');
+});
 test('binary values survive PHP round trips',function () {
     $data = random_bytes(24);
     expect(strlen($data))->toBe(24);
@@ -143,6 +163,14 @@ rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
 cat > "$dest/conditional.php" <<'PHP'
 <?php
+test('do not catch the failure after a successful call',function() {
+    try { App\Processor::once(); }
+    catch (LogicException $error) {
+        expect($error->getMessage())->toBe('missing exception');
+        return;
+    }
+    throw new LogicException('missing exception');
+});
 test('conditional unset must not use a stale value', function () {
     $data = ['key'=>1];
     if (true) { unset($data['key']); }
@@ -167,7 +195,7 @@ PHP
 php migration/unit.php "$dest/conditional.php" "$dest/wrong"
 rustc --edition 2021 --test -D warnings "$dest/wrong/tests.rs" -o "$dest/wrong/run"
 if "$dest/wrong/run" > "$dest/negative.log" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/negative.log"
+grep -q '0 passed; 5 failed' "$dest/negative.log"
 cat > "$dest/state.php" <<'PHP'
 <?php
 use App\Processor;

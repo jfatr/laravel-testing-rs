@@ -151,6 +151,34 @@ trait UnitDatasetExpressions
         }
         if (called($expr,['array_map']) && count($expr->args)===2) {
             [$fn,$range] = argsOf($expr,2);
+            if (called($range,['array_filter']) && count($range->args)===2) {
+                [$source,$filter] = argsOf($range,2);
+                $cases = $this->enumRows($source);
+                if ($cases===$source || !$filter instanceof E\ArrowFunction ||
+                    !$filter->expr instanceof E\BinaryOp\NotIdentical ||
+                    !$filter->expr->right instanceof E\ClassConstFetch) return $expr;
+                $excluded = $filter->expr->right;
+                must($excluded->class instanceof Name && $excluded->name instanceof Identifier &&
+                    $this->name($excluded->class,true)===$this->name($source->class,true) &&
+                    (!$filter->returnType || ($filter->returnType instanceof Identifier &&
+                        (string)$filter->returnType==='bool')),$filter,'enum filter');
+                $projection = clone $filter;
+                $projection->expr = $filter->expr->left;
+                $projection->returnType = null;
+                $items = [];
+                $found = false;
+                foreach ($cases->items as $item) {
+                    $left = $this->projectRow($projection,[$item->value]);
+                    must($left instanceof E\ClassConstFetch && $left->hasAttribute('enumLabel'),$left,'filtered case');
+                    if ((string)$left->name===(string)$excluded->name) {
+                        $found = true;
+                        continue;
+                    }
+                    $items[] = new ArrayItem($this->projectRow($fn,[$item->value]));
+                }
+                must($found,$excluded,'unknown excluded case');
+                return new E\Array_($items,$expr->getAttributes());
+            }
             if (!called($range,['range'])) return $expr;
             [$first,$last] = argsOf($range,2);
             must($first instanceof S\Int_ && $last instanceof S\Int_ &&
