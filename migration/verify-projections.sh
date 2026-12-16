@@ -34,17 +34,24 @@ test('bound parameter',function(callable $fn,int $n) {
 test('resolve a closure',function(string $x) {
     expect($x)->toBe('yes');
 })->with(['ok'=>[function():string { return 'yes'; }]]);
+test('reuse a wider named dataset',function(string $key) {
+    expect($key)->toBe('visible');
+})->with(['sample'=>['visible',null,fn(string $s)=>$s]]);
 test('indexed isset',function() {
     $values = [42=>'yes'];
     $captures = ['match','42'];
     expect(isset($values[(int)$captures[1]]))->toBeTrue();
+    $offset = 41;
+    $kind = (object)['value'=>42];
+    expect(isset($values[$offset + 1]))->toBeTrue();
+    expect(isset($values[$kind->value]))->toBeTrue();
 });
 PHP
 echo '<?php return new stdClass();' > "$dest/boot.php"
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out"
 rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/out/run" | tee "$dest/results"
-grep -q '10 passed; 0 failed' "$dest/results"
+grep -q '11 passed; 0 failed' "$dest/results"
 cat > "$dest/UnsupportedTest.php" <<'PHP'
 <?php
 test('never run callback at discovery',function(string $name) {

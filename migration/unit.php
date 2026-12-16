@@ -704,6 +704,12 @@ final class UnitCompiler
                     $index = $target->dim;
                     if ($index instanceof E\Cast\Int_) $index = $index->expr;
                     must($this->simpleKey($index) || $index instanceof E\Variable ||
+                        ($index instanceof E\PropertyFetch && $index->var instanceof E\Variable &&
+                            $index->name instanceof Identifier && (string)$index->name==='value') ||
+                        ($index instanceof E\BinaryOp\Plus && $index->left instanceof E\Variable &&
+                            $index->right instanceof S\Int_) ||
+                        ($index instanceof E\ClassConstFetch && $index->class instanceof Name &&
+                            $index->name instanceof Identifier) ||
                         ($index instanceof E\ArrayDimFetch && $index->var instanceof E\Variable &&
                             $this->simpleKey($index->dim)), $target,'isset index');
                     $keys[] = $target->dim;
@@ -717,7 +723,8 @@ final class UnitCompiler
             $base = $this->value($target);
             if ($access==='') return $empty ? 'Bool(!('.$base.').truthy())' : 'Bool('.$base.' != Null)';
             $args = [$base];
-            foreach ($keys as $key) $args[] = $this->value($key);
+            foreach (array_reverse($keys,true) as $i=>$key) $args[$i+1] = $this->value($key);
+            ksort($args);
             return $this->invoke(($empty?'empty':'isset').'($args[0]'.$access.')',$args);
         }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
@@ -1545,6 +1552,12 @@ final class UnitCompiler
         };
         must(count($call->args)>=$min && count($call->args)<=$max,$call,'certificate fixture signature');
         $output = in_array($op,['openssl_pkey_export','openssl_x509_export','openssl_pkcs12_export'],true);
+        if ($op==='openssl_csr_sign' && count($call->args)===4 && ($call->args[3]->name ?? null) instanceof Identifier &&
+            (string)$call->args[3]->name==='days') {
+            $call = clone $call;
+            $call->args[3] = clone $call->args[3];
+            $call->args[3]->name = null;
+        }
         $args = argsOf($call,count($call->args));
         if ($output) {
             $target = $args[1] ?? null;
@@ -2731,7 +2744,10 @@ final class UnitCompiler
             ((str_starts_with($this->name($value->class),'\\Tests\\Support\\Payloads\\') &&
                 in_array((string)$value->name,['valid','composition','emailAction','finishAction'],true)) ||
              ($this->name($value->class)==='\\Illuminate\\Support\\Arr' && (string)$value->name==='except'))) {
-            foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
+            foreach ($value->args as $arg) {
+                if (!$arg instanceof PhpParser\Node\Arg || $arg->byRef || $arg->unpack ||
+                    !$this->datasetBuilder($arg->value)) return false;
+            }
             return true;
         }
         if ($value instanceof E\Cast\Double || $value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
@@ -2916,6 +2932,15 @@ final class UnitCompiler
             if ($last->variadic && count($params)>=count($body->params)-1) {
                 $variadic = array_splice($params,count($body->params)-1);
                 $params[] = new E\Array_(array_map(static fn($v)=>new PhpParser\Node\ArrayItem($v),$variadic));
+            }
+            // User-defined PHP closures accept surplus positional arguments.
+            // Retain the full dataset label and discard only inert, unused values.
+            if ($body->params && count($params)>count($body->params)) {
+                foreach (array_splice($params,count($body->params)) as $extra) {
+                    must($this->literalValue($extra) ||
+                        ($extra instanceof E\ArrowFunction && $extra->params && !$extra->byRef && !$extra->attrGroups),
+                        $extra,'nonliteral extra dataset argument');
+                }
             }
             while (count($params)<count($body->params) && ($default=$body->params[count($params)]->default)) {
                 must($this->constantValue($default),$default,'constant dataset default');

@@ -95,6 +95,8 @@ test('ephemeral certificate',function(){
     expect(openssl_pkey_get_details($key)['bits'])->toBe(2048);
     $request = openssl_csr_new(['commonName'=>'example.invalid'],$key);
     $cert = openssl_csr_sign($request,null,$key,1,['digest_alg'=>'sha256']);
+    $named = openssl_csr_sign($request,null,$key,days: 1);
+    expect($named)->not->toBeFalse();
     openssl_x509_export($cert,$pem);
     expect(strlen($pem))->toBeGreaterThan(0);
     openssl_pkey_export($key,$data);
