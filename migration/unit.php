@@ -573,6 +573,10 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if ($x instanceof E\Closure && ($race=$x->getAttribute('lockRace'))) {
+            $this->privateTemp=true;
+            return $this->invoke('lockRace(...$args)',[$this->callback($x),...array_map($this->value(...),$race)]);
+        }
         if (called($x,['tap']) && count($x->args)===2 &&
             ($fn=$x->args[1]->value ?? null) instanceof E\Closure && count($fn->params)===1 &&
             $fn->params[0]->byRef && !$fn->params[0]->type && !$fn->params[0]->variadic &&
@@ -3650,7 +3654,7 @@ final class UnitCompiler
             $this->variables = [];
         }
         $this->references = [];
-        if ($skip = $x->getAttribute('skipPredicate')) {
+        foreach ($x->getAttribute('skipPredicate',[]) as $skip) {
             $test = $this->value($skip[0]);
             $this->lines[] = 'if ('.$test.').truthy() {';
             $this->skipCase($skip[1]);

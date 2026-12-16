@@ -137,7 +137,7 @@ trait PestCasePlanning
                 [$times] = argsOf($case,1);
                 must($times instanceof S\Int_ && $times->value>0 && $times->value<=1000,$case,'literal repeat');
                 $repeat = $times->value;
-            } elseif ($this instanceof UnitCompiler && $modifier==='skip' && !$skip) {
+            } elseif ($this instanceof UnitCompiler && $modifier==='skip') {
                 $args = argsOf($case,count($case->args)===1 ? 1 : 2);
                 $condition = $args[0];
                 $reason = $args[1] ?? new S\String_('Skipped by source');
@@ -147,7 +147,7 @@ trait PestCasePlanning
                             (string)$condition->returnType==='bool')),$condition,'skip predicate');
                     $condition = $condition->expr;
                 } else must(!$this->literalValue($condition) && isset($args[1]),$case,'conditional skip required');
-                $skip = [$condition,$reason];
+                $skip[] = [$condition,$reason];
             } elseif ($modifier==='with') {
                 [$table] = argsOf($case,1);
                 array_unshift($tables,$table);

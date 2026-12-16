@@ -758,6 +758,57 @@ trait UnitHelpers
         return $out;
     }
 
+    // Lower a bounded PostgreSQL lock race as one application operation.
+    // The Rust callback controls the child. Only the child uses the bridge
+    // while the parent polls its own transaction and waits for completion.
+    private function lockRaceStatements(array $stmts): array
+    {
+        if (count($stmts)<8 || !$stmts[2] instanceof T\Expression ||
+            !$stmts[2]->expr instanceof E\Assign || !called($stmts[2]->expr->expr,['pcntl_fork'])) return $stmts;
+        $printer=new PhpParser\PrettyPrinter\Standard;
+        $text=static function($stmt) use ($printer) {
+            $src=$printer->prettyPrint([$stmt]);
+            return implode('',array_map(static fn($t)=>is_array($t)
+                ? (in_array($t[0],[T_WHITESPACE,T_COMMENT,T_DOC_COMMENT,T_OPEN_TAG],true)?'':$t[1]) : $t,
+                token_get_all('<?php '.$src)));
+        };
+        $branch=$stmts[3];
+        $loop=$stmts[5];
+        must($text($stmts[2])==='$rivalPid=pcntl_fork();' && $branch instanceof T\If_ && !$branch->else &&
+            !$branch->elseifs && $printer->prettyPrintExpr($branch->cond)==='$rivalPid === 0' &&
+            $text($stmts[4])==='$rivalWaited=false;' && $loop instanceof T\Foreach_ &&
+            preg_match('~^foreach\(range\(1,([A-Z_]+)\)as\$poll\)\{~',$text($loop),$parts) &&
+            preg_match('~usleep\(([A-Z_]+)\);\}$~D',$text($loop),$delay) &&
+            $text($loop)==='foreach(range(1,'.$parts[1].')as$poll){$holder->statement(\'SELECT pg_stat_clear_snapshot()\');'.
+                '$rivalWaited=$holder->table(\'pg_stat_activity\')->where(\'application_name\',$rivalApplicationName)'.
+                '->where(\'wait_event_type\',\'Lock\')->exists();if($rivalWaited){break;}usleep('.$delay[1].');}' &&
+            $text($stmts[6])==='$holder->commit();' && $text($stmts[7])==='pcntl_waitpid($rivalPid,$rivalExitStatus);',
+            $stmts[2],'bounded lock race');
+        $visitor=new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor());
+        $body=$visitor->traverse($branch->stmts);
+        $tail=end($body);
+        if ($tail instanceof T\TryCatch && $tail->finally) $exit=array_pop($tail->finally->stmts);
+        else $exit=array_pop($body);
+        must($exit && $text($exit)==='posix_kill(getmypid(),SIGKILL);',$branch,'terminal child boundary');
+        $uses=[];
+        $names=$this->variables;
+        foreach (array_slice($stmts,0,2) as $init) {
+            must($init instanceof T\Expression && $init->expr instanceof E\Assign &&
+                $init->expr->var instanceof E\Variable,$init,'local race setup');
+            $names[$init->expr->var->name]=true;
+        }
+        foreach ($names as $name=>$value) {
+            if ($name==='this' || !(new PhpParser\NodeFinder)->findFirst($body,static fn($n)=>
+                $n instanceof E\Variable && $n->name===$name)) continue;
+            $uses[]=new PhpParser\Node\ClosureUse(new E\Variable($name));
+        }
+        $work=new E\Closure(['uses'=>$uses,'stmts'=>$body],$branch->getAttributes());
+        $work->setAttribute('lockRace',[new E\Variable('holder'),new E\Variable('rivalApplicationName'),
+            new E\ConstFetch(new Name($parts[1])),new E\ConstFetch(new Name($delay[1]))]);
+        array_splice($stmts,2,6,[new T\Expression(new E\Assign(new E\Variable('rivalWaited'),$work))]);
+        return $stmts;
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         [$fn,$imports,$strict] = $this->helpers[$name];
@@ -895,6 +946,7 @@ trait UnitHelpers
                 $cells[$counter] = $this->variables[$counter] = $slot;
                 array_shift($stmts);
             }
+            $stmts=$this->lockRaceStatements($stmts);
             $this->prepareReferences($stmts,$cells);
             if ($fn instanceof T\Function_ && ($mutation=$this->traitMutation($stmts,$fn))!==null) return $mutation;
             $last = array_pop($stmts);

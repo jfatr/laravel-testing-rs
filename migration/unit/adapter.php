@@ -241,8 +241,48 @@ final class FixtureChild
     }
 }
 
-// Stream IDs are separate from object handles. Only streams opened
-// for this case may cross the bridge, including after an explicit close.
+// The CLI child inherits the app handles and services the Rust callback
+// over the existing pipe. The holder must never use it until the child exits.
+function lockRace(\Closure $work,\Illuminate\Database\ConnectionInterface $holder,
+    string $session,int $polls,int $delay): bool
+{
+    if (!defined('UNIT_PRIVATE_TEMP') || !function_exists('pcntl_fork') ||
+        !function_exists('posix_kill') || $polls<1 || $delay<1 || $polls*$delay>60_000_000)
+        throw new \LogicException('Expected an isolated, bounded database race');
+    $pid=pcntl_fork();
+    if ($pid<0) throw new \RuntimeException('Cannot start database rival');
+    if ($pid===0) {
+        try {
+            $work();
+        } catch (\Throwable $error) {
+            fwrite(STDERR,"Database rival failed: ".$error::class."\n");
+            exit(1);
+        }
+        // Never run the holder's connection shutdown handlers in the rival.
+        posix_kill(getmypid(),SIGKILL);
+        exit(1);
+    }
+    $waited=false;
+    try {
+        for ($i=0;$i<$polls;$i++) {
+            $holder->statement('SELECT pg_stat_clear_snapshot()');
+            $waited=$holder->table('pg_stat_activity')->where('application_name',$session)
+                ->where('wait_event_type','Lock')->exists();
+            if ($waited) break;
+            usleep($delay);
+        }
+        $holder->commit();
+    } catch (\Throwable $e) {
+        $holder->rollBack();
+        throw $e;
+    } finally {
+        do { $done=pcntl_waitpid($pid,$status); } while ($done<0 && pcntl_get_last_error()===PCNTL_EINTR);
+        if ($done!==$pid || !pcntl_wifsignaled($status) || pcntl_wtermsig($status)!==SIGKILL)
+            throw new \RuntimeException('Database rival did not complete');
+    }
+    return $waited;
+}
+
 final class FixtureStreams
 {
     private static array $streams = [];

@@ -805,3 +805,9 @@ translation and regenerate when they change. The compiler does not read
 Laravel's .env file. Each generated case seeds the application process when
 the source calls `mt_srand`. Nested literal registration providers produce one
 Rust test per combination and reject duplicate labels.
+
+The bounded PostgreSQL race helper runs only with a private PHP CLI process.
+A Rust callback performs the competing work in the child while the holder
+polls for a lock and commits. Both the group and the case may declare runtime
+skip predicates. Run `bash migration/verify-races.sh` with pcntl and posix
+to exercise the process boundary without a database.
