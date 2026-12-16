@@ -2776,6 +2776,15 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\If_) {
+            // The assignment in if (($item = read()) !== false) belongs to
+            // the enclosing scope, even when the comparison is false.
+            if (($stmt->cond instanceof E\BinaryOp\NotIdentical || $stmt->cond instanceof E\BinaryOp\Identical) &&
+                $stmt->cond->left instanceof E\Assign && $stmt->cond->left->var instanceof E\Variable) {
+                $this->statement(new T\Expression($stmt->cond->left),$owner);
+                $stmt=clone $stmt;
+                $stmt->cond=clone $stmt->cond;
+                $stmt->cond->left=$stmt->cond->left->var;
+            }
             if ($stmt->cond instanceof E\Assign && $stmt->cond->var instanceof E\Variable) {
                 // A leading if condition always runs. Its binding must outlive
                 // the condition block, including the false branch.

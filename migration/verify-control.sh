@@ -583,6 +583,16 @@ test -z "$(find "$dest/tmp" -mindepth 1 -print)"
 
 cat > "$dest/loops.php" <<'PHP'
 <?php
+test('comparison assignment is available on both paths',function(){
+    $rows=['one'];
+    if (($first=array_shift($rows))!==null) {
+        expect($first)->toBe('one');
+    }
+    if (($next=array_shift($rows))===null) {
+        expect($next)->toBeNull();
+    }
+    expect($first)->toBe('one')->and($next)->toBeNull();
+});
 test('nested break publishes writes',function(){
     $found=false;
     for ($i=0;$i<5;$i++) {
