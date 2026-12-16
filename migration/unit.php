@@ -46,7 +46,7 @@ final class UnitCompiler
     private const ARRAY_CALLBACKS = ['file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
-        'array_find','array_any','array_all','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
+        'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
         'pack','substr_replace','preg_replace_callback','getimagesizefromstring','get_declared_classes',
         'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage','memory_get_usage','memory_get_peak_usage','getcwd',
         'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_digit','version_compare',
@@ -55,7 +55,7 @@ final class UnitCompiler
         'preg_last_error','preg_last_error_msg','json_last_error','json_last_error_msg','str_word_count',
         'pack','imagecreate','imagefilledrectangle','imagecolorsforindex','imagecreatefromstring','imagecreatetruecolor','imagecolorallocate','imagefill','imagesetpixel','imagecolorat',
         'imagesx','imagesy','imagedestroy',
-        'bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
+        'bcmod','bcrypt','bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
         'trans_choice','serialize','getmypid','class_uses_recursive','trait_uses_recursive',
         'ini_get','simplexml_load_string','libxml_use_internal_errors','libxml_get_errors','libxml_clear_errors',
         'array_flip','array_intersect_key','get_class_methods','get_parent_class',
@@ -3069,6 +3069,9 @@ final class UnitCompiler
                     $this->lines[] = 'check_exception((|| -> Result<()> {';
                     continue;
                 }
+            }
+            if ($stmt instanceof T\Expression && $op instanceof E\Assign && $op->var instanceof E\List_) {
+                $stmt = $this->tupleCallbacks($stmt,$body);
             }
             $this->statement($stmt);
             if (!$stmt instanceof T\Expression || $exception!==null) continue;

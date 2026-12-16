@@ -140,6 +140,11 @@ test('break does not run the for step',function() {
         if ($n === 2) break;
     }
     expect($seen)->toBe([1,2])->and($n)->toBe(2);
+    $sum = 0;
+    for ($i = 1, $limit = count($items) - $i; $i < $limit; $i++) {
+        $sum += $i;
+    }
+    expect($sum)->toBe(3)->and($limit)->toBe(3);
 });
 test('return after verifying a caught service exception',function() {
     try { Processor::fail(); }

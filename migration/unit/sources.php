@@ -143,6 +143,11 @@ trait UnitSources
             $node instanceof E\Variable && $node!==$assignment && $node->name===$name);
         if (!$refs) return false;
         foreach ($body->stmts as $stmt) {
+            if ($stmt instanceof T\Expression && $stmt->expr instanceof E\FuncCall &&
+                $stmt->expr->name instanceof E\Variable) {
+                $index = array_search($stmt->expr->name,$refs,true);
+                if ($index!==false) unset($refs[$index]);
+            }
             if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\MethodCall) continue;
             $call = $stmt->expr;
             if (!$call->var instanceof E\Variable || $call->var->name!=='this' ||
@@ -157,6 +162,47 @@ trait UnitSources
             }
         }
         return !$refs;
+    }
+
+    // A helper can return a positional tuple of callbacks. Prove that the
+    // selected slot is only used by a trait that discards its return value.
+    private function tupleCallbacks(T\Expression $stmt, E\Closure $body): T\Expression
+    {
+        $assign = $stmt->expr;
+        if (!$assign instanceof E\Assign || !$assign->var instanceof E\List_ ||
+            !$assign->expr instanceof E\FuncCall || !$assign->expr->name instanceof Name ||
+            !isset($this->helpers[(string)$assign->expr->name])) return $stmt;
+        $slots = [];
+        foreach ($assign->var->items as $index=>$item) {
+            if (!$item || $item->key || $item->byRef || !$item->value instanceof E\Variable ||
+                !is_string($item->value->name)) return $stmt;
+            if ($this->discardedTraitInput($body,$item->value->name,$item->value)) $slots[] = $index;
+        }
+        if (!$slots) return $stmt;
+        $stmt = clone $stmt;
+        $stmt->expr = clone $assign;
+        $stmt->expr->expr = clone $assign->expr;
+        $stmt->expr->expr->setAttribute('discardSlots',$slots);
+        return $stmt;
+    }
+
+    private function markTupleResults(T\Function_ $fn, array $slots): T\Function_
+    {
+        $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor());
+        [$fn] = $tree->traverse([$fn]);
+        $last = end($fn->stmts);
+        if (!$last instanceof T\Return_) return $fn;
+        $arrays = $last->expr instanceof E\Match_
+            ? array_map(static fn($arm)=>$arm->body,$last->expr->arms) : [$last->expr];
+        foreach ($arrays as $tuple) {
+            if (!$tuple instanceof E\Array_) continue;
+            foreach ($tuple->items as $item) if (!$item || $item->unpack || $item->key || $item->byRef) continue 2;
+            foreach ($slots as $i) {
+                $expr = $tuple->items[$i]->value ?? null;
+                if ($expr instanceof E\ArrowFunction && !$expr->returnType) $expr->setAttribute('discardExpectation',true);
+            }
+        }
+        return $fn;
     }
 
     private function traitAssertion(E\MethodCall $call): bool

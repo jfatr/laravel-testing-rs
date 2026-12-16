@@ -712,6 +712,7 @@ trait UnitHelpers
     private function helper(E\FuncCall $call, string $name): string
     {
         [$fn,$imports,$strict] = $this->helpers[$name];
+        if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;

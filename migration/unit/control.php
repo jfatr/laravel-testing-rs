@@ -440,11 +440,17 @@ trait UnitControl
 
     private function countedLoop(T\For_ $loop, $owner): void
     {
-        must(count($loop->init)===1 && count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
-        [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
+        must(count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
+        $step = $loop->loop[0];
+        $init = $loop->init[0] ?? null;
+        $cond = $loop->cond[0];
+        if (!$init && $step instanceof E\MethodCall && $step->var instanceof E\Variable &&
+            is_string($step->var->name) && isset($this->variables[$step->var->name])) {
+            $init = new E\Assign($step->var,$step->var);
+        }
         // A computed bound must be read after each step, including after continue.
         if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            ($step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
+            (count($loop->init)!==1 || $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
                 !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
                 !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
                 !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
@@ -455,7 +461,11 @@ trait UnitControl
                     $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
             must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
                 $loop,'unsupported loop step');
-            $this->statement(new T\Expression($init),$owner);
+            // Initializers run once, left to right, including on zero trips.
+            foreach ($loop->init as $entry) {
+                must($entry instanceof E\Assign && $entry->var instanceof E\Variable,$loop,'for assignment');
+                $this->statement(new T\Expression($entry),$owner);
+            }
             $outer = $this->variables;
             $this->forgetWrites($loop);
             $start = count($this->lines);

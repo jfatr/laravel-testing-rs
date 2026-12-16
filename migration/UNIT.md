@@ -633,6 +633,20 @@ object. Unmatched exceptions propagate. A failed assertion still triggers
 the generated finally and cleanup blocks. A process crash or transport
 failure can prevent cleanup.
 
+A helper may return a positional array of callbacks, including a match
+with separate arrays in each arm. The compiler lowers an expectation
+inside an untyped arrow callback only when its result is discarded by
+the test or by a verified trait method. Wider datasets keep their full
+row labels when the test accepts only the leading positional arguments.
+Extra values must be literals or unevaluated arrow functions with parameters.
+
+Collection projections can read indexed enum backing values, exclude a
+named case by identity, and build named rows from bounded integer ranges.
+Multiple for-loop initializers run in source order. A break skips the
+update expression. An exception handler that verifies a caught error
+and returns can bypass a terminal failure. The failure on success runs
+outside the catch so it cannot satisfy the exception expectation.
+
 ## Verification
 
     bash migration/verify-case-semantics.sh /absolute/path/to/vendor/autoload.php

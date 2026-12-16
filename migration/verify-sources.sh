@@ -89,6 +89,21 @@ test('spread',function(){
     expect([2])->not->toContain(...$needles);
     expect('día')->toHaveLength(3);
 });
+function tupleWithCheck(string $label): array {
+    return match ($label) {
+        'sample'=>['ok',fn(int $number)=>expect($number)->toBe(4)],
+        default=>['other',fn(int $number)=>expect($number)->toBe(5)],
+    };
+}
+test('tuple assertion callback',function(){
+    [$value,$check] = tupleWithCheck('sample');
+    expect($value)->toBe('ok');
+    $this->recordAssertValue(4,$check);
+});
+test('direct dataset callback',function(Closure $check){
+    expect(4)->toBe(4);
+    $check(4);
+})->with(['sample'=>[fn(int $n)=>expect($n)->toBe(4)]]);
 test('traits',function(){
     $this->recordAssertValue(4,fn(int $n)=>expect($n)->toBe(4));
 });
@@ -114,7 +129,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==15 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==17 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php
