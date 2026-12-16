@@ -7,6 +7,27 @@ suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 dataset('quantities', ['one'=>[1],'two'=>[2]]);
+test('resolve provider type from data',function() {
+    $types = ['collection'=>ArrayObject::class,'contract'=>Countable::class];
+    $object = new ArrayObject();
+    $class = $types['collection'];
+    $same = expect($object)->toBeInstanceOf($class)->value;
+    expect($same)->toBe($object)->toBeInstanceOf($types['contract'],'contract');
+    expect($object)->toBeInstanceOf($same::class)->not->toBeInstanceOf(stdClass::class);
+});
+test('runtime membership stays strict',function() {
+    $values = [1,2,3];
+    expect(2)->toBeIn($values,'member')->not->toBeIn(array_slice($values,2));
+    expect('2')->not->toBeIn($values);
+    expect(3)->toBeIn(new ArrayIterator($values));
+});
+test('local paths and missing entries',function() {
+    $path = tempnam(sys_get_temp_dir(),'probe');
+    expect($path)->toBeFile()->toBeReadableFile('source')->toBeWritableFile()->not->toBeDirectory();
+    expect(dirname($path))->toBeDirectory()->toBeReadableDirectory()->toBeWritableDirectory();
+    expect(unlink($path))->toBeTrue();
+    expect($path)->not->toBeFile()->not->toBeReadableFile();
+});
 function parityTransforms(): array {
     return [
         'double'=>[3,fn(int $n): int => $n * 2,fn(int $n): int => $n - 1,5],
@@ -184,16 +205,28 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==34 || $original!==$actual) {
+if (count($actual)!==37 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 34 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 37 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
 test('malformed number',function () { expect('1e+')->toBeNumeric('invalid exponent'); });
+test('dynamic mismatch',function () {
+    $type = Countable::class;
+    expect(new stdClass())->toBeInstanceOf($type,'wrong runtime type');
+});
+test('unknown negated type',function () {
+    $type = 'MissingExampleClass';
+    expect(new stdClass())->not->toBeInstanceOf($type);
+});
+test('invalid choices',function () { expect('z')->not->toBeIn('abc'); });
+test('missing member',function () { expect(7)->toBeIn(array_values([1,2]),'missing member'); });
+test('invalid path',function () { expect(null)->not->toBeDirectory(); });
+test('directory mismatch',function () { expect(__FILE__)->toBeDirectory('file is not directory'); });
 test('pattern mismatch',function () { $this->assertMatchesRegularExpression('/^abc$/','xyz','unexpected label'); });
 test('forbidden match',function () { test()->assertDoesNotMatchRegularExpression('/foo/','foo','forbidden label'); });
 test('numeric zero',function () { expect('0')->toBeTruthy(); });
@@ -214,7 +247,10 @@ php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 trap 'cat "$dest/errors" >&2' ERR
-grep -q '0 passed; 9 failed' "$dest/errors"
+grep -q '0 passed; 15 failed' "$dest/errors"
+for detail in 'wrong runtime type' 'Expected a known class or interface' 'expected iterable for toBeIn' 'missing member' 'Expected a local path string' 'file is not directory'; do
+    grep -q "$detail" "$dest/errors"
+done
 grep -q 'unexpected label' "$dest/errors"
 grep -q 'forbidden label' "$dest/errors"
 grep -q 'invalid exponent' "$dest/errors"

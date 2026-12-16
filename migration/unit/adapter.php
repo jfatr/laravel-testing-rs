@@ -526,6 +526,27 @@ function readLocalFile(string $path): string|false
     return file_get_contents($path);
 }
 
+function instanceMatches(mixed $value, mixed $type): bool
+{
+    if (!is_string($type) || (!class_exists($type) && !interface_exists($type))) {
+        throw new \Error('Expected a known class or interface');
+    }
+    return $value instanceof $type;
+}
+
+function localPathState(mixed $path, bool $directory, string $access): array
+{
+    if (!is_string($path) || str_contains($path,'://') || str_contains($path,"\0")) {
+        throw new \Error('Expected a local path string');
+    }
+    $exists = $directory ? is_dir($path) : file_exists($path);
+    return [$exists, $exists && match ($access) {
+        'read'=>is_readable($path),
+        'write'=>is_writable($path),
+        ''=>true,
+    }];
+}
+
 function regexMatches(mixed $value, mixed $pattern): bool
 {
     if (!is_string($value) || !is_string($pattern)) throw new \Error('Expected strings for toMatch');

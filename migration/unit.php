@@ -1383,12 +1383,36 @@ final class UnitCompiler
             if ($method==='toBeInstanceOf') {
                 $args = argsOf($call,count($call->args)===2 ? 2 : 1);
                 $type = $args[0];
-                must($type instanceof E\ClassConstFetch && $type->class instanceof Name && $type->name instanceof Identifier &&
-                    (string)$type->name==='class',$call,'instance type');
-                $result = $this->invoke('($args[0] instanceof '.$this->name($type->class,true).')',[$actual.'.clone()']);
+                if ($type instanceof E\ClassConstFetch && $type->class instanceof E\Variable &&
+                    $type->name instanceof Identifier && (string)$type->name==='class') {
+                    $class = $this->invoke('get_class($args[0])',[$this->value($type->class)]);
+                } else {
+                    $class = $this->value($type);
+                }
                 $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
+                $result = $this->invoke('instanceMatches($args[0],$args[1])',[$actual.'.clone()',$class]);
                 $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $this->recordCheck();
+                $negated = false;
+                continue;
+            }
+            if (in_array($method,['toBeFile','toBeReadableFile','toBeWritableFile',
+                'toBeDirectory','toBeReadableDirectory','toBeWritableDirectory'],true)) {
+                $args = argsOf($call,$call->args ? 1 : 0);
+                $detail = $this->assertionDetail($call,$method,$args[0] ?? null);
+                $directory = str_ends_with($method,'Directory') ? 'true' : 'false';
+                $access = str_contains($method,'Readable') ? 'read' : (str_contains($method,'Writable') ? 'write' : '');
+                $pair = $this->invoke('localPathState($args[0],'.$directory.',"'.$access.'")',[$actual.'.clone()']);
+                $this->lines[] = 'let _exists = '.$pair.'.get(&Int(0))? == Bool(true);';
+                $this->lines[] = 'let _accessible = '.$pair.'.get(&Int(1))? == Bool(true);';
+                $this->lines[] = 'assert_eq!(_exists && _accessible, '.($negated?'false':'true').', '.$detail.');';
+                // PHPUnit checks access only after the existence check succeeds.
+                $this->recordCheck();
+                if ($access!=='') {
+                    $this->lines[] = 'if _exists {';
+                    $this->recordCheck();
+                    $this->lines[] = '}';
+                }
                 $negated = false;
                 continue;
             }
@@ -1412,10 +1436,14 @@ final class UnitCompiler
                 continue;
             }
             if ($method==='toBeIn') {
-                [$choices] = argsOf($call,1);
-                must($choices instanceof E\Array_,$call,'literal choices');
-                $list = $this->value($choices);
-                $this->lines[] = 'assert!('.($negated?'!':'').$list.'.check("toContain",&'.$actual.')?);';
+                $args = argsOf($call,count($call->args)===2 ? 2 : 1);
+                $list = $this->value($args[0]);
+                $this->lines[] = 'let _choices = '.$list.';';
+                $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
+                // Strings support toContain, but Pest requires an iterable here.
+                $this->lines[] = 'if !matches!(_choices, Array(_) | Object(_)) { return Err("expected iterable for toBeIn".into()); }';
+                $predicate = $this->membership('_choices','toContain',$actual.'.clone()');
+                $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
                 $negated = false;
                 $this->recordCheck();
                 continue;
