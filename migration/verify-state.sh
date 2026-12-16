@@ -292,3 +292,37 @@ PHP
 php migration/unit.php "$dest/EnvTest.php" "$dest/env" --sources="$dest/objects" || { cat "$dest/env/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/env/tests.rs" -o "$dest/env/run"
 USER=before UNIT_BOOTSTRAP="$dest/objects/Label.php" "$dest/env/run"
+
+mkdir -p "$dest/resources/inputs" "$dest/framework/testing/disks/example"
+printf '%s\n' "<?php declare(strict_types=1); return ['label'=>'example'];" > "$dest/resources/inputs/sample.defaults.php"
+echo test > "$dest/framework/testing/disks/example/item"
+cat > "$dest/disk-context.php" <<'PHP'
+<?php
+namespace Illuminate\Support\Facades {
+    final class Storage {
+        public static function fake(string $disk): void {}
+        public static function path(string $name): string { return \storage_path('framework/testing/disks/example/'.$name); }
+    }
+}
+namespace {
+    require getenv('UNIT_AUTOLOAD');
+    function resource_path(): string { return __DIR__.'/resources'; }
+    function storage_path($name): string { return __DIR__.'/'.$name; }
+}
+PHP
+cat > "$dest/DiskTest.php" <<'PHP'
+<?php
+test('local data',function(){
+    Storage::fake('example');
+    $name = 'sample';
+    $values = require resource_path("inputs/{$name}.defaults.php");
+    expect($values)->toBe(['label'=>'example']);
+    $file = Storage::path('item');
+    unlink($file);
+    expect(is_file($file))->toBeFalse();
+});
+PHP
+php migration/unit.php "$dest/DiskTest.php" "$dest/disk"
+rustc --edition 2021 --test -Dwarnings "$dest/disk/tests.rs" -o "$dest/disk/run"
+UNIT_BOOTSTRAP="$dest/disk-context.php" "$dest/disk/run"
+test ! -e "$dest/framework/testing/disks/example/item"

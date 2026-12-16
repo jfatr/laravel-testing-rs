@@ -639,6 +639,14 @@ function testDiskPath(string $file): string
     return $file;
 }
 
+function removeFakeDiskFile(string $file): bool
+{
+    $file = testDiskPath($file);
+    if (!is_file($file) || realpath($file)!==$file || stat($file)['nlink']!==1)
+        throw new \LogicException('Expected regular file on testing disk');
+    return unlink($file);
+}
+
 function removeTestingLink(string $file): bool
 {
     testDiskPath(dirname($file).'/.guard');
@@ -1290,6 +1298,29 @@ function fakeMethod(object $object, string $method): \Closure
     if ($ref->isStatic() || $ref->getDeclaringClass()->getName()!==$object::class)
         throw new \LogicException('Expected an instance method on the test double');
     return $ref->getClosure($object);
+}
+
+// Read data from application resources without executing the PHP file.
+function literalResourceDefaults(string $relative): array
+{
+    if (!preg_match('~^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.defaults\.php$~D',$relative))
+        throw new \LogicException('Expected resource defaults');
+    $root = realpath(\resource_path());
+    if (!$root || realpath($root.'/'.$relative)!==$root.'/'.$relative)
+        throw new \LogicException('Expected local resource');
+    $parser = (new \PhpParser\ParserFactory)->createForNewestSupportedVersion();
+    $body = $parser->parse(readLocalFile($root.'/'.$relative));
+    if (($body[0] ?? null) instanceof \PhpParser\Node\Stmt\Declare_ && !$body[0]->stmts &&
+        count($body[0]->declares)===1 && (string)$body[0]->declares[0]->key==='strict_types') array_shift($body);
+    if (count($body)!==1 || !$body[0] instanceof \PhpParser\Node\Stmt\Return_ ||
+        !$body[0]->expr instanceof \PhpParser\Node\Expr\Array_) throw new \LogicException('Expected literal defaults');
+    $result = [];
+    foreach ($body[0]->expr->items as $item) {
+        if (!$item || $item->byRef || $item->unpack || !$item->key instanceof \PhpParser\Node\Scalar\String_ ||
+            !$item->value instanceof \PhpParser\Node\Scalar\String_) throw new \LogicException('Expected string defaults');
+        $result[$item->key->value] = $item->value->value;
+    }
+    return $result;
 }
 
 // Read a frozen count map as data only. Do not execute a PHP include.

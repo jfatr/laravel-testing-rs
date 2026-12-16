@@ -40,7 +40,7 @@ function impureRows(): array {
 }
 function recursiveRows(): array { return recursiveRows(); }
 function argumentRows(int $n): array { return ['row'=>[$n]]; }
-function dynamicRows(): array { return ['row'=>[random_int(1,2)]]; }
+function dynamicRows(): array { return ['row'=>[random_int(1,unknownLimit())]]; }
 function duplicateRows(): array { return ['row'=>[1],'row'=>[2]]; }
 test('impure',function(int $n){ expect($n)->toBe(1); })->with(impureRows());
 test('recursive',function(int $n){ expect($n)->toBe(1); })->with(fn(): array => recursiveRows());
@@ -154,3 +154,30 @@ foreach (["/v1/sample","line\\nnext","(0.0)","(-50.0)"] as $i=>$fragment)
 ' "$dest/labels/report.json"
 rustc --edition 2021 --test -Dwarnings "$dest/labels/tests.rs" -o "$dest/labels/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/labels/run"
+
+mkdir -p "$dest/tests/Arch" "$dest/database/schema"
+printf 'sample' > "$dest/database/schema/test-schema.sql"
+cat > "$dest/tests/Arch/FixtureTest.php" <<'PHP'
+<?php
+function boundedRows(): array { return ['row'=>[random_int(1,2)]]; }
+test('bounded random input',function(int $n){
+    expect($n)->toBeGreaterThan(0)->toBeLessThan(3);
+})->with(boundedRows());
+function pieces(int $n): string {
+    $left = $n - 1;
+    $parts = [];
+    while ($left>0) {
+        $size = min(3,$left);
+        $parts[] = str_repeat('a',$size);
+        $left -= $size + 1;
+    }
+    return implode('.',$parts);
+}
+test('local named fixtures',function(string $schema,string $value){
+    expect($schema)->toBe('sample');
+    expect($value)->toBe('aaa.aa');
+})->with(['sample'=>[file_get_contents(dirname(__DIR__,2).'/database/schema/test-schema.sql'),pieces(7)]]);
+PHP
+php migration/unit.php "$dest/tests/Arch/FixtureTest.php" "$dest/fixtures"
+rustc --edition 2021 --test -Dwarnings "$dest/fixtures/tests.rs" -o "$dest/fixtures/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/fixtures/run"

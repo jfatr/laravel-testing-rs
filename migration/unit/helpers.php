@@ -90,7 +90,7 @@ trait UnitHelpers
             public function __construct(private string $file) {}
             public function enterNode(PhpParser\Node $node) {
                 if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
-                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),$node->getAttributes());
+                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),['sourceDirectory'=>true]+$node->getAttributes());
                 if ($node instanceof S\MagicConst\File) return new S\String_($this->file,$node->getAttributes());
                 return null;
             }

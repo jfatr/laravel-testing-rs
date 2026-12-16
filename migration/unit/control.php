@@ -416,6 +416,34 @@ trait UnitControl
                     new E\ConstFetch(new PhpParser\Node\Name('true'))));
             }
         }
+        // A following ternary may use a branch-local variable under the
+        // complementary null check. Keep its evaluation in that same branch.
+        for ($i=1;$i<count($body);++$i) {
+            $if = $body[$i-1];
+            $next = $body[$i];
+            if (!$if instanceof T\If_ || !$if->else || $if->elseifs ||
+                !$if->cond instanceof E\BinaryOp\Identical || !$if->cond->left instanceof E\Variable ||
+                !is_string($key=$if->cond->left->name) || !$if->cond->right instanceof E\ConstFetch ||
+                (string)$if->cond->right->name!=='null' || !$next instanceof T\Expression ||
+                !($set=$next->expr) instanceof E\Assign || !$set->var instanceof E\Variable ||
+                !($choice=$set->expr) instanceof E\Ternary || !$choice->cond instanceof E\BinaryOp\BooleanAnd ||
+                !($guard=$choice->cond->left) instanceof E\BinaryOp\NotIdentical ||
+                !$guard->left instanceof E\Variable || $guard->left->name!==$key ||
+                !$guard->right instanceof E\ConstFetch || (string)$guard->right->name!=='null') continue;
+            $writes = [...$if->stmts,...$if->else->stmts];
+            foreach ($writes as $s) {
+                if (!$s instanceof T\Expression || !$s->expr instanceof E\Assign ||
+                    !$s->expr->var instanceof E\Variable || $s->expr->var->name===$key ||
+                    (new PhpParser\NodeFinder)->findFirst([$s->expr->expr],static fn($n)=>
+                        $n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof E\AssignRef)) continue 2;
+            }
+            if (isset($this->references[$key])) continue;
+            $copy = clone $if;
+            $copy->else = clone $if->else;
+            $copy->stmts[] = new T\Expression(new E\Assign($set->var,$choice->else));
+            $copy->else->stmts[] = $next;
+            array_splice($body,$i-1,2,[$copy]);
+        }
         foreach (array_reverse($this->nestedGuards($body)) as $inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
                 $prefix = $this->functionBody($inner->stmts);

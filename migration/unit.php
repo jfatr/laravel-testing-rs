@@ -727,6 +727,14 @@ final class UnitCompiler
                 !str_contains($setting->value,"\0"),$x,'literal test environment setting');
             return $this->invoke('setTestEnvironment('.var_export($setting->value,true).')',[]);
         }
+        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && called($x->expr,['resource_path'])) {
+            [$path] = argsOf($x->expr,1);
+            must($path instanceof S\InterpolatedString && count($path->parts)===3 &&
+                $path->parts[0] instanceof PhpParser\Node\InterpolatedStringPart &&
+                $path->parts[2] instanceof PhpParser\Node\InterpolatedStringPart &&
+                $path->parts[2]->value==='.defaults.php',$path,'resource defaults path');
+            return $this->invoke('literalResourceDefaults($args[0])',[$this->value($path)]);
+        }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && called($x->expr,['config_path'])) {
             [$path] = argsOf($x->expr,1);
             must($path instanceof S\String_ && preg_match('/^[a-zA-Z0-9_-]+[.]php$/D',$path->value),
@@ -1212,6 +1220,9 @@ final class UnitCompiler
             [$path] = argsOf($quiet ? $x->expr : $x,1);
             $arg = $this->value($path);
             if ($this->testingLinks && !$quiet) return $this->invoke('removeTestingLink($args[0])',[$arg]);
+            if ($this->fakeDisk && !$quiet && !$this->hasTemporaryFile && $path instanceof E\Variable) {
+                return $this->invoke('removeFakeDiskFile($args[0])',[$arg]);
+            }
             if (!$this->hasTemporaryFile) {
                 // Exporters can return the private path directly or in a result array.
                 // Suppression never bypasses TemporaryFiles::check at runtime.
@@ -2998,6 +3009,16 @@ final class UnitCompiler
                 return true;
             }
         }
+        if (called($value,['file_get_contents']) && count($value->args)===1) {
+            [$path] = argsOf($value,1);
+            if (!$path instanceof E\BinaryOp\Concat || !$path->right instanceof S\String_ ||
+                !preg_match('~^/database/schema/[a-zA-Z0-9_-]+\.sql$~D',$path->right->value) ||
+                !called($path->left,['dirname'])) return false;
+            [$dir,$depth] = argsOf($path->left,2);
+            return $dir instanceof S\String_ && $dir->getAttribute('sourceDirectory') &&
+                $depth instanceof S\Int_ && $depth->value>=1 && $depth->value<=8 &&
+                basename(dirname($dir->value,$depth->value-1))==='tests';
+        }
         if (called($value,['random_int']) && count($value->args)===2) {
             [$min,$max] = argsOf($value,2);
             return $min instanceof S\Int_ && $max instanceof S\Int_ && $min->value<=$max->value;
@@ -3096,6 +3117,23 @@ final class UnitCompiler
                 if (!$call->name instanceof Name || !isset($this->helpers[(string)$call->name])) return false;
             }
             return true;
+        }
+        if ($fn && count($fn->params)===1 && !$fn->params[0]->byRef &&
+            $fn->params[0]->type instanceof Identifier && (string)$fn->params[0]->type==='int' &&
+            $fn->returnType instanceof Identifier && (string)$fn->returnType==='string' &&
+            count($fn->stmts)===4 && $fn->stmts[2] instanceof T\While_ && $fn->stmts[3] instanceof T\Return_) {
+            [$size] = argsOf($value,1);
+            if ((new PhpParser\NodeFinder)->findFirst([$size],static fn($n)=>$n instanceof E\FuncCall) ||
+                !$this->datasetBuilder($size)) return false;
+            return !(new PhpParser\NodeFinder)->findFirst($fn->stmts,static fn($node)=>
+                ($node instanceof T && !($node instanceof T\Expression || $node instanceof T\While_ ||
+                    $node instanceof T\Return_)) || ($node instanceof E && !($node instanceof E\Variable ||
+                    $node instanceof S\String_ || $node instanceof S\Int_ || $node instanceof E\Array_ ||
+                    $node instanceof E\ArrayDimFetch || $node instanceof E\BinaryOp\Concat ||
+                    $node instanceof E\BinaryOp\Plus || $node instanceof E\BinaryOp\Minus ||
+                    $node instanceof E\BinaryOp\Greater || $node instanceof E\Assign || $node instanceof E\AssignOp\Minus ||
+                    (called($node,['min','mb_strlen','count','ord','chr','str_repeat','implode']) &&
+                        !$node->isFirstClassCallable()))));
         }
         if (!$fn || !$fn->returnType instanceof Identifier || !in_array((string)$fn->returnType,['string','array'],true)) return false;
         foreach ($value->args as $arg) {

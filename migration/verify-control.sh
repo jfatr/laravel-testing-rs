@@ -540,6 +540,16 @@ function firstValue(array $groups,string $path): array {
         return [];
     } finally { file_put_contents($path,'closed'); }
 }
+test('complementary guards within a loop',function(){
+    $results = [];
+    foreach (['item_id',null,'id'] as $entry) {
+        if ($entry===null) { $expected = 'missing'; }
+        else { $label = strtoupper($entry); $expected = $label; }
+        $alternate = $entry!==null && str_ends_with($label,'_ID') ? $label : null;
+        $results[] = [$expected,$alternate];
+    }
+    expect($results)->toBe([['ITEM_ID','ITEM_ID'],['missing',null],['ID',null]]);
+});
 test('first nested value still closes the fixture',function(){
     $path = sys_get_temp_dir().'/first.txt';
     expect(firstValue([[],[[1],[2]]],$path))->toBe([1]);
