@@ -620,6 +620,15 @@ function formatPredicate(string $method, mixed $value): bool
 
 final class PredicateMismatch extends \Exception {}
 
+function checkKeyFormat(iterable $values, string $format, \Closure $check, int $depth = 0): void
+{
+    if ($depth>512) throw new \RuntimeException('Key nesting exceeds 512 levels');
+    foreach ($values as $key=>$item) {
+        if (is_string($key)) $check(formatPredicate($format,$key));
+        if (is_array($item)) checkKeyFormat($item,$format,$check,$depth+1);
+    }
+}
+
 // Return the number of constraints actually evaluated, including the first
 // failure on a negated compound check. Rust makes the pass/fail decision.
 function valuePredicate(string $method, mixed $value, mixed ...$args): array
@@ -641,6 +650,12 @@ function valuePredicate(string $method, mixed $value, mixed ...$args): array
     };
     try {
         switch ($method) {
+            case 'toHaveSnakeCaseKeys':
+            case 'toHaveKebabCaseKeys':
+            case 'toHaveCamelCaseKeys':
+            case 'toHaveStudlyCaseKeys':
+                checkKeyFormat($value,'toBe'.substr($method,6,-4),$check);
+                break;
             case 'toBeList': $evaluate(new \PHPUnit\Framework\Constraint\IsList(),$value); break;
             case 'toBeCallable': $check(is_callable($value)); break;
             case 'toBeResource': $check(is_resource($value)); break;

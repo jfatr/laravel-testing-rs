@@ -1382,12 +1382,22 @@ final class UnitCompiler
                 $negated = false;
                 continue;
             }
+            if ($method==='json') {
+                must(!$negated,$call,'negated JSON conversion');
+                argsOf($call,0);
+                $this->lines[] = 'if !matches!(&'.$actual.', Text(_)) { return Err("expected JSON string".into()); }';
+                $decoded = $this->invoke('json_decode($args[0],true,512,JSON_THROW_ON_ERROR)',[$actual.'.clone()']);
+                $this->recordCheck(2);
+                $actual = $root = $decoded;
+                continue;
+            }
             $formats = ['toBeDigits','toBeAlpha','toBeAlphaNumeric','toBeLowercase','toBeUppercase',
                 'toBeSnakeCase','toBeKebabCase','toBeCamelCase','toBeStudlyCase','toBeUuid','toBeUlid',
                 'toBeEmail','toBeUrl','toBeSlug','toBeIpAddress','toBeMacAddress','toBeHostname',
                 'toBeDomain','toBeBase64','toBeHexadecimal'];
             $format = in_array($method,$formats,true);
             $arity = match ($method) {
+                'toHaveSnakeCaseKeys','toHaveKebabCaseKeys','toHaveCamelCaseKeys','toHaveStudlyCaseKeys',
                 'toBeList','toBeCallable','toBeResource','toBeInfinite','toBeNan','toBeJson'=>0,
                 'toBeBetween'=>2,
                 'toHaveLength','toHaveSameSize','toContainOnlyInstancesOf','toMatchConstraint',

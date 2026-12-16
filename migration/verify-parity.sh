@@ -6,6 +6,17 @@ trap 'rm -rf -- "$dest"' EXIT
 suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+test('recursive key formats',function(){
+    expect(['root_key'=>[['inner_key'=>1]]])->toHaveSnakeCaseKeys();
+    expect(['outer-key'=>['inner-key'=>2]])->toHaveKebabCaseKeys();
+    expect(['outerKey'=>['innerKey'=>3]])->toHaveCamelCaseKeys();
+    expect(['OuterKey'=>['InnerKey'=>4]])->toHaveStudlyCaseKeys();
+    expect(['outer_key'=>['innerKey'=>5]])->not->toHaveSnakeCaseKeys();
+});
+test('JSON conversion resets subject',function(){
+    expect('{"outer":{"name":"two"},"size":2}')->json()->outer->name->toBe('two')->size->toBe(2);
+    expect('null')->json()->toBeNull();
+});
 test('letter and number formats',function(){
     expect('ABC')->toBeUppercase()->toBeAlpha()->toBeAlphaNumeric();
     expect('a')->toBeLowercase()->not->toBeCamelCase();
@@ -258,15 +269,18 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==43 || $original!==$actual) {
+if (count($actual)!==45 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 43 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 45 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
+test('nested invalid key',function(){ expect(['outer'=>[['badKey'=>1]]])->toHaveSnakeCaseKeys(); });
+test('invalid JSON syntax',function(){ expect('{')->json()->toBeNull(); });
+test('invalid JSON type',function(){ expect(2)->json()->toBe(2); });
 test('invalid format type',function(){ expect(123)->not->toBeUuid(); });
 test('wrong domain',function(){ expect('local')->toBeDomain('domain required'); });
 test('negated valid JSON',function(){ expect('[]')->not->toBeJson(); });
@@ -306,7 +320,7 @@ php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 trap 'cat "$dest/errors" >&2' ERR
-grep -q '0 passed; 21 failed' "$dest/errors"
+grep -q '0 passed; 24 failed' "$dest/errors"
 for detail in 'wrong runtime type' 'Expected a known class or interface' 'expected iterable for toBeIn' 'missing member' 'Expected a local path string' 'file is not directory'; do
     grep -q "$detail" "$dest/errors"
 done

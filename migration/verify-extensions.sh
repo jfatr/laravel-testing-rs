@@ -216,4 +216,4 @@ compile_suite notwrong
 if "$dest/notwrong/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 2 failed' "$dest/errors" || { cat "$dest/errors"; exit 1; }
 grep -q 'unexpected match for toPassInspection' "$dest/errors"
-grep -q 'inspection unavailable' "$dest/errors"
+grep -Eq 'ServiceException|unexpected exception from PHP service' "$dest/errors" || { cat "$dest/errors"; exit 1; }
