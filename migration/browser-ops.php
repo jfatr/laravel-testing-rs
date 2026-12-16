@@ -20,7 +20,8 @@ trait BrowserOperations
         'keys','check','uncheck','hover','focus','clear','doubleClick','attach','setInputFiles',
         'assertPathIsNot','assertQueryStringHas','assertQueryStringMissing',
         'assertAttribute','assertAttributeMissing','assertAttributeContains','assertAttributeDoesntContain',
-        'assertValue','assertChecked','assertNotChecked','assertCount','assertSeeIn','assertDontSeeIn'];
+        'assertValue','assertChecked','assertNotChecked','assertCount','assertSeeIn','assertDontSeeIn',
+        'assertFocused','assertNotFocused'];
     private array $handles = [];
     private bool $usesOperations = false;
 
@@ -196,6 +197,45 @@ trait BrowserOperations
         return 'browser_capture(&page, '.$selector.', '.$params['fullPage'].', '.quoteRs(preg_replace('/\.png$/i','',$name)).').await?;';
     }
 
+    // Webpage::click forwards a Playwright options array. Only literal
+    // options are translated; anything else stays in review.
+    private function clickOptions(E $options, E\MethodCall $call): string
+    {
+        if ($options instanceof E\ConstFetch && strtolower((string)$options->name)==='null') return 'None';
+        must($options instanceof E\Array_,$call,'unsupported click options');
+        $flag=function (E $v) use ($call): string {
+            must($v instanceof E\ConstFetch && in_array($b=strtolower((string)$v->name),['true','false'],true),$call,'expected click flag');
+            return $b;
+        };
+        $number=function (E $v) use ($call): string {
+            must(($v instanceof S\Int_ || $v instanceof S\Float_) && $v->value>=0,$call,'expected click number');
+            return var_export((float)$v->value,true);
+        };
+        $calls=[];
+        foreach ($options->items as $item) {
+            must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ && !isset($calls[$item->key->value]),$call,'unsupported click options');
+            $v=$this->argument($item->value);
+            $calls[$item->key->value]=match ($item->key->value) {
+                'force'=>'force('.$flag($v).')',
+                'trial'=>'trial('.$flag($v).')',
+                'noWaitAfter'=>'no_wait_after('.$flag($v).')',
+                'delay'=>'delay('.$number($v).')',
+                'timeout'=>'timeout('.$number($v).')',
+                'clickCount'=>'click_count('.$this->integer($v,1,100).')',
+                'button'=>'button(laravel_browser::playwright_rs::protocol::MouseButton::'.match ($v instanceof S\String_ ? $v->value : '') {
+                    'left'=>'Left','right'=>'Right','middle'=>'Middle',default=>throw new DomainException('unsupported click button'),
+                }.')',
+                'modifiers'=>'modifiers(vec!['.implode(', ',array_map(function ($m) use ($call) {
+                    must($m && !$m->key && $m->value instanceof S\String_ &&
+                        in_array($m->value->value,['Alt','Control','ControlOrMeta','Meta','Shift'],true),$call,'unsupported click modifier');
+                    return 'laravel_browser::playwright_rs::protocol::KeyboardModifier::'.$m->value->value;
+                },$v instanceof E\Array_ ? $v->items : throw new DomainException('expected click modifiers'))).'])',
+                default=>throw new DomainException('unsupported click option '.$item->key->value),
+            };
+        }
+        return $calls ? 'pw::ClickOptions::builder().'.implode('.',$calls).'.build()' : 'None';
+    }
+
     private function operation(E\MethodCall $call, string $handle, callable $value): string
     {
         $this->usesOperations=true;
@@ -326,6 +366,12 @@ trait BrowserOperations
             };
             return 'assert!('.($method==='assertSeeAnythingIn'?'!':'').$this->driver("$handle.$action.await").$suffix.');';
         }
+        if ($method==='assertFocused' || $method==='assertNotFocused') {
+            // Pest checks every matching element, including those in a shadow root.
+            $some='elements => elements.some(element => element.getRootNode().activeElement === element)';
+            return 'assert!('.($method==='assertNotFocused'?'!':'').$this->driver($handle.'.evaluate_all::<bool, ()>('.
+                quoteRs($some).', None).await').', '.quoteRs('expected element '.($method==='assertNotFocused'?'not ':'').'to be focused').');';
+        }
         if (in_array($method,['assertValue','assertValueIsNot','assertSelected','assertNotSelected'],true)) {
             $expected=$args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? quoteRs((string)$args[0]->value) : $get(0);
             $assert=in_array($method,['assertNotSelected','assertValueIsNot'],true)?'assert_ne!':'assert_eq!';
@@ -357,12 +403,7 @@ trait BrowserOperations
         if ($method==='keys') {
             return 'for key in '.$this->strings($args[0]).' { '.$this->driver("$handle.press(key, None).await").'; }';
         }
-        if ($method==='click' && $n) {
-            $options=$args[0];
-            must($options instanceof E\Array_ && count($options->items)===1 && ($item=$options->items[0]) &&
-                !$item->unpack && !$item->byRef && $item->key instanceof S\String_ && $item->key->value==='force' &&
-                $item->value instanceof E\ConstFetch && strtolower((string)$item->value->name)==='true',$call,'unsupported click options');
-        }
+        $clickOptions=$method==='click' && $n ? $this->clickOptions($args[0],$call) : 'None';
         if (in_array($method,['select','selectOption'],true)) {
             return $prefix.$this->driver('browser_select('.$handle.', '.$this->strings($args[0],true).').await').';';
         }
@@ -377,7 +418,7 @@ trait BrowserOperations
             'type','fill'=>$locator && $method==='type' ? 'press_sequentially(&browser_input, None)' : 'fill(&browser_input, None)',
             'typeSlowly'=>'press_sequentially(&browser_input, pw::PressSequentiallyOptions::builder().delay('.($n===2?$this->integer($args[1]):100).'.0).build())',
             'press'=>'press('.$get(0).', None)',
-            'click'=>$n?'click(pw::ClickOptions::builder().force(true).build())':'click(None)',
+            'click'=>'click('.$clickOptions.')',
             'doubleClick'=>'dblclick(None)',
             'rightClick'=>'click(pw::ClickOptions::builder().button(laravel_browser::playwright_rs::protocol::MouseButton::Right).build())',
             'drag'=>'drag_to(&'.$this->field($args[0]).', None)',

@@ -1330,6 +1330,29 @@ final class BrowserCompiler
             }
             $mapping=['press'=>'press','click'=>'click','fill'=>'fill','assertSee'=>'assert_see','assertDontSee'=>'assert_dont_see','assertPathIs'=>'assert_path','assertUrlIs'=>'url'];
             must(isset($mapping[$method]),$call,"unsupported method ".$method);
+            if (in_array($method,['click','press'],true) && count($call->args)===2 &&
+                !($method==='press' && $call->args[1]->value instanceof S\String_)) {
+                // Webpage::click and press accept a nullable Playwright options array.
+                [$target,$options]=argsOf($call,2);
+                $target=$this->argument($target);
+                $options=$this->argument($options);
+                if (($options instanceof E\ConstFetch && strtolower((string)$options->name)==='null') ||
+                    ($options instanceof E\Array_ && !$options->items)) {
+                    $call=clone $call;
+                    $call->args=[new PhpParser\Node\Arg($target)];
+                } else {
+                    must($target instanceof S\String_,$call,'expected literal click target');
+                    $selector=$target->value;
+                    if (!explicitBrowserSelector($selector)) {
+                        must(preg_match('/^[a-zA-Z0-9 ]+$/D',$selector),$call,'ambiguous click selector');
+                        $selector='text='.$selector;
+                    }
+                    $click=new E\MethodCall($call->var,'click',[new PhpParser\Node\Arg(new S\String_($selector)),
+                        new PhpParser\Node\Arg($options)],$call->getAttributes());
+                    $out[]=$this->operation($click,'tab',$input);
+                    continue;
+                }
+            }
             if ($method==='press' && count($call->args)===2) {
                 // Webpage::press(string $button) forwards to click(). PHP
                 // accepts excess positional arguments. Only a literal is

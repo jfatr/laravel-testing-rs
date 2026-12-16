@@ -6,7 +6,7 @@ use PhpParser\Node\{Expr as E, Scalar as S};
 // Page-level operations that don't require an element locator.
 trait BrowserPageOperations
 {
-    public const PAGE_ACTIONS = ['refresh','reload','back','forward','goto','submit','waitForEvent','withTimezone',
+    public const PAGE_ACTIONS = ['refresh','reload','back','forward','goto','submit','waitForEvent','withTimezone','offline','online',
         'assertNoConsoleLogs','assertNoSmoke','assertNoJavaScriptErrors','assertNoMissingImages','assertNoBrokenImages','assertScript',
         'assertTitle','assertTitleContains','assertSourceHas','assertSourceMissing','assertPathContains',
         'assertPathBeginsWith','assertPathEndsWith','assertFragmentIs','assertFragmentIsNot','assertFragmentBeginsWith',
@@ -126,6 +126,12 @@ trait BrowserPageOperations
             return $this->driver('tab.locator("[type=submit]").click(None).await').';';
         }
         if ($method==='goto') return $this->pageNavigation($call);
+        // Each case opens its own browser context, so the setting ends with the case.
+        if ($method==='offline' || $method==='online') {
+            argsOf($call,0);
+            return $this->driver('match tab.context() { Ok(context) => context.set_offline('.
+                ($method==='offline' ? 'true' : 'false').').await, Err(error) => Err(error) }').';';
+        }
         if ($method==='withTimezone') {
             argsOf($call,1);
             return 'browser_timezone(&_pest_desktop, browser_string('.$value($args[0]).')?).await?;';

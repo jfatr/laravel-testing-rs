@@ -204,10 +204,10 @@ foreach ([
     str_replace('$matches[2]','$matches[1]',$panel),
     str_replace('if ($value!==null && $value!==false)', 'if ($value)', $panel),
     str_replace('return (string) $driver->unstrict', 'unknown(); return (string) $driver->unstrict', $panel),
-    str_replace('->click([\'force\'=>true])','->click([\'force\'=>false])',$panel),
+    str_replace('->click([\'force\'=>true])','->click([\'position\'=>[\'x\'=>1,\'y\'=>1]])',$panel),
 ] as $mutant) {
     [$failed,$code]=translatePest($operations,null,[new BrowserPages([$mutant]),[]]);
-    $shared=str_contains($mutant,"->click(['force'=>false])") || str_contains($mutant,'array_map(strtoupper(...)') || str_contains($mutant,'|| !$this->visibleNow($other)') || str_contains($mutant,'return $this->unknown($first)') ||
+    $shared=str_contains($mutant,"->click(['position'=>") || str_contains($mutant,'array_map(strtoupper(...)') || str_contains($mutant,'|| !$this->visibleNow($other)') || str_contains($mutant,'return $this->unknown($first)') ||
         str_contains($mutant,'unknown(); return (string) $driver->unstrict');
     check($failed['review']===($shared ? 2 : 1) && !str_contains($code,'fn pest_1_browser_operations') &&
         str_contains($code,'fn pest_3_reuses_live_arguments')!==$shared,'preserve unsupported Page Object logic');

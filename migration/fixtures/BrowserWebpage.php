@@ -62,3 +62,22 @@ it('delivers pointer events to the intended targets', function () {
     $screen->rightClick('#source')->assertScript('window.menuOpened',true);
     $screen->drag('#source','#target')->assertSeeIn('#target','moved');
 });
+
+it('focuses fields, clicks with options and toggles the network', function () {
+    $screen = visit($this->base.'/');
+    $screen->script(<<<'JS'
+        (() => {
+            document.body.innerHTML = '<input id="first"><input id="second"><button id="save">Save</button>';
+            document.querySelector('#save').onclick = event => {
+                window.clicks = (window.clicks || 0) + 1;
+                window.shifted = event.shiftKey;
+            };
+            return true;
+        })()
+        JS);
+    $screen->click('#first')->assertFocused('#first')->assertNotFocused('#second');
+    $screen->click('#save', ['modifiers' => ['Shift']])->assertScript('window.shifted', true);
+    $screen->press('Save', null)->assertScript('window.shifted', false);
+    $screen->click('Save', [])->press('Save', ['force' => true])->assertScript('window.clicks', 4);
+    $screen->offline()->assertScript('navigator.onLine', false)->online()->assertScript('navigator.onLine', true);
+});

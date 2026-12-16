@@ -38,7 +38,7 @@ directory = Path(sys.argv[1])
 cases = json.loads(Path(sys.argv[2]).read_text())["cases"]
 reference = ET.parse(directory / "reference.xml").findall(".//testcase")
 counts = re.findall(r"case_(\d+): (\d+) checks", (directory / "checks").read_text())
-if len(reference) != 3 or len(cases) != len(reference) or len(counts) != 2 * len(cases):
+if len(reference) != 4 or len(cases) != len(reference) or len(counts) != 2 * len(cases):
     raise RuntimeError("Incomplete Webpage comparison")
 for i, (case, expected) in enumerate(zip(cases, reference)):
     actual = [n for index, n in counts if int(index) == i]
