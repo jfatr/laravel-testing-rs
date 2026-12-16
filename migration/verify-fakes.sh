@@ -15,6 +15,12 @@ use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, N
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
 final class SampleResponse {
+    public static function installLoader(): void {
+        libxml_set_external_entity_loader(static fn() => null);
+    }
+    public static function verifyReset(): void {
+        if (libxml_get_external_entity_loader() !== null) throw new \RuntimeException('loader still set');
+    }
     public static function payload(): \Illuminate\Testing\TestResponse {
         return new \Illuminate\Testing\TestResponse(new \Illuminate\Http\JsonResponse([
             'items'=>[['label'=>'blue sky','count'=>3]],
@@ -266,6 +272,32 @@ test('path predicates and strict literals chain',function(){
 });
 PHP
 run_case paths
+cat > "$dest/updates.php" <<'PHP'
+<?php
+use App\SampleResponse;
+afterEach(function(){
+    libxml_set_external_entity_loader(null);
+    SampleResponse::verifyReset();
+});
+test('update nested local data',function(){
+    SampleResponse::installLoader();
+    $values = ['rows'=>[['size'=>1]]];
+    $copy = $values;
+    $field = 'size';
+    data_set($values, "rows.0.{$field}", 7);
+    data_set($values, 'rows.0.size', 9, false);
+    data_set($values, 'rows.1.size', 5);
+    expect($values['rows'][0]['size'])->toBe(7);
+    expect($values['rows'][1]['size'])->toBe(5);
+    expect($copy['rows'][0]['size'])->toBe(1);
+});
+PHP
+run_case updates
+sed 's/libxml_set_external_entity_loader(null)/libxml_set_external_entity_loader(fn() => null)/' "$dest/updates.php" > "$dest/loader.php"
+status=0
+php migration/unit.php "$dest/loader.php" "$dest/loader" || status=$?
+test "$status" = 2
+grep -q 'only resetting the XML loader' "$dest/loader/report.json"
 cat > "$dest/badpaths.php" <<'PHP'
 <?php
 use App\SampleResponse;

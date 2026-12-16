@@ -1103,6 +1103,24 @@ final class UnitCompiler
             $this->assignLocal($array->name,$sorted);
             return;
         }
+        if (called($x,['libxml_set_external_entity_loader'])) {
+            [$loader] = argsOf($x,1);
+            must($loader instanceof E\ConstFetch && strtolower((string)$loader->name)==='null',
+                $x,'only resetting the XML loader is supported');
+            $this->invoke('\\libxml_set_external_entity_loader(null)',[]);
+            return;
+        }
+        if (called($x,['data_set'])) {
+            $args = argsOf($x,count($x->args)===4 ? 4 : 3);
+            $target = $args[0];
+            must($target instanceof E\Variable && is_string($target->name) && $target->name!=='this',
+                $x,'local data_set target');
+            $values = [];
+            foreach ($args as $arg) $values[] = $this->value($arg);
+            $updated = $this->invoke('(static function($args) { \\data_set(...$args); return $args[0]; })($args)',$values);
+            $this->assignLocal($target->name,$updated);
+            return;
+        }
         if (called($x,['assert'])) {
             [$condition] = argsOf($x,1);
             $guard = $this->value($condition);
