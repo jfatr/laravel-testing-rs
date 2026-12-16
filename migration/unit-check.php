@@ -19,7 +19,7 @@ function checkBatch(UnitCompiler $compiler, array $files, string $dir): array
 {
     [$report,$code,$bindings,$strict] = $compiler->compileBatch($files,checkOnly:true);
     writeUnitSuite($dir,$report,$code,$bindings,$strict);
-    $expected = array_column($report['cases'],'rust');
+    $expected = array_column([...$report['cases'],...($report['inactive'] ?? [])],'rust');
     if ($expected) {
         foreach (['adapter.php','bindings.php','strict.php'] as $name) {
             if (is_file("$dir/$name")) checkCommand([PHP_BINARY,'-l',"$dir/$name"]);
@@ -37,13 +37,14 @@ function checkBatch(UnitCompiler $compiler, array $files, string $dir): array
     }
     $translated = $report['standalone']+$report['service'];
     return ['files'=>count($files),'incomplete_files'=>count($report['incomplete'] ?? []),
-        'declared'=>$report['declared'],'translated'=>$translated,'compiled_cases'=>count($expected)];
+        'declared'=>$report['declared'],'translated'=>$translated,'compiled_cases'=>count($report['cases'])] +
+        (isset($report['inactive']) ? ['inactive'=>count($report['inactive'])] : []);
 }
 
 $helpers = $roots = [];
 foreach (array_slice($argv,2) as $arg) {
     if (str_starts_with($arg,'--helper=')) $helpers[] = substr($arg,9);
-    elseif (str_starts_with($arg,'--sources=')) $helpers[] = $arg;
+    elseif ($arg==='--preserve-inactive' || str_starts_with($arg,'--sources=')) $helpers[] = $arg;
     else $roots[] = $arg;
 }
 if (!$roots || file_exists($argv[1])) throw new InvalidArgumentException(

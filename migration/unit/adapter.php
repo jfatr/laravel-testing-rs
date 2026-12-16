@@ -441,6 +441,7 @@ final class TemporaryFiles
 
     public static function directory(): string
     {
+        if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
         if (self::$directory === null) {
             $root = realpath(sys_get_temp_dir());
             if ($root === false) throw new \Error('Missing temporary directory');
@@ -467,6 +468,7 @@ final class TemporaryFiles
     {
         $dir = self::$directory;
         self::$directory = null;
+        if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
         if ($dir === null || is_link($dir) || !is_dir($dir)) return;
         $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
         foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
@@ -522,6 +524,21 @@ final class TemporaryFiles
     {
         self::check($path);
         return file_put_contents($path,$data);
+    }
+
+    public static function permissions(string $path,int $mode): bool
+    {
+        self::check($path);
+        if (!defined('UNIT_PRIVATE_TEMP') || !is_file($path) || !in_array($mode,[0600,0700],true))
+            throw new \Error('Expected an isolated fixture');
+        return chmod($path,$mode);
+    }
+
+    public static function copyLocal(string $from, string $to): bool
+    {
+        self::check($to);
+        if (!stream_is_local($from) || str_contains($from,'://') || !is_file($from)) throw new \Error('Expected a local source');
+        return copy($from,$to);
     }
 
     public static function touch(string $path): bool
@@ -919,6 +936,30 @@ function fakeField(object $object, string $field): mixed
     return $property->getValue($object);
 }
 
+function recordHistory(\Closure $append): callable
+{
+    $entries = new class($append) extends \ArrayObject {
+        public function __construct(private \Closure $append) { parent::__construct(); }
+        public function offsetSet(mixed $key, mixed $value): void
+        {
+            if ($key!==null) throw new \LogicException('Expected an appended transaction');
+            ($this->append)($value);
+        }
+    };
+    return \GuzzleHttp\Middleware::history($entries);
+}
+
+function ghostscriptStatus(): int
+{
+    $path = getenv('PATH');
+    if ($path===false) throw new \Error('Missing PATH for the Ghostscript probe');
+    foreach (explode(PATH_SEPARATOR,$path) as $dir) {
+        $binary = ($dir==='' ? '.' : $dir).'/gs';
+        if (is_file($binary) && is_executable($binary)) return 0;
+    }
+    return 1;
+}
+
 function applicationGuard(object $service, string $method): \Closure
 {
     $ref = new \ReflectionMethod($service,$method);
@@ -991,4 +1032,45 @@ function schemaClass(mixed $class): string
     if (!is_string($class) || !is_subclass_of($class,\LaravelJsonApi\Contracts\Schema\Schema::class))
         throw new \Error('Expected a JSON:API schema class');
     return $class;
+}
+
+// Read symbols and references from the application at execution time.
+// This uses the underlying architecture parser, never the Pest plugin.
+function architectureFacts(array $filters): array
+{
+    [$targets,$ignore,$classes,$parent,$methods] = $filters;
+    $uses = in_array('toUse',$methods,true);
+    $interfaces = in_array('toImplement',$methods,true);
+    $methodNames = in_array('toHaveMethod',$methods,true);
+    if ($uses) \PHPUnit\Architecture\Services\ServiceContainer::init();
+    $root = realpath(\app_path());
+    if (!$root) throw new \RuntimeException('Application directory not found');
+    $rows = [];
+    foreach ($targets as $target) {
+        $path = $root.'/'.str_replace('\\','/',substr($target,4));
+        if (is_dir($path)) {
+            $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path,\FilesystemIterator::SKIP_DOTS));
+        } elseif (is_file($path.'.php')) {
+            $files = [new \SplFileInfo($path.'.php')];
+        } else throw new \RuntimeException("Missing architecture target $target");
+        foreach ($files as $file) {
+            if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php') continue;
+            $name = 'App\\'.str_replace('/','\\',substr($file->getPathname(),strlen($root)+1,-4));
+            foreach ($ignore as $prefix) if (str_starts_with($name,$prefix)) continue 2;
+            $reflection = new \ReflectionClass($name);
+            if ($reflection->getName()!==$name || realpath($reflection->getFileName())!==$file->getRealPath())
+                throw new \RuntimeException("Architecture symbol does not match $name");
+            $class = !$reflection->isTrait() && !$reflection->isInterface() && !$reflection->isEnum();
+            if (($classes && !$class) || ($parent && !$reflection->isSubclassOf($parent))) continue;
+            $dependencies = [];
+            if ($uses) {
+                $description = \PHPUnit\Architecture\Elements\ObjectDescription::make($file->getPathname());
+                if (!$description || $description->name!==$name) throw new \RuntimeException("Cannot inspect $name");
+                $dependencies = array_values(array_unique(iterator_to_array($description->uses)));
+            }
+            $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
+                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies];
+        }
+    }
+    return $rows;
 }

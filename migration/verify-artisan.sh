@@ -28,6 +28,9 @@ PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
 use Symfony\Component\Console\Command\Command;
+test('output with no status assertion',function () {
+    $this->artisan('demo:ok')->expectsOutputToContain('4 records');
+});
 test('successful',function () {
     $this->artisan('demo:ok')->expectsOutputToContain('4 records')->assertSuccessful();
 });
@@ -67,5 +70,5 @@ compile_suite example
 sed -e 's/\$cmd->assertSuccessful/\$cmd->assertFailed/' -e 's/toBe(3)/toBe(4)/' -e 's/demo:sweep/demo:fail/' -e 's/4 records/5 records/' -e 's/assertExitCode(3)/assertExitCode(2)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '2 passed; 6 failed' "$dest/log"
+grep -q '2 passed; 7 failed' "$dest/log"
 grep -q 'assertExitCode at PHP line' "$dest/log"

@@ -53,8 +53,9 @@ trait UnitControl
     {
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
         $method = (string)$expr->name;
-        if (!in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
-        $base = $expr->var;
+        $outputOnly = in_array($method,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true);
+        if (!$outputOnly && !in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
+        $base = $outputOnly ? $expr : $expr->var;
         $outputs = [];
         while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
             in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain',
@@ -70,6 +71,12 @@ trait UnitControl
         foreach ($outputs as $output) {
             must(!$output->isFirstClassCallable(),$output,'command expectation callable');
             $pending = $this->call('$args[0]->'.$output->name,$output,[$pending]);
+        }
+        if ($outputOnly) {
+            // Laravel normally runs the command when the pending object is dropped.
+            $exit = $this->invoke('$args[0]->run()',[$pending.'.clone()']);
+            $this->recordCheck(count($outputs));
+            return $returnCode ? $exit : $pending;
         }
         $code = 'Int(0)';
         if (in_array($method,['assertExitCode','assertNotExitCode'],true)) {

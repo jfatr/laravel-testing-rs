@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+export UNIT_AUTOLOAD="${1:?Composer autoloader with phpunit-architecture-test}"
+export UNIT_BOOTSTRAP="$dest/context.php"
+mkdir -p "$dest/app/Models" "$dest/app/Enums" "$dest/app/Services"
+cat > "$dest/app/Services/Worker.php" <<'PHP'
+<?php
+namespace App\Services;
+class Worker {}
+PHP
+cat > "$dest/app/Enums/Light.php" <<'PHP'
+<?php
+namespace App\Enums;
+enum Light {case On; case Off;}
+PHP
+cat > "$dest/app/Models/UserModel.php" <<'PHP'
+<?php
+namespace App\Models;
+class UserModel extends \ArrayObject {
+    public function fields(): array { return []; }
+}
+PHP
+cat > "$dest/context.php" <<'PHP'
+<?php
+require getenv('UNIT_AUTOLOAD');
+function app_path() { return __DIR__.'/app'; }
+spl_autoload_register(function($class){
+    if (!str_starts_with($class,'App\\')) return;
+    $path = app_path().'/'.str_replace('\\','/',substr($class,4)).'.php';
+    if (is_file($path)) require $path;
+},true,true);
+PHP
+cat > "$dest/ExampleTest.php" <<'PHP'
+<?php
+arch('dependencies')->expect('App\Models')->not->toUse('App\Services');
+arch('name')->expect('App\Models')->classes()->toHaveSuffix('Model');
+arch('fields')->expect('App\Models')->classes()->extending(ArrayObject::class)->toHaveMethod('fields');
+arch('enum')->expect('App\Enums')->toBeEnums();
+arch('interface')->expect('App\Models')->classes()->toImplement('ArrayAccess');
+PHP
+php migration/unit.php "$dest/ExampleTest.php" "$dest/out"
+rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
+"$dest/out/run"
+sed 's/public function fields()/public function changed(\\App\\Services\\Worker $worker)/' "$dest/app/Models/UserModel.php" > "$dest/change"
+mv "$dest/change" "$dest/app/Models/UserModel.php"
+if "$dest/out/run" > "$dest/negative" 2>&1; then exit 1; fi
+grep -q '3 passed; 2 failed' "$dest/negative"
+grep -q 'toUse' "$dest/negative"
+grep -q 'toHaveMethod' "$dest/negative"

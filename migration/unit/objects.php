@@ -115,6 +115,12 @@ trait UnitObjects
             must(in_array(strtolower((string)$node->name),['true','false','null'],true),$node,'external constant in double');
             return clone $node;
         }
+        if (called($node,['file_put_contents'])) {
+            argsOf($node,2);
+            $this->privateTemp = true;
+            return new E\StaticCall(new Name\FullyQualified('PestRustUnit\\TemporaryFiles'),'write',
+                $this->doubleNode($node->args));
+        }
         if ($node instanceof E\FuncCall) {
             if ($node->name instanceof E\Variable || $node->name instanceof E\PropertyFetch) {
                 $closure = new E\FuncCall(new Name\FullyQualified('PestRustUnit\\asClosure'),[
@@ -144,7 +150,7 @@ trait UnitObjects
             must($node instanceof T\Class_ || $node instanceof T\ClassMethod || $node instanceof T\Property ||
                 $node instanceof T\ClassConst || $node instanceof T\TraitUse || $node instanceof T\TraitUseAdaptation ||
                 $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
-                $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
+                $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
                 $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
         }
         must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||

@@ -18,6 +18,19 @@ trait UnitReferences
                 if ($use->byRef) yield $use->var->name;
             }
         } elseif ($node instanceof PhpParser\Node && !$node instanceof PhpParser\Node\FunctionLike && !$node instanceof T\Class_) {
+            if ($node instanceof E\FuncCall && $node->name instanceof PhpParser\Node\Name &&
+                isset($this->helpers[(string)$node->name])) {
+                $fn = $this->helpers[(string)$node->name][0];
+                foreach ($node->args as $i=>$arg) {
+                    if (!$arg instanceof PhpParser\Node\Arg || !$arg->value instanceof E\Variable ||
+                        !is_string($arg->value->name)) continue;
+                    foreach ($fn->params as $j=>$param) {
+                        if ($param->byRef && ($arg->name ? (string)$arg->name===$param->var->name : $i===$j))
+                            yield $arg->value->name;
+                    }
+                }
+            }
+            if ($node instanceof T\TryCatch) yield from $this->tryWrites($node->stmts);
             // A write in a catch can outlive the Rust branch that handled
             // the exception. Keep the prior value on a successful call.
             if ($node instanceof T\Catch_) {
@@ -34,6 +47,17 @@ trait UnitReferences
                 yield $node->args[2]->value->name;
             }
             foreach ($node->getSubNodeNames() as $key) yield from $this->referenceNames($node->$key);
+        }
+    }
+
+    private function tryWrites(array $body): iterable
+    {
+        foreach ($body as $inner) {
+            if ($inner instanceof T\Foreach_) yield from $this->tryWrites($inner->stmts);
+            if (!$inner instanceof T\Expression || !$inner->expr instanceof E\Assign) continue;
+            $target = $inner->expr->var;
+            while ($target instanceof E\ArrayDimFetch) $target = $target->var;
+            if ($target instanceof E\Variable && is_string($target->name)) yield $target->name;
         }
     }
 

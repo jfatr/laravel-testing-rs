@@ -301,6 +301,24 @@ impl std::fmt::Display for ServiceException {
 
 impl std::error::Error for ServiceException {}
 
+#[derive(Debug)]
+struct Skipped(String);
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "skipped: {}", self.0)
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+fn skip_case(reason: Value) -> Result<()> {
+    let Text(bytes) = reason else {
+        return Err("skip reason must be text".into());
+    };
+    Err(Box::new(Skipped(String::from_utf8(bytes)?)))
+}
+
 fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
@@ -675,4 +693,42 @@ impl Drop for Application {
             let _ = std::io::copy(&mut self.reader, &mut std::io::sink());
         }
     }
+}
+
+fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
+    let Array(rows) = rows else {
+        return Err("invalid architecture facts".into());
+    };
+    if rows.is_empty() {
+        return Err("empty architecture selection".into());
+    }
+    for (_, row) in rows {
+        let name = row.get(&Int(0))?;
+        let Text(bytes) = &name else {
+            return Err("missing architecture name".into());
+        };
+        let class = std::str::from_utf8(bytes)?;
+        let matches = match rule {
+            "toBeClasses" => row.get(&Int(1))? == Bool(true),
+            "toBeEnums" => row.get(&Int(2))? == Bool(true),
+            "toHaveSuffix" => class.ends_with(target),
+            "toImplement" => row.get(&Int(3))?.check("toContain", &text(target))?,
+            "toHaveMethod" => row
+                .get(&Int(4))?
+                .check("toContain", &text(target.to_ascii_lowercase().as_str()))?,
+            "toUse" => {
+                let Array(uses) = row.get(&Int(5))? else {
+                    return Err("missing dependencies".into());
+                };
+                let namespace = format!("{target}\\");
+                uses.iter().any(|(_,v)| matches!(v, Text(dep) if dep==target.as_bytes() || dep.starts_with(namespace.as_bytes())))
+            }
+            _ => return Err("unsupported architecture predicate".into()),
+        };
+        assert_ne!(
+            matches, negative,
+            "{class}: {rule} {target} (negated={negative})"
+        );
+    }
+    Ok(())
 }

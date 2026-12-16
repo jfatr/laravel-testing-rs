@@ -96,6 +96,7 @@ trait UnitHelpers
     {
         global $parser;
         foreach ($paths as $path) {
+            if ($path==='--preserve-inactive') { $this->preserveInactive = true; continue; }
             if (str_starts_with($path,'--sources=')) {
                 $this->indexSources(substr($path,10));
                 continue;
@@ -647,7 +648,7 @@ trait UnitHelpers
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
         $fixed = count($fn->params)-(int)$variadic;
         must($variadic || count($call->args)<=$fixed,$call,'helper argument count');
-        $actuals = [];
+        $actuals = $aliases = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
@@ -663,6 +664,12 @@ trait UnitHelpers
                 $i = $positions[(string)$arg->name] ?? ($variadic ? (string)$arg->name : null);
             } else must(!$named,$arg,'positional argument after named argument');
             must($i !== null && !isset($actuals[$i]),$arg,'unknown or duplicate helper argument');
+            if (($fn->params[$i]->byRef ?? false)) {
+                $local = $arg->value;
+                must($local instanceof E\Variable && is_string($local->name) && isset($this->references[$local->name]) &&
+                    $this->references[$local->name]===($this->variables[$local->name] ?? null),$arg,'expected shared helper argument');
+                $aliases[$i] = $this->references[$local->name];
+            }
             // Evaluate in call order before binding to the declaration's parameter order.
             $value = $this->value($arg->value);
             $id = '_actual_'.count($this->lines);
@@ -679,7 +686,8 @@ trait UnitHelpers
                 $this->constants = $this->fixtureConstants;
             }
             foreach ($fn->params as $i=>$param) {
-                must(!$param->byRef && !$param->attrGroups,$param,'helper reference or attribute');
+                must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
+                    $param->type instanceof Identifier && (string)$param->type==='array')),$param,'helper reference or attribute');
                 if ($param->variadic && $spread) {
                     // Let PHP enforce the variadic type and reject duplicate named inputs.
                     $prefix = [];
@@ -704,12 +712,20 @@ trait UnitHelpers
                 }
                 $id = '_param_'.count($this->lines);
                 $this->lines[] = "let $id = $val;";
+                if ($param->byRef) {
+                    if (!isset($aliases[$i])) {
+                        $aliases[$i] = '_default_ref_'.count($this->lines);
+                        $this->lines[] = 'let '.$aliases[$i]." = std::rc::Rc::new(std::cell::RefCell::new($id));";
+                    }
+                    $id = $aliases[$i];
+                }
                 $this->variables[$param->var->name] = $id;
             }
             $this->strict = $strict;
             $stmts = $this->functionBody($fn->stmts);
             // One cell per helper and test, shared by every inlined call.
             $cells = [];
+            foreach ($aliases as $index=>$cell) $cells[$fn->params[$index]->var->name] = $cell;
             if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
                 $decl = $stmts[0]->vars[0];
                 $counter = $decl->var->name;

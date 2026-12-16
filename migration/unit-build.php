@@ -24,7 +24,20 @@ function buildKey(array $inputs): string
         $path = __DIR__.'/../tenancy/'.$name;
         if (is_file($path)) $files[] = $path;
     }
-    foreach ($inputs as $arg) $files[] = str_starts_with($arg,'--helper=') ? substr($arg,9) : $arg;
+    foreach ($inputs as $arg) {
+        if ($arg==='--preserve-inactive') continue;
+        if (str_starts_with($arg,'--sources=')) {
+            $root = substr($arg,10);
+            if (is_dir($root)) {
+                $sources = [];
+                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root)) as $path) {
+                    if ($path->isFile() && !$path->isLink() && $path->getExtension()==='php') $sources[] = $path->getRealPath();
+                }
+                sort($sources,SORT_STRING);
+                array_push($files,...$sources);
+            } else $files[] = $root;
+        } else $files[] = str_starts_with($arg,'--helper=') ? substr($arg,9) : $arg;
+    }
     $version = proc_open(['rustc','-vV'],[STDIN,['pipe','w'],STDERR],$pipes);
     if (!$version) throw new RuntimeException('Cannot start rustc');
     $rust = stream_get_contents($pipes[1]);

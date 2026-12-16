@@ -16,9 +16,13 @@ require_once __DIR__.'/unit/references.php';
 
 require_once __DIR__.'/unit/sources.php';
 
+require_once __DIR__.'/unit/inactive.php';
+
+require_once __DIR__.'/unit/architecture.php';
+
 final class UnitCompiler
 {
-    use UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
         'FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
         'T_CONSTANT_ENCAPSED_STRING','T_CURLY_OPEN','T_DEFAULT','T_DNUMBER','T_DOLLAR_OPEN_CURLY_BRACES',
@@ -35,9 +39,12 @@ final class UnitCompiler
                 'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
-    private const ARRAY_CALLBACKS = ['is_string','is_numeric','is_array','is_int','is_bool','is_float',
+    private const ARRAY_CALLBACKS = ['file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
+        'array_find','array_any','array_all','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
+        'pack','substr_replace','preg_replace_callback','getimagesizefromstring','get_declared_classes',
+        'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage',
         'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_digit','version_compare',
         'strcmp','chr','date_default_timezone_get','stream_get_wrappers','cache','encrypt','decrypt','abort',
         'array_key_first','is_link','is_writable','array_diff_key','array_intersect','array_chunk','gettype',
@@ -107,6 +114,8 @@ final class UnitCompiler
             'PHPUnit\\Framework\\Constraint\\IsEqual','PHPUnit\\Framework\\Constraint\\IsIdentical',
             'Aws\\SecretsManager\\SecretsManagerClient','Aws\\SecretsManager\\Exception\\SecretsManagerException',
             'Symfony\\Component\\Mime\\Crypto\\DkimSigner','Laravel\\Passport\\Token','Laravel\\Telescope\\EntryType',
+            'Sentry\\ClientBuilder','Sentry\\State\\Hub','Sentry\\SentrySdk','Sentry\\Transport\\ResultStatus',
+            'Sentry\\Transport\\Result','Illuminate\\Database\\Schema\\Builder',
             'ReflectionClassConstant','ReflectionObject','Cron\\CronExpression','Dotenv\\Dotenv',
             'Sentry\\Event','Sentry\\Transport\\TransportInterface','League\\Flysystem\\UnableToReadFile',
             'Laravel\\Vapor\\VaporJobTimedOutException','DirectoryTree\\ImapEngine\\Message',
@@ -117,7 +126,7 @@ final class UnitCompiler
             'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
             'Intervention\\Image\\Drivers\\Gd\\Driver','Aws\\Exception\\AwsException','Symfony\\Component\\Yaml\\Yaml',
             'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','TypeError','ValueError',
-            'GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
+            'ExpoSDK\\Expo','GuzzleHttp\\Middleware','GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
             'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
             'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
             'Aws\\DynamoDb\\DynamoDbClient','Aws\\Command','Opis\\JsonSchema\\Helper','Opis\\JsonSchema\\Validator',
@@ -436,6 +445,43 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if (called($x,['ini_set'])) {
+            [$option,$setting] = argsOf($x,2);
+            must($option instanceof S\String_ && $option->value==='default_socket_timeout',$x,'unsupported ini setting');
+            $this->privateTemp = true;
+            return $this->invoke('\\ini_set("default_socket_timeout",$args[0])',[$this->value($setting)]);
+        }
+        if (called($x,['array_pop','array_shift','array_push'])) {
+            $args = argsOf($x,(string)$x->name==='array_push' ? count($x->args) : 1);
+            $target = array_shift($args);
+            must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
+            $values = array_map($this->value(...),$args);
+            array_unshift($values,$this->value($target));
+            $pair = $this->invoke('(static function($a,...$values) { $result = \\'.$x->name.
+                '($a,...$values); return [$result,$a]; })(...$args)',$values);
+            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            return $pair.'.get(&Int(0))?';
+        }
+        if (($x instanceof E\PostInc || $x instanceof E\PostDec) && $x->var instanceof E\Variable &&
+            is_string($x->var->name)) {
+            $old = '_previous_'.count($this->lines);
+            $this->lines[] = "let $old = ".$this->value($x->var).';';
+            $this->statement(new T\Expression($x));
+            return $old;
+        }
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='invokeArgs' &&
+            ($x->args[1]->value ?? null) instanceof E\Array_ && count($x->args[1]->value->items)===1 &&
+            ($x->args[1]->value->items[0]->byRef ?? false)) {
+            [$object,$arguments] = argsOf($x,2);
+            $item = $arguments->items[0];
+            $target = $item->value;
+            must(!$item->key && $target instanceof E\Variable && is_string($target->name),$x,'local reflection argument');
+            $pair = $this->invoke('(static function(\\ReflectionMethod $method,$object,$value) {'.
+                ' $result = $method->invokeArgs($object,[&$value]); return [$result,$value]; })(...$args)',
+                [$this->value($x->var),$this->value($object),$this->value($target)]);
+            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            return $pair.'.get(&Int(0))?';
+        }
         if ($x instanceof E\PropertyFetch && $x->var->getAttribute('fakeReceiver') && $x->name instanceof Identifier)
             return $this->invoke('fakeField($args[0],'.var_export((string)$x->name,true).')',[$this->value($x->var)]);
         if ($x instanceof E\AssignOp\Coalesce && $x->var instanceof E\Variable &&
@@ -595,6 +641,9 @@ final class UnitCompiler
                 $exitCode = $this->commandCheck($x->var,true);
                 if ($exitCode !== null) return $exitCode;
             }
+            if ($x instanceof E\MethodCall && in_array($member,['reportBuildXlsxFile','reportBuildFullPdfFile'],true)) {
+                $this->privateTemp = $this->hasTemporaryFile = true;
+            }
             if ($x instanceof E\MethodCall && str_starts_with($member,'assert')) {
                 return $this->commandCheck($x) ?? $this->responseChecks($x);
             }
@@ -635,6 +684,34 @@ final class UnitCompiler
             }
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
             return $this->call('$args[0]->'.$member,$x,[$object]);
+        }
+        if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
+            $x->name instanceof PhpParser\Node\VarLikeIdentifier) {
+            $symbol = $this->name($x->class).'::$'.$x->name;
+            must(in_array($symbol,['\\Illuminate\\Database\\Schema\\Builder::$defaultStringLength',
+                '\\Laravel\\Telescope\\Telescope::$hiddenRequestHeaders',
+                '\\Laravel\\Telescope\\Telescope::$hiddenRequestParameters'],true),$x,'unsupported static property');
+            return $this->invoke($symbol,[]);
+        }
+        if ($x instanceof E\FuncCall && $x->name instanceof E\New_ && $x->name->class instanceof Name &&
+            str_starts_with($this->name($x->name->class),'\\App\\')) {
+            return $this->call('($args[0])',$x,[$this->value($x->name)]);
+        }
+        if ($x instanceof E\FuncCall && $x->name instanceof E\StaticCall && $x->name->class instanceof Name &&
+            $this->name($x->name->class,true)==='\\Closure' && $x->name->name instanceof Identifier &&
+            (string)$x->name->name==='bind' && !$x->args) {
+            [$reader,$object,$scope] = argsOf($x->name,3);
+            must($reader instanceof E\ArrowFunction && !$reader->params && !$reader->static &&
+                !$reader->byRef && !$reader->attrGroups && $reader->expr instanceof E\PropertyFetch &&
+                $reader->expr->var instanceof E\Variable && $reader->expr->var->name==='this' &&
+                $reader->expr->name instanceof Identifier && $scope instanceof E\ClassConstFetch &&
+                $scope->class instanceof Name && $scope->name instanceof Identifier && (string)$scope->name==='class',
+                $x,'bound property reader');
+            $class = $this->name($scope->class);
+            must(str_starts_with($class,'\\App\\'),$x,'application scope required');
+            $type = $reader->returnType ? ': '.$this->typeSignature($reader->returnType) : '';
+            return $this->invoke('\\Closure::bind(fn()'.$type.' => $this->'.$reader->expr->name.
+                ',$args[0],'.$class.'::class)()',[$this->value($object)]);
         }
         if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
@@ -713,6 +790,19 @@ final class UnitCompiler
             $this->hasTemporaryFile = true;
             return $value;
         }
+        if (called($x,['chmod'])) {
+            [$path,$mode] = argsOf($x,2);
+            must($mode instanceof S\Int_ && in_array($mode->value,[0600,0700],true) && $this->hasTemporaryFile,
+                $x,'private fixture permissions');
+            $this->privateTemp = true;
+            return $this->invoke('TemporaryFiles::permissions($args[0],'.$mode->value.')',[$this->value($path)]);
+        }
+        if (called($x,['copy'])) {
+            [$from,$to] = argsOf($x,2);
+            $values = [$this->value($from),$this->value($to)];
+            must($this->hasTemporaryFile,$x,'copy outside temporary fixture');
+            return $this->invoke('TemporaryFiles::copyLocal(...$args)',$values);
+        }
         if (called($x,['touch'])) {
             [$path] = argsOf($x,1);
             $file = $this->value($path);
@@ -724,6 +814,11 @@ final class UnitCompiler
             $args = [$this->value($path),$this->value($contents)];
             must($this->hasTemporaryFile,$x,'write outside temporary fixture');
             return $this->invoke('TemporaryFiles::write($args[0],$args[1])',$args);
+        }
+        if ($x instanceof E\ErrorSuppress && called($x->expr,['mkdir'])) {
+            $args = argsOf($x->expr,count($x->expr->args));
+            must(count($args)>=1 && count($args)<=3 && $this->hasTemporaryFile,$x,'directory outside temporary fixture');
+            return $this->invoke('@TemporaryFiles::makeDirectory(...$args)',array_map($this->value(...),$args));
         }
         if (called($x,['mkdir'])) {
             $count = count($x->args);
@@ -804,6 +899,11 @@ final class UnitCompiler
             $args = argsOf($x,$count);
             $index = $filter ? 1 : 0;
             $callback = $args[$index] ?? null;
+            if ($callback instanceof S\String_ && isset($this->helpers[$callback->value])) {
+                $args[$index] = new E\FuncCall(new Name($callback->value),[new PhpParser\Node\VariadicPlaceholder]);
+                $values = array_map($this->value(...),$args);
+                return $this->invoke('\\'.$x->name.'(...$args)',$values);
+            }
             if (!$filter && $count===2 && $callback instanceof S\String_ && $callback->value==='unlink') {
                 $paths = $this->value($args[1]);
                 must($this->hasTemporaryFile,$x,'unlink outside temporary fixture');
@@ -968,6 +1068,18 @@ final class UnitCompiler
             $x->name instanceof Identifier && in_array((string)$x->name,['model','type'],true) && !$x->args) {
             return $this->invoke('schemaClass($args[0])::'.$x->name.'()',[$this->value($x->class)]);
         }
+        if ($x instanceof E\StaticCall && $x->name instanceof Identifier &&
+            ($x->class instanceof E\Variable || called($x->class,['config'])) &&
+            in_array((string)$x->name,['retrieved','created','updated','saved','creating','updating'],true)) {
+            [$listener] = argsOf($x,1);
+            return $this->invoke('modelClass($args[0])::'.$x->name.'(asClosure($args[1]))',
+                [$this->value($x->class),$this->value($listener)]);
+        }
+        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
+            (string)$x->name==='seededAccounts' && !$x->args) {
+            return $this->invoke('(is_string($args[0]) && is_subclass_of($args[0],\\Illuminate\\Database\\Seeder::class)'.
+                ' ? $args[0]::seededAccounts() : throw new \\Error("Expected seeder class"))',[$this->value($x->class)]);
+        }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             in_array((string)$x->name,['addGlobalScope','factory','withoutGlobalScopes'],true)) {
             must(!$x->isFirstClassCallable(),$x,'dynamic model callable');
@@ -1002,6 +1114,18 @@ final class UnitCompiler
             }
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;
+            if ($x instanceof E\StaticCall && $symbol==='\\GuzzleHttp\\Middleware::history') {
+                [$var] = argsOf($x,1);
+                must($var instanceof E\Variable && is_string($var->name) && isset($this->references[$var->name]) &&
+                    ($this->variables[$var->name] ?? null)===$this->references[$var->name],$x,'shared history list');
+                $cell = $this->references[$var->name];
+                $hook = '_history_'.count($this->lines);
+                $this->lines[] = "let $hook = { let list = $cell.clone(); app.register(move |_, mut args| {";
+                $this->lines[] = 'let mut items = list.borrow_mut();';
+                $this->lines[] = 'if !items.is_list() { return Err("expected history list".into()); }';
+                $this->lines[] = 'items.push_item(args.pop().ok_or("missing history entry")?)?; Ok(Null) }) };';
+                return $this->invoke('recordHistory($args[0])',[$hook]);
+            }
             if ($x instanceof E\StaticCall && $symbol==='\\Illuminate\\Support\\Facades\\Storage::fake') $this->fakeDisk = true;
             if ($x instanceof E\StaticCall && $symbol==='\\Tests\\Support\\TemporaryTestDirectory::path') {
                 argsOf($x,1);
@@ -1399,6 +1523,21 @@ final class UnitCompiler
     private function statement($stmt, $owner = null): void
     {
         if ($stmt instanceof T\Nop) return;
+        if ($stmt instanceof T\Global_) {
+            foreach ($stmt->vars as $var) {
+                must($var instanceof E\Variable && is_string($var->name) &&
+                    preg_match('/FakeBinaries$/D',$var->name) && !isset($this->variables[$var->name]),
+                    $stmt,'unsupported global');
+                // The cleanup registry belongs to one case, never to the PHP worker.
+                $this->privateTemp = $this->hasTemporaryFile = $this->usesHelperCells = true;
+                $key = 'fixtures_'.hash('sha256',$var->name);
+                $cell = '_fixture_list_'.count($this->lines);
+                $this->lines[] = "let $cell = app.helper_locals.entry(\"$key\")".
+                    '.or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])))).clone();';
+                $this->references[$var->name] = $this->variables[$var->name] = $cell;
+            }
+            return;
+        }
         if ($stmt instanceof T\Expression && $stmt->expr instanceof E\New_) {
             $this->value($stmt->expr);
             return;
@@ -1448,6 +1587,22 @@ final class UnitCompiler
             $this->selection($x);
             return;
         }
+        if ($this->preserveInactive && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
+            (string)$x->name==='markTestSkipped' && (($x->var instanceof E\Variable && $x->var->name==='this') ||
+            (called($x->var,['test']) && !$x->var->args))) {
+            $this->skipCase($x->args ? argsOf($x,1)[0] : null);
+            return;
+        }
+        if ($this->preserveInactive && called($x,['exec']) && count($x->args)===3) {
+            [$cmd,$output,$status] = argsOf($x,3);
+            must($cmd instanceof S\String_ && $cmd->value==='command -v gs 2>/dev/null' &&
+                $output instanceof E\Variable && $status instanceof E\Variable && is_string($output->name) &&
+                is_string($status->name) && !isset($this->variables[$output->name]) &&
+                !isset($this->references[$output->name]) && $status->name!==$output->name,$x,'unsupported command');
+            // No shell command. Only the probe status is available to the helper.
+            $this->assignLocal($status->name,$this->invoke('ghostscriptStatus()',[]));
+            return;
+        }
         if (called($x,['usleep'])) {
             [$micros] = argsOf($x,1);
             must($micros instanceof S\Int_ && $micros->value>=0 && $micros->value<=2_000_000,$x,'bounded delay required');
@@ -1462,7 +1617,7 @@ final class UnitCompiler
             ]),$owner);
             return;
         }
-        if ($x instanceof E\Throw_ || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink','rmdir']))) {
+        if ($x instanceof E\Throw_ || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink','rmdir','mkdir']))) {
             $this->value($x);
             return;
         }
@@ -1517,6 +1672,25 @@ final class UnitCompiler
             must($output instanceof E\Variable && is_string($output->name),$x,'parse_str target');
             $this->assignLocal($output->name,$this->invoke('queryParams($args[0])',[$this->value($query)]));
             return;
+        }
+        // Environment snapshots stay inside the dedicated PHP process.
+        if ($x instanceof E\Assign) {
+            $env = static fn($e) => $e instanceof E\Variable && $e->name==='_ENV';
+            $snapshot = static fn($e) => $e instanceof E\PropertyFetch && $e->var instanceof E\Variable &&
+                $e->var->name==='this' && $e->name instanceof Identifier && (string)$e->name==='originalEnv';
+            if (($env($x->expr) && $snapshot($x->var)) || ($env($x->var) && $snapshot($x->expr))) {
+                $this->context = $this->privateTemp = true;
+                $this->invoke($env($x->expr) ? '(static function(){ context()->originalEnv = $_ENV; })()'
+                    : '(static function(){ $_ENV = context()->originalEnv; })()',[]);
+                return;
+            }
+            if ($x->var instanceof E\ArrayDimFetch && $env($x->var->var)) {
+                must($x->var->dim instanceof S\String_ && $x->expr instanceof S\String_,$x,'literal test environment');
+                $this->privateTemp = true;
+                $this->invoke('(static function($args){ $_ENV[$args[0]] = $args[1]; })($args)',
+                    [$this->value($x->var->dim),$this->value($x->expr)]);
+                return;
+            }
         }
         if ($x instanceof E\Assign && $x->expr instanceof E\Assign &&
             $x->expr->var instanceof E\Variable && is_string($x->expr->var->name) &&
@@ -2130,29 +2304,36 @@ final class UnitCompiler
     private function registeredRows(E\FuncCall $case, T\Foreach_ $loop): array
     {
         [$title,$body] = argsOf($case,2);
-        $key = $loop->keyVar->name;
+        $key = $loop->keyVar?->name;
         $value = $loop->valueVar->name;
         must($key!==$value && $key!=='this' && $value!=='this' && $title instanceof S\InterpolatedString &&
             $body instanceof E\Closure && !$body->params && $loop->expr->items,$loop,'registration loop shape');
         $rows = $keys = $labels = [];
         foreach ($loop->expr->items as $item) {
-            must($item && !$item->byRef && !$item->unpack && $item->key instanceof S\String_ &&
-                !is_numeric($item->key->value) && !isset($keys[$item->key->value]) &&
-                $this->literalValue($item->value),$loop,'registration loop row');
-            $keys[$item->key->value] = true;
+            if ($key===null) {
+                must($item && !$item->key && !$item->byRef && !$item->unpack && $item->value instanceof S\String_,
+                    $loop,'registration string list');
+                $keyNode = $item->value;
+            } else {
+                must($item && !$item->byRef && !$item->unpack && $item->key instanceof S\String_ &&
+                    !is_numeric($item->key->value) && !isset($keys[$item->key->value]) &&
+                    $this->literalValue($item->value),$loop,'registration loop row');
+                $keys[$item->key->value] = true;
+                $keyNode = $item->key;
+            }
             $label = '';
             foreach ($title->parts as $part) {
                 if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label .= $part->value;
                 else {
-                    must($part instanceof E\Variable && $part->name===$key,$part,'registration loop label');
-                    $label .= $item->key->value;
+                    must($part instanceof E\Variable && $part->name===($key ?? $value),$part,'registration loop label');
+                    $label .= $keyNode->value;
                 }
             }
             must(!isset($labels[$label]),$loop,'duplicate registration label');
             $labels[$label] = true;
             $node = clone $case;
             $node->args[0] = new PhpParser\Node\Arg(new S\String_($label));
-            $node->setAttribute('rowLocals',[$key=>$item->key,$value=>$item->value]);
+            $node->setAttribute('rowLocals',$key===null ? [$value=>$item->value] : [$key=>$item->key,$value=>$item->value]);
             $rows[] = [$node,null,[],null];
         }
         return $rows;
@@ -2162,6 +2343,7 @@ final class UnitCompiler
     {
         if ($loop = $case->getAttribute('registrationLoop')) return $this->registeredRows($case,$loop);
         $tables = [];
+        $condition = null;
         $exception = null;
         while ($case instanceof E\MethodCall) {
             must($case->name instanceof Identifier,$case,'modifier');
@@ -2176,12 +2358,19 @@ final class UnitCompiler
                 $exception = [];
             } elseif ($modifier==='throws' && $exception===null) {
                 $exception = $this->exceptionSpec($case);
+            } elseif ($this->preserveInactive && $modifier==='skip' && !$condition &&
+                ($case->args[0]->value ?? null) instanceof E\ArrowFunction) {
+                $condition = argsOf($case,count($case->args)===1 ? 1 : 2);
             } elseif (in_array($modifier,['skip','todo'],true)) {
                 throw new DomainException($modifier);
             } else must(false,$case,'modifier');
             $case = $case->var;
         }
         must(called($case,['it','test']),$case,'modifier');
+        if ($condition) {
+            $case = clone $case;
+            $case->setAttribute('skipPredicate',$condition);
+        }
         if (!$tables) return [[$case,null,[],$exception]];
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
@@ -2444,6 +2633,16 @@ final class UnitCompiler
             $this->variables = [];
         }
         $this->references = [];
+        if ($condition = $x->getAttribute('skipPredicate')) {
+            $fn = $condition[0];
+            must(!$fn->params && !$fn->attrGroups && !$fn->byRef &&
+                (!$fn->returnType || ($fn->returnType instanceof Identifier && (string)$fn->returnType==='bool')),
+                $fn,'skip predicate signature');
+            $predicate = $this->value($fn->expr);
+            $this->lines[] = 'if ('.$predicate.').truthy() {';
+            $this->skipCase($condition[1] ?? null);
+            $this->lines[] = '}';
+        }
         $setupChecks = $this->checks;
         $this->lines[] = 'let _setup_checks = _checks.get();';
         if ($dataset !== null) $label .= ' with data set "'.$dataset.'"';
@@ -2489,7 +2688,27 @@ final class UnitCompiler
         $bodyCalls = $this->calls;
         if ($exception) $this->lines[] = 'check_exception((|| -> Result<()> {';
         $this->prepareReferences($body->stmts);
-        foreach ($this->testStatements($body->stmts) as $stmt) $this->statement($stmt);
+        $deferred = [];
+        foreach ($this->testStatements($body->stmts) as $stmt) {
+            $this->statement($stmt);
+            if (!$stmt instanceof T\Expression || $exception!==null) continue;
+            $node = $stmt->expr;
+            $verified = false;
+            while ($node instanceof E\MethodCall && $node->name instanceof Identifier) {
+                if (in_array((string)$node->name,['once','twice','never'],true) && !$node->args) $verified = true;
+                $node = $node->var;
+            }
+            if ($verified && $node instanceof E\StaticCall && $node->class instanceof Name &&
+                $node->name instanceof Identifier && (string)$node->name==='shouldReceive' &&
+                str_starts_with($this->name($node->class,true),'\\Illuminate\\Support\\Facades\\'))
+                $deferred[] = $stmt->getStartLine();
+        }
+        // Mockery verifies these constraints when app.finish() closes the case.
+        if ($deferred && $this->checks===$setupChecks) {
+            $registered = $this->invoke('\\Mockery::getContainer()->mockery_getExpectationCount()',[]);
+            $this->lines[] = 'assert!(matches!('.$registered.',Int(n) if n >= '.count($deferred).'));';
+            $this->recordCheck(count($deferred));
+        }
         if ($exception) {
             [$class,$message,$checks] = $exception;
             $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
@@ -2507,6 +2726,12 @@ final class UnitCompiler
         if ($cleanup) {
             $main = $this->lines;
             $this->lines = $this->variables = [];
+            foreach ($cleanup[0] as $entry) {
+                if ($entry instanceof T\Foreach_ && $entry->expr instanceof E\PropertyFetch &&
+                    $entry->expr->var instanceof E\Variable && $entry->expr->var->name==='this' &&
+                    $entry->expr->name instanceof Identifier && preg_match('/paths$/iD',(string)$entry->expr->name))
+                    $this->privateTemp = $this->hasTemporaryFile = true;
+            }
             $this->prepareReferences($cleanup[0]);
             foreach ($cleanup[0] as $stmt) $this->statement($stmt);
             $this->lines = [
@@ -2551,13 +2776,14 @@ final class UnitCompiler
             if ($source === false) throw new RuntimeException("Cannot read $path");
             [$report,$code] = $this->compileFile($source,"f{$index}_",$path);
             if (!$report['declared'] || $report['review'] ||
-                $report['declared'] !== $report['service']+$report['standalone']) {
+                $report['declared'] !== $report['service']+$report['standalone']+count($report['inactive'] ?? [])) {
                 if (!$checkOnly) throw new DomainException("Incomplete suite: $path. Review it with unit.php first.");
                 $summary['incomplete'][] = ['file'=>$index,'review'=>$report['review']];
             }
             foreach (['declared','standalone','service'] as $key) $summary[$key] += $report[$key];
             foreach ($report['cases'] as $case) $summary['cases'][] = ['file'=>$index]+$case;
-            unset($report['cases'],$report['review']);
+            foreach ($report['inactive'] ?? [] as $case) $summary['inactive'][] = ['file'=>$index]+$case;
+            unset($report['cases'],$report['review'],$report['inactive']);
             $summary['files'][] = ['path'=>$path]+$report;
             $parts[] = $code;
         }
@@ -2582,7 +2808,7 @@ final class UnitCompiler
         if ($this->fixtureHashes) $report['helper_sha256'] = $this->fixtureHashes;
         $code = [];
         try {
-            $cases = [];
+            $cases = $preload = [];
             $flat = [];
             foreach ($tree as $entry) {
                 if ($entry instanceof T\Namespace_) {
@@ -2652,8 +2878,20 @@ final class UnitCompiler
                     }
                     continue;
                 }
+                if (!$parents && called($x,['class_exists']) && ($x->args[0]->value ?? null) instanceof E\ClassConstFetch) {
+                    [$type] = argsOf($x,1);
+                    must($type->class instanceof Name && $type->name instanceof Identifier && (string)$type->name==='class',
+                        $x,'autoload class required');
+                    $preload[] = $stmt;
+                    continue;
+                }
                 $base = $x;
                 while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
+                if ($base instanceof E && $this->preserveInactive($base,$x,$parents,$hooks,$prefix,$report,$code)) continue;
+                if (called($base,['arch'])) {
+                    $cases[] = [$x,$parents,$locals,$hooks,$cleanup,true];
+                    continue;
+                }
                 if (called($base,['arch','todo'])) {
                     $report['review'][] = ['line'=>$base->getStartLine(),'reason'=>(string)$base->name];
                     continue;
@@ -2667,6 +2905,16 @@ final class UnitCompiler
                     continue;
                 }
                 must(called($base,['it','test']),$stmt,'file setup or helper');
+                if ($this->preserveInactive && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
+                    (string)$x->name==='skip' && ($x->args[0]->value ?? null) instanceof E\Variable &&
+                    is_string($x->args[0]->value->name)) {
+                    $fn = $locals[$x->args[0]->value->name]->expr->expr ?? null;
+                    if ($fn instanceof E\ArrowFunction && !(new PhpParser\NodeFinder)->findFirstInstanceOf([$fn],E\Variable::class)) {
+                        $x = clone $x;
+                        $x->args[0] = clone $x->args[0];
+                        $x->args[0]->value = $fn;
+                    }
+                }
                 $cases[] = [$x,$parents,$locals,$hooks,$cleanup];
             }
             foreach ($tree as $stmt) {
@@ -2691,9 +2939,14 @@ final class UnitCompiler
             $this->activateTraits();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
                 $saved = $this->bindings;
+                if ($preload) array_unshift($hooks,$preload);
                 try {
                     $generated = [];
-                    foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
+                    if ($cases[$i][5] ?? false) {
+                        must(!$cleanup,$case,'architecture cleanup');
+                        $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks);
+                    }
+                    else foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
                         $rowLocals = $locals;
                         foreach ($node->getAttribute('rowLocals',[]) as $name=>$expr) {
                             $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
@@ -2743,7 +2996,7 @@ if (realpath($argv[0]) === __FILE__) {
     [$report,$code,$bindings,$strict] = (new UnitCompiler(array_slice($argv,3)))->compile(file_get_contents($argv[1]),$argv[1]);
     $dest = $argv[2];
     writeUnitSuite($dest,$report,$code,$bindings,$strict);
-    exit($report['review'] || !$code || $report['standalone']+$report['service']!==$report['declared'] ? 2 : 0);
+    exit($report['review'] || !$code || $report['standalone']+$report['service']+count($report['inactive'] ?? [])!==$report['declared'] ? 2 : 0);
 }
 
 function writeUnitSuite(string $dest,array $report,string $code,string $bindings,string $strict): void
