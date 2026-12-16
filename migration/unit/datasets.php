@@ -51,6 +51,30 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr): E
     {
+        if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef &&
+            !$expr->attrGroups && !$expr->returnType && count($expr->stmts)===1 &&
+            ($loop=$expr->stmts[0]) instanceof T\Foreach_ && !$loop->byRef && !$loop->keyVar &&
+            $loop->valueVar instanceof E\Variable && count($loop->stmts)===1 &&
+            $loop->stmts[0] instanceof T\Expression && ($yield=$loop->stmts[0]->expr) instanceof E\Yield_ &&
+            called($yield->key,['class_basename']) && $yield->value instanceof E\Array_ &&
+            count($yield->value->items)===1 && ($table=$this->datasetProvider($loop->expr))) {
+            [$label] = argsOf($yield->key,1);
+            $cell = $yield->value->items[0];
+            must($cell && !$cell->byRef && !$cell->key && !$cell->unpack &&
+                $cell->value instanceof E\Variable && $cell->value->name===$loop->valueVar->name &&
+                $label instanceof E\Variable && $label->name===$loop->valueVar->name,
+                $loop,'class dataset projection');
+            $rows = [];
+            foreach ($table->items as $item) {
+                must($item && !$item->key && !$item->unpack && !$item->byRef &&
+                    $item->value instanceof E\ClassConstFetch && $item->value->class instanceof Name &&
+                    $item->value->name instanceof Identifier && (string)$item->value->name==='class',
+                    $loop,'expected class list');
+                $name = ltrim($this->name($item->value->class,true),'\\');
+                $rows[] = new ArrayItem(new S\String_($name),new S\String_(basename(str_replace('\\','/',$name))));
+            }
+            return new E\Array_($rows);
+        }
         if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
         if (called($expr,['array_map']) && count($expr->args)===3) {
             [$projection,$keys,$input] = argsOf($expr,3);

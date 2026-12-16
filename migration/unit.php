@@ -572,6 +572,14 @@ final class UnitCompiler
             return $this->invoke('literalBaseline($args[0])',[$this->value($x->expr)]);
         }
         if ($x instanceof E\Clone_) return $this->invoke('(clone $args[0])',[$this->value($x->expr)]);
+        if ($x instanceof E\Isset_ && count($x->vars)>1) {
+            $checks = [];
+            foreach ($x->vars as $target) {
+                $part = $this->block(new E\Isset_([$target]));
+                $checks[] = '('.$part.').truthy()';
+            }
+            return 'Bool('.implode(' && ',$checks).')';
+        }
         if ($x instanceof E\Empty_ || ($x instanceof E\Isset_ && count($x->vars)===1)) {
             $empty = $x instanceof E\Empty_;
             $target = $empty ? $x->expr : $x->vars[0];
@@ -672,7 +680,9 @@ final class UnitCompiler
         }
         if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
-            if ($x instanceof E\PropertyFetch && ($x->name instanceof E\Variable || $x->name instanceof E\ClassConstFetch)) {
+            if ($x instanceof E\PropertyFetch && ($x->name instanceof E\Variable || $x->name instanceof E\ClassConstFetch ||
+                ($x->name instanceof E\MethodCall && $x->name->name instanceof Identifier &&
+                    (string)$x->name->name==='column' && !$x->name->args && $x->name->var instanceof E\ClassConstFetch))) {
                 return $this->invoke('$args[0]->{$args[1]}',[$this->value($x->var),$this->value($x->name)]);
             }
             if ($x instanceof E\MethodCall && !$x->name instanceof Identifier) {
@@ -684,16 +694,18 @@ final class UnitCompiler
                         !preg_match('/^(assert|expect|mock|should|test|fail)/i',$method)) {
                         return $this->call('$args[0]->'.$method,$x,[$this->value($x->var)]);
                     }
-                    if ($x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
-                        in_array((string)$x->var->name,['withData','expects','jsonApi','withHeader'],true)) {
-                        return $this->call('$args[0]->{match (strtolower($args[1])) { "get","post","put","patch","delete" => $args[1], default => throw new \\Error("Unknown request method") }}',
-                            $x,[$this->value($x->var),$this->value($x->name)]);
-                    }
+                }
+                if (($x->name instanceof E\Variable || called($x->name,['strtolower'])) &&
+                    $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
+                    in_array((string)$x->var->name,['withData','expects','jsonApi','withHeader'],true)) {
+                    return $this->call('$args[0]->{match (strtolower($args[1])) { "get","post","put","patch","delete" => $args[1], default => throw new \\Error("Unknown request method") }}',
+                        $x,[$this->value($x->var),$this->value($x->name)]);
                 }
                 $context = ($x->var instanceof E\Variable && $x->var->name==='this') ||
                     (called($x->var,['test']) && !$x->var->args);
-                if ($context && ($x->name instanceof E\Variable || ($x->name instanceof E\BinaryOp\Concat &&
-                    $x->name->right instanceof S\String_ && $x->name->right->value==='Json'))) {
+                $jsonHelper = ($context || $x->var instanceof E\Variable) && $x->name instanceof E\BinaryOp\Concat &&
+                    $x->name->right instanceof S\String_ && $x->name->right->value==='Json';
+                if ($jsonHelper || ($context && $x->name instanceof E\Variable)) {
                     $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\Error("Unknown JSON operation") }}';
                     return $this->call($target,$x,[$this->value($x->var),$this->value($x->name)]);
                 }
@@ -1219,12 +1231,12 @@ final class UnitCompiler
         }
         if ($x instanceof E\StaticCall && ($x->class instanceof E\Variable ||
             ($x->class instanceof E\MethodCall && $x->class->name instanceof Identifier && (string)$x->class->name==='schemaFor')) &&
-            $x->name instanceof Identifier && in_array((string)$x->name,['model','type'],true) && !$x->args) {
+            $x->name instanceof Identifier && in_array((string)$x->name,['model','type','deskIncludePaths'],true) && !$x->args) {
             return $this->invoke('schemaClass($args[0])::'.$x->name.'()',[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->name instanceof Identifier &&
             ($x->class instanceof E\Variable || called($x->class,['config'])) &&
-            in_array((string)$x->name,['retrieved','created','updated','saved','creating','updating'],true)) {
+            in_array((string)$x->name,['retrieved','created','updated','saved','creating','updating','deleting'],true)) {
             [$listener] = argsOf($x,1);
             return $this->invoke('modelClass($args[0])::'.$x->name.'(asClosure($args[1]))',
                 [$this->value($x->class),$this->value($listener)]);
@@ -1246,6 +1258,14 @@ final class UnitCompiler
                 return $this->invoke('modelClass($args[0])::addGlobalScope($args[1])',[$model,$instance]);
             }
             return $this->call('modelClass($args[0])::'.$x->name,$x,[$this->value($x->class)]);
+        }
+        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
+            in_array((string)$x->name,['values','default','tryFrom'],true)) {
+            $args = argsOf($x,(string)$x->name==='tryFrom' ? 1 : 0);
+            $values = [$this->value($x->class)];
+            if ($args) $values[] = $this->value($args[0]);
+            return $this->invoke('(is_string($args[0]) && enum_exists($args[0]) ? $args[0]::'.$x->name.
+                '('.($args?'$args[1]':'').') : throw new \\Error("Expected enum class"))',$values);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             !$x->args && in_array((string)$x->name,['query','cases'],true)) {

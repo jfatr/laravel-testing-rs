@@ -77,3 +77,46 @@ grep -q 'resource second' "$dest/groups/report.json"
 rustc --edition 2021 --test -Dwarnings "$dest/groups/tests.rs" -o "$dest/groups/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/groups/run" | tee "$dest/groups.log"
 grep -q '5 passed; 0 failed' "$dest/groups.log"
+cat > "$dest/enum-boot.php" <<'PHP'
+<?php
+namespace App;
+enum Mode: string {
+    case On='on';
+    public static function values(): array { return ['on']; }
+    public static function default(): self { return self::On; }
+}
+return new class {
+    public function jsonApi(): self { return $this; }
+    public function withData(array $data): self { return $this; }
+    public function patch(string $url): string { return $url; }
+    public function patchJson(string $url,array $data): array { return $data; }
+};
+PHP
+cat > "$dest/EnumTest.php" <<'PHP'
+<?php
+use App\Mode;
+function classNames(): array { return [Mode::class]; }
+dataset('catalogue',function(){
+    foreach (classNames() as $enum) {
+        yield class_basename($enum) => [$enum];
+    }
+});
+test('catalogue',function(string $enum){
+    expect($enum::values())->toBe(['on']);
+    expect($enum::default())->toBe($enum::tryFrom('on'));
+    $data = ['a'=>true,'b'=>null];
+    expect(isset($data['a'],$data['b']))->toBeFalse();
+    expect(isset($data['a'],$data['missing']))->toBeFalse();
+})->with('catalogue');
+function sendPatch(object $context,string $method): array {
+    return $context->{$method.'Json'}('/sample',['name'=>'sample']);
+}
+test('computed verbs',function(){
+    $verb = 'PATCH';
+    expect($this->jsonApi()->withData([])->{strtolower($verb)}('/sample'))->toBe('/sample');
+    expect(sendPatch($this,'patch'))->toBe(['name'=>'sample']);
+});
+PHP
+php migration/unit.php "$dest/EnumTest.php" "$dest/enums" || { cat "$dest/enums/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/enums/tests.rs" -o "$dest/enums/run"
+UNIT_BOOTSTRAP="$dest/enum-boot.php" "$dest/enums/run"
