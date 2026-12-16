@@ -39,4 +39,28 @@ impl crate::TestApp {
             panic!("expected enabled={enabled} for {selector} at {}: {error:?}", page.url())
         });
     }
+
+    /// Poll the first locator without consuming the final strict assertion.
+    pub async fn poll_visibility(
+        &self,
+        page: &laravel_browser::Page,
+        selector: &'static str,
+        timeout_ms: u64,
+        interval_ms: u64,
+    ) {
+        let handle = page.playwright().clone();
+        laravel_browser::run(async move {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let delay = Duration::from_millis(interval_ms);
+            while Instant::now() < deadline {
+                if handle.locator(selector).first().is_visible().await
+                    .expect("reading the first matching element")
+                {
+                    break;
+                }
+                tokio::time::sleep(delay).await;
+            }
+        }).await;
+    }
 }

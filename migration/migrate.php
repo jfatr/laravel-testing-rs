@@ -132,6 +132,9 @@ function scenario($node,$hook,?BrowserPages $pages=null){
                 [$selector]=argsOf($call,1);
                 $target=lit($selector);
                 must(explicitBrowserSelector($target),$call,'expected explicit state selector');
+                if ($poll=$call->getAttribute('visibilityPoll')) {
+                    $out[]='app.poll_visibility(&page, '.quoteRs($target).', '.$poll[0].', '.$poll[1].').await;';
+                }
                 $check=in_array($method,['assertVisible','assertMissing'],true) ? 'assert_visibility' : 'assert_enabled';
                 $positive=in_array($method,['assertVisible','assertEnabled'],true) ? 'true' : 'false';
                 $out[]='app.'.$check.'(&page, '.quoteRs($target).', '.$positive.').await;';

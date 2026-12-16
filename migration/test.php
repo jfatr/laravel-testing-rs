@@ -186,6 +186,17 @@ impl Page {
     async fn text(&self, field:&str) -> String { assert_eq!(field,"#result"); "blueberry".into() }
     fn url(&self) -> String { "/shop?tab=1".into() }
 }
+mod tokio {
+    pub mod time { pub async fn sleep(_:std::time::Duration) { panic!("unexpected wait"); } }
+}
+trait Probe {
+    fn first(self) -> Self;
+    async fn is_visible(self) -> Result<bool,()>;
+}
+impl Probe for bool {
+    fn first(self) -> Self { self }
+    async fn is_visible(self) -> Result<bool,()> { Ok(self) }
+}
 impl Driver {
     fn locator(&self, selector:&str) -> bool {
         match selector { "input[type=\"search\"]"=>true, "#pending"=>false, _=>panic!("wrong selector") }
@@ -206,6 +217,7 @@ mod laravel_browser {
     }
 }
 fn main() {
+    let _ = TestApp::poll_visibility;
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(std::pin::pin!(pest_1_browser_flow(TestApp)).poll(&mut context).is_ready());
 }

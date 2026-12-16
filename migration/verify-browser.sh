@@ -21,8 +21,21 @@ abstract class Controls {
     protected static function action(int $index): string {
         return self::row($index).' >> button';
     }
+    protected function handle(): object { return $this->page->page(); }
+    public function displayed(string $query): bool {
+        $driver = $this->handle();
+        return (bool) $driver->unstrict(fn(): bool => $driver->locator($query)->first()->isVisible());
+    }
+    protected function ready(string $query, float $budget=2.0): static {
+        $until = microtime(true) + $budget;
+        while (microtime(true) < $until && !$this->displayed($query)) {
+            $this->page->wait(0.025);
+        }
+        $this->page->assertVisible($query);
+        return $this;
+    }
     protected function choose(string $selector): static {
-        $this->page->assertVisible($selector);
+        $this->ready($selector);
         $this->page->assertEnabled($selector);
         $this->page->click($selector);
         return $this;
@@ -49,6 +62,12 @@ test('real controls',function(): void {
 PHP
 export LARAVEL_TEST_PAGES="$dest/Panel.php"
 php migration/migrate.php "$dest/FlowTest.php" "$dest/page.rs" || { cat "$dest/page.rs.json"; exit 1; }
+grep -q 'app.poll_visibility(.*2000, 25)' "$dest/page.rs"
+sed 's/->first()->isVisible()/->last()->isVisible()/' "$dest/Panel.php" > "$dest/Other.php"
+status=0
+LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
+test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
+grep -q 'unsupported locator operation' "$dest/rejected.rs.json"
 python3 - "$dest" <<'PY'
 from pathlib import Path
 import sys, tomllib
@@ -83,11 +102,12 @@ impl TestApp {
         self.0.set_content(r#"
           <button id="locked" disabled>Closed</button>
           <div data-row="1"><button>One</button></div>
-          <div data-row="2"><button disabled id="choice">Two</button></div>
+          <div data-row="2"><button disabled id="choice" hidden>Two</button></div>
           <div id="waiting">Waiting</div><div hidden id="done"></div>
           <script>
             const button = document.querySelector('#choice');
-            setTimeout(() => button.disabled = false, 250);
+            setTimeout(() => button.hidden = false, 150);
+            setTimeout(() => button.disabled = false, 350);
             button.onclick = () => {
                 document.querySelector('#waiting').remove();
                 const result = document.querySelector('#done');

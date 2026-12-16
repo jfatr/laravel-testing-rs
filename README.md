@@ -140,11 +140,23 @@ cargo laravel-test batch /path/to/tests/Browser shop --combined /path/to
 
 The parser expands methods on an object constructed with the current
 browser page. It supports empty promoted page constructors, inherited
-public and protected helpers, string arguments and defaults, literal
-class constants, concatenation and fluent returns. It never loads page
-classes into PHP. Source hashes invalidate stale comparisons. Unsupported
-setup, waits, constructor effects and dynamic arguments keep the scenario
-in review.
+public and protected helpers, literal string and numeric arguments, defaults,
+class constants, concatenation, interpolated selectors and fluent returns.
+Static selector builders must have a single string return expression.
+Inherited self calls resolve from the class that defines the method.
+
+The Browser adapter checks visibility and enabled or disabled state through
+Playwright. A bounded loop polling visibility on the first locator followed
+by a strict visibility assertion retains the polling interval and timeout.
+Other loop bodies, constructor effects and unresolved arguments keep the
+scenario in review. Page classes are parsed without executing them. Source
+hashes invalidate stale comparisons.
+
+Run `bash migration/verify-browser.sh` after installing the baseline npm
+dependencies and Chromium with `npx playwright install chromium` inside
+`baseline`. The fixture compiles generated Rust against the pinned
+Playwright version and exercises a local HTML page in Chromium. It supplies
+a minimal application and page handle, without the Laravel server or Next.js.
 
 Batch reuses one PHP parser across files. By default it emits a suite per file.
 With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate

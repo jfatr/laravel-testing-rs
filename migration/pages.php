@@ -155,6 +155,108 @@ final class BrowserPages
         throw new DomainException('line '.$expr->getStartLine().' unsupported page argument');
     }
 
+    private function method(array $classes, E\MethodCall $call, int $arity): T\ClassMethod
+    {
+        must($call->var instanceof E\Variable && $call->var->name==='this' &&
+            $call->name instanceof Identifier,$call,'expected local visibility helper');
+        foreach ($classes as $class) {
+            $fn = $class->getMethod((string)$call->name);
+            if (!$fn) continue;
+            must(!$fn->isStatic() && !$fn->isPrivate() && !$fn->byRef && count($fn->params)===$arity &&
+                !$fn->isAbstract(),$call,'unsupported visibility helper');
+            return $fn;
+        }
+        throw new DomainException('unknown visibility helper');
+    }
+
+    private function onField($expr, string $field, string $method): bool
+    {
+        return $expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
+            (string)$expr->name===$method && $expr->var instanceof E\PropertyFetch &&
+            $expr->var->name instanceof Identifier && (string)$expr->var->name===$field &&
+            $expr->var->var instanceof E\Variable && $expr->var->var->name==='this';
+    }
+
+    private function clock($expr): bool
+    {
+        if (!called($expr,['microtime'])) return false;
+        [$flag] = argsOf($expr,1);
+        return $flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true';
+    }
+
+    // Only collapse a probe whose entire body reads visibility on the first
+    // locator. A helper name alone cannot establish what the loop does.
+    private function firstVisible(array $classes, string $field, E\MethodCall $probe): void
+    {
+        $fn = $this->method($classes,$probe,1);
+        $param = $fn->params[0];
+        must(!$param->byRef && !$param->variadic && $param->type instanceof Identifier &&
+            (string)$param->type==='string' && count($fn->stmts)===2,$probe,'invalid visibility probe');
+        [$setup,$result] = $fn->stmts;
+        must($setup instanceof T\Expression && $setup->expr instanceof E\Assign &&
+            $setup->expr->var instanceof E\Variable && is_string($setup->expr->var->name) &&
+            $setup->expr->var->name!==$param->var->name && $setup->expr->expr instanceof E\MethodCall &&
+            !$setup->expr->expr->args && $result instanceof T\Return_,$probe,'unsupported visibility setup');
+        $getter = $this->method($classes,$setup->expr->expr,0);
+        must(count($getter->stmts)===1 && $getter->stmts[0] instanceof T\Return_ &&
+            $this->onField($getter->stmts[0]->expr,$field,'page') && !$getter->stmts[0]->expr->args,
+            $probe,'unsupported page handle');
+        $local = $setup->expr->var->name;
+        $read = $result->expr;
+        if ($read instanceof E\Cast\Bool_) $read = $read->expr;
+        if ($read instanceof E\MethodCall && $read->name instanceof Identifier && (string)$read->name==='unstrict') {
+            must($read->var instanceof E\Variable && $read->var->name===$local,$probe,'unexpected visibility scope');
+            [$arrow] = argsOf($read,1);
+            must($arrow instanceof E\ArrowFunction && !$arrow->params && !$arrow->byRef,$probe,'unsupported visibility callback');
+            $read = $arrow->expr;
+        }
+        foreach (['isVisible','first','locator'] as $name) {
+            must($read instanceof E\MethodCall && $read->name instanceof Identifier &&
+                (string)$read->name===$name,$probe,'unsupported locator operation');
+            if ($name==='locator') {
+                [$key] = argsOf($read,1);
+                must($key instanceof E\Variable && $key->name===$param->var->name,$probe,'different locator argument');
+            } else argsOf($read,0);
+            $read = $read->var;
+        }
+        must($read instanceof E\Variable && $read->name===$local,$probe,'different locator receiver');
+    }
+
+    private function polling(array $body, array $classes, string $field, array $params): array
+    {
+        [$init,$loop,$final,$return] = $body;
+        $set = $init->expr ?? null;
+        $condition = $loop->cond;
+        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
+            is_string($set->var->name) && !isset($params[$set->var->name]) &&
+            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
+            $condition instanceof E\BinaryOp\BooleanAnd && $condition->left instanceof E\BinaryOp\Smaller &&
+            $this->clock($condition->left->left) && $condition->left->right instanceof E\Variable &&
+            $condition->left->right->name===$set->var->name && $condition->right instanceof E\BooleanNot &&
+            $condition->right->expr instanceof E\MethodCall,$loop,'unsupported wait condition');
+        $timeout = $set->expr->right;
+        if ($timeout instanceof E\Variable && is_string($timeout->name)) $timeout = $params[$timeout->name] ?? null;
+        $probe = $condition->right->expr;
+        $this->firstVisible($classes,$field,$probe);
+        [$target] = argsOf($probe,1);
+        must(count($loop->stmts)===1 && $loop->stmts[0] instanceof T\Expression &&
+            $this->onField($loop->stmts[0]->expr,$field,'wait') && $final instanceof T\Expression &&
+            $this->onField($final->expr,$field,'assertVisible') && $return instanceof T\Return_ &&
+            $return->expr instanceof E\Variable && $return->expr->name==='this',$loop,'unsupported wait body');
+        [$interval] = argsOf($loop->stmts[0]->expr,1);
+        [$key] = argsOf($final->expr,1);
+        must($target instanceof E\Variable && is_string($target->name) && isset($params[$target->name]) &&
+            $key instanceof E\Variable && $key->name===$target->name,$loop,'different wait selector');
+        foreach ([$timeout,$interval] as $duration) {
+            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
+                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported wait duration');
+        }
+        $final = clone $final;
+        $final->expr = clone $final->expr;
+        $final->expr->setAttribute('visibilityPoll',[(int)round($timeout->value*1000),(int)round($interval->value*1000)]);
+        return [$final,$return];
+    }
+
     public function expand(array $object, array $chain, bool $assigned, int $depth=0): array
     {
         [$classes,$field] = $object;
@@ -173,6 +275,9 @@ final class BrowserPages
             $args = argsOf($call,count($call->args));
             $params = $this->parameters($method,$args,$call);
             $body = array_values(array_filter($method->stmts,static fn($s)=>!$s instanceof T\Nop));
+            if (count($body)===4 && $body[1] instanceof T\While_) {
+                $body = $this->polling($body,$classes,$field,$params);
+            }
             $fluent = false;
             foreach ($body as $i=>$stmt) {
                 $return = $stmt instanceof T\Return_;
