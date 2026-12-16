@@ -7,6 +7,7 @@ namespace PestRustUnit;
 final class Registry
 {
     public static array $objects = [];
+    public static array $environment = [];
     public static array $queryCounts = [];
     public static mixed $context;
     public static mixed $input = STDIN;
@@ -896,6 +897,14 @@ function dispatch(string $line): void
     reply(encode($result));
 }
 
+// A reused worker must restore even a variable explicitly removed by a test.
+function setTestEnvironment(string $setting): bool
+{
+    $name = explode('=', $setting, 2)[0];
+    Registry::$environment[$name] ??= getenv($name, true);
+    return putenv($setting);
+}
+
 function runSession(array $streams, mixed $context, bool $octane): void
 {
     [Registry::$input, Registry::$output] = $streams;
@@ -918,6 +927,10 @@ function runSession(array $streams, mixed $context, bool $octane): void
             \Mockery::close();
         }
     } finally {
+        foreach (Registry::$environment as $name=>$value) {
+            putenv($value===false ? $name : "$name=$value");
+        }
+        Registry::$environment = [];
         Registry::$queryCounts = [];
         Registry::$objects = [];
         Registry::$context = null;

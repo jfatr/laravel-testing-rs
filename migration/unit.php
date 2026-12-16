@@ -15,6 +15,7 @@ require_once __DIR__.'/unit/objects.php';
 require_once __DIR__.'/unit/references.php';
 
 require_once __DIR__.'/unit/sources.php';
+require_once __DIR__.'/unit/datasets.php';
 
 require_once __DIR__.'/unit/inactive.php';
 
@@ -22,7 +23,7 @@ require_once __DIR__.'/unit/architecture.php';
 
 final class UnitCompiler
 {
-    use PestCasePlanning, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitDatasetExpressions, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
         'FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
         'T_CONSTANT_ENCAPSED_STRING','T_CURLY_OPEN','T_DEFAULT','T_DNUMBER','T_DOLLAR_OPEN_CURLY_BRACES',
@@ -38,7 +39,7 @@ final class UnitCompiler
         'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','NAN','INF','CURLE_COULDNT_CONNECT','CURLE_COULDNT_RESOLVE_HOST',
         'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
         'PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
-                'JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
+                'JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const ARRAY_CALLBACKS = ['file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
@@ -66,7 +67,7 @@ final class UnitCompiler
         'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
-        'microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
+        'getrusage','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
@@ -143,7 +144,7 @@ final class UnitCompiler
             'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
             'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
-            'BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
+            'Dom\\HTMLDocument','BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
             'Webklex\\PHPIMAP\\Support\\AttachmentCollection','Webklex\\PHPIMAP\\Connection\\Protocols\\Response',
             'Symfony\\Component\\Mime\\Email','Symfony\\Component\\Mailer\\SentMessage',
             'GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
@@ -463,13 +464,6 @@ final class UnitCompiler
             $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
             return $pair.'.get(&Int(0))?';
         }
-        if (($x instanceof E\PostInc || $x instanceof E\PostDec) && $x->var instanceof E\Variable &&
-            is_string($x->var->name)) {
-            $old = '_previous_'.count($this->lines);
-            $this->lines[] = "let $old = ".$this->value($x->var).';';
-            $this->statement(new T\Expression($x));
-            return $old;
-        }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='invokeArgs' &&
             ($x->args[1]->value ?? null) instanceof E\Array_ && count($x->args[1]->value->items)===1 &&
             ($x->args[1]->value->items[0]->byRef ?? false)) {
@@ -507,9 +501,28 @@ final class UnitCompiler
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
         }
+        if (($x instanceof E\PostInc || $x instanceof E\PostDec) && $x->var instanceof E\Variable &&
+            is_string($x->var->name) && isset($this->variables[$x->var->name])) {
+            $previous = '_previous_'.count($this->lines);
+            $this->lines[] = "let $previous = ".$this->localValue($x->var->name).';';
+            $this->statement(new T\Expression($x));
+            return $previous;
+        }
         if ($x instanceof E\PreInc && $x->var instanceof E\Variable && is_string($x->var->name) && isset($this->variables[$x->var->name])) {
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
+        }
+        if (called($x,['putenv'])) {
+            [$setting] = argsOf($x,1);
+            must($setting instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*(?:=.*)?$/D',$setting->value) &&
+                !str_contains($setting->value,"\0"),$x,'literal test environment setting');
+            return $this->invoke('setTestEnvironment('.var_export($setting->value,true).')',[]);
+        }
+        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && called($x->expr,['config_path'])) {
+            [$path] = argsOf($x->expr,1);
+            must($path instanceof S\String_ && preg_match('/^[a-zA-Z0-9_-]+[.]php$/D',$path->value),
+                $x,'literal configuration filename');
+            return $this->invoke('(static fn() => require \\config_path('.var_export($path->value,true).'))()',[]);
         }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && $this->staticAssertions &&
             (($x->expr instanceof E\Variable && $x->expr->name==='baselinePath') ||
@@ -526,8 +539,11 @@ final class UnitCompiler
             $keys = [];
             while ($target instanceof E\ArrayDimFetch || $target instanceof E\PropertyFetch) {
                 if ($target instanceof E\ArrayDimFetch) {
-                    must($target->dim && ($this->simpleKey($target->dim) || $target->dim instanceof E\Variable),
-                        $target,'isset index');
+                    $index = $target->dim;
+                    if ($index instanceof E\Cast\Int_) $index = $index->expr;
+                    must($this->simpleKey($index) || $index instanceof E\Variable ||
+                        ($index instanceof E\ArrayDimFetch && $index->var instanceof E\Variable &&
+                            $this->simpleKey($index->dim)), $target,'isset index');
                     $keys[] = $target->dim;
                     $access = '[$args['.count($keys).']]'.$access;
                 } else {
@@ -742,7 +758,8 @@ final class UnitCompiler
         }
         if (called($x,['end','reset'])) {
             [$array] = argsOf($x,1);
-            must($array instanceof E\Variable || $array instanceof E\ArrayDimFetch,$x,'array pointer target');
+            must($array instanceof E\Variable || $array instanceof E\ArrayDimFetch ||
+                ($array instanceof E\PropertyFetch && $array->name instanceof Identifier),$x,'array pointer target');
             return $this->invoke('\\'.$x->name.'($args[0])',[$this->value($array)]);
         }
         if (called($x,['compact'])) {
@@ -1066,8 +1083,25 @@ final class UnitCompiler
             return "_offset_$id";
         }
         if ($x instanceof E\Array_) {
-            if (array_filter($x->items,fn($item)=>$item?->unpack ||
-                ($item?->key && !$this->simpleKey($item->key)))) {
+            // Let PHP evaluate colliding keys in order, preserving effects of
+            // overwritten values and the insertion position of the first key.
+            $seen = [];
+            $index = 0;
+            $phpArray = false;
+            foreach ($x->items as $item) {
+                if (!$item || $item->unpack || ($item->key && !$this->simpleKey($item->key))) {
+                    $phpArray = true;
+                    break;
+                }
+                $key = $item->key?->value ?? $index;
+                if (isset($seen[$key])) {
+                    $phpArray = true;
+                    break;
+                }
+                $seen[$key] = true;
+                if (is_int($key)) $index = max($index,$key+1);
+            }
+            if ($phpArray) {
                 $values = $parts = [];
                 foreach ($x->items as $item) {
                     must($item && !$item->byRef,$x,'reference in array');
@@ -1083,14 +1117,11 @@ final class UnitCompiler
             }
             $entries = [];
             $index = 0;
-            $keys = [];
             foreach ($x->items as $item) {
                 must($item && !$item->byRef && !$item->unpack,$x,'array spread or reference');
                 $key = $item->key ? $this->key($item->key) : 'Int('.$index.')';
                 if (!$item->key) ++$index;
                 elseif ($item->key instanceof S\Int_) $index = max($index,$item->key->value+1);
-                must(!isset($keys[$key]),$x,'duplicate array key');
-                $keys[$key] = true;
                 $entries[] = '('.$key.', '.$this->value($item->value).')';
             }
             return 'Array(vec!['.implode(', ',$entries).'])';
@@ -2336,7 +2367,7 @@ final class UnitCompiler
             foreach (argsOf($value,2) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return true;
         }
-        if (called($value,['intdiv','range','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
+        if (called($value,['intdiv','range','str_split','chunk_split','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
             'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','md5','sha1','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return (string)$value->name!=='str_replace' || count($value->args)===3;
@@ -2437,16 +2468,19 @@ final class UnitCompiler
             if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                     ($type instanceof Name || ($type instanceof Identifier &&
-                    in_array((string)$type,['string','int','bool','float','array'],true))),
+                    in_array((string)$type,['string','int','bool','float','array','callable','mixed'],true))),
                     $param,'ambiguous bound dataset parameter');
                 // Dataset closures are created outside the test's parameter scope.
                 $saved = $this->variables;
                 $this->variables = [];
-                if ($type instanceof Name && $this->name($type,true)==='\\Closure') {
+                if (($type instanceof Name && $this->name($type,true)==='\\Closure') ||
+                    ($type instanceof Identifier && ((string)$type==='callable' ||
+                        ((string)$type==='mixed' && count($params)>1)))) {
                     $bound = $this->callback($value);
                 } else {
-                    must($value instanceof E\ArrowFunction && !$value->params,$value,'expected Closure dataset parameter');
-                    $bound = $this->functionResult($value,$value->expr);
+                    must(!$value->params,$value,'expected Closure dataset parameter');
+                    $bound = $value instanceof E\ArrowFunction ? $this->functionResult($value,$value->expr)
+                        : $this->invoke('asClosure($args[0])()',[$this->callback($value)]);
                 }
                 $this->variables = $saved;
                 $resolved = $this->checkedType($type,$bound);

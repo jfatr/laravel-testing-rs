@@ -632,6 +632,22 @@ trait UnitControl
         }
         $this->variables = $inner;
         $this->references = $shared;
+        // A PHP closure owns its static locals. Allocate once per constructed
+        // closure, outside the Rust callback, rather than once per invocation.
+        if ($callback instanceof E\Closure) {
+            $stmts = $this->functionBody($callback->stmts);
+            while (($stmts[0] ?? null) instanceof T\Static_) {
+                foreach (array_shift($stmts)->vars as $decl) {
+                    $key = $decl->var->name;
+                    must(!isset($inner[$key]) && (!$decl->default || $this->literalValue($decl->default)),
+                        $decl,'closure static initializer');
+                    $initial = $decl->default ? $this->value($decl->default) : 'Null';
+                    $slot = '_static_'.count($this->lines);
+                    $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+                    $shared[$key] = $this->variables[$key] = $slot;
+                }
+            }
+        }
         $this->lines[] = 'let _checks = _checks.clone();';
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
@@ -664,7 +680,6 @@ trait UnitControl
             $this->variables[$param->var->name] = $local;
         }
         if ($callback instanceof E\Closure) {
-            $stmts = $this->functionBody($callback->stmts);
             $this->prepareReferences($stmts,$shared);
             $last = end($stmts);
             $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
