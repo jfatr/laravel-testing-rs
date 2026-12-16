@@ -100,6 +100,16 @@ trait PestCasePlanning
 
     private function variants($case): array
     {
+        if ($groups = $case->getAttribute('groupRows')) {
+            $rows = [];
+            foreach ($groups as [$label,$locals]) {
+                $node = clone $case;
+                $node->setAttribute('rowLocals',$locals);
+                $node->setAttribute('groupParents',[$label]);
+                $rows[] = [$node,null,[],null];
+            }
+            return $rows;
+        }
         if ($loop = $case->getAttribute('registrationLoop')) return $this->registeredRows($case,$loop);
         $tables = [];
         $condition = null;

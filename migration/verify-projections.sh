@@ -49,3 +49,30 @@ status=0
 (cd "$dest"; php "$OLDPWD/migration/unit.php" UnsupportedTest.php unsupported) || status=$?
 test "$status" = 2
 test ! -e "$dest/marker"
+cat > "$dest/GroupsTest.php" <<'PHP'
+<?php
+$rows = ['first'=>['a',1],'second'=>['b',2]];
+foreach ($rows as $name=>[$key,$n]) {
+    describe("resource {$name}",function() use ($key,$n){
+        test('tuple',function() use ($key,$n){
+            expect(['a'=>1,'b'=>2])->toHaveKeys(['a','b'],"missing {$key}");
+            expect(['a'=>1,'b'=>2][$key])->toBe($n);
+        });
+    });
+}
+test('default',function(string $key,int $n = 2){
+    expect(strlen($key))->toBe($n);
+})->with(['default'=>['bb'],'explicit'=>['a',1]]);
+test('local slice',function(){
+    $file = tempnam(sys_get_temp_dir(),'read');
+    file_put_contents($file,'abcd');
+    expect(file_get_contents($file,length:2))->toBe('ab');
+    expect(file_get_contents($file,false,null,1,2))->toBe('bc');
+});
+PHP
+php migration/unit.php "$dest/GroupsTest.php" "$dest/groups" || { cat "$dest/groups/report.json"; exit 1; }
+grep -q 'resource first' "$dest/groups/report.json"
+grep -q 'resource second' "$dest/groups/report.json"
+rustc --edition 2021 --test -Dwarnings "$dest/groups/tests.rs" -o "$dest/groups/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/groups/run" | tee "$dest/groups.log"
+grep -q '5 passed; 0 failed' "$dest/groups.log"

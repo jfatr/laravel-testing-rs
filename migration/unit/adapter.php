@@ -574,10 +574,10 @@ final class TemporaryFiles
     }
 }
 
-function readLocalFile(string $path): string|false
+function readLocalFile(string $path,int $offset = 0,?int $length = null): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
-    return file_get_contents($path);
+    return file_get_contents($path,false,null,$offset,$length);
 }
 
 function instanceMatches(mixed $value, mixed $type): bool

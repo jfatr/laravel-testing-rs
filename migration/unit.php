@@ -409,8 +409,9 @@ final class UnitCompiler
                 continue;
             }
             if ($method === 'assertStatus') {
-                [$code] = argsOf($check,1);
-                $want = $this->value($code);
+                $args = argsOf($check,count($check->args)===2 ? 2 : 1);
+                $want = $this->value($args[0]);
+                $message = $args[1] ?? null;
             } else {
                 must(isset($status[$method]),$check,'unsupported '.$method);
                 argsOf($check,0);
@@ -419,7 +420,8 @@ final class UnitCompiler
             $read = $method==='assertOk' ? 'responseOk' : 'responseStatus';
             if ($method==='assertOk') $want = 'Bool(true)';
             $actual = $this->invoke($read.'($args[0])',[$response.'.clone()']);
-            $this->lines[] = 'assert_eq!('.$actual.', '.$want.', "'.$method.' at PHP line '.$check->getStartLine().'");';
+            $detail = $this->assertionDetail($check,$method,$method==='assertStatus' ? $message : null);
+            $this->lines[] = 'assert_eq!('.$actual.', '.$want.', '.$detail.');';
             $this->recordCheck();
         }
         return $response;
@@ -906,6 +908,17 @@ final class UnitCompiler
             return $this->invoke('readLocalLines(...$args)',array_map($this->value(...),$args));
         }
         if (called($x,['file_get_contents'])) {
+            if (count($x->args)===2 && (string)$x->args[1]->name==='length' && !$x->args[0]->name &&
+                !$x->args[0]->unpack && !$x->args[1]->unpack && !$x->args[0]->byRef && !$x->args[1]->byRef) {
+                return $this->invoke('readLocalFile($args[0],0,$args[1])',
+                    [$this->value($x->args[0]->value),$this->value($x->args[1]->value)]);
+            }
+            if (count($x->args)===5) {
+                [$path,$include,$context,$offset,$length] = argsOf($x,5);
+                must($include instanceof E\ConstFetch && strtolower((string)$include->name)==='false' &&
+                    $context instanceof E\ConstFetch && strtolower((string)$context->name)==='null',$x,'local reads only');
+                return $this->invoke('readLocalFile(...$args)',[$this->value($path),$this->value($offset),$this->value($length)]);
+            }
             [$path] = argsOf($x,1);
             return $this->invoke('readLocalFile($args[0])',[$this->value($path)]);
         }
@@ -2197,13 +2210,15 @@ final class UnitCompiler
                 continue;
             }
             if ($method==='toHaveKeys') {
-                [$keys] = argsOf($call,1);
+                $args = argsOf($call,count($call->args)===2 ? 2 : 1);
+                $keys = $args[0];
+                $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
                 must($keys instanceof E\Array_ && $keys->items,$call,'literal key list');
                 foreach ($keys->items as $item) {
                     must($item && !$item->byRef && !$item->unpack && !$item->key && $this->simpleKey($item->value),$call,'simple keys');
                     $key = $this->key($item->value);
                     $predicate = $this->membership($actual,'toHaveKey',$key);
-                    $this->lines[] = 'assert!('.($negated?'!':'').$predicate.');';
+                    $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
                     $this->recordCheck();
                 }
                 $negated = false;
@@ -2422,12 +2437,85 @@ final class UnitCompiler
             $prefix instanceof S\String_ && str_starts_with($prefix->value,'tmp-') ? $dir : null;
     }
 
+    // Keep one inventoried declaration per test in a group loop. Expand
+    // all tuple rows transactionally when the test itself is compiled.
+    private function registrationGroups(array $tree): array
+    {
+        $tables = $result = [];
+        foreach ($tree as $statement) {
+            if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
+                $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
+                $tables[$statement->expr->var->name] = $statement->expr->expr;
+            }
+            if (!$statement instanceof T\Foreach_ || $statement->byRef ||
+                !$statement->expr instanceof E\Variable || !is_string($statement->expr->name) ||
+                !(($table=$tables[$statement->expr->name] ?? null) instanceof E\Array_) ||
+                !$statement->keyVar instanceof E\Variable || !is_string($statement->keyVar->name) ||
+                !$statement->valueVar instanceof E\List_ || count($statement->stmts)!==1 ||
+                !$statement->stmts[0] instanceof T\Expression || !called($statement->stmts[0]->expr,['describe'])) {
+                $result[] = $statement;
+                continue;
+            }
+            [$title,$group] = argsOf($statement->stmts[0]->expr,2);
+            must($title instanceof S\InterpolatedString && $group instanceof E\Closure && !$group->params &&
+                !$group->byRef && !$group->attrGroups && pestVoid($group) && $table->items &&
+                $this->constantValue($table),$statement,'dynamic registration group');
+            $key = $statement->keyVar->name;
+            $names = [];
+            foreach ($statement->valueVar->items as $item) {
+                must($item && !$item->byRef && !$item->key && $item->value instanceof E\Variable &&
+                    is_string($item->value->name) && !in_array($item->value->name,[$key,'this',...$names],true),
+                    $statement,'registration tuple');
+                $names[] = $item->value->name;
+            }
+            $captures = [];
+            foreach ($group->uses as $use) {
+                must(!$use->byRef,$use,'shared group capture');
+                $captures[] = $use->var->name;
+            }
+            $rows = $labels = [];
+            foreach ($table->items as $item) {
+                must($item->key instanceof S\String_ && !is_numeric($item->key->value) &&
+                    $item->value instanceof E\Array_ && count($item->value->items)===count($names),
+                    $statement,'registration row');
+                $label = '';
+                foreach ($title->parts as $part) {
+                    if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label .= $part->value;
+                    else {
+                        must($part instanceof E\Variable && $part->name===$key,$title,'registration group title');
+                        $label .= $item->key->value;
+                    }
+                }
+                must(!isset($labels[$label]),$title,'duplicate group');
+                $labels[$label] = true;
+                $values = [$key=>$item->key];
+                foreach ($item->value->items as $i=>$cell) {
+                    must(!$cell->key,$statement,'keyed registration tuple');
+                    $values[$names[$i]] = $cell->value;
+                }
+                $rows[] = [$label,$values];
+            }
+            foreach ($group->stmts as $child) {
+                if ($child instanceof T\Nop) continue;
+                must($child instanceof T\Expression && called($child->expr,['it','test']),$child,'registration group child');
+                [, $body] = argsOf($child->expr,2);
+                must($body instanceof E\Closure,$child,'registration group body');
+                foreach ($body->uses as $use) must(in_array($use->var->name,$captures,true),$use,'missing group capture');
+                $copy = clone $child;
+                $copy->expr = clone $child->expr;
+                $copy->expr->setAttribute('groupRows',$rows);
+                $result[] = $copy;
+            }
+        }
+        return $result;
+    }
+
     private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params, ?array $exception): array
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $label = $this->caseLabel($x,$parents,$dataset);
-        must($body instanceof E\Closure && count($body->params) === count($params) && !$body->byRef &&
+        must($body instanceof E\Closure && count($body->params) >= count($params) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
         $this->usesHelperCells = false;
@@ -2464,7 +2552,8 @@ final class UnitCompiler
         $this->lines[] = 'let _setup_checks = _checks.get();';
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
-            $value = $params[$j];
+            $value = $params[$j] ?? $param->default;
+            must($value && (isset($params[$j]) || $this->constantValue($value)),$param,'missing dataset argument');
             if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                     ($type instanceof Name || ($type instanceof Identifier &&
@@ -2638,7 +2727,7 @@ final class UnitCompiler
             }
             $tree = $this->lowerLaravelImports($flat);
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
-            foreach (pestDeclarations($this->conditionalGroups($tree),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($this->registrationGroups($this->conditionalGroups($tree)),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;
@@ -2767,7 +2856,7 @@ final class UnitCompiler
                             $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
                         }
                         $id = $prefix.$i.($dataset===null && !$node->hasAttribute('rowLocals') ? '' : '_'.$j);
-                        $generated[] = $this->compileCase($node,$parents,$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
+                        $generated[] = $this->compileCase($node,$node->getAttribute('groupParents',$parents),$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
                     }
                     $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
                     foreach ($generated as [$row,$body]) {
