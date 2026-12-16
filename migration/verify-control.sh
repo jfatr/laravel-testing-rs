@@ -8,6 +8,7 @@ cat > "$dest/service.php" <<'PHP'
 namespace App;
 final class Processor {
     public array $seen = [];
+    public function getAttributes(): array { return ['id'=>7]; }
     public static function collection(): \ArrayObject {
         trigger_error('diagnostic outside the protocol', E_USER_NOTICE);
         return new \ArrayObject(['left'=>['id'=>42]]);
@@ -151,6 +152,21 @@ test('break does not run the for step',function() {
         $sum += $i;
     }
     expect($sum)->toBe(3)->and($limit)->toBe(3);
+    for ($index=0; $index<5; $index++) {
+        if ($index===3) break;
+    }
+    expect($index)->toBe(3);
+    for ($pass=0; $pass<2; $pass++) {
+        $one = $pass+1;
+        $two = $one+1;
+    }
+    expect($two)->toBe(3);
+    do {
+        $latest = $two + 1;
+    } while ($latest < 4);
+    expect($latest)->toBe(4);
+    dump("count $latest");
+    expect(new Processor())->getAttributes()->id->toBe(7)->seen->toBe([]);
     $trace = [];
     for ($cursor = 8; $cursor > 0; $cursor = intdiv($cursor,2)) {
         $trace[] = $cursor;

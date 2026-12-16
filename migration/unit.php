@@ -2054,6 +2054,12 @@ final class UnitCompiler
             $this->assignLocal($target->name,$updated);
             return;
         }
+        if (called($x,['dump']) && !isset($this->helpers['dump'])) {
+            [$message] = argsOf($x,1);
+            $text = $this->value($message);
+            $this->lines[] = 'if let Text(bytes) = '.$text.' { eprintln!("{}", String::from_utf8_lossy(&bytes)); } else { return Err("expected text diagnostic".into()); }';
+            return;
+        }
         if (called($x,['assert'])) {
             $args = argsOf($x,count($x->args)===2 ? 2 : 1);
             if (isset($args[1])) lit($args[1]);
@@ -2268,6 +2274,12 @@ final class UnitCompiler
                 $rows = new E\Variable('rows',['rustReceiver'=>$actual.'.clone()']);
                 $this->eachArray(new T\Foreach_($rows,$item,['stmts'=>[new T\Expression($inner)]]),$owner);
                 continue;
+            }
+            if ($root===null && !$negated && $call instanceof E\MethodCall && !$call->args &&
+                $method==='getAttributes' && ($chain[$index+1] ?? null) instanceof E\PropertyFetch) {
+                $expr = $this->value($subject);
+                $root = 'actual_'.$this->subjects++;
+                $this->lines[] = "let $root = $expr;";
             }
             if ($call instanceof E\MethodCall && $root && !$negated && !$pendingProperty &&
                 !$call->args && ($chain[$index+1] ?? null) instanceof E\PropertyFetch &&

@@ -156,6 +156,17 @@ trait UnitObjects
             $node->params[3] = clone $node->params[3];
             $node->params[3]->setAttribute('streamOutput',true);
         }
+        // A no-op implementation can keep the interface's array reference.
+        // No write can escape into a copy held by Rust.
+        if ($node instanceof T\ClassMethod && $node->stmts===[] && !$node->byRef &&
+            $node->returnType instanceof Identifier && (string)$node->returnType==='void' &&
+            count($node->params)===1 && !$node->params[0]->flags && !$node->params[0]->variadic &&
+            $node->params[0]->byRef && $node->params[0]->type instanceof Identifier &&
+            (string)$node->params[0]->type==='array') {
+            $node = clone $node;
+            $node->params[0] = clone $node->params[0];
+            $node->params[0]->setAttribute('localArrayOutput',true);
+        }
         if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput') ||
             $node->getAttribute('localArrayOutput'),
             $node,'reference parameter in double');

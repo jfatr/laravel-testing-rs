@@ -36,6 +36,9 @@ function wrapped(array $items): array {
 }
 test('trait method with local array reference',function(){
     $original = [1];
+    $noop = new class { public function validate(array &$data): void {} };
+    $noop->validate($original);
+    expect($original)->toBe([1]);
     expect(wrapped($original))->toBe([1,5])->and($original)->toBe([1]);
 });
 test('anonymous class identity',function () {

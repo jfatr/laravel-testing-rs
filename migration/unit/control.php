@@ -187,6 +187,7 @@ trait UnitControl
     // Only locals initialized before the loop have a value on the zero-trip path.
     private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|T\Do_|null $dynamic = null): void
     {
+        if ($dynamic instanceof T\Do_) $this->retainLoopAssignments($body,$outer,$targets);
         $saved = $this->variables;
         $slots = [];
         foreach ($outer as $name=>$input) {
@@ -450,7 +451,8 @@ trait UnitControl
         }
         // A computed bound must be read after each step, including after continue.
         if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            (count($loop->init)!==1 || $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
+            (count($loop->init)!==1 || (new PhpParser\NodeFinder)->findFirstInstanceOf($loop->stmts,T\Break_::class) ||
+                $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
                 !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
                 !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
                 !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
@@ -494,6 +496,9 @@ trait UnitControl
         } else $limit = $cond->right->value.'i64';
         $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$limit.' {';
         $this->lines[count($this->lines)-1] .= "\nlet _counter_$id = Int(_index_$id);";
+        if ($cond->right instanceof PhpParser\Node\Scalar\Int_ && ($init->expr->value < $cond->right->value ||
+            ($range==='..=' && $init->expr->value===$cond->right->value)))
+            $this->retainLoopAssignments($loop->stmts,$outer,[$init->var->name=>true]);
         $this->variables[$init->var->name] = "_counter_$id";
         $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$owner,$init->var->name);
         $this->lines[] = '}';
@@ -611,6 +616,24 @@ trait UnitControl
         $this->variables += $available;
     }
 
+    // Only loops proven to run at least once can introduce these locals.
+    // Reject reads before assignment, including those in an earlier initializer.
+    private function retainLoopAssignments(array $body, array &$outer, array $targets): void
+    {
+        $seen = [];
+        $finder = new PhpParser\NodeFinder;
+        foreach ($body as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || !is_string($name=$stmt->expr->var->name)) break;
+            foreach ($finder->findInstanceOf($stmt->expr->expr,E\Variable::class) as $read) {
+                if (!is_string($read->name)) break 2;
+                $seen[$read->name] = true;
+            }
+            if (!isset($outer[$name]) && !isset($targets[$name]) && !isset($seen[$name]) &&
+                !isset($this->references[$name])) $outer[$name] = 'Null';
+        }
+    }
+
     private function eachArray(T\Foreach_ $loop, $owner): void
     {
         must(!$loop->byRef,$loop,'reference iteration');
@@ -637,15 +660,10 @@ trait UnitControl
             $this->unpackList($loop->valueVar,"_value_$id");
             $targets += array_diff_assoc($this->variables,$before);
         }
-        // A nonempty literal iteration always assigns its first unconditional local.
-        $first = $loop->stmts[0] ?? null;
-        if ((($loop->expr instanceof E\Array_ && $loop->expr->items &&
+        if (($loop->expr instanceof E\Array_ && $loop->expr->items &&
             !array_filter($loop->expr->items,static fn($item)=>!$item || $item->unpack)) ||
-            (called($loop->expr,['range']) && count($loop->expr->args)===2)) &&
-            $first instanceof T\Expression && $first->expr instanceof E\Assign && $first->expr->var instanceof E\Variable &&
-            is_string($name=$first->expr->var->name) && !isset($outer[$name]) && !isset($targets[$name]) &&
-            !isset($this->references[$name]) && !(new PhpParser\NodeFinder)->findFirst($first->expr->expr,
-                static fn($node)=>$node instanceof E\Variable && $node->name===$name)) $outer[$name] = 'Null';
+            (called($loop->expr,['range']) && count($loop->expr->args)===2))
+            $this->retainLoopAssignments($loop->stmts,$outer,$targets);
         $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
         $this->lines[] = '}';
     }
