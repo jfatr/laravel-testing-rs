@@ -36,6 +36,10 @@ PHP
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 arch('dependencies')->expect('App\Models')->not->toUse('App\Services');
+test('local dependencies',function() {
+    $blocked = [App\Services\Worker::class];
+    expect(App\Models\UserModel::class)->not->toUse($blocked);
+});
 arch('name')->expect('App\Models')->classes()->toHaveSuffix('Model');
 arch('fields')->expect('App\Models')->classes()->extending(ArrayObject::class)->toHaveMethod('fields');
 arch('enum')->expect('App\Enums')->toBeEnums();
@@ -47,6 +51,6 @@ rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
 sed 's/public function fields()/public function changed(\\App\\Services\\Worker $worker)/' "$dest/app/Models/UserModel.php" > "$dest/change"
 mv "$dest/change" "$dest/app/Models/UserModel.php"
 if "$dest/out/run" > "$dest/negative" 2>&1; then exit 1; fi
-grep -q '3 passed; 2 failed' "$dest/negative"
+grep -q '3 passed; 3 failed' "$dest/negative"
 grep -q 'toUse' "$dest/negative"
 grep -q 'toHaveMethod' "$dest/negative"

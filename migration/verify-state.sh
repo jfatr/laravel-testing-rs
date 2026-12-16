@@ -129,6 +129,11 @@ test('try writes',function(){
     } finally { expect(true)->toBeTrue(); }
     expect($out)->toBe([1,2]);
 });
+test('local cleanup',function(){
+    expect((new Sample)())->toBe(7);
+})->after(function(): void {
+    expect((new Sample)())->toBe(7);
+});
 PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" || { cat "$dest/out/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
@@ -137,11 +142,10 @@ cat > "$dest/TemporaryTest.php" <<'PHP'
 <?php
 class_exists(App\Sample::class);
 function makeFixture(): string {
-    global $demoBinaries;
     $path = sys_get_temp_dir().'/example.txt';
     file_put_contents($path,'fixture');
     chmod($path,0600);
-    $demoBinaries[] = $path;
+    $GLOBALS['demoBinaries'][] = $path;
     return $path;
 }
 beforeEach(function(){
@@ -153,8 +157,8 @@ beforeEach(function(){
 afterEach(function(){
     global $demoBinaries;
     expect($demoBinaries)->toHaveCount(1);
-    foreach ($demoBinaries ?? [] as $path) { unlink($path); }
-    $demoBinaries = [];
+    foreach ($GLOBALS['demoBinaries'] ?? [] as $path) { unlink($path); }
+    $GLOBALS['demoBinaries'] = [];
     $_ENV = $this->originalEnv;
     ini_set('default_socket_timeout',$this->original);
 });

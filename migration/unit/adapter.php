@@ -1321,6 +1321,13 @@ function schemaClass(mixed $class): string
 
 // Read symbols and references from the application at execution time.
 // This uses the underlying architecture parser, never the Pest plugin.
+function applicationDependencies(string $class): array
+{
+    if (!preg_match('/^App(?:\\\\[A-Za-z_][A-Za-z_0-9]*)+$/D',$class))
+        throw new \RuntimeException('Expected application class');
+    return architectureFacts([[$class],[],false,null,['toUse']]);
+}
+
 function architectureFacts(array $filters): array
 {
     [$targets,$ignore,$classes,$parent,$methods] = $filters;

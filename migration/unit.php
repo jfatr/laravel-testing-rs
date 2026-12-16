@@ -1952,6 +1952,25 @@ final class UnitCompiler
 
     private function statement($stmt, $owner = null): void
     {
+        // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
+        $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
+            ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        $slot = $target instanceof E\ArrayDimFetch && !$target->dim ? $target->var : $target;
+        if ($slot instanceof E\ArrayDimFetch && $slot->var instanceof E\Variable && $slot->var->name==='GLOBALS' &&
+            $slot->dim instanceof S\String_ && preg_match('/^[a-zA-Z_]\w*Binaries$/D',$slot->dim->value)) {
+            $name = $slot->dim->value;
+            $local = new E\Variable($name,$slot->getAttributes());
+            if (!isset($this->variables[$name])) $this->statement(new T\Global_([$local]));
+            must(str_starts_with($this->references[$name] ?? '','_fixture_list_'),$slot,'fixture name collision');
+            $stmt = clone $stmt;
+            $stmt->expr = clone $stmt->expr;
+            if ($stmt instanceof T\Foreach_) $stmt->expr->left = $local;
+            elseif ($slot===$target) $stmt->expr->var = $local;
+            else {
+                $stmt->expr->var = clone $target;
+                $stmt->expr->var->var = $local;
+            }
+        }
         if ($stmt instanceof T\Nop) return;
         if ($mutation = $stmt->getAttribute('boundMutation')) {
             [$instance,$array,$method,$class] = $mutation;
@@ -2769,6 +2788,20 @@ final class UnitCompiler
                     $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
                     $this->recordCheck();
                 }
+                $negated = false;
+                continue;
+            }
+            if ($method==='toUse' && $negated) {
+                [$dependencies] = argsOf($call,1);
+                $forbidden = $this->value($dependencies);
+                $rows = $this->invoke('applicationDependencies($args[0])',[$actual.'.clone()']);
+                $this->lines[] = 'let Array(_deps) = '.$forbidden.' else { return Err("expected dependencies".into()) };';
+                $this->lines[] = 'if _deps.is_empty() { return Err("empty dependency list".into()); }';
+                $this->lines[] = 'for (_, _dep) in _deps {';
+                $this->lines[] = 'let Text(_name) = _dep else { return Err("expected dependency name".into()) };';
+                $this->lines[] = 'check_architecture(&'.$rows.', "toUse", std::str::from_utf8(&_name)?, true)?;';
+                $this->lines[] = '}';
+                $this->recordCheck();
                 $negated = false;
                 continue;
             }
@@ -3603,6 +3636,16 @@ final class UnitCompiler
                 if ($preload) array_unshift($hooks,$preload);
                 try {
                     $generated = [];
+                    if ($case instanceof E\MethodCall && $case->name instanceof Identifier &&
+                        (string)$case->name==='after') {
+                        [$after] = argsOf($case,1);
+                        must(!$cleanup && $after instanceof E\Closure && !$after->uses && !$after->params &&
+                            !$after->static && !$after->byRef && !$after->attrGroups &&
+                            (!$after->returnType || ($after->returnType instanceof Identifier &&
+                                (string)$after->returnType==='void')),$case,'local cleanup callback');
+                        $cleanup = [$after->stmts];
+                        $case = $case->var;
+                    }
                     if ($cases[$i][5] ?? false) {
                         must(!$cleanup,$case,'architecture cleanup');
                         $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks);
