@@ -114,6 +114,67 @@ trait UnitDatasetExpressions
         return $tree->traverse([$last->expr])[0];
     }
 
+    // Evaluate the small, closed subset of predicates used by named enum
+    // providers. The case list and the method bodies come from the same
+    // hashed declaration. Unknown syntax never defaults to a truth value.
+    private function enumPredicate(E $expr,E\ClassConstFetch $case,string $param,bool $internal=false): int|bool|string
+    {
+        $class = ltrim($this->name($case->class,true),'\\');
+        $enum = $this->enumSources[$class][1];
+        $evaluate = fn(E $e)=>$this->enumPredicate($e,$case,$param,$internal);
+        if ($expr instanceof E\Variable && $expr->name===$param) return (string)$case->name;
+        if ($expr instanceof S\Int_) return $expr->value;
+        if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Name && $expr->name instanceof Identifier &&
+            ($internal ? (string)$expr->class==='self' : ltrim($this->name($expr->class,true),'\\')===$class)) {
+            foreach ($enum->stmts as $stmt) {
+                if ($stmt instanceof T\EnumCase && (string)$stmt->name===(string)$expr->name) return (string)$stmt->name;
+            }
+        }
+        if ($expr instanceof E\BinaryOp\Identical) return $evaluate($expr->left)===$evaluate($expr->right);
+        if ($expr instanceof E\BinaryOp\NotIdentical) return $evaluate($expr->left)!==$evaluate($expr->right);
+        if ($expr instanceof E\BooleanNot) return !$evaluate($expr->expr);
+        if ($expr instanceof E\BinaryOp\BooleanAnd) return $evaluate($expr->left) && $evaluate($expr->right);
+        if (!$internal && $expr instanceof E\MethodCall && !$expr->args && $expr->name instanceof Identifier &&
+            $expr->var instanceof E\Variable && $expr->var->name===$param &&
+            ($method=$enum->getMethod((string)$expr->name)) && $method->isPublic() && !$method->isStatic() &&
+            !$method->params && !$method->byRef && count($method->stmts ?? [])===1 &&
+            $method->stmts[0] instanceof T\Return_ && $method->stmts[0]->expr) {
+            $result = $this->enumPredicate($method->stmts[0]->expr,$case,'this',true);
+            must($method->returnType instanceof Identifier && (string)$method->returnType===get_debug_type($result),
+                $expr,'enum predicate type');
+            return $result;
+        }
+        if ($internal && $expr instanceof E\Match_) {
+            $subject = $evaluate($expr->cond);
+            $default = null;
+            foreach ($expr->arms as $arm) {
+                if (!$arm->conds) $default = $arm->body;
+                foreach ($arm->conds ?? [] as $cond) if ($subject===$evaluate($cond)) return $evaluate($arm->body);
+            }
+            if ($default) return $evaluate($default);
+        }
+        throw new DomainException('unsupported enum predicate');
+    }
+
+    private function filterCases(E $source,E $filter,bool $reject): E\Array_
+    {
+        $rows = $this->enumRows($source);
+        must($rows!==$source && $filter instanceof E\ArrowFunction && !$filter->byRef && !$filter->attrGroups &&
+            count($filter->params)===1 && $filter->returnType instanceof Identifier &&
+            (string)$filter->returnType==='bool',$filter,'enum predicate');
+        $param = $filter->params[0];
+        must(!$param->attrGroups && !$param->byRef && !$param->variadic && !$param->default &&
+            $param->type instanceof Name && $this->name($param->type,true)===$this->name($source->class,true),
+            $param,'enum predicate parameter');
+        $items = [];
+        foreach ($rows->items as $item) {
+            $match = $this->enumPredicate($filter->expr,$item->value,$param->var->name);
+            must(is_bool($match),$filter,'boolean enum predicate');
+            if ($match!==$reject) $items[] = $item;
+        }
+        return new E\Array_($items,$source->getAttributes());
+    }
+
     private function expandDataset(E $expr, bool $nested = false): E
     {
         if ($expr instanceof E\Variable && is_string($expr->name) && isset($this->datasetLocals[$expr->name])) {
@@ -193,6 +254,41 @@ trait UnitDatasetExpressions
                 $rows[] = new ArrayItem($row,$stmt->expr->key);
             }
             return new E\Array_($rows,$expr->getAttributes());
+        }
+        if (called($expr,['array_values']) && count($expr->args)===1 &&
+            called($expr->args[0]->value ?? null,['array_filter']) &&
+            ($expr->args[0]->value->args[0]->value ?? null) instanceof E\StaticCall) {
+            [$filter] = argsOf($expr,1);
+            [$source,$fn] = argsOf($filter,2);
+            return $this->filterCases($source,$fn,false);
+        }
+        if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier && (string)$expr->name==='all' &&
+            $expr->var instanceof E\MethodCall) {
+            $map = $expr->var;
+            $extra = null;
+            if ($map->name instanceof Identifier && (string)$map->name==='put') {
+                [$label,$value] = argsOf($map,2);
+                must($label instanceof S\String_ && $this->constantValue($value),$map,'literal extra row');
+                $extra = new ArrayItem($value,$label);
+                $map = $map->var;
+            }
+            if ($map instanceof E\MethodCall && $map->name instanceof Identifier && (string)$map->name==='mapWithKeys' &&
+                ($reject=$map->var) instanceof E\MethodCall && $reject->name instanceof Identifier &&
+                (string)$reject->name==='reject' && called($reject->var,['collect'])) {
+                argsOf($expr,0);
+                [$source] = argsOf($reject->var,1);
+                [$predicate] = argsOf($reject,1);
+                [$fn] = argsOf($map,1);
+                $items = [];
+                foreach ($this->filterCases($source,$predicate,true)->items as $item) {
+                    $row = $this->projectRow($fn,[$item->value]);
+                    must($row instanceof E\Array_ && count($row->items)===1 &&
+                        $row->items[0]->key instanceof S\String_,$row,'named enum row');
+                    $items[] = $row->items[0];
+                }
+                if ($extra) $items[] = $extra;
+                return new E\Array_($items,$expr->getAttributes());
+            }
         }
         if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
             (string)$expr->name==='all' && $expr->var instanceof E\MethodCall &&

@@ -9,7 +9,10 @@ cat > "$dest/sources/context.php" <<'PHP'
 namespace Tests\Samples;
 use PHPUnit\Framework\AssertionFailedError;
 trait AllValues { public static function values(): array { return array_column(self::cases(), 'value'); } }
-enum Kind:string { use AllValues; case Remote='remote'; case Office='office'; }
+enum Kind:string { use AllValues; case Remote='remote'; case Office='office';
+    public function onsite(): bool { return $this===self::Office; }
+    public function days(): int { return match($this){self::Remote=>0,default=>5}; }
+}
 final class Counter {
     private int $n = 0;
     public function shouldFailWith(int $n): self { $this->n = $n; return $this; }
@@ -125,6 +128,14 @@ test('guard blocks',function(){
 test('guard allows',function(){
     Tests\Samples\Sample::assertAllowed(['ok']);
 })->throwsNoExceptions();
+test('filtered enum',function(Kind $kind){
+    expect($kind)->toBe(Kind::Office);
+})->with(fn():array=>array_values(array_filter(Kind::cases(),
+    fn(Kind $k):bool=>$k->days()===5 && $k!==Kind::Remote)));
+test('rejected enum',function(?Kind $kind){
+    expect($kind)->not->toBe(Kind::Office);
+})->with(fn():array=>collect(Kind::cases())->reject(fn(Kind $k):bool=>$k->onsite())
+    ->mapWithKeys(fn(Kind $k):array=>[$k->value=>[$k]])->put('none',[null])->all());
 test('combined enum keys',function(Kind $kind) {
     expect(Kind::values())->toContain($kind->value);
 })->with(fn():array=>array_combine(Kind::values(),array_map(fn(Kind $kind):array=>[$kind],Kind::cases())));
@@ -164,7 +175,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==21 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==24 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php
