@@ -2878,6 +2878,15 @@ final class UnitCompiler
     private function datasetBuilder(E $value): bool
     {
         if ($value instanceof E\Closure && !$value->uses && !$value->byRef && !$value->attrGroups) return true;
+        if (called($value,['random_int']) && count($value->args)===2) {
+            [$min,$max] = argsOf($value,2);
+            return $min instanceof S\Int_ && $max instanceof S\Int_ && $min->value<=$max->value;
+        }
+        if (called($value,['random_bytes']) && count($value->args)===1) {
+            [$length] = argsOf($value,1);
+            return $length instanceof S\Int_ && $length->value>0 && $length->value<=1024;
+        }
+        if (called($value,['uniqid']) && !$value->args) return true;
         if (called($value,['now']) && !$value->args) return true;
         if ($value instanceof E\New_ && $value->class instanceof Name &&
             (str_starts_with($this->name($value->class),'\\App\\') && !$value->args ||
@@ -2941,6 +2950,12 @@ final class UnitCompiler
         if (!$value instanceof E\FuncCall || !$value->name instanceof Name ||
             !$value->name->isUnqualified() || $value->isFirstClassCallable()) return false;
         $fn = $this->helpers[(string)$value->name][0] ?? null;
+        if ($this->arrayFixtureHelper((string)$value->name)) {
+            foreach ($value->args as $arg) {
+                if ($arg->byRef || $arg->unpack || !$this->datasetBuilder($arg->value)) return false;
+            }
+            return true;
+        }
         if ($fn && !$fn->byRef && count($fn->stmts)===1 && $fn->stmts[0] instanceof T\Return_) {
             $result = $fn->stmts[0]->expr;
             if ($result instanceof E\Array_ || $result instanceof E\ArrowFunction || called($result,['array_replace_recursive','array_merge'])) {
@@ -3509,6 +3524,7 @@ final class UnitCompiler
             if ($this->namedDoubles) $this->registerDoubles();
             $this->activateTraits();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
+                $this->datasetLocals = $locals;
                 $saved = $this->bindings;
                 if ($preload) array_unshift($hooks,$preload);
                 try {

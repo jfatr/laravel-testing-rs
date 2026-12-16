@@ -7,6 +7,36 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier, ArrayIt
 // application is loaded during discovery, including collection callbacks.
 trait UnitDatasetExpressions
 {
+    private array $datasetLocals = [];
+
+    private function arrayFixtureHelper(string $name,array $path=[]): bool
+    {
+        $entry = $this->helpers[$name] ?? null;
+        if (!$entry || $entry[1]!==null || isset($path[$name]) || count($path)>=6) return false;
+        $fn = $entry[0];
+        if (!$fn instanceof T\Function_ || $fn->byRef || $fn->attrGroups ||
+            !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='array') return false;
+        $path[$name] = true;
+        foreach ($fn->params as $param) if ($param->byRef || $param->variadic || $param->attrGroups) return false;
+        $body = $fn->stmts;
+        $last = array_pop($body);
+        if (!$last instanceof T\Return_ || !$last->expr instanceof E\Array_) return false;
+        foreach ($body as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || !$this->literalValue($stmt->expr->expr)) return false;
+        }
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($last->expr,E::class) as $expr) {
+            if ($expr instanceof E\Array_ || $expr instanceof S\String_ || $expr instanceof S\Int_ ||
+                $expr instanceof S\Float_ || $expr instanceof E\ConstFetch || $expr instanceof E\Ternary ||
+                $expr instanceof E\BinaryOp\Identical || $expr instanceof E\BinaryOp\BooleanAnd ||
+                $expr instanceof E\BooleanNot || $expr instanceof E\Variable && is_string($expr->name)) continue;
+            if ($expr instanceof E\FuncCall && $expr->name instanceof Name && $expr->name->isUnqualified() &&
+                (called($expr,['in_array']) || $this->arrayFixtureHelper((string)$expr->name,$path))) continue;
+            return false;
+        }
+        return true;
+    }
+
     private function projectRow(E $fn, array $values): E
     {
         must($fn instanceof E\ArrowFunction && !$fn->byRef && !$fn->attrGroups &&
@@ -86,6 +116,11 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr, bool $nested = false): E
     {
+        if ($expr instanceof E\Variable && is_string($expr->name) && isset($this->datasetLocals[$expr->name])) {
+            $assignment = $this->datasetLocals[$expr->name]->expr;
+            if ($assignment instanceof E\Assign && $assignment->expr instanceof E\Array_ &&
+                $this->constantValue($assignment->expr)) return $assignment->expr;
+        }
         if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef &&
             !$expr->attrGroups && !$expr->returnType && count($expr->stmts)===1 &&
             ($loop=$expr->stmts[0]) instanceof T\Foreach_ && !$loop->byRef && !$loop->keyVar &&
@@ -267,7 +302,8 @@ trait UnitDatasetExpressions
         $items = [];
         foreach ($expr->items as $item) {
             must($item && !$item->byRef,$expr,'dataset reference');
-            $value = $this->expandDataset($item->value,true);
+            $cell = $item->unpack && !$nested ? $this->datasetTable($item->value) : $item->value;
+            $value = $this->expandDataset($cell,true);
             if (!$nested && !$item->key && $value instanceof E\ConstFetch && $value->name->isUnqualified()) {
                 $name = (string)$value->name;
                 if (str_starts_with($name,'CURLE_') && in_array($name,self::BUILTIN_CONSTANTS,true) &&
@@ -291,6 +327,21 @@ trait UnitDatasetExpressions
                 $copy = clone $item;
                 $copy->value = $value;
                 $items[] = $copy;
+            }
+        }
+        // PHP casts canonical integer-string keys to integers. Pest labels
+        // these rows by value. Mixed implicit keys can collide, so require
+        // every key to be explicit before normalising them.
+        if (!$nested && !array_filter($items,static fn($item)=>!$item->key instanceof S\String_ || $item->unpack)) {
+            $seen = [];
+            foreach ($items as $i=>$item) {
+                $key = $item->key->value;
+                must(!isset($seen[$key]),$item,'duplicate row');
+                $seen[$key] = true;
+                if (is_int(array_key_first([$key=>true]))) {
+                    $items[$i] = clone $item;
+                    $items[$i]->key = null;
+                }
             }
         }
         return new E\Array_($items,$expr->getAttributes());

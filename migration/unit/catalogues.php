@@ -72,6 +72,28 @@ trait UnitCatalogues
         }
         foreach ($class->getMethods() as $method) {
             $this->indexProvider($class,$method,$name,$hash);
+            // Explicitly indexed generators run only through the application
+            // binding. Discovery needs the signature, never an actual sample.
+            if (str_starts_with($name,'App\\') && str_ends_with($name,'Generator') &&
+                preg_match('/^valid[A-Z][A-Za-z0-9]*$/D',(string)$method->name) &&
+                $method->isStatic() && $method->isPublic() && !$method->byRef && !$method->attrGroups &&
+                !$method->params && $method->stmts && $method->returnType instanceof Identifier &&
+                (string)$method->returnType==='string')
+                $this->scalarBuilders[$name][(string)$method->name] = $hash;
+            if (str_starts_with($name,'Database\\Factories\\') && $method->isStatic() && $method->isPublic() &&
+                !$method->byRef && !$method->attrGroups && count($method->stmts ?? [])===1 &&
+                $method->stmts[0] instanceof T\Return_ && $method->stmts[0]->expr instanceof E\Array_ &&
+                $method->returnType instanceof Identifier && (string)$method->returnType==='array' &&
+                !(new PhpParser\NodeFinder)->findFirst($method,static fn($node)=>
+                    ($node instanceof PhpParser\Node\Param && $node->byRef) ||
+                    ($node instanceof E && !($node instanceof E\Array_ || $node instanceof E\Variable ||
+                        $node instanceof S\String_ || $node instanceof S\Int_ || $node instanceof S\Float_ ||
+                        $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\BinaryOp\Identical ||
+                        (($node instanceof E\PropertyFetch || $node instanceof E\NullsafePropertyFetch) &&
+                            $node->name instanceof Identifier && (string)$node->name==='value') ||
+                        ($node instanceof E\StaticCall && $node->class instanceof Name &&
+                            $node->name instanceof Identifier && (string)$node->name==='fromBool')))))
+                $this->arrayBuilders[$name][(string)$method->name] = $hash;
             // Only indexed, single-return value builders. Their calls go
             // through the normal application binding after case setup.
             if (str_starts_with($name,'App\\') && $method->isStatic() && $method->isPublic() &&

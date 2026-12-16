@@ -201,10 +201,22 @@ if (!function_exists('caseUpper')) {
 }
 function caseAdd(int $a, int $b = 3): int { return $a+$b; }
 PHP
+cat > "$dest/sources/builders.php" <<'PHP'
+<?php
+namespace App;
+final class SampleGenerator {
+    public static function validWord(): string { return 'word'; }
+}
+namespace Database\Factories;
+final class SampleFactory {
+    public static function row(string $word): array { return ['word'=>$word]; }
+}
+PHP
 cat > "$dest/app.php" <<'PHP'
 <?php
 namespace App;
 require __DIR__.'/functions.php';
+require __DIR__.'/sources/builders.php';
 require __DIR__.'/sources/context.php';
 class Policy {
     public function assertUsable(): void { throw new \LogicException(); }
@@ -221,6 +233,12 @@ test('global functions', function () {
     expect(caseAdd(b:4,a:2))->toBe(6);
     usleep(1);
 });
+function basis(string $text): array { return ['word'=>$text]; }
+function fullRow(): array { $other = ['other']; return [basis('word'),$other]; }
+$fixed = [Kind::Office];
+test('builder input',function(string $sample,array $data,array $local,array $fixture) {
+    expect($sample)->toBe('word')->and($data)->toBe($local[0])->and($fixture)->toBe([Kind::Office]);
+})->with(['builders'=>[App\SampleGenerator::validWord(), Database\Factories\SampleFactory::row(word:'word'), fullRow(), $fixed]]);
 test('dynamic unset', function () {
     $rows = [['a'=>1,'b'=>2]];
     $key = 'a';
