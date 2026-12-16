@@ -112,13 +112,27 @@ trait PestCasePlanning
         }
         if ($loop = $case->getAttribute('registrationLoop')) return $this->registeredRows($case,$loop);
         $tables = [];
-        $condition = null;
-        $exception = null;
+        $exception = $skip = $repeat = null;
         while ($case instanceof E\MethodCall) {
             must($case->name instanceof Identifier,$case,'modifier');
             $modifier = (string)$case->name;
             if ($modifier==='group') {
                 foreach (argsOf($case,count($case->args)) as $group) lit($group);
+            } elseif ($this instanceof UnitCompiler && $modifier==='repeat' && $repeat===null) {
+                [$times] = argsOf($case,1);
+                must($times instanceof S\Int_ && $times->value>0 && $times->value<=1000,$case,'literal repeat');
+                $repeat = $times->value;
+            } elseif ($this instanceof UnitCompiler && $modifier==='skip' && !$skip) {
+                $args = argsOf($case,count($case->args)===1 ? 1 : 2);
+                $condition = $args[0];
+                $reason = $args[1] ?? new S\String_('Skipped by source');
+                if ($condition instanceof E\ArrowFunction) {
+                    must(!$condition->params && !$condition->byRef && !$condition->attrGroups &&
+                        (!$condition->returnType || ($condition->returnType instanceof Identifier &&
+                            (string)$condition->returnType==='bool')),$condition,'skip predicate');
+                    $condition = $condition->expr;
+                } else must(!$this->literalValue($condition) && isset($args[1]),$case,'conditional skip required');
+                $skip = [$condition,$reason];
             } elseif ($modifier==='with') {
                 [$table] = argsOf($case,1);
                 array_unshift($tables,$table);
@@ -127,18 +141,19 @@ trait PestCasePlanning
                 $exception = [];
             } elseif ($modifier==='throws' && $exception===null) {
                 $exception = $this->exceptionSpec($case);
-            } elseif (($this->preserveInactive ?? false) && $modifier==='skip' && !$condition &&
-                ($case->args[0]->value ?? null) instanceof E\ArrowFunction) {
-                $condition = argsOf($case,count($case->args)===1 ? 1 : 2);
             } elseif (in_array($modifier,['skip','todo'],true)) {
                 throw new DomainException($modifier);
             } else must(false,$case,'modifier');
             $case = $case->var;
         }
         must(called($case,['it','test']),$case,'modifier');
-        if ($condition) {
+        if ($skip) {
             $case = clone $case;
-            $case->setAttribute('skipPredicate',$condition);
+            $case->setAttribute('skipPredicate',$skip);
+        }
+        if ($repeat!==null) {
+            must(!$tables,$case,'repeat with dataset');
+            return array_map(static fn($n)=>[$case,"($n)",[],$exception],range(1,$repeat));
         }
         if (!$tables) return [[$case,null,[],$exception]];
         $rows = [[$case,null,[],$exception]];

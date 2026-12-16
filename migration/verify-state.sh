@@ -12,6 +12,7 @@ require getenv('UNIT_AUTOLOAD');
 final class Sample {
     private string $name = 'bound';
     public function __invoke(): int { return 7; }
+    public function pair(array &$a,array &$b): void { $a['key'] = 1; $b[] = 2; }
     public function update(array &$values): void { $values[] = 9; }
     private function configureList(array &$values): void { $values[] = 11; }
     private function configureFail(array &$values): void { $values[] = 12; throw new \RuntimeException('failed'); }
@@ -48,6 +49,12 @@ test('mutations',function(){
     $method = (new ReflectionClass(Sample::class))->getMethod('update');
     $method->invokeArgs($object,[&$list]);
     expect($list)->toBe([2,4,9]);
+    $a = [];
+    $b = [];
+    $key = 'key';
+    $pair = (new ReflectionClass(Sample::class))->getMethod('pair');
+    $pair->invokeArgs($object,[&$a,&$b]);
+    expect($a)->toHaveKeys([$key])->and($b)->toBe([2]);
     $i = 1;
     expect($i++)->toBe(1)->and($i)->toBe(2);
     expect((new Sample)())->toBe(7);
@@ -111,6 +118,7 @@ function makeFixture(): string {
 beforeEach(function(){
     $this->originalEnv = $_ENV;
     $_ENV['UNIT_ISOLATED_EXAMPLE'] = 'sample';
+    $_ENV['UNIT_FIXTURE_TOKEN'] = 'fictional';
     $this->original = ini_get('default_socket_timeout');
 });
 afterEach(function(){

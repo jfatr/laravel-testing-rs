@@ -91,6 +91,35 @@ trait UnitControl
         return $returnCode ? $actual : $pending;
     }
 
+    // A match used for side effects can reassign outer locals. Join the
+    // selected arm's values exactly as for if/elseif, with one subject read.
+    private function matchStatement(E\Match_ $expr, $owner): void
+    {
+        $subject = $this->value($expr->cond);
+        $local = '_matched_'.count($this->lines);
+        $this->lines[] = "let $local = $subject;";
+        $receiver = new E\Variable('subject',['rustReceiver'=>$local.'.clone()']);
+        $branch = $default = null;
+        foreach ($expr->arms as $arm) {
+            $body = [new T\Expression($arm->body)];
+            if ($arm->conds===null) {
+                must(!$default,$arm,'multiple defaults');
+                $default = new T\Else_($body);
+                continue;
+            }
+            $condition = null;
+            foreach ($arm->conds as $key) {
+                $equal = new E\BinaryOp\Identical($receiver,$key);
+                $condition = $condition ? new E\BinaryOp\BooleanOr($condition,$equal) : $equal;
+            }
+            if (!$branch) $branch = new T\If_($condition,['stmts'=>$body]);
+            else $branch->elseifs[] = new T\ElseIf_($condition,$body);
+        }
+        must($branch && $default,$expr,'assigning match needs a default');
+        $branch->else = $default;
+        $this->branch($branch,$owner);
+    }
+
     private function selection(E\Match_ $expr): string
     {
         $var = '_subject_'.count($this->lines);
@@ -474,8 +503,17 @@ trait UnitControl
     {
         $id = count($this->lines);
         $saved = $this->variables;
+        $exports = [];
+        if ($stmt->finally && !$stmt->catches) {
+            foreach ($stmt->stmts as $inner) {
+                if ($inner instanceof T\Expression && $inner->expr instanceof E\Assign &&
+                    $inner->expr->var instanceof E\Variable && is_string($key=$inner->expr->var->name) &&
+                    !isset($this->references[$key])) $exports[$key] = '_export_'.$id.'_'.count($exports);
+            }
+        }
         if ($stmt->finally) {
-            $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
+            $type = $exports ? '[Value; '.count($exports).']' : '()';
+            $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<$type> {";
         }
         $tryBody = $this->functionBody($stmt->stmts);
         $return = $owner && !$stmt->finally && $stmt->catches && end($tryBody) instanceof T\Return_
@@ -485,6 +523,14 @@ trait UnitControl
             $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
         }
         foreach ($tryBody as $inner) $this->statement($inner);
+        // Shared slots survive the Rust closure. Expose only locals initialized
+        // on every path that reaches the next statement.
+        $available = array_intersect_assoc($this->variables,$this->references);
+        $returned = [];
+        foreach ($exports as $key=>$slot) {
+            must(isset($this->variables[$key]),$stmt,'undefined try result');
+            $returned[] = $this->localValue($key);
+        }
         if ($return) $result = $this->functionResult($owner,$return->expr);
         $this->variables = $saved;
         $this->forgetWrites($stmt->stmts);
@@ -516,16 +562,21 @@ trait UnitControl
                     $this->lines[] = "return Ok($result);";
                 }
                 $this->lines[] = '}';
+                if (!$return) $available = array_intersect_assoc($available,$this->variables);
                 $this->variables = $outer;
             }
             $this->lines[] = 'else { return Err(error); } }';
             $this->forgetWrites($stmt->catches);
         }
         if ($stmt->finally) {
-            $this->lines[] = 'Ok(()) }));';
+            $this->lines[] = $exports ? 'Ok(['.implode(',',$returned).']) }));' : 'Ok(()) }));';
             foreach ($stmt->finally->stmts as $inner) $this->statement($inner);
-            $this->lines[] = "match _outcome_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }";
+            $prefix = $exports ? 'let ['.implode(',',$exports).'] = ' : '';
+            $this->lines[] = $prefix."match _outcome_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
+            $this->variables = $exports + $this->variables;
+            $this->forgetWrites($stmt->finally->stmts);
         }
+        $this->variables += $available;
     }
 
     private function eachArray(T\Foreach_ $loop, $owner): void
@@ -554,6 +605,15 @@ trait UnitControl
             $this->unpackList($loop->valueVar,"_value_$id");
             $targets += array_diff_assoc($this->variables,$before);
         }
+        // A nonempty literal iteration always assigns its first unconditional local.
+        $first = $loop->stmts[0] ?? null;
+        if ((($loop->expr instanceof E\Array_ && $loop->expr->items &&
+            !array_filter($loop->expr->items,static fn($item)=>!$item || $item->unpack)) ||
+            (called($loop->expr,['range']) && count($loop->expr->args)===2)) &&
+            $first instanceof T\Expression && $first->expr instanceof E\Assign && $first->expr->var instanceof E\Variable &&
+            is_string($name=$first->expr->var->name) && !isset($outer[$name]) && !isset($targets[$name]) &&
+            !isset($this->references[$name]) && !(new PhpParser\NodeFinder)->findFirst($first->expr->expr,
+                static fn($node)=>$node instanceof E\Variable && $node->name===$name)) $outer[$name] = 'Null';
         $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
         $this->lines[] = '}';
     }
@@ -613,8 +673,7 @@ trait UnitControl
     {
         if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='never') {
             if ($expr) $this->value($expr);
-            $this->lines[] = 'return Err("never-returning function returned".into());';
-            return 'Null';
+            return $this->invoke('(throw new \\LogicException("never-returning function returned"))',[]);
         }
         if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='void') {
             must(!$expr,$owner,'void function with value');
