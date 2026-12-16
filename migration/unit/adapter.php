@@ -636,6 +636,12 @@ function localFileDigest(string $path): string|false
     return md5_file($path);
 }
 
+function optionalLocalFile(string $path): string|false
+{
+    if ($path==='' || str_contains($path,'://') || !stream_is_local($path)) throw new \Error('Expected local path');
+    return is_file($path) ? @file_get_contents($path) : false;
+}
+
 function readLocalFile(string $path,int $offset = 0,?int $length = null): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');

@@ -67,6 +67,10 @@ trait UnitObjects
         foreach ($this->imports as $name) {
             if (str_starts_with($name,'App\\')) $allowed[] = '\\'.$name.'::class';
         }
+        if (!$allowed && !$new->args && $new->class instanceof E\Variable && $new->class->name==='modelClass') {
+            $model = $this->invoke('modelClass($args[0])',[$this->value($new->class)]);
+            return $this->invoke('new $args[0]()',[$model]);
+        }
         must($allowed,$new,'no imported application classes');
         $classes = implode(',',$allowed);
         $target = "new (match (\$args[0]) { $classes => \$args[0], default => throw new \\Error('Unlisted constructor') })";

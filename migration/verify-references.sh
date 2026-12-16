@@ -24,6 +24,17 @@ function record(int $n): array {
     return [$n,$items];
 }
 test('captures survive calls and keep snapshots separate',function () {
+    if ($bound = Source::pair(1,2)) { expect($bound)->toBe([1,2]); }
+    expect($bound)->toHaveCount(2);
+    $flag = false;
+    try { if ($bound) { $flag = true; } } catch (Throwable) {}
+    expect($flag)->toBeTrue();
+    $remaining = 2;
+    expect(false && --$remaining===1)->toBeFalse();
+    expect(true && --$remaining===1)->toBeTrue();
+    expect($remaining)->toBe(1);
+    expect(preg_split('/,/',',ok',-1,PREG_SPLIT_NO_EMPTY))->toBe(['ok']);
+    expect(@file_get_contents('/missing-read-fixture'))->toBeFalse();
     $seen = [];
     $visit = function(int $n) use (&$visit,&$seen): void {
         $seen[] = $n;

@@ -284,6 +284,40 @@ trait UnitControl
         $expanded = [];
         foreach ($body as $i=>$loop) {
             $flag = null;
+            if ($loop instanceof T\If_ && !$loop->elseifs && !$loop->else) {
+                foreach ($loop->stmts as $j=>$guard) {
+                    if (!$guard instanceof T\If_ || $guard->elseifs || $guard->else || !$guard->stmts) continue;
+                    $prefix = $guard->stmts;
+                    $jump = array_pop($prefix);
+                    if (!$jump instanceof T\Continue_ || $jump->num) continue;
+                    $loop = clone $loop;
+                    $flag = new E\Variable('@skip_'.count($this->lines).'_'.$i);
+                    $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                    $prefix[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    $rest = array_slice($loop->stmts,$j+1);
+                    $exit = $rest[array_key_last($rest)] ?? null;
+                    if ($exit instanceof T\Continue_ && !$exit->num) {
+                        array_pop($rest);
+                        $rest[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    }
+                    $loop->stmts = array_slice($loop->stmts,0,$j);
+                    $loop->stmts[] = new T\If_($guard->cond,['stmts'=>$prefix,'else'=>new T\Else_($rest)]);
+                    break;
+                }
+            }
+            if ($loop instanceof T\If_ && $loop->elseifs && !$loop->else) {
+                $k = array_key_last($loop->elseifs);
+                $last = $loop->elseifs[$k];
+                $end = $last->stmts[array_key_last($last->stmts)] ?? null;
+                if ($end instanceof T\Continue_ && !$end->num) {
+                    $loop = clone $loop;
+                    $last = $loop->elseifs[$k] = clone $last;
+                    $flag = new E\Variable('@skip_'.count($this->lines).'_'.$i);
+                    $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                    array_pop($last->stmts);
+                    $last->stmts[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                }
+            }
             if ($loop instanceof T\Foreach_) {
                 foreach ($loop->stmts as $j=>$guard) {
                     if (!$guard instanceof T\If_ || $guard->elseifs || $guard->else || !$guard->stmts) continue;
@@ -413,6 +447,11 @@ trait UnitControl
         foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp ||
             $n instanceof E\PreInc || $n instanceof E\PostInc || $n instanceof E\PreDec || $n instanceof E\PostDec || $n instanceof T\Unset_) as $write) {
             $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
+            // Writing $items[$key] changes the collection, not its key.
+            foreach ($targets as $i=>$target) {
+                while ($target instanceof E\ArrayDimFetch) $target = $target->var;
+                $targets[$i] = $target;
+            }
             // A property assignment mutates the object behind its handle.
             // The local holding that handle remains valid outside the block.
             $targets = array_filter($targets,static fn($target)=>!$target instanceof E\PropertyFetch);
@@ -821,14 +860,22 @@ trait UnitControl
         if (!$stmt->else && !$stmt->elseifs && end($body) instanceof T\Return_) {
             $saved = $this->variables;
             $condition = $this->block($stmt->cond);
-            // Regex outputs in an unconditional comparison are available
-            // on both branches. A short-circuited RHS is not guaranteed.
-            $test = $stmt->cond;
-            if ($test instanceof E\BinaryOp && in_array($test->getOperatorSigil(),['===','!==','==','!=','>','>=','<','<='],true))
-                $test = $test->left;
-            if (called($test,['preg_match','preg_match_all']) && ($test->args[2]->value ?? null) instanceof E\Variable) {
-                $name = $test->args[2]->value->name;
-                if (isset($this->references[$name])) $saved[$name] = $this->references[$name];
+            // Every operand of an OR guard has run if execution continues.
+            $tests = [$stmt->cond];
+            while ($tests) {
+                $test = array_pop($tests);
+                if ($test instanceof E\BinaryOp\BooleanOr) {
+                    $tests[] = $test->left;
+                    $tests[] = $test->right;
+                    continue;
+                }
+                if ($test instanceof E\BooleanNot) $test = $test->expr;
+                if ($test instanceof E\BinaryOp && in_array($test->getOperatorSigil(),['===','!==','==','!=','>','>=','<','<='],true))
+                    $test = $test->left;
+                if (called($test,['preg_match','preg_match_all']) && ($test->args[2]->value ?? null) instanceof E\Variable) {
+                    $name = $test->args[2]->value->name;
+                    if (isset($this->references[$name])) $saved[$name] = $this->references[$name];
+                }
             }
             $this->lines[] = 'if ('.$condition.').truthy() {';
             $return = array_pop($body);

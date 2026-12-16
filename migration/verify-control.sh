@@ -142,6 +142,18 @@ test('shorthand ternary evaluates the input once',function () {
     expect(-$number)->toBe(-12);
 });
 test('break does not run the for step',function() {
+    $sequence = [];
+    foreach ([1,2,3,4] as $entry) {
+        if ($entry<3) {
+            if ($entry===1) { $sequence[] = 9; continue; }
+            $sequence[] = 8;
+            continue;
+        }
+        if ($entry===4) { $sequence[] = 7; }
+        elseif ($entry===3) { $sequence[] = 6; continue; }
+        $sequence[] = 0;
+    }
+    expect($sequence)->toBe([9,8,6,7,0]);
     $collected = [];
     foreach (labelledItems() as $key=>$value) {
         $collected[$key] = $value;
@@ -433,7 +445,8 @@ test('match constant message',function(){
     expect(fn()=>throw new DomainException('example'))->toThrow(DomainException::class,ERROR_TEXT);
 });
 test('explicitly expect a normal return',function(){
-    strlen('ok');
+    try { strlen('ok'); }
+    catch (Throwable $e) { $this->fail($e->getMessage()); }
 })->throwsNoExceptions();
 test('named dataset expression',function(string $label){
     expect($label)->toBe('AAA!');

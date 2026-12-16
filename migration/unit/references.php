@@ -80,6 +80,8 @@ trait UnitReferences
                     }
                 }
             }
+            if ($node instanceof E\PreDec && $node->var instanceof E\Variable && is_string($node->var->name))
+                yield $node->var->name;
             if ($node instanceof T\TryCatch) yield from $this->tryWrites($node->stmts);
             // A write in a catch can outlive the Rust branch that handled
             // the exception. Keep the prior value on a successful call.
@@ -104,7 +106,7 @@ trait UnitReferences
     private function tryWrites(array $body): iterable
     {
         foreach ($body as $inner) {
-            if ($inner instanceof T\Foreach_) yield from $this->tryWrites($inner->stmts);
+            if ($inner instanceof T\Foreach_ || $inner instanceof T\If_) yield from $this->tryWrites($inner->stmts);
             if (!$inner instanceof T\Expression || !$inner->expr instanceof E\Assign) continue;
             $target = $inner->expr->var;
             while ($target instanceof E\ArrayDimFetch) $target = $target->var;

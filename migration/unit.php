@@ -26,6 +26,7 @@ final class UnitCompiler
 {
     use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
+        'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
         'T_CONSTANT_ENCAPSED_STRING','T_CURLY_OPEN','T_DEFAULT','T_DNUMBER','T_DOLLAR_OPEN_CURLY_BRACES',
         'T_DOUBLE_ARROW','T_DOUBLE_COLON','T_ELSEIF','T_FINAL','T_FN','T_FUNCTION','T_IF','T_LNUMBER',
@@ -49,7 +50,7 @@ final class UnitCompiler
         'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
         'pack','substr_replace','preg_replace_callback','getimagesizefromstring','get_declared_classes',
         'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage','memory_get_usage','memory_get_peak_usage','getcwd',
-        'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_digit','version_compare',
+        'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_upper','ctype_digit','version_compare',
         'strcmp','chr','date_default_timezone_get','stream_get_wrappers','cache','encrypt','decrypt','abort',
         'array_key_first','is_link','is_writable','array_diff_key','array_intersect','array_chunk','gettype',
         'preg_last_error','preg_last_error_msg','json_last_error','json_last_error_msg','str_word_count',
@@ -346,6 +347,8 @@ final class UnitCompiler
         $this->recordCheck();
         return true;
     }
+
+    private int $explicitFailures = 0;
 
     private function recordCheck(int $count = 1): void
     {
@@ -681,7 +684,8 @@ final class UnitCompiler
             $this->statement(new T\Expression($x));
             return $previous;
         }
-        if ($x instanceof E\PreInc && $x->var instanceof E\Variable && is_string($x->var->name) && isset($this->variables[$x->var->name])) {
+        if (($x instanceof E\PreInc || $x instanceof E\PreDec) && $x->var instanceof E\Variable &&
+            is_string($x->var->name) && isset($this->variables[$x->var->name])) {
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
         }
@@ -716,6 +720,13 @@ final class UnitCompiler
             return $this->invoke('(static fn() => require \\config_path('.var_export($path->value,true).'))()',[]);
         }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && $this->staticAssertions &&
+            $x->expr instanceof E\BinaryOp\Concat && $x->expr->left instanceof S\String_ &&
+            str_ends_with($x->expr->left->value,'/tests/Arch') && $x->expr->right instanceof S\String_ &&
+            preg_match('~^/[.][.]/Support/Arch/Baselines/([A-Za-z0-9_]+[.]php)$~D',$x->expr->right->value,$match)) {
+            return $this->invoke('literalBaseline(\\base_path($args[0]))',[
+                $this->value(new S\String_('tests/Support/Arch/Baselines/'.$match[1]))]);
+        }
+        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && $this->staticAssertions &&
             (($x->expr instanceof E\Variable && $x->expr->name==='baselinePath') ||
                 (called($x->expr,['base_path']) && count($x->expr->args)===1 &&
                     ($x->expr->args[0]->value ?? null) instanceof S\String_ &&
@@ -742,7 +753,7 @@ final class UnitCompiler
                     if ($index instanceof E\Cast\Int_) $index = $index->expr;
                     must($this->simpleKey($index) || $index instanceof E\Variable ||
                         ($index instanceof E\PropertyFetch && $index->var instanceof E\Variable &&
-                            $index->name instanceof Identifier && (string)$index->name==='value') ||
+                            $index->name instanceof Identifier && in_array((string)$index->name,['value','name'],true)) ||
                         ($index instanceof E\BinaryOp\Plus && $index->left instanceof E\Variable &&
                             $index->right instanceof S\Int_) ||
                         ($index instanceof E\ClassConstFetch && $index->class instanceof Name &&
@@ -830,6 +841,20 @@ final class UnitCompiler
             return $this->invoke('context()',[]);
         }
         if ($x instanceof E\New_ && $x->class instanceof T\Class_) return $this->anonymousConstructor($x);
+        $schemaModel = $x instanceof E\New_ && !$x->args ? $x->class : $x;
+        if ($schemaModel instanceof E\StaticPropertyFetch && $schemaModel->class instanceof E\Variable &&
+            $schemaModel->name instanceof PhpParser\Node\VarLikeIdentifier && (string)$schemaModel->name==='model') {
+            $model = $this->invoke('modelClass(schemaClass($args[0])::$model)',[$this->value($schemaModel->class)]);
+            return $x instanceof E\New_ ? $this->invoke('new $args[0]()',[$model]) : $model;
+        }
+        if ($x instanceof E\MethodCall && $x->var instanceof E\New_ &&
+            $x->var->class instanceof E\Variable && !$x->var->args && $x->name instanceof Identifier &&
+            in_array((string)$x->name,['getTable','relationResolver'],true)) {
+            argsOf($x,(string)$x->name==='getTable' ? 0 : 2);
+            $model = $this->invoke('modelClass($args[0])',[$this->value($x->var->class)]);
+            $object = $this->invoke('new $args[0]()',[$model]);
+            return $this->call('$args[0]->'.$x->name,$x,[$object]);
+        }
         if ($x instanceof E\New_ && $x->class instanceof E\Variable) return $this->variableConstructor($x);
         if ($x instanceof E\New_ && $x->class instanceof Name) {
             return $this->call('new '.$this->name($x->class),$x);
@@ -845,6 +870,7 @@ final class UnitCompiler
         if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
             if ($x instanceof E\PropertyFetch && ($x->name instanceof E\Variable || $x->name instanceof E\ClassConstFetch ||
+                ($x->name instanceof S\String_ && preg_match('/^[a-zA-Z][ a-zA-Z0-9_]*$/D',$x->name->value)) ||
                 ($x->name instanceof E\MethodCall && $x->name->name instanceof Identifier &&
                     (string)$x->name->name==='column' && !$x->name->args && $x->name->var instanceof E\ClassConstFetch))) {
                 return $this->invoke('$args[0]->{$args[1]}',[$this->value($x->var),$this->value($x->name)]);
@@ -952,6 +978,10 @@ final class UnitCompiler
                 $hash = $this->sourceHashes[$class] = $this->fakeActions[$member][$class];
                 $target = $this->invoke('verifiedFake($args[0],'.var_export($class,true).','.var_export($hash,true).')',[$this->value($x->var)]);
                 return $this->call('$args[0]->'.$member,$x,[$target]);
+            }
+            if ($member==='expectations' && $x instanceof E\MethodCall && !$x->args) {
+                return $this->invoke('(static fn(\\Illuminate\\Database\\Eloquent\\Model $model): \\Illuminate\\Database\\Eloquent\\Relations\\Relation => $model->expectations())($args[0])',
+                    [$this->value($x->var)]);
             }
             if ($member==='__toArray' && $x instanceof E\MethodCall && !$x->args) {
                 return $this->invoke('(static fn(\\mikehaertl\\pdftk\\DataFields $fields)=>$fields->__toArray())($args[0])',
@@ -1178,6 +1208,10 @@ final class UnitCompiler
         if (called($x,['md5_file'])) {
             [$path] = argsOf($x,1);
             return $this->invoke('localFileDigest($args[0])',[$this->value($path)]);
+        }
+        if ($x instanceof E\ErrorSuppress && called($x->expr,['file_get_contents'])) {
+            [$file] = argsOf($x->expr,1);
+            return $this->invoke('optionalLocalFile($args[0])',[$this->value($file)]);
         }
         if (called($x,['file_get_contents'])) {
             if (count($x->args)===2 && (string)$x->args[1]->name==='length' && !$x->args[0]->name &&
@@ -1422,7 +1456,7 @@ final class UnitCompiler
         }
         if ($x instanceof E\StaticCall && ($x->class instanceof E\Variable ||
             ($x->class instanceof E\MethodCall && $x->class->name instanceof Identifier && (string)$x->class->name==='schemaFor')) &&
-            $x->name instanceof Identifier && in_array((string)$x->name,['model','type','deskIncludePaths'],true) && !$x->args) {
+            $x->name instanceof Identifier && in_array((string)$x->name,['model','type','deskIncludePaths','deskRelations'],true) && !$x->args) {
             return $this->invoke('schemaClass($args[0])::'.$x->name.'()',[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->name instanceof Identifier &&
@@ -1990,6 +2024,19 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\If_) {
+            if ($stmt->cond instanceof E\Assign && $stmt->cond->var instanceof E\Variable) {
+                // A leading if condition always runs. Its binding must outlive
+                // the condition block, including the false branch.
+                $this->statement(new T\Expression($stmt->cond),$owner);
+                $stmt = clone $stmt;
+                $stmt->cond = $stmt->cond->var;
+            }
+            if ($stmt->cond instanceof E\BooleanNot && called($stmt->cond->expr,['preg_match','preg_match_all']) &&
+                count($stmt->cond->expr->args)>=3) {
+                $stmt = clone $stmt;
+                $stmt->cond = new E\BooleanNot(new E\Variable('matchCount',[
+                    'rustReceiver'=>$this->captureMatches($stmt->cond->expr)]));
+            }
             if (called($stmt->cond,['preg_match','preg_match_all']) && count($stmt->cond->args)>=3) {
                 $stmt = clone $stmt;
                 $stmt->cond = new E\Variable('matchCount',['rustReceiver'=>$this->captureMatches($stmt->cond)]);
@@ -2259,6 +2306,7 @@ final class UnitCompiler
                 $this->recordCheck();
                 return;
             }
+            if ((string)$x->name==='fail') $this->explicitFailures++;
             $this->call('\\PHPUnit\\Framework\\Assert::'.$x->name,$x);
             $this->recordCheck();
             return;
@@ -3178,6 +3226,7 @@ final class UnitCompiler
             $this->statement($locals[$use->var->name]);
         }
         $bodyCalls = $this->calls;
+        $bodyFailures = $this->explicitFailures;
         if ($exception) $this->lines[] = 'check_exception((|| -> Result<()> {';
         $this->prepareReferences($body->stmts);
         $deferred = [];
@@ -3230,7 +3279,9 @@ final class UnitCompiler
         if ($exception===[]) {
             // throwsNoExceptions declares an assertion-free body. Every
             // service call propagates its failure through ? as usual.
-            must($this->calls > $bodyCalls && $this->checks===$setupChecks,$x,'expected an assertion-free service call');
+            // fail() in a catch is terminal. It cannot register a successful check.
+            must($this->calls > $bodyCalls && $this->checks-$setupChecks===$this->explicitFailures-$bodyFailures,
+                $x,'expected an assertion-free service call');
             $this->lines[] = 'assert_eq!(_checks.get(), _setup_checks, "unexpected assertion");';
         } else {
             if ($this->checks===$setupChecks && (new PhpParser\NodeFinder)->findFirst($body->stmts,
