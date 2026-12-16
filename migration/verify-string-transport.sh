@@ -35,3 +35,12 @@ fn round_trip_every_byte() -> Result<()> {
 RS
 rustc --edition=2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/out/run"
+# A non-string still goes through the PHP binding in the caller's strict mode.
+sed '1a\
+declare(strict_types=1);
+' "$dest/strings.php" > "$dest/strict.php"
+php migration/unit.php "$dest/strict.php" "$dest/strict"
+rustc --edition=2021 --test -Dwarnings "$dest/strict/tests.rs" -o "$dest/strict/run"
+if UNIT_BOOTSTRAP="$dest/boot.php" "$dest/strict/run" > "$dest/error" 2>&1; then exit 1; fi
+grep -q '1 passed; 1 failed' "$dest/error"
+grep -q 'TypeError' "$dest/error"
