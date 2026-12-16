@@ -123,8 +123,15 @@ function auditPest(string $source): array
             $result['top_level'][$kind] = ($result['top_level'][$kind] ?? 0) + 1;
         }
         [$report] = translatePest($source, $tree);
+        $expanded = [];
+        $result['generated_rows'] = 0;
         foreach ($report['cases'] as $case) {
             if ($case['status'] === 'generated') {
+                $result['generated_rows']++;
+                if (isset($case['declaration'])) {
+                    if (isset($expanded[$case['declaration']])) continue;
+                    $expanded[$case['declaration']] = true;
+                }
                 $result['generated']++;
             } else {
                 $reason = preg_replace('/^line [0-9]+ /', '', $case['reason']);

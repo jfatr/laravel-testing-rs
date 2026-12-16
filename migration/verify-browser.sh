@@ -136,6 +136,22 @@ for change in 's/->first()->isEnabled()/->last()->isEnabled()/' 's/if ($ok)/if (
     LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
     test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
 done
+cat > "$dest/Shared.php" <<'PHP'
+<?php
+dataset('labels',['first'=>['#locked','Closed'],'second'=>['#waiting','Waiting']]);
+beforeEach(function(){ $this->screen = visit('/panel'); });
+describe('controls', function(){
+    beforeEach(function(){ $this->screen->assertVisible('#locked'); });
+    afterEach(function(){ $this->screen->click('#cleanup'); });
+    test('shared rows',function(string $selector,string $label){
+        expect($this->screen->text($selector))->toBe($label);
+    })->with('labels');
+    test('body fails',function(){
+        expect($this->screen->text('#locked'))->toBe('wrong');
+    });
+});
+PHP
+php migration/migrate.php "$dest/Shared.php" "$dest/shared.rs"
 source migration/verify-frontend.sh
 mkdir "$dest/site"
 cat > "$dest/site/details.html" <<'HTML'
@@ -195,6 +211,7 @@ impl TestApp {
         let tab = TAB.get().unwrap();
         tab.goto(&std::env::var("PEST_FRONTEND_URL").unwrap(), None).await.unwrap();
         tab.set_content(r#"
+          <button id="cleanup" onclick="this.textContent='cleaned'">cleanup</button>
           <button id="locked" disabled>Closed</button>
           <div data-row="1"><button>One</button></div>
           <div data-row="2"><button disabled id="choice" hidden>Two</button></div>
@@ -232,6 +249,15 @@ async fn main() {
     let page = context.new_page().await.unwrap();
     assert!(TAB.set(page).is_ok());
     pest_1_real_controls(TestApp::default()).await;
+    let cleanup = TAB.get().unwrap().locator("#cleanup");
+    pest_1_shared_rows_row_1(TestApp::default()).await;
+    assert_eq!(cleanup.inner_text().await.unwrap(), "cleaned");
+    pest_1_shared_rows_row_2(TestApp::default()).await;
+    assert_eq!(cleanup.inner_text().await.unwrap(), "cleaned");
+    let failed = tokio::spawn(pest_2_body_fails(TestApp::default())).await.unwrap_err();
+    assert!(failed.is_panic());
+    assert_eq!(cleanup.inner_text().await.unwrap(), "cleaned");
+    println!("Verified nested hooks and cleanup after assertion failure in Chromium");
     pest_1_frontend_role(TestApp { fixture_dir: Some(env!("CARGO_MANIFEST_DIR").into()), ..TestApp::default() }).await;
     pest_2_frontend_relative(TestApp::default()).await;
     context.close().await.unwrap();
@@ -240,7 +266,7 @@ async fn main() {
 }
 RUST
 cat src/browser.rs src/frontend.rs >> "$dest/src/main.rs"
-sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" "$dest/roles.rs" >> "$dest/src/main.rs"
+sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" "$dest/roles.rs" "$dest/shared.rs" >> "$dest/src/main.rs"
 python3 - "$dest" <<'PY'
 from pathlib import Path
 import json, os, re, subprocess, sys

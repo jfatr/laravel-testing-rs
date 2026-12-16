@@ -261,6 +261,39 @@ SOURCE;
         check($bad['review']===1 && $code==='','partial browser scenario');
     }
     echo "ok browser navigation, selectors, text and dependencies\n";
+    require_once __DIR__.'/unit.php';
+    $shared = <<<'SOURCE'
+<?php
+dataset('values', ['alpha'=>['red'],'beta'=>['blue']]);
+describe('palette', function(){
+    beforeEach(function(){ expect(true)->toBeTrue(); });
+    afterEach(function(){ expect(false)->toBeFalse(); });
+    it('matches',function(string $color, int $n){
+        expect($color)->toBe($color);
+        expect($n)->toBe($n);
+    })->with('values')->with([1,1])->group('colors');
+});
+SOURCE;
+    [$browser] = translatePest($shared);
+    [$unit] = (new UnitCompiler())->compile($shared);
+    check(count($browser['cases'])===4 && $browser['review']===0 &&
+        array_column($browser['cases'],'pest_name')===array_column($unit['cases'],'name') &&
+        array_column($browser['cases'],'assertions')===array_column($unit['cases'],'checks'),
+        'shared dataset expansion, hook checks and display labels');
+    $audit = auditPest($shared);
+    check($audit['status']==='candidate' && $audit['generated']===1 && $audit['generated_rows']===4,
+        'dataset declarations counted once');
+    foreach ([
+        str_replace("['blue']","[42]",$shared),
+        str_replace('expect(false)->toBeFalse();','cleanupUnknown();',$shared),
+        str_replace('expect(true)->toBeTrue();','setupUnknown();',$shared),
+        str_replace('expect($color)->toBe($color);','$color = "x";',$shared),
+        '<?php beforeEach(function(){expect(true)->toBeTrue();});test("empty",function(){});',
+    ] as $invalid) {
+        [$report,$rust] = translatePest($invalid);
+        check($report['review']===1 && $rust==='', 'partial dataset or unrecognized lifecycle');
+    }
+    echo "Verified shared Pest registration, datasets, hook counts and atomic rejection\n";
     $report = auditTree("$dir/src");
     check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
     check($report['statuses'] === ['parse_error'=>1, 'candidate'=>2], 'audit syntax errors');

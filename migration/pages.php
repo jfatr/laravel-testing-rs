@@ -19,12 +19,17 @@ function browserPageSources(): array
     return $sources;
 }
 
+function browserSourceHashes(array $sources): array
+{
+    $hashes = array_keys($sources);
+    if ($adapter = browserRoleSource()) $hashes[] = hash_file('sha256',$adapter);
+    return $hashes;
+}
+
 function browserPageInputs(): array
 {
     $sources = browserPageSources();
-    $hashes = array_keys($sources);
-    if ($adapter = browserRoleSource()) $hashes[] = hash_file('sha256',$adapter);
-    return [$sources ? new BrowserPages($sources) : null,$hashes];
+    return [$sources ? new BrowserPages($sources) : null,browserSourceHashes($sources)];
 }
 
 final class BrowserPages

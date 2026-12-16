@@ -6,7 +6,8 @@ function pestResults(array $manifest, string $report, string $root): array
 {
     if (isset($manifest['page_sources'])) {
         require_once __DIR__.'/pages.php';
-        if (array_keys(browserPageSources())!==$manifest['page_sources']) {
+        require_once __DIR__.'/browser-setup.php';
+        if (browserSourceHashes(browserPageSources())!==$manifest['page_sources']) {
             throw new RuntimeException('Page object source changed');
         }
     }
