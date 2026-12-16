@@ -22,7 +22,14 @@ translator="$PWD/migration/migrate.php"
     cd "$dest"
     status=0
     php "$translator" RoleTest.php absent.rs || status=$?
-    test "$status" = 2 && grep -q 'missing tests/support/browser_roles.rs' absent.rs.json || exit 1
+    test "$status" = 2
+    python3 - <<'PY'
+import json
+from pathlib import Path
+cases = json.loads(Path("absent.rs.json").read_text())["cases"]
+assert cases[0]["reason"].endswith("missing tests/support/browser_roles.rs")
+assert cases[1]["status"] == "generated"
+PY
     cat > tests/support/browser_roles.rs <<'RUST'
 pub async fn sign_in(_: &crate::TestApp, page: &crate::laravel_browser::Page, role: &str,
     email: Option<&str>, modules: &[&str]) -> Result<(), String> {
