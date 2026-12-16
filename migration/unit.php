@@ -1034,7 +1034,11 @@ final class UnitCompiler
         if (isset($this->oppositeChecks[$id])) {
             $label = $this->oppositeChecks[$id];
             unset($this->oppositeChecks[$id]);
-            $this->lines[] = 'if '.($negated?'':'!').'('.$predicate.") { break '$label true; }";
+            $failed = $negated ? $predicate : '!('.$predicate.')';
+            if ($negated && str_starts_with($failed,'(') && str_ends_with($failed,')')) {
+                $failed = substr($failed,1,-1);
+            }
+            $this->lines[] = "if $failed { break '$label true; }";
         } else {
             $this->lines[] = 'assert!('.($negated?'!':'').$predicate.', '.$detail.');';
         }
