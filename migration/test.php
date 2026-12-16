@@ -209,13 +209,19 @@ mod laravel_browser {
     pub(crate) use super::Page;
     pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
     pub mod playwright_rs {
+        #[derive(Debug)]
+        pub struct Failure;
+        impl std::fmt::Display for Failure {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("expectation failed") }
+        }
         pub struct Check(bool);
         pub fn expect(visible:bool) -> Check { Check(visible) }
         impl Check {
             pub fn not(self) -> Self { Check(!self.0) }
-            pub async fn to_be_enabled(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
-            pub async fn to_be_disabled(self) -> Result<(),()> { (!self.0).then_some(()).ok_or(()) }
-            pub async fn to_be_visible(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
+            pub fn with_timeout(self, _: std::time::Duration) -> Self { self }
+            pub async fn to_be_enabled(self) -> Result<(),Failure> { self.0.then_some(()).ok_or(Failure) }
+            pub async fn to_be_disabled(self) -> Result<(),Failure> { (!self.0).then_some(()).ok_or(Failure) }
+            pub async fn to_be_visible(self) -> Result<(),Failure> { self.0.then_some(()).ok_or(Failure) }
         }
     }
 }
