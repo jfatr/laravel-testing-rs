@@ -483,10 +483,17 @@ equality and strict ordering checks.
   callbacks continue to the next key. A scalar match ends the search.
   An unmatched selector fails the case.
 
-Use inline arrow functions or closures for expectation callbacks. The
-translator rejects nested closures, early returns and captures by reference
-in these callbacks. A callback can read the subject through `$item->value`.
-Dynamic callback arms and negated control operators are unsupported.
+Use inline arrow functions or closures for expectation callbacks. Nested
+operators have separate parameter scopes. A callback can read the outer
+subject through `$item->value`. A closure can share initialized local
+variables via `use (&$total)`. Captures by value retain the value at closure
+creation, even when another arm writes to the same variable.
+
+Negating an operator stops on the first failed supported predicate. A
+skipped conditional has no failed predicate and therefore fails under
+negation. Service errors and insufficient sequence items still fail the
+test. Dynamic callback arms, early returns and sharing the expectation
+object itself by reference are unsupported.
 
 Custom expectations may use an arrow, a void body, a returned expectation
 or a final `return $this`. Negation of supported compound predicates stops

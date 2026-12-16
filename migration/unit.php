@@ -1044,27 +1044,52 @@ final class UnitCompiler
         }
     }
 
-    // Inline fluent callback bodies so the selected arm runs Rust assertions.
-    // Parameter values are expectation subjects, not application objects.
-    private function fluentCallback(E $fn, array $subjects): void
+    private array $fluentSubjects = [];
+
+    // A closure captures its values when the argument is evaluated, before
+    // the selector runs and before the first iteration of a sequence.
+    private function fluentScope(E $fn): array
     {
         must(($fn instanceof E\Closure || $fn instanceof E\ArrowFunction) &&
-            !$fn->byRef && !$fn->attrGroups && count($fn->params)<=count($subjects),$fn,'expected inline expectation callback');
-        $saved = [$this->variables,$this->references];
-        $locals = $fn instanceof E\ArrowFunction ? $this->variables : [];
+            !$fn->byRef && !$fn->attrGroups,$fn,'expected inline expectation callback');
+        $arrow = $fn instanceof E\ArrowFunction;
+        $locals = $arrow ? $this->variables : [];
+        $bindings = $arrow ? $this->fluentSubjects : [];
+        $shared = [];
         foreach ($fn->uses ?? [] as $use) {
             $name = $use->var->name;
-            must(!$use->byRef && isset($this->variables[$name]),$use,'expected capture by value');
+            if (isset($this->fluentSubjects[$name])) {
+                must(!$use->byRef,$use,'shared expectation object');
+                $bindings[$name] = $this->fluentSubjects[$name];
+                continue;
+            }
+            must(isset($this->variables[$name]),$use,'unavailable capture');
             $locals[$name] = $this->variables[$name];
+            if ($use->byRef) {
+                must(($this->references[$name] ?? null)===$locals[$name],$use,'unbound shared capture');
+                $shared[$name] = $locals[$name];
+            }
         }
-        $bindings = [];
+        foreach ($locals as $name=>$local) {
+            if (!isset($shared[$name]) && ($this->references[$name] ?? null)===$local) {
+                $locals[$name] = $this->localValue($name);
+            }
+        }
+        return [$locals,$shared,$bindings];
+    }
+
+    private function fluentCallback(E $fn, array $subjects, array $scope, ?string $label): void
+    {
+        must(count($fn->params)<=count($subjects),$fn,'too many expectation parameters');
+        $saved = [$this->variables,$this->references,$this->fluentSubjects];
+        [$locals,$shared,$bindings] = $scope;
         foreach ($fn->params as $i=>$param) {
             must(!$param->byRef && !$param->variadic && !$param->default && !$param->attrGroups &&
                 (!$param->type || ($param->type instanceof Identifier && in_array((string)$param->type,['mixed','object'],true)) ||
                  ($param->type instanceof Name && $this->name($param->type,true)==='\\Pest\\Expectation')),
                 $param,'expected expectation parameter');
             $name = $param->var->name;
-            unset($locals[$name]);
+            unset($locals[$name],$shared[$name]);
             $bindings[$name] = $subjects[$i];
         }
         $body = $fn instanceof E\ArrowFunction ? [new T\Expression($fn->expr)] : $this->functionBody($fn->stmts);
@@ -1077,9 +1102,9 @@ final class UnitCompiler
         $rewrite = new class($bindings) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private array $bindings) {}
             public function enterNode(PhpParser\Node $node) {
-                if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\Return_) {
-                    throw new DomainException('nested closure or early return in expectation callback');
-                }
+                // The next inline callback gets a separate pass with its own bindings.
+                if ($node instanceof PhpParser\Node\FunctionLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                if ($node instanceof T\Return_) throw new DomainException('early return in expectation callback');
                 if (($node instanceof E\PropertyFetch || $node instanceof E\MethodCall) &&
                     $node->var instanceof E\Variable && is_string($node->var->name) &&
                     isset($this->bindings[$node->var->name])) {
@@ -1092,26 +1117,47 @@ final class UnitCompiler
             }
         };
         $body = (new PhpParser\NodeTraverser($rewrite))->traverse($body);
+        $guards = [];
+        if ($label!==null) {
+            foreach ($body as $stmt) {
+                if (!$stmt instanceof T\Expression) throw new DomainException('unsupported negated callback statement');
+                $node = $stmt->expr;
+                if ($node instanceof E\Assign || $node instanceof E\PostInc || $node instanceof E\PreInc) continue;
+                while ($node instanceof E\MethodCall || $node instanceof E\PropertyFetch) {
+                    if ($node instanceof E\MethodCall && (string)$node->name!=='and') {
+                        $guards[spl_object_id($node)] = $label;
+                    }
+                    $node = $node->var;
+                }
+                must(called($node,['expect']),$fn,'expected direct predicate in negated callback');
+            }
+            $this->oppositeChecks += $guards;
+        }
         $this->variables = $locals;
-        $this->references = array_intersect_key($this->references,$locals);
+        $this->fluentSubjects = $bindings;
         $checks = $this->checks;
         try {
+            $this->prepareReferences($body,$shared);
             foreach ($body as $stmt) $this->statement($stmt);
             must($this->checks>$checks,$fn,'callback without expectations');
+            must(!array_intersect_key($guards,$this->oppositeChecks),$fn,'unsupported negated callback predicate');
         } finally {
-            [$this->variables,$this->references] = $saved;
+            $this->oppositeChecks = array_diff_key($this->oppositeChecks,$guards);
+            [$this->variables,$this->references,$this->fluentSubjects] = $saved;
         }
     }
 
-    private function fluentOperator(E\MethodCall $call, string $actual, string $method): void
+    private function fluentOperator(E\MethodCall $call, string $actual, string $method, ?string $label): void
     {
         $id = count($this->lines);
         if ($method==='when' || $method==='unless') {
             [$condition,$callback] = argsOf($call,2);
+            $conditionValue = $this->value($condition);
+            $scope = $this->fluentScope($callback);
             $test = $this->invoke('(static fn(callable|bool $c) => (bool)(is_callable($c) ? $c() : $c))($args[0])',
-                [$this->value($condition)]);
+                [$conditionValue]);
             $this->lines[] = 'if '.$test.' == Bool('.($method==='when'?'true':'false').') {';
-            $this->fluentCallback($callback,[$actual]);
+            $this->fluentCallback($callback,[$actual],$scope,$label);
             $this->lines[] = '}';
             return;
         }
@@ -1132,14 +1178,17 @@ final class UnitCompiler
             }
         }
         // PHP evaluates all keys and literal expectations once before dispatch.
-        $values = [];
+        $values = $scopes = [];
         foreach ($arms as $index=>$arm) {
             if (!$sequence) {
                 $key = $map->items[$index]->key;
                 $indices[] = ($key ? '$args['.count($keys).']=>' : '').$index;
                 if ($key) $keys[] = $this->value($key);
             }
-            if ($arm instanceof E\Closure || $arm instanceof E\ArrowFunction) continue;
+            if ($arm instanceof E\Closure || $arm instanceof E\ArrowFunction) {
+                $scopes[$index] = $this->fluentScope($arm);
+                continue;
+            }
             $value = $this->value($arm);
             $values[$index] = "_expected_{$id}_$index";
             $this->lines[] = "let ".$values[$index]." = $value;";
@@ -1170,11 +1219,12 @@ final class UnitCompiler
                 $this->lines[] = 'if '.$dynamic.' == Bool(true) { return Err("expected inline callback".into()); }';
                 $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\IsEqual($args[1]))->evaluate($args[0],"",true)',
                     [$target.'.clone()',$expected.'.clone()']);
-                $this->lines[] = 'assert_eq!('.$same.', Bool(true), "'.$method.' arm '.$index.'");';
                 $this->recordCheck();
+                $this->lines[] = $label!==null ? "if $same == Bool(false) { break '$label true; }"
+                    : 'assert_eq!('.$same.', Bool(true), "'.$method.' arm '.$index.'");';
                 if (!$sequence) $this->lines[] = 'break;';
             } else {
-                $this->fluentCallback($arm,$sequence ? [$target,"_key_$id"] : [$actual]);
+                $this->fluentCallback($arm,$sequence ? [$target,"_key_$id"] : [$actual],$scopes[$index],$label);
             }
             if ($sequence) {
                 $next = ($index+1)%count($arms);
@@ -1184,6 +1234,10 @@ final class UnitCompiler
             $this->lines[] = '},';
         }
         $this->lines[] = '_ => unreachable!(), } }';
+        if (!$sequence && $label!==null) {
+            $this->lines[] = "if !_found_$id { break '$label true; }";
+            return;
+        }
         $this->lines[] = $sequence ? "assert!(_length_$id >= ".count($arms).', "sequence has too few items");'
             : "assert!(_found_$id, \"unhandled match value\");";
     }
@@ -1550,8 +1604,18 @@ final class UnitCompiler
                 continue;
             }
             if (in_array($method,['sequence','match','when','unless'],true)) {
-                must(!$negated,$call,'negated control operator');
-                $this->fluentOperator($call,$actual,$method);
+                $id = spl_object_id($call);
+                $outer = $this->oppositeChecks[$id] ?? null;
+                unset($this->oppositeChecks[$id]);
+                $label = $negated ? 'control_'.count($this->lines) : $outer;
+                if ($negated) $this->lines[] = "let _$label = '$label: {";
+                $this->fluentOperator($call,$actual,$method,$label);
+                if ($negated) {
+                    $this->lines[] = 'false };';
+                    $this->lines[] = $outer!==null ? "if !_$label { break '$outer true; }"
+                        : 'assert!(_'.$label.', "unexpected match for '.$method.'");';
+                }
+                $negated = false;
                 continue;
             }
             if ($method==='json') {

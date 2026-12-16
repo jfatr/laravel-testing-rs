@@ -20,6 +20,61 @@ function checkInvalidDocument(string $payload): void {
 test('helper validates a caught error before returning',function(){
     checkInvalidDocument('{');
 });
+test('nested sequence and conditional scopes',function(){
+    expect([[1,2],[3,4]])->sequence(fn($row) => $row->when(true,
+        fn($selected) => $selected->sequence(fn($cell) => $cell->toBeInt())));
+});
+test('inner bindings hide outer names',function(){
+    expect([2,4])->when(true,fn($item) => $item->sequence(
+        fn($item) => $item->toBe(2),fn($item) => $item->toBe(4)));
+});
+test('inner closure captures outer expectation',function(){
+    expect(7)->when(true,fn($outer) => $outer->unless(false,
+        function($inner) use ($outer) { $inner->toBe($outer->value); }));
+});
+test('shared values survive a sequence',function(){
+    $total = 0;
+    expect([1,2,3])->sequence(function($item) use (&$total){
+        $total += $item->value;
+        $item->toBeInt();
+    });
+    expect($total)->toBe(6);
+});
+test('shared values and snapshots differ',function(){
+    $count = 0;
+    expect([1,0,2,0])->sequence(
+        function($entry) use (&$count) { ++$count; $entry->toBe($count); },
+        fn($entry) => $entry->toBe($count)
+    );
+    expect($count)->toBe(2);
+});
+test('nested shared capture and skipped branch',function(){
+    $seen = 0;
+    expect(4)->when(true,function($outer) use (&$seen){
+        $outer->match(1,[1=>function($inner) use (&$seen){
+            $seen = $inner->value;
+            $inner->toBe(4);
+        }]);
+    })->unless(true,function($x) use (&$seen){ ++$seen; $x->toBe(0); });
+    expect($seen)->toBe(4);
+});
+test('negated sequence short circuits',function(){
+    $seen = 0;
+    expect([1,2,3])->not->sequence(function($entry) use (&$seen){
+        ++$seen;
+        $entry->toBe(1);
+    })->toHaveCount(3);
+    expect($seen)->toBe(2);
+    expect([1,3])->not->sequence(1,2);
+});
+test('negated conditionals handle only failed assertions',function(){
+    expect(5)->not->when(true,fn($v) => $v->toBeInt()->toBe(6))
+        ->not->unless(false,fn($v) => $v->not->toBe(5))->toBe(5);
+});
+test('negated match arms',function(){
+    expect('x')->not->match(1,[1=>'y'])->not->match(2,[2=>fn($v) => $v->toBeInt()]);
+    expect(1)->not->match(8,[3=>1])->toBe(1);
+});
 test('sequence repeats mixed callbacks and values',function(){
     $threshold = 1;
     expect([1,'2',3,2])->sequence(fn($n) => $n->toBeGreaterThanOrEqual($threshold),2)->toHaveCount(4);
@@ -317,15 +372,22 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==53 || $original!==$actual) {
+if (count($actual)!==62 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 53 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 62 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
+test('wrong nested callback',function(){ expect([1])->when(true,fn($v) => $v->sequence(fn($x) => $x->toBe(3))); });
+test('successful sequence cannot be negated',function(){ expect([1,2])->not->sequence(1,2); });
+test('short sequence is an error under negation',function(){ expect([1])->not->sequence(1,2); });
+test('skipped conditional cannot be negated',function(){ expect(2)->toBeInt()->not->when(false,fn($v) => $v->toBe(1)); });
+test('successful unless cannot be negated',function(){ expect(2)->not->unless(false,fn($v) => $v->toBe(2)); });
+test('matched callback cannot be negated',function(){ expect(1)->not->match(2,[2=>fn($v) => $v->toBe(1)]); });
+test('nested exception must propagate',function(){ expect(1)->not->when(true,fn($v) => $v->toBe(json_decode('{',true,512,JSON_THROW_ON_ERROR))); });
 test('short sequence',function(){ expect([1])->sequence(1,2); });
 test('sequence cycle mismatch',function(){ expect([1,2,3])->sequence(1,2); });
 test('sequence wrong key',function(){ expect([1])->sequence(fn($v,$key) => $key->toBe(1)); });
@@ -376,7 +438,7 @@ php migration/unit.php "$dest/Negative.php" "$dest/negative" || { cat "$dest/neg
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 trap 'cat "$dest/errors" >&2' ERR
-grep -q '0 passed; 32 failed' "$dest/errors"
+grep -q '0 passed; 39 failed' "$dest/errors"
 for detail in 'wrong runtime type' 'Expected a known class or interface' 'expected iterable for toBeIn' 'missing member' 'Expected a local path string' 'file is not directory'; do
     grep -q "$detail" "$dest/errors"
 done
