@@ -208,6 +208,12 @@ final class FixtureBuffer
     }
 }
 
+function enumCaseNamed(string $class,string $name): \UnitEnum
+{
+    foreach ($class::cases() as $case) if ($case->name===$name) return $case;
+    throw new \Error('Unknown enum case '.$class.'::'.$name);
+}
+
 function requireMessage(string $message): string
 {
     return $message;
@@ -997,6 +1003,26 @@ final class FixtureEnvironment
     private static array $original = [];
     private static array $executables = [];
     private static int $handlers = 0;
+    private static ?string $timezone = null;
+    private static ?string $numericLocale = null;
+
+    public static function timezone(string $zone): bool
+    {
+        if (!defined('UNIT_PRIVATE_TEMP')) throw new \LogicException('Expected an isolated timezone');
+        self::$timezone ??= date_default_timezone_get();
+        return date_default_timezone_set($zone);
+    }
+
+    public static function numericLocale(string ...$names): string|false
+    {
+        if (!defined('UNIT_PRIVATE_TEMP')) throw new \LogicException('Expected an isolated locale');
+        if (self::$numericLocale===null) {
+            $saved = setlocale(LC_NUMERIC,'0');
+            if ($saved===false) throw new \LogicException('Missing numeric locale');
+            self::$numericLocale = $saved;
+        }
+        return setlocale(LC_NUMERIC,...$names);
+    }
 
     public static function trap(\Closure $handler): void
     {
@@ -1096,6 +1122,9 @@ final class FixtureEnvironment
             self::$application['env'] = 'testing';
             self::$application = null;
         }
+        if (self::$timezone!==null) date_default_timezone_set(self::$timezone);
+        if (self::$numericLocale!==null) setlocale(LC_NUMERIC,self::$numericLocale);
+        self::$timezone = self::$numericLocale = null;
         while (self::$handlers) self::restoreHandler();
         foreach (self::$original as $name=>$values) $GLOBALS[$name] = $values;
         self::$snapshots = null;

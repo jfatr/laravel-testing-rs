@@ -517,6 +517,19 @@ final class UnitCompiler
                 return $this->invoke('TemporaryFiles::pdf("'.$x->name.'",...$args)',$inputs);
             }
         }
+        if (called($x,['date_default_timezone_set'])) {
+            [$zone] = argsOf($x,1);
+            $this->privateTemp = true;
+            return $this->invoke('FixtureEnvironment::timezone($args[0])',[$this->value($zone)]);
+        }
+        if (called($x,['setlocale'])) {
+            $args = argsOf($x,count($x->args));
+            $category = array_shift($args);
+            must($category instanceof E\ConstFetch && (string)$category->name==='LC_NUMERIC' && $args,
+                $x,'numeric locale required');
+            $this->privateTemp = true;
+            return $this->invoke('FixtureEnvironment::numericLocale(...$args)',array_map($this->value(...),$args));
+        }
         if (called($x,['set_error_handler'])) {
             [$handler,$level] = argsOf($x,2);
             must($handler instanceof E\Closure && $level instanceof E\ConstFetch && (string)$level->name==='E_DEPRECATED',
@@ -978,6 +991,11 @@ final class UnitCompiler
                 $hash = $this->sourceHashes[$class] = $this->fakeActions[$member][$class];
                 $target = $this->invoke('verifiedFake($args[0],'.var_export($class,true).','.var_export($hash,true).')',[$this->value($x->var)]);
                 return $this->call('$args[0]->'.$member,$x,[$target]);
+            }
+            if ($member==='shouldReport' && $x instanceof E\MethodCall) {
+                [$error] = argsOf($x,1);
+                return $this->invoke('(static fn(\\Illuminate\\Contracts\\Debug\\ExceptionHandler $handler, \\Throwable $error) => $handler->shouldReport($error))(...$args)',
+                    [$this->value($x->var),$this->value($error)]);
             }
             if ($member==='expectations' && $x instanceof E\MethodCall && !$x->args) {
                 return $this->invoke('(static fn(\\Illuminate\\Database\\Eloquent\\Model $model): \\Illuminate\\Database\\Eloquent\\Relations\\Relation => $model->expectations())($args[0])',
@@ -1444,6 +1462,20 @@ final class UnitCompiler
                 $entries[] = '('.$key.', '.$this->value($item->value).')';
             }
             return 'Array(vec!['.implode(', ',$entries).'])';
+        }
+        if (called($x,['constant']) && count($x->args)===1 &&
+            ($argument=$x->args[0]->value ?? null) instanceof E\BinaryOp\Concat &&
+            $argument->left instanceof E\BinaryOp\Concat && $argument->left->right instanceof S\String_ &&
+            $argument->left->right->value==='::' && $argument->left->left instanceof E\ClassConstFetch &&
+            $argument->left->left->name instanceof Identifier && (string)$argument->left->left->name==='class') {
+            argsOf($x,1);
+            $x = new E\ClassConstFetch($argument->left->left->class,$argument->right,$x->getAttributes());
+        }
+        if ($x instanceof E\ClassConstFetch && $x->class instanceof Name && $x->name instanceof E &&
+            isset($this->enumSources[ltrim($this->name($x->class,true),'\\')])) {
+            $class = ltrim($this->name($x->class,true),'\\');
+            $this->sourceHashes[$class] = $this->enumSources[$class][0];
+            return $this->invoke('enumCaseNamed(\\'.$class.'::class,$args[0])',[$this->value($x->name)]);
         }
         if ($x instanceof E\ClassConstFetch && $x->class instanceof E && $x->name instanceof Identifier &&
             (string)$x->name==='class') {
@@ -2077,6 +2109,12 @@ final class UnitCompiler
             $this->assignLocal($status->name,$this->invoke($probe,[]));
             return;
         }
+        if (called($x,['sleep'])) {
+            [$seconds] = argsOf($x,1);
+            must($seconds instanceof S\Int_ && $seconds->value>=0 && $seconds->value<=2,$x,'bounded delay required');
+            $this->lines[] = 'std::thread::sleep(std::time::Duration::from_secs('.$seconds->value.'));';
+            return;
+        }
         if (called($x,['usleep'])) {
             [$micros] = argsOf($x,1);
             must($micros instanceof S\Int_ && $micros->value>=0 && $micros->value<=2_000_000,$x,'bounded delay required');
@@ -2355,7 +2393,12 @@ final class UnitCompiler
         foreach ($chain as $index=>$call) {
             if ($index<=$consumed) continue;
             $method = (string)$call->name;
-            if ($call instanceof E\MethodCall && $method==='each' && !$negated && $actual!==null) {
+            if ($call instanceof E\MethodCall && $method==='each' && !$negated && $actual!=='exception') {
+                if ($actual===null) {
+                    $expr = $this->value($subject);
+                    $actual = $root = 'actual_'.$this->subjects++;
+                    $this->lines[] = "let $actual = $expr;";
+                }
                 [$fn] = argsOf($call,1);
                 must($fn instanceof E\ArrowFunction && count($fn->params)===1 && !$fn->byRef &&
                     !$fn->params[0]->byRef && !$fn->params[0]->variadic,$call,'each callback');
@@ -2725,6 +2768,24 @@ final class UnitCompiler
                 $negated = false;
                 continue;
             }
+            if ($method==='toMatchArray' && $negated) {
+                [$matches] = argsOf($call,1);
+                must($matches instanceof E\Array_ && $matches->items,$call,'literal subset required');
+                $expected = $this->value($matches);
+                $array = $this->invoke('(is_object($args[0]) && method_exists($args[0],"toArray") ? $args[0]->toArray() : (array)$args[0])',
+                    [$actual.'.clone()']);
+                $this->lines[] = 'let Array(_expected) = '.$expected.' else { return Err("expected subset".into()) };';
+                $this->lines[] = 'let Array(_actual) = '.$array.' else { return Err("expected array".into()) };';
+                $this->lines[] = 'let mut _matches = true; for (_key,_item) in _expected {';
+                $this->lines[] = 'let Some((_,_got)) = _actual.iter().find(|(k,_)| *k == _key) else { _matches = false; break; };';
+                $same = $this->invoke('(new \\PHPUnit\\Framework\\Constraint\\IsEqual($args[1]))->evaluate($args[0],"",true)',
+                    ['_got.clone()','_item']);
+                $this->lines[] = 'if '.$same.' != Bool(true) { _matches = false; break; } }';
+                $this->lines[] = 'assert!(!_matches, "unexpected array subset");';
+                $this->recordCheck();
+                $negated = false;
+                continue;
+            }
             if ($method === 'toMatchArray' && !$negated) {
                 [$matches] = argsOf($call,1);
                 if ($matches instanceof E\Variable || $matches instanceof E\FuncCall ||
@@ -2853,9 +2914,15 @@ final class UnitCompiler
         must(in_array(count($call->args),[1,2],true),$call,'unsupported exception signature');
         $args = argsOf($call,count($call->args));
         $type = $args[0];
-        must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
-            $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
-        $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
+        if ($inline && $type instanceof E\Variable && is_string($type->name) &&
+            str_starts_with($this->variables[$type->name] ?? '','_dataset_')) {
+            $class = $this->invoke('(is_string($args[0]) && is_a($args[0],\\Throwable::class,true) ? $args[0] : throw new \\Error("Expected exception class"))',
+                [$this->value($type)]);
+        } else {
+            must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
+                $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
+            $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
+        }
         if ($inline && isset($args[1]) && ($args[1] instanceof E\Variable || $args[1] instanceof E\ClassConstFetch ||
             $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
             ($args[1] instanceof E\MethodCall &&
@@ -3224,7 +3291,10 @@ final class UnitCompiler
                 $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
                 continue;
             }
-            if (!$this->literalValue($value)) {
+            // PHP widens an integer to float even in a strict call.
+            $number = $value instanceof E\UnaryMinus ? $value->expr : $value;
+            if (!$this->literalValue($value) || ($type instanceof Identifier &&
+                (string)$type==='float' && $number instanceof S\Int_)) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'dataset parameter');
                 $resolved = $this->checkedType($type,$this->value($value));
                 $this->variables[$param->var->name] = '_dataset_'.$j;

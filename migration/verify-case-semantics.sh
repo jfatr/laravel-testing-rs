@@ -43,7 +43,14 @@ test('verify a mock without expect',function() {
     $mock->shouldReceive('touch')->once();
     $mock->touch();
 });
+test('typed data',function(float $n,string $class){
+    expect($n)->toBe(-5.0);
+    expect(fn()=>throw new InvalidArgumentException('input'))->toThrow($class,'input');
+})->with(['value'=>[-5,InvalidArgumentException::class]]);
 test('dynamic subset and numeric path',function() {
+    expect([1,1])->each(fn($item)=>$item->toBe(1));
+    expect(['n'=>3])->not->toMatchArray(['n'=>3,'other'=>1]);
+    expect(['n'=>3])->not->toMatchArray(['n'=>4]);
     $subset = ['n'=>3];
     expect(['n'=>3,'x'=>4])->toMatchArray($subset);
     expect(['n'=>3,'x'=>4])->toMatchArray(array_merge([],$subset));
@@ -58,7 +65,7 @@ build() {
 cp "$dest/ExampleTest.php" "$dest/good.php"
 build good
 "$dest/good/run" 2>&1 | tee "$dest/result"
-grep -q '8 passed; 0 failed' "$dest/result"
+grep -q '9 passed; 0 failed' "$dest/result"
 grep -q "1 ignored" "$dest/result"
 grep -q "skipped: known reason" "$dest/result"
 sed -e 's/\$mock->touch();/\$unused = 1;/' -e 's/throw new InvalidArgumentException(\x27expected\x27);/\$unused = 2;/' "$dest/good.php" > "$dest/bad.php"

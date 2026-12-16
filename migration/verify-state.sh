@@ -223,6 +223,14 @@ afterEach(function(){
 });
 test('isolated reports',function(){
     expect(env('TEST_TOKEN','0'))->toBe('17');
+    sleep(0);
+    $zone = date_default_timezone_get();
+    date_default_timezone_set('Pacific/Auckland');
+    expect(date_default_timezone_get())->toBe('Pacific/Auckland');
+    date_default_timezone_set($zone);
+    $locale = setlocale(LC_NUMERIC,'0');
+    expect(setlocale(LC_NUMERIC,'C'))->toBe('C');
+    setlocale(LC_NUMERIC,$locale);
     $label = app()['env'];
     app()['env'] = 'staging';
     expect(app()['env'])->toBe('staging');

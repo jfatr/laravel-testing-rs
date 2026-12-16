@@ -64,6 +64,7 @@ test('enum',function(Kind $kind) {
     expect(['office','remote'])->toContain($kind->value);
 })->with(Kind::cases());
 test('indexed backed enum',function(Kind $kind) {
+    expect(constant(Kind::class.'::'.$kind->name))->toBe($kind);
     expect(['office','remote'])->toContain($kind->value);
 })->with(fn()=>collect(Kind::cases())->mapWithKeys(fn(Kind $kind):array=>[$kind->value=>[$kind]])->all());
 test('indexed range',function(array $map) {
