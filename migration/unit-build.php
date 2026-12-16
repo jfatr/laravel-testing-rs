@@ -20,17 +20,40 @@ function digest(string $file): string
 function buildKey(array $inputs): string
 {
     $files = array_merge(glob(__DIR__.'/*.php'),array_filter(glob(__DIR__.'/unit/*'),'is_file'),[__DIR__.'/known.txt']);
+    // Embedded assets are extracted to a fresh directory on each invocation.
+    // Key them by relative name and content, keeping project paths absolute.
+    $assets = [];
+    foreach ($files as $file) $assets[substr($file,strlen(__DIR__)+1)] = digest($file);
+    $files = [];
+    if ($autoload = getenv('LARAVEL_TEST_PARSER_AUTOLOAD')) {
+        $files[] = $autoload;
+        $installed = dirname($autoload).'/composer/installed.json';
+        if (is_file($installed)) $files[] = $installed;
+    }
     foreach (['composer.lock','vendor/composer/installed.json'] as $name) {
         $path = __DIR__.'/../tenancy/'.$name;
         if (is_file($path)) $files[] = $path;
     }
-    foreach ($inputs as $arg) $files[] = str_starts_with($arg,'--helper=') ? substr($arg,9) : $arg;
+    foreach ($inputs as $arg) {
+        if ($arg==='--preserve-inactive') continue;
+        if (str_starts_with($arg,'--sources=')) {
+            $root = substr($arg,10);
+            if (is_dir($root)) {
+                $sources = [];
+                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root)) as $path) {
+                    if ($path->isFile() && !$path->isLink() && $path->getExtension()==='php') $sources[] = $path->getRealPath();
+                }
+                sort($sources,SORT_STRING);
+                array_push($files,...$sources);
+            } else $files[] = $root;
+        } else $files[] = str_starts_with($arg,'--helper=') ? substr($arg,9) : $arg;
+    }
     $version = proc_open(['rustc','-vV'],[STDIN,['pipe','w'],STDERR],$pipes);
     if (!$version) throw new RuntimeException('Cannot start rustc');
     $rust = stream_get_contents($pipes[1]);
     fclose($pipes[1]);
     if (proc_close($version)) throw new RuntimeException('Cannot identify rustc');
-    return hash('sha256',serialize([PHP_VERSION,$rust,getcwd(),$inputs,array_map('realpath',$files),array_map('digest',$files)]));
+    return hash('sha256',serialize([PHP_VERSION,$rust,getcwd(),$assets,$inputs,array_map('realpath',$files),array_map('digest',$files)]));
 }
 
 function outputs(string $dir): array

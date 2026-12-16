@@ -8,6 +8,8 @@ struct Row {
     sent: HashMap<String, usize>,
     queued: HashMap<String, usize>,
     #[serde(default)]
+    bus: HashMap<String, usize>,
+    #[serde(default)]
     dispatched: Option<HashMap<String, usize>>,
     #[serde(default)]
     sent_to: Option<HashMap<String, HashMap<String, usize>>>,
@@ -23,6 +25,7 @@ pub struct Recorder {
     rows: usize,
     event_rows: usize,
     address_rows: [usize; 2],
+    bus_support: HashMap<String, usize>,
     event_support: HashMap<String, usize>,
 }
 
@@ -41,6 +44,7 @@ impl Recorder {
             rows: 0,
             event_rows: 0,
             address_rows: [0; 2],
+            bus_support: HashMap::new(),
             event_support: HashMap::new(),
         }
     }
@@ -111,6 +115,10 @@ impl Recorder {
                         }
                     }
                 }
+                for (name, n) in row.bus {
+                    *self.bus_support.entry(name.clone()).or_default() += 1;
+                    *self.totals.bus.entry(name).or_default() += n;
+                }
                 if let Some(events) = row.dispatched {
                     self.event_rows += 1;
                     let counts = self.totals.dispatched.get_or_insert_with(HashMap::new);
@@ -127,6 +135,14 @@ impl Recorder {
             "sent" => &self.totals.sent,
             "queued" => &self.totals.queued,
             "pushed" => &self.totals.pushed,
+            "bus" => {
+                assert_eq!(
+                    self.bus_support.get(class),
+                    Some(&self.rows),
+                    "bus job not tracked: {class}"
+                );
+                &self.totals.bus
+            }
             "dispatched" => {
                 assert_eq!(self.event_rows, self.rows, "PHP event capture unavailable");
                 assert_eq!(
@@ -166,6 +182,23 @@ mod tests {
             assert!(recorder.buffer.is_empty());
         }
     }
+    #[test]
+    #[should_panic(expected = "bus job not tracked")]
+    fn incomplete_bus_plan_cannot_satisfy_zero_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut reader = Recorder::create(&path);
+        let mut writer = File::options().append(true).open(path).unwrap();
+        for jobs in [r#"{"Issue":0}"#, r#"{"Other":1}"#] {
+            writeln!(
+                writer,
+                r#"{{"status":200,"sent":{{}},"queued":{{}},"pushed":{{}},"bus":{jobs}}}"#
+            )
+            .unwrap();
+        }
+        reader.count("bus", "Issue");
+    }
+
     #[test]
     #[should_panic(expected = "did not record")]
     fn missing_bridge_is_not_zero() {

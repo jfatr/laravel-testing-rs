@@ -1,8 +1,35 @@
 [package]
 name = "laravel-testing-rs"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
-publish = false
+license = "MIT"
+description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
+repository = "https://github.com/jfatr/laravel-testing-rs"
+rust-version = "1.99"
+include = [
+    "/src/**", "/README.md", "/LICENSE", "php/pool-router.php",
+    "migration/unit/**", "migration/browser/**", "!migration/browser/browser-test.php",
+    "migration/audit.php",
+    "migration/batch.php",
+    "migration/browser-cases.php",
+    "migration/browser-setup.php",
+    "migration/cases.php",
+    "migration/compare.php",
+    "migration/expectations.php",
+    "migration/groups.php",
+    "migration/junit.php",
+    "migration/known.txt",
+    "migration/migrate.php",
+    "migration/pages.php",
+    "migration/unit.php",
+    "migration/unit-batch.php",
+    "migration/unit-check.php",
+    "migration/unit-bench.php",
+    "migration/unit-audit.php",
+    "migration/unit-build.php",
+    "migration/octane.php",
+]
+
 
 [lib]
 name = "laravel_testing"
@@ -13,8 +40,8 @@ path = "src/main.rs"
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = { git = "https://github.com/jfatr/laravel-browser-rs.git", rev = "fe2dbb4999a403fe865d9a304bb3d0cde725de71" }
-laravel-testing-macros = { path = "macros" }
+laravel-browser-rs = "0.1.1"
+laravel-testing-macros = { path = "macros", version = "0.1.0" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }

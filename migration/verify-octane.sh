@@ -118,13 +118,31 @@ grep -q '1 passed; 3 failed' "$dest/recovery.log"
 echo "Verified packed suites, same-process reuse and recovery"
 
 # Verify cache hits, input invalidation and normal failure propagation.
+mkdir -p "$dest/sources/nested"
 build_batch() {
-    php migration/unit-build.php "$dest/cache" "$dest/first.php" "$dest/second.php"
+    php migration/unit-build.php "$dest/cache" "--sources=$dest/sources" "$dest/first.php" "$dest/second.php"
 }
 binary=$(build_batch)
 test "$binary" = "$(build_batch)"
+echo '<?php namespace Tests; enum Level { case A; }' > "$dest/sources/nested/Level.php"
+with_source=$(build_batch)
+test "$binary" != "$with_source"
+echo '// edited' >> "$dest/sources/nested/Level.php"
+test "$with_source" != "$(build_batch)"
+rm "$dest/sources/nested/Level.php"
+test "$binary" = "$(build_batch)"
 "${runner[@]}" 2 --reuse "$binary" > "$dest/fast.log"
 grep -q '5 passed; 0 failed' "$dest/fast.log"
+# The supervisor receives no data until the reusable process shuts down.
+# Exceed its normal socket read timeout while the generated suite is alive.
+cat > "$dest/packed/slow" <<'SH'
+#!/usr/bin/env bash
+sleep 2
+exec "$(dirname "$0")/run" "$@"
+SH
+chmod +x "$dest/packed/slow"
+php -d default_socket_timeout=1 migration/octane.php migration/unit/octane-bootstrap.php 1 --reuse "$dest/packed/slow" > "$dest/slow.log"
+grep -q '5 passed; 0 failed' "$dest/slow.log"
 sed 's/toBe(99)/toBe(100)/' "$dest/second.php" > "$dest/changed.php"
 mv "$dest/changed.php" "$dest/second.php"
 changed=$(build_batch)
@@ -136,3 +154,75 @@ echo '// edited' >> "$(dirname "$changed")/bindings.php"
 if build_batch > "$dest/tamper.log" 2>&1; then exit 1; fi
 grep -q 'Incomplete or modified batch' "$dest/tamper.log"
 echo "Verified incremental builds and worker threads"
+
+# A fresh process still runs the named case under Octane with the slot's environment.
+cat > "$dest/named.php" <<'PHP'
+<?php
+[$worker] = require getenv('OCTANE_TEST_BOOT');
+$context = static function ($app,string $case,string $directory) {
+    if (!is_file($directory.'/report.json') || !str_starts_with($case,'case_f') ||
+        !getenv('UNIT_OCTANE_SLOT') || $app!==app()) throw new LogicException('Missing case metadata');
+    $factory = require getenv('UNIT_OCTANE_CONTEXT');
+    return new PestRustUnit\OctaneCase($factory($app),static function () use ($case) {
+        file_put_contents(getenv('UNIT_LARAVEL_ROOT').'/closed',$case."\n",FILE_APPEND|LOCK_EX);
+    });
+};
+return [$worker,$context,static fn(string $case) => str_starts_with($case,'case_f1_')];
+PHP
+export OCTANE_TEST_BOOT="$PWD/migration/unit/octane-bootstrap.php"
+UNIT_PROFILE_CASES=1 UNIT_REPORT_CASES=1 php migration/octane.php "$dest/named.php" 2 "$binary" > "$dest/named.log" 2>&1
+test "$(grep -c '^PASS case_f' "$dest/named.log")" -eq 5
+test "$(grep -c '^PROFILE case_f' "$dest/named.log")" -eq 5
+test "$(sort -u "$dest/closed" | wc -l)" -eq 5
+echo "Verified per-case teardown and fresh Octane process"
+
+# A generated binary can lease one process across cases, never across binaries.
+cat > "$dest/batches.php" <<'PHP'
+<?php
+[$worker,$context] = require getenv('OCTANE_TEST_BOOT');
+if (getenv('LATE_FAILURE')) {
+    $make = $context;
+    $context = static function ($app) use ($make) {
+        register_shutdown_function(static fn()=>exit(11));
+        return $make($app);
+    };
+}
+return [$worker,$context,null,static fn(string $dir) => $dir!==realpath(getenv('ISOLATED_SUITE') ?: __DIR__)];
+PHP
+batches=(php migration/octane.php "$dest/batches.php" 1 --batch-reuse)
+: > "$dest/workers"
+ISOLATED_SUITE="$dest/packed" "${batches[@]}" "$binary" "$dest/packed/run" "$binary" > "$dest/batches.log"
+test "$(grep -c '5 passed; 0 failed' "$dest/batches.log")" -eq 3
+test "$(wc -l < "$dest/workers")" -eq 15
+test "$(sort -u "$dest/workers" | wc -l)" -eq 7
+if ISOLATED_SUITE="$dest/bad" "${batches[@]}" "$dest/bad/run" "$binary" > "$dest/resume.log" 2>&1; then exit 1; fi
+grep -q '5 passed; 0 failed' "$dest/resume.log"
+if LATE_FAILURE=1 "${batches[@]}" "$binary" > "$dest/late.log" 2>&1; then exit 1; fi
+grep -q '5 passed; 0 failed' "$dest/late.log"
+echo "Verified leased batches, isolated fallback and recovery"
+
+# Exercise the single-controller transport with generated, named cases.
+cat > "$dest/sockets.php" <<'PHP'
+<?php
+require 'migration/unit/octane-task.php';
+require 'migration/support/dispatch.php';
+$dir = $argv[1];
+foreach ([0,1] as $i) touch("$dir/$i.lock");
+putenv("UNIT_OCTANE_DIR=$dir");
+putenv('UNIT_OCTANE_WORKERS=2');
+putenv('UNIT_OCTANE_NAMED=1');
+putenv('UNIT_OCTANE_SOCKETS=1');
+function batchProbe(string $dir,string $binary,string $boot,int $id,bool $reuse): bool {
+    return PestRustUnit\runPoolBatch($dir,2,$binary,$id,dirname($binary).'/bindings.php',$dir.'/'.$boot,$reuse);
+}
+if (!batchProbe($dir,$argv[2],'named.php',0,false)) exit(2);
+if (!batchProbe($dir,$argv[2],'batches.php',1,true)) exit(3);
+putenv('LATE_FAILURE=1');
+if (batchProbe($dir,$argv[2],'batches.php',2,true)) exit(4);
+putenv('LATE_FAILURE');
+if (!batchProbe($dir,$argv[2],'batches.php',3,true)) exit(5);
+if (glob("$dir/*.sock")) exit(6);
+PHP
+APP_ENV=testing php "$dest/sockets.php" "$dest" "$binary" > "$dest/sockets.log" 2>&1 || { cat "$dest/sockets.log"; exit 1; }
+test "$(grep -c '5 passed; 0 failed' "$dest/sockets.log")" -eq 4
+echo "Verified socket isolation, fresh exec, shutdown failure and recovery"

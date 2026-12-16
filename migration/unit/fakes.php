@@ -45,6 +45,54 @@ trait UnitFakes
         $class = $this->name($call->class);
         $method = (string)$call->name;
         $prefix = '\\Illuminate\\Support\\Facades\\';
+        // Preserve the framework's own matchers, including request ordering
+        // and disk-specific checks that cannot be reduced to a count.
+        $methods = match ($class) {
+            $prefix.'Bus'=>['assertChained','assertDispatchedSync','assertNotDispatchedSync'],
+            '\\Workflow\\WorkflowStub'=>['assertDispatched','assertNotDispatched','assertDispatchedTimes','assertNothingDispatched'],
+            $prefix.'Log'=>['assertLogged'],
+            '\\Illuminate\\Support\\Facades\\Queue'=>['assertPushedOn'],
+            '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
+            '\\Illuminate\\Support\\Facades\\Storage'=>['assertExists','assertMissing','assertDirectoryEmpty'],
+            '\\Illuminate\\Support\\Sleep'=>['assertSlept','assertNeverSlept','assertSleptTimes','assertSequence'],
+            '\\Laravel\\Ai\\AnonymousAgent'=>['assertPrompted','assertNeverPrompted','assertNotPrompted'],
+            default=>[],
+        };
+        // BusFake reflects the first matcher in a chain to find the job class.
+        if ($class===$prefix.'Bus' && $method==='assertChained' &&
+            ($chain=$call->args[0]->value ?? null) instanceof E\Array_ &&
+            ($item=$chain->items[0] ?? null) && !$item->key && !$item->unpack &&
+            ($item->value instanceof E\ArrowFunction || $item->value instanceof E\Closure)) {
+            $type=$item->value->params[0]->type ?? null;
+            must($type instanceof Name,$item->value,'typed first job in chain');
+            $callback=$this->callback($item->value);
+            $wrapped=$this->invoke('static fn('.$this->name($type).' $job) => $args[0]($job)',[$callback]);
+            $call=clone $call;
+            $call->args[0]=clone $call->args[0];
+            $call->args[0]->value=$chain=clone $chain;
+            $chain->items[0]=clone $item;
+            $chain->items[0]->value=new E\Variable('matcher',['rustReceiver'=>$wrapped]);
+        }
+        if (in_array($class,[$prefix.'Bus',$prefix.'Queue'],true) &&
+            in_array($method,['assertDispatchedTimes','assertPushedTimes','assertDispatched','assertPushed'],true) &&
+            isset($call->args[0]) && (($first = $call->args[0]->value) instanceof E\Closure || $first instanceof E\ArrowFunction)) {
+            $type = $first->params[0]->type ?? null;
+            must($type instanceof Name,$first,'typed job matcher');
+            $callback = $this->callback($first);
+            $wrapped = $this->invoke('static fn('.$this->name($type).' $job) => $args[0]($job)',[$callback]);
+            $tail = clone $call;
+            array_shift($tail->args);
+            // call() only emits arguments present in the AST. Keep the typed matcher first.
+            $tail->args = [new PhpParser\Node\Arg(new E\Variable('matcher',['rustReceiver'=>$wrapped])),...$tail->args];
+            $this->call($class.'::'.$method,$tail);
+            $this->recordCheck();
+            return;
+        }
+        if (in_array($method,$methods,true)) {
+            $this->call($class.'::'.$method,$call);
+            $this->recordCheck();
+            return;
+        }
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
@@ -105,12 +153,23 @@ trait UnitFakes
             if ($method==='assertNothingSent' && !$args) $want = 'Int(0)';
             elseif ($method==='assertSentCount' && count($args)===1) $want = $this->value($args[0]);
             else {
+                // Laravel's single-argument matcher ignores surplus literal arguments.
+                if ($method==='assertSent' && count($args)===2 && $args[1] instanceof PhpParser\Node\Scalar\Int_) {
+                    $this->call($class.'::'.$method,$call);
+                    $this->recordCheck();
+                    return;
+                }
                 must(in_array($method,['assertSent','assertNotSent'],true) && count($args)===1 &&
-                    ($args[0] instanceof E\Closure || $args[0] instanceof E\ArrowFunction),$call,'HTTP fake assertion');
+                    ($args[0] instanceof E\Closure || $args[0] instanceof E\ArrowFunction ||
+                    $args[0] instanceof E\Variable || $args[0] instanceof E\PropertyFetch || ($args[0] instanceof E\FuncCall && $args[0]->isFirstClassCallable())),$call,'HTTP fake assertion');
                 $values[] = $this->value($args[0]);
                 if ($method==='assertNotSent') $want = 'Int(0)';
             }
             $read = 'recorded('.($values?'$args[0]':'').')->count()';
+        } elseif ($facade==='Mail' && $method==='assertNothingOutgoing' && !$args) {
+            $this->invoke($class.'::assertNothingOutgoing()',[]);
+            $this->recordCheck(2);
+            return;
         } elseif (!$args && in_array([$facade,$method],[
             ['Queue','assertNothingPushed'],['Notification','assertNothingSent'],
         ],true)) {
@@ -123,18 +182,21 @@ trait UnitFakes
             };
             $base = 'assert'.$action;
             must(count($args)>=1 && count($args)<=2 && ($args[0] instanceof E\ClassConstFetch ||
-                $args[0] instanceof PhpParser\Node\Scalar\String_),$call,'fake subject');
+                $args[0] instanceof PhpParser\Node\Scalar\String_ ||
+                ($facade==='Event' && $args[0] instanceof E\BinaryOp\Concat && $this->constantValue($args[0]))),$call,'fake subject');
             $values[] = $this->value($args[0]);
             if ($method===$base.'Once' && count($args)===1) $want = 'Int(1)';
             elseif ($method===$base.'Times') $want = isset($args[1]) ? $this->value($args[1]) : 'Int(1)';
-            elseif ($method===$base && ($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_) {
+            elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch ||
+                (($args[1] ?? null) instanceof E\BinaryOp\Plus && $this->constantValue($args[1])))) {
                 $want = $this->value($args[1]);
             } else {
                 must($method===$base || $method==='assertNot'.$action,$call,'fake assertion');
                 if ($method!==$base) $want = 'Int(0)';
                 if (isset($args[1])) {
-                    must($args[1] instanceof E\Closure || $args[1] instanceof E\ArrowFunction,$call,'fake matcher');
-                    $values[] = $this->value($args[1]);
+                    must($args[1] instanceof E\Closure || $args[1] instanceof E\ArrowFunction || $args[1] instanceof E\Variable,$call,'fake matcher');
+                    $matcher=$this->value($args[1]);
+                    $values[]=$args[1] instanceof E\Variable ? $this->invoke('asClosure($args[0])',[$matcher]) : $matcher;
                 }
             }
             $params = count($values)===2 ? '$args[0],$args[1]' : '$args[0]';

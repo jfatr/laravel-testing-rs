@@ -1,0 +1,734 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Stmt as T, Identifier};
+
+trait UnitControl
+{
+    private array $activeArraySlots = [];
+    private array $appendedSlots = [];
+
+    // Build an expression block so PHP calls in unselected arms never run.
+    private function block($expr): string
+    {
+        $offset = count($this->lines);
+        $value = $this->value($expr);
+        $body = array_splice($this->lines,$offset);
+        return "{\n".implode("\n",$body)."\n".$value."\n}";
+    }
+
+    // Split at the first nullsafe receiver. All later calls, including their
+    // arguments and array offsets, belong inside the non-null branch.
+    private function nullableChain($expr): ?string
+    {
+        $path = [];
+        for ($node=$expr; $node instanceof E\MethodCall || $node instanceof E\PropertyFetch ||
+            $node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch ||
+            $node instanceof E\ArrayDimFetch; $node=$node->var) {
+            $path[] = $node;
+            if ($node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch) {
+                $split = count($path)-1;
+            }
+        }
+        if (!isset($split)) return null;
+        $first = $path[$split];
+        $value = $this->value($first->var);
+        $id = count($this->lines);
+        $receiver = new E\Variable('receiver',['rustReceiver'=>"_receiver_$id"]);
+        $tail = $first instanceof E\NullsafeMethodCall
+            ? new E\MethodCall($receiver,$first->name,$first->args,$first->getAttributes())
+            : new E\PropertyFetch($receiver,$first->name,$first->getAttributes());
+        for ($i=$split-1;$i>=0;--$i) {
+            $parent = clone $path[$i];
+            $parent->var = $tail;
+            $tail = $parent;
+        }
+        $this->lines[] = "let _optional_$id = match $value { Null => Null, _receiver_$id => {";
+        $result = $this->value($tail);
+        $this->lines[] = $result.' } };';
+        return "_optional_$id";
+    }
+
+    private function commandCheck($expr, bool $returnCode = false): ?string
+    {
+        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
+        $method = (string)$expr->name;
+        $outputOnly = in_array($method,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true);
+        if (!$outputOnly && !in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
+        $base = $outputOnly ? $expr : $expr->var;
+        $outputs = [];
+        while ($base instanceof E\MethodCall && $base->name instanceof Identifier &&
+            in_array((string)$base->name,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain',
+                'expectsConfirmation','expectsQuestion','expectsChoice','expectsTable','expectsSearch'],true)) {
+            array_unshift($outputs,$base);
+            $base = $base->var;
+        }
+        $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
+            (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
+        // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
+        if (!$direct && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
+        $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
+        foreach ($outputs as $output) {
+            must(!$output->isFirstClassCallable(),$output,'command expectation callable');
+            $pending = $this->call('$args[0]->'.$output->name,$output,[$pending]);
+        }
+        if ($outputOnly) {
+            // Laravel normally runs the command when the pending object is dropped.
+            $exit = $this->invoke('$args[0]->run()',[$pending.'.clone()']);
+            $this->recordCheck(count($outputs));
+            return $returnCode ? $exit : $pending;
+        }
+        $code = 'Int(0)';
+        if (in_array($method,['assertExitCode','assertNotExitCode'],true)) {
+            [$expected] = argsOf($expr,1);
+            must($expected instanceof PhpParser\Node\Scalar\Int_ || $expected instanceof E\ClassConstFetch,$expected,'command exit code');
+            $code = $this->value($expected);
+        } else argsOf($expr,0);
+        $actual = $this->invoke('$args[0]->run()',[$pending.'.clone()']);
+        $assert = in_array($method,['assertFailed','assertNotExitCode'],true) ? 'assert_ne!' : 'assert_eq!';
+        $this->lines[] = $assert.'('.$actual.', '.$code.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
+        $this->recordCheck();
+        return $returnCode ? $actual : $pending;
+    }
+
+    private function selection(E\Match_ $expr): string
+    {
+        $var = '_subject_'.count($this->lines);
+        $subject = $this->value($expr->cond);
+        $this->lines[] = "let $var = $subject;";
+        $arms = [];
+        $fallback = null;
+        foreach ($expr->arms as $arm) {
+            if ($arm->conds === null) {
+                must($fallback === null,$arm,'multiple defaults');
+                $fallback = $arm->body;
+                continue;
+            }
+            $tests = [];
+            foreach ($arm->conds as $cond) $tests[] = $var.' == '.$this->block($cond);
+            $arms[] = 'if '.implode(' || ',$tests).' '.$this->block($arm->body);
+        }
+        must($arms,$expr,'match requires a conditional arm');
+        $arms[] = $fallback ? $this->block($fallback) : '{ return Err("unhandled match expression".into()); }';
+        $name = '_match_'.count($this->lines);
+        $this->lines[] = "let $name = ".implode(' else ',$arms).';';
+        return $name;
+    }
+
+    private function branch(T\If_ $stmt, $owner): void
+    {
+        $saved = $this->variables;
+        $start = count($this->lines);
+        $ends = [];
+        foreach ([$stmt,...$stmt->elseifs,$stmt->else] as $i=>$branch) {
+            $head = $i ? 'else ' : '';
+            if ($branch && !$branch instanceof T\Else_) $head .= 'if ('.$this->block($branch->cond).').truthy() ';
+            $this->lines[] = $head.'{';
+            foreach ($branch->stmts ?? [] as $inner) $this->statement($inner,$owner);
+            $ends[count($this->lines)] = $this->variables;
+            $this->lines[] = '}';
+            $this->variables = $saved;
+        }
+        // Only export locals defined on every path, including an implicit else.
+        $this->variables = array_intersect_key(...array_values($ends));
+        $outputs = [];
+        foreach ($this->variables as $name=>$value) {
+            if (isset($this->references[$name]) && $value === $this->references[$name]) continue;
+            foreach ($ends as $scope) {
+                if (($saved[$name] ?? null) !== $scope[$name]) {
+                    $outputs[$name] = '_join_'.$start.'_'.count($outputs);
+                    break;
+                }
+            }
+        }
+        if (!$outputs) {
+            if (!$stmt->else) array_splice($this->lines,-2);
+            return;
+        }
+        $this->lines[$start] = 'let ('.implode(',',$outputs).',) = '.$this->lines[$start];
+        foreach ($ends as $line=>$scope) {
+            $values = [];
+            foreach ($outputs as $name=>$local) $values[] = $scope[$name].'.clone()';
+            $this->lines[$line] = '('.implode(',',$values).',) }';
+        }
+        $this->lines[count($this->lines)-1] .= ';';
+        $this->variables = $outputs + $this->variables;
+    }
+
+    // Only locals initialized before the loop have a value on the zero-trip path.
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|null $dynamic = null): void
+    {
+        $saved = $this->variables;
+        $slots = [];
+        foreach ($outer as $name=>$input) {
+            if ($name === $counter || (isset($saved[$name]) && !isset($targets[$name]))) continue;
+            $slot = '_state_'.$start.'_'.count($slots);
+            $slots[$name] = $slot;
+            if (!isset($targets[$name])) $this->variables[$name] = $slot;
+        }
+        if ($dynamic) {
+            $condition = $this->value($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
+            $this->lines[] = 'if !('.$condition.').truthy() { break; }';
+        }
+        // A single keyed write can update the loop's private state in place.
+        // PHP still normalizes the key. Never send the growing array back.
+        $write = count($body)===1 && $body[0] instanceof T\Expression ? $body[0]->expr : null;
+        $target = $write instanceof E\Assign ? $write->var : null;
+        $keyed = $target instanceof E\ArrayDimFetch && $target->dim && $target->var instanceof E\Variable
+            && is_string($target->var->name) ? $target->var->name : null;
+        if ($keyed !== null && isset($slots[$keyed]) && !isset($targets[$keyed]) &&
+            !$dynamic && !$counter && !$this->references) {
+            $key = $this->value($target->dim);
+            $value = $this->value($write->expr);
+            must($this->variables[$keyed]===$slots[$keyed],$target,'array reassigned during loop write');
+            $normalized = $this->invoke('array_key_first([$args[0]=>true])',[$key]);
+            $this->lines[] = $slots[$keyed].'.put('.$normalized.', '.$value.')?;';
+        } else {
+            $keyed = null;
+            $outerSlots = $this->activeArraySlots;
+            $outerAppends = $this->appendedSlots;
+            $this->activeArraySlots = array_diff_key($slots,$targets);
+            $this->appendedSlots = [];
+            try {
+                $stop = $this->loopStatements($body,$owner,$dynamic instanceof T\For_);
+                $appended = $this->appendedSlots;
+            } finally {
+                $this->activeArraySlots = $outerSlots;
+                $this->appendedSlots = $outerAppends;
+            }
+        }
+        if ($dynamic instanceof T\For_) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
+        if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
+            throw new DomainException('modified loop counter');
+        }
+        foreach ($slots as $name=>$slot) {
+            if (!isset($this->variables[$name])) throw new DomainException('undefined loop state');
+            $value = $this->variables[$name];
+            $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) ? '' : 'mut ';
+            $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
+            if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
+        }
+        if (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
+        $this->variables = $slots + array_diff_key($saved,$targets);
+    }
+
+    // A continue 2 in a direct inner foreach guard is a break followed
+    // by a continue in the enclosing loop. Use an internal local so both
+    // loops finish their state updates, even when the inner loop is empty.
+    private function nestedGuards(array $body): array
+    {
+        $expanded = [];
+        foreach ($body as $i=>$loop) {
+            $flag = null;
+            if ($loop instanceof T\Foreach_) {
+                foreach ($loop->stmts as $j=>$guard) {
+                    if (!$guard instanceof T\If_ || $guard->elseifs || $guard->else || !$guard->stmts) continue;
+                    $prefix = $guard->stmts;
+                    $jump = array_pop($prefix);
+                    if (!$jump instanceof T\Continue_ || !$jump->num instanceof PhpParser\Node\Scalar\Int_ ||
+                        $jump->num->value!==2) continue;
+                    if (!$flag) {
+                        $loop = clone $loop;
+                        $flag = new E\Variable('@skip_'.count($this->lines).'_'.$i);
+                        $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                    }
+                    $prefix[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    $prefix[] = new T\Break_();
+                    $loop->stmts[$j] = new T\If_($guard->cond,['stmts'=>$prefix]);
+                }
+            }
+            $expanded[] = $loop;
+            if ($flag) $expanded[] = new T\If_($flag,['stmts'=>[new T\Continue_()]]);
+        }
+        return $expanded;
+    }
+
+    // A terminal break still has to publish the iteration's writes.
+    private function loopStatements(array $body, $owner, bool $hasStep): ?string
+    {
+        // Fold a guard around the rest of the iteration. A guarded break
+        // must commit writes to the outer state before exiting the loop.
+        $last = end($body);
+        $terminal = !$hasStep && $last instanceof T\Break_ && !$last->num;
+        if ($terminal) {
+            array_pop($body);
+            must(!(new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\Continue_::class),$last,'continue before terminal break');
+        }
+        $tail = [];
+        $flag = null;
+        foreach (array_reverse($this->nestedGuards($body)) as $inner) {
+            if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
+                $prefix = $inner->stmts;
+                $jump = array_pop($prefix);
+                if ($jump instanceof T\Continue_ && !$jump->num && !$prefix) {
+                    $tail = [new T\If_(new E\BooleanNot($inner->cond),['stmts'=>array_reverse($tail)])];
+                    continue;
+                }
+                $break = !$hasStep && $jump instanceof T\Break_ && !$jump->num;
+                if ($break || ($jump instanceof T\Continue_ && !$jump->num)) {
+                    if ($break) {
+                        $flag ??= '@stop_'.count($this->lines);
+                        $prefix[] = new T\Expression(new E\Assign(new E\Variable($flag),
+                            new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    }
+                    $tail = [new T\If_($inner->cond,['stmts'=>$prefix,
+                        'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $inner;
+        }
+        if ($flag !== null) $this->variables[$flag] = 'Bool(false)';
+        foreach (array_reverse($tail) as $inner) {
+            // Only dispatch calls on existing browser handles. Loop-local
+            // page construction would leak a handle after zero iterations.
+            if ($this->browser && $inner instanceof T\Expression && $inner->expr instanceof E\MethodCall) {
+                $root=$inner->expr;
+                while ($root instanceof E\MethodCall) $root=$root->var;
+                if ($this->browser->browserArgument($root)) {
+                    must(!isset($this->variables[$root->name]),$inner,'shadowed browser handle');
+                    $this->caseStatement($inner);
+                    continue;
+                }
+            }
+            $this->statement($inner,$owner);
+        }
+        if ($terminal) return 'Bool(true)';
+        return $flag === null ? null : $this->localValue($flag);
+    }
+
+    private function updateArray(E\ArrayDimFetch $target, ?E $expr): void
+    {
+        $path = [];
+        for ($root=$target;$root instanceof E\ArrayDimFetch;$root=$root->var) array_unshift($path,$root->dim);
+        $property = $expr && $root instanceof E\PropertyFetch && $root->name instanceof Identifier;
+        must($property || ($root instanceof E\Variable && is_string($root->name)),$root,'local array required');
+        $values = [$property ? $this->value($root->var) : null];
+        $slot = $property ? '$args[0]->'.$root->name : '$items';
+        foreach ($path as $index=>$dim) {
+            // Removing integer keys loses PHP's next append index during transport.
+            $lastUnset = !$expr && $index===count($path)-1;
+            if ($lastUnset && $dim instanceof PhpParser\Node\Scalar) {
+                must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            }
+            if (!$dim) $slot .= '[]';
+            else {
+                $slot .= '[$args['.count($values).']]';
+                $key = $this->value($dim);
+                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar) {
+                    $key = $this->invoke('stringOffset($args[0])',[$key]);
+                }
+                $values[] = $key;
+            }
+        }
+        if ($expr) {
+            $statement = $slot.' = $args['.count($values).'];';
+            $values[] = $this->value($expr);
+        } else $statement = 'unset('.$slot.');';
+        if ($property) {
+            $this->invoke('(static function(array $args) { '.$statement.' })($args)',$values);
+            return;
+        }
+        // A callback in the index or RHS may have already modified the same array.
+        $values[0] = $this->value($root);
+        $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
+        // A loop's state is already a private copy. Avoid serializing the
+        // whole prefix on every append. PHP assigns keys for sparse arrays.
+        $state = $this->activeArraySlots[$root->name] ?? null;
+        if ($expr && $path===[null] && $state !== null && !$this->references &&
+            ($this->variables[$root->name] ?? null)===$state) {
+            $this->appendedSlots[$state] = true;
+            $item = '_append_'.count($this->lines);
+            $this->lines[] = "let $item = ".$values[1].';';
+            $this->lines[] = "if $state.is_list() { $state.push_item($item)?; } else {";
+            $fallback = $this->invoke($binding,[$state.'.clone()',$item]);
+            $this->lines[] = "$state = $fallback; }";
+            return;
+        }
+        $this->assignLocal($root->name,$this->invoke($binding,$values));
+    }
+
+    private function forgetWrites($stmt): void
+    {
+        $finder = new PhpParser\NodeFinder;
+        $nodes = is_array($stmt) ? $stmt : [$stmt];
+        foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp ||
+            $n instanceof E\PreInc || $n instanceof E\PostInc || $n instanceof E\PreDec || $n instanceof E\PostDec || $n instanceof T\Unset_) as $write) {
+            $targets = $write instanceof T\Unset_ ? $write->vars : [$write->var];
+            foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
+                if (is_string($var->name) && !isset($this->references[$var->name])) unset($this->variables[$var->name]);
+            }
+        }
+        foreach ($finder->findInstanceOf($nodes,E\FuncCall::class) as $call) {
+            if (called($call,['parse_str']) && ($call->args[1]->value ?? null) instanceof E\Variable &&
+                is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
+        }
+        foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
+            if ($catch->var && !isset($this->references[$catch->var->name])) unset($this->variables[$catch->var->name]);
+        }
+        foreach ($finder->findInstanceOf($nodes,T\Foreach_::class) as $loop) {
+            $targets = array_filter([$loop->keyVar,$loop->valueVar]);
+            foreach ($finder->findInstanceOf($targets,E\Variable::class) as $target) {
+                if (is_string($target->name)) unset($this->variables[$target->name]);
+            }
+        }
+    }
+
+    private function unpackList(E\List_ $list, string $value): void
+    {
+        $source = '_list_'.count($this->lines);
+        $this->lines[] = "let $source = $value;";
+        foreach ($list->items as $index=>$item) {
+            if (!$item) continue;
+            $var = $item->value;
+            $property = $var instanceof E\PropertyFetch && $var->name instanceof Identifier &&
+                $var->var instanceof E\Variable && $var->var->name==='this';
+            must(!$item->byRef && !$item->unpack && ($property || $var instanceof E\List_ ||
+                ($var instanceof E\Variable && is_string($var->name))),$item,'list target');
+            must(!$item->key || $this->simpleKey($item->key),$item,'list index');
+            $key = $item->key ? $this->key($item->key) : "Int($index)";
+            $local = '_item_'.count($this->lines);
+            $this->lines[] = "let $local = $source.get(&$key)?;";
+            if ($var instanceof E\List_) $this->unpackList($var,$local);
+            elseif ($property) {
+                $object = $this->value($var->var);
+                $this->invoke('($args[0]->'.$var->name.' = $args[1])',[$object,$local]);
+            } else $this->assignLocal($var->name,$local);
+        }
+    }
+
+    private function countedLoop(T\For_ $loop, $owner): void
+    {
+        must(count($loop->init)===1 && count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
+        [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
+        // A computed bound must be read after each step, including after continue.
+        if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
+            ($step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
+                !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
+                !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
+                !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
+            $name = $init->var->name;
+            $target = $step instanceof E\MethodCall ? $step->var :
+                (($step instanceof E\PostInc || $step instanceof E\PreInc ||
+                    $step instanceof E\PostDec || $step instanceof E\PreDec ||
+                    $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
+            must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
+                $loop,'unsupported loop step');
+            $this->statement(new T\Expression($init),$owner);
+            $outer = $this->variables;
+            $this->forgetWrites($loop);
+            $start = count($this->lines);
+            $this->lines[] = 'loop {';
+            $this->loopBody($loop->stmts,$outer,[],$start,$owner,dynamic:$loop);
+            $this->lines[] = '}';
+            return;
+        }
+        must($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
+            $init->expr instanceof PhpParser\Node\Scalar\Int_ &&
+            ($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) &&
+            $cond->left instanceof E\Variable && $cond->left->name===$init->var->name &&
+            ($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable) &&
+            ($step instanceof E\PostInc || $step instanceof E\PreInc) &&
+            $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
+        must(!isset($this->references[$init->var->name]) &&
+            !($cond->right instanceof E\Variable && isset($this->references[$cond->right->name])),$loop,'shared loop counter or limit');
+        $outer = $this->variables;
+        $this->forgetWrites($loop);
+        $id = count($this->lines);
+        $range = $cond instanceof E\BinaryOp\Smaller ? '..' : '..=';
+        if ($cond->right instanceof E\Variable) {
+            $value = $this->value($cond->right);
+            $limit = "_limit_$id";
+            $this->lines[] = 'let Int('.$limit.') = '.$value.' else { return Err("expected integer loop bound".into()); };';
+        } else $limit = $cond->right->value.'i64';
+        $this->lines[] = "for _index_$id in ".$init->expr->value.'i64'.$range.$limit.' {';
+        $this->lines[count($this->lines)-1] .= "\nlet _counter_$id = Int(_index_$id);";
+        $this->variables[$init->var->name] = "_counter_$id";
+        $this->loopBody($loop->stmts,$outer,[$init->var->name=>true],count($this->lines)-1,$owner,$init->var->name);
+        $this->lines[] = '}';
+    }
+
+    private function tryFinally(T\TryCatch $stmt, $owner): void
+    {
+        $id = count($this->lines);
+        $saved = $this->variables;
+        if ($stmt->finally) {
+            $this->lines[] = "let _outcome_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {";
+        }
+        $tryBody = $this->functionBody($stmt->stmts);
+        $return = $owner && !$stmt->finally && $stmt->catches && end($tryBody) instanceof T\Return_
+            ? array_pop($tryBody) : null;
+        if ($stmt->catches) {
+            $type = $return ? 'Value' : '()';
+            $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
+        }
+        foreach ($tryBody as $inner) $this->statement($inner);
+        if ($return) $result = $this->functionResult($owner,$return->expr);
+        $this->variables = $saved;
+        $this->forgetWrites($stmt->stmts);
+        if ($stmt->catches) {
+            $this->lines[] = $return ? "Ok($result) })();" : "Ok(()) })();";
+            if ($return) $this->lines[] = "let _attempt_$id: Result<()> = match _attempt_$id { Ok(v) => return Ok(v), Err(e) => Err(e) };";
+            $this->lines[] = "if let Err(error) = _attempt_$id {";
+            $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
+            $outer = $this->variables;
+            foreach ($stmt->catches as $i=>$catch) {
+                $tests = [];
+                foreach ($catch->types as $type) {
+                    $class = quoteRs(ltrim($this->name($type),'\\'));
+                    $tests[] = 'error.classes.check("toContain",&text('.$class.'))?';
+                }
+                $this->lines[] = ($i?'else ':'').'if '.implode(' || ',$tests).' {';
+                if ($catch->var) {
+                    $local = '_caught_'.count($this->lines);
+                    $this->lines[] = "let $local = error.exception.clone();";
+                    $this->assignLocal($catch->var->name,$local);
+                }
+                $body = $this->functionBody($catch->stmts);
+                // Only return from an enclosing helper or callback. A finally
+                // block introduces another Rust closure and owns its cleanup.
+                $return = $owner && !$stmt->finally && end($body) instanceof T\Return_ ? array_pop($body) : null;
+                foreach ($body as $inner) $this->statement($inner);
+                if ($return) {
+                    $result = $this->functionResult($owner,$return->expr);
+                    $this->lines[] = "return Ok($result);";
+                }
+                $this->lines[] = '}';
+                $this->variables = $outer;
+            }
+            $this->lines[] = 'else { return Err(error); } }';
+            $this->forgetWrites($stmt->catches);
+        }
+        if ($stmt->finally) {
+            $this->lines[] = 'Ok(()) }));';
+            foreach ($stmt->finally->stmts as $inner) $this->statement($inner);
+            $this->lines[] = "match _outcome_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }";
+        }
+    }
+
+    private function eachArray(T\Foreach_ $loop, $owner): void
+    {
+        must(!$loop->byRef,$loop,'reference iteration');
+        if ($this->references) {
+            $targets = array_filter([$loop->keyVar,$loop->valueVar]);
+            foreach ((new PhpParser\NodeFinder)->findInstanceOf($targets,E\Variable::class) as $target) {
+                must(is_string($target->name) && !isset($this->references[$target->name]),$target,'shared foreach target');
+            }
+        }
+        $value = $this->value($loop->expr);
+        $outer = $this->variables;
+        $this->forgetWrites($loop);
+        $id = count($this->lines);
+        $targets = [];
+        foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
+            if (!$target || ($role==='value' && $target instanceof E\List_)) continue;
+            must($target instanceof E\Variable && is_string($target->name),$loop,'loop variable');
+            must(!$this->browser?->browserArgument($target),$loop,'loop shadows browser handle');
+            $targets[$target->name] = true;
+            $this->variables[$target->name] = '_'.$role.'_'.$id;
+        }
+        $start = $this->beginIteration($value,$id,!$this->calls || $loop->expr instanceof E\Array_);
+        if ($loop->valueVar instanceof E\List_) {
+            $before = $this->variables;
+            $this->unpackList($loop->valueVar,"_value_$id");
+            $targets += array_diff_assoc($this->variables,$before);
+        }
+        $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
+        $this->lines[] = '}';
+    }
+
+    private function beginIteration(string $value, int $id, bool $arrayOnly): int
+    {
+        if ($arrayOnly) {
+            $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
+            $start = count($this->lines);
+            $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
+        } else {
+            // Array values stay in Rust. Only PHP iterators need a round trip per entry.
+            $this->lines[] = "let (mut _items_$id, _pull_$id) = match $value {";
+            $this->lines[] = 'Array(items) => (items.into_iter(), None),';
+            $this->lines[] = 'source @ Object(_) => {';
+            $pull = $this->invoke('iteration($args[0])',['source']);
+            $this->lines[] = "(Vec::new().into_iter(), Some($pull)) },";
+            $this->lines[] = '_ => return Err("expected iterable for foreach".into()), };';
+            $start = count($this->lines);
+            $this->lines[] = 'loop {';
+            $this->lines[] = "let (_key_$id, _value_$id) = if let Some(pull) = &_pull_$id {";
+            $pair = $this->invoke('$args[0]()',['pull.clone()']);
+            $this->lines[] = "if $pair == Null { break; }";
+            $this->lines[] = "($pair.get(&Int(0))?, $pair.get(&Int(1))?)";
+            $this->lines[] = "} else if let Some(pair) = _items_$id.next() { pair } else { break };";
+        }
+        return $start;
+    }
+
+    // A successful guard can finish a test early. Keep the remaining
+    // statements in the else arm so cleanup and the check counter still run.
+    private function testStatements(array $body, bool $setup = false): array
+    {
+        $tail = [];
+        foreach (array_reverse($body) as $stmt) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>($setup ? 0 : 1)) {
+                $prefix = $stmt->stmts;
+                $last = array_pop($prefix);
+                if ($last instanceof T\Return_ && !$last->expr) {
+                    $tail = [new T\If_($stmt->cond,['stmts'=>$prefix,
+                        'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $stmt;
+        }
+        return array_reverse($tail);
+    }
+
+    private function functionBody(array $body): array
+    {
+        // The parser can attach trailing comments to an empty statement after a return.
+        return array_values(array_filter($body,static fn($stmt)=>!$stmt instanceof T\Nop));
+    }
+
+    private function functionResult($owner, $expr): string
+    {
+        if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='void') {
+            must(!$expr,$owner,'void function with value');
+            return 'Null';
+        }
+        return $this->checkedType($owner->returnType,$expr ? $this->value($expr) : 'Null');
+    }
+
+    private function returnGuard($owner, T\If_ $stmt): bool
+    {
+        // Return only from the Rust closure dedicated to this helper or callback.
+        $body = $this->functionBody($stmt->stmts);
+        if (!$stmt->else && !$stmt->elseifs && end($body) instanceof T\Return_) {
+            $saved = $this->variables;
+            $this->lines[] = 'if ('.$this->block($stmt->cond).').truthy() {';
+            $return = array_pop($body);
+            foreach ($body as $inner) $this->statement($inner,$owner);
+            $result = $this->functionResult($owner,$return->expr);
+            $this->lines[] = "return Ok($result); }";
+            $this->variables = $saved;
+            return true;
+        }
+        return false;
+    }
+
+    private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false): string
+    {
+        must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
+        $outer = $this->variables;
+        $outerRefs = $this->references;
+        $captures = $shared = [];
+        if ($callback instanceof E\Closure) {
+            foreach ($callback->uses as $use) {
+                $key = $use->var->name;
+                must(isset($outer[$key]),$use,'unavailable capture');
+                if ($use->byRef) {
+                    must(($outerRefs[$key] ?? null)===$outer[$key],$use,'unbound shared capture');
+                    $shared[$key] = $outer[$key];
+                }
+                $captures[$key] = $outer[$key];
+            }
+        } else {
+            $captures = $outer;
+        }
+        $parameters = $arguments = [];
+        $name = '_callback_'.count($this->lines);
+        $this->lines[] = "let $name = {";
+        $inner = [];
+        foreach ($captures as $var=>$id) {
+            $local = '_capture_'.count($this->lines);
+            $value = isset($shared[$var]) ? $id.'.clone()' : $this->localValue($var);
+            $this->lines[] = "let $local = $value;";
+            $inner[$var] = $local;
+            if (isset($shared[$var])) $shared[$var] = $local;
+        }
+        $this->variables = $inner;
+        $this->references = $shared;
+        // A PHP closure owns its static locals. Allocate once per constructed
+        // closure, outside the Rust callback, rather than once per invocation.
+        if ($callback instanceof E\Closure) {
+            $stmts = $this->functionBody($callback->stmts);
+            while (($stmts[0] ?? null) instanceof T\Static_) {
+                foreach (array_shift($stmts)->vars as $decl) {
+                    $key = $decl->var->name;
+                    must(!isset($inner[$key]) && (!$decl->default || $this->literalValue($decl->default)),
+                        $decl,'closure static initializer');
+                    $initial = $decl->default ? $this->value($decl->default) : 'Null';
+                    $slot = '_static_'.count($this->lines);
+                    $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+                    $shared[$key] = $this->variables[$key] = $slot;
+                }
+            }
+        }
+        $this->lines[] = 'let _checks = _checks.clone();';
+        $this->lines[] = 'app.register(move |app, _args| {';
+        $this->lines[] = 'let _ = &app;';
+        foreach ($callback->params as $i=>$param) {
+            must(!$param->byRef && !$param->attrGroups,$param,'callback parameter');
+            $default = '';
+            if ($param->default) {
+                $node = $param->default;
+                if ($node instanceof E\ClassConstFetch && $node->class instanceof PhpParser\Node\Name && $node->name instanceof Identifier) {
+                    $default = ' = '.$this->name($node->class).'::'.$node->name;
+                } elseif ($node instanceof E\PropertyFetch && $node->var instanceof E\ClassConstFetch &&
+                    $this->literalValue($node,true)) {
+                    $default = ' = '.$this->name($node->var->class).'::'.$node->var->name.'->'.$node->name;
+                } else {
+                    must($this->literalValue($node),$node,'dynamic callback default');
+                    $default = ' = '.(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node);
+                }
+            }
+            $arg = '$'.$param->var->name;
+            $prefix = '';
+            if ($param->variadic) {
+                must(!$param->default && $i===count($callback->params)-1,$param,'variadic callback parameter');
+                $prefix = ($param->type ? $this->typeSignature($param->type).' ' : '').'...';
+            }
+            $parameters[] = $prefix.$arg.$default;
+            $arguments[] = $arg;
+            $value = $this->checkedType($param->variadic ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
+            $local = '_arg_'.count($this->lines);
+            $this->lines[] = "let $local = $value;";
+            $this->variables[$param->var->name] = $local;
+        }
+        if ($callback instanceof E\Closure) {
+            $this->prepareReferences($stmts,$shared);
+            $last = end($stmts);
+            $expr = $last instanceof T\Return_ ? array_pop($stmts)->expr : null;
+            foreach ($stmts as $stmt) $this->statement($stmt,$callback);
+        } else {
+            $expr = $callback->expr;
+            if ($ignoreExpectationResult && !$callback->returnType) {
+                $base = $expr;
+                while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
+                if (called($base,['expect'])) {
+                    $this->statement(new T\Expression($expr));
+                    $expr = null;
+                }
+            }
+        }
+        if ($callback->returnType instanceof Identifier && (string)$callback->returnType==='never') {
+            if ($callback instanceof E\Closure) {
+                must($last instanceof T\Expression && $last->expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = 'Null'; // The final throw was emitted by statement().
+            } else {
+                must($expr instanceof E\Throw_,$callback,'never callback must throw');
+                $value = $this->value($expr);
+            }
+        } else $value = $this->functionResult($callback,$expr);
+        $this->lines[] = "Ok($value) }) };";
+        $this->variables = $outer;
+        $this->references = $outerRefs;
+        // A PHP signature preserves named arguments and fills omitted defaults.
+        $target = '$args[0]';
+        if (in_array('$args',$arguments,true)) {
+            $target = '$callback';
+            while (in_array($target,$arguments,true)) $target .= '_';
+        }
+        $wrapper = ($callback->static ? 'static ' : '').'fn('.implode(',',$parameters).') => '.$target.'('.implode(',',$arguments).')';
+        if ($target !== '$args[0]') $wrapper = '(static fn('.$target.') => '.$wrapper.')($args[0])';
+        return $this->invoke($wrapper,[$name]);
+    }
+}

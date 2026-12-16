@@ -11,6 +11,23 @@ use GuzzleHttp\Psr7\Response;
 use Symfony\Component\Mime\Email;
 use Webklex\PHPIMAP\Support\AttachmentCollection;
 use Aws\Result;
+test('reads byte offsets from strings and nested arrays',function () {
+    $values = ['abc', ['xyz']];
+    expect($values[0][0])->toBe('a');
+    expect($values[0][-1])->toBe('c');
+    expect($values[1][0])->toBe('xyz');
+});
+test('keeps strict membership, sparse keys and PHP coercion',function () {
+    $values = [2 => 'two', 0 => 'zero', 1 => 'one'];
+    $i = 0;
+    expect($values[$i])->toBe('zero');
+    expect(in_array('2', [2], true))->toBeFalse();
+    expect(in_array('2', [2], false))->toBeTrue();
+    expect(is_array($values))->toBeTrue();
+    expect('a'.'b')->toBe('ab');
+    expect('a' . 2)->toBe('a2');
+    expect('2' + 1)->toBe(3);
+});
 test('reads value objects without sending a request',function () {
     $response = new Response(202,['X-Count'=>'3']);
     expect($response->getStatusCode())->toBe(202);

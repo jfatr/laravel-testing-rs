@@ -1,0 +1,1190 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+// Optional integration supplied only by the trusted CLI bootstrap. No
+// methods or class names are taken from the browser request.
+interface BrowserFixtureSync
+{
+    public function beforeService(): void;
+    public function afterService(mixed $result): void;
+}
+
+// Handles are local to one process. Retain objects until the case ends.
+final class Registry
+{
+    public static ?BrowserFixtureSync $browserSync = null;
+    public static array $objects = [];
+    public static array $environment = [];
+    public static array $queryCounts = [];
+    public static mixed $context;
+    public static mixed $input = STDIN;
+    public static mixed $output = STDOUT;
+}
+
+// Accept only objects created during the current case. Never resolve a
+// filename, a caller-supplied key or an external OpenSSL configuration.
+final class FixtureCertificates
+{
+    private static ?\WeakMap $owned = null;
+    private static array $exports = [];
+
+    private static function options(array $options): array
+    {
+        if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg']))
+            throw new \Error('Unsupported fixture certificate options');
+        return $options;
+    }
+
+    private static function owned(mixed $value, string $type): object
+    {
+        if (!$value instanceof $type || !isset(self::$owned[$value]))
+            throw new \Error('Expected a certificate fixture from this case');
+        return $value;
+    }
+
+    public static function run(string $operation, array $args): mixed
+    {
+        self::$owned ??= new \WeakMap;
+        $output = null;
+        switch ($operation) {
+            case 'openssl_pkey_new':
+                $value = openssl_pkey_new(self::options($args[0] ?? []));
+                break;
+            case 'openssl_csr_new':
+                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
+                $value = openssl_csr_new($args[0],$key,self::options($args[2] ?? []));
+                break;
+            case 'openssl_csr_sign':
+                $request = self::owned($args[0],\OpenSSLCertificateSigningRequest::class);
+                $issuer = $args[1]===null ? null : self::owned($args[1],\OpenSSLCertificate::class);
+                $key = self::owned($args[2],\OpenSSLAsymmetricKey::class);
+                $value = openssl_csr_sign($request,$issuer,$key,$args[3],self::options($args[4] ?? []),$args[5] ?? 0);
+                break;
+            case 'openssl_pkey_get_private':
+                // Only re-import unencrypted material exported by this case.
+                if (!is_string($args[0]) || !isset(self::$exports[hash('sha256',$args[0])]))
+                    throw new \Error('Expected an exported case fixture');
+                $value = openssl_pkey_get_private($args[0]);
+                break;
+            case 'openssl_pkey_get_details':
+                return openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
+            case 'openssl_pkey_export':
+                $ok = openssl_pkey_export(self::owned($args[0],\OpenSSLAsymmetricKey::class),$output,$args[1] ?? null);
+                if ($ok && !isset($args[1])) self::$exports[hash('sha256',$output)] = true;
+                return [$ok,$output];
+            case 'openssl_x509_export':
+                $ok = openssl_x509_export(self::owned($args[0],\OpenSSLCertificate::class),$output,$args[1] ?? true);
+                return [$ok,$output];
+            case 'openssl_pkcs12_export':
+                $cert = self::owned($args[0],\OpenSSLCertificate::class);
+                $key = self::owned($args[1],\OpenSSLAsymmetricKey::class);
+                $ok = openssl_pkcs12_export($cert,$output,$key,$args[2]);
+                return [$ok,$output];
+            default:
+                throw new \Error('Unknown certificate fixture operation');
+        }
+        if ($value !== false) self::$owned[$value] = true;
+        return $value;
+    }
+
+    public static function clear(): void
+    {
+        self::$owned = null;
+        self::$exports = [];
+    }
+}
+
+// Stream IDs are separate from object handles. Only streams opened
+// for this case may cross the bridge, including after an explicit close.
+final class FixtureStreams
+{
+    private static array $streams = [];
+
+    public static function open(string $path, string $mode)
+    {
+        if (!in_array($path,['php://memory','php://temp'],true)) throw new \Error('Invalid fixture stream');
+        return self::register(fopen($path,$mode));
+    }
+
+    public static function openFile(string $path, string $mode)
+    {
+        TemporaryFiles::check($path);
+        return self::register(fopen($path,$mode));
+    }
+
+    private static function register($stream)
+    {
+        if ($stream !== false) self::$streams[get_resource_id($stream)] = $stream;
+        return $stream;
+    }
+
+    public static function get(int $id)
+    {
+        return self::$streams[$id] ?? throw new \Error('Unknown fixture stream');
+    }
+
+    public static function check($stream)
+    {
+        if (!is_resource($stream) || self::get(get_resource_id($stream)) !== $stream)
+            throw new \Error('Expected an open fixture stream');
+        return $stream;
+    }
+
+    public static function clear(): void
+    {
+        foreach (self::$streams as $stream) if (is_resource($stream)) fclose($stream);
+        self::$streams = [];
+    }
+}
+
+function eachCollection(\Illuminate\Support\Enumerable $items, \Closure $callback): \Illuminate\Support\Enumerable
+{
+    return $items->each($callback);
+}
+
+function filesystemAdapter(\Illuminate\Filesystem\FilesystemAdapter $disk): \Illuminate\Filesystem\FilesystemAdapter
+{
+    return $disk;
+}
+
+function queueJob(object $job): object
+{
+    if (!in_array(\Illuminate\Queue\InteractsWithQueue::class,class_uses_recursive($job),true))
+        throw new \Error('Expected a Laravel queue job');
+    return $job;
+}
+
+// The protocol writes directly to its stream. Never drain an application
+// buffer or allow a GD encoder to write image bytes into the protocol.
+final class FixtureBuffer
+{
+    private static array $levels = [];
+
+    public static function start(): bool
+    {
+        if (!ob_start()) return false;
+        self::$levels[] = ob_get_level();
+        return true;
+    }
+
+    private static function check(): void
+    {
+        if (!self::$levels || end(self::$levels)!==ob_get_level()) throw new \Error('Expected a fixture buffer');
+    }
+
+    public static function output(\Closure $encoder, \GdImage $image): bool
+    {
+        self::check();
+        return $encoder($image);
+    }
+
+    public static function take(): string|false
+    {
+        self::check();
+        array_pop(self::$levels);
+        return ob_get_clean();
+    }
+
+    public static function finish(): void
+    {
+        if (!self::$levels) return;
+        try {
+            while (self::$levels) self::take();
+        } finally {
+            self::$levels = [];
+        }
+        throw new \Error('Unclosed fixture buffer');
+    }
+}
+
+function requireMessage(string $message): string
+{
+    return $message;
+}
+
+function containsValue(mixed $subject, mixed $needle): bool
+{
+    if (is_string($subject)) return str_contains($subject,(string)$needle);
+    if ($subject instanceof \SplObjectStorage) {
+        return is_object($needle) && $subject->offsetExists($needle);
+    }
+    if (!is_iterable($subject)) throw new \Error('Expected iterable for toContain');
+    foreach ($subject as $value) {
+        if ($value === $needle) return true;
+    }
+    return false;
+}
+
+function keyEquals(mixed $subject, string|int $key, mixed $expected): bool
+{
+    $current = keySubject($subject);
+    // A literal dotted key takes precedence over a nested path.
+    $path = array_key_exists($key,$current) ? [$key] : explode('.',(string)$key);
+    foreach ($path as $part) {
+        if (!is_array($current) || !array_key_exists($part,$current)) return false;
+        $current = $current[$part];
+    }
+    return (new \PHPUnit\Framework\Constraint\IsEqual($expected))->evaluate($current,'',true);
+}
+
+function keySubject(mixed $value): array
+{
+    return is_object($value) && method_exists($value,'toArray') ? $value->toArray() : (array)$value;
+}
+
+// Register once per dispatcher, including in reusable workers. Keep active
+// counters only until the current case finishes, even when it aborts.
+function watchQueries(mixed $expected, ?string $connection): void
+{
+    if (!is_int($expected)) throw new \TypeError('Expected an integer query count');
+    $db = \Illuminate\Container\Container::getInstance()->make('db')->connection($connection);
+    $events = $db->getEventDispatcher() ?? throw new \LogicException('Database events unavailable');
+    static $registered;
+    $registered ??= new \WeakMap();
+    if (!isset($registered[$events])) {
+        $id = spl_object_id($events);
+        $db->listen(static function (\Illuminate\Database\Events\QueryExecuted $event) use ($id): void {
+            foreach (Registry::$queryCounts as $counter) {
+                if ($counter->dispatcher === $id && (!$counter->filter || $counter->db === $event->connection)) {
+                    $counter->actual++;
+                }
+            }
+        });
+        $registered[$events] = true;
+    }
+    Registry::$queryCounts[] = (object)[
+        'expected'=>$expected, 'actual'=>0, 'db'=>$db,
+        'dispatcher'=>spl_object_id($events), 'filter'=>$connection!==null,
+    ];
+}
+
+function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?string $connection): \Illuminate\Database\Query\Builder
+{
+    if (is_string($table) && is_subclass_of($table,\Illuminate\Database\Eloquent\Model::class)) $table = new $table();
+    if (is_object($table)) {
+        $connection = $connection ?: $table->getConnectionName();
+        $table = $table->getTable();
+    }
+    $db = \Illuminate\Container\Container::getInstance()->make('db');
+    return $db->connection($connection ?: $db->getDefaultConnection())->table($table);
+}
+
+function databaseHas($table, array $data, ?string $connection): bool
+{
+    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    if ($table instanceof \Illuminate\Database\Eloquent\Model) {
+        $data = [$table->getKeyName()=>$table->getKey(),...$data];
+    }
+    return databaseQuery($table,$connection)->where($data)->exists();
+}
+
+// Both assertions require an existing row. A missing row is not a live row.
+function databaseSoftState(string|\Illuminate\Database\Eloquent\Model $table, array $data,
+    ?string $connection, string $column, bool $deleted): bool
+{
+    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    if ($table instanceof \Illuminate\Database\Eloquent\Model) {
+        if (in_array(\Illuminate\Database\Eloquent\SoftDeletes::class,class_uses_recursive($table),true)) {
+            $data[$table->getKeyName()] = $table->getKey();
+            $connection = $table->getConnectionName();
+            $column = $table->getDeletedAtColumn();
+        }
+    } elseif (is_subclass_of($table,\Illuminate\Database\Eloquent\Model::class)) {
+        $table = new $table();
+        $column = $table->getDeletedAtColumn() ?: $column;
+    }
+    $query = databaseQuery($table,$connection)->where($data);
+    return ($deleted ? $query->whereNotNull($column) : $query->whereNull($column))->exists();
+}
+
+function queryParams(string $query): array
+{
+    parse_str($query,$params);
+    return $params;
+}
+
+function offsetValue(\ArrayAccess $object, mixed $key): mixed
+{
+    return $object[$key];
+}
+
+function browserModules(array $values): array
+{
+    if (!array_is_list($values)) throw new \InvalidArgumentException('Expected browser module list');
+    return array_map(static function ($value): string {
+        if ($value instanceof \BackedEnum) return (string)$value->value;
+        if (is_string($value)) return $value;
+        throw new \InvalidArgumentException('Expected browser module name or backed enum');
+    },$values);
+}
+
+function context(): object
+{
+    if (!is_object(Registry::$context)) throw new \RuntimeException('Bootstrap must return a test context');
+    return Registry::$context;
+}
+
+function requireTraitMethod(string $type, string $name, string $hash, int $line): void
+{
+    $method = new \ReflectionMethod(context(),$name);
+    $source = new \ReflectionMethod($type,$name);
+    $file = $source->getFileName();
+    if (!$file || $file!==$method->getFileName() || $source->getStartLine()!==$method->getStartLine() ||
+        $source->getStartLine()!==$line || hash_file('sha256',$file)!==$hash) {
+        throw new \Error('Test trait method changed: '.$name);
+    }
+}
+
+function requireContext(string $type): void
+{
+    $instance = context();
+    if ($instance instanceof $type) return;
+    if (function_exists('class_uses_recursive') && in_array($type, class_uses_recursive($instance),true)) return;
+    throw new \RuntimeException("Missing test context requirement: $type");
+}
+
+// Pest binds its test body to the test case. Reproduce this scope only
+// for a static, zero-argument fixture from an explicitly required trait.
+function traitFixture(string $name, array $requirements): mixed
+{
+    $instance = context();
+    if (!method_exists($instance,$name)) throw new \Error('Missing trait fixture');
+    $method = new \ReflectionMethod($instance,$name);
+    if (!$method->isStatic() || $method->isPrivate() || $method->getNumberOfRequiredParameters())
+        throw new \Error('Unsupported trait fixture signature');
+    foreach ($requirements as $type) {
+        if (!trait_exists($type) || !method_exists($type,$name)) continue;
+        $source = new \ReflectionMethod($type,$name);
+        if (!$source->isStatic() || $source->isPrivate() || $source->isAbstract() ||
+            !$source->getFileName() || $method->getFileName()!==$source->getFileName() ||
+            $method->getStartLine()!==$source->getStartLine()) continue;
+        return (function () use ($name) { return static::$name(); })->call($instance);
+    }
+    throw new \Error('Expected a method from a declared test trait');
+}
+
+function browserFooterAmount(mixed $raw, string $format): ?float
+{
+    if ($raw===null || $raw==='') return null;
+    $value=preg_replace('/[^\d.,-]/','',(string)$raw) ?? '';
+    if ($format==='spanish') return (float)str_replace(['.',','],['','.'],$value);
+    if ($format!=='mixed') throw new \LogicException('Unknown footer format');
+    $comma=strrpos($value,',');
+    $point=strrpos($value,'.');
+    if ($comma!==false && $point!==false) {
+        $value=str_replace($comma>$point ? '.' : ',','',$value);
+        return (float)str_replace(',','.',$value);
+    }
+    $position=$comma!==false ? $comma : $point;
+    if ($position===false) return (float)$value;
+    $replacement=strlen($value)-$position===3 ? '.' : '';
+    return (float)str_replace($value[$position],$replacement,$value);
+}
+
+function browserNumber(string $raw, string $mode): int|float
+{
+    if ($mode==='integer') return (int)$raw;
+    if ($mode==='digits') {
+        $digits=preg_replace('/[^\d-]/u','',$raw) ?? '';
+        if ($digits==='') throw new \RuntimeException('Expected a signed integer in the displayed text');
+        return (int)$digits;
+    }
+    if ($mode==='total') {
+        if (preg_match('/de\s+([\d.]+)/u',$raw,$matches)!==1) throw new \RuntimeException('Missing pagination total');
+        return (int)str_replace('.','',$matches[1]);
+    }
+    if ($mode!=='amount') throw new \LogicException('Unknown browser number format');
+    $number=preg_replace('/[^\d,.-]/u','',$raw) ?? '';
+    $number=str_replace(['.',','],['','.'],$number);
+    if ($number==='' || !is_numeric($number)) throw new \RuntimeException('Invalid localized amount');
+    return (float)$number;
+}
+
+// Define the same constant Pennant resolver in both Laravel applications.
+// Never transfer closures or executable PHP between processes.
+function browserFeature(string $feature, bool $enabled): void
+{
+    $path=getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !app()->environment('testing')) throw new \Error('Expected an isolated browser feature');
+    \Laravel\Pennant\Feature::define($feature,static fn (): bool => $enabled);
+    $line=json_encode([$feature,$enabled],JSON_THROW_ON_ERROR)."\n";
+    if (file_put_contents(dirname($path).'/features.jsonl',$line,FILE_APPEND|LOCK_EX)!==strlen($line)) {
+        throw new \Error('Cannot write browser feature');
+    }
+}
+
+// Use the same isolated root as TestingBridge across requests and the CLI.
+function browserDisk(string $disk): void
+{
+    $path = getenv('LARAVEL_TEST_EFFECTS');
+    if (!$path || !preg_match('/^[A-Za-z0-9_-]+$/D',$disk)) throw new \Error('Invalid browser disk');
+    \Illuminate\Support\Facades\Storage::set($disk, \Illuminate\Support\Facades\Storage::build([
+        'driver'=>'local','root'=>dirname($path).'/disks/'.$disk,
+    ]));
+}
+
+function notificationFake(\Illuminate\Support\Testing\Fakes\NotificationFake $fake): \Illuminate\Support\Testing\Fakes\NotificationFake
+{
+    return $fake;
+}
+
+function mockTarget(\Mockery\MockInterface $mock): \Mockery\MockInterface
+{
+    return $mock;
+}
+
+function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilder $target): object
+{
+    return $target;
+}
+
+function asClosure(\Closure $value): \Closure
+{
+    return $value;
+}
+
+function jsonApiType(\LaravelJsonApi\Testing\TestBuilder $builder, string $resource): object
+{
+    return $builder->expects($resource);
+}
+
+function pendingCommand(\Illuminate\Testing\PendingCommand $command): \Illuminate\Testing\PendingCommand
+{
+    return $command;
+}
+
+function apiResponse(\LaravelJsonApi\Testing\TestResponse $response): \LaravelJsonApi\Testing\TestResponse
+{
+    return $response;
+}
+
+function scopeClass(mixed $class): string
+{
+    if (!is_string($class) || !str_starts_with($class,'App\\') ||
+        !is_subclass_of($class,\Illuminate\Database\Eloquent\Scope::class))
+        throw new \Error('Expected an application model scope');
+    return $class;
+}
+
+function payloadOption(object $payload, string $method, mixed $value): object
+{
+    if (!str_starts_with($payload::class,'Tests\\Support\\Payloads\\') ||
+        !preg_match('/^with[A-Z][a-zA-Z0-9_]*$/D',$method) || !method_exists($payload,$method))
+        throw new \Error('Unknown test payload option');
+    $option = new \ReflectionMethod($payload,$method);
+    if (!$option->isPublic() || $option->isStatic() || $option->getNumberOfParameters()!==1 ||
+        $option->getParameters()[0]->isPassedByReference()) throw new \Error('Invalid test payload option');
+    $result = $payload->$method($value);
+    if (!$result instanceof $payload) throw new \Error('Expected a payload builder');
+    return $result;
+}
+
+function enumPredicate(\UnitEnum $case, string $name): bool
+{
+    if (!method_exists($case,$name) || str_starts_with($name,'__')) throw new \Error('Unknown enum predicate');
+    $method = new \ReflectionMethod($case,$name);
+    if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters() ||
+        (string)$method->getReturnType()!=='bool') throw new \Error('Expected an enum predicate');
+    return $case->$name();
+}
+
+function modelClass(mixed $class): string
+{
+    if (!is_string($class) || !is_subclass_of($class,\Illuminate\Database\Eloquent\Model::class))
+        throw new \Error('Expected an Eloquent model class');
+    return $class;
+}
+
+function factoryState(\Illuminate\Database\Eloquent\Factories\Factory $factory, string $state): object
+{
+    $base = \Illuminate\Database\Eloquent\Factories\Factory::class;
+    if (!method_exists($factory,$state) || method_exists($base,$state) ||
+        preg_match('/^(?:__|assert|expect|should|mock)/i',$state)) {
+        throw new \Error('Unknown factory state');
+    }
+    $method = new \ReflectionMethod($factory,$state);
+    if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters()) {
+        throw new \Error('Invalid factory state');
+    }
+    $result = $factory->$state();
+    if (!$result instanceof $base) throw new \Error('Expected a factory state');
+    return $result;
+}
+
+// Give each task a fresh temporary directory even
+// when several binaries use the same prefix at the same time.
+final class TemporaryFiles
+{
+    private static ?string $directory = null;
+
+    public static function directory(): string
+    {
+        if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
+        if (self::$directory === null) {
+            $root = realpath(sys_get_temp_dir());
+            if ($root === false) throw new \Error('Missing temporary directory');
+            $dir = $root.'/unit-'.bin2hex(random_bytes(16));
+            if (!mkdir($dir,0700)) throw new \Error('Cannot create temporary directory');
+            self::$directory = $dir;
+            static $registered = false;
+            if (!$registered) {
+                register_shutdown_function(self::clear(...));
+                $registered = true;
+            }
+        }
+        return self::$directory;
+    }
+
+    private static ?string $originalBase = null;
+
+    public static function fixtureRoot(string $dir): void
+    {
+        if (!defined('UNIT_PRIVATE_TEMP') || self::$originalBase!==null ||
+            !preg_match('~^tests/Support/Fixtures/[a-zA-Z0-9_-]+/$~D',$dir))
+            throw new \Error('Expected an isolated fixture directory');
+        $base = self::directory().'/application';
+        if (file_exists($base) || is_link($base) || !mkdir($base.'/'.$dir,0700,true))
+            throw new \Error('Cannot prepare temporary application root');
+        self::$originalBase = \app()->basePath();
+        \app()->setBasePath($base);
+        if (\base_path()!==$base) throw new \Error('Cannot redirect fixture output');
+    }
+
+    public static function create(string $prefix): string
+    {
+        $path = tempnam(self::directory(),$prefix);
+        if ($path === false || dirname($path) !== self::$directory) throw new \Error('Cannot create temporary file');
+        return $path;
+    }
+
+    public static function clear(): void
+    {
+        if (self::$originalBase!==null) {
+            \app()->setBasePath(self::$originalBase);
+            self::$originalBase = null;
+        }
+        $dir = self::$directory;
+        self::$directory = null;
+        if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
+        if ($dir === null || is_link($dir) || !is_dir($dir)) return;
+        $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
+        foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+            if ($entry->isLink() || !$entry->isDir()) unlink($entry->getPathname());
+            else rmdir($entry->getPathname());
+        }
+        rmdir($dir);
+    }
+
+    public static function check(string $path): void
+    {
+        $dir = self::$directory;
+        $parent = dirname($path);
+        if (defined('UNIT_PRIVATE_TEMP') && ($parent===UNIT_PRIVATE_TEMP ||
+            (dirname($parent)===UNIT_PRIVATE_TEMP && !is_link($parent)))) $dir = UNIT_PRIVATE_TEMP;
+        if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
+            $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
+            is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
+            (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
+            throw new \Error('Expected a case-local temporary file');
+        }
+    }
+
+    public static function makeDirectory(string $path, int $mode = 0777, bool $recursive = false): bool
+    {
+        $dir = self::$directory;
+        if ($dir === null || !str_starts_with($path,$dir.'/') || str_contains($path,"\0") ||
+            is_link($dir)) throw new \Error('Expected a case-local directory');
+        $parent = $dir;
+        foreach (explode('/',substr($path,strlen($dir)+1)) as $part) {
+            $parent .= '/'.$part;
+            if ($part==='' || $part==='.' || $part==='..' || is_link($parent))
+                throw new \Error('Expected a case-local directory');
+        }
+        return mkdir($path,$mode,$recursive);
+    }
+
+    public static function removeDirectory(string $path, bool $quiet): bool
+    {
+        $dir = self::$directory;
+        if ($dir === null || !str_starts_with($path,$dir.'/') || str_contains($path,"\0") ||
+            realpath($path) !== $path || !is_dir($path)) throw new \Error('Expected a case-local directory');
+        return $quiet ? @rmdir($path) : rmdir($path);
+    }
+
+    public static function image(\Closure $encoder, \GdImage $image, string $path, ...$options): bool
+    {
+        self::check($path);
+        return $encoder($image,$path,...$options);
+    }
+
+    public static function write(string $path, string $data): int|false
+    {
+        self::check($path);
+        return file_put_contents($path,$data);
+    }
+
+    public static function permissions(string $path,int $mode): bool
+    {
+        self::check($path);
+        if (!defined('UNIT_PRIVATE_TEMP') || !is_file($path) || !in_array($mode,[0600,0700],true))
+            throw new \Error('Expected an isolated fixture');
+        return chmod($path,$mode);
+    }
+
+    public static function copyLocal(string $from, string $to): bool
+    {
+        self::check($to);
+        if (!stream_is_local($from) || str_contains($from,'://') || !is_file($from)) throw new \Error('Expected a local source');
+        return copy($from,$to);
+    }
+
+    public static function touch(string $path): bool
+    {
+        self::check($path);
+        return touch($path);
+    }
+
+    public static function remove(string $path, bool $quiet): bool
+    {
+        self::check($path);
+        return $quiet ? @unlink($path) : unlink($path);
+    }
+}
+
+function readLocalFile(string $path,int $offset = 0,?int $length = null): string|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');
+    return file_get_contents($path,false,null,$offset,$length);
+}
+
+function instanceMatches(mixed $value, mixed $type): bool
+{
+    if (!is_string($type) || (!class_exists($type) && !interface_exists($type))) {
+        throw new \Error('Expected a known class or interface');
+    }
+    return $value instanceof $type;
+}
+
+function localPathState(mixed $path, bool $directory, string $access): array
+{
+    if (!is_string($path) || str_contains($path,'://') || str_contains($path,"\0")) {
+        throw new \Error('Expected a local path string');
+    }
+    $exists = $directory ? is_dir($path) : file_exists($path);
+    return [$exists, $exists && match ($access) {
+        'read'=>is_readable($path),
+        'write'=>is_writable($path),
+        ''=>true,
+    }];
+}
+
+function regexMatches(mixed $value, mixed $pattern): bool
+{
+    if (!is_string($value) || !is_string($pattern)) throw new \Error('Expected strings for toMatch');
+    $result = preg_match($pattern,$value);
+    if ($result===false) throw new \Error('Invalid regular expression');
+    return $result===1;
+}
+
+function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse $response): object
+{
+    return $response;
+}
+
+function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse $response): object
+{
+    return $response;
+}
+
+function responseOk(mixed $response): bool
+{
+    if ($response instanceof \Laravel\Mcp\Server\Testing\TestResponse) {
+        return $response->assertOk() === $response;
+    }
+    return responseStatus($response) === 200;
+}
+
+function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
+{
+    return $response;
+}
+
+function checkedCounter(object $fake, string $hash, \Closure $read): \Closure
+{
+    $file = (new \ReflectionClass($fake))->getFileName();
+    if (!$file || hash_file('sha256',$file)!==$hash) throw new \Error('Counter source changed');
+    return $read->bindTo($fake,$fake);
+}
+
+// Keep PHP's Unicode, ctype and filter semantics. Invalid input must not
+// become a successful negative assertion.
+function formatPredicate(string $method, mixed $value): bool
+{
+    if (in_array($method,['toBeUuid','toBeUlid','toBeIpAddress','toBeMacAddress',
+        'toBeHostname','toBeDomain','toBeBase64','toBeHexadecimal'],true) && !is_string($value)) {
+        throw new \TypeError("$method expects a string");
+    }
+    $text = (string)$value;
+    return match ($method) {
+        'toBeDigits'=>ctype_digit($text),
+        'toBeAlpha'=>ctype_alpha($text),
+        'toBeAlphaNumeric'=>ctype_alnum($text),
+        'toBeLowercase'=>ctype_lower($text),
+        'toBeUppercase'=>ctype_upper($text),
+        'toBeSnakeCase'=>preg_match('~^[\p{Ll}_]+$~u',$text)===1,
+        'toBeKebabCase'=>preg_match('~^[\p{Ll}-]+$~u',$text)===1,
+        'toBeCamelCase'=>preg_match('~^\p{Ll}[\p{Ll}\p{Lu}]+$~u',$text)===1,
+        'toBeStudlyCase'=>preg_match('~^\p{Lu}+\p{Ll}[\p{Ll}\p{Lu}]+$~u',$text)===1,
+        'toBeUuid'=>preg_match('~^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$~iD',$text)===1,
+        'toBeUlid'=>preg_match('~^[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{26}$~',$text)===1,
+        'toBeEmail'=>(bool)filter_var($text,FILTER_VALIDATE_EMAIL),
+        'toBeUrl'=>(bool)filter_var($text,FILTER_VALIDATE_URL),
+        'toBeIpAddress'=>(bool)filter_var($text,FILTER_VALIDATE_IP),
+        'toBeMacAddress'=>(bool)filter_var($text,FILTER_VALIDATE_MAC),
+        'toBeHostname'=>(bool)filter_var($text,FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME),
+        'toBeDomain'=>str_contains($text,'.') && filter_var($text,FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME)!==false,
+        'toBeSlug'=>!empty(trim((string)preg_replace('~[^0-9A-Za-z]+~','-',$text),'-')),
+        'toBeHexadecimal'=>ctype_xdigit($text),
+        'toBeBase64'=>($bytes = base64_decode($text,true))!==false && base64_encode($bytes)===$text,
+    };
+}
+
+final class PredicateMismatch extends \Exception {}
+
+function checkKeyFormat(iterable $values, string $format, \Closure $check, int $depth = 0): void
+{
+    if ($depth>512) throw new \RuntimeException('Key nesting exceeds 512 levels');
+    foreach ($values as $key=>$item) {
+        if (is_string($key)) $check(formatPredicate($format,$key));
+        if (is_array($item)) checkKeyFormat($item,$format,$check,$depth+1);
+    }
+}
+
+// Return the number of constraints actually evaluated, including the first
+// failure on a negated compound check. Rust makes the pass/fail decision.
+function valuePredicate(string $method, mixed $value, mixed ...$args): array
+{
+    $assert = \PHPUnit\Framework\Assert::class;
+    if ($method==='toContainOnlyInstancesOf' && !is_iterable($value)) throw new \TypeError('Expected iterable');
+    if ($method==='toHaveSameSize' && !is_countable($value) && !is_iterable($value)) throw new \TypeError('Expected countable or iterable');
+    if (($method==='toHaveLength' && $value instanceof \Generator) ||
+        ($method==='toHaveSameSize' && ($value instanceof \Generator || $args[0] instanceof \Generator))) {
+        throw new \TypeError('Cannot count generators');
+    }
+    $count = 0;
+    $check = static function (bool $ok, int $weight = 1) use (&$count): void {
+        $count += $weight;
+        if (!$ok) throw new PredicateMismatch();
+    };
+    $evaluate = static function (\PHPUnit\Framework\Constraint\Constraint $constraint, mixed $actual) use ($check): void {
+        $check($constraint->evaluate($actual,'',true),count($constraint));
+    };
+    try {
+        switch ($method) {
+            case 'toHaveSnakeCaseKeys':
+            case 'toHaveKebabCaseKeys':
+            case 'toHaveCamelCaseKeys':
+            case 'toHaveStudlyCaseKeys':
+                checkKeyFormat($value,'toBe'.substr($method,6,-4),$check);
+                break;
+            case 'toBeList': $evaluate(new \PHPUnit\Framework\Constraint\IsList(),$value); break;
+            case 'toBeCallable': $check(is_callable($value)); break;
+            case 'toBeResource': $check(is_resource($value)); break;
+            case 'toBeInfinite': $evaluate($assert::isInfinite(),$value); break;
+            case 'toBeNan': $evaluate($assert::isNan(),$value); break;
+            case 'toBeJson':
+                $check(is_string($value));
+                $evaluate($assert::isJson(),$value);
+                break;
+            case 'toBeBetween':
+                foreach ($args as $bound) {
+                    if (!is_int($bound) && !is_float($bound) && !$bound instanceof \DateTimeInterface) {
+                        throw new \TypeError('Expected numeric or date bounds');
+                    }
+                }
+                $evaluate($assert::greaterThanOrEqual($args[0]),$value);
+                $evaluate($assert::lessThanOrEqual($args[1]),$value);
+                break;
+            case 'toHaveLength':
+                if (!is_int($args[0])) throw new \TypeError('Expected integer length');
+                if (is_string($value)) $check($args[0]===mb_strlen($value));
+                elseif (is_iterable($value)) $evaluate(new \PHPUnit\Framework\Constraint\Count($args[0]),$value);
+                elseif (is_object($value)) $evaluate(new \PHPUnit\Framework\Constraint\Count($args[0]),method_exists($value,'toArray') ? $value->toArray() : (array)$value);
+                else throw new \BadMethodCallException('Expected a string, iterable or object');
+                break;
+            case 'toHaveSameSize': $evaluate(new \PHPUnit\Framework\Constraint\SameSize($args[0]),$value); break;
+            case 'toContainOnlyInstancesOf': $evaluate(\PHPUnit\Framework\Constraint\TraversableContainsOnly::forClassOrInterface($args[0]),$value); break;
+            case 'toMatchConstraint': $evaluate($args[0],$value); break;
+            case 'toContainEqual':
+                if (!is_iterable($value)) throw new \TypeError('Expected iterable');
+                foreach ($args as $item) $evaluate(new \PHPUnit\Framework\Constraint\TraversableContainsEqual($item),$value);
+                break;
+            case 'toHaveProperty':
+            case 'toHaveProperties':
+            case 'toMatchObject':
+                if ($method==='toHaveProperty') {
+                    $properties = [0=>$args[0]];
+                } elseif ($method==='toMatchObject') {
+                    if (!is_object($args[0]) && !is_array($args[0])) throw new \TypeError('Expected object or array');
+                    $properties = (array)$args[0];
+                } else {
+                    if (!is_iterable($args[0])) throw new \TypeError('Expected iterable');
+                    $properties = $args[0];
+                }
+                foreach ($properties as $key=>$expected) {
+                    $compare = $method==='toMatchObject' || !is_int($key);
+                    $name = $compare ? $key : $expected;
+                    if ($method!=='toMatchObject') $check(is_object($value));
+                    $check(property_exists($value,$name));
+                    if ($compare) $evaluate($assert::equalTo($expected),$value->$name);
+                    elseif ($method==='toHaveProperty' && count($args)===2) $evaluate($assert::equalTo($args[1]),$value->$name);
+                }
+                break;
+            default: throw new \LogicException('Unknown expectation');
+        }
+        $matched = true;
+    } catch (PredicateMismatch) {
+        $matched = false;
+    }
+    return [$matched,$count];
+}
+
+function responseStatus(mixed $response): int
+{
+    if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');
+    return $response->getStatusCode();
+}
+
+function responseJson(mixed $response, ?string $key): mixed
+{
+    responseStatus($response);
+    return $response->json($key);
+}
+
+function token(array $words, int &$index, int $depth = 0): mixed
+{
+    if ($depth > 64 || !isset($words[$index])) throw new \RuntimeException('Invalid input');
+    $word = $words[$index++];
+    $data = substr($word,1);
+    if ($word[0] === 'a') {
+        $items = [];
+        for ($i=0; $i<(int)$data; ++$i) {
+            $key = token($words,$index,$depth+1);
+            $items[$key] = token($words,$index,$depth+1);
+        }
+        return $items;
+    }
+    return match ($word[0]) {
+        'c'=>callback((int)$data),
+        'r'=>FixtureStreams::get((int)$data),
+        'o'=>Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle'),
+        'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
+        'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
+        default=>throw new \RuntimeException('Unknown type'),
+    };
+}
+
+function encode(mixed $value, int $depth = 0): string
+{
+    if ($depth > 64) throw new \RuntimeException('Nested result');
+    if (is_resource($value)) {
+        return 'r'.get_resource_id(FixtureStreams::check($value)).' ';
+    }
+    if (is_object($value)) {
+        $id = spl_object_id($value);
+        Registry::$objects[$id] = $value;
+        return "o$id ";
+    }
+    if (is_array($value)) {
+        $out = 'a'.count($value).' ';
+        foreach ($value as $key=>$v) $out .= encode($key,$depth+1).encode($v,$depth+1);
+        return $out;
+    }
+    return match (true) {
+        $value === null=>'n ', $value === true=>'t ', $value === false=>'f ',
+        is_int($value)=>"i$value ", is_float($value)=>'d'.bin2hex(pack('E',$value)).' ',
+        is_string($value)=>'s'.bin2hex($value).' ',
+        default=>throw new \RuntimeException('Unsupported service result'),
+    };
+}
+
+// Pull one entry at a time so the loop body runs before the next yield.
+// A pair preserves duplicate keys and distinguishes null elements from exhaustion.
+function iteration(\Traversable $source): \Closure
+{
+    $pairs = (static function () use ($source) {
+        foreach ($source as $key=>$value) yield [$key,$value];
+    })();
+    return static function () use ($pairs): ?array {
+        static $started = false;
+        if ($started) $pairs->next();
+        $started = true;
+        return $pairs->current();
+    };
+}
+
+function reply(string $data): void
+{
+    $data .= "\n";
+    for ($i = 0; $i < strlen($data); $i += $written) {
+        $written = fwrite(Registry::$output,substr($data,$i));
+        if (!$written) throw new \Error('Rust client disconnected');
+    }
+}
+
+// Service callbacks may themselves call another service before returning.
+function callback(int $id): \Closure
+{
+    return static function (...$arguments) use ($id) {
+        $request = "? $id ";
+        foreach ($arguments as $argument) $request .= encode($argument);
+        reply($request);
+        while (($line = fgets(Registry::$input)) !== false) {
+            if (str_starts_with($line,'! ')) {
+                $words = explode(' ',trim($line));
+                $i = 1;
+                $exception = token($words,$i);
+                if (!$exception instanceof \Exception || $i !== count($words)) throw new \Error('Invalid callback exception');
+                throw $exception;
+            }
+            if (str_starts_with($line,'= ')) {
+                $words = explode(' ',trim($line));
+                $i = 1;
+                return token($words,$i);
+            }
+            dispatch($line);
+        }
+        throw new \Error('Rust callback disconnected');
+    };
+}
+
+function dispatch(string $line): void
+{
+    $words = explode(' ',trim($line));
+    $args = [];
+    $index = 1;
+    while ($index < count($words)) $args[] = token($words,$index);
+    try {
+        Registry::$browserSync?->beforeService();
+        $result = invokeService((int)$words[0],$args);
+        Registry::$browserSync?->afterService($result);
+    } catch (\Exception $e) {
+        if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
+        reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
+        return;
+    }
+    reply(encode($result));
+}
+
+// A reused worker must restore even a variable explicitly removed by a test.
+function setTestEnvironment(string $setting): bool
+{
+    $name = explode('=', $setting, 2)[0];
+    Registry::$environment[$name] ??= getenv($name, true);
+    return putenv($setting);
+}
+
+function runSession(array $streams, mixed $context, bool $octane): void
+{
+    [Registry::$input, Registry::$output] = $streams;
+    Registry::$context = $context;
+    try {
+        while (($line = fgets(Registry::$input)) !== false) {
+            if ($octane && $line === "finish\n") break;
+            dispatch($line);
+        }
+        if ($octane && $line === false) throw new \Error('Incomplete Octane task');
+        foreach (Registry::$queryCounts as $counter) {
+            if ($counter->expected !== $counter->actual) {
+                throw new \RuntimeException("Expected {$counter->expected} database queries, observed {$counter->actual}");
+            }
+        }
+        if (class_exists(\Mockery::class,false)) {
+            if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
+                fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
+            }
+            \Mockery::close();
+        }
+    } finally {
+        foreach (Registry::$environment as $name=>$value) {
+            putenv($value===false ? $name : "$name=$value");
+        }
+        Registry::$environment = [];
+        Registry::$queryCounts = [];
+        Registry::$browserSync = null;
+        Registry::$objects = [];
+        Registry::$context = null;
+        Registry::$input = Registry::$output = null;
+        FixtureCertificates::clear();
+        FixtureStreams::clear();
+        TemporaryFiles::clear();
+        FixtureBuffer::finish();
+    }
+}
+
+if (!isset($octaneStream)) {
+    $root = getenv('UNIT_CASE_TEMP');
+    if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
+        realpath($root)===$root && !is_link($root)) define('UNIT_PRIVATE_TEMP',$root);
+    runSession([STDIN,STDOUT],require $argv[1],false);
+} elseif (!isset($reuseSession)) {
+    // Older launchers run the adapter as part of the first include.
+    runSession($octaneStream,$octaneContext,true);
+}
+
+function verifiedFake(object $object, string $class, string $hash): object
+{
+    $file = (new \ReflectionClass($object))->getFileName();
+    if ($object::class!==$class || !$file || hash_file('sha256',$file)!==$hash)
+        throw new \LogicException('Unexpected test double or changed assertion source');
+    return $object;
+}
+
+function fakeField(object $object, string $field): mixed
+{
+    $property = new \ReflectionProperty($object,$field);
+    if ($property->isStatic() || $property->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance field on the test double');
+    return $property->getValue($object);
+}
+
+function recordHistory(\Closure $append): callable
+{
+    $entries = new class($append) extends \ArrayObject {
+        public function __construct(private \Closure $append) { parent::__construct(); }
+        public function offsetSet(mixed $key, mixed $value): void
+        {
+            if ($key!==null) throw new \LogicException('Expected an appended transaction');
+            ($this->append)($value);
+        }
+    };
+    return \GuzzleHttp\Middleware::history($entries);
+}
+
+function pdfToolStatus(string $tool): int
+{
+    $path = getenv('PATH');
+    if ($path===false) throw new \Error('Missing PATH for the PDF tool probe');
+    foreach (explode(PATH_SEPARATOR,$path) as $dir) {
+        $binary = ($dir==='' ? '.' : $dir).'/'.$tool;
+        if (is_file($binary) && is_executable($binary)) return 0;
+    }
+    return 1;
+}
+
+function applicationGuard(object $service, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($service,$method);
+    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!=='void' ||
+        !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
+        throw new \Error('Expected an application precondition');
+    return $ref->getClosure($service);
+}
+
+function localImagePath(string $path): string
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local image');
+    return $path;
+}
+
+function applicationFunction(string $name, string $hash): \Closure
+{
+    $function = new \ReflectionFunction($name);
+    $path = $function->getFileName();
+    if (!$path || hash_file('sha256',$path)!==$hash) throw new \LogicException('Application function changed: '.$name);
+    return $function->getClosure();
+}
+
+function stringOffset(mixed $key): string
+{
+    if (!is_string($key) || !is_string(array_key_first([$key=>true])))
+        throw new \Error('Expected a non-integer string key for unset');
+    return $key;
+}
+
+function fakeMethod(object $object, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($object,$method);
+    if ($ref->isStatic() || $ref->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance method on the test double');
+    return $ref->getClosure($object);
+}
+
+// Read a frozen count map as data only. Do not execute a PHP include.
+function literalBaseline(string $path): array
+{
+    $root = realpath(\base_path('tests/Support/Arch/Baselines'));
+    $file = realpath($path);
+    if (!$root || !$file || !str_starts_with($file,$root.'/') || !str_ends_with($file,'.php'))
+        throw new \LogicException('Expected a local test baseline');
+    $parser = (new \PhpParser\ParserFactory)->createForNewestSupportedVersion();
+    $body = $parser->parse(readLocalFile($file));
+    if (count($body)!==1 || !$body[0] instanceof \PhpParser\Node\Stmt\Return_ ||
+        !$body[0]->expr instanceof \PhpParser\Node\Expr\Array_)
+        throw new \LogicException('Expected a literal return array');
+    $result = [];
+    foreach ($body[0]->expr->items as $item) {
+        if (!$item || $item->byRef || $item->unpack || !$item->key instanceof \PhpParser\Node\Scalar\String_ ||
+            !$item->value instanceof \PhpParser\Node\Scalar\Int_)
+            throw new \LogicException('Expected literal baseline counts');
+        $result[$item->key->value] = $item->value->value;
+    }
+    return $result;
+}
+
+function readLocalLines(string $path,int $flags = 0): array|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path) ||
+        ($flags & ~(FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES))) throw new \Error('Expected local text file');
+    return file($path,$flags);
+}
+
+function schemaClass(mixed $class): string
+{
+    if (!is_string($class) || !is_subclass_of($class,\LaravelJsonApi\Contracts\Schema\Schema::class))
+        throw new \Error('Expected a JSON:API schema class');
+    return $class;
+}
+
+// Read symbols and references from the application at execution time.
+// This uses the underlying architecture parser, never the Pest plugin.
+function architectureFacts(array $filters): array
+{
+    [$targets,$ignore,$classes,$parent,$methods] = $filters;
+    $uses = in_array('toUse',$methods,true);
+    $interfaces = in_array('toImplement',$methods,true);
+    $methodNames = in_array('toHaveMethod',$methods,true);
+    if ($uses) \PHPUnit\Architecture\Services\ServiceContainer::init();
+    $root = realpath(\app_path());
+    if (!$root) throw new \RuntimeException('Application directory not found');
+    $rows = [];
+    foreach ($targets as $target) {
+        $path = $root.'/'.str_replace('\\','/',substr($target,4));
+        if (is_dir($path)) {
+            $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path,\FilesystemIterator::SKIP_DOTS));
+        } elseif (is_file($path.'.php')) {
+            $files = [new \SplFileInfo($path.'.php')];
+        } else throw new \RuntimeException("Missing architecture target $target");
+        foreach ($files as $file) {
+            if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php') continue;
+            $name = 'App\\'.str_replace('/','\\',substr($file->getPathname(),strlen($root)+1,-4));
+            foreach ($ignore as $prefix) if (str_starts_with($name,$prefix)) continue 2;
+            $reflection = new \ReflectionClass($name);
+            if ($reflection->getName()!==$name || realpath($reflection->getFileName())!==$file->getRealPath())
+                throw new \RuntimeException("Architecture symbol does not match $name");
+            $class = !$reflection->isTrait() && !$reflection->isInterface() && !$reflection->isEnum();
+            if (($classes && !$class) || ($parent && !$reflection->isSubclassOf($parent))) continue;
+            $dependencies = [];
+            if ($uses) {
+                $description = \PHPUnit\Architecture\Elements\ObjectDescription::make($file->getPathname());
+                if (!$description || $description->name!==$name) throw new \RuntimeException("Cannot inspect $name");
+                $dependencies = array_values(array_unique(iterator_to_array($description->uses)));
+            }
+            $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
+                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies];
+        }
+    }
+    return $rows;
+}

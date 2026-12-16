@@ -1,9 +1,11 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
-mod frontend;
+mod download;
 mod effects;
+mod frontend;
 #[doc(hidden)]
 pub mod pool;
+pub mod unit;
 use effects::Recorder;
 use laravel::{
     Application,
@@ -133,6 +135,18 @@ impl TestApp {
         };
         recorder.lock().unwrap().count(kind, class)
     }
+    /// Deliveries recorded by the isolated PHP HTTP server for a mailable.
+    pub fn php_mail_count(&self, class: &str, queued: bool) -> usize {
+        self.count(if queued { "queued" } else { "sent" }, class)
+    }
+    /// Jobs recorded by the isolated PHP HTTP server.
+    pub fn php_pushed_count(&self, class: &str) -> usize {
+        self.count("pushed", class)
+    }
+    /// Count a job across normal, synchronous and after-response bus dispatches.
+    pub fn php_bus_count(&self, class: &str) -> usize {
+        self.count("bus", class)
+    }
     /// Only available when every recorded PHP response includes event counts.
     pub fn assert_php_dispatched(&self, class: &str, n: usize) {
         assert_eq!(self.count("dispatched", class), n, "dispatched {class}")
@@ -210,8 +224,10 @@ async fn exercise(
     })
     .await;
     if let Some(dir) = fixture_dir {
-        assert!(!dir.join("browser.json").exists() || dir.join("browser.ready").exists(),
-            "PHP did not acknowledge the browser fake plan");
+        assert!(
+            !dir.join("browser.json").exists() || dir.join("browser.ready").exists(),
+            "PHP did not acknowledge the browser fake plan"
+        );
     }
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
@@ -251,9 +267,13 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("effects.jsonl");
     let recorder = Recorder::create(&path);
+    // A single-worker Next.js lane may have a fixed rewrite target.
+    let port = std::env::var("PEST_PHP_PORT")
+        .map(|value| value.parse::<u16>().expect("invalid PEST_PHP_PORT"))
+        .unwrap_or(0);
     let mut child = Command::new("php")
         .current_dir(&cfg.path)
-        .args(["-S", "127.0.0.1:0"])
+        .args(["-S", &format!("127.0.0.1:{port}")])
         .arg(&cfg.router)
         .env_remove("PHP_CLI_SERVER_WORKERS")
         .env("APP_ENV", "testing")

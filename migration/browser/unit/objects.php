@@ -1,0 +1,166 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier, Scalar as S};
+
+// Keep application doubles in PHP. Only the constructor inputs cross the bridge.
+trait UnitObjects
+{
+    private SplObjectStorage $objectSites;
+    private array $namedDoubles = [];
+    private array $doubleLoaders = [];
+    private ?string $doubleLoader = null;
+
+    // A batch can include unrelated application interfaces. Declare each
+    // file's doubles lazily, after bootstrap, preserving their PHP names.
+    private function registerDoubles(): void
+    {
+        global $pp;
+        $body = '';
+        foreach ($this->namedDoubles as $key=>$class) {
+            $stream = $class->isFinal() && $class->getMethod('stream_open') &&
+                $class->getMethod('stream_read') && $class->getMethod('stream_eof');
+            $probe = $class->isFinal() && $class->getTraitUses();
+            must(!isset($this->imports[$key]) && ($class->implements || $class->extends || $stream || $probe) &&
+                !$class->isAbstract(),$class,'expected a concrete named double');
+            foreach ($class->stmts as $stmt) {
+                must(!($stmt instanceof T\Property && $stmt->isStatic()),$stmt,'static property in named double');
+            }
+            $name = (string)$class->name;
+            $body .= "if (class_exists('$name',false) || interface_exists('$name',false) || trait_exists('$name',false)) "
+                ."throw new \\Error('Named double already loaded: $name');\n";
+            $body .= $pp->prettyPrint([$this->doubleNode($class)])."\n";
+        }
+        $mode = (int)$this->strict;
+        $id = 'pestRustDouble_'.hash('sha256',$mode.$body);
+        $this->doubleLoaders[$mode][$id] = "function $id(): void {\n"
+            ."static \$loaded = false;\nif (\$loaded) return;\n".$body."\$loaded = true;\n}";
+        $this->doubleLoader = '\\'.$id;
+    }
+
+    private function variableConstructor(E\New_ $new): string
+    {
+        $allowed = [];
+        foreach ($this->imports as $name) {
+            if (str_starts_with($name,'App\\')) $allowed[] = '\\'.$name.'::class';
+        }
+        must($allowed,$new,'no imported application classes');
+        $classes = implode(',',$allowed);
+        $target = "new (match (\$args[0]) { $classes => \$args[0], default => throw new \\Error('Unlisted constructor') })";
+        return $this->call($target,$new,[$this->value($new->class)]);
+    }
+
+    private function anonymousConstructor(E\New_ $new): string
+    {
+        global $pp;
+        $arguments = [];
+        $values = [];
+        foreach ($new->args as $arg) {
+            must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$arg,'constructor argument');
+            $arguments[] = new PhpParser\Node\Arg(
+                new E\ArrayDimFetch(new E\Variable('args'),new S\Int_(count($values))),name:$arg->name
+            );
+            $values[] = $this->value($arg->value);
+        }
+        // Identical class bodies at distinct source sites have different PHP identities.
+        $site = $this->objectSites[$new] ??= count($this->objectSites);
+        $source = $new->class;
+        // A wrapper around an application trait may invoke its own domain
+        // guards. These calls do not count as assertions in the Rust test.
+        $uses = $source->getTraitUses();
+        if (!$source->extends && count($uses)===1 && count($uses[0]->traits)===1 &&
+            !$uses[0]->adaptations && str_starts_with($this->name($uses[0]->traits[0]),'\\App\\')) {
+            $visitor = new class($source) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private T\Class_ $source) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof T\Class_) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                    if ($node instanceof E\MethodCall && $node->var instanceof E\Variable &&
+                        $node->var->name==='this' && $node->name instanceof Identifier &&
+                        str_starts_with((string)$node->name,'assert') && !$this->source->getMethod((string)$node->name))
+                        $node->setAttribute('domainGuard',true);
+                    return null;
+                }
+            };
+            $source = clone $source;
+            $source->stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse($source->stmts);
+        }
+        $class = $this->doubleNode($source);
+        $body = $pp->prettyPrintExpr(new E\New_($class,$arguments));
+        return $this->invoke("/* double $site */ ".$body,$values);
+    }
+
+    private function doubleNode(mixed $node, bool $type = false): mixed
+    {
+        if (is_array($node)) return array_map(fn($item)=>$this->doubleNode($item,$type),$node);
+        if (!$node instanceof PhpParser\Node) return $node;
+        if ($node instanceof T\ClassMethod && (string)$node->name==='stream_open' && count($node->params)===4 &&
+            $node->params[3]->byRef) {
+            // The stream wrapper protocol keeps this output argument inside PHP.
+            $node = clone $node;
+            $node->params[3] = clone $node->params[3];
+            $node->params[3]->setAttribute('streamOutput',true);
+        }
+        if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('streamOutput'),
+            $node,'reference parameter in double');
+        if ($node instanceof Name) {
+            if ($node->isSpecialClassName()) return clone $node;
+            return new Name\FullyQualified(ltrim($this->name($node,$type),'\\'));
+        }
+        if ($node instanceof E\ConstFetch) {
+            $name = (string)$node->name;
+            if ($node->name->isUnqualified() && isset($this->constants[$name])) {
+                return $this->doubleNode($this->constants[$name]);
+            }
+            if (in_array($name,self::BUILTIN_CONSTANTS,true)) return new E\ConstFetch(new Name\FullyQualified($name));
+            must(in_array(strtolower((string)$node->name),['true','false','null'],true),$node,'external constant in double');
+            return clone $node;
+        }
+        if (called($node,['file_put_contents'])) {
+            argsOf($node,2);
+            $this->privateTemp = true;
+            return new E\StaticCall(new Name\FullyQualified('PestRustUnit\\TemporaryFiles'),'write',
+                $this->doubleNode($node->args));
+        }
+        if ($node instanceof E\FuncCall) {
+            if ($node->name instanceof E\Variable || $node->name instanceof E\PropertyFetch) {
+                $closure = new E\FuncCall(new Name\FullyQualified('PestRustUnit\\asClosure'),[
+                    new PhpParser\Node\Arg($this->doubleNode($node->name)),
+                ]);
+                return new E\FuncCall($closure,$this->doubleNode($node->args));
+            }
+            must(called($node,[...self::FUNCTIONS,'array_shift','abort','compact','end','reset']) &&
+                !isset($this->helpers[(string)$node->name]),$node,'unsupported function in double');
+            $copy = clone $node;
+            $copy->name = new Name\FullyQualified((string)$node->name);
+            $copy->args = $this->doubleNode($node->args);
+            return $copy;
+        }
+        if ($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall || $node instanceof E\StaticCall) {
+            must($node->name instanceof Identifier &&
+                ($node->getAttribute('domainGuard') || !preg_match('/^(assert|expect|mock|should|markTest|fail$|toHave|toBe|toContain|toMatch)/i',(string)$node->name)),
+                $node,'test operation in double');
+        }
+        if ($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch ||
+            $node instanceof E\StaticPropertyFetch || $node instanceof E\Instanceof_) {
+            must($node->class instanceof Name ||
+                ($node instanceof E\New_ && $node->class instanceof T\Class_ && !$node->class->name),
+                $node,'dynamic class in double');
+        }
+        if ($node instanceof PhpParser\Node\Stmt) {
+            must($node instanceof T\Class_ || $node instanceof T\ClassMethod || $node instanceof T\Property ||
+                $node instanceof T\ClassConst || $node instanceof T\TraitUse || $node instanceof T\TraitUseAdaptation ||
+                $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
+                $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
+                $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
+        }
+        must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||
+            $node instanceof E\Exit_ || $node instanceof E\ShellExec || $node instanceof E\Print_ ||
+            $node instanceof PhpParser\Node\AttributeGroup),$node,'unsupported expression in double');
+        $copy = clone $node;
+        $copy->setAttribute('comments',[]);
+        foreach ($node->getSubNodeNames() as $key) {
+            $copy->$key = $this->doubleNode($node->$key,in_array($key,['type','types','returnType'],true));
+        }
+        return $copy;
+    }
+}

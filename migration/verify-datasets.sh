@@ -23,7 +23,7 @@ if ($r["standalone"]!==3 || count($r["cases"])!==11 ||
 ' "$dest/out/report.json"
 cat > "$dest/BlockedTest.php" <<'PHP'
 <?php
-dataset('later', fn()=>range(1,2));
+dataset('later', fn()=>range(1,1025));
 test('lazy',function($n){expect($n)->toBe(1);})->with('later');
 test('invalid row',function(int $n){expect($n)->toBe(1);})->with([1,'x']);
 PHP
@@ -40,7 +40,7 @@ function impureRows(): array {
 }
 function recursiveRows(): array { return recursiveRows(); }
 function argumentRows(int $n): array { return ['row'=>[$n]]; }
-function dynamicRows(): array { return ['row'=>[random_int(1,2)]]; }
+function dynamicRows(): array { return ['row'=>[random_int(1,unknownLimit())]]; }
 function duplicateRows(): array { return ['row'=>[1],'row'=>[2]]; }
 test('impure',function(int $n){ expect($n)->toBe(1); })->with(impureRows());
 test('recursive',function(int $n){ expect($n)->toBe(1); })->with(fn(): array => recursiveRows());
@@ -134,3 +134,64 @@ status=0
 php migration/unit.php "$dest/Mismatch.php" "$dest/mismatch" || status=$?
 test "$status" = 2
 test ! -f "$dest/mismatch/tests.rs"
+cat > "$dest/Labels.php" <<'PHP'
+<?php
+const SAMPLE_PATH = '/v1/sample';
+test('escaped',function(string $input) { expect($input)->not->toBeEmpty(); })->with([SAMPLE_PATH,"line\nnext"]);
+test('floating',function(float $n) { expect($n)->toBeLessThan(1); })->with([[0.0],[-50.0]]);
+function rowCallbacks(): array {
+    $make = function(int $n): int { return $n+1; };
+    return ['row'=>[['make'=>$make]]];
+}
+test('nested callback',function(array $entry) { expect($entry['make'](2))->toBe(3); })->with(rowCallbacks());
+PHP
+php migration/unit.php "$dest/Labels.php" "$dest/labels" || { cat "$dest/labels/report.json"; exit 1; }
+php -r '
+$cases=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR)["cases"];
+if (count($cases)!==5) exit(1);
+foreach (["/v1/sample","line\\nnext","(0.0)","(-50.0)"] as $i=>$fragment)
+    if (!str_contains($cases[$i]["name"],$fragment)) exit(1);
+' "$dest/labels/report.json"
+rustc --edition 2021 --test -Dwarnings "$dest/labels/tests.rs" -o "$dest/labels/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/labels/run"
+
+mkdir -p "$dest/tests/Arch" "$dest/database/schema"
+printf 'sample' > "$dest/database/schema/test-schema.sql"
+cat > "$dest/tests/Arch/FixtureTest.php" <<'PHP'
+<?php
+function boundedRows(): array { return ['row'=>[random_int(1,2)]]; }
+test('bounded random input',function(int $n){
+    expect($n)->toBeGreaterThan(0)->toBeLessThan(3);
+})->with(boundedRows());
+function pieces(int $n): string {
+    $left = $n - 1;
+    $parts = [];
+    while ($left>0) {
+        $size = min(3,$left);
+        $parts[] = str_repeat('a',$size);
+        $left -= $size + 1;
+    }
+    return implode('.',$parts);
+}
+test('local named fixtures',function(string $schema,string $value){
+    expect($schema)->toBe('sample');
+    expect($value)->toBe('aaa.aa');
+})->with(['sample'=>[file_get_contents(dirname(__DIR__,2).'/database/schema/test-schema.sql'),pieces(7)]]);
+PHP
+php migration/unit.php "$dest/tests/Arch/FixtureTest.php" "$dest/fixtures"
+rustc --edition 2021 --test -Dwarnings "$dest/fixtures/tests.rs" -o "$dest/fixtures/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/fixtures/run"
+
+cat > "$dest/products.php" <<'PHP'
+<?php
+dataset('values', ['one'=>[1],'two'=>[2]]);
+dataset('words', ['cat'=>['cat'],'dog'=>['dog']]);
+test('cartesian',function(int $value,string $word) {
+    expect($value)->toBeGreaterThan(0);
+    expect(strlen($word))->toBe(3);
+})->with('values','words');
+PHP
+php migration/unit.php "$dest/products.php" "$dest/products"
+rustc --edition 2021 --test -Dwarnings "$dest/products/tests.rs" -o "$dest/products/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/products/run" > "$dest/products/result"
+grep -q '4 passed; 0 failed' "$dest/products/result"

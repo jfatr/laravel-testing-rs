@@ -28,6 +28,8 @@ jobs:
       - run: |
           php migration/test.php
           php ci/test_junit.php
+          bash migration/verify-library-scopes.sh
+          php migration/browser/browser-test.php
           php migration/migrate.php baseline/tests/ParityTest.php "$RUNNER_TEMP/generated.rs"
           cmp "$RUNNER_TEMP/generated.rs" tests/migrated.rs
           cmp "$RUNNER_TEMP/generated.rs.json" tests/migrated.rs.json

@@ -2,12 +2,32 @@
 
 Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application.
 
+For handwritten Rust tests using Eloquent factories, see [Unit tests with an injected application](migration/UNIT.md#handwritten-eloquent-factory-tests).
+
 ## Integration versions
 
-Cargo fetches the Browser revision pinned in Cargo.toml and Cargo.lock.
-Use an account with read access to the private Browser repository. If you
-already use the Git CLI for private repositories, Cargo supports
-`CARGO_NET_GIT_FETCH_WITH_CLI=true`. No sibling checkout is required.
+Install the packaged runner with Rust 1.99 or newer. For migration, install
+PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
+LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
+The runner embeds the translator and uses laravel-browser-rs from crates.io.
+
+```sh
+cargo install laravel-testing-rs --version 0.1.2 --locked
+cargo laravel-test unit-check /tmp/new-inventory tests/Unit tests/Feature
+cargo laravel-test unit-bench /tmp/new-benchmark tests/Unit tests/Feature
+```
+
+Both commands require a new output directory. They compile and enumerate
+generated cases. Only unit-bench also executes cases with no PHP calls.
+Use trusted test sources in a disposable environment. Exit 2 means incomplete
+translation. summary.json separates translation, compilation and listing,
+and execution time. Service cases need a project bootstrap and are excluded
+from execution. Keep generated sources private.
+
+For Browser page objects use `cargo laravel-test browser-migrate` or
+`browser-batch`. These use the separate Browser compiler in
+`migration/browser`. The original `migrate` and `batch` commands remain
+available for existing projects.
 
 The optional TIA integration uses a separate Cargo subcommand. Install the
 compatible revision with read access to its repository.

@@ -15,4 +15,8 @@ $worker = new Worker(new ApplicationFactory($root), new FrankenPhpClient());
 $worker->boot();
 if (!$worker->application()->environment('testing')) throw new RuntimeException('Expected testing environment');
 $path = getenv('UNIT_OCTANE_CONTEXT');
-return [$worker,$path ? require $path : null];
+$context=$path ? require $path : null;
+if (getenv('UNIT_POOL')==='1' && getenv('UNIT_PROJECT')==='isolated' && $context) {
+    return [$worker,$context,null,static fn()=>true];
+}
+return [$worker,$context];

@@ -1,0 +1,40 @@
+
+// Drop the main future (and release its borrows) before running afterEach.
+async fn catch_case(
+    future: impl std::future::Future<Output = Result<()>>,
+) -> std::thread::Result<Result<()>> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::task::Poll;
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+        Ok(Poll::Pending) => Poll::Pending,
+        Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
+        Err(error) => Poll::Ready(Err(error)),
+    }).await
+}
+
+impl Application {
+    fn browser(directory: CaseDirectory, fixture: &std::path::Path) -> Result<Self> {
+        let bindings = directory.0.join("bindings.php");
+        let mut command = Command::new("php");
+        command.env("LARAVEL_TEST_EFFECTS", fixture.join("effects.jsonl"));
+        Self::spawn(Some(directory), bindings, command)
+    }
+}
+
+fn role_inputs(email: &Value, modules: Value) -> Result<(Option<&str>, Vec<String>)> {
+    let email = match email {
+        Null => None,
+        Text(bytes) => Some(std::str::from_utf8(bytes)?),
+        _ => return Err("invalid role email".into()),
+    };
+    if !modules.is_list() {
+        return Err("invalid role module list".into());
+    }
+    let Array(entries) = modules else { return Err("invalid role modules".into()); };
+    let names = entries.into_iter().map(|(_, item)| {
+        let Text(bytes) = item else { return Err("invalid role module".into()); };
+        Ok(String::from_utf8(bytes)?)
+    }).collect::<Result<_>>()?;
+    Ok((email, names))
+}

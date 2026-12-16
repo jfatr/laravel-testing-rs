@@ -1,3 +1,4 @@
+mod migration;
 mod plan;
 mod startup;
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json"
+    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json\nUnit: unit-check | unit-bench NEW_DIRECTORY [--helper=FILE] TEST_DIRECTORY ...\nBrowser: browser-migrate SOURCE.php tests/NEW.rs | browser-batch TEST_DIRECTORY NEW_PREFIX"
 )]
 struct Args {
     #[arg(long)]
@@ -62,13 +63,28 @@ fn main() -> Result<()> {
     if args.get(1).is_some_and(|s| s == "laravel-test") {
         args.remove(1);
     }
-    if let Some(op @ ("migrate" | "compare" | "batch" | "audit")) =
-        args.get(1).and_then(|s| s.to_str())
+    if let Some(
+        op @ ("migrate" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"
+        | "unit-batch" | "unit-audit" | "unit-build" | "browser-migrate" | "browser-batch"),
+    ) = args.get(1).and_then(|s| s.to_str())
     {
-        let status = Command::new("php")
-            .arg(format!("migration/{op}.php"))
+        let root = tempfile::tempdir()?;
+        migration::extract(root.path())?;
+        let script = op.replacen("browser-", "browser/", 1);
+        let mut php = Command::new("php");
+        if env::var_os("LARAVEL_TEST_PARSER_AUTOLOAD").is_none() {
+            let autoload = ["vendor/autoload.php", "tenancy/vendor/autoload.php"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|path| path.is_file())
+                .context("Install nikic/php-parser ^5 or set LARAVEL_TEST_PARSER_AUTOLOAD")?;
+            php.env("LARAVEL_TEST_PARSER_AUTOLOAD", autoload.canonicalize()?);
+        }
+        let status = php
+            .arg(root.path().join(format!("{script}.php")))
             .args(&args[2..])
             .status()?;
+        root.close()?;
         std::process::exit(status.code().unwrap_or(1));
     }
     let a = Args::parse_from(args);
@@ -359,8 +375,9 @@ fn main() -> Result<()> {
                 .collect();
             let count = if runner == "pest" {
                 let manifest = format!("tests/{}.rs.json", cfg.suite);
+                migration::extract(scratch.path())?;
                 let check = Command::new("php")
-                    .arg("migration/junit.php")
+                    .arg(scratch.path().join("junit.php"))
                     .arg(&manifest)
                     .arg(&junit)
                     .arg(a.pest.as_ref().unwrap())

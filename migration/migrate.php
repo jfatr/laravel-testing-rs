@@ -2,7 +2,7 @@
 declare(strict_types=1);
 // Only parse source. Never load a tested file or execute its closures.
 use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
-require __DIR__.'/../tenancy/vendor/autoload.php';
+require (getenv('LARAVEL_TEST_PARSER_AUTOLOAD') ?: __DIR__.'/../tenancy/vendor/autoload.php');
 require_once __DIR__.'/groups.php';
 require_once __DIR__.'/cases.php';
 require_once __DIR__.'/browser-cases.php';

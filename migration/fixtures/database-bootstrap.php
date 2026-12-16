@@ -39,6 +39,7 @@ $container->instance('db',$db->getDatabaseManager());
 $db->getConnection()->getSchemaBuilder()->create('accounts',function ($table) {
     $table->id();
     $table->string('name');
+    $table->softDeletes();
 });
 return new class {
     public Account $user;

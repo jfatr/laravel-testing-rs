@@ -13,11 +13,128 @@ require PHP. Generated files may contain private application data.
 Helper files after the output path are optional. Supply the same files to
 both commands. The compiler indexes global functions and literal constants without
 executing the files. It recognizes simple function_exists guards. It does
-not install Pest.php hooks, configure tenants or resolve runtime datasets.
+not install Pest.php hooks, configure tenants or provision runtime datasets.
 It records the source and helper hashes in the manifest. Pass the helper
 files referenced by the suite explicitly, as separate arguments after
 Pest.php. The compiler does not follow arbitrary includes. Keep that list
 fixed when comparing compiler versions.
+
+### Browser cases with a Laravel test context
+
+Use `--browser-page` only for browser tests. Pass shared scenario directories
+with `--sources` to both audit and generation. A static factory returning a
+bound scenario closure is compiled from its syntax, including its assertions.
+The generated Rust controls the test. The PHP adapter invokes application
+helpers on the context returned by the bootstrap. It forwards page commands
+to a separate Node process running Playwright. It aliases the three supported
+page types before loading the bootstrap, so existing type hints work without
+loading the Pest browser plugin.
+
+    php migration/unit-audit.php tests/Browser audit.json --browser-page --preserve-inactive --sources=tests/Browser/Shared
+    php migration/unit-batch.php out --browser-page --preserve-inactive --sources=tests/Browser/Shared tests/Browser/DemoTest.php
+    rustc --edition 2021 -Dwarnings out/tests.rs -o out/run
+    NODE_PATH="$PWD/baseline/node_modules" UNIT_BROWSER_URL=http://127.0.0.1:3101 UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
+
+Install Playwright from the baseline lockfile and its Chromium build before
+running. The bootstrap must return a prepared test object for the correct
+tenant, including any traits the file requires. Run against an isolated test
+application and frontend. The compiler does not provision them or run Pest
+hooks. A relative visit uses `UNIT_BROWSER_URL`. Each visit starts a fresh
+Chromium session, which is closed at case teardown. The adapter implements
+navigation, scripts, form input, keyboard actions, uploads, page checks and
+locator screenshots. Unknown commands fail. A translated test may still
+fail at runtime because of its fixtures, selectors or application state.
+
+Run `bash migration/verify-browser-page.sh` for a loopback-only browser
+regression that checks a successful case, a source skip and a failing
+condition. It uses a synthetic context and does not boot Laravel.
+
+### Conditional fixture registration
+
+A provider that chooses between a skip diagnostic and a loop of tests is
+compiled as two guarded Rust entries. The loop evaluates its rows at runtime.
+The manifest counts the declaration once, regardless of the runtime row count.
+The generated batch runner recognizes dynamic skip results. The standard
+`rustc --test` harness treats them as errors. Use the batch runner for these
+cases. Literal skip and todo markers remain ignored with `--preserve-inactive`.
+
+### Additional source directories
+
+Pass one or more `--sources=DIR` arguments to unit-audit.php, unit.php,
+unit-batch.php or unit-check.php to index PHP declarations recursively.
+Use the same paths for discovery, generation and verification.
+An explicit --sources=FILE.php indexes global application functions
+from a Composer autoload file, including declarations guarded by
+function_exists. Supply only trusted files. Discovery parses the source
+without executing it. The application bootstrap must load the functions.
+At runtime the adapter checks the declaring file digest before calling
+a function. By-reference signatures are excluded.
+
+Pass each shared JSON dataset as an explicit `--sources=FILE.json`.
+Directory scans skip JSON. A named provider can select a list by key,
+pair its labels with its records, or partition records by a negative
+line value. The compiler embeds those rows and records the input SHA-256
+in the report. Regenerate the suite after changing an input file.
+Run `bash migration/verify-json-datasets.sh` to check both registration
+and the rejection of undeclared files.
+
+Explicit lists of indexed enum cases keep their selected order.
+Dynamic unset keys must be non-integer strings at the final level to
+preserve PHP append indices. Literal usleep statements of up to two
+seconds compile to Rust delays. Application methods named assert…WithinLimit,
+assert…WithinLimits or assert…WithinBatchLimits must be public, non-static
+void methods declared under App. Calling one adds no assertion by itself.
+
+Tests calling Storage::fake directly take a shared lock for the entire
+case, including cleanup. The lock covers one Rust binary. Separate binaries
+still need separate disk roots or serial execution.
+
+    php migration/unit-audit.php "$APP/tests" report.json "$APP/tests/Pest.php" \
+        --sources="$APP/app/Enums" --sources="$APP/tests/Support/Fakes" \
+        --sources="$APP/tests/Support/Traits" --sources="$APP/tests/Support/Arch"
+
+An enum's cases can supply dataset rows in source order. The compiler also
+recognizes literal array tables returned by local parameterless helpers
+and integer arithmetic in named rows. An unresolved row still rejects
+the whole declaration. Rebuild whenever the indexed sources change.
+The manifest records the SHA-256 digests of referenced source declarations
+under `source_sha256`.
+
+For test classes under the Tests namespace, supported assertion methods
+are inlined into the Rust test. Instance assertions require an unambiguous
+method name. The adapter checks the receiver's class and source digest
+before accessing fields declared by the fake. Trait checks require a
+bootstrap context using the same trait. Static checks can read frozen
+string-to-integer count maps under `tests/Support/Arch/Baselines` with
+nikic/php-parser at runtime. The adapter parses those files as data.
+Dynamic includes and executable baseline expressions are unsupported.
+
+    bash migration/verify-sources.sh
+
+By default the manifest keeps inactive declarations in review. Pass
+`--preserve-inactive` to the audit and generator to retain unconditional
+`skip` and `todo` markers as separate inactive entries. Their Rust
+functions carry `#[ignore]` and fail if forced to run. The reason is
+recorded in the manifest. Unsupported modifiers stay in review.
+
+    php migration/unit-batch.php generated --preserve-inactive --helper=tests/Pest.php tests/ExampleTest.php
+    rustc --edition 2021 generated/tests.rs -o generated/run
+    UNIT_BOOTSTRAP=/absolute/path/to/trusted/bootstrap.php generated/run
+
+Use this batch runner for runtime skip predicates, including supported
+conditional groups and markTestSkipped. It counts a runtime skip as
+ignored. Rust libtest (`rustc --test`) supports static ignores only and
+reports a runtime skip as an error. Neither runner launches Pest.
+
+Supported architecture rules use application reflection and, for
+dependency checks, the architecture object description library. Rust
+checks the resulting facts. Presets and unsupported rules stay in review.
+Run `migration/verify-{inactive,architecture,state}.sh` individually with
+the application vendor autoloader as the first argument. Temporary file
+operations use a private directory per case. Availability checks for gs
+and pdftk inspect executable paths without running a shell.
+
+### Reading audit results
 
 The audit counts declarations for which translation succeeded. A dataset
 may generate multiple Rust cases. Neither count measures executed cases,
@@ -60,6 +177,66 @@ Even a successful check cannot verify application setup, shared hooks,
 data isolation or parity with Pest. Executable batches still reject
 incomplete files.
 
+## Handwritten Eloquent factory tests
+
+The `unit` option on `#[laravel_test]` injects a PHP Unit session.
+Import `laravel_testing::unit::TestApp` for these tests. The HTTP and
+browser tests keep their existing `laravel_testing::TestApp` and macro
+options. Use a separate test binary for handwritten Unit tests.
+
+```rust
+use laravel_testing::{laravel_test, unit::{Model, Result, TestApp}};
+
+struct User;
+
+impl Model for User {
+    const CLASS: &'static str = r"App\Models\User";
+}
+
+#[laravel_test(unit)]
+async fn creates_a_user(app: TestApp) -> Result<()> {
+    let user = app.factory::<User>().create().await?;
+    assert!(user.exists());
+    assert!(!user.key().is_empty());
+    Ok(())
+}
+```
+
+The marker selects an Eloquent class at runtime. PHP runs its default
+factory and checks the database for the returned key. The Rust result
+stores that key and a snapshot of the check. It does not expose every
+model attribute or issue another query when `exists()` is called.
+The Unit transport makes synchronous calls on the test's own thread.
+Short printable ASCII strings without spaces use a direct token (1–512
+bytes). Arbitrary bytes retain hexadecimal encoding. Large repeated or
+periodic strings use bounded compact tokens only after an exact byte
+comparison. Regenerate the Rust binary and PHP adapter together when
+changing this protocol. The private build cache hashes both files.
+
+For a self-contained smoke test, supply a Composer installation with
+Laravel, Octane and Faker. The script creates a temporary SQLite
+application and checks that two tests share a process and connection
+without sharing rows.
+
+    bash migration/verify-manual.sh /absolute/path/to/vendor/autoload.php
+
+For your own application use a disposable testing database with its
+schema already prepared. The CLI bootstrap must load Composer and boot
+the Laravel console kernel. The Octane launcher uses its own bootstrap.
+An optional UNIT_OCTANE_CONTEXT closure can prepare each sandbox.
+
+    UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php cargo test --example unit
+    cargo test --example unit --no-run
+    UNIT_LARAVEL_ROOT=/absolute/path/to/app php migration/octane.php \
+        migration/unit/octane-bootstrap.php 4 --manual --reuse /path/to/test-binary
+
+Use the test executable printed by Cargo. Omit `--reuse` for per-case
+forking. The launcher boots the application with APP_ENV=testing.
+The adapter starts a transaction on each selected model connection and
+rolls it back after the case. Factory callbacks that write to other
+connections, commit transactions or perform external actions need
+separate isolation. Keep those tests on disposable infrastructure.
+
 ## Application setup
 
 Keep the binary beside adapter.php, bindings.php and strict.php. The last
@@ -99,8 +276,12 @@ the HTTP browser runner and needs no running FrankenPHP server. Directly
 running a binary with UNIT_BOOTSTRAP retains the original CLI path.
 
 For tests using $this, set UNIT_OCTANE_CONTEXT to the absolute path of a
-PHP file returning a closure. The closure receives the sandbox application
-and returns a fresh test object per task. A custom launcher bootstrap can
+PHP file returning a closure. It receives the sandbox application, generated
+case ID and directory containing the bindings. A legacy or manual binary
+can supply an empty ID. Return a fresh test object per task. If the test
+needs teardown, return `new PestRustUnit\OctaneCase($test, $test->close(...))`.
+The launcher calls the close callback after releasing adapter handles,
+including when a case fails, before reporting success. A custom launcher bootstrap can
 instead return [booted Worker, context closure or null]. Send diagnostics
 to stderr. Boot the worker in the testing environment only.
 
@@ -155,7 +336,7 @@ control. Run the build command after editing tests or helpers.
         php migration/octane.php migration/unit/octane-bootstrap.php 6 --reuse "$binary"
 
 The builder prints the executable path to stdout. It hashes the ordered
-inputs, helpers, translator, runtime, available parser dependency metadata
+inputs, helpers, PHP files indexed via --sources, translator, runtime, available parser dependency metadata
 and PHP and Rust versions. It checks generated files on a hit and uses
 rustc incremental compilation on a miss. Test results are never cached.
 Use a dedicated directory trusted by the current user. Delete the cache
@@ -166,6 +347,47 @@ This binary accepts --list and --test-threads=N. Each thread runs multiple
 cases and reports failures by case ID. Use the rustc --test command above
 for other libtest flags. Omit --reuse for per-case fork isolation. With
 --reuse, only successful tasks return their open pipes to the pool.
+
+### Timing and process isolation
+
+Set `UNIT_REPORT_CASES=1` for batch and case records on stderr. A batch
+number indexes the binaries in launch order, starting at zero. Each PASS,
+FAIL or SKIP line contains the case ID and wall seconds, including lock
+waits. Look up the PHP file and line in that binary's report.json.
+
+With `UNIT_PROFILE_CASES=1`, Octane also prints PROFILE followed by the
+case ID and three durations in nanoseconds. These cover context creation,
+the session including callbacks and transport, and context cleanup. Time
+spent waiting for a worker, booting a fresh process, and closing the
+transport falls outside these three intervals. Parallel durations overlap.
+
+A custom worker bootstrap can optionally return a third element, a closure
+taking the case ID and bindings directory. Returning true runs that case
+in a fresh PHP executable with the same bootstrap and slot number. This is
+useful for OS libraries that cannot run after fork without exec. This mode
+requires isolated slots. `UNIT_OCTANE_SLOT` is one-based.
+
+### Reuse within a generated batch
+
+For a sequence of named binaries built by unit-build.php, a bootstrap may
+return a fourth element, a closure taking the bindings directory. Run with
+`--batch-reuse` before the binaries. A true result opts the entire binary
+into one child per active slot. Rust reuses its channel until it exits or
+a case fails. The controller waits for those children to exit before the
+next binary starts, including their PHP shutdown handlers. A nonzero child
+exit fails the run. False or a missing callback preserves case isolation,
+including any per-case fresh process selection. Do not opt in a batch
+that needs that selection, relies on fresh PHP statics, or uses libtest.
+
+By default, fake storage disks use a lock across the binary. Only a
+controller that verifies separate Laravel parallel tokens for every
+worker may set `UNIT_OCTANE_DISKS=token`. Explicit paths under the testing
+disk directory still acquire the lock.
+
+### Support Unit and Feature suites
+
+The [Support harness](support/README.md) connects these hooks to Support's
+Laravel test lifecycle and database setup. It requires a disposable checkout.
 
 ## Translation scope
 
@@ -200,7 +422,11 @@ file_get_contents reads existing local files without stream wrappers.
 A require of database_path('operations/example.php') runs in PHP at test
 time. Only literal filenames made of letters, digits, underscores and
 hyphens with a .php extension in that directory are accepted. The
-compiler never executes the operation during analysis.
+compiler never executes the operation during analysis. Migration files
+are limited to timestamped PHP basenames under database/migrations.
+Environment helpers can save and restore the worker's environment. CLI
+fixtures use a case-local executable with a literal output script. The
+adapter never searches the host PATH for an absent fixture.
 
 Literal fopen calls for php://memory and php://temp create a stream
 owned by the current case. The adapter checks the handle before CSV,
@@ -214,6 +440,10 @@ directories are supported. Writes require a canonical parent and reject
 links. Cleanup removes residual entries without following symbolic links,
 including after a Rust assertion fails. Application code still has its
 normal permissions and sees the original system temporary directory.
+For tests using Tests\\Support\\TemporaryTestDirectory::path or cleaning
+up an export's tempFilePath, the Rust runner starts a fresh PHP CLI process
+with a dedicated sys_temp_dir. This also isolates application-created
+files. These tests require UNIT_BOOTSTRAP and reject Octane execution.
 Review tests that expect application and fixture paths to match.
 
 Dynamic factory states must be public instance methods on a concrete
@@ -256,7 +486,9 @@ source location constants.
 
 Certificate fixtures require the PHP OpenSSL extension. The adapter tracks
 keys, signing requests and certificates created by this case. It accepts
-only those objects for inspection and export to a local variable. Custom
+only those objects for inspection and export to a local variable.
+An unencrypted export can be re-imported within the same case after
+matching its digest against the local fixture registry. Custom
 OpenSSL config files and caller-supplied keys are unsupported. Use synthetic
 data only and keep fixture output out of logs.
 
@@ -302,7 +534,9 @@ location constants require review. Variable constructors accept only
 the exact names of imported App classes. An unlisted class fails the
 case at runtime. Object expressions support ::class. Variable class
 names support zero-argument query(), factory(), withoutGlobalScopes()
-and addGlobalScope() on Eloquent models and cases() on enums. Other dynamic static calls require review. PHP concatenation of strings, integers, booleans and
+and addGlobalScope() on Eloquent models, cases() on enums and zero-argument
+model() and type() calls on JSON:API schema classes. Other dynamic static
+calls require review. PHP concatenation of strings, integers, booleans and
 null is evaluated in Rust, preserving binary strings.
 
 A registration loop can iterate over a literal array with unique string
@@ -322,7 +556,7 @@ with duplicate counters. Multiple with modifiers form a Cartesian product
 in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
-A parameterless, untyped function or arrow returning a literal table
+A parameterless function or arrow returning a literal table with an optional array return type
 can provide rows without running registration code. File constants can
 supply tables directly. The compiler also understands array_keys and
 array_values on tables with explicit, unique, nonnumeric string keys.
@@ -395,7 +629,8 @@ require review. A helper returning early leaves its caller running.
 
 Array spreads and callbacks with by-value captures are supported.
 array_map and array_filter accept closures and selected PHP builtins
-such as strval and is_string. Callback variables must hold closures.
+such as strval and is_string. Callback variables can hold closures or callable pairs of an App class
+and its public static method, such as a filter from application configuration.
 For multiple input arrays PHP handles key normalization and padding.
 PHP binds named arguments and supported defaults including class
 constants, then calls the Rust callback body. Callbacks can check results
@@ -526,7 +761,24 @@ and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test
 body is wrapped. Setup and cleanup failures propagate independently.
-Exception codes, multiple throws modifiers and skipped tests go to review.
+An inline expectException or expectExceptionMessage starts at the next
+statement. Exceptions before that point still fail the test. Exception
+codes and multiple exception specifications go to review.
+
+A literal repeat count creates separate rows with independent setup and
+cleanup. A supported conditional skip or markTestSkipped runs the original
+predicate at runtime. The native batch runner reports skips separately from
+passes. Rust libtest cannot mark a running test ignored, so its direct
+runner returns a Skipped error in this situation. Use the batch runner for
+execution when the suite relies on conditional skips.
+
+Named datasets can project finite lists and maps through supported AST
+expressions. Discovery never runs callbacks. Nonliteral inputs such as
+dates and constructed objects are created in the generated case, after
+setup. Check clock-sensitive rows when comparing against Pest registration
+time. Mock-only cases require registered expectations and successful
+Mockery verification. A pending queue dispatch is released before the
+next assertion.
 Property reads can use a variable name. For Countable objects, toHaveCount
 and toBeEmpty inspect the PHP object without replacing the chain subject.
 Catch clauses match PHP classes and interfaces and can use the exception
@@ -534,7 +786,28 @@ object. Unmatched exceptions propagate. A failed assertion still triggers
 the generated finally and cleanup blocks. A process crash or transport
 failure can prevent cleanup.
 
+A helper may return a positional array of callbacks, including a match
+with separate arrays in each arm. The compiler lowers an expectation
+inside an untyped arrow callback only when its result is discarded by
+the test or by a verified trait method. Wider datasets keep their full
+row labels when the test accepts only the leading positional arguments.
+Extra values must be literals or unevaluated arrow functions with parameters.
+
+Collection projections can read indexed enum backing values, exclude a
+named case by identity, and build named rows from bounded integer ranges.
+Multiple for-loop initializers run in source order. A break skips the
+update expression. An exception handler that verifies a caught error
+and returns can bypass a terminal failure. The failure on success runs
+outside the catch so it cannot satisfy the exception expectation.
+
 ## Verification
+
+    bash migration/verify-string-transport.sh
+    bash migration/verify-case-semantics.sh /absolute/path/to/vendor/autoload.php
+    bash migration/verify-projections.sh
+
+The first command requires PHPUnit and Mockery. It checks both successful
+cases and deliberately unmet expectations, including a skipped case.
 
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh
@@ -599,3 +872,58 @@ travels to Rust for immediate validation. A changed helper file or a
 different number of observed checks fails the case. Other assertion
 patterns remain subject to review. See `migration/verify-fixtures.sh`
 for a complete example.
+
+For commands that clean up a literal `tests/Support/Fixtures/<folder>/`
+glob with a named `tmp-` prefix, the isolated adapter redirects the
+booted application's base path to a fresh temporary tree. This requires
+a Laravel application with `setBasePath`. The original root is restored
+at session cleanup. Tests reading unrelated files through the base path
+may require additional fixtures. Explicit UUID test directories under
+`storage_path('app/...-test-'.Str::uuid()->toString())` are also placed
+in private temporary storage. The file adapter checks every removal.
+
+For built-in architecture presets, supply the matching project version with
+`--sources=vendor/pestphp/pest/src/ArchPresets`. The compiler reads the PHP
+syntax without loading Pest. Unsupported rule chains remain in review.
+Run `migration/verify-architecture.sh path/to/vendor/autoload.php` to check
+both conforming and deliberately failing examples. Setup callbacks must execute
+a check in the test body, even when their assertions were defined in a hook.
+
+Bounded integer ranges can use `max(1, (int) env(...))` with integer defaults
+and process variables ending in `_SEED` or `_SEEDS`. Export overrides before
+translation and regenerate when they change. The compiler does not read
+Laravel's .env file. Each generated case seeds the application process when
+the source calls `mt_srand`. Nested literal registration providers produce one
+Rust test per combination and reject duplicate labels.
+
+The bounded PostgreSQL race helper runs only with a private PHP CLI process.
+A Rust callback performs the competing work in the child while the holder
+polls for a lock and commits. Both the group and the case may declare runtime
+skip predicates. Run `bash migration/verify-races.sh` with pcntl and posix
+to exercise the process boundary without a database.
+
+For registries that list constructor-free definitions, index both the
+registry and the definitions with `--sources`, together with the enum used
+to select the rows. The compiler reads literal getters and the enum match
+as syntax. It assumes the default registry has no runtime overrides.
+Regenerate when changing definitions or their registration order.
+
+The local storage fixture recognizes the loopback MinIO health check on
+port 9000. It keeps both the source skip reason and the guard on cleanup.
+Only run these cases with a disposable test bucket. The generated test
+retains the original upload and deletion operations. An indexed
+`tests/Support/*/concurrency_probe.php` is executable application code.
+Include only trusted sources. The isolated CLI runner checks its path,
+digest, temporary files and testing environment before starting the process.
+A real lock test requires a dedicated test Redis store.
+
+Run `bash migration/verify-infrastructure.sh` to test registry expansion,
+a synthetic subprocess, source drift and a simulated unavailable endpoint.
+It needs neither Redis nor MinIO.
+
+Bound service expressions run in the declared application class scope.
+The generated Rust case checks the returned value. Public boolean predicates
+on application services and void domain guards do not count as assertions.
+Indexed public static fixture properties use isolated CLI processes.
+Use `bash migration/verify-application-callbacks.sh` to exercise shared
+constructor inputs, private calls and helper state.

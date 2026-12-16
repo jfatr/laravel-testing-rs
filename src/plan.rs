@@ -66,7 +66,10 @@ pub fn validate(plan: &Value, suite: &str, listed: &BTreeSet<&str>) -> Result<BT
     let target = target(plan, suite)?;
     let entries: Vec<String> = serde_json::from_value(target["listed"].clone())?;
     let names = entries.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    ensure!(names.len() == entries.len(), "duplicate TIA inventory entry");
+    ensure!(
+        names.len() == entries.len(),
+        "duplicate TIA inventory entry"
+    );
     ensure!(&names == listed, "TIA and libtest inventories differ");
     let choices: Vec<String> = serde_json::from_value(target["selected"].clone())?;
     let count = choices.len();
@@ -126,11 +129,27 @@ mod tests {
         let cmd = command("contract", true);
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
-            ["laravel-tia", "run", "--plan-json", "--cargo-arg", "--locked",
-             "--cargo-arg", "--test", "--cargo-arg", "contract", "--cargo-arg",
-             "--features", "--cargo-arg", "octane-lab"]
+            [
+                "laravel-tia",
+                "run",
+                "--plan-json",
+                "--cargo-arg",
+                "--locked",
+                "--cargo-arg",
+                "--test",
+                "--cargo-arg",
+                "contract",
+                "--cargo-arg",
+                "--features",
+                "--cargo-arg",
+                "octane-lab"
+            ]
         );
-        assert!(!command("parity", false).get_args().any(|arg| arg == "--features"));
+        assert!(
+            !command("parity", false)
+                .get_args()
+                .any(|arg| arg == "--features")
+        );
     }
 
     #[test]
@@ -139,14 +158,17 @@ mod tests {
         let mut plan = serde_json::json!({"version":1,"build_s":0.2,"full_reason":null,
             "targets":{"app::suite":{"listed":["a","b"],"selected":["b"],"all":false,
             "executable":"/tmp/suite"}}});
-        assert_eq!(validate(&plan, "suite", &listed).unwrap(), BTreeSet::from(["b".to_string()]));
+        assert_eq!(
+            validate(&plan, "suite", &listed).unwrap(),
+            BTreeSet::from(["b".to_string()])
+        );
         plan["full_reason"] = "missing map".into();
         assert!(validate(&plan, "suite", &listed).is_err());
         plan["full_reason"] = Value::Null;
-        plan["targets"]["app::suite"]["selected"] = serde_json::json!(["b","b"]);
+        plan["targets"]["app::suite"]["selected"] = serde_json::json!(["b", "b"]);
         assert!(validate(&plan, "suite", &listed).is_err());
-        plan["targets"]["app::suite"]["selected"] = serde_json::json!(["a","b"]);
-        plan["targets"]["app::suite"]["listed"] = serde_json::json!(["a","a","b"]);
+        plan["targets"]["app::suite"]["selected"] = serde_json::json!(["a", "b"]);
+        plan["targets"]["app::suite"]["listed"] = serde_json::json!(["a", "a", "b"]);
         assert!(validate(&plan, "suite", &listed).is_err());
         plan["targets"]["app::suite"]["executable"] = false.into();
         assert!(target(&plan, "suite").is_err());

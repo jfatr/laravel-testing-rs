@@ -1,0 +1,127 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Scalar as S, Name, Identifier, ArrayItem};
+
+// Expand finite dataset expressions as syntax. Nothing from a test or its
+// application is loaded during discovery, including collection callbacks.
+trait UnitDatasetExpressions
+{
+    private function projectRow(E $fn, array $values): E
+    {
+        must($fn instanceof E\ArrowFunction && !$fn->byRef && !$fn->attrGroups &&
+            count($fn->params)===count($values),$fn,'dataset projection');
+        $bindings = [];
+        foreach ($fn->params as $i=>$param) {
+            must(!$param->byRef && !$param->variadic && !$param->default && !$param->attrGroups &&
+                $param->var instanceof E\Variable && is_string($param->var->name),$param,'dataset parameter');
+            $value = $values[$i];
+            must($this->literalParameter($param->type,$value) ||
+                ($value instanceof E\ClassConstFetch && $param->type instanceof Identifier &&
+                    (string)$param->type==='int'),$param,'dataset projection type');
+            $bindings[$param->var->name] = $value;
+        }
+        $visitor = new class($bindings) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $bindings) {}
+            public function enterNode(PhpParser\Node $node) {
+                must(!$node instanceof E\Closure && !$node instanceof E\ArrowFunction,$node,'nested projection');
+                if ($node instanceof E\Variable) {
+                    must(is_string($node->name) && isset($this->bindings[$node->name]),$node,'captured dataset variable');
+                    return clone $this->bindings[$node->name];
+                }
+                return null;
+            }
+            public function leaveNode(PhpParser\Node $node) {
+                if (!$node instanceof S\InterpolatedString) return null;
+                $text = '';
+                foreach ($node->parts as $part) {
+                    must($part instanceof S\String_ || $part instanceof S\Int_ ||
+                        $part instanceof PhpParser\Node\InterpolatedStringPart,$part,'dataset interpolation');
+                    $text .= $part->value;
+                }
+                return new S\String_($text,$node->getAttributes());
+            }
+        };
+        $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor(),$visitor);
+        $result = $tree->traverse([$fn->expr])[0];
+        must($this->literalParameter($fn->returnType,$result),$fn,'dataset projection result');
+        return $result;
+    }
+
+    private function expandDataset(E $expr): E
+    {
+        if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier &&
+            (string)$expr->name==='all' && $expr->var instanceof E\MethodCall &&
+            $expr->var->name instanceof Identifier && (string)$expr->var->name==='mapWithKeys' &&
+            called($expr->var->var,['collect'])) {
+            argsOf($expr,0);
+            [$source] = argsOf($expr->var->var,1);
+            [$fn] = argsOf($expr->var,1);
+            must($source instanceof E\Array_ && $this->constantValue($source),$source,'literal collection');
+            $items = $seen = [];
+            foreach ($source->items as $index=>$item) {
+                $values = [$item->value];
+                if ($item->key) {
+                    must($item->key instanceof S\String_ && !is_numeric($item->key->value) &&
+                        !isset($seen[$item->key->value]),$item,'collection key');
+                    $seen[$item->key->value] = true;
+                }
+                if ($fn instanceof E\ArrowFunction && count($fn->params)===2) $values[] = $item->key ?? new S\Int_($index);
+                $row = $this->projectRow($fn,$values);
+                must($row instanceof E\Array_ && count($row->items)===1 &&
+                    $row->items[0]->key instanceof S\String_,$row,'named collection row');
+                $items[] = $row->items[0];
+            }
+            return new E\Array_($items,$expr->getAttributes());
+        }
+        if (called($expr,['array_map']) && count($expr->args)===2) {
+            [$fn,$range] = argsOf($expr,2);
+            if (!called($range,['range'])) return $expr;
+            [$first,$last] = argsOf($range,2);
+            must($first instanceof S\Int_ && $last instanceof S\Int_ &&
+                abs($last->value-$first->value)<1024,$range,'bounded dataset range');
+            $items = [];
+            foreach (range($first->value,$last->value) as $n) {
+                $items[] = new ArrayItem($this->projectRow($fn,[new S\Int_($n)]));
+            }
+            return new E\Array_($items,$expr->getAttributes());
+        }
+        if (called($expr,['array_fill_keys']) && count($expr->args)===2) {
+            [$keys,$value] = argsOf($expr,2);
+            $keys = $this->expandDataset($keys);
+            if (!$keys instanceof E\Array_ || !$this->literalValue($value)) return $expr;
+            $items = [];
+            foreach ($keys->items as $key) {
+                must($key && !$key->byRef && !$key->unpack && $key->value instanceof S\String_ &&
+                    !is_numeric($key->value),$keys,'dataset fill key');
+                $items[] = new ArrayItem($value,$key->value);
+            }
+            return new E\Array_($items,$expr->getAttributes());
+        }
+        if (!$expr instanceof E\Array_) return $expr;
+        $items = [];
+        foreach ($expr->items as $item) {
+            must($item && !$item->byRef,$expr,'dataset reference');
+            $value = $this->expandDataset($item->value);
+            if ($item->unpack) {
+                // A spread inside a named argument may still be a supported
+                // runtime expression. Keep it intact for datasetBuilder().
+                // datasetRows() rejects unresolved spreads at table level.
+                if (!$value instanceof E\Array_) {
+                    $items[] = $item;
+                    continue;
+                }
+                foreach ($value->items as $entry) {
+                    must(!$entry->key || $entry->key instanceof S\String_ && !is_numeric($entry->key->value),
+                        $entry,'dataset spread key');
+                    $items[] = $entry;
+                }
+            } else {
+                $copy = clone $item;
+                $copy->value = $value;
+                $items[] = $copy;
+            }
+        }
+        return new E\Array_($items,$expr->getAttributes());
+    }
+}
