@@ -1206,7 +1206,7 @@ final class UnitCompiler
             $this->recordCheck();
             return;
         }
-        if ($this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
+        if ($this->fakeCounterCheck($x) || $this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
         if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\NullsafeMethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {

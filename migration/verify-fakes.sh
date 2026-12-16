@@ -82,6 +82,78 @@ run_case() {
     "$dest/$1/run"
 }
 run_case example
+(
+export UNIT_BOOTSTRAP="$dest/counter-boot.php"
+cat > "$dest/counter-boot.php" <<'PHP'
+<?php
+namespace App;
+enum Channel: string { case Mail = 'mail'; case Push = 'push'; }
+require __DIR__.'/recorder.php';
+PHP
+cat > "$dest/recorder.php" <<'PHP'
+<?php
+declare(strict_types=1);
+namespace Tests\Support\Fakes\Delivery;
+use App\Channel;
+final class Recorder {
+    private array $log = [];
+    public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; }
+    public function assertSendCalled(int $times = 1): void {
+        $seen = count($this->log);
+        expect($seen)->toBe($times,"expected $times but saw $seen");
+    }
+    public function assertSendCalledFor(Channel $channel, int $times = 1): void {
+        $seen = count(array_filter($this->log,fn(array $entry) => $entry['via'] === $channel->value));
+        expect($seen)->toBe($times,"wrong count for {$channel->value}");
+    }
+    public function assertOtherCalled(int $times): void {
+        $seen = count($this->log);
+        expect($seen)->toBe($times);
+        throw new \LogicException('extra behavior must not be dropped');
+    }
+}
+PHP
+cat > "$dest/counters.php" <<'PHP'
+<?php
+use Tests\Support\Fakes\Delivery\Recorder;
+use App\Channel;
+test('all calls',function(){
+    $recorder = new Recorder();
+    $recorder->assertSendCalled(0);
+    $recorder->send(Channel::Mail);
+    $recorder->assertSendCalled();
+    $recorder->send(Channel::Push);
+    $recorder->assertSendCalled(times: 2);
+});
+test('filtered calls',function(){
+    $recorder = new Recorder();
+    $recorder->send(Channel::Mail);
+    $recorder->assertSendCalledFor(Channel::Push,0);
+    $recorder->assertSendCalledFor(Channel::Mail);
+});
+PHP
+compile_counters() {
+    php migration/unit.php "$dest/$1.php" "$dest/$1" "$dest/recorder.php" || { cat "$dest/$1/report.json"; exit 1; }
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_counters counters
+"$dest/counters/run"
+sed -e 's/times: 2/times: 1/' -e 's/Channel::Push,0/Channel::Push,1/' "$dest/counters.php" > "$dest/wrong.php"
+echo 'test("wrong receiver",function(){ (new stdClass())->assertSendCalled(); });' >> "$dest/wrong.php"
+compile_counters wrong
+if "$dest/wrong/run" > "$dest/errors" 2>&1; then exit 1; fi
+for detail in '0 passed; 3 failed' 'expected 1 but saw 2' 'wrong count for push' 'Unexpected counter receiver'; do
+    grep -q "$detail" "$dest/errors" || { cat "$dest/errors"; exit 1; }
+done
+sed 's/assertSendCalled(0)/assertOtherCalled(0)/' "$dest/counters.php" > "$dest/extra.php"
+status=0
+php migration/unit.php "$dest/extra.php" "$dest/extra" "$dest/recorder.php" || status=$?
+test "$status" = 2
+grep -q 'unsupported assertOtherCalled' "$dest/extra/report.json"
+echo '// changed' >> "$dest/recorder.php"
+if "$dest/counters/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q 'Counter source changed' "$dest/errors"
+)
 cat > "$dest/ranges.php" <<'PHP'
 <?php
 use App\SampleResponse;

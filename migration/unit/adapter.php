@@ -527,6 +527,13 @@ function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\T
     return $response;
 }
 
+function checkedCounter(object $fake, string $hash, \Closure $read): \Closure
+{
+    $file = (new \ReflectionClass($fake))->getFileName();
+    if (!$file || hash_file('sha256',$file)!==$hash) throw new \Error('Counter source changed');
+    return $read->bindTo($fake,$fake);
+}
+
 function responseStatus(mixed $response): int
 {
     if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');

@@ -12,6 +12,7 @@ trait UnitHelpers
     private array $helpers = [];
     private array $expanding = [];
     private array $fixtureHashes = [];
+    private array $fakeCounters = [];
 
     private function unwrapGuardedHelper(T $stmt): T
     {
@@ -99,7 +100,13 @@ trait UnitHelpers
             $imports = [];
             $strict = false;
             foreach ($tree as $stmt) {
-                if ($stmt instanceof T\Namespace_) throw new DomainException('Expected global helper file');
+                if ($stmt instanceof T\Namespace_) {
+                    if (!$stmt->name || !str_starts_with((string)$stmt->name,'Tests\\Support\\Fakes\\')) {
+                        throw new DomainException('Expected global helper file or test fake');
+                    }
+                    $this->indexFakeCounters($stmt,hash('sha256',$source));
+                    continue;
+                }
                 if ($stmt instanceof T\Declare_ && (string)$stmt->declares[0]->key==='strict_types') {
                     $strict = $stmt->declares[0]->value->value===1;
                 }
@@ -129,6 +136,113 @@ trait UnitHelpers
                 $this->fixtures[$name] = [$stmt,$imports,$strict];
             }
         }
+    }
+
+    // Explicit helper inputs only. Read the fake's call log without running
+    // its Pest method. Never substitute a count for a more complex assertion.
+    private function indexFakeCounters(T\Namespace_ $scope, string $hash): void
+    {
+        global $pp;
+        $imports = [];
+        foreach ($scope->stmts as $stmt) {
+            if ($stmt instanceof T\Use_ && $stmt->type===T\Use_::TYPE_NORMAL) {
+                foreach ($stmt->uses as $use) $imports[(string)$use->getAlias()] = (string)$use->name;
+                continue;
+            }
+            if (!$stmt instanceof T\Class_ || !$stmt->name) continue;
+            $class = $scope->name.'\\'.$stmt->name;
+            foreach ($stmt->getMethods() as $method) {
+                $name = (string)$method->name;
+                if (!preg_match('/^assert[A-Z].*Called(?:For)?$/D',$name) || !$method->isPublic() ||
+                    $method->isStatic() || $method->byRef || !$method->returnType instanceof Identifier ||
+                    (string)$method->returnType!=='void' ||
+                    count($method->stmts ?? [])!==2 || !in_array(count($method->params),[1,2],true)) continue;
+                [$first,$last] = $method->stmts;
+                $set = $first->expr ?? null;
+                $check = $last->expr ?? null;
+                if (!$first instanceof T\Expression || !$last instanceof T\Expression ||
+                    !$set instanceof E\Assign || !$set->var instanceof E\Variable || !is_string($set->var->name) ||
+                    !called($set->expr,['count']) || !$check instanceof E\MethodCall ||
+                    !$check->name instanceof Identifier || (string)$check->name!=='toBe' ||
+                    !called($check->var,['expect'])) continue;
+                $params = $method->params;
+                $times = $params[count($params)-1];
+                if (!$times->type instanceof Identifier || (string)$times->type!=='int' ||
+                    $times->byRef || $times->variadic || ($times->default && !$times->default instanceof S\Int_)) continue;
+                $actual = $set->var->name;
+                $expected = $times->var->name;
+                if ($actual===$expected) continue;
+                try {
+                    [$subject] = argsOf($check->var,1);
+                    $args = argsOf($check,count($check->args)===2 ? 2 : 1);
+                    [$items] = argsOf($set->expr,1);
+                    if (!$subject instanceof E\Variable || $subject->name!==$actual ||
+                        !$args[0] instanceof E\Variable || $args[0]->name!==$expected) continue;
+                    $signature = '';
+                    $allowed = [$actual,$expected];
+                    if (count($params)===2) {
+                        $key = $params[0];
+                        if (!$key->type instanceof Name || !$key->type->isUnqualified() ||
+                            $key->byRef || $key->variadic || $key->default ||
+                            !called($items,['array_filter'])) continue;
+                        $type = $imports[(string)$key->type] ?? '';
+                        if (!str_starts_with($type,'App\\') || in_array($key->var->name,$allowed,true)) continue;
+                        $allowed[] = $key->var->name;
+                        $signature = '\\'.$type.' $'.$key->var->name.', ';
+                        [$items,$filter] = argsOf($items,2);
+                        if (!$filter instanceof E\ArrowFunction || count($filter->params)!==1 ||
+                            $filter->byRef || $filter->returnType || $filter->attrGroups ||
+                            !$filter->expr instanceof E\BinaryOp\Identical) continue;
+                        $row = $filter->params[0];
+                        $left = $filter->expr->left;
+                        $right = $filter->expr->right;
+                        if (!$row->type instanceof Identifier || (string)$row->type!=='array' ||
+                            $row->byRef || $row->variadic || $row->default || $row->attrGroups ||
+                            $row->var->name===$key->var->name ||
+                            !$left instanceof E\ArrayDimFetch || !$left->dim instanceof S\String_ ||
+                            !$left->var instanceof E\Variable || $left->var->name!==$row->var->name ||
+                            !$right instanceof E\PropertyFetch || !$right->var instanceof E\Variable ||
+                            $right->var->name!==$key->var->name || !$right->name instanceof Identifier ||
+                            (string)$right->name!=='value') continue;
+                    }
+                } catch (DomainException) { continue; }
+                if (!$items instanceof E\PropertyFetch || !$items->var instanceof E\Variable ||
+                    $items->var->name!=='this' || !$items->name instanceof Identifier) continue;
+                $message = $args[1] ?? new S\String_('');
+                if (!$message instanceof S\String_ && !$message instanceof S\InterpolatedString) continue;
+                foreach ($message->parts ?? [] as $part) {
+                    if ($part instanceof PhpParser\Node\InterpolatedStringPart) continue;
+                    if ($part instanceof E\PropertyFetch && $part->name instanceof Identifier &&
+                        (string)$part->name==='value' && count($params)===2 &&
+                        $part->var instanceof E\Variable && $part->var->name===$key->var->name) continue;
+                    if (!$part instanceof E\Variable || !in_array($part->name,$allowed,true)) continue 2;
+                }
+                $signature .= 'int $'.$expected.($times->default ? ' = '.$times->default->value : '');
+                $closure = 'function ('.$signature.') { '.$pp->prettyPrint([$first]).
+                    ' return [$'.$actual.', $'.$expected.', '.$pp->prettyPrintExpr($message).']; }';
+                $this->fakeCounters[$name][$class] = [$hash,$closure];
+            }
+        }
+    }
+
+    private function fakeCounterCheck(E $expr): bool
+    {
+        if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier ||
+            !isset($this->fakeCounters[(string)$expr->name])) return false;
+        $name = (string)$expr->name;
+        must(!$expr->isFirstClassCallable(),$expr,'fake counter callable');
+        $branches = [];
+        foreach ($this->fakeCounters[$name] as $class=>[$hash,$closure]) {
+            $branches[] = var_export($class,true).' => checkedCounter($args[0],'.var_export($hash,true).','.$closure.')';
+        }
+        $target = '(match ($args[0]::class) { '.implode(', ',$branches).
+            ', default => throw new \\Error("Unexpected counter receiver") })';
+        $result = $this->call($target,$expr,[$this->value($expr->var)]);
+        $this->lines[] = 'let Text(_diagnostic) = '.$result.'.get(&Int(2))? else { return Err("invalid counter message".into()); };';
+        $this->lines[] = 'assert_eq!('.$result.'.get(&Int(0))?, '.$result.'.get(&Int(1))?, "'.
+            $name.' at PHP line '.$expr->getStartLine().' - {}", String::from_utf8_lossy(&_diagnostic));';
+        $this->recordCheck();
+        return true;
     }
 
     // Only inline extensions whose entire body is a sequence of local
