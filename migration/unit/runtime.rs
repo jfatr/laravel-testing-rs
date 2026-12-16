@@ -301,6 +301,24 @@ impl std::fmt::Display for ServiceException {
 
 impl std::error::Error for ServiceException {}
 
+#[derive(Debug)]
+struct Skipped(String);
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "skipped: {}", self.0)
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+fn skip_case(reason: Value) -> Result<()> {
+    let Text(bytes) = reason else {
+        return Err("skip reason must be text".into());
+    };
+    Err(Box::new(Skipped(String::from_utf8(bytes)?)))
+}
+
 fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.

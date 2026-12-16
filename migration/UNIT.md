@@ -64,7 +64,7 @@ Dynamic includes and executable baseline expressions are unsupported.
 
     bash migration/verify-sources.sh
 
-The manifest keeps `todo`, `skip`, skipped groups and architecture
+The manifest keeps unconditional skips, todo cases, skipped groups and architecture
 declarations that need Pest in review. Supported tests alongside those
 declarations can still be inspected with unit-check.php.
 
@@ -251,7 +251,11 @@ file_get_contents reads existing local files without stream wrappers.
 A require of database_path('operations/example.php') runs in PHP at test
 time. Only literal filenames made of letters, digits, underscores and
 hyphens with a .php extension in that directory are accepted. The
-compiler never executes the operation during analysis.
+compiler never executes the operation during analysis. Migration files
+are limited to timestamped PHP basenames under database/migrations.
+Environment helpers can save and restore the worker's environment. CLI
+fixtures use a case-local executable with a literal output script. The
+adapter never searches the host PATH for an absent fixture.
 
 Literal fopen calls for php://memory and php://temp create a stream
 owned by the current case. The adapter checks the handle before CSV,
@@ -585,7 +589,24 @@ and checks the body separately.
 A throws modifier accepts a literal exception class and an optional literal
 message substring, including on individual dataset rows. Only the test
 body is wrapped. Setup and cleanup failures propagate independently.
-Exception codes, multiple throws modifiers and skipped tests go to review.
+An inline expectException or expectExceptionMessage starts at the next
+statement. Exceptions before that point still fail the test. Exception
+codes and multiple exception specifications go to review.
+
+A literal repeat count creates separate rows with independent setup and
+cleanup. A supported conditional skip or markTestSkipped runs the original
+predicate at runtime. The native batch runner reports skips separately from
+passes. Rust libtest cannot mark a running test ignored, so its direct
+runner returns a Skipped error in this situation. Use the batch runner for
+execution when the suite relies on conditional skips.
+
+Named datasets can project finite lists and maps through supported AST
+expressions. Discovery never runs callbacks. Nonliteral inputs such as
+dates and constructed objects are created in the generated case, after
+setup. Check clock-sensitive rows when comparing against Pest registration
+time. Mock-only cases require registered expectations and successful
+Mockery verification. A pending queue dispatch is released before the
+next assertion.
 Property reads can use a variable name. For Countable objects, toHaveCount
 and toBeEmpty inspect the PHP object without replacing the chain subject.
 Catch clauses match PHP classes and interfaces and can use the exception
@@ -594,6 +615,12 @@ the generated finally and cleanup blocks. A process crash or transport
 failure can prevent cleanup.
 
 ## Verification
+
+    bash migration/verify-case-semantics.sh /absolute/path/to/vendor/autoload.php
+    bash migration/verify-projections.sh
+
+The first command requires PHPUnit and Mockery. It checks both successful
+cases and deliberately unmet expectations, including a skipped case.
 
     bash migration/verify-unit.sh
     bash migration/verify-helpers.sh

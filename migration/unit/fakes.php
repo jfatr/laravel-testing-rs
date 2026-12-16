@@ -139,6 +139,10 @@ trait UnitFakes
                 if ($method==='assertNotSent') $want = 'Int(0)';
             }
             $read = 'recorded('.($values?'$args[0]':'').')->count()';
+        } elseif ($facade==='Mail' && $method==='assertNothingOutgoing' && !$args) {
+            $this->invoke($class.'::assertNothingOutgoing()',[]);
+            $this->recordCheck(2);
+            return;
         } elseif (!$args && in_array([$facade,$method],[
             ['Queue','assertNothingPushed'],['Notification','assertNothingSent'],
         ],true)) {
@@ -155,7 +159,7 @@ trait UnitFakes
             $values[] = $this->value($args[0]);
             if ($method===$base.'Once' && count($args)===1) $want = 'Int(1)';
             elseif ($method===$base.'Times') $want = isset($args[1]) ? $this->value($args[1]) : 'Int(1)';
-            elseif ($method===$base && ($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_) {
+            elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch)) {
                 $want = $this->value($args[1]);
             } else {
                 must($method===$base || $method==='assertNot'.$action,$call,'fake assertion');

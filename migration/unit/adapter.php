@@ -165,10 +165,10 @@ final class FixtureBuffer
         if (!self::$levels || end(self::$levels)!==ob_get_level()) throw new \Error('Expected a fixture buffer');
     }
 
-    public static function output(\Closure $encoder, \GdImage $image): bool
+    public static function output(\Closure $encoder, \GdImage $image, mixed ...$options): bool
     {
         self::check();
-        return $encoder($image);
+        return $encoder($image,...$options);
     }
 
     public static function take(): string|false
@@ -296,7 +296,7 @@ function queryParams(string $query): array
     return $params;
 }
 
-function offsetValue(\ArrayAccess $object, mixed $key): mixed
+function offsetValue(\ArrayAccess|\SimpleXMLElement $object, mixed $key): mixed
 {
     return $object[$key];
 }
@@ -536,6 +536,30 @@ final class TemporaryFiles
         self::check($path);
         return $quiet ? @unlink($path) : unlink($path);
     }
+}
+
+function loadMigration(string $file): mixed
+{
+    $path = database_path($file);
+    if (!preg_match('~^migrations/[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
+        realpath(dirname($path))!==realpath(database_path('migrations'))) throw new \LogicException('Invalid migration path');
+    return require $path;
+}
+
+function testDiskPath(string $file): string
+{
+    $root = realpath(storage_path('framework/testing/disks'));
+    $parent = realpath(dirname($file));
+    if (!$root || !$parent || !str_starts_with($parent.'/', $root.'/') ||
+        in_array(basename($file),['.','..'],true) || is_link($file)) throw new \LogicException('Expected test disk path');
+    return $file;
+}
+
+function removeTestingLink(string $file): bool
+{
+    testDiskPath(dirname($file).'/.guard');
+    if (!is_link($file)) throw new \LogicException('Expected test symlink');
+    return unlink($file);
 }
 
 function readLocalFile(string $path): string|false
@@ -871,6 +895,106 @@ function dispatch(string $line): void
     reply(encode($result));
 }
 
+// Keep superglobal snapshots inside the worker. Only opaque handles cross the bridge.
+final class FixtureEnvironment
+{
+    private static ?\WeakMap $snapshots = null;
+    private static array $original = [];
+    private static array $executables = [];
+    private static int $handlers = 0;
+
+    public static function trap(\Closure $handler): void
+    {
+        set_error_handler($handler,E_DEPRECATED);
+        ++self::$handlers;
+    }
+
+    public static function restoreHandler(): bool
+    {
+        if (!self::$handlers) throw new \LogicException('Unpaired error handler');
+        --self::$handlers;
+        return restore_error_handler();
+    }
+
+    public static function executable(string $path): bool
+    {
+        TemporaryFiles::check($path);
+        $source = readLocalFile($path);
+        // Only a fixture printing a literal, optionally failing. No substitution or external commands.
+        if (!preg_match("~\\A#!/bin/sh\\n(?:echo|printf) '[^'\\r\\n]*'(?: >&2)?(?:; exit [01])?\\n\\z~D",$source)) {
+            throw new \LogicException('Expected a local output fixture');
+        }
+        self::$executables[$path] = $source;
+        return chmod($path,0755);
+    }
+
+    public static function process(array $command): \Symfony\Component\Process\Process
+    {
+        if (!preg_match('/^[a-zA-Z0-9_-]+$/D',$command[0]) || !isset(Registry::$environment['PATH'])) {
+            throw new \LogicException('Expected an isolated executable search path');
+        }
+        $path = getenv('PATH').'/'.$command[0];
+        TemporaryFiles::check($path);
+        if (file_exists($path) && (self::$executables[$path] ?? null)!==readLocalFile($path)) {
+            throw new \LogicException('Unregistered fixture executable');
+        }
+        $command[0] = $path;
+        return new \Symfony\Component\Process\Process($command);
+    }
+
+    public static function key(string $name): string
+    {
+        if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name) || preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/',$name)) {
+            throw new \LogicException('Expected a test variable');
+        }
+        return $name;
+    }
+
+    public static function read(string $name): string|false
+    {
+        return getenv(self::key($name));
+    }
+
+    public static function put(string $setting): bool
+    {
+        $name = self::key(explode('=',$setting,2)[0]);
+        if ($name==='PATH' && !isset(Registry::$environment[$name])) {
+            TemporaryFiles::check(substr($setting,5).'/.check');
+        }
+        return setTestEnvironment($setting);
+    }
+
+    public static function snapshot(string $name): object
+    {
+        $handle = new \stdClass;
+        self::$snapshots ??= new \WeakMap;
+        self::$snapshots[$handle] = [$name,$GLOBALS[$name]];
+        return $handle;
+    }
+
+    public static function restore(string $name, object $snapshot): void
+    {
+        if ((self::$snapshots[$snapshot][0] ?? null)!==$name) throw new \LogicException('Mismatched environment snapshot');
+        $GLOBALS[$name] = self::$snapshots[$snapshot][1];
+    }
+
+    public static function set(string $bag, string $key, ?string $value): void
+    {
+        self::$original[$bag] ??= $GLOBALS[$bag];
+        self::key($key);
+        if ($value===null) unset($GLOBALS[$bag][$key]);
+        else $GLOBALS[$bag][$key] = $value;
+    }
+
+    public static function clear(): void
+    {
+        while (self::$handlers) self::restoreHandler();
+        foreach (self::$original as $name=>$values) $GLOBALS[$name] = $values;
+        self::$snapshots = null;
+        self::$original = self::$executables = [];
+    }
+}
+
 // A reused worker must restore even a variable explicitly removed by a test.
 function setTestEnvironment(string $setting): bool
 {
@@ -904,6 +1028,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         foreach (Registry::$environment as $name=>$value) {
             putenv($value===false ? $name : "$name=$value");
         }
+        FixtureEnvironment::clear();
         Registry::$environment = [];
         Registry::$queryCounts = [];
         Registry::$objects = [];

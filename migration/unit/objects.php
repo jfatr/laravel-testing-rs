@@ -51,6 +51,10 @@ trait UnitObjects
     {
         must($property->class instanceof Name && $property->class->isUnqualified() &&
             $property->name instanceof PhpParser\Node\VarLikeIdentifier,$property,'literal static property');
+        if ($this->name($property->class)==='\\Laravel\\Telescope\\Telescope' &&
+            in_array((string)$property->name,['entriesQueue','hiddenRequestParameters'],true)) {
+            return $this->name($property->class).'::$'.$property->name;
+        }
         $class = $this->namedDoubles[strtolower((string)$property->class)] ?? null;
         $member = $class?->getProperty((string)$property->name);
         must($member && $member->isStatic() && $member->isPublic(),$property,'public double property');

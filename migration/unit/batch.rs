@@ -28,12 +28,18 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)]) -> Result<()> {
     let started = std::time::Instant::now();
     let next = AtomicUsize::new(0);
     let failures = AtomicUsize::new(0);
+    let skips = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.min(cases.len()) {
             scope.spawn(|| {
                 while let Some(&(name, test)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
                     match std::panic::catch_unwind(test) {
                         Ok(Ok(())) => continue,
+                        Ok(Err(err)) if err.is::<Skipped>() => {
+                            eprintln!("{name}: {err}");
+                            skips.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         Ok(Err(err)) => eprintln!("{name}: {err}"),
                         Err(_) => eprintln!("{name}: assertion panicked"),
                     }
@@ -43,10 +49,16 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)]) -> Result<()> {
         }
     });
     let failed = failures.into_inner();
+    let skipped = skips.into_inner();
+    let ignored = if skipped == 0 {
+        String::new()
+    } else {
+        format!(" {skipped} skipped;")
+    };
     let status = if failed == 0 { "ok" } else { "FAILED" };
     println!(
-        "test result: {status}. {} passed; {failed} failed; finished in {:.4}s",
-        cases.len() - failed,
+        "test result: {status}. {} passed; {failed} failed;{ignored} finished in {:.4}s",
+        cases.len() - failed - skipped,
         started.elapsed().as_secs_f64()
     );
     if failed != 0 {

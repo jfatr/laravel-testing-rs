@@ -95,12 +95,24 @@ trait PestCasePlanning
     {
         if ($loop = $case->getAttribute('registrationLoop')) return $this->registeredRows($case,$loop);
         $tables = [];
-        $exception = null;
+        $exception = $skip = $repeat = null;
         while ($case instanceof E\MethodCall) {
             must($case->name instanceof Identifier,$case,'modifier');
             $modifier = (string)$case->name;
             if ($modifier==='group') {
                 foreach (argsOf($case,count($case->args)) as $group) lit($group);
+            } elseif ($this instanceof UnitCompiler && $modifier==='repeat' && $repeat===null) {
+                [$times] = argsOf($case,1);
+                must($times instanceof S\Int_ && $times->value>0 && $times->value<=1000,$case,'literal repeat');
+                $repeat = $times->value;
+            } elseif ($this instanceof UnitCompiler && $modifier==='skip' && !$skip) {
+                [$condition,$reason] = argsOf($case,2);
+                if ($condition instanceof E\ArrowFunction) {
+                    must(!$condition->params && !$condition->byRef && !$condition->attrGroups,$condition,'skip predicate');
+                    $condition = $condition->expr;
+                }
+                must(!$this->literalValue($condition) && $reason instanceof S\String_,$case,'conditional skip required');
+                $skip = [$condition,$reason];
             } elseif ($modifier==='with') {
                 [$table] = argsOf($case,1);
                 array_unshift($tables,$table);
@@ -113,6 +125,14 @@ trait PestCasePlanning
             $case = $case->var;
         }
         must(called($case,['it','test']),$case,'modifier');
+        if ($skip) {
+            $case = clone $case;
+            $case->setAttribute('skipPredicate',$skip);
+        }
+        if ($repeat!==null) {
+            must(!$tables,$case,'repeat with dataset');
+            return array_map(static fn($n)=>[$case,"($n)",[],$exception],range(1,$repeat));
+        }
         if (!$tables) return [[$case,null,[],$exception]];
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
