@@ -769,8 +769,9 @@ trait UnitHelpers
     // Direct recursion needs a Rust function boundary rather than infinite
     // expansion at discovery. Keep the same argument and result checks.
     private array $recursiveHelpers = [];
+    private array $sharedFunctions = [];
 
-    private function recursiveCall(E\FuncCall $call,string $name,T\Function_ $fn): string
+    private function recursiveCall(E\FuncCall $call,string $name,T\Function_|T\ClassMethod $fn): string
     {
         $inputs = [];
         foreach ($fn->params as $i=>$param) {
@@ -786,6 +787,13 @@ trait UnitHelpers
         must(count($call->args)<=count($fn->params),$call,'recursive arity');
         $nested = isset($this->recursiveHelpers[$name]);
         if (!$nested) {
+            $share=$fn instanceof T\ClassMethod && !$this->recursiveHelpers;
+            if ($share) {
+                $savedLines=$this->lines;
+                $savedCalls=$this->calls;
+                $this->calls=0;
+                $this->lines=[];
+            }
             $id = count($this->lines);
             $function = $this->recursiveHelpers[$name] = '_recursive_'.$id;
             $params = $args = [];
@@ -803,6 +811,18 @@ trait UnitHelpers
                 $this->lines[] = "Ok($result) }";
             } finally {
                 unset($this->recursiveHelpers[$name]);
+                if ($share) {
+                    $definition=implode("\n    ",$this->lines);
+                    $this->lines=$savedLines;
+                    $this->calls+=$savedCalls;
+                }
+            }
+            if ($share) {
+                // Share identical emitted bodies only. Binding ids and call
+                // signatures participate in the hash, not the case label.
+                $symbol='_trait_fn_'.substr(hash('sha256',$definition),0,24);
+                $this->sharedFunctions[$symbol]=str_replace($function.'(',$symbol.'(',$definition);
+                $function=$symbol;
             }
         } else $function = $this->recursiveHelpers[$name];
         $depth = $nested ? '_depth + 1' : '0';
@@ -862,10 +882,56 @@ trait UnitHelpers
         return $stmts;
     }
 
+    // Recognize a recursive whitelist of dotted array paths. Keep empty
+    // branches and original keys. PHP compares leaves using loose in_array.
+    private function nestedWhitelist(E\FuncCall $call,string $name,T\ClassMethod $fn): ?string
+    {
+        if (count($fn->params)!==3 || count($call->args)!==2 || !$fn->params[0]->byRef ||
+            !$fn->params[2]->default instanceof S\String_ || $fn->params[2]->default->value!=='' ||
+            count($fn->stmts)!==1 || !($loop=$fn->stmts[0]) instanceof T\Foreach_ ||
+            !$loop->byRef || !$loop->keyVar instanceof E\Variable || !$loop->valueVar instanceof E\Variable ||
+            !(($path=$loop->stmts[0]->expr->var ?? null) instanceof E\Variable)) return null;
+        $vars=[$fn->params[0]->var,$fn->params[1]->var,$fn->params[2]->var,$loop->keyVar,$loop->valueVar,$path];
+        $roles=['$input','$allowed','$prefix','$key','$val','$path'];
+        $names=[];
+        foreach ($vars as $i=>$var) {
+            if (!is_string($var->name) || isset($names['$'.$var->name])) return null;
+            $names['$'.$var->name]=$roles[$i];
+        }
+        $source=(new PhpParser\PrettyPrinter\Standard)->prettyPrint($fn->stmts);
+        $tokens=token_get_all('<?php '.str_replace($name.'(','recurse(',$source));
+        $shape='';
+        foreach ($tokens as $token) {
+            if (!is_array($token)) { $shape.=$token; continue; }
+            if (in_array($token[0],[T_OPEN_TAG,T_COMMENT,T_DOC_COMMENT,T_WHITESPACE],true)) continue;
+            $shape.=$names[$token[1]] ?? $token[1];
+        }
+        if ($shape!=='foreach($inputas$key=>&$val){$path=$prefix===\'\'?$key:"{$prefix}.{$key}";if(is_array($val)){recurse($val,$allowed,$path);if(empty($val)){}}elseif(!in_array($path,$allowed)){unset($input[$key]);}}') return null;
+        [$input,$allowed]=argsOf($call,2);
+        must($input instanceof E\Variable && is_string($input->name),$call,'nested whitelist target');
+        $rows=$this->value($input);
+        $keys=$this->value($allowed);
+        $result='_filtered_'.count($this->lines);
+        $this->lines[]="let $result = {";
+        $this->lines[]='fn filtered(app: &mut Application, input: Value, allowed: &Value, prefix: Value, depth: usize) -> Result<Value> {';
+        $this->lines[]='if depth>128 {return Err("nested filter depth".into());}';
+        $this->lines[]='let Array(rows)=input else {return Err("expected array".into())}; let mut out=vec![];';
+        $this->lines[]='for (key,value) in rows {';
+        $path=$this->invoke('($args[0]==="" ? $args[1] : $args[0].".".$args[1])',['prefix.clone()','key.clone()']);
+        $this->lines[]="if matches!(value,Array(_)) { out.push((key,filtered(app,value,allowed,$path,depth+1)?)); } else {";
+        $keep=$this->invoke('\in_array($args[0],$args[1])',[$path,'allowed.clone()']);
+        $this->lines[]="if $keep.truthy() { out.push((key,value)); } } } Ok(Array(out)) }";
+        $this->lines[]='filtered(app.helper_context(),'.$rows.',&'.$keys.',text(""),0)? };';
+        $this->assignLocal($input->name,$result);
+        return 'Null';
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         [$fn,$imports,$strict] = $this->helpers[$name];
-        if (!$call->getAttribute('recursiveBody') && $fn instanceof T\Function_ && $fn->params &&
+        if ($fn instanceof T\ClassMethod && ($filter=$this->nestedWhitelist($call,$name,$fn))!==null)
+            return $filter;
+        if (!$call->getAttribute('recursiveBody') && ($fn instanceof T\Function_ || $fn instanceof T\ClassMethod) && $fn->params &&
             !$fn->attrGroups && !$fn->byRef && count($this->expanding)<8 &&
             (isset($this->recursiveHelpers[$name]) || (new PhpParser\NodeFinder)->findFirst($fn->stmts,
                 static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
@@ -1000,6 +1066,22 @@ trait UnitHelpers
                 array_shift($stmts);
             }
             $stmts=$this->lockRaceStatements($stmts);
+            if ($fn instanceof T\ClassMethod) foreach ($stmts as $loop) {
+                if (!$loop instanceof T\While_) continue;
+                $assignments=[];
+                foreach ($loop->stmts as $branch) if ($branch instanceof T\If_) foreach ($branch->stmts as $stmt) {
+                    if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign &&
+                        $write->var instanceof E\Variable && is_string($key=$write->var->name) &&
+                        ($write->expr instanceof E\Array_ || $write->expr instanceof E\MethodCall)) $assignments[$key]=1+($assignments[$key] ?? 0);
+                }
+                foreach ($loop->stmts as $stmt) {
+                    if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign &&
+                        $write->var instanceof E\Variable && is_string($key=$write->var->name) &&
+                        $write->expr instanceof E\MethodCall) $assignments[$key]=2;
+                }
+                foreach ($assignments as $key=>$count) if ($count>=2 && !isset($this->variables[$key]))
+                    $this->variables[$key]='Null';
+            }
             $this->prepareReferences($stmts,$cells);
             if ($fn instanceof T\Function_ && ($mutation=$this->traitMutation($stmts,$fn))!==null) return $mutation;
             $last = array_pop($stmts);

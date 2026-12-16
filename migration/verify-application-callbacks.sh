@@ -171,3 +171,33 @@ php migration/unit.php "$dest/SharedTest.php" "$dest/shared" || { cat "$dest/sha
 rustc --test --edition=2021 -Dwarnings "$dest/shared/tests.rs" -o "$dest/shared/run"
 UNIT_BOOTSTRAP="$dest/context.php" "$dest/shared/run" > "$dest/shared.log"
 grep -q '4 passed' "$dest/shared.log"
+mkdir "$dest/traits"
+cat > "$dest/traits/Checks.php" <<'PHP'
+<?php
+namespace Tests\Traits;
+trait Checks {
+    private const array VALUES = ['valid'=>7];
+    public function runExample($n) { return $this->checkLayer($n); }
+    private function checkLayer($n) {
+        expect(self::VALUES['valid'])->toBe(7);
+        if ($n>0) {
+            return $this->checkLayer($n-1);
+        }
+        return $n;
+    }
+}
+PHP
+cat > "$dest/trait-context.php" <<'PHP'
+<?php
+require __DIR__.'/traits/Checks.php';
+function class_uses_recursive($object) {return class_uses($object);}
+return new class { use Tests\Traits\Checks; };
+PHP
+cat > "$dest/RecursiveTest.php" <<'PHP'
+<?php
+test('recursive checks',function(int $n){ $this->runExample($n); })->with([1,2,3]);
+PHP
+php migration/unit.php "$dest/RecursiveTest.php" "$dest/recursive" --sources="$dest/traits" || { cat "$dest/recursive/report.json"; exit 1; }
+test "$(grep -c '^fn _trait_fn_' "$dest/recursive/tests.rs")" = 1
+rustc --test --edition=2021 -Dwarnings "$dest/recursive/tests.rs" -o "$dest/recursive/run"
+UNIT_BOOTSTRAP="$dest/trait-context.php" "$dest/recursive/run"

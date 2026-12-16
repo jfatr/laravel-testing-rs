@@ -505,6 +505,10 @@ trait UnitControl
             return;
         }
         // A callback in the index or RHS may have already modified the same array.
+        if ($expr && $root instanceof E\Variable && is_string($root->name) &&
+            $root->name!=='GLOBALS' && $root->name!=='this' && !str_starts_with($root->name,'_') &&
+            !isset($this->variables[$root->name]) && count($path)>0 && !array_filter($path,fn($dim)=>$dim && !$this->simpleKey($dim)))
+            $this->assignLocal($root->name,'Array(vec![])');
         $values[0] = $this->value($root);
         $binding = '(static function(array $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
         // A loop's state is already a private copy. Avoid serializing the
@@ -923,6 +927,23 @@ trait UnitControl
     // statements in the else arm so cleanup and the check counter still run.
     private function testStatements(array $body, bool $setup = false): array
     {
+        // A short-lived alias for a scalar array entry, updated on the
+        // next line and never read again, can be written through directly.
+        foreach ($body as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\AssignRef ||
+                !$stmt->expr->var instanceof E\Variable || !is_string($key=$stmt->expr->var->name) ||
+                !$stmt->expr->expr instanceof E\ArrayDimFetch ||
+                !(($next=$body[$i+1] ?? null) instanceof T\Expression) || !$next->expr instanceof E\Assign ||
+                !$next->expr->var instanceof E\Variable || $next->expr->var->name!==$key ||
+                (new PhpParser\NodeFinder)->findFirst(array_slice($body,$i+2),
+                    static fn($n)=>$n instanceof E\Variable && $n->name===$key)) continue;
+            $entry=$stmt->expr->expr;
+            while ($entry instanceof E\ArrayDimFetch && $this->simpleKey($entry->dim)) $entry=$entry->var;
+            if (!$entry instanceof E\Variable || $entry->name===$key) continue;
+            $body[$i]=new T\Expression(new E\Assign($stmt->expr->var,$stmt->expr->expr));
+            $body[$i+1]=new T\Expression(new E\Assign($stmt->expr->expr,$next->expr->expr));
+        }
+
         $body = $this->functionBody($body);
         $n = count($body);
         // A terminal catch that checks the exception and returns skips the

@@ -288,13 +288,6 @@ trait UnitObjects
         // Identical class bodies at distinct source sites have different PHP identities.
         $site = $this->objectSites[$new] ??= count($this->objectSites);
         $source = $new->class;
-        if ($source->extends && $this->name($source->extends,true)==='\PDO' && count($new->args)===1 &&
-            $new->args[0]->value instanceof S\String_ && $new->args[0]->value->value==='sqlite::memory:' &&
-            !$source->getMethod('__construct')) {
-            $source=clone $source;
-            $source->extends=clone $source->extends;
-            $source->extends->setAttribute('inMemoryParent',true);
-        }
         if ($promoted) {
             $source = clone $source;
             foreach ($source->stmts as $index=>$member) if ($member===$ctor) {
@@ -334,6 +327,15 @@ trait UnitObjects
     {
         if (is_array($node)) return array_map(fn($item)=>$this->doubleNode($item,$type),$node);
         if (!$node instanceof PhpParser\Node) return $node;
+        if ($node instanceof E\New_ && $node->class instanceof T\Class_ &&
+            $node->class->extends && $this->name($node->class->extends,true)==='\PDO' && count($node->args)===1 &&
+            $node->args[0]->value instanceof S\String_ && $node->args[0]->value->value==='sqlite::memory:' &&
+            !$node->class->getMethod('__construct')) {
+            $node=clone $node;
+            $node->class=clone $node->class;
+            $node->class->extends=clone $node->class->extends;
+            $node->class->extends->setAttribute('inMemoryParent',true);
+        }
         if ($node instanceof T\ClassMethod && (string)$node->name==='stream_open' && count($node->params)===4 &&
             $node->params[3]->byRef) {
             // The stream wrapper protocol keeps this output argument inside PHP.

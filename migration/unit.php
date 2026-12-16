@@ -71,7 +71,7 @@ final class UnitCompiler
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
         'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
-        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','key','blank','gzencode','is_executable','stream_get_meta_data','logger','data_get','__',
+        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','sha1_file','key','blank','gzencode','is_executable','stream_get_meta_data','logger','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
@@ -721,6 +721,14 @@ final class UnitCompiler
             $this->privateTemp = true;
             return $this->invoke('FixtureEnvironment::numericLocale(...$args)',array_map($this->value(...),$args));
         }
+        if (called($x,['str_replace','str_ireplace']) && count($x->args)===4) {
+            [$from,$to,$subject,$count]=argsOf($x,4);
+            must($count instanceof E\Variable && is_string($count->name),$x,'replacement count');
+            $pair=$this->invoke('(static function($a,$b,$c){$s=\\'.$x->name.'($a,$b,$c,$n);return [$s,$n];})(...$args)',
+                [$this->value($from),$this->value($to),$this->value($subject)]);
+            $this->assignLocal($count->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            return $pair.'.get(&Int(0))?';
+        }
         if (called($x,['print_r']) && count($x->args)===2 &&
             ($x->args[1]->value ?? null) instanceof E\ConstFetch && (string)$x->args[1]->value->name==='true')
             return $this->call('\print_r',$x);
@@ -862,7 +870,9 @@ final class UnitCompiler
             return $this->invoke('\\ini_set("default_socket_timeout",$args[0])',[$this->value($setting)]);
         }
         if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->dim instanceof S\String_ &&
-            $x->var->var instanceof E\ArrayDimFetch && $x->var->var->dim instanceof S\String_ &&
+            $x->var->var instanceof E\ArrayDimFetch && ($x->var->var->dim instanceof S\String_ ||
+                ($x->var->var->dim instanceof E\ArrayDimFetch && $x->var->var->dim->var instanceof E\Variable &&
+                    $x->var->var->dim->dim instanceof S\String_)) &&
             $x->var->var->var instanceof E\Variable) {
             $this->updateArray($x->var,$x->expr);
             return $this->value($x->var);
@@ -1053,7 +1063,7 @@ final class UnitCompiler
                     $index = $target->dim;
                     if ($index instanceof E\Cast\Int_) $index = $index->expr;
                     must($this->simpleKey($index) || $index instanceof E\Variable ||
-                        ($index instanceof E\PropertyFetch && $index->var instanceof E\Variable &&
+                        ($index instanceof E\PropertyFetch && ($index->var instanceof E\Variable || $index->var instanceof E\PropertyFetch) &&
                             $index->name instanceof Identifier && in_array((string)$index->name,['value','name','alias','id'],true)) ||
                         ($index instanceof E\BinaryOp\Plus && $index->left instanceof E\Variable &&
                             $index->right instanceof S\Int_) ||
@@ -1069,7 +1079,9 @@ final class UnitCompiler
                 }
                 $target = $target->var;
             }
-            $base = $this->value($target);
+            $base=$target instanceof E\Variable && is_string($target->name) && $target->name!=='this' &&
+                $target->name!=='GLOBALS' && !str_starts_with($target->name,'_') && !isset($this->variables[$target->name]) ?
+                'Null' : $this->value($target);
             if ($access==='') return $empty ? 'Bool(!('.$base.').truthy())' : 'Bool('.$base.' != Null)';
             $args = [$base];
             foreach (array_reverse($keys,true) as $i=>$key) $args[$i+1] = $this->value($key);
@@ -2772,6 +2784,13 @@ final class UnitCompiler
             return;
         }
         if (($x instanceof E\AssignOp\Minus || $x instanceof E\AssignOp\Plus) && $x->var instanceof E\ArrayDimFetch) {
+            if ($x->var->var instanceof E\Variable && $x->var->dim) {
+                $name=$x->var->var->name;
+                $local=$this->invoke('(static function($a,$k,$v){$a[$k] '.($x instanceof E\AssignOp\Minus?'-=':'+=').' $v;return $a;})(...$args)',
+                    [$this->value($x->var->var),$this->value($x->var->dim),$this->value($x->expr)]);
+                $this->assignLocal($name,$local);
+                return;
+            }
             $root=$x->var;
             while ($root instanceof E\ArrayDimFetch) {
                 must($root->dim instanceof S\String_ || $root->dim instanceof S\Int_,$root,'constant compound key');
@@ -3040,14 +3059,14 @@ final class UnitCompiler
                     $subject = new E\Variable('@'.$local);
                     $this->variables[$subject->name] = $local;
                 }
-                if ($subject instanceof E\Variable) {
+                if ($subject instanceof E\Variable || $subject instanceof E\PropertyFetch) {
                     $subject = new E\ArrowFunction(['expr'=>new E\FuncCall($subject)]);
                 }
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
                         $subject->expr instanceof E\NullsafeMethodCall || $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ ||
-                        $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
+                        $subject->expr instanceof E\Array_ || $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
                 $inspect = null;
                 $first = $call->args[0]->value ?? null;
@@ -3458,7 +3477,10 @@ final class UnitCompiler
         must(in_array(count($call->args),[1,2],true),$call,'unsupported exception signature');
         $args = argsOf($call,count($call->args));
         $type = $args[0];
-        if ($inline && $type instanceof E\Variable && is_string($type->name) &&
+        if ($inline && $type instanceof E\ClassConstFetch && $type->class instanceof E\Variable &&
+            $type->name instanceof Identifier && (string)$type->name==='class') {
+            $class=$this->invoke('(static fn(\Throwable $error)=>$error::class)($args[0])',[$this->value($type->class)]);
+        } elseif ($inline && $type instanceof E\Variable && is_string($type->name) &&
             str_starts_with($this->variables[$type->name] ?? '','_dataset_')) {
             $class = $this->invoke('(is_string($args[0]) && is_a($args[0],\\Throwable::class,true) ? $args[0] : throw new \\Error("Expected exception class"))',
                 [$this->value($type)]);
@@ -4249,17 +4271,17 @@ final class UnitCompiler
 
     public function compile(string $source, ?string $path = null): array
     {
-        $this->doubleLoaders = $this->bindings = [];
+        $this->sharedFunctions = $this->doubleLoaders = $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
         [$report,$code] = $this->compileFile($source,'',$path);
-        return [$report,$code,...$this->bindingSources()];
+        return [$report,implode("\n",[...array_values($this->sharedFunctions),$code]),...$this->bindingSources()];
     }
 
     // One dispatch table for the entire binary. All PHP imports, declarations
     // and dataset labels are still resolved independently for each source.
     public function compileBatch(array $paths, bool $checkOnly = false): array
     {
-        $this->doubleLoaders = $this->bindings = [];
+        $this->sharedFunctions = $this->doubleLoaders = $this->bindings = [];
         $this->objectSites = new SplObjectStorage;
         $summary = ['declared'=>0,'standalone'=>0,'service'=>0,'cases'=>[],'files'=>[]];
         $parts = [];
@@ -4279,7 +4301,7 @@ final class UnitCompiler
             $summary['files'][] = ['path'=>$path]+$report;
             $parts[] = $code;
         }
-        return [$summary,implode("\n",$parts),...$this->bindingSources()];
+        return [$summary,implode("\n",[...array_values($this->sharedFunctions),...$parts]),...$this->bindingSources()];
     }
 
     private function compileFile(string $source, string $prefix, ?string $path): array
@@ -4434,6 +4456,7 @@ final class UnitCompiler
             $this->activateTraits();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
                 $this->datasetLocals = $locals;
+                $savedFunctions=$this->sharedFunctions;
                 $saved = $this->bindings;
                 if ($preload) array_unshift($hooks,$preload);
                 try {
@@ -4471,6 +4494,7 @@ final class UnitCompiler
                         $code[] = $body;
                     }
                 } catch (DomainException $error) {
+                    $this->sharedFunctions=$savedFunctions;
                     $this->bindings = $saved;
                     $report['review'][] = ['line'=>$case->getStartLine(),'reason'=>$error->getMessage()];
                 }

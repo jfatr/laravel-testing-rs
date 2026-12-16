@@ -154,6 +154,13 @@ trait UnitSources
                     }
                     if ($node instanceof T\Trait_ && str_starts_with($name,'Tests\\')) {
                         foreach ($node->getMethods() as $method) {
+                            if ($method->isPublic() && !$method->isStatic() && !$method->returnType && $method->stmts &&
+                                str_starts_with((string)$method->name,'run') && ($last=end($method->stmts)) instanceof T\Return_ &&
+                                $last->expr instanceof E\MethodCall && $last->expr->var instanceof E\Variable &&
+                                $last->expr->var->name==='this' && $last->expr->name instanceof Identifier &&
+                                ($nested=$node->getMethod((string)$last->expr->name)) &&
+                                (new PhpParser\NodeFinder)->findFirst($nested->stmts,static fn($n)=>called($n,['expect'])))
+                                $this->traitChecks[(string)$method->name][$name]=[$hash,$node,$imports,$strict];
                             if (!$method->isStatic() && !$method->isPrivate() && $method->stmts &&
                                 (str_contains((string)$method->name,'Assert') || str_starts_with((string)$method->name,'assert')) &&
                                 (($method->returnType instanceof Identifier && in_array((string)$method->returnType,['void','array'],true)) ||
@@ -392,6 +399,12 @@ trait UnitSources
         $visitor = new class($node,$class) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private T\Trait_ $node,private string $class) {}
             public function leaveNode(PhpParser\Node $expr) {
+                if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Name &&
+                    (string)$expr->class==='self' && $expr->name instanceof Identifier) {
+                    foreach ($this->node->getConstants() as $decl) foreach ($decl->consts as $constant)
+                        if ($decl->isPrivate() && (string)$constant->name===(string)$expr->name &&
+                            $constant->value instanceof E\Array_) return clone $constant->value;
+                }
                 if ($expr instanceof E\MethodCall && $expr->var instanceof E\Variable &&
                     $expr->var->name==='this' && $expr->name instanceof Identifier &&
                     $this->node->getMethod((string)$expr->name)) {
