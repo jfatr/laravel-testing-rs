@@ -7,6 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitSources
 {
     private array $enumSources = [];
+    private array $datasetModels = [];
     private array $dataFactories = [];
     private array $valueTraits = [];
     private array $fakeSources = [];
@@ -122,6 +123,8 @@ trait UnitSources
                     if ($node instanceof T\Class_ && (string)$stmt->name==='Pest\\ArchPresets' &&
                         in_array((string)$node->name,['Php','Security','Laravel'],true) && ($entry=$node->getMethod('execute')) &&
                         $entry->stmts && !$entry->params) $this->presetSources[strtolower((string)$node->name)] = [$hash,$entry];
+                    if ($node instanceof T\Class_ && str_starts_with($name,'App\\Models\\'))
+                        $this->datasetModels[$name]=[$hash,$node,$imports];
                     if ($node instanceof T\Class_) $this->indexLiterals($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'App\\Data\\') &&

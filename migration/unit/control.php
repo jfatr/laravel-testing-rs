@@ -569,7 +569,7 @@ trait UnitControl
             if (!$item) continue;
             $var = $item->value;
             $property = $var instanceof E\PropertyFetch && $var->name instanceof Identifier &&
-                $var->var instanceof E\Variable && $var->var->name==='this';
+                $var->var instanceof E\Variable && is_string($var->var->name);
             must(!$item->byRef && !$item->unpack && ($property || $var instanceof E\List_ ||
                 ($var instanceof E\Variable && is_string($var->name))),$item,'list target');
             must(!$item->key || $this->simpleKey($item->key),$item,'list index');

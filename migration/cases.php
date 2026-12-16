@@ -286,6 +286,11 @@ trait PestCasePlanning
                 }
             } else $values[] = $item->value;
             foreach ($values as $index=>$value) {
+                if ($this instanceof UnitCompiler && $value instanceof E\ClassConstFetch &&
+                    ($scalar=$this->datasetScalar($value))!==$value) {
+                    $values[$index]=$scalar;
+                    continue;
+                }
                 if (!$item->key && $this instanceof UnitCompiler && $value instanceof E\Cast\String_ &&
                     $value->expr instanceof E\PropertyFetch && $value->expr->var instanceof E\ClassConstFetch &&
                     $value->expr->var->class instanceof Name && $value->expr->name instanceof Identifier &&

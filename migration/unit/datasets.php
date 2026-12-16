@@ -418,8 +418,79 @@ trait UnitDatasetExpressions
         return new E\Array_($result,$expr->getAttributes());
     }
 
+    private function staticMapRows(E $expr): ?E\Array_
+    {
+        if ($expr instanceof E\MethodCall && $expr->name instanceof Identifier && (string)$expr->name==='all' &&
+            !$expr->args && ($map=$expr->var) instanceof E\MethodCall && $map->name instanceof Identifier &&
+            (string)$map->name==='map' && called($map->var,['collect']) && count($map->args)===1) {
+            [$constant]=argsOf($map->var,1);
+            [$fn]=argsOf($map,1);
+            if (!$constant instanceof E\ClassConstFetch || !$constant->class instanceof Name ||
+                !$constant->name instanceof Identifier || !$fn instanceof E\ArrowFunction ||
+                !$fn->expr instanceof E\Array_) return null;
+            $name=ltrim($this->name($constant->class,true),'\\');
+            if (!isset($this->datasetModels[$name])) return null;
+            [$hash,$model]=$this->datasetModels[$name];
+            foreach ($model->getConstants() as $decl) foreach ($decl->consts as $c) {
+                if (!$decl->isPublic() || (string)$c->name!==(string)$constant->name || !$c->value instanceof E\Array_) continue;
+                $rows=[];
+                foreach ($c->value->items as $item) {
+                    must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ &&
+                        $item->value instanceof S\String_,$expr,'literal model map');
+                    $rows[]=new ArrayItem($this->projectRow($fn,[$item->value,$item->key]),$item->key);
+                }
+                $this->sourceHashes[$name]=$hash;
+                return new E\Array_($rows);
+            }
+        }
+        if (!$expr instanceof E\StaticCall || !$expr->class instanceof Name || !$expr->name instanceof Identifier ||
+            count($expr->args)!==1 || !($value=$expr->args[0]->value ?? null) instanceof E\ClassConstFetch ||
+            !$value->class instanceof Name || !$value->name instanceof Identifier) return null;
+        $name=ltrim($this->name($expr->class,true),'\\');
+        if (!isset($this->datasetModels[$name])) return null;
+        [$hash,$model,$imports]=$this->datasetModels[$name];
+        $fn=$model->getMethod((string)$expr->name);
+        if (!$fn || !$fn->isStatic() || !$fn->isPublic() || count($fn->params)!==1 || $fn->params[0]->byRef ||
+            count($fn->stmts ?? [])!==1 || !$fn->stmts[0] instanceof T\Return_ ||
+            !called($fn->stmts[0]->expr,['array_keys'])) return null;
+        [$filter]=argsOf($fn->stmts[0]->expr,1);
+        if (!called($filter,['array_filter'])) return null;
+        [$source,$match]=argsOf($filter,2);
+        if (!$source instanceof E\ClassConstFetch || !$source->class instanceof Name || (string)$source->class!=='self' ||
+            !$source->name instanceof Identifier || !$match instanceof E\ArrowFunction || count($match->params)!==1 ||
+            !$match->expr instanceof E\BinaryOp\Identical || !$match->expr->left instanceof E\Variable ||
+            !$match->expr->right instanceof E\Variable || $match->expr->left->name!==$match->params[0]->var->name ||
+            $match->expr->right->name!==$fn->params[0]->var->name) return null;
+        $enum=ltrim($this->name($value->class,true),'\\');
+        foreach ($model->getConstants() as $decl) foreach ($decl->consts as $c) {
+            if ((string)$c->name!==(string)$source->name || !$c->value instanceof E\Array_) continue;
+            $rows=[];
+            foreach ($c->value->items as $item) {
+                must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ &&
+                    ($case=$item->value) instanceof E\ClassConstFetch && $case->name instanceof Identifier &&
+                    $case->class instanceof Name && ($imports[strtolower((string)$case->class)] ?? null)===$enum,
+                    $expr,'literal enum map');
+                if ((string)$case->name===(string)$value->name) $rows[]=new ArrayItem($item->key);
+            }
+            $this->sourceHashes[$name]=$hash;
+            return new E\Array_($rows);
+        }
+        return null;
+    }
+
     private function expandDataset(E $expr, bool $nested = false): E
     {
+        if ($mapped=$this->staticMapRows($expr)) return $mapped;
+        if ($expr instanceof E\Array_ && array_filter($expr->items,static fn($item)=>$item?->unpack)) {
+            $entries=[];
+            foreach ($expr->items as $item) {
+                if ($item && $item->unpack && ($rows=$this->staticMapRows($item->value)))
+                    array_push($entries,...$rows->items);
+                else $entries[]=$item;
+            }
+            $expr=new E\Array_($entries,$expr->getAttributes());
+        }
+
         if ($expr instanceof E\StaticCall && $expr->class instanceof Name && $expr->name instanceof Identifier &&
             !$expr->args && (string)$expr->name!=='cases') {
             $class=ltrim($this->name($expr->class,true),'\\');

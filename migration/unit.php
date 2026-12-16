@@ -34,7 +34,7 @@ final class UnitCompiler
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
         'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1',
-        'PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
+        'FILTER_VALIDATE_BOOL','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
@@ -100,6 +100,7 @@ final class UnitCompiler
     private int $subjects = 0;
     private bool $namespaced = false;
     private bool $context = false;
+    private bool $inTemporaryWriter = false;
     private bool $strict = false;
     private array $literalMethods = [];
 
@@ -125,7 +126,7 @@ final class UnitCompiler
             'Atrinium\\Operations\\Targets\\Target','Symfony\\Component\\Mailer\\Exception\\TransportException',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionFunction','Aws\\DynamoDb\\Marshaler',
             'LaravelJsonApi\\Testing\\MakesJsonApiRequests','Stancl\\Tenancy\\Events\\TenancyInitialized',
-            'Sentry\\EventId','Webklex\\PHPIMAP\\Config',
+            'Webklex\\PHPIMAP\\Exceptions\\AuthFailedException','Sentry\\EventId','Webklex\\PHPIMAP\\Config',
             'Atrinium\\Operations\\Enums\\OperationScopeEnum','Laravel\\SerializableClosure\\Exceptions\\InvalidSignatureException',
             'Symfony\\Component\\Process\\Exception\\ProcessTimedOutException','Webklex\\PHPIMAP\\Exceptions\\ImapServerErrorException',
             'Arcanist\\Exception\\CannotUpdateStepException','Faker\\Factory',
@@ -787,9 +788,19 @@ final class UnitCompiler
                 !isset($this->constants['DEBUG_BACKTRACE_IGNORE_ARGS']),$x,'argument-free trace required');
             return $this->invoke('array_map(static fn($frame)=>array_diff_key($frame,["args"=>true,"object"=>true]),debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))',[]);
         }
+        if (called($x,['env']) && ($x->args[0]->value ?? null) instanceof S\String_ &&
+            preg_match('/^(HOME|[A-Z0-9_]+_LIVE_(TEST|AI|DRY_RUN))$/D',$x->args[0]->value->value))
+            return $this->call('\env',$x);
+        if (called($x,['is_string']) && count($x->args)===1 && called($x->args[0]->value ?? null,['env']) &&
+            count($x->args[0]->value->args)===1 && ($key=$x->args[0]->value->args[0]->value ?? null) instanceof S\String_ &&
+            preg_match('/^[A-Z][A-Z0-9_]*$/D',$key->value)) {
+            argsOf($x,1);
+            argsOf($x->args[0]->value,1);
+            return $this->invoke('is_string(\env($args[0]))',[$this->value($key)]);
+        }
         if (called($x,['getenv'])) {
             [$key] = argsOf($x,1);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || in_array($key->value,['HOME','USER','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || in_array($key->value,['HOME','USER','PATH','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -843,6 +854,10 @@ final class UnitCompiler
         }
         if (called($x,['unserialize'])) {
             [$payload] = argsOf($x,1);
+            if (called($payload,['base64_decode']) && count($payload->args)===1 &&
+                ($field=$payload->args[0]->value ?? null) instanceof E\ArrayDimFetch &&
+                $field->dim instanceof S\String_ && $field->dim->value==='options')
+                return $this->invoke('unserialize($args[0],["allowed_classes"=>false])',[$this->value($payload)]);
             if (called($payload,['serialize'])) {
                 [$object] = argsOf($payload,1);
                 return $this->invoke('unserialize(serialize($args[0]))',[$this->value($object)]);
@@ -884,6 +899,23 @@ final class UnitCompiler
         if ($x instanceof E\ClassConstFetch && $x->class instanceof Name && (string)$x->class==='PDO' &&
             $x->name instanceof Identifier && in_array((string)$x->name,['PARAM_INT','PARAM_STR','FETCH_ASSOC','FETCH_OBJ','ATTR_DRIVER_NAME'],true))
             return $this->invoke('\PDO::'.$x->name,[]);
+        if (called($x,['array_walk_recursive']) && count($x->args)===2) {
+            [$target,$fn]=argsOf($x,2);
+            must($target instanceof E\Variable && is_string($target->name) && $fn instanceof E\Closure &&
+                count($fn->params)<=2 && !($fn->params[1]->byRef ?? false),$x,'recursive walk inputs');
+            $pair=$this->invoke('(static function($a,$visitor){$ok=\array_walk_recursive($a,$visitor);return [$ok,$a];})(...$args)',
+                [$this->value($target),$this->callback($fn,outputParameters:true)]);
+            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            return $pair.'.get(&Int(0))?';
+        }
+        if (called($x,['array_unshift']) && count($x->args)===2 && ($target=$x->args[0]->value ?? null) instanceof E\ArrayDimFetch &&
+            $target->var instanceof E\Variable && $target->dim instanceof S\String_) {
+            [, $item]=argsOf($x,2);
+            $pair=$this->invoke('(static function($a,$k,$v){$n=\array_unshift($a[$k],$v);return [$n,$a];})(...$args)',
+                [$this->value($target->var),$this->value($target->dim),$this->value($item)]);
+            $this->assignLocal($target->var->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            return $pair.'.get(&Int(0))?';
+        }
         if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
             $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
@@ -1009,7 +1041,7 @@ final class UnitCompiler
         if (called($x,['putenv'])) {
             [$setting] = argsOf($x,1);
             if (($setting instanceof E\BinaryOp\Concat && $setting->left instanceof S\String_ &&
-                $setting->left->value==='QUEUE_FAILED_DRIVER=') || $setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
+                in_array($setting->left->value,['USER=','HOME=','QUEUE_FAILED_DRIVER=','CLAUDE_CLI_PROXY_URL='],true)) || $setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
                 return $this->invoke('FixtureEnvironment::put($args[0])',[$this->value($setting)]);
             }
             must($setting instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*(?:=.*)?$/D',$setting->value) &&
@@ -1126,7 +1158,16 @@ final class UnitCompiler
             $this->statement(new T\Expression($check));
             return $local;
         }
-        if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) return $this->callback($x,(bool)$x->getAttribute('discardExpectation'),(bool)$x->getAttribute('outputParameters'));
+        if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) {
+            $prior=$this->inTemporaryWriter;
+            $this->inTemporaryWriter=$x instanceof E\Closure && count($x->params)>=2 &&
+                $x->params[1]->type instanceof Identifier && (string)$x->params[1]->type==='string' &&
+                ($first=$x->stmts[0]->expr ?? null) instanceof E\Assign && $first->expr instanceof E\BinaryOp\Concat &&
+                $first->expr->left instanceof E\Variable && $first->expr->left->name===$x->params[1]->var->name &&
+                $first->expr->right instanceof S\String_ && preg_match('~^/[\w-]+[.][a-z]+$~D',$first->expr->right->value);
+            try { return $this->callback($x,(bool)$x->getAttribute('discardExpectation'),(bool)$x->getAttribute('outputParameters')); }
+            finally { $this->inTemporaryWriter=$prior; }
+        }
         if ($x instanceof E\Throw_ && $x->expr instanceof E\New_ && $x->expr->class instanceof Name) {
             $class = $this->name($x->expr->class);
             return $this->call('throw new '.$class,$x->expr);
@@ -1431,7 +1472,7 @@ final class UnitCompiler
         }
         if ($x instanceof E\FuncCall && $x->name instanceof E &&
             ($key=$this->callbackKey($x->name))!==null && ($outputs=$this->callbackOutputs[$key] ?? null)) return $this->outputCall($x,$outputs);
-        if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
+        if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\NullsafePropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
@@ -1441,6 +1482,10 @@ final class UnitCompiler
         }
         if (called($x,['end','reset'])) {
             [$array] = argsOf($x,1);
+            if ($array instanceof E\StaticPropertyFetch && $array->class instanceof Name &&
+                $this->name($array->class)==='\Laravel\Telescope\Telescope' &&
+                $array->name instanceof PhpParser\Node\VarLikeIdentifier && (string)$array->name==='tagUsing')
+                return $this->invoke('\\'.$x->name.'(\Laravel\Telescope\Telescope::$tagUsing)',[]);
             must($array instanceof E\Variable || $array instanceof E\ArrayDimFetch ||
                 ($array instanceof E\PropertyFetch && $array->name instanceof Identifier),$x,'array pointer target');
             return $this->invoke('\\'.$x->name.'($args[0])',[$this->value($array)]);
@@ -1590,8 +1635,16 @@ final class UnitCompiler
         if (called($x,['file_put_contents'])) {
             [$path,$contents] = argsOf($x,2);
             $args = [$this->value($path),$this->value($contents)];
+            if (!$this->hasTemporaryFile && $path instanceof E\Variable && $contents instanceof E\Variable &&
+                $this->inTemporaryWriter) $this->hasTemporaryFile=$this->privateTemp=true;
             must($this->hasTemporaryFile,$x,'write outside temporary fixture');
             return $this->invoke('TemporaryFiles::write($args[0],$args[1])',$args);
+        }
+        if ($x instanceof E\ErrorSuppress && $x->expr instanceof E\MethodCall &&
+            $x->expr->name instanceof Identifier && (string)$x->expr->name==='loadXML' && count($x->expr->args)===1) {
+            [$xml]=argsOf($x->expr,1);
+            return $this->invoke('(static fn(\DOMDocument $doc,string $xml)=>@$doc->loadXML($xml))(...$args)',
+                [$this->value($x->expr->var),$this->value($xml)]);
         }
         if ($x instanceof E\ErrorSuppress && called($x->expr,['mkdir'])) {
             $args = argsOf($x->expr,count($x->expr->args));
@@ -1934,8 +1987,8 @@ final class UnitCompiler
             return $this->call('modelClass($args[0])::'.$x->name,$x,[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
-            in_array((string)$x->name,['values','default','tryFrom'],true)) {
-            $args = argsOf($x,(string)$x->name==='tryFrom' ? 1 : 0);
+            in_array((string)$x->name,['values','default','tryFrom','from'],true)) {
+            $args = argsOf($x,in_array((string)$x->name,['tryFrom','from'],true) ? 1 : 0);
             $values = [$this->value($x->class)];
             if ($args) $values[] = $this->value($args[0]);
             return $this->invoke('(is_string($args[0]) && enum_exists($args[0]) ? $args[0]::'.$x->name.
@@ -2090,6 +2143,8 @@ final class UnitCompiler
 
     private function capturedFixture(E $expr): bool
     {
+        if (called($expr,['filter_var']) && count($expr->args)===2 && called($expr->args[0]->value,['env']) &&
+            $expr->args[1]->value instanceof E\ConstFetch && (string)$expr->args[1]->value->name==='FILTER_VALIDATE_BOOL') return true;
         if ($expr->getAttribute('modelRegistration') || $expr->getAttribute('mappedTable')) return true;
         if (called($expr,['implode']) && count($expr->args)===2 &&
             $this->constantValue($expr->args[0]->value) && $this->constantValue($expr->args[1]->value)) return true;
@@ -3510,6 +3565,15 @@ final class UnitCompiler
     // helper code during discovery or defer side effects until after setup.
     private function datasetBuilder(E $value): bool
     {
+        if ($value instanceof E\MethodCall && called($value->var,['fake']) && !$value->var->args &&
+            $value->name instanceof Identifier && (string)$value->name==='uuid' && !$value->args) return true;
+        if ($value instanceof E\New_ && $value->class instanceof T\Class_ && !$value->args &&
+            !$value->class->extends && count($value->class->implements)===1 &&
+            $this->name($value->class->implements[0],true)==='\JsonSerializable' &&
+            count($value->class->stmts)===1 && ($method=$value->class->getMethod('jsonSerialize')) &&
+            $method->isPublic() && !$method->params && count($method->stmts ?? [])===1 &&
+            $method->stmts[0] instanceof T\Return_ && $method->stmts[0]->expr)
+            return $this->datasetBuilder($method->stmts[0]->expr);
         if (called($value,['collect','chr']) && count($value->args)===1 && $this->literalValue($value->args[0]->value)) return true;
         if ($value instanceof E\New_ && $value->class instanceof Name &&
             (in_array($this->name($value->class),['\\RuntimeException','\\Exception','\\DateTimeImmutable',
@@ -3612,6 +3676,14 @@ final class UnitCompiler
         }
         if (!$value instanceof E\FuncCall || !$value->name instanceof Name ||
             !$value->name->isUnqualified() || $value->isFirstClassCallable()) return false;
+        if ($value instanceof E\FuncCall && $value->name instanceof Name && $value->name->isUnqualified() &&
+            isset($this->helpers[(string)$value->name])) {
+            $fn=$this->helpers[(string)$value->name][0];
+            if ($fn instanceof T\Function_ && !$fn->byRef && $fn->returnType instanceof Identifier &&
+                in_array((string)$fn->returnType,['array','string'],true) &&
+                !array_filter($value->args,fn($arg)=>!$arg instanceof PhpParser\Node\Arg ||
+                    $arg->byRef || $arg->unpack || !$this->literalValue($arg->value))) return true;
+        }
         $fn = $this->helpers[(string)$value->name][0] ?? null;
         if ($this->arrayFixtureHelper((string)$value->name)) {
             foreach ($value->args as $arg) {
@@ -4009,6 +4081,8 @@ final class UnitCompiler
                 $preflight[]='if local_store_unavailable() { skip_case(text('.quoteRs($skip[1]->value).'))?; }';
                 continue;
             }
+            if ($skip[0] instanceof E\BooleanNot && $skip[0]->expr instanceof E\Variable &&
+                isset($locals[$skip[0]->expr->name])) $this->statement($locals[$skip[0]->expr->name]);
             $test = $this->value($skip[0]);
             $this->lines[] = 'if ('.$test.').truthy() {';
             $this->skipCase($skip[1]);
@@ -4191,7 +4265,12 @@ final class UnitCompiler
             $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
-        if ($exception===[]) {
+        // A log-only smoke test has no assertions in its source. Preserve
+        // the database read, logging and failure propagation, reporting zero.
+        $diagnostic=$exception===null && count($body->stmts)===1 && $body->stmts[0] instanceof T\Expression &&
+            called($body->stmts[0]->expr,['logger']) && count($body->stmts[0]->expr->args)===1 &&
+            ($body->stmts[0]->expr->args[0]->value ?? null) instanceof E\MethodCall;
+        if ($exception===[] || $diagnostic) {
             // throwsNoExceptions declares an assertion-free body. Every
             // service call propagates its failure through ? as usual.
             // fail() in a catch is terminal. It cannot register a successful check.
