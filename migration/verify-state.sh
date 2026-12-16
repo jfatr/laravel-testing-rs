@@ -108,11 +108,11 @@ cat > "$dest/TemporaryTest.php" <<'PHP'
 <?php
 class_exists(App\Sample::class);
 function makeFixture(): string {
-    global $demoFakeBinaries;
+    global $demoBinaries;
     $path = sys_get_temp_dir().'/example.txt';
     file_put_contents($path,'fixture');
     chmod($path,0600);
-    $demoFakeBinaries[] = $path;
+    $demoBinaries[] = $path;
     return $path;
 }
 beforeEach(function(){
@@ -122,10 +122,10 @@ beforeEach(function(){
     $this->original = ini_get('default_socket_timeout');
 });
 afterEach(function(){
-    global $demoFakeBinaries;
-    expect($demoFakeBinaries)->toHaveCount(1);
-    foreach ($demoFakeBinaries ?? [] as $path) { unlink($path); }
-    $demoFakeBinaries = [];
+    global $demoBinaries;
+    expect($demoBinaries)->toHaveCount(1);
+    foreach ($demoBinaries ?? [] as $path) { unlink($path); }
+    $demoBinaries = [];
     $_ENV = $this->originalEnv;
     ini_set('default_socket_timeout',$this->original);
 });
@@ -174,7 +174,11 @@ printf 'preserve' > "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-or
 cat > "$UNIT_BOOTSTRAP" <<'PHP'
 <?php
 require getenv('UNIT_AUTOLOAD');
-new Illuminate\Foundation\Application(getenv('ORIGINAL_BASE'));
+$app = new Illuminate\Foundation\Application(getenv('ORIGINAL_BASE'));
+$app['env'] = 'testing';
+register_shutdown_function(static function() use ($app) {
+    if ($app['env'] !== 'testing') exit(2);
+});
 return new stdClass;
 PHP
 cat > "$dest/ReportTest.php" <<'PHP'
@@ -195,6 +199,12 @@ afterEach(function(){
     }
 });
 test('isolated reports',function(){
+    $label = app()['env'];
+    app()['env'] = 'staging';
+    expect(app()['env'])->toBe('staging');
+    app()['env'] = $label;
+    expect(app()['env'])->toBe('testing');
+    app()['env'] = 'production';
     $file = base_path('tests/Support/Fixtures/Reports/'.REPORT_PREFIX.'new');
     expect(glob(base_path('tests/Support/Fixtures/Reports/*.txt')))->toBe([]);
     file_put_contents($file,'demo');

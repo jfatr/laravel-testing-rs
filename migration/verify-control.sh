@@ -151,6 +151,11 @@ test('break does not run the for step',function() {
         $sum += $i;
     }
     expect($sum)->toBe(3)->and($limit)->toBe(3);
+    $trace = [];
+    for ($cursor = 8; $cursor > 0; $cursor = intdiv($cursor,2)) {
+        $trace[] = $cursor;
+    }
+    expect($trace)->toBe([8,4,2,1]);
 });
 function throwingFactory(): Closure { return fn()=>Processor::fail(); }
 test('exception from closure factory',function() {

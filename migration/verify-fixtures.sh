@@ -72,6 +72,7 @@ function tryValue(bool $fail): int {
 }
 test('declared fixture',function(){
     expect(static::number())->toBe(7);
+    expect(self::number())->toBe(7);
     expect(tryValue(false))->toBe(2);
     expect(tryValue(true))->toBe(3);
     expect(captureFailure(false))->toBeNull();

@@ -941,6 +941,21 @@ function dispatch(string $line): void
 // Keep superglobal snapshots inside the worker. Only opaque handles cross the bridge.
 final class FixtureEnvironment
 {
+    private static ?object $application = null;
+
+    // Change only the container label on an already booted testing app.
+    // Never switch configuration, connections or the process environment.
+    public static function applicationLabel(string $label): void
+    {
+        $app = \app();
+        if (!defined('UNIT_PRIVATE_TEMP') || !in_array($label,['testing','staging','production'],true) ||
+            (self::$application===null ? $app['env']!=='testing' : self::$application!==$app)) {
+            throw new \LogicException('Expected an isolated testing application');
+        }
+        self::$application = $app;
+        $app['env'] = $label;
+    }
+
     private static ?\WeakMap $snapshots = null;
     private static array $original = [];
     private static array $executables = [];
@@ -1040,6 +1055,10 @@ final class FixtureEnvironment
 
     public static function clear(): void
     {
+        if (self::$application!==null) {
+            self::$application['env'] = 'testing';
+            self::$application = null;
+        }
         while (self::$handlers) self::restoreHandler();
         foreach (self::$original as $name=>$values) $GLOBALS[$name] = $values;
         self::$snapshots = null;

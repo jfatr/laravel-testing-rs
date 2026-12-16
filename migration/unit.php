@@ -660,9 +660,15 @@ final class UnitCompiler
         }
         if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
             $x->name instanceof PhpParser\Node\VarLikeIdentifier &&
-            in_array((string)$x->name,['filterUsing','tagUsing'],true) &&
+            in_array((string)$x->name,['filterUsing','tagUsing','afterRecordingHook'],true) &&
             $this->name($x->class)==='\\Laravel\\Telescope\\Telescope') {
             return $this->invoke('\\Laravel\\Telescope\\Telescope::$'.$x->name,[]);
+        }
+        if (called($x,['call_user_func']) && count($x->args)===3 &&
+            ($hook=$x->args[0]->value) instanceof E\StaticPropertyFetch && $hook->class instanceof Name &&
+            $hook->name instanceof PhpParser\Node\VarLikeIdentifier && (string)$hook->name==='afterRecordingHook' &&
+            $this->name($hook->class)==='\\Laravel\\Telescope\\Telescope') {
+            return $this->call('\\call_user_func',$x);
         }
         if (called($x,['putenv'])) {
             [$setting] = argsOf($x,1);
@@ -1414,7 +1420,7 @@ final class UnitCompiler
             return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\Error("Invalid service class"))',
                 [$this->value($x->class)]);
         }
-        if ($x instanceof E\StaticCall && $x->class instanceof Name && (string)$x->class==='static' &&
+        if ($x instanceof E\StaticCall && $x->class instanceof Name && in_array((string)$x->class,['static','self'],true) &&
             $x->name instanceof Identifier && !$x->args && $this->required && !$this->expanding) {
             must(!preg_match('/^(assert|expect|mock|should|__|test)/i',(string)$x->name),$x,'trait test operation');
             $traits = array_map(fn($class)=>$this->name($class).'::class',$this->required);
@@ -1836,7 +1842,7 @@ final class UnitCompiler
         if ($stmt instanceof T\Global_) {
             foreach ($stmt->vars as $var) {
                 must($var instanceof E\Variable && is_string($var->name) &&
-                    preg_match('/FakeBinaries$/D',$var->name) && !isset($this->variables[$var->name]),
+                    preg_match('/Binaries$/D',$var->name) && !isset($this->variables[$var->name]),
                     $stmt,'unsupported global');
                 // The cleanup registry belongs to one case, never to the PHP worker.
                 $this->privateTemp = $this->hasTemporaryFile = $this->usesHelperCells = true;
@@ -1849,6 +1855,13 @@ final class UnitCompiler
             return;
         }
         if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign) {
+            if ($write->var instanceof E\ArrayDimFetch && called($write->var->var,['app']) &&
+                !$write->var->var->args && $write->var->dim instanceof S\String_ && $write->var->dim->value==='env') {
+                must($write->expr instanceof S\String_ || $write->expr instanceof E\Variable,$write,'test environment label');
+                $this->privateTemp = true;
+                $this->invoke('FixtureEnvironment::applicationLabel($args[0])',[$this->value($write->expr)]);
+                return;
+            }
             if ($write->var instanceof E\Variable && in_array($write->var->name,['_SERVER','_ENV'],true)) {
                 $this->privateTemp = true;
                 $this->invoke('FixtureEnvironment::restore("'.$write->var->name.'",$args[0])',[$this->value($write->expr)]);

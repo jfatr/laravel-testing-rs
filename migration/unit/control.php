@@ -458,7 +458,7 @@ trait UnitControl
             $target = $step instanceof E\MethodCall ? $step->var :
                 (($step instanceof E\PostInc || $step instanceof E\PreInc ||
                     $step instanceof E\PostDec || $step instanceof E\PreDec ||
-                    $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
+                    $step instanceof E\Assign || $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
             must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
                 $loop,'unsupported loop step');
             // Initializers run once, left to right, including on zero trips.
