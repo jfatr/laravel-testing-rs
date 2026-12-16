@@ -493,6 +493,84 @@ final class UnitCompiler
         return '_matched';
     }
 
+    private function fixtureProcess(E\FuncCall $call): string
+    {
+        [$command,$descriptors,$pipes] = argsOf($call,3);
+        must($command instanceof E\Array_ && count($command->items)===3 && $descriptors instanceof E\Array_ &&
+            $pipes instanceof E\Variable && is_string($pipes->name),$call,'fixture process signature');
+        foreach ($command->items as $item) must($item && !$item->key && !$item->unpack && !$item->byRef,$call,'fixture argv');
+        [$bin,$option,$code] = array_map(static fn($item)=>$item->value,$command->items);
+        must($bin instanceof E\ConstFetch && (string)$bin->name==='PHP_BINARY' &&
+            $option instanceof S\String_ && $option->value==='-r',$call,'fixture PHP process');
+        $pipe = (bool)$descriptors->items;
+        if ($pipe) {
+            $item = $descriptors->items[0];
+            must(count($descriptors->items)===1 && $item && !$item->unpack && !$item->byRef &&
+                $item->key instanceof S\Int_ && $item->key->value===1 && $item->value instanceof E\Array_ &&
+                count($item->value->items)===2,$call,'fixture stdout only');
+            foreach (['pipe','w'] as $i=>$text) {
+                $part = $item->value->items[$i];
+                must($part && !$part->byRef && !$part->key && !$part->unpack &&
+                    $part->value instanceof S\String_ && $part->value->value===$text,$call,'fixture stdout pipe');
+            }
+        }
+        $script = $code;
+        if (called($code,['str_replace'])) {
+            [$token,$delay,$script] = argsOf($code,3);
+            must($token instanceof S\String_ && $delay instanceof E\Cast\String_,$call,'fixture delay');
+        }
+        if ($script instanceof S\String_) {
+            must(in_array($script->value,['echo getmypid();','sleep(60);'],true),$call,'fixed process fixture');
+        } else {
+            must($pipe && $script instanceof E\Variable && is_string($script->name) &&
+                preg_match('/serverScript$/iD',$script->name),$call,'expected loopback fixture');
+        }
+        $this->privateTemp = true;
+        $pair = $this->invoke('FixtureStreams::child($args[0],'.($pipe?'true':'false').')',[$this->value($code)]);
+        $this->assignLocal($pipes->name,$pair.'.get(&Int(1))?');
+        return $pair.'.get(&Int(0))?';
+    }
+
+    // Keep source scans in the application tree. Recognize the original
+    // arguments from syntax, never accept or run a command string.
+    private function sourceSearch(E\FuncCall $call): string
+    {
+        [$command] = argsOf($call,1);
+        $relative = $basic = false;
+        if (called($command,['sprintf'])) {
+            [$format,$pattern,$root] = argsOf($command,3);
+            must($format instanceof S\String_ && $format->value==='grep -rln %s %s --include="*.php" 2>/dev/null' &&
+                called($root,['escapeshellarg']),$command,'source scan format');
+            [$path] = argsOf($root,1);
+            must(called($path,['app_path']) && !$path->args,$command,'application source root');
+            $basic = true;
+        } else {
+            $parts = [];
+            while ($command instanceof E\BinaryOp\Concat) {
+                array_unshift($parts,$command->right);
+                $command = $command->left;
+            }
+            must($command instanceof S\String_ && $command->value==='grep -rlE ' &&
+                in_array(count($parts),[2,4],true) && $parts[1] instanceof S\String_,$call,'source scan');
+            $pattern = $parts[0];
+            if (count($parts)===2) {
+                must($parts[1]->value===" --include='*.php' app/ 2>/dev/null",$call,'relative scan');
+                $relative = true;
+            } else {
+                must($parts[1]->value===" --include='*.php' " && called($parts[2],['escapeshellarg']) &&
+                    $parts[3] instanceof S\String_ && $parts[3]->value===' 2>/dev/null',$call,'absolute scan');
+                [$base] = argsOf($parts[2],1);
+                must(called($base,['base_path']),$call,'application scan');
+                [$path] = argsOf($base,1);
+                must($path instanceof S\String_ && $path->value==='app',$call,'application source path');
+            }
+        }
+        must(called($pattern,['escapeshellarg']),$call,'quoted pattern');
+        [$expr] = argsOf($pattern,1);
+        return $this->invoke('applicationSearch($args[0],'.($relative?'true':'false').','.($basic?'true':'false').')',
+            [$this->value($expr)]);
+    }
+
     private function value($x): string
     {
         if (called($x,['tap']) && count($x->args)===2 &&
@@ -576,6 +654,13 @@ final class UnitCompiler
             foreach ($command->items as $item) must($item && !$item->unpack && !$item->key && $item->value instanceof S\String_,$x,'literal argument');
             return $this->invoke('FixtureEnvironment::process($args[0])',[$this->value($command)]);
         }
+        if (called($x,['proc_open'])) return $this->fixtureProcess($x);
+        if (called($x,['proc_close','proc_get_status','proc_terminate'])) {
+            [$process] = argsOf($x,1);
+            $method = ['proc_close'=>'close','proc_get_status'=>'status','proc_terminate'=>'terminate'][(string)$x->name];
+            return $this->invoke('FixtureChild::checked($args[0])->'.$method.'()',[$this->value($process)]);
+        }
+        if (called($x,['shell_exec'])) return $this->sourceSearch($x);
         if (called($x,['debug_backtrace'])) {
             [$flags] = argsOf($x,1);
             must($flags instanceof E\ConstFetch && (string)$flags->name==='DEBUG_BACKTRACE_IGNORE_ARGS' &&
@@ -1175,7 +1260,7 @@ final class UnitCompiler
             [, $message] = argsOf($x,2);
             return $this->invoke('fwrite(STDERR,$args[0])',[$this->value($message)]);
         }
-        if (called($x,['ftruncate','fputcsv','fgetcsv','rewind','stream_get_contents','fclose','fwrite','fread','fseek','ftell','feof'])) {
+        if (called($x,['fgets','ftruncate','fputcsv','fgetcsv','rewind','stream_get_contents','fclose','fwrite','fread','fseek','ftell','feof'])) {
             $args = argsOf($x,count($x->args));
             must((bool)$args,$x,'expected a stream');
             $parts = ['FixtureStreams::check($args[0])'];
@@ -1206,6 +1291,13 @@ final class UnitCompiler
             str_starts_with($x->args[0]->value->value,'framework/testing/disks/')) $this->testingLinks = true;
         if ($this->testingLinks && called($x,['symlink'])) {
             return $this->invoke('symlink(testDiskPath($args[0]),testDiskPath($args[1]))',array_map($this->value(...),argsOf($x,2)));
+        }
+        if (called($x,['symlink']) && $this->hasTemporaryFile) {
+            $this->privateTemp = true;
+            return $this->invoke('TemporaryFiles::linkDirectory($args[0],$args[1])',array_map($this->value(...),argsOf($x,2)));
+        }
+        if (called($x,['touch']) && count($x->args)===2 && !$this->fakeDisk && $this->hasTemporaryFile) {
+            return $this->invoke('TemporaryFiles::dateDirectory($args[0],$args[1])',array_map($this->value(...),argsOf($x,2)));
         }
         if (called($x,['touch'])) {
             if ($this->fakeDisk && count($x->args)===2) {

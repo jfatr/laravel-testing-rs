@@ -105,11 +105,99 @@ final class FixtureCertificates
     }
 }
 
+// Only loopback fixtures built from this small language are admitted.
+// Rebuild the program from parsed nodes, without comments or source text.
+final class FixtureChild
+{
+    private function __construct(private mixed $handle) {}
+
+    private static function program(string $code): string
+    {
+        if (in_array($code,['echo getmypid();','sleep(60);'],true)) return $code;
+        if (strlen($code)>8192) throw new \LogicException('Oversized fixture');
+        $parser = (new \PhpParser\ParserFactory)->createForNewestSupportedVersion();
+        $tree = $parser->parse('<?php '.$code);
+        $visitor = new class extends \PhpParser\NodeVisitorAbstract {
+            public int $listeners = 0;
+            public function enterNode(\PhpParser\Node $node) {
+                $node->setAttributes([]);
+                if ($node instanceof \PhpParser\Node\Name && $node->isUnqualified()) return null;
+                if ($node instanceof \PhpParser\Node\Expr\ConstFetch &&
+                    in_array((string)$node->name,['false','PHP_EOL'],true)) return null;
+                if ($node instanceof \PhpParser\Node\Expr\Variable && is_string($node->name) &&
+                    preg_match('/^[a-z][A-Za-z0-9]*$/D',$node->name) && $node->name!=='this') return null;
+                if ($node instanceof \PhpParser\Node\Expr\FuncCall && $node->name instanceof \PhpParser\Node\Name) {
+                    $name = (string)$node->name;
+                    $value = $node->args[0]->value ?? null;
+                    if ($name==='stream_socket_server' && count($node->args)===1 &&
+                        $value instanceof \PhpParser\Node\Scalar\String_ && $value->value==='tcp://127.0.0.1:0' &&
+                        ++$this->listeners===1) return null;
+                    if (in_array($name,['sleep','usleep'],true) && count($node->args)===1 &&
+                        $value instanceof \PhpParser\Node\Scalar\Int_ && $value->value>=0 &&
+                        $value->value<=($name==='sleep'?10:10000000)) return null;
+                    if ($name==='stream_socket_accept' && count($node->args)===2 &&
+                        $node->args[1]->value instanceof \PhpParser\Node\Scalar\Int_ &&
+                        $node->args[1]->value->value>=0 && $node->args[1]->value->value<=10) return null;
+                    if (in_array($name,['stream_socket_get_name','explode','trim','strtoupper','substr',
+                        'fwrite','fgets','fclose','array_pad'],true)) return null;
+                }
+                if ($node instanceof \PhpParser\Node\Arg && !$node->byRef && !$node->unpack && !$node->name) return null;
+                if (in_array($node->getType(),['Stmt_Expression','Stmt_Echo','Stmt_If','Stmt_ElseIf','Stmt_Else',
+                    'Stmt_While','Stmt_Break','Stmt_Continue','Expr_Exit','Expr_ErrorSuppress','Expr_Assign',
+                    'Expr_AssignOp_Concat','Expr_BinaryOp_Concat','Expr_BinaryOp_BooleanAnd','Expr_BooleanNot',
+                    'Expr_BinaryOp_Identical','Expr_BinaryOp_NotIdentical','Expr_List','ArrayItem','Expr_ArrayDimFetch',
+                    'Scalar_String','Scalar_Int','Scalar_InterpolatedString','InterpolatedStringPart'],true)) return null;
+                throw new \LogicException('Unsupported loopback fixture node '.$node->getType());
+            }
+        };
+        $tree = (new \PhpParser\NodeTraverser($visitor))->traverse($tree);
+        if ($visitor->listeners!==1) throw new \LogicException('Expected one loopback listener');
+        return (new \PhpParser\PrettyPrinter\Standard)->prettyPrint($tree);
+    }
+
+    public static function start(string $code,bool $output): array
+    {
+        if (!defined('UNIT_PRIVATE_TEMP')) throw new \LogicException('Expected private process');
+        $none = ['file','/dev/null','w'];
+        $ports = [0=>['file','/dev/null','r'],1=>$output?['pipe','w']:$none,2=>$none];
+        $limits = ['-n','-d','memory_limit=32M','-d','max_execution_time=15','-d','default_socket_timeout=12'];
+        $program = self::program($code);
+        $handle = proc_open([PHP_BINARY,...$limits,'-r',$program],$ports,$pipes,UNIT_PRIVATE_TEMP,[]);
+        if (!is_resource($handle)) throw new \RuntimeException('Cannot start local fixture');
+        if ($output) stream_set_timeout($pipes[1],15);
+        return [new self($handle),$pipes];
+    }
+
+    public static function checked(self $child): self
+    {
+        if (!is_resource($child->handle)) throw new \LogicException('Closed fixture process');
+        return $child;
+    }
+
+    public function status(): array { return proc_get_status($this->handle); }
+    public function terminate(): bool { return proc_terminate($this->handle); }
+    public function close(): int { return proc_close($this->handle); }
+    public function __destruct()
+    {
+        if (is_resource($this->handle)) {
+            proc_terminate($this->handle);
+            proc_close($this->handle);
+        }
+    }
+}
+
 // Stream IDs are separate from object handles. Only streams opened
 // for this case may cross the bridge, including after an explicit close.
 final class FixtureStreams
 {
     private static array $streams = [];
+
+    public static function child(string $code,bool $output): array
+    {
+        [$child,$pipes] = FixtureChild::start($code,$output);
+        foreach ($pipes as $pipe) self::register($pipe);
+        return [$child,$pipes];
+    }
 
     public static function open(string $path, string $mode)
     {
@@ -206,6 +294,25 @@ final class FixtureBuffer
         }
         throw new \Error('Unclosed fixture buffer');
     }
+}
+
+function applicationSearch(string $pattern,bool $relative,bool $basic): ?string
+{
+    $root = realpath(\app_path());
+    if (!$root || !is_dir($root) || $root!==realpath(\base_path('app')) ||
+        str_contains($pattern,"\0") || strlen($pattern)>8192) throw new \LogicException('Expected application source scan');
+    $command = ['/usr/bin/grep',$basic ? '-rln' : '-rlE','--include=*.php','-e',$pattern,'--',$relative?'app/':$root];
+    $process = proc_open($command,[0=>['file','/dev/null','r'],1=>['pipe','w'],2=>['file','/dev/null','w']],
+        $pipes,dirname($root));
+    if (!is_resource($process)) throw new \RuntimeException('Cannot start source scan');
+    try {
+        $matches = stream_get_contents($pipes[1]);
+    } finally {
+        fclose($pipes[1]);
+        $status = proc_close($process);
+    }
+    if ($matches===false || !in_array($status,[0,1],true)) throw new \RuntimeException('Source scan failed');
+    return $matches==='' ? null : $matches;
 }
 
 function applicationUrl(string $class,string $name): string
@@ -530,6 +637,7 @@ final class TemporaryFiles
             \app()->setBasePath(self::$originalBase);
             self::$originalBase = null;
         }
+        self::$links = [];
         $dir = self::$directory;
         self::$directory = null;
         if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
@@ -624,8 +732,34 @@ final class TemporaryFiles
         return touch($path);
     }
 
+    private static array $links = [];
+
+    public static function linkDirectory(string $target,string $path): bool
+    {
+        self::check($path);
+        if (!defined('UNIT_PRIVATE_TEMP') || dirname($target)!==UNIT_PRIVATE_TEMP ||
+            realpath($target)!==$target || !is_dir($target)) throw new \LogicException('Expected private link target');
+        if (!symlink($target,$path)) return false;
+        self::$links[$path] = $target;
+        return true;
+    }
+
+    public static function dateDirectory(string $path,int $time): bool
+    {
+        if (defined('UNIT_PRIVATE_TEMP') && dirname($path)===UNIT_PRIVATE_TEMP &&
+            realpath($path)===$path && is_dir($path)) return touch($path,$time);
+        $target = self::$links[$path] ?? null;
+        if (!$target || !is_link($path) || realpath($path)!==$target || !is_dir($target))
+            throw new \LogicException('Expected owned directory link');
+        return touch($target,$time);
+    }
+
     public static function remove(string $path, bool $quiet): bool
     {
+        if (isset(self::$links[$path]) && is_link($path) && realpath(dirname($path))===dirname($path)) {
+            unset(self::$links[$path]);
+            return unlink($path);
+        }
         self::check($path);
         return $quiet ? @unlink($path) : unlink($path);
     }

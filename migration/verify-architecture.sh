@@ -54,3 +54,25 @@ if "$dest/out/run" > "$dest/negative" 2>&1; then exit 1; fi
 grep -q '3 passed; 3 failed' "$dest/negative"
 grep -q 'toUse' "$dest/negative"
 grep -q 'toHaveMethod' "$dest/negative"
+cat > "$dest/scan.php" <<'PHP'
+<?php
+function base_path(string $path=''): string { return __DIR__.'/'.$path; }
+function app_path(): string { return base_path('app'); }
+PHP
+cat > "$dest/ScanTest.php" <<'PHP'
+<?php
+test('scan PHP source',function(){
+    $pattern = 'class Worker';
+    $matches = shell_exec('grep -rlE '.escapeshellarg($pattern)." --include='*.php' app/ 2>/dev/null");
+    expect(trim($matches))->toContain('Services/Worker.php');
+    $empty = shell_exec(sprintf('grep -rln %s %s --include="*.php" 2>/dev/null',
+        escapeshellarg('notInSources'),escapeshellarg(app_path())));
+    expect($empty)->toBeNull();
+});
+PHP
+php migration/unit.php "$dest/ScanTest.php" "$dest/scan"
+rustc --edition 2021 --test -Dwarnings "$dest/scan/tests.rs" -o "$dest/scan/run"
+UNIT_BOOTSTRAP="$dest/scan.php" "$dest/scan/run"
+sed "s/grep -rlE /grep -r /" "$dest/ScanTest.php" > "$dest/OtherTest.php"
+if php migration/unit.php "$dest/OtherTest.php" "$dest/other"; then exit 1; fi
+test ! -e "$dest/other/tests.rs"
