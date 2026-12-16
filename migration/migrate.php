@@ -2,11 +2,13 @@
 declare(strict_types=1);
 // Only parse source. Never load a tested file or execute its closures.
 use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
+require __DIR__.'/../tenancy/vendor/autoload.php';
 require_once __DIR__.'/groups.php';
+require_once __DIR__.'/cases.php';
+require_once __DIR__.'/browser-cases.php';
 require_once __DIR__.'/pages.php';
 require_once __DIR__.'/browser-setup.php';
 require_once __DIR__.'/expectations.php';
-require __DIR__.'/../tenancy/vendor/autoload.php';
 $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
 $pp=new PhpParser\PrettyPrinter\Standard;
 [$before,$after,$repeat,$checker]=file(__DIR__.'/known.txt',FILE_IGNORE_NEW_LINES);
@@ -53,26 +55,29 @@ function explicitBrowserSelector(string $selector): bool
         (strpbrk($selector,'[#]>+~:*|^,=()')!==false || preg_match('/^\.|\.[A-Za-z_-]/',$selector)===1);
 }
 
-function scenario($node,$hook,?BrowserPages $pages=null){
-    $objects=[];
-    global $repeat,$checker;
-    if ($node instanceof E\MethodCall && $node->name instanceof Identifier && (string)$node->name==='repeat'){
-        [$times]=argsOf($node,1);
-        must(($times instanceof S\Int_ && $times->value===1) || ($hook && fingerprint($times)===$repeat && (getenv('BENCH_COPIES')?:'1')==='1'),$node,"dataset or repetition");
-        $node=$node->var;
-    }
-    must(called($node,['test','it']),$node,"unsupported call, group or modifier");
-    [$label,$closure]=argsOf($node,2);
-    $name=lit($label);
-    must($closure instanceof E\Closure && !$closure->params && !$closure->uses && !$closure->byRef && pestVoid($closure) && !$closure->attrGroups,$node,"nontrivial closure");
+function scenario($node,bool $hook,?BrowserPages $pages,array $statements): array {
+    global $checker;
     $out=[];$page=null;$checks=0;$canCheck=false;
     $fakes = ['mail'=>false,'http'=>false,'storage'=>[]];
     $setup = true;
     $frontend = null;
     $roles = false;
-    foreach($closure->stmts as $stmt){
+    $bodyStart = $cleanupStart = null;
+    $bodyChecks = $setupChecks = 0;
+    $objects = [];
+    foreach($statements as $stmt){
+        $phase = $stmt->getAttribute('phase');
+        if ($phase==='body' && $bodyStart===null) {
+            $bodyStart = count($out);
+            $setupChecks = $checks;
+        }
+        if ($phase==='cleanup' && $cleanupStart===null) {
+            $cleanupStart = count($out);
+            $bodyChecks = $checks-$setupChecks;
+        }
         must($stmt instanceof T\Expression,$stmt,"unsupported statement");
         $x=$stmt->expr;
+        if ($phase==='cleanup') $setup=false;
         if ($setup && browserFake($x,$fakes)) continue;
         if ($setup && ($fakes['mail'] || $fakes['http'] || $fakes['storage'])) {
             $out[]='app.browser_fakes('.($fakes['mail']?'true':'false').', '.($fakes['http']?'true':'false').
@@ -117,6 +122,7 @@ function scenario($node,$hook,?BrowserPages $pages=null){
             $chain = $pages->expand($object,$chain,$dest!==null);
             if ($dest!==null) $objects[$dest]=$object;
         }elseif(called($x,['visit'])){
+            must($phase!=='cleanup',$x,'cleanup cannot replace browser page');
             $objects=[];
             [$url]=argsOf($x,1);
             $path = frontendVisit($url);
@@ -202,8 +208,27 @@ function scenario($node,$hook,?BrowserPages $pages=null){
             $out[]='page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';
         }
     }
-    must($checks>0,$node,"no translatable assertions");
-    return [$name,$out,$checks,((string)$node->name==='it'?'it ':'').$name];
+    must($bodyStart!==null && ($cleanupStart===null ? $checks>$setupChecks : $bodyChecks>0),
+        $node,"no translatable assertions in test body");
+    if ($cleanupStart!==null) {
+        // Catch unwinding from each poll, including polls after an await.
+        // Leave the setup page in scope and drop the body before cleanup.
+        $out = [
+            ...array_slice($out,0,$bodyStart),
+            'let outcome = {',
+            '    let mut body = std::pin::pin!(async {',
+            ...array_slice($out,$bodyStart,$cleanupStart-$bodyStart),
+            '    });',
+            '    std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| std::future::Future::poll(body.as_mut(), cx))) {',
+            '        Ok(poll) => poll.map(Ok),',
+            '        Err(error) => std::task::Poll::Ready(Err(error)),',
+            '    }).await',
+            '};',
+            ...array_slice($out,$cleanupStart),
+            'if let Err(error) = outcome { std::panic::resume_unwind(error); }',
+        ];
+    }
+    return [$out,$checks];
 }
 function translatePest(string $source, ?array $tree = null, ?array $pageInputs = null): array
 {
@@ -214,27 +239,38 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
         $ast=$tree ?? $parser->parse($source);
         [$pages,$hashes] = $pageInputs ?? browserPageInputs();
         $ast = ($pages ?? new BrowserPages([]))->resolve($ast);
-        $declarations = pestDeclarations($ast);
-        foreach($declarations as $i=>[$stmt,$parents]){
-            if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
-            if($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before && isset($declarations[$i+1][0]) && $declarations[$i+1][0] instanceof T\Expression && fingerprint($declarations[$i+1][0]->expr)===$after){
-                $hook=true;$skip=$i+1;continue;
+        // Preserve the benchmark's exact paired lifecycle contract.
+        foreach ($ast as $i=>$stmt) {
+            if ($stmt instanceof T\Expression && fingerprint($stmt->expr)===$before &&
+                ($ast[$i+1]??null) instanceof T\Expression && fingerprint($ast[$i+1]->expr)===$after) {
+                must(!$hook,$stmt,'duplicate benchmark lifecycle');
+                $hook=true;
+                unset($ast[$i],$ast[$i+1]);
             }
-            if($i===($skip??-1))continue;
+        }
+        $planner = new BrowserCases();
+        foreach (pestDeclarations(array_values($ast),[],true) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
             $x=$stmt instanceof T\Expression?$stmt->expr:$stmt;
+            if (called($x,['dataset'])) {
+                $planner->register($x);
+                continue;
+            }
             $base=$x;
             while($base instanceof E\MethodCall)$base=$base->var;
             if(!called($base,['it','test']))$block=true;
-            $cases[]=[$x,$parents];
+            $cases[]=[$x,$parents,$hooks,$cleanup];
         }
-        foreach($cases as $i=>[$node,$parents]){
+        foreach($cases as $i=>[$node,$parents,$hooks,$cleanup]){
             try {
                 must(!$block,$node,"file contains unrecognized setup or top-level statements");
-                [$name,$body,$checks,$label]=scenario($node,$hook,$pages);
-                foreach (array_reverse($parents) as $parent) $label = "`$parent` → ".$label;
-                $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
-                $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
-                $code[]="#[laravel_test]\nasync fn ".$id."(app: TestApp) {\n    ".implode("\n    ",$body)."\n}";
+                // Commit only after every row compiled successfully.
+                $generated = $planner->compile($node,$parents,$hooks,$cleanup,$hook,$pages,$i+1);
+                foreach ($generated as [$entry,$rust]) {
+                    if (count($generated)>1) $entry['declaration']=$i;
+                    $rows[]=$entry;
+                    $code[]=$rust;
+                }
             }catch(DomainException $e){$rows[]=['status'=>'review','line'=>$node->getStartLine(),'reason'=>$e->getMessage()];}
         }
     }catch(PhpParser\Error|DomainException $e){$rows[]=['status'=>'review','reason'=>$e->getMessage()];}
