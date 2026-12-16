@@ -7,6 +7,52 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier, ArrayIt
 // Only sorted, zero-argument providers backed by those exact maps qualify.
 trait UnitCatalogues
 {
+    private array $payloadProviders = [];
+
+    // A named provider may compute fixture values but must declare its row
+    // names and arities explicitly. Only accept simple assignments followed
+    // by a single table. Validate both the source and result at execution.
+    private function indexProvider(T\Class_ $class, T\ClassMethod $method,string $name,string $hash): void
+    {
+        if (!str_starts_with($name,'Tests\\Support\\Payloads\\') || !$class->isFinal() ||
+            !$method->isStatic() || !$method->isPublic() || $method->params || $method->byRef ||
+            $method->attrGroups || !$method->stmts || !$method->returnType instanceof Identifier ||
+            (string)$method->returnType!=='array') return;
+        $body = $method->stmts;
+        $last = array_pop($body);
+        if (!$last instanceof T\Return_ || !$last->expr instanceof E\Array_ || !$last->expr->items) return;
+        foreach ($body as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || !is_string($stmt->expr->var->name)) return;
+        }
+        $shape = [];
+        foreach ($last->expr->items as $item) {
+            if (!$item || !$item->key instanceof S\String_ || is_numeric($item->key->value) ||
+                $item->byRef || $item->unpack || isset($shape[$item->key->value]) ||
+                !$item->value instanceof E\Array_ || !$item->value->items) return;
+            foreach ($item->value->items as $arg) if (!$arg || $arg->key || $arg->unpack || $arg->byRef) return;
+            $shape[$item->key->value] = count($item->value->items);
+        }
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($method->stmts,E::class) as $expr) {
+            if ($expr instanceof E\StaticCall && $expr->class instanceof Name && (string)$expr->class==='self' &&
+                $expr->name instanceof Identifier && ($callee=$class->getMethod((string)$expr->name)) &&
+                $callee->isStatic() && $callee->returnType instanceof Identifier &&
+                (string)$callee->returnType==='array' && count($callee->stmts ?? [])===1 &&
+                $callee->stmts[0] instanceof T\Return_ && called($callee->stmts[0]->expr,['array_map']) &&
+                !(new PhpParser\NodeFinder)->findFirst($callee,static fn($node)=>
+                    ($node instanceof PhpParser\Node\Param && $node->byRef) ||
+                    ($node instanceof E && !($node instanceof E\ArrowFunction || $node instanceof E\Variable ||
+                        $node instanceof S\String_ || $node instanceof S\Int_ || $node instanceof S\InterpolatedString ||
+                        called($node,['array_map','range'])))) &&
+                ($callee->stmts[0]->expr->args[0]->value ?? null) instanceof E\ArrowFunction) continue;
+            if (!($expr instanceof E\Array_ || $expr instanceof E\Assign || $expr instanceof E\Variable ||
+                $expr instanceof E\ClassConstFetch || $expr instanceof E\ConstFetch ||
+                $expr instanceof E\BinaryOp\Plus || $expr instanceof S\String_ || $expr instanceof S\Int_ ||
+                $expr instanceof S\InterpolatedString)) return;
+        }
+        $this->payloadProviders[$name][(string)$method->name] = [$hash,$shape];
+    }
+
     private array $sourceConstants = [];
     private array $literalLists = [];
     private array $arrayBuilders = [];
@@ -25,6 +71,7 @@ trait UnitCatalogues
             }
         }
         foreach ($class->getMethods() as $method) {
+            $this->indexProvider($class,$method,$name,$hash);
             // Only indexed, single-return value builders. Their calls go
             // through the normal application binding after case setup.
             if (str_starts_with($name,'App\\') && $method->isStatic() && $method->isPublic() &&
@@ -143,6 +190,21 @@ trait UnitCatalogues
         if (!$expr instanceof E\StaticCall || !$expr->class instanceof Name ||
             !$expr->name instanceof Identifier || $expr->args) return null;
         $class = ltrim($this->name($expr->class,true),'\\');
+        if ($provider = $this->payloadProviders[$class][(string)$expr->name] ?? null) {
+            [$hash,$shape] = $provider;
+            $this->sourceHashes[$class] = $hash;
+            $items = [];
+            foreach ($shape as $key=>$size) {
+                $values = [];
+                for ($i=0;$i<$size;++$i) {
+                    $cell = clone $expr;
+                    $cell->setAttribute('providerCell',[$class,(string)$expr->name,$hash,$key,$size,$i]);
+                    $values[] = new ArrayItem($cell);
+                }
+                $items[] = new ArrayItem(new E\Array_($values),new S\String_($key));
+            }
+            return new E\Array_($items);
+        }
         if ($list = $this->literalLists[$class][(string)$expr->name] ?? null) {
             $this->sourceHashes[$class] = $list[0];
             return $list[1];

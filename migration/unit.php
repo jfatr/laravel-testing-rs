@@ -2756,6 +2756,7 @@ final class UnitCompiler
         }
         if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
             $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
+        if ($value->hasAttribute('providerCell')) return true;
         if ($value->getAttribute('boundedInputMap') || $value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
         if ($value instanceof E\ArrayDimFetch && $value->var instanceof E\Array_ && $value->dim &&
             $this->constantValue($value->dim)) return $this->datasetBuilder($value->var);
@@ -3008,6 +3009,7 @@ final class UnitCompiler
             $this->lines[] = 'let _args = '.$result.';';
             $this->lines[] = 'assert!(_args.check("toHaveCount",&Int('.count($body->params).'))?);';
         }
+        $providerRows = [];
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
             if ($tuple) {
@@ -3018,6 +3020,17 @@ final class UnitCompiler
                 continue;
             }
             $value = $params[$j];
+            if ($cell = $value->getAttribute('providerCell')) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'provider parameter');
+                [$class,$method,$hash,$key,$size,$position] = $cell;
+                $id = serialize([$class,$method,$key]);
+                $row = $providerRows[$id] ??= $this->invoke('fixtureRow('.implode(',',
+                    array_map(static fn($v)=>var_export($v,true),[$class,$method,$hash,$key,$size])).')',[]);
+                $resolved = $this->checkedType($type,$row.'.get(&Int('.$position.'))?');
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
+                continue;
+            }
             if ($param->variadic) {
                 must(!$param->byRef && !$param->attrGroups && $value instanceof E\Array_,$param,'variadic dataset');
                 $entries = [];

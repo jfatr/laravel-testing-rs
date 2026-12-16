@@ -1104,6 +1104,21 @@ if (!isset($octaneStream)) {
     runSession($octaneStream,$octaneContext,true);
 }
 
+function fixtureRow(string $class, string $method, string $hash, string $key, int $size): array
+{
+    if (!str_starts_with($class,'Tests\\Support\\Payloads\\')) throw new \LogicException('Expected an indexed fixture');
+    $provider = new \ReflectionMethod($class,$method);
+    $file = $provider->getFileName();
+    if (!$file || !$provider->isPublic() || !$provider->isStatic() || $provider->getNumberOfParameters() ||
+        $provider->getDeclaringClass()->getName()!==$class || hash_file('sha256',$file)!==$hash)
+        throw new \LogicException('Fixture provider changed after discovery');
+    $rows = $provider->invoke(null);
+    $row = $rows[$key] ?? null;
+    if (!is_array($row) || !array_is_list($row) || count($row)!==$size)
+        throw new \LogicException('Unexpected fixture row shape');
+    return $row;
+}
+
 function verifiedFake(object $object, string $class, string $hash): object
 {
     $file = (new \ReflectionClass($object))->getFileName();

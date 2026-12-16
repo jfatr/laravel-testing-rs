@@ -251,6 +251,13 @@ final class Values {
     public static function input(array $args): array {
         return array_merge(['default'=>true], $args);
     }
+    public static function names(string $prefix, int $count): array {
+        return array_map(fn(int $i):string=>"{$prefix}{$i}",range(1,$count));
+    }
+    public static function combinations(): array {
+        $count = self::LIMIT;
+        return ['small'=>[self::names('a',$count),'a2'],'large'=>[self::names('b',$count),'b2']];
+    }
     public static function labels(): array { return ['small','large']; }
 }
 if (!getenv('MAPPING_BOOT')) throw new \RuntimeException('Loaded dataset code during discovery');
@@ -258,6 +265,9 @@ PHP
 cat > "$dest/Bounded.php" <<'PHP'
 <?php
 use Tests\Support\Payloads\Values;
+test('named payload provider',function(array $names,string $last) {
+    expect($names[1])->toBe($last);
+})->with(Values::combinations());
 function formatted(string ...$names): string {
     return implode(',',array_map(static fn(string $name): string=>'#'.$name,$names));
 }
@@ -275,4 +285,8 @@ PHP
 php migration/unit.php "$dest/Bounded.php" "$dest/bounded" --sources="$dest/maps"
 rustc --test --edition=2021 -Dwarnings "$dest/bounded/tests.rs" -o "$dest/bounded/run"
 MAPPING_BOOT=1 UNIT_BOOTSTRAP="$dest/maps/Values.php" "$dest/bounded/run" | tee "$dest/maps-log"
-grep -q '4 passed; 0 failed' "$dest/maps-log"
+grep -q '6 passed; 0 failed' "$dest/maps-log"
+echo '// source revision changed' >> "$dest/maps/Values.php"
+if MAPPING_BOOT=1 UNIT_BOOTSTRAP="$dest/maps/Values.php" "$dest/bounded/run" > "$dest/changed" 2>&1; then exit 1; fi
+grep -q '2 failed' "$dest/changed"
+grep -q 'Fixture provider changed' "$dest/changed"
