@@ -65,6 +65,97 @@ try {
         str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'overwrote a local edit');
     echo "ok grouped migration\n";
     require_once __DIR__.'/audit.php';
+    $scenario = <<<'SOURCE'
+<?php
+test('browser flow',function(): void {
+    $screen = visit('/start');
+    $screen->navigate('/shop?tab=1')->assertVisible('input[type="search"]');
+    $screen->fill('input[type="search"]','strawberry');
+    $screen->click('internal:role=button[name="Search"i]')->assertMissing('#pending');
+    expect($screen->text('#result'))->toContain('berry')
+        ->and($screen->url())->toEndWith('tab=1')
+        ->and($screen->text('#result'))->not->toStartWith('out');
+});
+SOURCE;
+    [$plan,$rust] = translatePest($scenario);
+    check($plan['review']===0 && $plan['cases'][0]['assertions']===5,'browser assertion count');
+    check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
+        str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
+        str_contains($rust,'.not().to_be_visible()') && str_contains($rust,'assert!(!page.text('),'browser actions');
+    // Compile the actual emitted body against a test double. This
+    // tests argument escaping, selectors and negation without a server.
+    if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
+        $driver = <<<'RUST'
+use std::future::Future;
+struct TestApp;
+struct Page;
+#[derive(Clone)]
+struct Driver;
+impl TestApp {
+    async fn visit(&self, url:&str) -> Page { assert_eq!(url,"/start"); Page }
+}
+impl Page {
+    async fn visit(&self, url:&str) { assert_eq!(url,"/shop?tab=1"); }
+    fn playwright(&self) -> &Driver { &Driver }
+    async fn fill(&self, field:&str, text:&str) {
+        assert_eq!((field,text),("input[type=\"search\"]","strawberry"));
+    }
+    async fn click(&self, target:&str) { assert_eq!(target,"internal:role=button[name=\"Search\"i]"); }
+    async fn text(&self, field:&str) -> String { assert_eq!(field,"#result"); "blueberry".into() }
+    fn url(&self) -> String { "/shop?tab=1".into() }
+}
+impl Driver {
+    fn locator(&self, selector:&str) -> bool {
+        match selector { "input[type=\"search\"]"=>true, "#pending"=>false, _=>panic!("wrong selector") }
+    }
+}
+mod laravel_browser {
+    pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
+    pub mod playwright_rs {
+        pub struct Check(bool);
+        pub fn expect(visible:bool) -> Check { Check(visible) }
+        impl Check {
+            pub fn not(self) -> Self { Check(!self.0) }
+            pub async fn to_be_visible(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
+        }
+    }
+}
+fn main() {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::pin::pin!(pest_1_browser_flow(TestApp)).poll(&mut context).is_ready());
+}
+RUST;
+        file_put_contents("$dir/driver.rs",$driver."\n".str_replace('#[laravel_test]','',$rust));
+        $compile = proc_open(['rustc','--edition','2021','-D','warnings',"$dir/driver.rs",'-o',"$dir/driver"],[],$pipes);
+        check(proc_close($compile)===0,'compile browser output');
+        check(proc_close(proc_open(["$dir/driver"],[],$pipes))===0,'run browser output');
+    }
+    $blocked = <<<'SOURCE'
+<?php
+test('needs application context',function(){
+    $this->prepareData();
+    $screen = visit($this->entryPoint());
+    $form = new SearchForm($screen);
+    $screen->fill('#input','private-form-value')->assertVisible('#result');
+    $this->finish($screen);
+});
+SOURCE;
+    $review = auditPest($blocked);
+    $details = $review['browser'][0];
+    check($review['generated']===0 && !$details['visits'][0]['literal'] &&
+        $details['context_methods']===['prepareData','entryPoint','finish'] &&
+        $details['constructed_types']===['SearchForm'] &&
+        in_array('assertVisible',$details['page_methods'],true) &&
+        !str_contains(json_encode($details),'private-form-value'),'browser dependency report');
+    foreach (['//other.test','https://other.test','/bad\\path'] as $url) {
+        [$bad,$code] = translatePest(str_replace('/shop?tab=1',$url,$scenario));
+        check($bad['review']===1 && $code==='','invalid browser navigation');
+    }
+    foreach (['assertVisible("ambiguous")','assertMissing("@name")','navigate($url)','unknown()'] as $action) {
+        [$bad,$code] = translatePest(str_replace("assertMissing('#pending')",$action,$scenario));
+        check($bad['review']===1 && $code==='','partial browser scenario');
+    }
+    echo "ok browser navigation, selectors, text and dependencies\n";
     $report = auditTree("$dir/src");
     check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
     check($report['statuses'] === ['parse_error'=>1, 'candidate'=>2], 'audit syntax errors');

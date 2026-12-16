@@ -16,6 +16,7 @@ final class PestInventory extends NodeVisitorAbstract
 {
     public array $declarations = [];
     public array $calls = [];
+    public array $browser = [];
     public array $modifiers = [];
     public int $dynamic = 0;
 
@@ -47,6 +48,9 @@ final class PestInventory extends NodeVisitorAbstract
             $key = $node->name->toString();
             if (($node->args || $key === 'arch') && in_array($key, ['it','test','arch','todo'], true)) {
                 $this->add($key, $node);
+                if (in_array($key,['test','it'],true) && ($details = browserDependencies($node))!==null) {
+                    $this->browser[] = $details;
+                }
             }
         } elseif ($node instanceof Expr\StaticCall && $node->class instanceof Name && $node->name instanceof Identifier) {
             $key = $node->class->getLast().'::'.$node->name;
@@ -65,6 +69,38 @@ final class PestInventory extends NodeVisitorAbstract
         }
         $this->calls[$key] = ($this->calls[$key] ?? 0) + 1;
     }
+}
+
+// Surface the whole scenario even when translation stops at the first fixture.
+// Only record method and type names. Do not copy form data or URLs into audit output.
+function browserDependencies(Expr\FuncCall $test): ?array
+{
+    $body = $test->args[1]->value ?? null;
+    if (!$body instanceof Expr\Closure && !$body instanceof Expr\ArrowFunction) return null;
+    $finder = new PhpParser\NodeFinder();
+    $nodes = $finder->find($body,static fn($node)=>$node instanceof Expr);
+    $visits = $helpers = $objects = $actions = $pages = [];
+    foreach ($nodes as $node) {
+        if (called($node,['visit'])) {
+            $arg = $node->args[0]->value ?? null;
+            $visits[] = ['line'=>$node->getStartLine(),'literal'=>$arg instanceof Node\Scalar\String_];
+        }
+        if ($node instanceof Expr\Assign && $node->var instanceof Expr\Variable && is_string($node->var->name)) {
+            $base = $node->expr;
+            while ($base instanceof Expr\MethodCall) $base = $base->var;
+            $pages[$node->var->name] = called($base,['visit']);
+        }
+        if ($node instanceof Expr\New_ && $node->class instanceof Name) $objects[] = $node->class->toString();
+        if (!$node instanceof Expr\MethodCall || !$node->name instanceof Identifier) continue;
+        $receiver = $node->var;
+        if ($receiver instanceof Expr\Variable && $receiver->name==='this') $helpers[] = (string)$node->name;
+        while ($receiver instanceof Expr\MethodCall) $receiver = $receiver->var;
+        if (called($receiver,['visit']) || ($receiver instanceof Expr\Variable && is_string($receiver->name)
+            && ($pages[$receiver->name] ?? false))) $actions[] = (string)$node->name;
+    }
+    if (!$visits) return null;
+    return ['line'=>$test->getStartLine(),'visits'=>$visits,'context_methods'=>array_values(array_unique($helpers)),
+        'constructed_types'=>array_values(array_unique($objects)),'page_methods'=>array_values(array_unique($actions))];
 }
 
 function auditPest(string $source): array

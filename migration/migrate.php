@@ -44,6 +44,13 @@ function pathOf($s,$hook){
     must(str_starts_with($path,'/') && !str_starts_with($path,'//') && !str_contains($path,chr(92)),$s,"relative path required");
     return $path;
 }
+function explicitBrowserSelector(string $selector): bool
+{
+    if (str_starts_with($selector,'[')) return true;
+    return !str_ends_with($selector,'[]') &&
+        (strpbrk($selector,'[#]>+~:*|^,=()')!==false || preg_match('/^\.|\.[A-Za-z_-]/',$selector)===1);
+}
+
 function scenario($node,$hook){
     global $repeat,$checker;
     if ($node instanceof E\MethodCall && $node->name instanceof Identifier && (string)$node->name==='repeat'){
@@ -77,7 +84,7 @@ function scenario($node,$hook){
             $dest=$x->var->name;$x=$x->expr;
         }
         $chain=[];
-        while($x instanceof E\MethodCall){
+        while($x instanceof E\MethodCall || $x instanceof E\PropertyFetch){
             must($x->name instanceof Identifier,$x,"dynamic method");
             array_unshift($chain,$x);$x=$x->var;
         }
@@ -96,7 +103,25 @@ function scenario($node,$hook){
             must(!$dest && $page!==null && $x instanceof E\Variable && $x->name===$page && $chain,$x,"unsupported expression");
         }
         foreach($chain as $call){
+            must($call instanceof E\MethodCall,$call,'unsupported page property');
             $method=(string)$call->name;
+            if ($method==='navigate') {
+                [$url]=argsOf($call,1);
+                $out[]='page.visit('.quoteRs(pathOf($url,$hook)).').await;';
+                continue;
+            }
+            if (in_array($method,['assertVisible','assertMissing'],true)) {
+                [$selector]=argsOf($call,1);
+                $target=lit($selector);
+                must(explicitBrowserSelector($target),$call,'expected explicit visibility selector');
+                $opposite=$method==='assertMissing' ? '.not()' : '';
+                $out[]='{ let browser_page = page.playwright().clone(); '.
+                    'laravel_browser::run(async move { laravel_browser::playwright_rs::expect('.
+                    'browser_page.locator('.quoteRs($target).'))'.$opposite.
+                    '.to_be_visible().await }).await.expect("'.$method.' failed"); }';
+                ++$checks;
+                continue;
+            }
             $mapping=['press'=>'press','click'=>'click','fill'=>'fill','assertSee'=>'assert_see','assertDontSee'=>'assert_dont_see','assertPathIs'=>'assert_path','assertUrlIs'=>'url'];
             must(isset($mapping[$method]),$call,"unsupported method ".$method);
             $args=argsOf($call,$method==='fill'?2:1);
@@ -105,7 +130,7 @@ function scenario($node,$hook){
                 $out[]='assert_eq!(page.url(), format!("{}{}", app.url(), '.quoteRs(pathOf($args[0],$hook)).'));';continue;
             }
             $values=array_map('lit',$args);
-            if($method==='click'){
+            if($method==='click' && !explicitBrowserSelector($values[0])){
                 must(preg_match('/^[a-zA-Z0-9 ]+$/D',$values[0]),$call,"ambiguous click selector");
                 $values[0]='text='.$values[0];
             }
