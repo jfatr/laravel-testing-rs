@@ -848,7 +848,7 @@ final class UnitCompiler
             $this->privateTemp = true;
             return $this->invoke('\\ini_set("default_socket_timeout",$args[0])',[$this->value($setting)]);
         }
-        if (called($x,['array_pop','array_shift','array_push'])) {
+        if (called($x,['array_pop','array_shift','array_push','shuffle'])) {
             $args = argsOf($x,(string)$x->name==='array_push' ? count($x->args) : 1);
             $target = array_shift($args);
             must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
@@ -861,7 +861,7 @@ final class UnitCompiler
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='invokeArgs' &&
             ($x->args[1]->value ?? null) instanceof E\Array_ &&
-            ($x->args[1]->value->items[0]->byRef ?? false)) {
+            array_filter($x->args[1]->value->items,static fn($item)=>$item?->byRef)) {
             [$object,$arguments] = argsOf($x,2);
             $values = [$this->value($x->var),$this->value($object)];
             $slots = $writes = [];
@@ -1022,17 +1022,26 @@ final class UnitCompiler
             return $this->invoke(($empty?'empty':'isset').'($args[0]'.$access.')',$args);
         }
         if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
-            called($x->expr,['database_path'])) {
+            called($x->expr,['database_path','base_path'])) {
             [$path] = argsOf($x->expr,1);
+            if ($path instanceof E\ConstFetch) $path=$this->constants[(string)$path->name] ?? $path;
+            $base=called($x->expr,['base_path']);
+            if ($base) {
+                must($path instanceof S\String_ && str_starts_with($path->value,'database/'),$x,'literal database path');
+                $path=new S\String_(substr($path->value,9));
+            }
             if (($path instanceof S\String_ && preg_match('~^migrations/[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) ||
                 ($path instanceof S\InterpolatedString && count($path->parts)===2 &&
                 ($path->parts[0]->value ?? null)==='migrations/' && $path->parts[1] instanceof E\Variable)) {
                 $this->privateTemp = true;
-                return $this->invoke('loadMigration($args[0])',[$this->value($path)]);
+                return $this->invoke('loadMigration($args[0],'.($base?'true':'false').')',[$this->value($path)]);
             }
-            must($path instanceof S\String_ && preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$path->value),
+            must(($path instanceof S\String_ && preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$path->value)) ||
+                ($path instanceof E\BinaryOp\Concat && $path->left instanceof S\String_ &&
+                    $path->left->value==='operations/' && $path->right instanceof E\Variable),
                 $x,'literal database operation');
-            return $this->invoke('(static fn($path) => require $path)($args[0])',[$this->value($x->expr)]);
+            $this->privateTemp=true;
+            return $this->invoke('loadOperation($args[0],'.($base?'true':'false').')',[$this->value($path)]);
         }
         if ($x instanceof E\Match_) return $this->selection($x);
         if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && (string)$x->name==='value' &&
@@ -1050,7 +1059,7 @@ final class UnitCompiler
             $this->statement(new T\Expression($check));
             return $local;
         }
-        if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) return $this->callback($x,(bool)$x->getAttribute('discardExpectation'));
+        if ($x instanceof E\Closure || $x instanceof E\ArrowFunction) return $this->callback($x,(bool)$x->getAttribute('discardExpectation'),(bool)$x->getAttribute('outputParameters'));
         if ($x instanceof E\Throw_ && $x->expr instanceof E\New_ && $x->expr->class instanceof Name) {
             $class = $this->name($x->expr->class);
             return $this->call('throw new '.$class,$x->expr);
@@ -1302,7 +1311,7 @@ final class UnitCompiler
                     [$this->value($object),$this->value($method->name),$this->value($method->args[0]->value)]);
             }
             if ($reader instanceof E\Closure || ($reader instanceof E\ArrowFunction && $reader->expr instanceof E\MethodCall))
-                return $this->invoke('asClosure($args[0])()',[$this->boundService($reader,$object,$scope)]);
+                return $this->boundService($reader,$object,$scope,true);
             must($reader instanceof E\ArrowFunction && !$reader->params && !$reader->static &&
                 !$reader->byRef && !$reader->attrGroups && $reader->expr instanceof E\PropertyFetch &&
                 $reader->expr->var instanceof E\Variable && $reader->expr->var->name==='this' &&
@@ -1319,6 +1328,8 @@ final class UnitCompiler
             $x->name instanceof E\FuncCall || $x->name instanceof E\ArrowFunction || $x->name instanceof E\Closure)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
+        if ($x instanceof E\FuncCall && $x->name instanceof E &&
+            ($key=$this->callbackKey($x->name))!==null && ($outputs=$this->callbackOutputs[$key] ?? null)) return $this->outputCall($x,$outputs);
         if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
@@ -2279,6 +2290,16 @@ final class UnitCompiler
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        if ($target && $stmt instanceof T\Expression && ($key=$this->callbackKey($target))!==null) {
+            $fn=$stmt->expr->expr;
+            unset($this->callbackOutputs[$key]);
+            if ($fn instanceof E\StaticCall && $fn->class instanceof Name && (string)$fn->class==='Closure' &&
+                $fn->name instanceof Identifier && (string)$fn->name==='bind') $fn=$fn->args[0]->value ?? null;
+            if ($fn instanceof E\Closure && ($outputs=array_filter($fn->params,static fn($p)=>$p->byRef))) {
+                $this->callbackOutputs[$key]=$outputs;
+                $fn->setAttribute('outputParameters',true);
+            }
+        }
         $slot = $target instanceof E\ArrayDimFetch && !$target->dim ? $target->var : $target;
         if ($slot instanceof E\ArrayDimFetch && $slot->var instanceof E\Variable && $slot->var->name==='GLOBALS' &&
             $slot->dim instanceof S\String_ && preg_match('/^[a-zA-Z_]\w*Binaries$/D',$slot->dim->value)) {
@@ -3778,10 +3799,12 @@ final class UnitCompiler
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
+        $this->callbackOutputs=[];
         foreach ($hooks as $hook) {
             $hook = $this->testStatements($this->hookAliases($hook),setup:true);
             $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
+            $this->callbackOutputs=array_filter($this->callbackOutputs,static fn($key)=>str_starts_with($key,'this->'),ARRAY_FILTER_USE_KEY);
             $this->variables = [];
         }
         $this->references = [];

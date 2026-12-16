@@ -392,6 +392,10 @@ export UNIT_BOOTSTRAP="$dest/paths.php"
 cat > "$UNIT_BOOTSTRAP" <<'PHP'
 <?php
 function database_path(string $path): string { return __DIR__.'/'.$path; }
+function base_path(string $path): string { return database_path(substr($path,9)); }
+function app(): object { return new class {
+    public function environment(string $name): bool { return $name==='testing'; }
+}; }
 PHP
 echo '<?php return 42;' > "$dest/operations/example.php"
 printf 'sample' > "$dest/input.txt"
@@ -401,6 +405,8 @@ uses()->group('fixtures');
 test('reads local fixtures at runtime', function () {
     $value = require database_path('operations/example.php');
     assert($value === 42);
+    $viaBase = require base_path('database/operations/example.php');
+    expect($viaBase)->toBe(42);
     expect($value)->toBe(42);
     expect(file_get_contents(database_path('input.txt')))->toBe('sample');
 });

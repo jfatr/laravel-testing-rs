@@ -16,6 +16,7 @@ cat > "$dest/context.php" <<'PHP'
 namespace App;
 require __DIR__.'/support/Spy.php';
 class Calculator {
+    private function append(int $n,array &$out): int {$out[]=$n;return count($out);}
     private function add(int $n): int {return $n+1;}
     private static function plus(int $n,int $offset): int {return $n+$offset;}
     public function shouldContinue(int $n): bool {return $n>0;}
@@ -49,6 +50,33 @@ test('local history',function(){
     sampleEntries('beta');
     expect(sampleEntries())->toBe(['alpha','beta']);
     expect(sampleEntries())->toBe([]);
+});
+test('delayed output',function(){
+    $this->register=function(array &$items){
+        return function() use (&$items){ $items[]=9; };
+    };
+    $items=[1];
+    $later=($this->register)($items);
+    expect($items)->toBe([1]);
+    $later();
+    expect($items)->toBe([1,9]);
+    $items=[2];
+    $later();
+    expect($items)->toBe([2,9]);
+});
+test('output positions',function(){
+    $service=new Calculator;
+    $out=[];
+    $method=new ReflectionMethod(Calculator::class,'append');
+    $count=$method->invokeArgs($service,[3,&$out]);
+    expect($count)->toBe(1);
+    expect($out)->toBe([3]);
+    Closure::bind(function() use (&$out){
+        $this->append(4,$out);
+    },$service,Calculator::class)();
+    expect($out)->toBe([3,4]);
+    shuffle($out);
+    expect(count($out))->toBe(2);
 });
 test('bound service',function(){
     $service=new Calculator;

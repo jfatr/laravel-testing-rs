@@ -951,10 +951,20 @@ final class TemporaryFiles
     }
 }
 
-function loadMigration(string $file): mixed
+function loadOperation(string $file,bool $base): mixed
+{
+    if (!\app()->environment('testing')) throw new \LogicException('Operation fixtures require a testing application');
+    if (!preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$file)) throw new \LogicException('Invalid operation name');
+    $path=$base ? base_path('database/'.$file) : database_path($file);
+    if (!is_file($path) || is_link($path) || realpath(dirname($path))!==realpath(database_path('operations')))
+        throw new \LogicException('Invalid operation path');
+    return (static fn($path)=>require $path)($path);
+}
+
+function loadMigration(string $file,bool $base=false): mixed
 {
     if (!\app()->environment('testing')) throw new \LogicException('Migration fixtures require a testing application');
-    $path = database_path($file);
+    $path = $base ? base_path('database/'.$file) : database_path($file);
     if (!preg_match('~^migrations/[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
         realpath(dirname($path))!==realpath(database_path('migrations'))) throw new \LogicException('Invalid migration path');
     return require $path;

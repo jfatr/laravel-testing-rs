@@ -5,6 +5,44 @@ use PhpParser\Node\{Expr as E, Stmt as T};
 
 trait UnitReferences
 {
+    private array $callbackOutputs=[];
+
+    private function callbackKey(E $target): ?string
+    {
+        if ($target instanceof E\Variable && is_string($target->name)) return '$'.$target->name;
+        if ($target instanceof E\PropertyFetch && $target->var instanceof E\Variable &&
+            $target->var->name==='this' && $target->name instanceof PhpParser\Node\Identifier)
+            return 'this->'.$target->name;
+        return null;
+    }
+
+    // A closure may keep a reference after returning (e.g. an installed mock).
+    // Pass the property of a persistent cell, not a local in the adapter.
+    private function outputCall(E\FuncCall $call,array $outputs): string
+    {
+        $values=[$this->value($call->name)];
+        $slots=[];
+        foreach (argsOf($call,count($call->args)) as $i=>$arg) {
+            $slot='$args['.($i+1).']';
+            if (!isset($outputs[$i])) {
+                $values[]=$this->value($arg);
+                $slots[]=$slot;
+                continue;
+            }
+            must($arg instanceof E\Variable && is_string($name=$arg->name) &&
+                (!isset($this->references[$name]) || str_starts_with($this->references[$name],'_promoted_')),$arg,'local output argument');
+            if (!str_starts_with($this->variables[$name] ?? '','_promoted_')) {
+                $cell=$this->invoke('(object)["value"=>$args[0]]',[isset($this->variables[$name])?$this->localValue($name):'Null']);
+                $local='_promoted_'.count($this->lines);
+                $this->lines[]="let $local = $cell;";
+                $this->variables[$name]=$local;
+            }
+            $slots[]=$slot.'->value';
+            $values[]=$this->variables[$name].'.clone()';
+        }
+        return $this->invoke('asClosure($args[0])('.implode(',',$slots).')',$values);
+    }
+
     // An initialized counter shared by non-static callbacks through
     // $alias = &$this->counter must keep the original object as its owner.
     private function hookAliases(array $hook): array

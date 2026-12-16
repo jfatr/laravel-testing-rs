@@ -1007,6 +1007,8 @@ trait UnitControl
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
         $outer = $this->variables;
         $outerRefs = $this->references;
+        $outerOutputs=$this->callbackOutputs;
+        $this->callbackOutputs=array_filter($outerOutputs,static fn($key)=>str_starts_with($key,'this->'),ARRAY_FILTER_USE_KEY);
         $captures = $shared = [];
         if ($callback instanceof E\Closure) {
             foreach ($callback->uses as $use) {
@@ -1026,7 +1028,7 @@ trait UnitControl
         $this->lines[] = "let $name = {";
         $inner = [];
         foreach ($captures as $var=>$id) {
-            $local = '_capture_'.count($this->lines);
+            $local = (isset($shared[$var]) && str_starts_with($id,'_promoted_') ? '_promoted_' : '_capture_').count($this->lines);
             $value = isset($shared[$var]) ? $id.'.clone()' : $this->localValue($var);
             $this->lines[] = "let $local = $value;";
             $inner[$var] = $local;
@@ -1084,6 +1086,7 @@ trait UnitControl
             $local = ($param->byRef ? '_promoted_' : '_arg_').count($this->lines);
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;
+            if ($param->byRef) $shared[$param->var->name]=$local;
         }
         if ($callback instanceof E\Closure) {
             $this->prepareReferences($stmts,$shared);
@@ -1118,6 +1121,7 @@ trait UnitControl
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         $this->references = $outerRefs;
+        $this->callbackOutputs=$outerOutputs;
         if ($outputs) {
             // Alias each output slot on the application side. A Rust
             // assignment updates the same property even across callbacks.

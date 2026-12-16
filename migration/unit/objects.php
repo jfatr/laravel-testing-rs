@@ -10,7 +10,7 @@ trait UnitObjects
     // service injection and direct method forwarding are admitted.
     // Keep application-private access on the PHP side of the bridge.
     // The returned value is still checked by the generated Rust case.
-    private function boundService(E $fn,E $object,E $scope): string
+    private function boundService(E $fn,E $object,E $scope,bool $immediate=false): string
     {
         must(($fn instanceof E\ArrowFunction || $fn instanceof E\Closure) && !$fn->attrGroups &&
             !$fn->byRef && $scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
@@ -20,25 +20,32 @@ trait UnitObjects
         $values=[$this->value($object)];
         $inputs=[];
         foreach ($fn->params as $p) {
-            must(!$p->byRef && !$p->variadic && !$p->attrGroups && is_string($p->var->name),$p,'bound input');
+            must((!$p->byRef || $fn->getAttribute('outputParameters')) && !$p->variadic && !$p->attrGroups && is_string($p->var->name),$p,'bound input');
+            if ($p->byRef) $p->setAttribute('boundOutput',true);
             $inputs[]=$p->var->name;
         }
         $finder=new PhpParser\NodeFinder;
         $body=$fn instanceof E\Closure ? $fn->stmts : [$fn->expr];
         must(!$finder->findFirst($body,static fn($node)=>$node instanceof E\Closure || $node instanceof E\ArrowFunction ||
-            $node instanceof E\New_ || $node instanceof E\FuncCall || $node instanceof E\StaticPropertyFetch ||
+            $node instanceof E\New_ || ($node instanceof E\FuncCall && !(called($node,['collect']) && !$node->args)) || $node instanceof E\StaticPropertyFetch ||
             $node instanceof E\AssignRef || $node instanceof E\StaticCall && (!$node->class instanceof Name ||
                 !str_starts_with((string)$node->class,'\\') && $node->class->isSpecialClassName())),
             $fn,'bound application expression');
         foreach ($finder->findInstanceOf($body,E\StaticCall::class) as $call)
-            must(str_starts_with($this->name($call->class),'\\App\\'),$call,'bound application class');
+            must(str_starts_with($type=$this->name($call->class),'\\App\\') ||
+                (in_array($type,['\\Carbon\\Carbon','\\Illuminate\\Support\\Carbon'],true) &&
+                    $call->name instanceof Identifier && (string)$call->name==='parse'),$call,'bound application class');
+        $outputs=[];
         foreach ($finder->findInstanceOf($body,E\Variable::class) as $var)
             must(is_string($var->name) && !in_array($var->name,['__subject','GLOBALS','_SERVER','_ENV','_SESSION','_POST','_GET','_REQUEST','_COOKIE','_FILES'],true),
                 $var,'bound variable');
         if ($fn instanceof E\Closure) {
             $captures=[];
             foreach ($fn->uses as $use) {
-                must(!$use->byRef,$use,'bound shared capture');
+                if ($use->byRef) {
+                    must($immediate && is_string($use->var->name),$use,'bound shared capture');
+                    $outputs[]='$'.$use->var->name;
+                }
                 $captures[]=$use->var;
             }
         } else $captures=$finder->findInstanceOf($body,E\Variable::class);
@@ -49,8 +56,13 @@ trait UnitObjects
             $values[]=$this->value($var);
         }
         $printed=(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($this->doubleNode($fn));
-        return $this->invoke('(static fn('.implode(',',$params).')=>\Closure::bind('.$printed.
-            ',$__subject,'.$class.'::class))(...$args)',$values);
+        $bound='\Closure::bind('.$printed.',$__subject,'.$class.'::class)';
+        if (!$immediate) return $this->invoke('(static fn('.implode(',',$params).')=>'.$bound.')(...$args)',$values);
+        $pair=$this->invoke('(static function('.implode(',',$params).'){return ['.
+            implode(',',[$bound.'()',...$outputs]).'];})(...$args)',$values);
+        foreach ($outputs as $i=>$output)
+            $this->assignLocal(substr($output,1),$this->invoke('$args[0]['.($i+1).']',[$pair.'.clone()']));
+        return $pair.'.get(&Int(0))?';
     }
 
     private function boundAccess(E\StaticCall $call): string
@@ -59,6 +71,7 @@ trait UnitObjects
         must($scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
             $scope->name instanceof Identifier && (string)$scope->name==='class' &&
             str_starts_with($class=$this->name($scope->class),'\\App\\'),$call,'application scope required');
+        if ($fn instanceof E\Closure && $fn->getAttribute('outputParameters')) return $this->boundService($fn,$object,$scope);
         if ($fn instanceof E\ArrowFunction && $fn->static && $object instanceof E\ConstFetch &&
             (string)$object->name==='null' && $fn->expr instanceof E\StaticCall)
             return $this->boundService($fn,$object,$scope);
@@ -342,7 +355,7 @@ trait UnitObjects
             $node->params[0]->setAttribute('localArrayOutput',true);
         }
         if ($node instanceof PhpParser\Node\Param) must(!$node->byRef || $node->getAttribute('unusedReference') || $node->getAttribute('streamOutput') ||
-            $node->getAttribute('localArrayOutput') || $node->getAttribute('promotedCell'),
+            $node->getAttribute('boundOutput') || $node->getAttribute('localArrayOutput') || $node->getAttribute('promotedCell'),
             $node,'reference parameter in double');
         if ($node instanceof Name) {
             if ($node->isSpecialClassName()) return clone $node;
