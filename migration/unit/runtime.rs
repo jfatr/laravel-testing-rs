@@ -327,13 +327,17 @@ fn skip_case(reason: Value) -> Result<()> {
     Err(Box::new(Skipped(String::from_utf8(bytes)?)))
 }
 
-fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
+fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
         let error = error.downcast::<ServiceException>()?;
+        let matches_message = match message {
+            None => true,
+            Some(expected) => error.message.check("toContain", &expected)?,
+        };
         assert!(
-            !error.classes.check("toContain", &class)?,
-            "unexpected exception type"
+            !matches_message || !error.classes.check("toContain", &class)?,
+            "unexpected exception type or message"
         );
     }
     Ok(())

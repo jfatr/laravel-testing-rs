@@ -276,6 +276,24 @@ trait UnitControl
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
+    private function continueTail(array $body,E\Variable $flag): array
+    {
+        $tail = [];
+        foreach (array_reverse($body) as $stmt) {
+            if ($stmt instanceof T\If_ && !$stmt->elseifs && !$stmt->else && $stmt->stmts) {
+                $prefix = $stmt->stmts;
+                $end = array_pop($prefix);
+                if ($end instanceof T\Continue_ && !$end->num) {
+                    $prefix[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                    $tail = [new T\If_($stmt->cond,['stmts'=>$prefix,'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $stmt;
+        }
+        return array_reverse($tail);
+    }
+
     // A continue 2 in a direct inner foreach guard is a break followed
     // by a continue in the enclosing loop. Use an internal local so both
     // loops finish their state updates, even when the inner loop is empty.
@@ -284,6 +302,26 @@ trait UnitControl
         $expanded = [];
         foreach ($body as $i=>$loop) {
             $flag = null;
+            if ($loop instanceof T\TryCatch && !$loop->finally && count($loop->catches)===1) {
+                $catch = $loop->catches[0];
+                $exit = $loop->stmts[array_key_last($loop->stmts)] ?? null;
+                $retry = count($catch->stmts)===1 && $catch->stmts[0] instanceof T\Continue_ && !$catch->stmts[0]->num;
+                if (($exit instanceof T\Break_ && !$exit->num && !$retry) ||
+                    ($retry && count($loop->stmts)===1 && $exit instanceof T\Expression &&
+                        $exit->expr instanceof E\Assign && $exit->expr->var instanceof E\Variable)) {
+                    $loop = clone $loop;
+                    $jump = new E\Variable('@attempt_'.count($this->lines).'_'.$i);
+                    $loop->setAttribute('loopResult',$jump->name);
+                    if ($retry) {
+                        $loop->catches[0] = clone $catch;
+                        $loop->catches[0]->stmts = [];
+                        $loop->setAttribute('retryOnError',true);
+                    } else array_pop($loop->stmts);
+                    $expanded[] = $loop;
+                    $expanded[] = new T\If_($jump,['stmts'=>[$retry ? new T\Continue_() : new T\Break_()]]);
+                    continue;
+                }
+            }
             if ($loop instanceof T\If_ && !$loop->elseifs && !$loop->else) {
                 foreach ($loop->stmts as $j=>$guard) {
                     if (!$guard instanceof T\If_ || $guard->elseifs || $guard->else || !$guard->stmts) continue;
@@ -301,13 +339,29 @@ trait UnitControl
                         $rest[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
                     }
                     $loop->stmts = array_slice($loop->stmts,0,$j);
-                    $loop->stmts[] = new T\If_($guard->cond,['stmts'=>$prefix,'else'=>new T\Else_($rest)]);
+                    $loop->stmts[] = new T\If_($guard->cond,['stmts'=>$prefix,'else'=>new T\Else_($this->continueTail($rest,$flag))]);
                     break;
                 }
             }
             if ($loop instanceof T\If_ && $loop->elseifs && !$loop->else) {
                 $k = array_key_last($loop->elseifs);
                 $last = $loop->elseifs[$k];
+                $guard = $last->stmts[array_key_last($last->stmts)] ?? null;
+                if ($guard instanceof T\If_ && !$guard->else && !$guard->elseifs && $guard->stmts) {
+                    $exit = $guard->stmts[array_key_last($guard->stmts)];
+                    if ($exit instanceof T\Break_ && !$exit->num) {
+                        $loop = clone $loop;
+                        $last = $loop->elseifs[$k] = clone $last;
+                        $guard = $last->stmts[array_key_last($last->stmts)] = clone $guard;
+                        $flag = new E\Variable('@exit_'.count($this->lines).'_'.$i);
+                        $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
+                        array_pop($guard->stmts);
+                        $guard->stmts[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
+                        $expanded[] = $loop;
+                        $expanded[] = new T\If_($flag,['stmts'=>[$exit]]);
+                        continue;
+                    }
+                }
                 $end = $last->stmts[array_key_last($last->stmts)] ?? null;
                 if ($end instanceof T\Continue_ && !$end->num) {
                     $loop = clone $loop;
@@ -635,6 +689,11 @@ trait UnitControl
                 $this->statement($failure);
                 $this->lines[] = '}';
             }
+            if ($flag = $stmt->getAttribute('loopResult')) {
+                $predicate = $stmt->getAttribute('retryOnError') ? 'is_err' : 'is_ok';
+                $this->lines[] = "let _jump_$id = Bool(_attempt_$id.$predicate());";
+                $this->variables[$flag] = "_jump_$id";
+            }
             $this->lines[] = "if let Err(error) = _attempt_$id {";
             $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
             $outer = $this->variables;
@@ -660,7 +719,8 @@ trait UnitControl
                     $this->lines[] = "return Ok($result);";
                 }
                 $this->lines[] = '}';
-                if (!$return) $available = array_intersect_assoc($available,$this->variables);
+                if (!$return && !$stmt->getAttribute('retryOnError'))
+                    $available = array_intersect_assoc($available,$this->variables);
                 $this->variables = $outer;
             }
             $this->lines[] = 'else { return Err(error); } }';
@@ -820,7 +880,8 @@ trait UnitControl
         }
         $tail = [];
         foreach (array_reverse($body) as $stmt) {
-            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>($setup ? 0 : 1)) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && $stmt->stmts && ($setup || count($stmt->stmts)>1 ||
+                ($stmt->cond instanceof E\BooleanNot && called($stmt->cond->expr,['is_dir'])))) {
                 $prefix = $stmt->stmts;
                 $last = array_pop($prefix);
                 if ($last instanceof T\Return_ && !$last->expr) {

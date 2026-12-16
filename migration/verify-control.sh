@@ -142,6 +142,31 @@ test('shorthand ternary evaluates the input once',function () {
     expect(-$number)->toBe(-12);
 });
 test('break does not run the for step',function() {
+    $n = 0;
+    $history = [];
+    while ($n < 5) {
+        if ($n === 0) { $history[] = 0; }
+        elseif ($n > 1) {
+            if ($n === 3) { $history[] = 3; break; }
+        }
+        $n++;
+    }
+    expect($history)->toBe([0,3])->and($n)->toBe(3);
+    $accepted = [];
+    foreach ([0,1] as $entry) {
+        try { $item = $entry ? 7 : Processor::fail(); }
+        catch (LogicException) { continue; }
+        $accepted[] = $item;
+    }
+    expect($accepted)->toBe([7]);
+    $stopped = 0;
+    for ($index=0; $index<3; $index++) {
+        try {
+            Processor::twice($index);
+            break;
+        } catch (LogicException) { $stopped = 2; }
+    }
+    expect($index)->toBe(0);
     $sequence = [];
     foreach ([1,2,3,4] as $entry) {
         if ($entry<3) {

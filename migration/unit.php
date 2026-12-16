@@ -145,7 +145,7 @@ final class UnitCompiler
             'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
             'Aws\\DynamoDb\\DynamoDbClient','Aws\\Command','Opis\\JsonSchema\\Helper','Opis\\JsonSchema\\Validator',
             'Symfony\\Component\\Mailer\\Transport\\Smtp\\Stream\\SocketStream',
-            'ZipArchive','RecursiveDirectoryIterator','RecursiveIteratorIterator','FilesystemIterator','SplFileInfo',
+            'ZipArchive','DirectoryIterator','RecursiveDirectoryIterator','RecursiveIteratorIterator','FilesystemIterator','SplFileInfo',
             'Webklex\\PHPIMAP\\Support\\MessageCollection','Webklex\\PHPIMAP\\Folder',
             'Workflow\\Models\\StoredWorkflow','Workflow\\WorkflowStub','Aws\\MockHandler',
             'Aws\\DynamoDb\\Exception\\DynamoDbException','LaravelJsonApi\\Core\\Facades\\JsonApi','LaravelJsonApi\\Validation\\Rules\\AllowedIncludePaths',
@@ -2474,7 +2474,6 @@ final class UnitCompiler
                 if ($subject instanceof E\Variable) {
                     $subject = new E\ArrowFunction(['expr'=>new E\FuncCall($subject)]);
                 }
-                if ($negated) must(count($call->args)===1,$call,'negated exception with message');
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
@@ -2496,6 +2495,7 @@ final class UnitCompiler
                     $validator = "let $caught = checked_exception";
                 } else {
                     [$class,$message,$checks] = $this->exceptionSpec($call,true);
+                    if ($negated) $checks = 1;
                     $validator = $negated ? 'check_no_exception' : 'check_exception';
                 }
                 $negated = false;
