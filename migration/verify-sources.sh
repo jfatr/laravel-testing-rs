@@ -169,6 +169,7 @@ namespace App;
 require __DIR__.'/functions.php';
 require __DIR__.'/sources/context.php';
 class Policy {
+    public function assertUsable(): void { throw new \LogicException(); }
     public function assertSizeWithinLimit(int $size): void {
         if ($size>5) throw new \LengthException('too long');
     }
@@ -194,6 +195,7 @@ test('selected enum cases',function (Kind $kind) {
 test('application precondition',function () {
     $policy = new App\Policy();
     $policy->assertSizeWithinLimit(3);
+    expect(fn()=>$policy->assertUsable())->toThrow(LogicException::class);
     expect(fn()=>$policy->assertSizeWithinLimit(6))->toThrow(LengthException::class);
 });
 PHP

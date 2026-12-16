@@ -110,14 +110,25 @@ trait UnitDatasetExpressions
             }
             return new E\Array_($rows);
         }
+        if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef &&
+            !$expr->returnType && !$expr->attrGroups &&
+            ($expr->stmts[0] ?? null) instanceof T\Expression && $expr->stmts[0]->expr instanceof E\Yield_) {
+            $rows = [];
+            foreach ($expr->stmts as $stmt) {
+                must($stmt instanceof T\Expression && $stmt->expr instanceof E\Yield_ &&
+                    $stmt->expr->key instanceof S\String_ && $stmt->expr->value instanceof E\Array_,$stmt,'named dataset yield');
+                $rows[] = new ArrayItem($stmt->expr->value,$stmt->expr->key,false,$stmt->getAttributes());
+            }
+            return new E\Array_($rows,$expr->getAttributes());
+        }
         if ($closures = $this->closureRows($expr)) return $closures;
         if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
         if (called($expr,['array_map']) && count($expr->args)===3) {
             [$projection,$keys,$input] = argsOf($expr,3);
             if (!called($keys,['array_keys']) || count($keys->args)!==1 ||
                 fingerprint($keys->args[0]->value)!==fingerprint($input)) return $expr;
-            $table = $this->datasetProvider($input);
-            if (!$table || !$this->literalValue($table)) return $expr;
+            $table = $this->datasetTable($input);
+            if (!$table instanceof E\Array_ || !$this->literalValue($table)) return $expr;
             $rows = $seen = [];
             foreach ($table->items as $entry) {
                 must($entry->key instanceof S\String_ && !is_numeric($entry->key->value) &&

@@ -361,13 +361,13 @@ final class UnitCompiler
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
-            if (count($checks)===1 && preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method)) {
+            if (count($checks)===1 && preg_match('/^assert(?:[A-Z]\w*Within(?:Batch)?Limits?|Usable|[A-Z]\w*(?:May|Can|Fits)[A-Z]\w*)$/D',$method)) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
             }
-            if (in_array($method,['assertDownload','assertHasSubject','assertHasTo','assertHasCc','assertHasBcc',
+            if (in_array($method,['assertDownload','assertRedirectContains','assertHasAttachedData','assertHasSubject','assertHasTo','assertHasCc','assertHasBcc',
                 'assertHasFrom','assertHasReplyTo','assertSeeInHtml','assertSeeInText','assertHasAttachment'],true)) {
-                $guard = $method==='assertDownload' ? 'httpResponse' : 'mailable';
+                $guard = in_array($method,['assertDownload','assertRedirectContains'],true) ? 'httpResponse' : 'mailable';
                 $this->call($guard.'($args[0])->'.$method,$check,[$response.'.clone()']);
                 $this->recordCheck();
                 continue;
@@ -2770,6 +2770,11 @@ final class UnitCompiler
         }
         if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
             $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
+        if ($value instanceof E\BinaryOp\Concat && $value->left instanceof S\String_)
+            return $this->datasetBuilder($value->right);
+        if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
+            $this->name($value->class,true)==='\\Illuminate\\Support\\Str' && !$value->args &&
+            in_array((string)$value->name,['uuid','orderedUuid'],true)) return true;
         if ($value->hasAttribute('providerCell')) return true;
         if ($value->getAttribute('boundedInputMap') || $value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
         if ($value instanceof E\ArrayDimFetch && $value->var instanceof E\Array_ && $value->dim &&
