@@ -265,3 +265,30 @@ rustc --edition 2021 --test -Dwarnings "$dest/reports/tests.rs" -o "$dest/report
 TEST_TOKEN=17 "$dest/reports/run"
 test "$(cat "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-original")" = preserve
 test ! -e "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-new"
+
+mkdir "$dest/objects"
+cat > "$dest/objects/Label.php" <<'PHP'
+<?php
+namespace App\Data;
+final class Label {
+    public function __construct(public string $value) {}
+    public static function sample(): self { return new self('test'); }
+}
+PHP
+cat > "$dest/EnvTest.php" <<'PHP'
+<?php
+use App\Data\Label;
+$original = ['USER'=>getenv('USER')];
+afterEach(function() use ($original) {
+    foreach ($original as $key=>$value) putenv($value===false ? $key : "{$key}={$value}");
+    expect(getenv('USER'))->toBe('before');
+});
+test('captured environment',function(Label $label){
+    putenv('USER=changed');
+    expect(getenv('USER'))->toBe('changed');
+    expect($label->value)->toBe('test');
+})->with(['constructor'=>[new Label('test')],'factory'=>[Label::sample()]]);
+PHP
+php migration/unit.php "$dest/EnvTest.php" "$dest/env" --sources="$dest/objects" || { cat "$dest/env/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/env/tests.rs" -o "$dest/env/run"
+USER=before UNIT_BOOTSTRAP="$dest/objects/Label.php" "$dest/env/run"

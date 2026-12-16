@@ -558,7 +558,7 @@ final class UnitCompiler
         }
         if (called($x,['getenv'])) {
             [$key] = argsOf($x,1);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && str_starts_with($key->value,'ARCH_')),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || in_array($key->value,['HOME','USER','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -719,7 +719,8 @@ final class UnitCompiler
         }
         if (called($x,['putenv'])) {
             [$setting] = argsOf($x,1);
-            if ($setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
+            if (($setting instanceof E\BinaryOp\Concat && $setting->left instanceof S\String_ &&
+                $setting->left->value==='QUEUE_FAILED_DRIVER=') || $setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
                 return $this->invoke('FixtureEnvironment::put($args[0])',[$this->value($setting)]);
             }
             must($setting instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*(?:=.*)?$/D',$setting->value) &&
@@ -2982,6 +2983,16 @@ final class UnitCompiler
     private function datasetBuilder(E $value): bool
     {
         if ($value instanceof E\Closure && !$value->uses && !$value->byRef && !$value->attrGroups) return true;
+        if (($value instanceof E\New_ || ($value instanceof E\StaticCall && !$value->args &&
+            $value->name instanceof Identifier && (string)$value->name!=='__construct')) && $value->class instanceof Name) {
+            $class = ltrim($this->name($value->class,true),'\\');
+            $method = $value instanceof E\New_ ? '__construct' : (string)$value->name;
+            if (isset($this->dataFactories[$class][$method])) {
+                foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
+                $this->sourceHashes[$class] = $this->dataFactories[$class][$method];
+                return true;
+            }
+        }
         if (called($value,['random_int']) && count($value->args)===2) {
             [$min,$max] = argsOf($value,2);
             return $min instanceof S\Int_ && $max instanceof S\Int_ && $min->value<=$max->value;
@@ -3133,6 +3144,45 @@ final class UnitCompiler
 
     // Keep one inventoried declaration per test in a group loop. Expand
     // all tuple rows transactionally when the test itself is compiled.
+    // Capture whitelisted environment snapshots at case startup, outside
+    // catch_unwind, so the cleanup can still read them after a failed check.
+    private function environmentCleanup(array $tree): array
+    {
+        $locals = [];
+        foreach ($tree as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression) continue;
+            $e = $stmt->expr;
+            if ($e instanceof E\Assign && $e->var instanceof E\Variable && is_string($e->var->name) &&
+                $e->expr instanceof E\Array_ && $e->expr->items) {
+                foreach ($e->expr->items as $item) {
+                    if (!$item || $item->byRef || $item->unpack || !$item->key instanceof S\String_ ||
+                        !in_array($item->key->value,['HOME','USER'],true) || !called($item->value,['getenv'])) continue 2;
+                    [$key] = argsOf($item->value,1);
+                    if (!$key instanceof S\String_ || $item->key->value!==$key->value) continue 2;
+                }
+                $locals[$e->var->name] = $i;
+            }
+            if (!called($e,['afterEach']) || count($e->args)!==1 ||
+                !($fn=$e->args[0]->value ?? null) instanceof E\Closure || !$fn->stmts ||
+                count($fn->uses)!==1 || $fn->uses[0]->byRef) continue;
+            $name = $fn->uses[0]->var->name;
+            if (!isset($locals[$name])) continue;
+            $others = $tree;
+            unset($others[$i],$others[$locals[$name]]);
+            if ((new PhpParser\NodeFinder)->findFirst($others,static fn($n)=>$n instanceof E\Variable && $n->name===$name)) continue;
+            $hook = clone $fn;
+            $hook->uses = [];
+            $hook->stmts[0] = clone $hook->stmts[0];
+            $hook->stmts[0]->setAttribute('environmentSnapshot',$tree[$locals[$name]]->expr);
+            $call = clone $e;
+            $call->args[0] = clone $e->args[0];
+            $call->args[0]->value = $hook;
+            $tree[$i] = new T\Expression($call,$stmt->getAttributes());
+            unset($tree[$locals[$name]],$locals[$name]);
+        }
+        return array_values($tree);
+    }
+
     private function registrationGroups(array $tree): array
     {
         $tables = $result = [];
@@ -3420,6 +3470,14 @@ final class UnitCompiler
         if ($cleanup) {
             $main = $this->lines;
             $this->lines = $this->variables = [];
+            $startup = [];
+            if (isset($cleanup[0][0]) && ($snapshot=$cleanup[0][0]->getAttribute('environmentSnapshot'))) {
+                $this->privateTemp = true;
+                $this->variables[$snapshot->var->name] = '_before_env';
+                $this->lines[] = 'let _before_env = '.$this->value($snapshot->expr).';';
+                $startup = $this->lines;
+                $this->lines = [];
+            }
             foreach ($cleanup[0] as $entry) {
                 if ($entry instanceof T\Foreach_ && $entry->expr instanceof E\PropertyFetch &&
                     $entry->expr->var instanceof E\Variable && $entry->expr->var->name==='this' &&
@@ -3429,6 +3487,7 @@ final class UnitCompiler
             $this->prepareReferences($cleanup[0]);
             foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->statement($stmt);
             $this->lines = [
+                ...$startup,
                 'let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {',
                 ...$main, 'Ok(())', '}));',
                 ...$this->lines,
@@ -3516,7 +3575,7 @@ final class UnitCompiler
             }
             $tree = $this->lowerLaravelImports($flat);
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
-            foreach (pestDeclarations($this->registrationGroups($this->conditionalGroups($tree)),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($this->registrationGroups($this->environmentCleanup($this->conditionalGroups($tree))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;

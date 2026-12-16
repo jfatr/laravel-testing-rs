@@ -7,6 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitSources
 {
     private array $enumSources = [];
+    private array $dataFactories = [];
     private array $valueTraits = [];
     private array $fakeSources = [];
     private array $traitChecks = [];
@@ -66,6 +67,22 @@ trait UnitSources
                     $hash = hash('sha256',$source);
                     if ($node instanceof T\Class_) $this->indexLiterals($node,$name,$hash);
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'App\\Data\\') &&
+                        ($ctor=$node->getMethod('__construct')) && $ctor->isPublic() && $ctor->stmts===[]) {
+                        $this->dataFactories[$name]['__construct'] = $hash;
+                        foreach ($node->getMethods() as $method) {
+                            if (!$method->isStatic() || !$method->isPublic() || $method->params || $method->byRef ||
+                                count($method->stmts ?? [])!==1 || !$method->stmts[0] instanceof T\Return_ ||
+                                !($new=$method->stmts[0]->expr) instanceof E\New_ ||
+                                !$new->class instanceof Name || (string)$new->class!=='self') continue;
+                            foreach ($new->args as $arg) {
+                                if ($arg->unpack || $arg->byRef || !($arg->value instanceof S\String_ ||
+                                    $arg->value instanceof S\Int_ || ($arg->value instanceof E\ClassConstFetch &&
+                                    $arg->value->class instanceof Name && $arg->value->name instanceof Identifier))) continue 2;
+                            }
+                            $this->dataFactories[$name][(string)$method->name] = $hash;
+                        }
+                    }
                     if ($node instanceof T\Trait_ && ($method=$node->getMethod('values')) &&
                         $method->isStatic() && $method->isPublic() && !$method->params && !$method->byRef &&
                         $method->returnType instanceof Identifier && (string)$method->returnType==='array' &&
