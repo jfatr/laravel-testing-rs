@@ -8,6 +8,7 @@ cat > "$dest/service.php" <<'PHP'
 namespace App;
 final class Processor {
     public array $seen = [];
+    public function getAttributes(): array { return ['id'=>7]; }
     public static function collection(): \ArrayObject {
         trigger_error('diagnostic outside the protocol', E_USER_NOTICE);
         return new \ArrayObject(['left'=>['id'=>42]]);
@@ -25,12 +26,18 @@ final class Processor {
     public static int $calls = 0;
     public static function once(): int { return ++self::$calls; }
     public static function twice(int $n): int { return 2*$n; }
+    public function raiseError(): int { throw new \LogicException('unexpected branch'); }
     public static function fail(): int { throw new \LogicException('unexpected branch'); }
 }
 PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
 use App\Processor;
+function labelledItems(string $prefix='id'): iterable {
+    foreach ((new Processor())->values() as $row) {
+        yield $prefix.$row => $row + 1;
+    }
+}
 const INITIAL = ['nested'=>[true,null,-1], '02'=>'keep'];
 describe('optional calls', function () {
     function choose(Processor|string $choice): Processor|string { return $choice; }
@@ -65,6 +72,11 @@ test('nested writes and offsets', function () {
     $values['before']['keep'][] = 'a';
     unset($values['before']['remove']);
     $amount = null;
+    $field = 'key';
+    $map = [];
+    $map[$field] ??= 3;
+    $map[$field] ??= Processor::fail();
+    expect($map)->toBe(['key'=>3]);
     $amount ??= 4;
     $amount ??= Processor::fail();
     $amount += 2;
@@ -129,6 +141,99 @@ test('shorthand ternary evaluates the input once',function () {
     $number = '12';
     expect(-$number)->toBe(-12);
 });
+test('break does not run the for step',function() {
+    $n = 0;
+    $history = [];
+    while ($n < 5) {
+        if ($n === 0) { $history[] = 0; }
+        elseif ($n > 1) {
+            if ($n === 3) { $history[] = 3; break; }
+        }
+        $n++;
+    }
+    expect($history)->toBe([0,3])->and($n)->toBe(3);
+    $accepted = [];
+    foreach ([0,1] as $entry) {
+        try { $item = $entry ? 7 : Processor::fail(); }
+        catch (LogicException) { continue; }
+        $accepted[] = $item;
+    }
+    expect($accepted)->toBe([7]);
+    $stopped = 0;
+    for ($index=0; $index<3; $index++) {
+        try {
+            Processor::twice($index);
+            break;
+        } catch (LogicException) { $stopped = 2; }
+    }
+    expect($index)->toBe(0);
+    $sequence = [];
+    foreach ([1,2,3,4] as $entry) {
+        if ($entry<3) {
+            if ($entry===1) { $sequence[] = 9; continue; }
+            $sequence[] = 8;
+            continue;
+        }
+        if ($entry===4) { $sequence[] = 7; }
+        elseif ($entry===3) { $sequence[] = 6; continue; }
+        $sequence[] = 0;
+    }
+    expect($sequence)->toBe([9,8,6,7,0]);
+    $collected = [];
+    foreach (labelledItems() as $key=>$value) {
+        $collected[$key] = $value;
+    }
+    expect($collected)->toBe(['id7'=>8]);
+    $items = [0,1,2,3];
+    $seen = [];
+    for ($n = 0; $n < count($items); $n++) {
+        if ($n === 0) {
+            continue; // leading item
+        }
+        $seen[] = $n;
+        if ($n === 2) break;
+    }
+    expect($seen)->toBe([1,2])->and($n)->toBe(2);
+    $sum = 0;
+    for ($i = 1, $limit = count($items) - $i; $i < $limit; $i++) {
+        $sum += $i;
+    }
+    expect($sum)->toBe(3)->and($limit)->toBe(3);
+    for ($index=0; $index<5; $index++) {
+        if ($index===3) break;
+    }
+    expect($index)->toBe(3);
+    for ($pass=0; $pass<2; $pass++) {
+        $one = $pass+1;
+        $two = $one+1;
+    }
+    expect($two)->toBe(3);
+    do {
+        $latest = $two + 1;
+    } while ($latest < 4);
+    expect($latest)->toBe(4);
+    dump("count $latest");
+    expect(new Processor())->getAttributes()->id->toBe(7)->seen->toBe([]);
+    $trace = [];
+    for ($cursor = 8; $cursor > 0; $cursor = intdiv($cursor,2)) {
+        $trace[] = $cursor;
+    }
+    expect($trace)->toBe([8,4,2,1]);
+});
+function throwingFactory(): Closure { return fn()=>Processor::fail(); }
+test('exception from closure factory',function() {
+    expect(throwingFactory())->toThrow(LogicException::class,'unexpected branch');
+    $processor = new Processor();
+    expect(fn()=>$processor?->raiseError())->toThrow(LogicException::class);
+});
+test('return after verifying a caught service exception',function() {
+    try { Processor::fail(); }
+    catch (LogicException $error) {
+        expect($error->getMessage())->toBe('unexpected branch');
+        return;
+    }
+    throw new LogicException('missing exception');
+});
 test('binary values survive PHP round trips',function () {
     $data = random_bytes(24);
     expect(strlen($data))->toBe(24);
@@ -143,6 +248,14 @@ rustc --edition 2021 --test -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run"
 cat > "$dest/conditional.php" <<'PHP'
 <?php
+test('do not catch the failure after a successful call',function() {
+    try { App\Processor::once(); }
+    catch (LogicException $error) {
+        expect($error->getMessage())->toBe('missing exception');
+        return;
+    }
+    throw new LogicException('missing exception');
+});
 test('conditional unset must not use a stale value', function () {
     $data = ['key'=>1];
     if (true) { unset($data['key']); }
@@ -167,7 +280,7 @@ PHP
 php migration/unit.php "$dest/conditional.php" "$dest/wrong"
 rustc --edition 2021 --test -D warnings "$dest/wrong/tests.rs" -o "$dest/wrong/run"
 if "$dest/wrong/run" > "$dest/negative.log" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/negative.log"
+grep -q '0 passed; 5 failed' "$dest/negative.log"
 cat > "$dest/state.php" <<'PHP'
 <?php
 use App\Processor;
@@ -279,6 +392,10 @@ export UNIT_BOOTSTRAP="$dest/paths.php"
 cat > "$UNIT_BOOTSTRAP" <<'PHP'
 <?php
 function database_path(string $path): string { return __DIR__.'/'.$path; }
+function base_path(string $path): string { return database_path(substr($path,9)); }
+function app(): object { return new class {
+    public function environment(string $name): bool { return $name==='testing'; }
+}; }
 PHP
 echo '<?php return 42;' > "$dest/operations/example.php"
 printf 'sample' > "$dest/input.txt"
@@ -288,6 +405,8 @@ uses()->group('fixtures');
 test('reads local fixtures at runtime', function () {
     $value = require database_path('operations/example.php');
     assert($value === 42);
+    $viaBase = require base_path('database/operations/example.php');
+    expect($viaBase)->toBe(42);
     expect($value)->toBe(42);
     expect(file_get_contents(database_path('input.txt')))->toBe('sample');
 });
@@ -357,7 +476,8 @@ test('match constant message',function(){
     expect(fn()=>throw new DomainException('example'))->toThrow(DomainException::class,ERROR_TEXT);
 });
 test('explicitly expect a normal return',function(){
-    strlen('ok');
+    try { strlen('ok'); }
+    catch (Throwable $e) { $this->fail($e->getMessage()); }
 })->throwsNoExceptions();
 test('named dataset expression',function(string $label){
     expect($label)->toBe('AAA!');
@@ -370,6 +490,13 @@ test('create nested temporary files',function(){
     expect(rmdir($path))->toBeTrue();
 });
 test('break after writing loop state', function () {
+    $seen = [];
+    foreach ([1,2,3] as $entry) {
+        if ($entry === 1) continue;
+        $seen[] = $entry;
+        break;
+    }
+    expect($seen)->toBe([2]);
     $found = null;
     $sum = 0;
     foreach ([1,2,3,4] as $n) {
@@ -409,6 +536,34 @@ test('break only the nested loop', function () {
     }
     expect($total)->toBe(4);
 });
+function firstValue(array $groups,string $path): array {
+    try {
+        foreach ($groups as $group) {
+            foreach ($group as $row) {
+                return $row;
+            }
+        }
+        return [];
+    } finally { file_put_contents($path,'closed'); }
+}
+test('complementary guards within a loop',function(){
+    $results = [];
+    foreach (['item_id',null,'id'] as $entry) {
+        if ($entry===null) { $expected = 'missing'; }
+        else { $label = strtoupper($entry); $expected = $label; }
+        $alternate = $entry!==null && str_ends_with($label,'_ID') ? $label : null;
+        $results[] = [$expected,$alternate];
+    }
+    expect($results)->toBe([['ITEM_ID','ITEM_ID'],['missing',null],['ID',null]]);
+});
+test('first nested value still closes the fixture',function(){
+    $path = sys_get_temp_dir().'/first.txt';
+    expect(firstValue([[],[[1],[2]]],$path))->toBe([1]);
+    expect(file_get_contents($path))->toBe('closed');
+    unlink($path);
+    expect(firstValue([],$path))->toBe([]);
+    expect(file_get_contents($path))->toBe('closed');
+});
 test('write and read a private file', function () {
     $path = sys_get_temp_dir().'/example.csv';
     $stream = fopen($path,'w');
@@ -425,3 +580,48 @@ php migration/unit.php "$dest/private-stream.php" "$dest/private-stream"
 rustc --edition 2021 --test -D warnings "$dest/private-stream/tests.rs" -o "$dest/private-stream/run"
 TMPDIR="$dest/tmp" "$dest/private-stream/run"
 test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+
+cat > "$dest/loops.php" <<'PHP'
+<?php
+test('comparison assignment is available on both paths',function(){
+    $rows=['one'];
+    if (($first=array_shift($rows))!==null) {
+        expect($first)->toBe('one');
+    }
+    if (($next=array_shift($rows))===null) {
+        expect($next)->toBeNull();
+    }
+    expect($first)->toBe('one')->and($next)->toBeNull();
+});
+test('nested break publishes writes',function(){
+    $found=false;
+    for ($i=0;$i<5;$i++) {
+        if ($i>0) {
+            $value=$i*2;
+            if ($value===4) {
+                $found=true;
+                break;
+            }
+        }
+    }
+    expect($found)->toBeTrue()->and($i)->toBe(2);
+});
+test('increment inside a lazy condition',function(){
+    $guard=0;
+    $left=3;
+    while ($left>0 && $guard++<10) {
+        $left--;
+    }
+    expect($guard)->toBe(3);
+});
+test('last reference stays attached to an object',function(){
+    $box=(object)['letters'=>['a','b']];
+    foreach ($box->letters as &$letter) {}
+    $letter='c';
+    unset($letter);
+    expect($box->letters)->toBe(['a','c']);
+});
+PHP
+php migration/unit.php "$dest/loops.php" "$dest/loops" || { cat "$dest/loops/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/loops/tests.rs" -o "$dest/loops/run"
+UNIT_BOOTSTRAP="$dest/service.php" "$dest/loops/run"

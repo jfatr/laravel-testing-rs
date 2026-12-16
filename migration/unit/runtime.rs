@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Callback(usize),
     Object(u64),
     Stream(u64),
@@ -20,6 +20,83 @@ use Value::*;
 
 fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
+}
+
+// Large fixtures often consist of repeated HTML or a short binary header
+// followed by padding. A candidate is only valid if every byte matches.
+fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !(65_536..=33_554_432).contains(&bytes.len()) {
+        return None;
+    }
+    for start in [0, 512] {
+        let body = &bytes[start..];
+        if let Some(i) = body[1..1040].windows(16).position(|w| w == &body[..16]) {
+            let period = i + 1;
+            if body[period..] == body[..body.len() - period] {
+                return Some((&bytes[..start], &body[..period]));
+            }
+        }
+    }
+    None
+}
+
+fn write_hex(bytes: &[u8], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2 + 1);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+}
+
+fn read_hex(data: &str) -> Result<Vec<u8>> {
+    if data.len() % 2 != 0 {
+        return Err("invalid hex length".into());
+    }
+    const NIBBLES: [u8; 256] = {
+        let mut table = [255; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            table[b"0123456789ABCDEF"[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
+    };
+    let mut bytes = Vec::with_capacity(data.len() / 2);
+    for &[a, b] in data.as_bytes().as_chunks::<2>().0 {
+        let hi = NIBBLES[a as usize];
+        let lo = NIBBLES[b as usize];
+        if hi | lo == 255 {
+            return Err("invalid hex".into());
+        }
+        bytes.push((hi << 4) | lo);
+    }
+    Ok(bytes)
+}
+
+fn expand_periodic(data: &str) -> Result<Value> {
+    let (size, rest) = data.split_once(':').ok_or("missing size")?;
+    let (head, period) = rest.split_once(':').ok_or("missing period")?;
+    let len = size.parse::<usize>()?;
+    if !(65_536..=33_554_432).contains(&len)
+        || size.len() > 8
+        || !size.bytes().all(|b| b.is_ascii_digit())
+        || head.len() > 1024
+        || !(2..=2048).contains(&period.len())
+    {
+        return Err("invalid periodic string".into());
+    }
+    let mut bytes = read_hex(head)?;
+    let start = bytes.len();
+    let pattern = read_hex(period)?;
+    bytes.reserve_exact(len - start);
+    bytes.extend(pattern);
+    while bytes.len() < len {
+        let n = (bytes.len() - start).min(len - bytes.len());
+        bytes.extend_from_within(start..start + n);
+    }
+    Ok(Text(bytes))
 }
 
 impl Value {
@@ -89,6 +166,57 @@ impl Value {
         })
     }
 
+    // Numeric strings, objects and other coercible offsets need PHP semantics.
+    fn plain_offset(&self) -> bool {
+        matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
+            .iter().any(|byte| !byte.is_ascii_digit()))
+    }
+
+    fn plain_entry(&self, key: &Value) -> Option<&Value> {
+        if let Array(items) = self {
+            return items.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
+        }
+        None
+    }
+
+    fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
+        if !matches!(self, Array(_)) || !inner.plain_offset() || !outer.plain_offset() {
+            return None;
+        }
+        match self.plain_entry(outer) {
+            None | Some(Null) => Some(false),
+            Some(row @ Array(_)) => Some(!matches!(row.plain_entry(inner), None | Some(Null))),
+            _ => None,
+        }
+    }
+
+    // Only descend into native arrays. Any unsupported intermediate value
+    // falls back to the original binding without changing the arguments.
+    fn set_path(&mut self, keys: &[Value], value: &Value, coalesce: bool) -> bool {
+        let Array(items) = self else { return false };
+        let Some((key, path)) = keys.split_first() else {
+            return false;
+        };
+        let index = match items.iter().rposition(|(k, _)| k == key) {
+            Some(i) => i,
+            None => {
+                items.push((key.clone(), Null));
+                items.len() - 1
+            }
+        };
+        let slot = &mut items[index].1;
+        if path.is_empty() {
+            if !coalesce || *slot == Null {
+                *slot = value.clone();
+            }
+            return true;
+        }
+        if *slot == Null {
+            *slot = Array(Vec::new());
+        }
+        slot.set_path(path, value, coalesce)
+    }
+
     fn is_list(&self) -> bool {
         matches!(self, Array(items) if items.iter().enumerate().all(|(i, (k, _))| *k == Int(i as i64)))
     }
@@ -112,7 +240,9 @@ impl Value {
         }
         Ok(())
     }
+    #[track_caller]
     fn get(&self, key: &Value) -> Result<Value> {
+        let line = std::panic::Location::caller().line();
         // PHP indexes strings by byte, including negative offsets from the end.
         if let (Text(bytes), Int(offset)) = (self, key) {
             let index = if *offset < 0 {
@@ -126,26 +256,25 @@ impl Value {
                 .ok_or_else(|| "string offset out of bounds".into());
         }
         let Array(entries) = self else {
-            return Err("expected array".into());
+            return Err(format!("expected array at generated line {line}").into());
         };
         // Packed lists have their integer key at the corresponding position.
         // Sparse and reordered PHP arrays still need a key lookup.
-        if let Int(index) = key {
-            if let Some((stored, value)) = entries.get(*index as usize) {
-                if stored == key {
-                    return Ok(value.clone());
-                }
-            }
+        let packed = match key {
+            Int(index) => entries.get(*index as usize),
+            _ => None,
+        };
+        if let Some((_, value)) = packed.filter(|(stored, _)| stored == key) {
+            return Ok(value.clone());
         }
         entries
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
-            .ok_or_else(|| "missing array key".into())
+            .ok_or_else(|| format!("missing array key at generated line {line}").into())
     }
 
     fn encode(&self, out: &mut String) {
-        use std::fmt::Write;
         match self {
             Callback(id) => out.push_str(&format!("c{id} ")),
             Stream(id) => out.push_str(&format!("r{id} ")),
@@ -155,9 +284,32 @@ impl Value {
             Int(i) => out.push_str(&format!("i{i} ")),
             Float(v) => out.push_str(&format!("d{:016x} ", v.to_bits())),
             Text(bytes) => {
-                out.push('s');
-                for byte in bytes {
-                    let _ = write!(out, "{byte:02x}");
+                // Small printable tokens cannot contain protocol delimiters.
+                if (1..=512).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic) {
+                    if let Ok(raw) = std::str::from_utf8(bytes) {
+                        out.push('u');
+                        out.push_str(raw);
+                        out.push(' ');
+                        return;
+                    }
+                }
+                // Stream fixtures often consist of repeated chunks. Check every
+                // byte before using the bounded run token, including binary NULs.
+                if (1024..=16_777_216).contains(&bytes.len()) {
+                    let block = [bytes[0]; 1024];
+                    if bytes.chunks(1024).all(|part| part == &block[..part.len()]) {
+                        out.push_str(&format!("b{:02x}{} ", bytes[0], bytes.len()));
+                        return;
+                    }
+                }
+                if let Some((head, block)) = periodic(bytes) {
+                    out.push_str(&format!("p{}:", bytes.len()));
+                    write_hex(head, out);
+                    out.push(':');
+                    write_hex(block, out);
+                } else {
+                    out.push('s');
+                    write_hex(bytes, out);
                 }
                 out.push(' ');
             }
@@ -171,12 +323,12 @@ impl Value {
         }
     }
 
-    fn decode(tokens: &mut std::str::SplitAsciiWhitespace<'_>, depth: usize) -> Result<Self> {
+    fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Result<Self> {
         if depth > 64 {
             return Err("nested response".into());
         }
         let word = tokens.next().ok_or("incomplete response")?;
-        if !word.is_ascii() {
+        if word.is_empty() || !word.is_ascii() {
             return Err("invalid encoding".into());
         }
         let (tag, data) = word.split_at(1);
@@ -188,12 +340,21 @@ impl Value {
             "f" if data.is_empty() => Bool(false),
             "i" => Int(data.parse()?),
             "d" => Float(f64::from_bits(u64::from_str_radix(data, 16)?)),
-            "s" if data.len() % 2 == 0 => Text(
-                (0..data.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&data[i..i + 2], 16))
-                    .collect::<std::result::Result<_, _>>()?,
-            ),
+            "b" if data.len() >= 3 => {
+                let (hex, size) = data.split_at(2);
+                let len = size.parse::<usize>()?;
+                if !(1024..=16_777_216).contains(&len) {
+                    return Err("invalid byte run".into());
+                }
+                Text(vec![u8::from_str_radix(hex, 16)?; len])
+            }
+            "u" if (1..=512).contains(&data.len())
+                && data.as_bytes().iter().all(u8::is_ascii_graphic) =>
+            {
+                Text(data.as_bytes().to_vec())
+            }
+            "s" => Text(read_hex(data)?),
+            "p" => expand_periodic(data)?,
             "a" => {
                 let mut entries = Vec::new();
                 for _ in 0..data.parse::<usize>()? {
@@ -236,6 +397,7 @@ impl Value {
     fn check(&self, method: &str, want: &Value) -> Result<bool> {
         Ok(match (method, self, want) {
             ("subsetEqual", Int(a), Int(b)) => a == b,
+            ("subsetEqual", Float(a), Int(b)) if b.unsigned_abs() <= (1 << 53) => *a == *b as f64,
             // Numeric strings can compare loosely in PHPUnit. Reject ambiguous mismatches.
             ("subsetEqual", Text(a), Text(b)) if a == b => true,
             ("subsetEqual", Text(a), Text(b))
@@ -340,13 +502,17 @@ fn skip_case(reason: Value) -> Result<()> {
     Err(Box::new(Skipped(String::from_utf8(bytes)?)))
 }
 
-fn check_no_exception(result: Result<()>, class: Value, _: Option<Value>) -> Result<()> {
+fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
         let error = error.downcast::<ServiceException>()?;
+        let matches_message = match message {
+            None => true,
+            Some(expected) => error.message.check("toContain", &expected)?,
+        };
         assert!(
-            !error.classes.check("toContain", &class)?,
-            "unexpected exception type"
+            !matches_message || !error.classes.check("toContain", &class)?,
+            "unexpected exception type or message"
         );
     }
     Ok(())
@@ -375,6 +541,29 @@ fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -
 }
 
 type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
+
+// Closing a duplicate descriptor alone leaves the read half holding a writer.
+// PHP must observe EOF even when Rust is still draining a failed case.
+#[cfg(unix)]
+struct SocketWriter(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Write for SocketWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketWriter {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
 
 // Only completed, acknowledged sessions may return their transport to the pool.
 // Each libtest process serves one suite. Never cache callbacks or object handles.
@@ -414,7 +603,7 @@ impl Drop for CaseDirectory {
     }
 }
 
-struct Application {
+pub(crate) struct Application {
     tokens: std::collections::HashMap<usize, Value>,
     _directory: Option<CaseDirectory>,
     helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
@@ -429,14 +618,39 @@ struct Application {
 }
 
 impl Application {
+    #[allow(dead_code)]
+    fn helper_context(&mut self) -> &mut Self {
+        self
+    }
+
     fn isolated() -> Result<Self> {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
+            // The benchmark supervisor rotates sys_temp_dir in a fresh child.
+            // Never opt into this on a persistent channel or a shared slot.
+            if std::env::var("UNIT_FORK_TEMP").as_deref() == Ok("1")
+                && std::env::var_os("UNIT_OCTANE_CHANNELS").is_none()
+                && std::env::var("UNIT_OCTANE_WORKERS").as_deref() == Ok("1")
+            {
+                return Self::open(None, "");
+            }
             return Err("application temporary files require a fresh PHP CLI process".into());
         }
-        Self::cli(Some(CaseDirectory::create()?))
+        Self::cli(Some(CaseDirectory::create()?), None)
     }
 
     fn start() -> Result<Self> {
+        Self::start_with(None)
+    }
+
+    pub(crate) fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
+        Self::open(bindings, "")
+    }
+
+    fn start_case(name: &'static str) -> Result<Self> {
+        Self::open(None, name)
+    }
+
+    fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -444,24 +658,28 @@ impl Application {
             let suite: usize = std::env::var("UNIT_OCTANE_SUITE")?.parse()?;
             let workers: usize = std::env::var("UNIT_OCTANE_WORKERS")?.parse()?;
             let reuse = std::env::var_os("UNIT_OCTANE_CHANNELS").is_some();
+            let suffix = if !name.is_empty() && std::env::var_os("UNIT_OCTANE_NAMED").is_some() {
+                format!(" {name}")
+            } else {
+                String::new()
+            };
             let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-            if reuse {
-                if let Some(mut channel) = idle.pop() {
-                    drop(idle);
-                    writeln!(channel.input, "keep {suite}")?;
-                    return Ok(Self {
-                        _directory: None,
-                        child: None,
-                        persistent: true,
-                        input: Some(channel.input),
-                        reader: channel.reader,
-                        lease: Some(channel.lease),
-                        tokens: Default::default(),
-                        helper_locals: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    });
-                }
+            let available = if reuse { idle.pop() } else { None };
+            if let Some(mut channel) = available {
+                drop(idle);
+                writeln!(channel.input, "keep {suite}{suffix}")?;
+                return Ok(Self {
+                    _directory: None,
+                    child: None,
+                    persistent: true,
+                    input: Some(channel.input),
+                    reader: channel.reader,
+                    lease: Some(channel.lease),
+                    tokens: Default::default(),
+                    helper_locals: Default::default(),
+                    callbacks: Vec::new(),
+                    depth: 0,
+                });
             }
             for i in 0..workers {
                 let lease = File::open(dir.join(format!("{i}.lock")))?;
@@ -471,13 +689,27 @@ impl Application {
                     Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
                 }
                 drop(idle);
-                let mut input = File::options()
-                    .write(true)
-                    .open(dir.join(format!("{i}.in")))?;
                 let command = if reuse { "keep" } else { "case" };
-                writeln!(input, "{command} {suite}")?;
-                let output = File::open(dir.join(format!("{i}.out")))?;
-                let mut reader = BufReader::new(Box::new(output) as Box<dyn std::io::Read + Send>);
+                let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
+                    if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
+                        let mut socket =
+                            std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
+                        writeln!(socket, "{command} {suite}{suffix}")?;
+                        (
+                            Box::new(SocketWriter(socket.try_clone()?)),
+                            Box::new(socket),
+                        )
+                    } else {
+                        let mut writer = File::options()
+                            .write(true)
+                            .open(dir.join(format!("{i}.in")))?;
+                        writeln!(writer, "{command} {suite}{suffix}")?;
+                        (
+                            Box::new(writer),
+                            Box::new(File::open(dir.join(format!("{i}.out")))?),
+                        )
+                    };
+                let mut reader = BufReader::new(output);
                 // A failed reusable child may have reverted to per-case forks.
                 let persistent = if reuse {
                     let mut mode = String::new();
@@ -494,7 +726,7 @@ impl Application {
                     _directory: None,
                     child: None,
                     persistent,
-                    input: Some(Box::new(input)),
+                    input: Some(input),
                     reader,
                     lease: Some(lease),
                     tokens: Default::default(),
@@ -505,11 +737,14 @@ impl Application {
             }
             return Err("No free Octane slot".into());
         }
-        Self::cli(None)
+        Self::cli(None, bindings)
     }
 
-    fn cli(directory: Option<CaseDirectory>) -> Result<Self> {
-        let bindings = std::env::current_exe()?.with_file_name("bindings.php");
+    fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
+        let bindings = match bindings {
+            Some(path) => path.to_owned(),
+            None => std::env::current_exe()?.with_file_name("bindings.php"),
+        };
         Self::spawn(directory, bindings, Command::new("php"))
     }
 
@@ -565,7 +800,7 @@ impl Application {
         if self.depth >= 32 {
             return Err("callback recursion limit".into());
         }
-        let mut words = request.split_ascii_whitespace();
+        let mut words = request.trim_end().split(' ');
         let id: usize = words.next().ok_or("missing callback id")?.parse()?;
         let handler = self.callbacks.get(id).ok_or("unknown callback")?.clone();
         let mut args = Vec::new();
@@ -580,7 +815,51 @@ impl Application {
 
     // Keep common token-loop operations local. PHP handles coercions and overflow.
     fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        // Exact parameter types need no PHP coercion, even in strict mode.
+        if matches!(
+            (op, args.as_slice()),
+            ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
+        ) {
+            return args
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing scalar argument".into());
+        }
+        if matches!(op, "put_nested" | "ensure_array") {
+            let mut args = args;
+            if let Some((root @ Array(_), rest)) = args.split_first_mut() {
+                let (keys, value) = if op == "ensure_array" {
+                    (&rest[..], &Array(Vec::new()))
+                } else {
+                    let (value, keys) = rest.split_last().ok_or("missing array value")?;
+                    (keys, value)
+                };
+                if keys.iter().all(Value::plain_offset)
+                    && root.set_path(keys, value, op == "ensure_array")
+                {
+                    return Ok(args.swap_remove(0));
+                }
+            }
+            return self.call(id, args);
+        }
         let local = match (op, args.as_slice()) {
+            ("lookup", [root, keys @ ..]) if keys.iter().all(Value::plain_offset) => {
+                let mut value = root;
+                for key in keys {
+                    match value {
+                        Null => return Ok(Null),
+                        Array(_) => {
+                            let Some(entry) = value.plain_entry(key) else {
+                                return Ok(Null);
+                            };
+                            value = entry;
+                        }
+                        _ => return self.call(id, args),
+                    }
+                }
+                Some(value.clone())
+            }
+            ("isset_nested", [root, inner, outer]) => root.nested_isset(outer, inner).map(Bool),
             ("token", []) => {
                 if let Some(value) = self.tokens.get(&id) {
                     return Ok(value.clone());
@@ -593,17 +872,62 @@ impl Application {
             ("contains", [v @ (Int(_) | Text(_)), Array(items), Bool(true)]) => {
                 Some(Bool(items.iter().any(|(_, item)| item == v)))
             }
-            ("concat", [Text(left), Text(right)]) => {
-                let mut bytes = Vec::with_capacity(left.len() + right.len());
-                bytes.extend_from_slice(left);
-                bytes.extend_from_slice(right);
-                Some(Text(bytes))
+            ("concat", [Text(_) | Int(_), Text(_) | Int(_)]) => {
+                let mut operands = args.into_iter();
+                let left = operands.next().ok_or("missing left operand")?;
+                let right = operands.next().ok_or("missing right operand")?;
+                return left.binary("concat", right);
             }
             ("key", [Int(i)]) => Some(Int(*i)),
             ("inc", [Int(i)]) => i.checked_add(1).map(Int),
             ("dec", [Int(i)]) => i.checked_sub(1).map(Int),
             ("add", [Int(a), Int(b)]) => a.checked_add(*b).map(Int),
             ("sub", [Int(a), Int(b)]) => a.checked_sub(*b).map(Int),
+            ("bit_and", [Int(a), Int(b)]) => Some(Int(a & b)),
+            ("gt", [Int(a), Int(b)]) => Some(Bool(a > b)),
+            ("le", [Int(a), Int(b)]) => Some(Bool(a <= b)),
+            ("strlen", [Text(value)]) => Some(Int(value.len() as i64)),
+            ("starts", [Text(value), Text(prefix)]) => Some(Bool(value.starts_with(prefix))),
+            ("ends", [Text(value), Text(suffix)]) => Some(Bool(value.ends_with(suffix))),
+            ("is_string", [v]) => Some(Bool(matches!(v, Text(_)))),
+            ("strpos", [Text(value), Text(needle)]) if !needle.is_empty() && needle.len() <= 32 => {
+                let found = value.windows(needle.len()).position(|part| part == needle);
+                Some(found.map_or(Bool(false), |index| Int(index as i64)))
+            }
+            ("substr", [Text(value), Int(offset)]) if *offset >= 0 => usize::try_from(*offset)
+                .ok()
+                .map(|start| Text(value.get(start..).unwrap_or_default().to_vec())),
+            ("key", [key @ Text(_)]) if key.plain_offset() => Some(key.clone()),
+            ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => Some(Array(
+                value
+                    .split(|byte| *byte == separator[0])
+                    .enumerate()
+                    .map(|(i, part)| (Int(i as i64), Text(part.to_vec())))
+                    .collect(),
+            )),
+            ("count" | "values", [Array(items)]) => {
+                // Duplicate/coercible keys need PHP array normalization.
+                let mut last = -1;
+                if !items.iter().all(|(key, _)| match key {
+                    Int(index) if *index > last => {
+                        last = *index;
+                        true
+                    }
+                    _ => false,
+                }) {
+                    None
+                } else if op == "count" {
+                    Some(Int(items.len() as i64))
+                } else {
+                    let mut args = args;
+                    if let Array(entries) = &mut args[0] {
+                        for (i, (key, _)) in entries.iter_mut().enumerate() {
+                            *key = Int(i as i64);
+                        }
+                    }
+                    return Ok(args.swap_remove(0));
+                }
+            }
             ("lt", [Int(a), Int(b)]) => Some(Bool(a < b)),
             ("ge", [Int(a), Int(b)]) => Some(Bool(a >= b)),
             _ => None,
@@ -614,12 +938,16 @@ impl Application {
         self.call(id, args)
     }
 
-    fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub(crate) fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
         }
-        writeln!(self.input.as_mut().ok_or("missing input pipe")?, "{input}")?;
+        input.push('\n');
+        self.input
+            .as_mut()
+            .ok_or("missing input pipe")?
+            .write_all(input.as_bytes())?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -642,13 +970,14 @@ impl Application {
                     }
                 }
             }
-            writeln!(
-                self.input.as_mut().ok_or("missing callback pipe")?,
-                "{answer}"
-            )?;
+            answer.push('\n');
+            self.input
+                .as_mut()
+                .ok_or("missing callback pipe")?
+                .write_all(answer.as_bytes())?;
         }
         if let Some(rest) = line.strip_prefix("! ") {
-            let mut fields = rest.split_ascii_whitespace();
+            let mut fields = rest.trim_end().split(' ');
             let classes = Value::decode(&mut fields, 0)?;
             let message = Value::decode(&mut fields, 0)?;
             let exception = Value::decode(&mut fields, 0)?;
@@ -662,7 +991,7 @@ impl Application {
                 exception,
             }));
         }
-        let mut tokens = line.split_ascii_whitespace();
+        let mut tokens = line.trim_end().split(' ');
         let value = Value::decode(&mut tokens, 0)?;
         if tokens.next().is_some() {
             return Err("trailing data".into());
@@ -670,7 +999,7 @@ impl Application {
         Ok(value)
     }
 
-    fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             self.input.take();
             if !child.wait()?.success() {
@@ -706,6 +1035,10 @@ impl Application {
                     .push(channel);
             } else if line != "ok\n" {
                 return Err("Octane task shutdown failed".into());
+            } else {
+                // ok is the supervisor's last frame after waitpid. Close our reader
+                // while holding the lease instead of waiting for a second FIFO EOF.
+                self.reader = BufReader::with_capacity(0, Box::new(std::io::empty()));
             }
         }
         Ok(())
@@ -742,6 +1075,8 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
             "toBeClasses" => row.get(&Int(1))? == Bool(true),
             "toBeEnums" => row.get(&Int(2))? == Bool(true),
             "toHaveSuffix" => class.ends_with(target),
+            "toExtend" => row.get(&Int(7))?.check("toContain", &text(target))?,
+            "toUseTrait" => row.get(&Int(6))?.check("toContain", &text(target))?,
             "toImplement" => row.get(&Int(3))?.check("toContain", &text(target))?,
             "toHaveMethod" => row
                 .get(&Int(4))?
@@ -761,4 +1096,83 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
         );
     }
     Ok(())
+}
+
+fn check_preset(groups: &Value) -> Result<()> {
+    fn string(value: &Value) -> Result<&str> {
+        let Text(bytes) = value else {
+            return Err("expected architecture symbol".into());
+        };
+        Ok(std::str::from_utf8(bytes)?)
+    }
+    fn strings(value: &Value) -> Result<Vec<&str>> {
+        let Array(values) = value else {
+            return Err("expected architecture values".into());
+        };
+        values.iter().map(|(_, v)| string(v)).collect()
+    }
+    let Array(rules) = groups else {
+        return Err("expected architecture rules".into());
+    };
+    for (_, group) in rules {
+        let name = group.get(&Int(0))?;
+        let op = string(&name)?;
+        let args = group.get(&Int(1))?;
+        let targets = strings(&args)?;
+        let negated = group.get(&Int(2))? == Bool(true);
+        let Array(rows) = group.get(&Int(3))? else {
+            return Err("missing preset rows".into());
+        };
+        for (symbol, fact) in &rows {
+            let class = string(symbol)?;
+            let found = match op {
+                "toBeTraits" | "toBeClasses" | "toBeEnums" => fact == &Bool(true),
+                "toHaveSuffix" => targets.iter().any(|suffix| class.ends_with(suffix)),
+                "toHavePublicMethodsBesides" => {
+                    strings(fact)?.iter().any(|name| !targets.contains(name))
+                }
+                "toHaveMethod" => strings(fact)?
+                    .iter()
+                    .any(|name| targets.iter().any(|m| name.eq_ignore_ascii_case(m))),
+                "toUse" => strings(fact)?.iter().any(|dep| {
+                    targets.iter().any(|target| {
+                        dep == target
+                            || dep
+                                .strip_prefix(target)
+                                .is_some_and(|tail| tail.starts_with('\\'))
+                    })
+                }),
+                "toImplement" | "toExtend" | "toHaveAttribute" => {
+                    strings(fact)?.iter().any(|name| targets.contains(name))
+                }
+                _ => return Err("unknown preset rule".into()),
+            };
+            assert_ne!(
+                found, negated,
+                "{class}: {op} {targets:?} (negated={negated})"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn local_store_unavailable() -> bool {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 9000));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return true;
+    };
+    let limit = Some(Duration::from_secs(2));
+    if stream.set_read_timeout(limit).is_err()
+        || stream.set_write_timeout(limit).is_err()
+        || stream
+            .write_all(b"GET /minio/health/live HTTP/1.0\r\nHost: 127.0.0.1:9000\r\n\r\n")
+            .is_err()
+    {
+        return true;
+    }
+    let mut prefix = [0; 5];
+    stream.read_exact(&mut prefix).is_err() || &prefix != b"HTTP/"
 }

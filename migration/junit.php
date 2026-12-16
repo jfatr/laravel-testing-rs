@@ -5,8 +5,10 @@ declare(strict_types=1);
 function pestResults(array $manifest, string $report, string $root): array
 {
     if (isset($manifest['page_sources'])) {
-        require_once __DIR__.'/pages.php';
-        require_once __DIR__.'/browser-setup.php';
+        if (!class_exists('BrowserCompiler',false)) {
+            require_once __DIR__.'/pages.php';
+            require_once __DIR__.'/browser-setup.php';
+        }
         if (browserSourceHashes(browserPageSources())!==$manifest['page_sources']) {
             throw new RuntimeException('Page object source changed');
         }

@@ -7,6 +7,7 @@ mod snapshots;
 pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
 pub mod pool;
+pub mod unit;
 use effects::Recorder;
 use laravel::{
     Application,

@@ -23,7 +23,43 @@ function record(int $n): array {
     });
     return [$n,$items];
 }
+describe('closed reference helper',function(){
+    $add = function(int $n,array &$out): void {
+        $out[] = $n;
+        if ($n<0) throw new RuntimeException('negative');
+    };
+    test('direct call shares, arrow copies',function() use ($add) {
+        $items = [];
+        $add(2,$items);
+        expect(fn()=>$add(-1,$items))->toThrow(RuntimeException::class,'negative');
+        expect($items)->toBe([2]);
+    });
+});
 test('captures survive calls and keep snapshots separate',function () {
+    if ($bound = Source::pair(1,2)) { expect($bound)->toBe([1,2]); }
+    expect($bound)->toHaveCount(2);
+    $flag = false;
+    try { if ($bound) { $flag = true; } } catch (Throwable) {}
+    expect($flag)->toBeTrue();
+    $remaining = 2;
+    expect(false && --$remaining===1)->toBeFalse();
+    expect(true && --$remaining===1)->toBeTrue();
+    expect($remaining)->toBe(1);
+    expect(preg_split('/,/',',ok',-1,PREG_SPLIT_NO_EMPTY))->toBe(['ok']);
+    expect(@file_get_contents('/missing-read-fixture'))->toBeFalse();
+    $seen = [];
+    $visit = function(int $n) use (&$visit,&$seen): void {
+        $seen[] = $n;
+        if ($n > 0) { $visit($n-1); }
+    };
+    $visit(3);
+    expect($seen)->toBe([3,2,1,0]);
+    $rows = [['name'=>'sample','id'=>1]];
+    $clean = tap($rows,function(&$items){ unset($items[0]['name']); });
+    expect($clean)->toBe([['id'=>1]]);
+    expect($rows[0]['name'])->toBe('sample');
+    expect(true xor false)->toBeTrue();
+    expect(1 xor 'yes')->toBeFalse();
     $n = 3;
     $read = fn() => $n;
     $next = function () use (&$n) { ++$n; return $n; };
@@ -79,7 +115,7 @@ compile_suite example
 sed 's/++$n;/--$n;/;s/$log\[\] =/$log[0] =/;s/toBe(9)/toBe(0)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '0 passed; 3 failed' "$dest/log"
+grep -q '1 passed; 3 failed' "$dest/log"
 cat > "$dest/review.php" <<'PHP'
 <?php
 test('unknown capture',function () {

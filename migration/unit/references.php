@@ -5,6 +5,53 @@ use PhpParser\Node\{Expr as E, Stmt as T};
 
 trait UnitReferences
 {
+    private array $callbackOutputs=[];
+    private array $fixtureReceivers=[];
+
+    private function callbackKey(E $target): ?string
+    {
+        if ($target instanceof E\Variable && is_string($target->name)) return '$'.$target->name;
+        if ($target instanceof E\PropertyFetch && $target->var instanceof E\Variable &&
+            $target->var->name==='this' && $target->name instanceof PhpParser\Node\Identifier)
+            return 'this->'.$target->name;
+        return null;
+    }
+
+    // A closure may keep a reference after returning (e.g. an installed mock).
+    // Pass the property of a persistent cell, not a local in the adapter.
+    private function outputCall(E\FuncCall $call,array $outputs): string
+    {
+        return $this->outputArguments($call,$outputs,$this->value($call->name),'asClosure($args[0])');
+    }
+
+    private function outputArguments(E\FuncCall|E\MethodCall $call,array $outputs,string $receiver,string $target,array $names=[]): string
+    {
+        $values=[$receiver];
+        $slots=[];
+        foreach ($call->args as $i=>$argument) {
+            must($argument instanceof PhpParser\Node\Arg && !$argument->byRef && !$argument->unpack &&
+                (!$argument->name || ($names[$i] ?? null)===(string)$argument->name),$argument,'positional output call');
+            $arg=$argument->value;
+            $slot='$args['.($i+1).']';
+            if (!isset($outputs[$i])) {
+                $values[]=$this->value($arg);
+                $slots[]=$slot;
+                continue;
+            }
+            must($arg instanceof E\Variable && is_string($name=$arg->name) &&
+                (!isset($this->references[$name]) || str_starts_with($this->references[$name],'_promoted_')),$arg,'local output argument');
+            if (!str_starts_with($this->variables[$name] ?? '','_promoted_')) {
+                $cell=$this->invoke('(object)["value"=>$args[0]]',[isset($this->variables[$name])?$this->localValue($name):'Null']);
+                $local='_promoted_'.count($this->lines);
+                $this->lines[]="let $local = $cell;";
+                $this->variables[$name]=$local;
+            }
+            $slots[]=$slot.'->value';
+            $values[]=$this->variables[$name].'.clone()';
+        }
+        return $this->invoke($target.'('.implode(',',$slots).')',$values);
+    }
+
     // An initialized counter shared by non-static callbacks through
     // $alias = &$this->counter must keep the original object as its owner.
     private function hookAliases(array $hook): array
@@ -58,6 +105,42 @@ trait UnitReferences
     /** Shared Rust cells in the current PHP function, indexed by local variable name. */
     private array $references = [];
 
+    // A captured callback with reference inputs needs caller-owned cells.
+    // Inline only direct invocations of a closed, stateless helper.
+    private function capturedReferences(E\Closure $body,array $locals): E\Closure
+    {
+        foreach ($body->uses as $i=>$use) {
+            $name = $use->var->name;
+            $fn = $locals[$name]->expr->expr ?? null;
+            if ($use->byRef || !$fn instanceof E\Closure || $fn->uses ||
+                !array_filter($fn->params,static fn($p)=>$p->byRef)) continue;
+            $key = '@ref_'.$name;
+            $visitor = new class($name,$key) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private string $name,private string $key) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof E\ArrowFunction && !$node->params && !$node->byRef && !$node->attrGroups)
+                        return null;
+                    if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\Class_) {
+                        must(!(new PhpParser\NodeFinder)->findFirst([$node],fn($v)=>$v instanceof E\Variable &&
+                            $v->name===$this->name),$node,'nested reference helper');
+                        return self::DONT_TRAVERSE_CHILDREN;
+                    }
+                    if ($node instanceof E\FuncCall && $node->name instanceof E\Variable &&
+                        $node->name->name===$this->name && !$node->isFirstClassCallable()) {
+                        $node->name = new PhpParser\Node\Name($this->key);
+                    }
+                    must(!$node instanceof E\Variable || $node->name!==$this->name,$node,'indirect reference helper');
+                    return null;
+                }
+            };
+            $body = clone $body;
+            $body->stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor(),$visitor))->traverse($body->stmts);
+            unset($body->uses[$i]);
+            $this->helpers[$key] = [$fn,null,$this->strict];
+        }
+        return $body;
+    }
+
     // Scan only this lexical scope. A nested closure owns its own locals.
     private function referenceNames($node): iterable
     {
@@ -80,16 +163,23 @@ trait UnitReferences
                     }
                 }
             }
-            if ($node instanceof T\TryCatch) yield from $this->tryWrites($node->stmts);
+            if ($node instanceof E\PreDec && $node->var instanceof E\Variable && is_string($node->var->name))
+                yield $node->var->name;
+            if ($node instanceof E\BinaryOp\BooleanAnd || $node instanceof E\BinaryOp\BooleanOr) {
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->right,E\PostInc::class) as $inc)
+                    if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
+            }
+            if ($node instanceof T\TryCatch) {
+                yield from $this->tryWrites($node->stmts);
+                if ($node->finally) yield from $this->tryWrites($node->finally->stmts);
+            }
             // A write in a catch can outlive the Rust branch that handled
             // the exception. Keep the prior value on a successful call.
             if ($node instanceof T\Catch_) {
                 if ($node->var) yield $node->var->name;
-                foreach ($node->stmts as $stmt) {
-                    if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
-                        $stmt->expr->var instanceof E\Variable && is_string($stmt->expr->var->name) &&
-                        $stmt->expr->var->name!==$node->var?->name) yield $stmt->expr->var->name;
-                }
+                yield from $this->tryWrites($node->stmts);
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->stmts,E\PostInc::class) as $inc)
+                    if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
             }
             // Match output can be written inside a short-circuited Rust
             // expression and consumed after its block has gone out of scope.
@@ -104,9 +194,11 @@ trait UnitReferences
     private function tryWrites(array $body): iterable
     {
         foreach ($body as $inner) {
-            if ($inner instanceof T\Foreach_) yield from $this->tryWrites($inner->stmts);
+            if ($inner instanceof T\Foreach_ || $inner instanceof T\If_) yield from $this->tryWrites($inner->stmts);
             if (!$inner instanceof T\Expression || !$inner->expr instanceof E\Assign) continue;
             $target = $inner->expr->var;
+            if ($target instanceof E\List_) foreach ($target->items as $item)
+                if ($item && $item->value instanceof E\Variable && is_string($item->value->name)) yield $item->value->name;
             while ($target instanceof E\ArrayDimFetch) $target = $target->var;
             if ($target instanceof E\Variable && is_string($target->name)) yield $target->name;
         }
@@ -131,6 +223,10 @@ trait UnitReferences
 
     private function assignLocal(string $name, string $value): void
     {
+        if (str_starts_with($this->variables[$name] ?? '','_promoted_')) {
+            $this->invoke('$args[0]->value = $args[1]',[$this->variables[$name].'.clone()',$value]);
+            return;
+        }
         if (isset($this->references[$name])) {
             $slot = $this->references[$name];
             $this->lines[] = "$slot.replace($value);";
@@ -142,6 +238,7 @@ trait UnitReferences
     private function localValue(string $name): string
     {
         $local = $this->variables[$name];
+        if (str_starts_with($local,'_promoted_')) return $this->invoke('$args[0]->value',[$local.'.clone()']);
         if (($this->references[$name] ?? null) !== $local) return $local.'.clone()';
         // End the borrow before the next PHP call can re-enter a callback.
         $temp = '_snapshot_'.count($this->lines);

@@ -26,7 +26,60 @@ function makeItem(int $n): Base {
         public function read(): int { return $this->add($this->number); }
     };
 }
+function nestedReader(array $items): Reader {
+    return new class($items) implements Reader {
+        public function __construct(private array $items) {}
+        public function read(): int {
+            static $index = 0;
+            return $this->items[$index++];
+        }
+    };
+}
+function wrapped(array $items): array {
+    $mutator = new class {
+        use AddsOne;
+        public function change(array &$input): void { $input[] = $this->add(4); }
+    };
+    $mutator->change($items);
+    return $items;
+}
+test('trait method with local array reference',function(){
+    $obj = new class {
+        public string $flag_type = '';
+        public int $calls = 0;
+        public function __get($key) { $this->calls++; return $this; }
+    };
+    $field = 'flag';
+    $obj->{$field.'_type'} = 'value';
+    $obj->child->name;
+    expect($obj->flag_type)->toBe('value')->and($obj->calls)->toBe(2);
+    $factory = new class {
+        public function make(array $items): Reader {
+            try {
+                return nestedReader($items);
+            } catch (\RuntimeException $error) {
+                throw $error;
+            }
+        }
+    };
+    $reader = $factory->make([7,9]);
+    expect($reader->read())->toBe(7)->and($reader->read())->toBe(9);
+    $original = [1];
+    $noop = new class { public function validate(array &$data): void {} };
+    $noop->validate($original);
+    expect($original)->toBe([1]);
+    expect(wrapped($original))->toBe([1,5])->and($original)->toBe([1]);
+});
 test('anonymous class identity',function () {
+    $count = 0;
+    $counter = new class($count) {
+        public function __construct(public int &$count) {}
+        public function bump(): void { $this->count++; }
+    };
+    $counter->bump();
+    expect($count)->toBe(1);
+    $count = 4;
+    expect($counter->count)->toBe(4);
     $one = makeItem(4);
     $two = makeItem(8);
     expect($one->sameType($two))->toBeTrue();

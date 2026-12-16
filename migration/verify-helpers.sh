@@ -9,10 +9,23 @@ use App\Calculator;
 throw new RuntimeException('the generator must never execute this file');
 const SHARED_BYTES = "A\nB";
 const SHARED_INPUT = ['value'=>42];
+function addPair(int $a, int $b): int { return $a + $b; }
 function calculate(array $input, int $default = 10): int
 {
     $number = $input['number'] ?? $default;
     return Calculator::twice($number);
+}
+function leafTypes(mixed $value): mixed {
+    if (!is_array($value)) { return get_debug_type($value); }
+    return array_map(leafTypes(...),$value);
+}
+function findFirstPositiveItem(array $values): int {
+    $count = 0;
+    foreach ($values as $item) {
+        if ($item === 0) { $count++; }
+        elseif ($item > 0) { return $item; }
+    }
+    return -$count;
 }
 function recursiveHelper() { return recursiveHelper(); }
 PHP
@@ -37,7 +50,16 @@ test('catch and rethrow boundaries', function () {
     })->toThrow(DomainException::class);
 });
 test('uses defaults', function () {
+    expect(findFirstPositiveItem([0,5,7],9))->toBe(5);
+    $mode = 'picked';
+    match ($mode) {
+        'skipped'=>expect(false)->toBeTrue(),
+        'picked'=>expect(4)->toBe(4),
+    };
+    expect(leafTypes(['a'=>[5,'x']]))->toBe(['a'=>['int','string']]);
     expect(SHARED_BYTES)->toBe("A\nB");
+    $pairs = ['sample'=>[5,7]];
+    expect(addPair(...$pairs['sample']))->toBe(12);
     expect(SHARED_INPUT['value'])->toBe(42);
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
     expect($mapped)->toBe(['left'=>2,'right'=>3]);
@@ -148,3 +170,74 @@ status=0
 php migration/unit.php "$dest/boundary.php" "$dest/boundary" || status=$?
 test "$status" = 2
 test ! -f "$dest/boundary/tests.rs"
+cat > "$dest/cleanup.php" <<'PHP'
+<?php
+function finishedValue(object $state): int {
+    try {
+        $state->value = 4;
+        return $state->value;
+    } finally { $state->value = 7; }
+}
+test('cleanup after a helper return',function(){
+    $state = new stdClass();
+    expect(finishedValue($state))->toBe(4);
+    expect($state->value)->toBe(7);
+});
+test('cleanup after a callback returns or throws',function(){
+    $state = new stdClass();
+    $run = function(bool $fail) use ($state): int {
+        try {
+            $state->value = 8;
+            if ($fail) { throw new RuntimeException('failed'); }
+            return $state->value;
+        } finally { $state->value = 9; }
+    };
+    expect($run(false))->toBe(8);
+    expect($state->value)->toBe(9);
+    $state->value = 0;
+    expect(fn()=>$run(true))->toThrow(RuntimeException::class);
+    expect($state->value)->toBe(9);
+});
+PHP
+php migration/unit.php "$dest/cleanup.php" "$dest/cleanup" || { cat "$dest/cleanup/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/cleanup/tests.rs" -o "$dest/cleanup/run"
+"$dest/cleanup/run"
+cat > "$dest/setting.php" <<'PHP'
+<?php
+function settingNumber(string $line): ?int {
+    if (preg_match('/^key=(?<number>[0-9]+)$/',$line,$found)!==1) {
+        return null;
+    }
+    return (int)$found['number'];
+}
+test('captures survive a guard',function(){
+    expect(settingNumber('key=21'))->toBe(21);
+    expect(settingNumber('missing'))->toBeNull();
+});
+PHP
+php migration/unit.php "$dest/setting.php" "$dest/setting"
+rustc --edition 2021 --test -Dwarnings "$dest/setting/tests.rs" -o "$dest/setting/run"
+"$dest/setting/run"
+mkdir "$dest/migrations"
+echo '<?php return ["version"=>4];' > "$dest/migrations/2020_01_01_000000_example.php"
+cat > "$dest/context.php" <<'PHP'
+<?php
+function app() { return new class {
+    public function environment(string $name): bool { return $name===getenv('SAMPLE_ENV'); }
+}; }
+function database_path(string $file): string { return __DIR__.'/'.$file; }
+return new stdClass;
+PHP
+cat > "$dest/fixture.php" <<'PHP'
+<?php
+test('dated migration fixture',function(){
+    $migration = require database_path('migrations/2020_01_01_000000_example.php');
+    expect($migration['version'])->toBe(4);
+});
+PHP
+php migration/unit.php "$dest/fixture.php" "$dest/fixture"
+rustc --edition 2021 --test -Dwarnings "$dest/fixture/tests.rs" -o "$dest/fixture/run"
+export UNIT_BOOTSTRAP="$dest/context.php"
+SAMPLE_ENV=testing "$dest/fixture/run"
+if SAMPLE_ENV=local "$dest/fixture/run" > "$dest/blocked.log" 2>&1; then exit 1; fi
+grep -q '1 failed' "$dest/blocked.log"

@@ -5,9 +5,17 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut threads = 1;
     let mut list = false;
+    let mut exact = false;
+    let mut selected = std::collections::BTreeSet::new();
     for arg in std::env::args().skip(1) {
         if let Some(value) = arg.strip_prefix("--test-threads=") {
             threads = value.parse::<usize>()?;
+        } else if arg == "--exact" && !exact {
+            exact = true;
+        } else if exact && arg.starts_with("case_") {
+            if !selected.insert(arg) {
+                return Err("duplicate case selection".into());
+            }
         } else if arg == "--list" {
             list = true;
         } else {
@@ -16,6 +24,22 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
             );
         }
     }
+    // A Feature group can share a binary with Unit or isolated PHP cases.
+    // Reject stale names before starting any application.
+    let subset;
+    let (cases, inactive) = if exact {
+        subset = cases
+            .iter()
+            .copied()
+            .filter(|(name, _)| selected.contains(*name))
+            .collect::<Vec<_>>();
+        if list || subset.is_empty() || subset.len() != selected.len() {
+            return Err("expected a nonempty selection of known active cases".into());
+        }
+        (subset.as_slice(), &[][..])
+    } else {
+        (cases, inactive)
+    };
     if list {
         for name in inactive {
             println!("{name}: test");
@@ -31,6 +55,20 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
     if threads == 0 || (cases.is_empty() && inactive.is_empty()) {
         return Err("expected at least one worker and one case".into());
     }
+    // Durations can change priority only. Always derive a full permutation
+    // locally, keeping declaration order for equal durations.
+    let mut order: Vec<_> = (0..cases.len()).collect();
+    if let Ok(raw) = std::env::var("UNIT_CASE_MILLIS") {
+        let millis = raw
+            .split(',')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if millis.len() != cases.len() {
+            return Err("expected one duration for every active case".into());
+        }
+        order.sort_by_key(|&index| std::cmp::Reverse(millis[index]));
+    }
+    let report = std::env::var_os("UNIT_REPORT_CASES").is_some();
     let started = std::time::Instant::now();
     let next = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(inactive.len());
@@ -38,8 +76,22 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
     std::thread::scope(|scope| {
         for _ in 0..threads.min(cases.len()) {
             scope.spawn(|| {
-                while let Some(&(name, test)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match std::panic::catch_unwind(test) {
+                while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (name, test) = cases[index];
+                    let start = std::time::Instant::now();
+                    let outcome = std::panic::catch_unwind(test);
+                    if report {
+                        let status = match &outcome {
+                            Ok(Ok(())) => "PASS",
+                            Ok(Err(err)) if err.is::<Skipped>() => "SKIP",
+                            _ => "FAIL",
+                        };
+                        // PHP workers also write profiles to stderr. Emit one complete line.
+                        let line =
+                            format!("{status} {name} {:.6}\n", start.elapsed().as_secs_f64());
+                        eprint!("{line}");
+                    }
+                    match outcome {
                         Ok(Ok(())) => continue,
                         Ok(Err(err)) if err.is::<Skipped>() => {
                             skipped.fetch_add(1, Ordering::Relaxed);

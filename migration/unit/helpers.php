@@ -11,6 +11,8 @@ trait UnitHelpers
     private array $fixtureConstants = [];
     private array $helpers = [];
     private array $expanding = [];
+    private array $fixtureClasses = [];
+    private array $sharedDatasets = [];
     private array $fixtureHashes = [];
     private array $fakeCounters = [];
     private array $traitSources = [];
@@ -28,6 +30,45 @@ trait UnitHelpers
             return $stmt->stmts[0];
         }
         return $stmt;
+    }
+
+    // A trait declared and installed in one file is a group of typed
+    // test helpers. Resolve calls before registration, keeping local imports.
+    private function localTestTraits(array $tree): array
+    {
+        $traits=[];
+        foreach ($tree as $i=>$stmt) if ($stmt instanceof T\Trait_ && !$stmt->attrGroups)
+            $traits[(string)$stmt->name]=[$i,$stmt];
+        if (!$traits) return $tree;
+        $methods=[];
+        foreach ($tree as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !called($stmt->expr,['uses']) || count($stmt->expr->args)!==1) continue;
+            [$arg]=argsOf($stmt->expr,1);
+            if (!$arg instanceof E\ClassConstFetch || !$arg->class instanceof Name || !$arg->class->isUnqualified() ||
+                !$arg->name instanceof Identifier || (string)$arg->name!=='class' || !isset($traits[(string)$arg->class])) continue;
+            [$index,$trait]=$traits[(string)$arg->class];
+            foreach ($trait->stmts as $method) {
+                must($method instanceof T\ClassMethod && !$method->isStatic() && !$method->byRef && !$method->attrGroups &&
+                    $method->stmts && !isset($methods[(string)$method->name]),$method,'local trait method');
+                $methods[(string)$method->name]='@local_'.$trait->name.'_'.$method->name;
+            }
+            unset($tree[$i],$tree[$index]);
+            $visitor=new class($methods) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private array $methods) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                    if ($node instanceof E\MethodCall && $node->var instanceof E\Variable && $node->var->name==='this' &&
+                        $node->name instanceof Identifier && isset($this->methods[(string)$node->name]))
+                        return new E\FuncCall(new Name($this->methods[(string)$node->name]),$node->args,$node->getAttributes());
+                    return null;
+                }
+            };
+            $rewrite=new PhpParser\NodeTraverser($visitor);
+            foreach ($trait->stmts as $method)
+                $this->helpers[$methods[(string)$method->name]]=[$rewrite->traverse([$method])[0],null,$this->strict];
+            return $rewrite->traverse(array_values($tree));
+        }
+        return $tree;
     }
 
     // Resolve only the plugin functions which directly forward to the active
@@ -50,19 +91,23 @@ trait UnitHelpers
                 must(!isset($functions[$alias]),$use,'duplicate function import');
                 if ($name==='collect' && $alias==='collect') continue;
                 must(in_array($name,['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson',
-                    'Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
+                    'Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
                 $functions[$alias] = substr($name,strrpos($name,'\\')+1);
             }
             if ($keep) $stmt->uses = $keep;
             else unset($tree[$index]);
         }
-        if (!$functions) return array_values($tree);
         $visitor = new class($functions) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private array $functions) {}
             public function leaveNode(PhpParser\Node $node) {
-                if (!$node instanceof E\FuncCall || !$node->name instanceof Name ||
-                    !$node->name->isUnqualified()) return null;
-                $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                if (!$node instanceof E\FuncCall || !$node->name instanceof Name) return null;
+                if ($node->name instanceof Name\FullyQualified &&
+                    in_array((string)$node->name,['Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\seed','Pest\\Laravel\\actingAs',
+                        'Pest\\Laravel\\postJson','Pest\\Laravel\\getJson'],true)) {
+                    $method = $node->name->getLast();
+                } elseif ($node->name->isUnqualified()) {
+                    $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                } else return null;
                 if (!$method) return null;
                 must(!$node->isFirstClassCallable(),$node,'imported function callable');
                 return new E\MethodCall(new E\FuncCall(new Name('test')), $method, $node->args, $node->getAttributes());
@@ -84,7 +129,7 @@ trait UnitHelpers
             public function __construct(private string $file) {}
             public function enterNode(PhpParser\Node $node) {
                 if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
-                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),$node->getAttributes());
+                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),['sourceDirectory'=>true]+$node->getAttributes());
                 if ($node instanceof S\MagicConst\File) return new S\String_($this->file,$node->getAttributes());
                 return null;
             }
@@ -97,10 +142,13 @@ trait UnitHelpers
         return $this->fixtureHashes;
     }
 
+    private array $declarationFiles=[];
+
     public function __construct(array $paths = [])
     {
         global $parser;
         foreach ($paths as $path) {
+            if ($path==='--browser-page') { $this->browserPage=true; continue; }
             if ($path==='--preserve-inactive') { $this->preserveInactive = true; continue; }
             if (str_starts_with($path,'--sources=')) {
                 $this->indexSources(substr($path,10));
@@ -110,6 +158,19 @@ trait UnitHelpers
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);
             $tree = $this->sourceTree($source,$path);
+            foreach ($tree as $entry) {
+                if (!$entry instanceof T\Use_ || $entry->type!==T\Use_::TYPE_FUNCTION) continue;
+                foreach ($entry->uses as $use) if ((string)$use->name==='Pest\\Laravel\\assertDatabaseHas') {
+                    $tree=$this->lowerLaravelImports($tree);
+                    break 2;
+                }
+            }
+            if ($tree && !array_filter($tree,static fn($s)=>!($s instanceof T\Function_ ||
+                $s instanceof T\Use_ || $s instanceof T\GroupUse || $s instanceof T\Nop ||
+                ($s instanceof T\Const_ && !array_filter($s->consts,static fn($c)=>!($c->value instanceof S\Int_ || $c->value instanceof S\String_))) ||
+                ($s instanceof T\Declare_ && !$s->stmts && count($s->declares)===1 &&
+                    (string)$s->declares[0]->key==='strict_types'))))
+                $this->declarationFiles[realpath($path)]=true;
             $imports = [];
             $strict = false;
             foreach ($tree as $stmt) {
@@ -139,8 +200,19 @@ trait UnitHelpers
                 }
             }
             foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Expression && called($stmt->expr,['dataset'])) {
+                    [$key,$rows] = argsOf($stmt->expr,2);
+                    $key = lit($key);
+                    must(!isset($this->sharedDatasets[$key]) && $rows instanceof E\Array_ &&
+                        $this->literalValue($rows),$stmt,'expected unique literal shared dataset');
+                    $this->sharedDatasets[$key] = $rows;
+                }
                 if ($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
                     $this->indexExtension($stmt->expr,$imports,$strict);
+                }
+                if ($stmt instanceof T\Class_ && $stmt->name && $stmt->isFinal() && $stmt->implements) {
+                    // The bootstrap loads explicitly supplied helper files.
+                    $this->fixtureClasses[(string)$stmt->name] = true;
                 }
                 if ($stmt instanceof T\Const_) {
                     foreach ($stmt->consts as $constant) {
@@ -747,6 +819,222 @@ trait UnitHelpers
         return $body;
     }
 
+    // Keep an immediately bound, single-method array mutator on its
+    // original application scope. Transfer its resulting array back to
+    // the same Rust local, including when that local is a helper alias.
+    private function boundMutators(array $body, $fn, E\FuncCall $call): array
+    {
+        foreach ($body as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || !$stmt->expr->expr instanceof E\Closure) continue;
+            $invoke = $body[$i+1]->expr ?? null;
+            if (!$invoke instanceof E\FuncCall || !$invoke->name instanceof E\StaticCall ||
+                !$invoke->name->class instanceof Name || !$invoke->name->name instanceof Identifier ||
+                (string)$invoke->name->name!=='bind' || $this->name($invoke->name->class,true)!=='\\Closure') continue;
+            [$local,$instance,$scope] = argsOf($invoke->name,3);
+            $closure = $stmt->expr->expr;
+            if (!$local instanceof E\Variable || $local->name!==$stmt->expr->var->name ||
+                !$scope instanceof E\ClassConstFetch || !$scope->class instanceof Name ||
+                !$scope->name instanceof Identifier || (string)$scope->name!=='class' ||
+                $closure->static || $closure->uses || $closure->byRef || $closure->attrGroups ||
+                !pestVoid($closure) || count($closure->stmts)!==1 ||
+                !$closure->stmts[0] instanceof T\Expression) continue;
+            $method = $closure->stmts[0]->expr;
+            if (!$method instanceof E\MethodCall || !$method->var instanceof E\Variable ||
+                $method->var->name!=='this' || !in_array(count($closure->params),[1,2],true)) continue;
+            $args = argsOf($invoke,count($closure->params));
+            $array = array_pop($args);
+            $param = $closure->params[array_key_last($closure->params)];
+            [$input] = argsOf($method,1);
+            if (!$array instanceof E\Variable || !is_string($array->name) ||
+                !$param->byRef || $param->variadic || $param->default || $param->attrGroups ||
+                !$param->type instanceof Identifier || (string)$param->type!=='array' ||
+                !$input instanceof E\Variable || $input->name!==$param->var->name) continue;
+            if ($args) {
+                $selector = $closure->params[0];
+                if (!$method->name instanceof E\Variable || $method->name->name!==$selector->var->name ||
+                    !$selector->type instanceof Identifier || (string)$selector->type!=='string' ||
+                    $selector->byRef || $selector->variadic || $selector->default || $selector->attrGroups ||
+                    !$args[0] instanceof E\Variable || !isset($fn->params[0]) ||
+                    $args[0]->name!==$fn->params[0]->var->name || $i!==0 ||
+                    !isset($call->args[0]) || $call->args[0]->name || !$call->args[0]->value instanceof S\String_) continue;
+                $name = $call->args[0]->value->value;
+            } elseif ($method->name instanceof Identifier) $name = (string)$method->name;
+            else continue;
+            $class = $this->name($scope->class);
+            must(str_starts_with($class,'\\App\\') && preg_match('/^configure[A-Z][a-zA-Z0-9_]*$/D',$name),
+                $invoke,'unsupported bound method');
+            $refs = (new PhpParser\NodeFinder)->find($body,static fn($node)=>
+                $node instanceof E\Variable && $node->name===$local->name);
+            must(count($refs)===2,$invoke,'bound callback escapes');
+            $copy = clone $stmt;
+            $copy->setAttribute('boundMutation',[$instance,$array,$name,$class]);
+            $body[$i] = $copy;
+            unset($body[$i+1]);
+        }
+        return array_values($body);
+    }
+
+    // Direct recursion needs a Rust function boundary rather than infinite
+    // expansion at discovery. Keep the same argument and result checks.
+    private array $recursiveHelpers = [];
+    private array $sharedFunctions = [];
+
+    private function recursiveCall(E\FuncCall $call,string $name,T\Function_|T\ClassMethod $fn): string
+    {
+        $inputs = [];
+        foreach ($fn->params as $i=>$param) {
+            must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'recursive parameter');
+            $arg = $call->args[$i] ?? null;
+            must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->byRef && !$arg->unpack ||
+                !$arg && $param->default && $this->literalValue($param->default),$call,'recursive argument');
+            $input = $this->value($arg ? $arg->value : $param->default);
+            $local = '_input_'.count($this->lines);
+            $this->lines[] = "let $local = $input;";
+            $inputs[] = $local;
+        }
+        must(count($call->args)<=count($fn->params),$call,'recursive arity');
+        $nested = isset($this->recursiveHelpers[$name]);
+        if (!$nested) {
+            $share=$fn instanceof T\ClassMethod && !$this->recursiveHelpers;
+            if ($share) {
+                $savedLines=$this->lines;
+                $savedCalls=$this->calls;
+                $this->calls=0;
+                $this->lines=[];
+            }
+            $id = count($this->lines);
+            $function = $this->recursiveHelpers[$name] = '_recursive_'.$id;
+            $params = $args = [];
+            foreach ($fn->params as $i=>$param) {
+                $params[] = "_in_$i: Value";
+                $args[] = new PhpParser\Node\Arg(new E\Variable('input',['rustReceiver'=>"_in_$i"]));
+            }
+            $this->lines[] = "fn $function(app: &mut Application, _checks: std::rc::Rc<std::cell::Cell<usize>>, _depth: usize, ".implode(', ',$params).') -> Result<Value> {';
+            $this->lines[] = 'if _depth >= 32 { return Err("helper recursion limit exceeded".into()); }';
+            $calls = $this->calls;
+            try {
+                $body = new E\FuncCall($call->name,$args,['recursiveBody'=>true]);
+                $result = $this->helper($body,$name);
+                must($this->calls>$calls,$call,'recursive helper requires an application');
+                $this->lines[] = "Ok($result) }";
+            } finally {
+                unset($this->recursiveHelpers[$name]);
+                if ($share) {
+                    $definition=implode("\n    ",$this->lines);
+                    $this->lines=$savedLines;
+                    $this->calls+=$savedCalls;
+                }
+            }
+            if ($share) {
+                // Share identical emitted bodies only. Binding ids and call
+                // signatures participate in the hash, not the case label.
+                $symbol='_trait_fn_'.substr(hash('sha256',$definition),0,24);
+                $this->sharedFunctions[$symbol]=str_replace($function.'(',$symbol.'(',$definition);
+                $function=$symbol;
+            }
+        } else $function = $this->recursiveHelpers[$name];
+        $depth = $nested ? '_depth + 1' : '0';
+        $out = '_result_'.count($this->lines);
+        $this->lines[] = "let $out = $function(app.helper_context(), _checks.clone(), $depth, ".implode(', ',$inputs).')?;';
+        return $out;
+    }
+
+    // Lower a bounded PostgreSQL lock race as one application operation.
+    // The Rust callback controls the child. Only the child uses the bridge
+    // while the parent polls its own transaction and waits for completion.
+    private function lockRaceStatements(array $stmts): array
+    {
+        if (count($stmts)<8 || !$stmts[2] instanceof T\Expression ||
+            !$stmts[2]->expr instanceof E\Assign || !called($stmts[2]->expr->expr,['pcntl_fork'])) return $stmts;
+        $printer=new PhpParser\PrettyPrinter\Standard;
+        $text=static function($stmt) use ($printer) {
+            $src=$printer->prettyPrint([$stmt]);
+            return implode('',array_map(static fn($t)=>is_array($t)
+                ? (in_array($t[0],[T_WHITESPACE,T_COMMENT,T_DOC_COMMENT,T_OPEN_TAG],true)?'':$t[1]) : $t,
+                token_get_all('<?php '.$src)));
+        };
+        $branch=$stmts[3];
+        $loop=$stmts[5];
+        must($text($stmts[2])==='$rivalPid=pcntl_fork();' && $branch instanceof T\If_ && !$branch->else &&
+            !$branch->elseifs && $printer->prettyPrintExpr($branch->cond)==='$rivalPid === 0' &&
+            $text($stmts[4])==='$rivalWaited=false;' && $loop instanceof T\Foreach_ &&
+            preg_match('~^foreach\(range\(1,([A-Z_]+)\)as\$poll\)\{~',$text($loop),$parts) &&
+            preg_match('~usleep\(([A-Z_]+)\);\}$~D',$text($loop),$delay) &&
+            $text($loop)==='foreach(range(1,'.$parts[1].')as$poll){$holder->statement(\'SELECT pg_stat_clear_snapshot()\');'.
+                '$rivalWaited=$holder->table(\'pg_stat_activity\')->where(\'application_name\',$rivalApplicationName)'.
+                '->where(\'wait_event_type\',\'Lock\')->exists();if($rivalWaited){break;}usleep('.$delay[1].');}' &&
+            $text($stmts[6])==='$holder->commit();' && $text($stmts[7])==='pcntl_waitpid($rivalPid,$rivalExitStatus);',
+            $stmts[2],'bounded lock race');
+        $visitor=new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor());
+        $body=$visitor->traverse($branch->stmts);
+        $tail=end($body);
+        if ($tail instanceof T\TryCatch && $tail->finally) $exit=array_pop($tail->finally->stmts);
+        else $exit=array_pop($body);
+        must($exit && $text($exit)==='posix_kill(getmypid(),SIGKILL);',$branch,'terminal child boundary');
+        $uses=[];
+        $names=$this->variables;
+        foreach (array_slice($stmts,0,2) as $init) {
+            must($init instanceof T\Expression && $init->expr instanceof E\Assign &&
+                $init->expr->var instanceof E\Variable,$init,'local race setup');
+            $names[$init->expr->var->name]=true;
+        }
+        foreach ($names as $name=>$value) {
+            if ($name==='this' || !(new PhpParser\NodeFinder)->findFirst($body,static fn($n)=>
+                $n instanceof E\Variable && $n->name===$name)) continue;
+            $uses[]=new PhpParser\Node\ClosureUse(new E\Variable($name));
+        }
+        $work=new E\Closure(['uses'=>$uses,'stmts'=>$body],$branch->getAttributes());
+        $work->setAttribute('lockRace',[new E\Variable('holder'),new E\Variable('rivalApplicationName'),
+            new E\ConstFetch(new Name($parts[1])),new E\ConstFetch(new Name($delay[1]))]);
+        array_splice($stmts,2,6,[new T\Expression(new E\Assign(new E\Variable('rivalWaited'),$work))]);
+        return $stmts;
+    }
+
+    // Recognize a recursive whitelist of dotted array paths. Keep empty
+    // branches and original keys. PHP compares leaves using loose in_array.
+    private function nestedWhitelist(E\FuncCall $call,string $name,T\ClassMethod $fn): ?string
+    {
+        if (count($fn->params)!==3 || count($call->args)!==2 || !$fn->params[0]->byRef ||
+            !$fn->params[2]->default instanceof S\String_ || $fn->params[2]->default->value!=='' ||
+            count($fn->stmts)!==1 || !($loop=$fn->stmts[0]) instanceof T\Foreach_ ||
+            !$loop->byRef || !$loop->keyVar instanceof E\Variable || !$loop->valueVar instanceof E\Variable ||
+            !(($path=$loop->stmts[0]->expr->var ?? null) instanceof E\Variable)) return null;
+        $vars=[$fn->params[0]->var,$fn->params[1]->var,$fn->params[2]->var,$loop->keyVar,$loop->valueVar,$path];
+        $roles=['$input','$allowed','$prefix','$key','$val','$path'];
+        $names=[];
+        foreach ($vars as $i=>$var) {
+            if (!is_string($var->name) || isset($names['$'.$var->name])) return null;
+            $names['$'.$var->name]=$roles[$i];
+        }
+        $source=(new PhpParser\PrettyPrinter\Standard)->prettyPrint($fn->stmts);
+        $tokens=token_get_all('<?php '.str_replace($name.'(','recurse(',$source));
+        $shape='';
+        foreach ($tokens as $token) {
+            if (!is_array($token)) { $shape.=$token; continue; }
+            if (in_array($token[0],[T_OPEN_TAG,T_COMMENT,T_DOC_COMMENT,T_WHITESPACE],true)) continue;
+            $shape.=$names[$token[1]] ?? $token[1];
+        }
+        if ($shape!=='foreach($inputas$key=>&$val){$path=$prefix===\'\'?$key:"{$prefix}.{$key}";if(is_array($val)){recurse($val,$allowed,$path);if(empty($val)){}}elseif(!in_array($path,$allowed)){unset($input[$key]);}}') return null;
+        [$input,$allowed]=argsOf($call,2);
+        must($input instanceof E\Variable && is_string($input->name),$call,'nested whitelist target');
+        $rows=$this->value($input);
+        $keys=$this->value($allowed);
+        $result='_filtered_'.count($this->lines);
+        $this->lines[]="let $result = {";
+        $this->lines[]='fn filtered(app: &mut Application, input: Value, allowed: &Value, prefix: Value, depth: usize) -> Result<Value> {';
+        $this->lines[]='if depth>128 {return Err("nested filter depth".into());}';
+        $this->lines[]='let Array(rows)=input else {return Err("expected array".into())}; let mut out=vec![];';
+        $this->lines[]='for (key,value) in rows {';
+        $path=$this->invoke('($args[0]==="" ? $args[1] : $args[0].".".$args[1])',['prefix.clone()','key.clone()']);
+        $this->lines[]="if matches!(value,Array(_)) { out.push((key,filtered(app,value,allowed,$path,depth+1)?)); } else {";
+        $keep=$this->invoke('\in_array($args[0],$args[1])',[$path,'allowed.clone()']);
+        $this->lines[]="if $keep.truthy() { out.push((key,value)); } } } Ok(Array(out)) }";
+        $this->lines[]='filtered(app.helper_context(),'.$rows.',&'.$keys.',text(""),0)? };';
+        $this->assignLocal($input->name,$result);
+        return 'Null';
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         if ($local=$call->getAttribute('pageClosure')) {
@@ -754,11 +1042,32 @@ trait UnitHelpers
                 $this->browser->browserArgument($call->args[0]->value),$call,'expected a live browser argument');
             [$fn,$imports,$strict]=[$local,null,$this->strict];
         } else [$fn,$imports,$strict] = $this->helpers[$name];
+        if ($fn instanceof T\ClassMethod && ($filter=$this->nestedWhitelist($call,$name,$fn))!==null)
+            return $filter;
+        if (!$call->getAttribute('recursiveBody') && ($fn instanceof T\Function_ || $fn instanceof T\ClassMethod) && $fn->params &&
+            !$fn->attrGroups && !$fn->byRef && count($this->expanding)<8 &&
+            (isset($this->recursiveHelpers[$name]) || (new PhpParser\NodeFinder)->findFirst($fn->stmts,
+                static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
+                    $node->name->isUnqualified() && (string)$node->name===$name)))
+            return $this->recursiveCall($call,$name,$fn);
+        if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
+        if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
         $fixed = count($fn->params)-(int)$variadic;
-        must($variadic || count($call->args)<=$fixed,$call,'helper argument count');
+        // PHP accepts surplus positional inputs for user functions. Only
+        // discard literal extras in helpers that cannot inspect the argument list.
+        if (!$variadic && count($call->args)>$fixed) {
+            must($fn instanceof T\Function_ && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,
+                static fn($n)=>called($n,['func_get_arg','func_get_args','func_num_args'])),$call,'helper argument count');
+            foreach ($call->args as $i=>$arg) {
+                must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->byRef && !$arg->unpack &&
+                    ($i<$fixed || $this->literalValue($arg->value)),$call,'helper argument count');
+            }
+            $call = clone $call;
+            $call->args = array_slice($call->args,0,$fixed);
+        }
         $actuals = $aliases = $handles = $handleTypes = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
@@ -767,6 +1076,17 @@ trait UnitHelpers
         foreach ($call->args as $i=>$arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'helper argument modifier');
             if ($arg->unpack) {
+                if (!$variadic && !$named && $i===0 && count($call->args)===1 && $fixed>0) {
+                    $names = [];
+                    foreach ($fn->params as $p) {
+                        must(!$p->byRef && !$p->default,$p,'fixed spread requires mandatory inputs');
+                        $names[] = '$'.$p->var->name;
+                    }
+                    $list = implode(',',$names);
+                    $args = $this->invoke('(static fn('.$list.') => ['.$list.'])(...$args[0])',[$this->value($arg->value)]);
+                    foreach ($names as $offset=>$_) $actuals[$offset] = $args.'.get(&Int('.$offset.'))?';
+                    break;
+                }
                 must($variadic && !$named && $i===$fixed && $i===count($call->args)-1,$arg,'helper spread position');
                 $spread = true;
             }
@@ -791,7 +1111,13 @@ trait UnitHelpers
                 continue;
             }
             // Evaluate in call order before binding to the declaration's parameter order.
-            $value = $this->value($arg->value);
+            $input = $arg->value;
+            if ($input instanceof E\ArrowFunction && !$input->returnType && isset($fn->params[$i]) &&
+                $this->discardedCallback($fn,$fn->params[$i]->var->name)) {
+                $input = clone $input;
+                $input->setAttribute('discardExpectation',true);
+            }
+            $value = $this->value($input);
             $id = '_actual_'.count($this->lines);
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;
@@ -808,7 +1134,7 @@ trait UnitHelpers
             }
             foreach ($fn->params as $i=>$param) {
                 must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
-                    $param->type instanceof Identifier && (string)$param->type==='array')),$param,'helper reference or attribute');
+                    (!$param->type || ($param->type instanceof Identifier && in_array((string)$param->type,['array','int'],true))))),$param,'helper reference or attribute');
                 if (isset($handleTypes[$i])) {
                     $types=$param->type instanceof PhpParser\Node\UnionType ? $param->type->types : [$param->type];
                     $matches=!$param->type;
@@ -852,14 +1178,22 @@ trait UnitHelpers
                 $this->variables[$param->var->name] = $id;
             }
             $this->strict = $strict;
-            $stmts = $this->functionBody($fn->stmts);
+            $stmts = $this->boundMutators($this->functionBody($fn->stmts),$fn,$call);
+            // A typed round-trip helper can only restore payloads recorded in this case.
+            if (count($fn->params)===1 && $fn->returnType instanceof Name && count($stmts)===3 &&
+                str_starts_with($this->name($fn->returnType,true),'\App\Jobs\\') &&
+                ($load=$stmts[0]->expr->expr ?? null) instanceof E\FuncCall && called($load,['unserialize']) &&
+                count($load->args)===1 && ($input=$load->args[0]->value) instanceof E\Variable &&
+                $input->name===$fn->params[0]->var->name) {
+                $input->setAttribute('localJobClass',new E\ClassConstFetch($fn->returnType,'class'));
+            }
             // One cell per helper and test, shared by every inlined call.
             $cells = [];
             foreach ($aliases as $index=>$cell) $cells[$fn->params[$index]->var->name] = $cell;
             if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
                 $decl = $stmts[0]->vars[0];
                 $counter = $decl->var->name;
-                must(!isset($this->variables[$counter]) && ($decl->default instanceof S\Int_ ||
+                must(!isset($this->variables[$counter]) && (($decl->default instanceof E\Array_ && !$decl->default->items) || $decl->default instanceof S\Int_ ||
                     ($decl->default instanceof E\ConstFetch && in_array(strtolower((string)$decl->default->name),
                         ['null','true','false'],true))),$decl,'expected a scalar static local');
                 $this->usesHelperCells = true;
@@ -879,23 +1213,53 @@ trait UnitHelpers
                 }
                 must(!$finder->findFirstInstanceOf($stmts,T\TryCatch::class),$fn,'browser helper with exception handling');
             }
+            // A static literal list read only by pure membership / formatting calls
+            // can be materialized at its declaration even within a loop.
+            $finder=new PhpParser\NodeFinder;
+            foreach ($finder->findInstanceOf($stmts,T\Static_::class) as $static) {
+                if (count($static->vars)!==1 || !($decl=$static->vars[0])->default instanceof E\Array_ ||
+                    !$this->literalValue($decl->default) || !is_string($key=$decl->var->name)) continue;
+                $reads=[spl_object_id($decl->var)=>true];
+                foreach ($finder->findInstanceOf($stmts,E\FuncCall::class) as $read) {
+                    if (called($read,['in_array','implode']) && ($arg=$read->args[1]->value ?? null) instanceof E\Variable &&
+                        $arg->name===$key) $reads[spl_object_id($arg)]=true;
+                }
+                if (!$finder->findFirst($stmts,static fn($n)=>$n instanceof E\Variable && $n->name===$key &&
+                    !isset($reads[spl_object_id($n)]))) $static->setAttribute('literalList',true);
+            }
+            $stmts=$this->lockRaceStatements($stmts);
+            if ($fn instanceof T\ClassMethod) foreach ($stmts as $loop) {
+                if (!$loop instanceof T\While_) continue;
+                $assignments=[];
+                foreach ($loop->stmts as $branch) if ($branch instanceof T\If_) foreach ($branch->stmts as $stmt) {
+                    if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign &&
+                        $write->var instanceof E\Variable && is_string($key=$write->var->name) &&
+                        ($write->expr instanceof E\Array_ || $write->expr instanceof E\MethodCall)) $assignments[$key]=1+($assignments[$key] ?? 0);
+                }
+                foreach ($loop->stmts as $stmt) {
+                    if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign &&
+                        $write->var instanceof E\Variable && is_string($key=$write->var->name) &&
+                        $write->expr instanceof E\MethodCall) $assignments[$key]=2;
+                }
+                foreach ($assignments as $key=>$count) if ($count>=2 && !isset($this->variables[$key]))
+                    $this->variables[$key]='Null';
+            }
             $this->prepareReferences($stmts,$cells);
             if ($handles && ($result=$this->browserHelperPoll($fn,$stmts))!==null) return $result;
+            if ($fn instanceof T\Function_ && ($mutation=$this->traitMutation($stmts,$fn))!==null) return $mutation;
             $last = array_pop($stmts);
-            if ($last instanceof T\TryCatch && !$last->catches && $last->finally &&
-                count($last->stmts)===1 && $last->stmts[0] instanceof T\Return_ &&
-                !(new PhpParser\NodeFinder)->findFirstInstanceOf($stmts,T\Return_::class)) {
+            if ($last instanceof T\TryCatch && $this->terminalTry($last,[]) &&
+                !$this->terminalTry($last,$stmts)) {
+                $local='_guarded_helper_'.count($this->lines);
+                $this->lines[]="let $local = (|| -> Result<Value> {";
+                foreach ($stmts as $stmt) $this->statement($stmt,$fn);
+                $result=$this->guardedReturn($last,$fn);
+                $this->lines[]="Ok($result) })()?;";
+                return $local;
+            }
+            if ($this->terminalTry($last,$stmts)) {
                 foreach ($stmts as $stmt) $this->statement($stmt);
-                $id = count($this->lines);
-                $savedLocals = $this->variables;
-                $this->lines[] = "let _pending_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {";
-                $result = $this->functionResult($fn,$last->stmts[0]->expr);
-                $this->lines[] = "Ok($result) }));";
-                $this->variables = $savedLocals;
-                $this->forgetWrites($last->stmts);
-                foreach ($last->finally->stmts as $stmt) $this->statement($stmt);
-                $this->lines[] = "let _returned_$id = match _pending_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
-                return "_returned_$id";
+                return $this->guardedReturn($last,$fn);
             }
             if (!$last instanceof T\Return_) {
                 if ($last) $stmts[] = $last;

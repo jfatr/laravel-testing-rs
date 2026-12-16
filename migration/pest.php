@@ -6,7 +6,7 @@ use PhpParser\Node\{Expr as E, Scalar as S, Name, Identifier};
 use PhpParser\NodeVisitorAbstract;
 
 require_once __DIR__.'/groups.php';
-require __DIR__.'/../tenancy/vendor/autoload.php';
+require (getenv('LARAVEL_TEST_PARSER_AUTOLOAD') ?: __DIR__.'/../tenancy/vendor/autoload.php');
 $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
 $pp=new PhpParser\PrettyPrinter\Standard;
 function fingerprint($e){global $pp;return hash('sha256',$pp->prettyPrintExpr($e));}

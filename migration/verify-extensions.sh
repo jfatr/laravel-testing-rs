@@ -146,6 +146,7 @@ test('stored callback exception',function () {
 });
 test('negated exception',function () {
     expect(fn() => Values::identity(3))->not->toThrow(Throwable::class);
+    expect(fn() => Values::reject())->not->toThrow(DomainException::class,'other diagnostic');
     expect(fn() => Values::reject())->not->toThrow(RuntimeException::class);
 });
 test('passes named function as a callback',function () {
@@ -162,7 +163,7 @@ compile_suite() {
 }
 compile_suite input
 "$dest/input/run"
-sed -e "s/2,9,3/2,8,3/" -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" -e "s/not->toThrow(RuntimeException/not->toThrow(DomainException/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
+sed -e "s/2,9,3/2,8,3/" -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" -e "s/other diagnostic/bad/" -e "s/->toIncludeCode('x')/->toIncludeCode('missing')/" -e "s/->not->toContain('3')/->toContain('3')/" -e "s/toBeGreaterThan('9')/toBeGreaterThan('20')/" -e "s/toBe(12)/toBe(11)/" "$dest/input.php" > "$dest/mutant.php"
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 8 failed' "$dest/errors"

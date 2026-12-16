@@ -1,0 +1,21 @@
+{
+    "sha256": "b9d1b6d9b8f9be5e23624e2deb024758f372c643bb7a6572272ec9a2a58d888f",
+    "known_lifecycle": false,
+    "review": 0,
+    "cases": [
+        {
+            "line": 2,
+            "source": "frontend model",
+            "pest_name": "frontend model",
+            "rust": "pest_1_frontend_model",
+            "assertions": 1,
+            "status": "generated",
+            "backend": "php"
+        }
+    ],
+    "page_sources": [
+        "84655a54858016936907c816063cdec6ffb85ea8db05a693294a313f6c3d401f",
+        "236d16d76f6ad24b2d3323b6191bfe370cdaca1a59719f5b748615831b790a60"
+    ],
+    "generated_declarations": 1
+}

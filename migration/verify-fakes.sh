@@ -42,7 +42,7 @@ final class SampleDisk extends \Illuminate\Filesystem\FilesystemAdapter {
     public function get($path): string { return 'sample'; }
 }
 final class SampleJob { use \Illuminate\Queue\InteractsWithQueue; }
-final class Item { public function __construct(public int $id) {} }
+final class Item { use \Illuminate\Bus\Queueable; public function __construct(public int $id) {} }
 $container = new \Illuminate\Container\Container();
 $container->instance('config',new \Illuminate\Config\Repository(['mail'=>['default'=>'array']]));
 Bus::swap(new BusFake(new \Illuminate\Bus\Dispatcher($container)));
@@ -72,13 +72,20 @@ test('recorded operations',function () {
     Queue::assertCount(1);
     Queue::assertPushed(Item::class,fn(Item $item)=>$item->id===4);
     Queue::assertPushedTimes(Item::class,1);
+    Queue::assertPushed(Item::class,0+1);
+    Queue::assertPushed(fn(Item $item): bool => $item->id===4);
     Event::dispatch($job);
     Event::assertDispatched(Item::class);
     Bus::dispatchSync($job);
     Bus::dispatchAfterResponse($job);
     Bus::assertDispatchedTimes(Item::class,2);
+    Bus::assertDispatched(fn(Item $item): bool => $item->id===4);
     Bus::assertDispatched(Item::class,fn(Item $item)=>$item->id===4);
     Notification::assertNothingSent();
+    $chain = new Item(9);
+    $chain->chain([new Item(10)]);
+    Bus::dispatch($chain);
+    Bus::assertChained([fn(Item $first) => $first->id===9, Item::class]);
     Mail::assertNotSent(Item::class);
     Http::assertNothingSent();
     Http::recordRequestResponsePair($job,null);
@@ -387,6 +394,7 @@ use App\Rule;
 test('collection callbacks',function(){
     $rows = collect([2,4,6]);
     $rows->each(fn ($value)=>expect($value)->toBeGreaterThan(1));
+    $rows->each(fn ($value): \Pest\Expectation => expect($value)->toBeGreaterThan(1));
 });
 test('application guard',function(){
     $validate = Rule::assertPositive(...);

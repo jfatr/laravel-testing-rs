@@ -2,14 +2,23 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{ItemFn, LitStr, parse_macro_input};
 
+/// Generate a Laravel integration test or an isolated Unit test with an injected session.
 #[proc_macro_attribute]
 pub fn laravel_test(attr: TokenStream, item: TokenStream) -> TokenStream {
     let f = parse_macro_input!(item as ItemFn);
     let name = &f.sig.ident;
+    let mut unit = false;
     let mut only = String::new();
     let parser = syn::meta::parser(|m| {
+        if m.path.is_ident("unit") {
+            if unit {
+                return Err(m.error("duplicate unit option"));
+            }
+            unit = true;
+            return Ok(());
+        }
         if !m.path.is_ident("only") {
-            return Err(m.error("expected only"));
+            return Err(m.error("expected unit or only"));
         }
         only = m.value()?.parse::<LitStr>()?.value();
         if !matches!(only.as_str(), "php" | "rust") {
@@ -18,6 +27,23 @@ pub fn laravel_test(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(())
     });
     parse_macro_input!(attr with parser);
+    if unit {
+        if !only.is_empty() || f.sig.asyncness.is_none() || f.sig.inputs.len() != 1 {
+            return syn::Error::new_spanned(&f.sig, "use #[laravel_test(unit)] on an async function taking one unit::TestApp without only")
+                .to_compile_error().into();
+        }
+        let mut body = f.clone();
+        let attributes = std::mem::take(&mut body.attrs);
+        return quote! {
+            #(#attributes)*
+            #[test]
+            fn #name() -> ::laravel_testing::unit::Result<()> {
+                #body
+                ::laravel_testing::unit::run(#name)
+            }
+        }
+        .into();
+    }
     let php = (only != "rust").then(|| {
         quote! {
             #[test]

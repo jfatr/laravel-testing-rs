@@ -1,8 +1,48 @@
 [package]
 name = "laravel-testing-rs"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
-publish = false
+license = "MIT"
+description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
+repository = "https://github.com/jfatr/laravel-testing-rs"
+rust-version = "1.99"
+include = [
+    "/src/**", "/README.md", "/LICENSE", "php/pool-router.php",
+    "migration/unit/**", "migration/flesip/browser_roles.rs",
+    "migration/browser-accessibility.rs",
+    "migration/browser-compiler.php",
+    "migration/browser-context.php",
+    "migration/browser-ops.php",
+    "migration/browser-ops.rs",
+    "migration/browser-page.php",
+    "migration/browser-poll.php",
+    "migration/browser-runtime.rs",
+    "migration/compiler.php",
+    "migration/page-amount.php",
+    "migration/page-blobs.php",
+    "migration/page-reads.php",
+    "migration/page-scripts.php",
+    "migration/page-select.php",
+    "migration/pest.php",
+    "migration/audit.php",
+    "migration/batch.php",
+    "migration/browser-setup.php",
+    "migration/cases.php",
+    "migration/compare.php",
+    "migration/groups.php",
+    "migration/junit.php",
+    "migration/known.txt",
+    "migration/migrate.php",
+    "migration/pages.php",
+    "migration/unit.php",
+    "migration/unit-batch.php",
+    "migration/unit-check.php",
+    "migration/unit-bench.php",
+    "migration/unit-audit.php",
+    "migration/unit-build.php",
+    "migration/octane.php",
+]
+
 
 [lib]
 name = "laravel_testing"
@@ -16,7 +56,7 @@ base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 laravel-browser-rs = "0.1.1"
-laravel-testing-macros = { path = "macros" }
+laravel-testing-macros = { path = "macros", version = "0.1.0" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
