@@ -21,6 +21,13 @@ trait RecordChecks {
         expect($this->readValue($n))->toBe(5);
         $verify($n);
     }
+    protected function recordAssertForward(int $n, \Closure $verify): void {
+        expect($n)->toBeGreaterThan(0);
+        $this->forwardValue($n,$verify);
+    }
+    private function forwardValue(int $n, \Closure $verify): void {
+        $verify($n);
+    }
     private function readValue(int $n): int { return $n+1; }
 }
 final class Sample {
@@ -92,7 +99,7 @@ test('guard',function(){
 });
 PHP
 compile_suite() {
-    php migration/unit.php "$dest/$1.php" "$dest/$1" --sources="$dest/sources"
+    php migration/unit.php "$dest/$1.php" "$dest/$1" --sources="$dest/sources" || { cat "$dest/$1/report.json"; exit 1; }
     rustc --test --edition=2021 -Dwarnings "$dest/$1/tests.rs" -o "$dest/$1/run"
 }
 compile_suite source
@@ -179,3 +186,25 @@ test('independent', function () { expect(true)->toBeTrue(); });
 PHP
 compile_suite disk
 test "$(grep -c 'FAKE_DISK.lock()' "$dest/disk/tests.rs")" -eq 1
+cat > "$dest/forward.php" <<'PHP'
+<?php
+function visitNumber(int $n,Closure $verify): void {
+    $verify($n);
+}
+test('through dataset',function(Closure $verify){
+    $this->recordAssertForward(4,$verify);
+})->with(['first'=>[fn(int $n)=>expect($n)->toBe(4)]]);
+test('through function',function(){
+    visitNumber(4,fn(int $n)=>expect($n)->toBe(4));
+});
+test('converted message',function(){
+    $code = 1234;
+    expect(fn()=>throw new RuntimeException('code 1234'))->toThrow(RuntimeException::class,(string)$code);
+});
+PHP
+compile_suite forward
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/forward/run"
+sed -e 's/toBe(4)/toBe(5)/g' -e 's/code = 1234/code = 1235/' "$dest/forward.php" > "$dest/wrong.php"
+compile_suite wrong
+if UNIT_BOOTSTRAP="$dest/boot.php" "$dest/wrong/run" > "$dest/wrong.log" 2>&1; then exit 1; fi
+grep -q '3 failed' "$dest/wrong.log"

@@ -156,7 +156,7 @@ trait UnitControl
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
-    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|null $dynamic = null): void
+    private function loopBody(array $body, array $outer, array $targets, int $start, $owner, ?string $counter = null, T\While_|T\For_|T\Do_|null $dynamic = null): void
     {
         $saved = $this->variables;
         $slots = [];
@@ -166,7 +166,7 @@ trait UnitControl
             $slots[$name] = $slot;
             if (!isset($targets[$name])) $this->variables[$name] = $slot;
         }
-        if ($dynamic) {
+        if ($dynamic && !$dynamic instanceof T\Do_) {
             $condition = $this->value($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
             $this->lines[] = 'if !('.$condition.').truthy() { break; }';
         }
@@ -197,6 +197,10 @@ trait UnitControl
                 $this->appendedSlots = $outerAppends;
             }
         }
+        if ($dynamic instanceof T\Do_) {
+            $tail = $this->value($dynamic->cond);
+            $this->lines[] = "let _again_$start = ($tail).truthy();";
+        }
         if ($dynamic instanceof T\For_) $this->statement(new T\Expression($dynamic->loop[0]),$owner);
         if ($counter !== null && ($this->variables[$counter] ?? null) !== $saved[$counter]) {
             throw new DomainException('modified loop counter');
@@ -209,6 +213,7 @@ trait UnitControl
             if ($value !== $slot) $this->lines[] = "$slot = $value.clone();";
         }
         if (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
+        if ($dynamic instanceof T\Do_) $this->lines[] = "if !_again_$start { break; }";
         $this->variables = $slots + array_diff_key($saved,$targets);
     }
 
@@ -576,6 +581,11 @@ trait UnitControl
 
     private function functionResult($owner, $expr): string
     {
+        if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='never') {
+            if ($expr) $this->value($expr);
+            $this->lines[] = 'return Err("never-returning function returned".into());';
+            return 'Null';
+        }
         if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='void') {
             must(!$expr,$owner,'void function with value');
             return 'Null';

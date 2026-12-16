@@ -684,7 +684,13 @@ trait UnitHelpers
                 $aliases[$i] = $this->references[$local->name];
             }
             // Evaluate in call order before binding to the declaration's parameter order.
-            $value = $this->value($arg->value);
+            $input = $arg->value;
+            if ($input instanceof E\ArrowFunction && !$input->returnType && isset($fn->params[$i]) &&
+                $this->discardedCallback($fn,$fn->params[$i]->var->name)) {
+                $input = clone $input;
+                $input->setAttribute('discardExpectation',true);
+            }
+            $value = $this->value($input);
             $id = '_actual_'.count($this->lines);
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;

@@ -63,6 +63,7 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
                     if ($node instanceof T\Enum_) {
                         if (isset($this->enumSources[$name])) throw new DomainException("Duplicate enum $name");
                         $this->enumSources[$name] = [$hash,$node];
@@ -103,7 +104,7 @@ trait UnitSources
 
     // Only ignore an expectation's return when all references to the
     // callback parameter are direct, discarded invocations.
-    private function discardedCallback(T\ClassMethod $method, string $param): bool
+    private function discardedCallback(T\ClassMethod|T\Function_ $method, string $param, ?T\Trait_ $scope = null, int $depth = 0): bool
     {
         $finder = new PhpParser\NodeFinder;
         $refs = $finder->find($method->stmts,static fn($node) =>
@@ -111,7 +112,51 @@ trait UnitSources
         $calls = $finder->find($method->stmts,static fn($node) =>
             $node instanceof T\Expression && $node->expr instanceof E\FuncCall &&
             $node->expr->name instanceof E\Variable && $node->expr->name->name===$param);
-        return $calls && count($refs)===count($calls);
+        if (!$refs || $depth>6) return false;
+        foreach ($calls as $stmt) {
+            $index = array_search($stmt->expr->name,$refs,true);
+            if ($index!==false) unset($refs[$index]);
+        }
+        if ($scope && $refs) {
+            foreach ($finder->findInstanceOf($method->stmts,E\MethodCall::class) as $call) {
+                if (!$call->var instanceof E\Variable || $call->var->name!=='this' ||
+                    !$call->name instanceof Identifier || !($callee=$scope->getMethod((string)$call->name)) ||
+                    !$callee->isPrivate() || !$callee->stmts) continue;
+                foreach ($call->args as $i=>$arg) {
+                    if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !isset($callee->params[$i])) continue;
+                    $index = array_search($arg->value,$refs,true);
+                    if ($index!==false && $this->discardedCallback($callee,$callee->params[$i]->var->name,$scope,$depth+1))
+                        unset($refs[$index]);
+                }
+            }
+        }
+        return !$refs;
+    }
+
+    // A closure supplied by a dataset can be an assertion callback.
+    // Only discard the expectation object when both the test and the
+    // indexed trait prove that nobody consumes the callback's result.
+    private function discardedTraitInput(E\Closure $body,string $name,?E\Variable $assignment = null): bool
+    {
+        $finder = new PhpParser\NodeFinder;
+        $refs = $finder->find($body->stmts,static fn($node) =>
+            $node instanceof E\Variable && $node!==$assignment && $node->name===$name);
+        if (!$refs) return false;
+        foreach ($body->stmts as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\MethodCall) continue;
+            $call = $stmt->expr;
+            if (!$call->var instanceof E\Variable || $call->var->name!=='this' ||
+                !$call->name instanceof Identifier) continue;
+            $choices = $this->traitChecks[(string)$call->name] ?? [];
+            if (count($choices)!==1) continue;
+            $method = reset($choices)[1]->getMethod((string)$call->name);
+            foreach ($call->args as $i=>$arg) {
+                if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !isset($method->params[$i])) continue;
+                $index = array_search($arg->value,$refs,true);
+                if ($index!==false && $this->discardedCallback($method,$method->params[$i]->var->name,reset($choices)[1])) unset($refs[$index]);
+            }
+        }
+        return !$refs;
     }
 
     private function traitAssertion(E\MethodCall $call): bool
@@ -150,7 +195,7 @@ trait UnitSources
             $args = $call->args;
             foreach ($args as $i=>$arg) {
                 if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !$arg->value instanceof E\ArrowFunction ||
-                    !isset($fn->params[$i]) || !$this->discardedCallback($fn,$fn->params[$i]->var->name)) continue;
+                    !isset($fn->params[$i]) || !$this->discardedCallback($fn,$fn->params[$i]->var->name,$node)) continue;
                 $args[$i] = clone $arg;
                 $args[$i]->value = clone $arg->value;
                 $args[$i]->value->setAttribute('discardExpectation',true);

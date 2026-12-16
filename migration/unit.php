@@ -16,6 +16,7 @@ require_once __DIR__.'/unit/references.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
+require_once __DIR__.'/unit/catalogues.php';
 
 require_once __DIR__.'/unit/inactive.php';
 
@@ -23,7 +24,7 @@ require_once __DIR__.'/unit/architecture.php';
 
 final class UnitCompiler
 {
-    use PestCasePlanning, UnitDatasetExpressions, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
         'FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
         'T_CONSTANT_ENCAPSED_STRING','T_CURLY_OPEN','T_DEFAULT','T_DNUMBER','T_DOLLAR_OPEN_CURLY_BRACES',
@@ -67,7 +68,7 @@ final class UnitCompiler
         'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
-        'memory_get_usage','hrtime','mb_check_encoding','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
+        'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
@@ -97,6 +98,7 @@ final class UnitCompiler
     private bool $namespaced = false;
     private bool $context = false;
     private bool $strict = false;
+    private array $literalMethods = [];
 
     private function name(Name $class, bool $type = false): string
     {
@@ -154,7 +156,7 @@ final class UnitCompiler
             'Symfony\\Component\\Mime\\Email','Symfony\\Component\\Mailer\\SentMessage',
             'Minishlink\\WebPush\\VAPID','GuzzleHttp\\Psr7\\FnStream','Webklex\\PHPIMAP\\Support\\FolderCollection',
             'League\\Flysystem\\UnableToCheckExistence','League\\Flysystem\\UnableToListContents',
-            'Laravel\\Octane\\Events\\RequestReceived','Laravel\\Octane\\ApplicationGateway','Laravel\\Octane\\ApplicationFactory','Laravel\\Octane\\Events\\TaskReceived',
+            'Laravel\\Octane\\Events\\RequestReceived','Laravel\\Octane\\ApplicationGateway','Laravel\\Octane\\ApplicationFactory','Laravel\\Octane\\Events\\TaskReceived','Laravel\\Octane\\Events\\TickReceived',
             'GuzzleHttp\\Exception\\ConnectException',
             'PragmaRX\\Google2FA\\Google2FA','NunoMaduro\\Essentials\\Configurables\\SetDefaultPassword',
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
@@ -361,6 +363,12 @@ final class UnitCompiler
             if (in_array($method,['assertDownload','assertHasSubject','assertHasTo','assertHasCc','assertHasBcc',
                 'assertHasFrom','assertHasReplyTo','assertSeeInHtml','assertSeeInText','assertHasAttachment'],true)) {
                 $guard = $method==='assertDownload' ? 'httpResponse' : 'mailable';
+                $this->call($guard.'($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
+            if (in_array($method,['assertRegistered','assertNotRegistered','assertOnlyJsonValidationErrors','assertCookieMissing'],true)) {
+                $guard = in_array($method,['assertRegistered','assertNotRegistered'],true) ? 'mcpList' : 'httpResponse';
                 $this->call($guard.'($args[0])->'.$method,$check,[$response.'.clone()']);
                 $this->recordCheck();
                 continue;
@@ -647,15 +655,33 @@ final class UnitCompiler
             return $this->call('new '.$this->name($x->class),$x);
         }
         if ($x instanceof E\Variable && $x->hasAttribute('rustReceiver')) return $x->getAttribute('rustReceiver');
+        if ($x instanceof E\Instanceof_ && $x->class instanceof E\Variable) {
+            return $this->invoke('(static fn($object, $class) => $object instanceof $class)(...$args)',
+                [$this->value($x->expr),$this->value($x->class)]);
+        }
         if ($x instanceof E\Instanceof_ && $x->class instanceof Name) {
             return $this->invoke('($args[0] instanceof '.$this->name($x->class,true).')',[$this->value($x->expr)]);
         }
         if (($result = $this->nullableChain($x)) !== null) return $result;
         if ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
-            if ($x instanceof E\PropertyFetch && $x->name instanceof E\Variable) {
+            if ($x instanceof E\PropertyFetch && ($x->name instanceof E\Variable || $x->name instanceof E\ClassConstFetch)) {
                 return $this->invoke('$args[0]->{$args[1]}',[$this->value($x->var),$this->value($x->name)]);
             }
             if ($x instanceof E\MethodCall && !$x->name instanceof Identifier) {
+                if ($x->name instanceof E\Variable && is_string($x->name->name)) {
+                    $variable = $x->name->name;
+                    $slot = $this->variables[$variable] ?? '';
+                    $method = $this->literalMethods[$slot] ?? null;
+                    if ($method && preg_match('/^[a-zA-Z][a-zA-Z0-9_]*$/D',$method) &&
+                        !preg_match('/^(assert|expect|mock|should|test|fail)/i',$method)) {
+                        return $this->call('$args[0]->'.$method,$x,[$this->value($x->var)]);
+                    }
+                    if ($x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
+                        in_array((string)$x->var->name,['withData','expects','jsonApi','withHeader'],true)) {
+                        return $this->call('$args[0]->{match (strtolower($args[1])) { "get","post","put","patch","delete" => $args[1], default => throw new \\Error("Unknown request method") }}',
+                            $x,[$this->value($x->var),$this->value($x->name)]);
+                    }
+                }
                 $context = ($x->var instanceof E\Variable && $x->var->name==='this') ||
                     (called($x->var,['test']) && !$x->var->args);
                 if ($context && ($x->name instanceof E\Variable || ($x->name instanceof E\BinaryOp\Concat &&
@@ -776,6 +802,10 @@ final class UnitCompiler
             $type = $reader->returnType ? ': '.$this->typeSignature($reader->returnType) : '';
             return $this->invoke('\\Closure::bind(fn()'.$type.' => $this->'.$reader->expr->name.
                 ',$args[0],'.$class.'::class)()',[$this->value($object)]);
+        }
+        if ($x instanceof E\FuncCall && ($x->name instanceof E\StaticCall || $x->name instanceof E\MethodCall ||
+            $x->name instanceof E\FuncCall || $x->name instanceof E\ArrowFunction || $x->name instanceof E\Closure)) {
+            return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
         if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
@@ -1631,11 +1661,23 @@ final class UnitCompiler
             }
             return;
         }
+        if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Eval_) {
+            $this->fixtureDeclaration($stmt->expr);
+            return;
+        }
+        if ($stmt instanceof T\Expression && $stmt->expr instanceof E\AssignOp\Coalesce &&
+            $stmt->expr->var instanceof E\ArrayDimFetch && $stmt->expr->var->var instanceof E\Variable &&
+            $this->simpleKey($stmt->expr->var->dim)) {
+            $target = $stmt->expr->var;
+            $value = new E\BinaryOp\Coalesce($target,$stmt->expr->expr);
+            $this->updateArray($target,$value);
+            return;
+        }
         if ($stmt instanceof T\Expression && $stmt->expr instanceof E\New_) {
             $this->value($stmt->expr);
             return;
         }
-        if ($stmt instanceof T\While_) {
+        if ($stmt instanceof T\While_ || $stmt instanceof T\Do_) {
             $outer = $this->variables;
             $this->forgetWrites($stmt);
             $start = count($this->lines);
@@ -1947,6 +1989,10 @@ final class UnitCompiler
         }
         $chain = [];
         while ($x instanceof E\MethodCall || $x instanceof E\PropertyFetch) {
+            if ($x instanceof E\PropertyFetch && $x->name instanceof S\Int_) {
+                $x = clone $x;
+                $x->name = new Identifier((string)$x->name->value);
+            }
             must($x->name instanceof Identifier,$x,'dynamic expectation');
             array_unshift($chain,$x);
             $x = $x->var;
@@ -2395,7 +2441,7 @@ final class UnitCompiler
             $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
             ($args[1] instanceof E\MethodCall &&
                 ($args[1]->var instanceof E\ClassConstFetch || $args[1]->var instanceof E\StaticCall)) ||
-            $args[1] instanceof S\InterpolatedString || called($args[1],['__','trans','sprintf']))) {
+            $args[1] instanceof E\Cast\String_ || $args[1] instanceof S\InterpolatedString || called($args[1],['__','trans','sprintf']))) {
             $message = 'Some('.$this->invoke('requireMessage($args[0])',[$this->value($args[1])]).')';
         } else $message = isset($args[1]) ? 'Some(text('.quoteRs(lit($args[1])).'))' : 'None';
         return [$class,$message,count($args)];
@@ -2412,6 +2458,8 @@ final class UnitCompiler
     // helper code during discovery or defer side effects until after setup.
     private function datasetBuilder(E $value): bool
     {
+        if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
+            $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
         if ($value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
         if ($value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
             $value instanceof E\Cast\Int_ || $value instanceof E\Cast\String_) return $this->datasetBuilder($value->expr);
@@ -2587,10 +2635,22 @@ final class UnitCompiler
         $label = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
+        $this->fixtureLiterals = $this->literalMethods = [];
+        if ($body instanceof E\Closure && $body->params) {
+            $last = $body->params[array_key_last($body->params)];
+            if ($last->variadic && count($params)>=count($body->params)-1) {
+                $variadic = array_splice($params,count($body->params)-1);
+                $params[] = new E\Array_(array_map(static fn($v)=>new PhpParser\Node\ArrayItem($v),$variadic));
+            }
+            while (count($params)<count($body->params) && ($default=$body->params[count($params)]->default)) {
+                must($this->constantValue($default),$default,'constant dataset default');
+                $params[] = $default;
+            }
+        }
         $tuple = $body instanceof E\Closure && count($body->params)>1 && count($params)===1 &&
             ($params[0] instanceof E\ArrowFunction || $params[0] instanceof E\Closure) &&
             !$params[0]->params && ($body->params[0]->type instanceof Identifier || $body->params[0]->type instanceof Name) && !in_array((string)$body->params[0]->type,['Closure','callable'],true);
-        must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
+        must($body instanceof E\Closure && ($tuple || count($body->params) === count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
         $this->usesHelperCells = false;
@@ -2639,8 +2699,19 @@ final class UnitCompiler
                 $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
                 continue;
             }
-            $value = $params[$j] ?? $param->default;
-            must($value && (isset($params[$j]) || $this->constantValue($value)),$param,'missing dataset argument');
+            $value = $params[$j];
+            if ($param->variadic) {
+                must(!$param->byRef && !$param->attrGroups && $value instanceof E\Array_,$param,'variadic dataset');
+                $entries = [];
+                foreach ($value->items as $index=>$item) {
+                    $element = $this->checkedType($type,$this->value($item->value));
+                    $entries[] = "(Int($index), $element)";
+                }
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = Array(vec!['.implode(',',$entries).']);';
+                continue;
+            }
+            if ($value instanceof S\String_) $this->fixtureLiterals['_dataset_'.$j] = $this->literalMethods['_dataset_'.$j] = $value->value;
             if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
                     ($type instanceof Name || $type instanceof PhpParser\Node\NullableType || ($type instanceof Identifier &&
@@ -2652,7 +2723,7 @@ final class UnitCompiler
                 if (($type instanceof Name && $this->name($type,true)==='\\Closure') ||
                     ($type instanceof Identifier && ((string)$type==='callable' ||
                         ((string)$type==='mixed' && count($params)>1)))) {
-                    $bound = $this->callback($value);
+                    $bound = $this->callback($value,ignoreExpectationResult:$this->discardedTraitInput($body,$param->var->name));
                 } else {
                     must(!$value->params,$value,'expected Closure dataset parameter');
                     $bound = $value instanceof E\ArrowFunction ? $this->functionResult($value,$value->expr)
