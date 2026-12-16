@@ -57,6 +57,12 @@ test('shares',function(int $units,bool $expected) {
 test('enum',function(Kind $kind) {
     expect(['office','remote'])->toContain($kind->value);
 })->with(Kind::cases());
+test('indexed backed enum',function(Kind $kind) {
+    expect(['office','remote'])->toContain($kind->value);
+})->with(fn()=>collect(Kind::cases())->mapWithKeys(fn(Kind $kind):array=>[$kind->value=>[$kind]])->all());
+test('indexed range',function(array $map) {
+    expect($map)->toBe(['x1'=>1,'x2'=>2]);
+})->with(['sample'=>[collect(range(1,2))->mapWithKeys(fn(int $n):array=>["x{$n}"=>$n])->all()]]);
 test('fake',function() {
     $counter = new Counter();
     $counter->assertEmptyCounter();
@@ -105,7 +111,7 @@ compile_suite() {
 compile_suite source
 php -r '
 $r=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
-if (count($r["cases"])!==11 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
+if (count($r["cases"])!==14 || !str_contains($r["cases"][2]["name"],"Kind Enum (Remote, ".chr(39)."remote".chr(39).")")) exit(1);
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php
@@ -122,7 +128,7 @@ export UNIT_BOOTSTRAP="$dest/sources/context.php"
 if "$dest/negative/run" > "$dest/error" 2>&1; then exit 1; fi
 grep -q '1 failed' "$dest/error"
 echo '// changed' >> "$dest/sources/context.php"
-if "$dest/source/run" --exact case_2 > "$dest/stale" 2>&1; then exit 1; fi
+if "$dest/source/run" --exact case_4 > "$dest/stale" 2>&1; then exit 1; fi
 grep -q '1 failed' "$dest/stale"
 
 cat > "$dest/functions.php" <<'PHP'

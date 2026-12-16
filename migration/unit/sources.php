@@ -254,6 +254,7 @@ trait UnitSources
                 $label .= ", '".$case->expr->value."'";
             } elseif ($case->expr instanceof S\Int_) $label .= ', '.$case->expr->value;
             else must(!$case->expr,$expr,'computed enum value');
+            $value->setAttribute('backingScalar',$case->expr);
             $value->setAttribute('enumLabel',str_replace('...','…',$label.')'));
             $items[] = new PhpParser\Node\ArrayItem($value);
         }

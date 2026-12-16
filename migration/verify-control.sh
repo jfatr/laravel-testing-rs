@@ -370,6 +370,13 @@ test('create nested temporary files',function(){
     expect(rmdir($path))->toBeTrue();
 });
 test('break after writing loop state', function () {
+    $seen = [];
+    foreach ([1,2,3] as $entry) {
+        if ($entry === 1) continue;
+        $seen[] = $entry;
+        break;
+    }
+    expect($seen)->toBe([2]);
     $found = null;
     $sum = 0;
     foreach ([1,2,3,4] as $n) {

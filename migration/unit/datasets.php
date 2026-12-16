@@ -18,7 +18,9 @@ trait UnitDatasetExpressions
             $value = $values[$i] ?? $param->default;
             must($value instanceof E,$param,'missing projection value');
             must($this->literalParameter($param->type,$value) ||
-                ($value instanceof E\ClassConstFetch && $param->type instanceof Identifier &&
+                ($value->hasAttribute('enumLabel') && $param->type instanceof Name &&
+                    $this->name($param->type,true)===$this->name($value->class,true)) ||
+                ($value instanceof E\ClassConstFetch && !$value->hasAttribute('enumLabel') && $param->type instanceof Identifier &&
                     (string)$param->type==='int'),$param,'dataset projection type');
             $bindings[$param->var->name] = $value;
         }
@@ -33,6 +35,9 @@ trait UnitDatasetExpressions
                 return null;
             }
             public function leaveNode(PhpParser\Node $node) {
+                if ($node instanceof E\PropertyFetch && $node->var->hasAttribute('enumLabel') &&
+                    $node->name instanceof Identifier && (string)$node->name==='value' &&
+                    $node->var->getAttribute('backingScalar')) return clone $node->var->getAttribute('backingScalar');
                 if (!$node instanceof S\InterpolatedString) return null;
                 $text = '';
                 foreach ($node->parts as $part) {
@@ -119,7 +124,15 @@ trait UnitDatasetExpressions
             argsOf($expr,0);
             [$source] = argsOf($expr->var->var,1);
             [$fn] = argsOf($expr->var,1);
-            must($source instanceof E\Array_ && $this->constantValue($source),$source,'literal collection');
+            if (called($source,['range'])) {
+                [$first,$last] = argsOf($source,2);
+                must($first instanceof S\Int_ && $last instanceof S\Int_ &&
+                    abs($last->value-$first->value)<1024,$source,'bounded collection range');
+                $source = new E\Array_(array_map(static fn($n)=>new ArrayItem(new S\Int_($n)),range($first->value,$last->value)));
+            }
+            $rows = $this->enumRows($source);
+            must($rows instanceof E\Array_ && ($source!==$rows || $this->constantValue($rows)),$source,'literal collection');
+            $source = $rows;
             $items = $seen = [];
             foreach ($source->items as $index=>$item) {
                 $values = [$item->value];

@@ -2742,7 +2742,9 @@ final class UnitCompiler
         }
         if ($value instanceof E\Array_) {
             foreach ($value->items as $item) {
-                if (!$item || $item->byRef || ($item->key && !$this->constantValue($item->key)) ||
+                if (!$item || $item->byRef || ($item->key && !$this->constantValue($item->key) &&
+                    !($item->key instanceof E\StaticCall && $item->key->name instanceof Identifier &&
+                        (string)$item->key->name==='repeat' && $this->datasetBuilder($item->key))) ||
                     !$this->datasetBuilder($item->value)) return false;
             }
             return true;

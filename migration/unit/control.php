@@ -284,12 +284,18 @@ trait UnitControl
         // must commit writes to the outer state before exiting the loop.
         $last = end($body);
         $terminal = !$hasStep && $last instanceof T\Break_ && !$last->num;
-        if ($terminal) {
-            array_pop($body);
-            must(!(new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\Continue_::class),$last,'continue before terminal break');
-        }
         $tail = [];
         $flag = null;
+        if ($terminal) {
+            array_pop($body);
+            if ((new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\Continue_::class)) {
+                // A continue must skip the terminal break along with the rest of the tail.
+                $terminal = false;
+                $flag = '@stop_'.count($this->lines);
+                $tail[] = new T\Expression(new E\Assign(new E\Variable($flag),
+                    new E\ConstFetch(new PhpParser\Node\Name('true'))));
+            }
+        }
         foreach (array_reverse($this->nestedGuards($body)) as $inner) {
             if ($inner instanceof T\If_ && !$inner->elseifs && !$inner->else && $inner->stmts) {
                 $prefix = $inner->stmts;
