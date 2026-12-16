@@ -146,6 +146,15 @@ trait UnitControl
 
     private function branch(T\If_ $stmt, $owner): void
     {
+        if ($owner && $stmt->elseifs && !$stmt->else) {
+            $last = $stmt->elseifs[array_key_last($stmt->elseifs)];
+            if ($last->stmts && $last->stmts[array_key_last($last->stmts)] instanceof T\Return_) {
+                $stmt = clone $stmt;
+                array_pop($stmt->elseifs);
+                $guard = new T\If_($last->cond,['stmts'=>$last->stmts],$last->getAttributes());
+                $stmt->else = new T\Else_([$guard]);
+            }
+        }
         $saved = $this->variables;
         $start = count($this->lines);
         $ends = [];
@@ -451,7 +460,10 @@ trait UnitControl
         }
         // A computed bound must be read after each step, including after continue.
         if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            (count($loop->init)!==1 || (new PhpParser\NodeFinder)->findFirstInstanceOf($loop->stmts,T\Break_::class) ||
+            (count($loop->init)!==1 || ($cond instanceof E\BinaryOp && $cond->right instanceof E\Variable &&
+                (new PhpParser\NodeFinder)->findFirst($loop->stmts,static fn($node)=>
+                    $node instanceof E\Assign && $node->var instanceof E\Variable && $node->var->name===$init->var->name)) ||
+                (new PhpParser\NodeFinder)->findFirstInstanceOf($loop->stmts,T\Break_::class) ||
                 $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
                 !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
                 !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||

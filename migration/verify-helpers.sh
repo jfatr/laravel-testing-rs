@@ -14,6 +14,18 @@ function calculate(array $input, int $default = 10): int
     $number = $input['number'] ?? $default;
     return Calculator::twice($number);
 }
+function leafTypes(mixed $value): mixed {
+    if (!is_array($value)) { return get_debug_type($value); }
+    return array_map(leafTypes(...),$value);
+}
+function findFirstPositiveItem(array $values): int {
+    $count = 0;
+    foreach ($values as $item) {
+        if ($item === 0) { $count++; }
+        elseif ($item > 0) { return $item; }
+    }
+    return -$count;
+}
 function recursiveHelper() { return recursiveHelper(); }
 PHP
 cat > "$dest/case.php" <<'PHP'
@@ -37,6 +49,8 @@ test('catch and rethrow boundaries', function () {
     })->toThrow(DomainException::class);
 });
 test('uses defaults', function () {
+    expect(findFirstPositiveItem([0,5,7]))->toBe(5);
+    expect(leafTypes(['a'=>[5,'x']]))->toBe(['a'=>['int','string']]);
     expect(SHARED_BYTES)->toBe("A\nB");
     expect(SHARED_INPUT['value'])->toBe(42);
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);

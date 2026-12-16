@@ -713,9 +713,60 @@ trait UnitHelpers
         return array_values($body);
     }
 
+    // Direct recursion needs a Rust function boundary rather than infinite
+    // expansion at discovery. Keep the same argument and result checks.
+    private array $recursiveHelpers = [];
+
+    private function recursiveCall(E\FuncCall $call,string $name,T\Function_ $fn): string
+    {
+        $inputs = [];
+        foreach ($fn->params as $i=>$param) {
+            must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'recursive parameter');
+            $arg = $call->args[$i] ?? null;
+            must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->byRef && !$arg->unpack ||
+                !$arg && $param->default && $this->literalValue($param->default),$call,'recursive argument');
+            $input = $this->value($arg ? $arg->value : $param->default);
+            $local = '_input_'.count($this->lines);
+            $this->lines[] = "let $local = $input;";
+            $inputs[] = $local;
+        }
+        must(count($call->args)<=count($fn->params),$call,'recursive arity');
+        $nested = isset($this->recursiveHelpers[$name]);
+        if (!$nested) {
+            $id = count($this->lines);
+            $function = $this->recursiveHelpers[$name] = '_recursive_'.$id;
+            $params = $args = [];
+            foreach ($fn->params as $i=>$param) {
+                $params[] = "_in_$i: Value";
+                $args[] = new PhpParser\Node\Arg(new E\Variable('input',['rustReceiver'=>"_in_$i"]));
+            }
+            $this->lines[] = "fn $function(app: &mut Application, _checks: std::rc::Rc<std::cell::Cell<usize>>, _depth: usize, ".implode(', ',$params).') -> Result<Value> {';
+            $this->lines[] = 'if _depth >= 32 { return Err("helper recursion limit exceeded".into()); }';
+            $calls = $this->calls;
+            try {
+                $body = new E\FuncCall($call->name,$args,['recursiveBody'=>true]);
+                $result = $this->helper($body,$name);
+                must($this->calls>$calls,$call,'recursive helper requires an application');
+                $this->lines[] = "Ok($result) }";
+            } finally {
+                unset($this->recursiveHelpers[$name]);
+            }
+        } else $function = $this->recursiveHelpers[$name];
+        $depth = $nested ? '_depth + 1' : '0';
+        $out = '_result_'.count($this->lines);
+        $this->lines[] = "let $out = $function(app.helper_context(), _checks.clone(), $depth, ".implode(', ',$inputs).')?;';
+        return $out;
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         [$fn,$imports,$strict] = $this->helpers[$name];
+        if (!$call->getAttribute('recursiveBody') && $fn instanceof T\Function_ && $fn->params &&
+            !$fn->attrGroups && !$fn->byRef && count($this->expanding)<8 &&
+            (isset($this->recursiveHelpers[$name]) || (new PhpParser\NodeFinder)->findFirst($fn->stmts,
+                static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
+                    $node->name->isUnqualified() && (string)$node->name===$name)))
+            return $this->recursiveCall($call,$name,$fn);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');

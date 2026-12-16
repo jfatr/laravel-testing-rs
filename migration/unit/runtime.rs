@@ -416,6 +416,11 @@ pub(crate) struct Application {
 }
 
 impl Application {
+    #[allow(dead_code)]
+    fn helper_context(&mut self) -> &mut Self {
+        self
+    }
+
     fn isolated() -> Result<Self> {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
             return Err("application temporary files require a fresh PHP CLI process".into());
