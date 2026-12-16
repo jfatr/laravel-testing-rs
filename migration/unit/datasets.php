@@ -54,6 +54,34 @@ trait UnitDatasetExpressions
         return $result;
     }
 
+    // Same-scope dataset helpers can share a closure among named rows.
+    // Substitute its syntax only. A capture or reassignment needs review.
+    private function closureRows(E $expr): ?E\Array_
+    {
+        if (!$expr instanceof E\FuncCall || !$expr->name instanceof Name ||
+            !$expr->name->isUnqualified() || $expr->args) return null;
+        $entry = $this->helpers[(string)$expr->name] ?? null;
+        if (!$entry || $entry[1]!==null) return null;
+        $fn = $entry[0];
+        if ($fn->params || $fn->attrGroups || $fn->byRef || count($fn->stmts)!==2 ||
+            !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='array') return null;
+        [$first,$last] = $fn->stmts;
+        if (!$first instanceof T\Expression || !($assign=$first->expr) instanceof E\Assign ||
+            !$assign->var instanceof E\Variable || !is_string($assign->var->name) ||
+            !$assign->expr instanceof E\Closure || $assign->expr->uses ||
+            !$last instanceof T\Return_ || !$last->expr instanceof E\Array_) return null;
+        $visitor = new class($assign) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private E\Assign $assign) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof E\Closure) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                if ($node instanceof E\Variable && $node->name===$this->assign->var->name) return clone $this->assign->expr;
+                return null;
+            }
+        };
+        $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor(),$visitor);
+        return $tree->traverse([$last->expr])[0];
+    }
+
     private function expandDataset(E $expr): E
     {
         if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef &&
@@ -80,6 +108,7 @@ trait UnitDatasetExpressions
             }
             return new E\Array_($rows);
         }
+        if ($closures = $this->closureRows($expr)) return $closures;
         if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
         if (called($expr,['array_map']) && count($expr->args)===3) {
             [$projection,$keys,$input] = argsOf($expr,3);

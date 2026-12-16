@@ -2737,6 +2737,7 @@ final class UnitCompiler
     // helper code during discovery or defer side effects until after setup.
     private function datasetBuilder(E $value): bool
     {
+        if ($value instanceof E\Closure && !$value->uses && !$value->byRef && !$value->attrGroups) return true;
         if (called($value,['now']) && !$value->args) return true;
         if ($value instanceof E\New_ && $value->class instanceof Name &&
             (str_starts_with($this->name($value->class),'\\App\\') && !$value->args ||

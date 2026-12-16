@@ -134,3 +134,23 @@ status=0
 php migration/unit.php "$dest/Mismatch.php" "$dest/mismatch" || status=$?
 test "$status" = 2
 test ! -f "$dest/mismatch/tests.rs"
+cat > "$dest/Labels.php" <<'PHP'
+<?php
+const SAMPLE_PATH = '/v1/sample';
+test('escaped',function(string $input) { expect($input)->not->toBeEmpty(); })->with([SAMPLE_PATH,"line\nnext"]);
+test('floating',function(float $n) { expect($n)->toBeLessThan(1); })->with([[0.0],[-50.0]]);
+function rowCallbacks(): array {
+    $make = function(int $n): int { return $n+1; };
+    return ['row'=>[['make'=>$make]]];
+}
+test('nested callback',function(array $entry) { expect($entry['make'](2))->toBe(3); })->with(rowCallbacks());
+PHP
+php migration/unit.php "$dest/Labels.php" "$dest/labels" || { cat "$dest/labels/report.json"; exit 1; }
+php -r '
+$cases=json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR)["cases"];
+if (count($cases)!==5) exit(1);
+foreach (["/v1/sample","line\\nnext","(0.0)","(-50.0)"] as $i=>$fragment)
+    if (!str_contains($cases[$i]["name"],$fragment)) exit(1);
+' "$dest/labels/report.json"
+rustc --edition 2021 --test -Dwarnings "$dest/labels/tests.rs" -o "$dest/labels/run"
+UNIT_BOOTSTRAP="$dest/boot.php" "$dest/labels/run"

@@ -47,12 +47,17 @@ trait PestCasePlanning
             if ($v->hasAttribute('enumLabel')) {
                 $parts[] = $v->getAttribute('enumLabel');
             } elseif ($v instanceof S\String_) {
-                must(preg_match('//u',$v->value) && !preg_match('/[\x00-\x1f\x7f]/',$v->value),$v,'complex dataset label');
-                $label = "'".$v->value."'";
+                must(preg_match('//u',$v->value) && !preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/',$v->value),$v,'complex dataset label');
+                $label = "'".strtr($v->value,["\n"=>'\n',"\r"=>'\r'])."'";
                 if (mb_strlen($label)>40) $label = mb_substr($label,0,30).'…'.mb_substr($label,-7);
                 $parts[] = str_replace('...','…',$label);
             } elseif ($v instanceof S\Int_) $parts[] = (string)$v->value;
             elseif ($v instanceof E\UnaryMinus && $v->expr instanceof S\Int_) $parts[] = (string)(-$v->expr->value);
+            elseif ($v instanceof S\Float_ || ($v instanceof E\UnaryMinus && $v->expr instanceof S\Float_)) {
+                $n = $v instanceof S\Float_ ? $v->value : -$v->expr->value;
+                must(is_finite($n) && ini_get('serialize_precision')==='-1',$v,'complex float label');
+                $parts[] = strtoupper(json_encode($n,JSON_PRESERVE_ZERO_FRACTION|JSON_THROW_ON_ERROR));
+            }
             elseif ($v instanceof E\ConstFetch) $parts[] = strtolower((string)$v->name);
             elseif ($v instanceof E\Array_) $parts[] = '['.$this->rowLabel(array_map(fn($i)=>$i->value,$v->items)).']';
             else throw new DomainException('complex dataset label');
@@ -265,6 +270,11 @@ trait PestCasePlanning
                 }
             } else $values[] = $item->value;
             foreach ($values as $index=>$value) {
+                if (!$item->key && $this instanceof UnitCompiler && $value instanceof E\ConstFetch &&
+                    $value->name->isUnqualified() && isset($this->constants[(string)$value->name])) {
+                    $constant = $this->constants[(string)$value->name];
+                    if ($this->literalValue($constant)) $values[$index] = $constant;
+                }
                 if (!$item->key && $this instanceof UnitCompiler && $this->repeatedString($value)) {
                     [$text,$times] = argsOf($value,2);
                     if ($times->value <= 65536 && strlen($text->value)*$times->value <= 65536) {
