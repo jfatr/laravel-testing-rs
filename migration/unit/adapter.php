@@ -1382,9 +1382,9 @@ final class FixtureEnvironment
         return setlocale(LC_NUMERIC,...$names);
     }
 
-    public static function trap(\Closure $handler): void
+    public static function trap(\Closure $handler,int $levels=E_DEPRECATED): void
     {
-        set_error_handler($handler,E_DEPRECATED);
+        set_error_handler($handler,$levels);
         ++self::$handlers;
     }
 
@@ -1641,10 +1641,17 @@ function applicationPredicate(object $service, string $method): \Closure
     return $ref->getClosure($service);
 }
 
-function applicationGuard(object $service, string $method): \Closure
+function makeFormRequest(string $class,string $uri,string $method): \Illuminate\Foundation\Http\FormRequest
+{
+    if (!is_subclass_of($class,\Illuminate\Foundation\Http\FormRequest::class))
+        throw new \LogicException('Expected an application form request');
+    return $class::create($uri,$method);
+}
+
+function applicationGuard(object $service, string $method,string $returnType='void'): \Closure
 {
     $ref = new \ReflectionMethod($service,$method);
-    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!=='void' ||
+    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!==$returnType ||
         !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
         throw new \Error('Expected an application precondition');
     return $ref->getClosure($service);

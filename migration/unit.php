@@ -45,7 +45,7 @@ final class UnitCompiler
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
-    private const ARRAY_CALLBACKS = ['file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
+    private const ARRAY_CALLBACKS = ['basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
@@ -71,7 +71,7 @@ final class UnitCompiler
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
         'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
-        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','key','data_get','__',
+        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','key','blank','gzencode','is_executable','stream_get_meta_data','logger','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
@@ -186,7 +186,8 @@ final class UnitCompiler
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
             'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
             'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry','Laravel\\Telescope\\Watchers\\RequestWatcher',
-            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','Lcobucci\\JWT\\JwtFacade',
+            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','Lcobucci\\JWT\\JwtFacade','Lcobucci\\JWT\\Signer\\Hmac\\Sha256','Lcobucci\\JWT\\Token\\Parser','Lcobucci\\JWT\\Encoding\\JoseEncoder',
+            'Workflow\\WorkflowOptions','Symfony\\Component\\Mailer\\Envelope','Laravel\\Vapor\\VaporJobTimedOutException',
             'Symfony\\Component\\Mailer\\Exception\\UnexpectedResponseException','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
@@ -395,7 +396,7 @@ final class UnitCompiler
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
-            if (count($checks)===1 && preg_match('/^assert(?:[A-Z]\w*Within(?:Batch)?Limits?|Usable|(?:Installments)?WithinPeriod|NoForeignSchema|Open(?:ForReceipts?|OnOwnPeriods)?|MayAuthor|Eligible|IssuableFromPublicEntry|Present|Readable|InstallmentsAddUp|InstallmentHistoryKept|SlotsAvailable|[A-Z]\w*(?:May|Can|Fits)[A-Z]\w*)$/D',$method)) {
+            if (count($checks)===1 && preg_match('/^assert(?:ReceiptsHaveNoSettledCommissions|OpensThroughWizard|Authorized|Allowed|MinimumReceiptAmount|[A-Z]\w*Within(?:Batch)?Limits?|Usable|(?:Installments)?WithinPeriod|NoForeignSchema|Open(?:ForReceipts?|OnOwnPeriods)?|MayAuthor|Eligible|IssuableFromPublicEntry|Present|Readable|InstallmentsAddUp|InstallmentHistoryKept|SlotsAvailable|[A-Z]\w*(?:May|Can|Fits)[A-Z]\w*)$/D',$method)) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
             }
@@ -720,11 +721,19 @@ final class UnitCompiler
             $this->privateTemp = true;
             return $this->invoke('FixtureEnvironment::numericLocale(...$args)',array_map($this->value(...),$args));
         }
+        if (called($x,['print_r']) && count($x->args)===2 &&
+            ($x->args[1]->value ?? null) instanceof E\ConstFetch && (string)$x->args[1]->value->name==='true')
+            return $this->call('\print_r',$x);
         if (called($x,['set_error_handler'])) {
-            [$handler,$level] = argsOf($x,2);
-            must($handler instanceof E\Closure && $level instanceof E\ConstFetch && (string)$level->name==='E_DEPRECATED',
-                $x,'scoped deprecation handler');
-            return $this->invoke('FixtureEnvironment::trap($args[0])',[$this->value($handler)]);
+            $args=argsOf($x,count($x->args));
+            $handler=$args[0] ?? null;
+            must($handler instanceof E\Closure && count($args)<=2,$x,'scoped error handler');
+            $level=$args[1] ?? new E\ConstFetch(new Name('E_ALL'));
+            $mask=(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($level);
+            must(in_array($mask,['E_ALL','E_DEPRECATED','E_WARNING','E_NOTICE','E_WARNING | E_NOTICE'],true),
+                $x,'scoped error levels');
+            $this->privateTemp=true;
+            return $this->invoke('FixtureEnvironment::trap($args[0],'.$mask.')',[$this->value($handler)]);
         }
         if (called($x,['restore_error_handler'])) {
             argsOf($x,0);
@@ -862,6 +871,9 @@ final class UnitCompiler
             count($x->args)===1 && ($x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
             $x->args[0]->value->name instanceof Identifier && (string)$x->args[0]->value->name==='class')
             return $this->call('\Mockery::mock',$x);
+        if ($x instanceof E\ClassConstFetch && $x->class instanceof Name && (string)$x->class==='PDO' &&
+            $x->name instanceof Identifier && in_array((string)$x->name,['PARAM_INT','PARAM_STR','FETCH_ASSOC','FETCH_OBJ','ATTR_DRIVER_NAME'],true))
+            return $this->invoke('\PDO::'.$x->name,[]);
         if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
             $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
@@ -1042,7 +1054,7 @@ final class UnitCompiler
                     if ($index instanceof E\Cast\Int_) $index = $index->expr;
                     must($this->simpleKey($index) || $index instanceof E\Variable ||
                         ($index instanceof E\PropertyFetch && $index->var instanceof E\Variable &&
-                            $index->name instanceof Identifier && in_array((string)$index->name,['value','name'],true)) ||
+                            $index->name instanceof Identifier && in_array((string)$index->name,['value','name','alias','id'],true)) ||
                         ($index instanceof E\BinaryOp\Plus && $index->left instanceof E\Variable &&
                             $index->right instanceof S\Int_) ||
                         ($index instanceof E\ClassConstFetch && $index->class instanceof Name &&
@@ -1302,6 +1314,13 @@ final class UnitCompiler
                 $member!=='shouldSend' && !$x->isFirstClassCallable()) {
                 return $this->call('applicationPredicate($args[0],'.var_export($member,true).')',$x,[$this->value($x->var)]);
             }
+            if ($x instanceof E\MethodCall && $member==='__invoke' && $x->var instanceof E\MethodCall &&
+                $x->var->name instanceof Identifier && (string)$x->var->name==='setContainer' && !$x->args)
+                return $this->invoke('(static fn(\Illuminate\Database\Seeder $seeder)=>$seeder())($args[0])',[$this->value($x->var)]);
+            if ($x instanceof E\MethodCall && in_array($member,['expectedTotalFromAcceptedReport','expectationsHashFor'],true)) {
+                $type=$member==='expectationsHashFor'?'string':'?float';
+                return $this->call('applicationGuard($args[0],'.var_export($member,true).','.var_export($type,true).')',$x,[$this->value($x->var)]);
+            }
             if ($x instanceof E\MethodCall && $member==='assertedExpectations' && !$x->args)
                 return $this->invoke('(static fn(\Illuminate\Database\Eloquent\Model $model): \Illuminate\Database\Eloquent\Relations\Relation=>$model->assertedExpectations())($args[0])',[$this->value($x->var)]);
             if ($x instanceof E\MethodCall && isset($this->forwardOutputs[$member])) {
@@ -1386,6 +1405,13 @@ final class UnitCompiler
             $type = $reader->returnType ? ': '.$this->typeSignature($reader->returnType) : '';
             return $this->invoke('\\Closure::bind(fn()'.$type.' => $this->'.$reader->expr->name.
                 ',$args[0],'.$class.'::class)()',[$this->value($object)]);
+        }
+        if ($x instanceof E\FuncCall && $x->name instanceof E\StaticCall && $x->name->class instanceof Name &&
+            $this->name($x->name->class,true)==='\Closure' && $x->name->name instanceof Identifier &&
+            (string)$x->name->name==='bind' && ($reader=$x->name->args[0]->value ?? null) instanceof E\Closure &&
+            !$reader->uses && ($outputs=array_filter($reader->params,static fn($p)=>$p->byRef))) {
+            $reader->setAttribute('outputParameters',true);
+            return $this->outputCall($x,$outputs);
         }
         if ($x instanceof E\FuncCall && ($x->name instanceof E\StaticCall || $x->name instanceof E\MethodCall ||
             $x->name instanceof E\FuncCall || $x->name instanceof E\ArrowFunction || $x->name instanceof E\Closure)) {
@@ -1771,7 +1797,7 @@ final class UnitCompiler
                 // Preserve PHP numeric strings, array union and Stringable conversions.
                 return $this->invoke('($args[0] '.$symbol.' $args[1])',[$lhs,$rhs]);
             }
-            if (in_array($symbol,['*','/','%','**','>','>=','<','<=','==','!=','<=>','|','&','^'],true)) {
+            if (in_array($symbol,['*','/','%','**','>','>=','<','<=','==','!=','<=>','|','&','^','>>','<<'],true)) {
                 return $this->invoke('($args[0] '.$symbol.' $args[1])',[$lhs,$rhs]);
             }
             $operation = match ($x->getType()) {
@@ -1927,6 +1953,16 @@ final class UnitCompiler
                 $x->name instanceof Identifier && str_ends_with((string)$x->name,'_URL')) {
                 return $this->invoke('applicationUrl($args[0],'.var_export((string)$x->name,true).')',[$this->value($x->class)]);
             }
+            if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
+                (string)$x->name==='create' && count($x->args)===2) {
+                [$uri,$method]=argsOf($x,2);
+                return $this->invoke('makeFormRequest(...$args)',[$this->value($x->class),$this->value($uri),$this->value($method)]);
+            }
+            if ($x instanceof E\StaticCall && $x->class instanceof E\StaticCall && $x->class->class instanceof E &&
+                $x->name instanceof Identifier && (string)$x->name==='query' && !$x->args &&
+                $x->class->name instanceof Identifier && (string)$x->class->name==='model' && !$x->class->args)
+                return $this->invoke('(static fn(\LaravelJsonApi\Core\Schema\Schema $schema)=>modelClass($schema::model())::query())($args[0])',
+                    [$this->value($x->class->class)]);
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
                 return $this->invoke($this->name($x->class,true).'::class',[]);
@@ -3248,7 +3284,7 @@ final class UnitCompiler
                 must($keys instanceof E\Array_ && $keys->items,$call,'literal key list');
                 foreach ($keys->items as $item) {
                     must($item && !$item->byRef && !$item->unpack && !$item->key &&
-                        ($this->simpleKey($item->value) || $item->value instanceof E\Variable ||
+                        ($this->simpleKey($item->value) || $item->value instanceof S\String_ || $item->value instanceof E\Variable ||
                             $item->value instanceof E\PropertyFetch || $item->value instanceof E\ArrayDimFetch),$call,'simple keys');
                     $key = $this->key($item->value);
                     $predicate = $this->membership($actual,'toHaveKey',$key);
@@ -3273,7 +3309,9 @@ final class UnitCompiler
                 continue;
             }
             if ($method==='toMatchArray' && $negated) {
-                [$matches] = argsOf($call,1);
+                $parts=argsOf($call,count($call->args)===2?2:1);
+                $matches=$parts[0];
+                if (isset($parts[1])) must($parts[1] instanceof S\String_,$call,'subset message');
                 must($matches instanceof E\Array_ && $matches->items,$call,'literal subset required');
                 $expected = $this->value($matches);
                 $array = $this->invoke('(is_object($args[0]) && method_exists($args[0],"toArray") ? $args[0]->toArray() : (array)$args[0])',
@@ -3291,7 +3329,9 @@ final class UnitCompiler
                 continue;
             }
             if ($method === 'toMatchArray' && !$negated) {
-                [$matches] = argsOf($call,1);
+                $parts=argsOf($call,count($call->args)===2?2:1);
+                $matches=$parts[0];
+                if (isset($parts[1])) must($parts[1] instanceof S\String_,$call,'subset message');
                 if ($matches instanceof E\Variable || $matches instanceof E\FuncCall ||
                     $matches instanceof E\ArrayDimFetch || $matches instanceof E\MethodCall || $matches instanceof E\StaticCall || ($matches instanceof E\Array_ &&
                     array_filter($matches->items,static fn($item)=>$item?->unpack || $item?->key instanceof E\PropertyFetch))) {
@@ -3428,7 +3468,7 @@ final class UnitCompiler
             $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
         }
         if ($inline && isset($args[1]) && ($args[1] instanceof E\Variable || $args[1] instanceof E\ClassConstFetch ||
-            $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
+            $args[1] instanceof E\ArrayDimFetch || $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
             ($args[1] instanceof E\MethodCall &&
                 ($args[1]->var instanceof E\ClassConstFetch || $args[1]->var instanceof E\StaticCall)) ||
             $args[1] instanceof E\Cast\String_ || $args[1] instanceof S\InterpolatedString || called($args[1],['__','trans','sprintf']))) {
@@ -3448,6 +3488,16 @@ final class UnitCompiler
     // helper code during discovery or defer side effects until after setup.
     private function datasetBuilder(E $value): bool
     {
+        if (called($value,['collect','chr']) && count($value->args)===1 && $this->literalValue($value->args[0]->value)) return true;
+        if ($value instanceof E\New_ && $value->class instanceof Name &&
+            (in_array($this->name($value->class),['\\RuntimeException','\\Exception','\\DateTimeImmutable',
+                '\\Laravel\\Vapor\\VaporJobTimedOutException'],true) ||
+                (str_starts_with($this->name($value->class),'\\App\\') && str_ends_with((string)$value->class,'Data')))) {
+            foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
+            return true;
+        }
+        if ($value instanceof E\MethodCall && $value->name instanceof Identifier && (string)$value->name==='toToken' &&
+            !$value->args && $value->var instanceof E\New_) return $this->datasetBuilder($value->var);
         if ($value instanceof E\Closure && !$value->uses && !$value->byRef && !$value->attrGroups) return true;
         if (($value instanceof E\New_ || ($value instanceof E\StaticCall && !$value->args &&
             $value->name instanceof Identifier && (string)$value->name!=='__construct')) && $value->class instanceof Name) {

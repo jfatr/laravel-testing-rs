@@ -173,7 +173,11 @@ trait PestCasePlanning
         if (!$tables) return [[$case,null,[],$exception]];
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
-            $options = $this->datasetRows($table);
+            $signature=[];
+            if ($this instanceof UnitCompiler && count($tables)===1 &&
+                ($fn=$case->args[1]->value ?? null) instanceof E\Closure)
+                $signature=array_map(static fn($p)=>$p->var->name,$fn->params);
+            $options = $this->datasetRows($table,$signature);
             $next = [];
             foreach ($rows as [, $prefix,$params]) {
                 foreach ($options as [$label,$values]) {
@@ -253,7 +257,7 @@ trait PestCasePlanning
         return new E\Array_($rows);
     }
 
-    private function datasetRows($table): array
+    private function datasetRows($table,array $signature=[]): array
     {
         if ($table instanceof S\String_) {
             must(isset($this->datasets[$table->value]),$table,'external dataset');
@@ -275,11 +279,24 @@ trait PestCasePlanning
             $values = [];
             if ($item->value instanceof E\Array_) {
                 foreach ($item->value->items as $arg) {
-                    must($arg && !$arg->key && !$arg->unpack && !$arg->byRef,$item,'dataset argument modifier');
+                    must($arg && (!$arg->key || ($arg->key instanceof S\String_ &&
+                        ($signature[count($values)] ?? null)===$arg->key->value)) &&
+                        !$arg->unpack && !$arg->byRef,$item,'dataset argument modifier');
                     $values[] = $arg->value;
                 }
             } else $values[] = $item->value;
             foreach ($values as $index=>$value) {
+                if (!$item->key && $this instanceof UnitCompiler && $value instanceof E\Cast\String_ &&
+                    $value->expr instanceof E\PropertyFetch && $value->expr->var instanceof E\ClassConstFetch &&
+                    $value->expr->var->class instanceof Name && $value->expr->name instanceof Identifier &&
+                    (string)$value->expr->name==='value' && $value->expr->var->name instanceof Identifier) {
+                    $rowsForEnum=$this->enumRows(new E\StaticCall($value->expr->var->class,'cases'));
+                    if ($rowsForEnum instanceof E\Array_) foreach ($rowsForEnum->items as $case) {
+                        if ((string)$case->value->name===(string)$value->expr->var->name &&
+                            ($scalar=$case->value->getAttribute('backingScalar')))
+                            $values[$index]=new S\String_((string)$scalar->value);
+                    }
+                }
                 if (!$item->key && $this instanceof UnitCompiler && $value instanceof E\ConstFetch &&
                     $value->name->isUnqualified() && isset($this->constants[(string)$value->name])) {
                     $constant = $this->constants[(string)$value->name];

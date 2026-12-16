@@ -27,10 +27,13 @@ trait UnitObjects
         $finder=new PhpParser\NodeFinder;
         $body=$fn instanceof E\Closure ? $fn->stmts : [$fn->expr];
         must(!$finder->findFirst($body,static fn($node)=>$node instanceof E\Closure || $node instanceof E\ArrowFunction ||
-            $node instanceof E\New_ || ($node instanceof E\FuncCall && !(called($node,['collect']) && !$node->args)) || $node instanceof E\StaticPropertyFetch ||
+            ($node instanceof E\FuncCall && !((called($node,['collect']) && !$node->args) || called($node,['count','compact']))) || $node instanceof E\StaticPropertyFetch ||
             $node instanceof E\AssignRef || $node instanceof E\StaticCall && (!$node->class instanceof Name ||
                 !str_starts_with((string)$node->class,'\\') && $node->class->isSpecialClassName())),
             $fn,'bound application expression');
+        foreach ($finder->findInstanceOf($body,E\New_::class) as $new)
+            must($new->class instanceof Name && (str_starts_with($type=$this->name($new->class),'\\App\\') ||
+                in_array($type,['\\Illuminate\\Support\\Collection','\\Illuminate\\Database\\Eloquent\\Collection'],true)),$new,'bound object');
         foreach ($finder->findInstanceOf($body,E\StaticCall::class) as $call)
             must(str_starts_with($type=$this->name($call->class),'\\App\\') ||
                 (in_array($type,['\\Carbon\\Carbon','\\Illuminate\\Support\\Carbon'],true) &&
@@ -71,7 +74,7 @@ trait UnitObjects
         must($scope instanceof E\ClassConstFetch && $scope->class instanceof Name &&
             $scope->name instanceof Identifier && (string)$scope->name==='class' &&
             str_starts_with($class=$this->name($scope->class),'\\App\\'),$call,'application scope required');
-        if ($fn instanceof E\Closure && $fn->getAttribute('outputParameters')) return $this->boundService($fn,$object,$scope);
+        if ($fn instanceof E\Closure && ($fn->getAttribute('outputParameters') || (!$fn->static && $fn->params))) return $this->boundService($fn,$object,$scope);
         if ($fn instanceof E\ArrowFunction && $fn->static && $object instanceof E\ConstFetch &&
             (string)$object->name==='null' && $fn->expr instanceof E\StaticCall)
             return $this->boundService($fn,$object,$scope);
@@ -285,6 +288,13 @@ trait UnitObjects
         // Identical class bodies at distinct source sites have different PHP identities.
         $site = $this->objectSites[$new] ??= count($this->objectSites);
         $source = $new->class;
+        if ($source->extends && $this->name($source->extends,true)==='\PDO' && count($new->args)===1 &&
+            $new->args[0]->value instanceof S\String_ && $new->args[0]->value->value==='sqlite::memory:' &&
+            !$source->getMethod('__construct')) {
+            $source=clone $source;
+            $source->extends=clone $source->extends;
+            $source->extends->setAttribute('inMemoryParent',true);
+        }
         if ($promoted) {
             $source = clone $source;
             foreach ($source->stmts as $index=>$member) if ($member===$ctor) {
@@ -371,6 +381,7 @@ trait UnitObjects
             $node->getAttribute('boundOutput') || $node->getAttribute('localArrayOutput') || $node->getAttribute('promotedCell'),
             $node,'reference parameter in double');
         if ($node instanceof Name) {
+            if ($node->getAttribute('inMemoryParent')) return new Name\FullyQualified('PDO');
             if ($node->isSpecialClassName()) return clone $node;
             return new Name\FullyQualified(ltrim($this->name($node,$type),'\\'));
         }

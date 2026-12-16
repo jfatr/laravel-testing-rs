@@ -156,7 +156,7 @@ trait UnitSources
                         foreach ($node->getMethods() as $method) {
                             if (!$method->isStatic() && !$method->isPrivate() && $method->stmts &&
                                 (str_contains((string)$method->name,'Assert') || str_starts_with((string)$method->name,'assert')) &&
-                                (($method->returnType instanceof Identifier && (string)$method->returnType==='void') ||
+                                (($method->returnType instanceof Identifier && in_array((string)$method->returnType,['void','array'],true)) ||
                                 ($method->returnType instanceof Name && (string)$method->returnType==='TestResponse')))
                                 $this->traitChecks[(string)$method->name][$name] = [$hash,$node,$imports,$strict];
                         }
@@ -472,6 +472,10 @@ trait UnitSources
         foreach ($node->stmts as $case) {
             if (!$case instanceof T\EnumCase) continue;
             $value = new E\ClassConstFetch($expr->class,$case->name,$expr->getAttributes());
+            if ($case->expr instanceof E\UnaryMinus && $case->expr->expr instanceof S\Int_) {
+                $case=clone $case;
+                $case->expr=new S\Int_(-$case->expr->expr->value);
+            }
             $label = $class.' Enum ('.$case->name;
             if ($case->expr instanceof S\String_) {
                 must(!preg_match('/[\x00-\x1f\x7f]/',$case->expr->value),$expr,'complex enum string');

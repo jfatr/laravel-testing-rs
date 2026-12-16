@@ -654,7 +654,18 @@ trait UnitControl
         $body = $this->functionBody($last->stmts);
         if (!end($body) instanceof T\Return_) return false;
         $finder = new PhpParser\NodeFinder;
-        if ($finder->findFirstInstanceOf($prefix,T\Return_::class)) return false;
+        if ($finder->findFirstInstanceOf($prefix,T\Return_::class)) {
+            $outerReturns=new class extends PhpParser\NodeVisitorAbstract {
+                public bool $found=false;
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof PhpParser\Node\FunctionLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                    if ($node instanceof T\Return_) $this->found=true;
+                    return null;
+                }
+            };
+            (new PhpParser\NodeTraverser($outerReturns))->traverse($prefix);
+            if ($outerReturns->found) return false;
+        }
         foreach (array_slice($body,0,-1) as $stmt) {
             if (!$finder->findFirstInstanceOf([$stmt],T\Return_::class)) continue;
             // Direct foreach chains can return from the guarded Result<Value> closure.
@@ -755,7 +766,7 @@ trait UnitControl
                 // Only return from an enclosing helper or callback. A finally
                 // block introduces another Rust closure and owns its cleanup.
                 $return = $owner && !$stmt->finally && end($body) instanceof T\Return_ ? array_pop($body) : null;
-                foreach ($body as $inner) $this->statement($inner);
+                foreach ($body as $inner) $this->statement($inner,$stmt->finally ? null : $owner);
                 if ($return) {
                     $result = $this->functionResult($owner,$return->expr);
                     $this->lines[] = "return Ok($result);";
@@ -950,6 +961,41 @@ trait UnitControl
 
     private function functionBody(array $body): array
     {
+        // A terminal argument vector forwarded immediately to reflection
+        // does not escape. Keep each argument's reference flag on the call.
+        $last=$body ? $body[array_key_last($body)] : null;
+        $prev=$body[count($body)-2] ?? null;
+        if ($prev instanceof T\Expression && ($assign=$prev->expr) instanceof E\Assign &&
+            $assign->var instanceof E\Variable && $assign->expr instanceof E\Array_ &&
+            array_filter($assign->expr->items,static fn($item)=>$item?->byRef) &&
+            $last instanceof T\Expression && ($call=$last->expr) instanceof E\MethodCall &&
+            $call->name instanceof Identifier && (string)$call->name==='invokeArgs' &&
+            ($call->args[1]->value ?? null) instanceof E\Variable &&
+            $call->args[1]->value->name===$assign->var->name && $call->var instanceof E\Variable &&
+            ($call->args[0]->value instanceof E\Variable || called($call->args[0]->value,['app']))) {
+            array_pop($body);
+            array_pop($body);
+            $last=clone $last;
+            $last->expr=clone $call;
+            $last->expr->args[1]=new PhpParser\Node\Arg($assign->expr);
+            $body[]=$last;
+        }
+        foreach ($body as $i=>$loop) {
+            if (!$loop instanceof T\Foreach_ || !$loop->byRef || $loop->keyVar ||
+                !$loop->valueVar instanceof E\Variable || !$loop->expr instanceof E\ArrayDimFetch ||
+                !$loop->expr->var instanceof E\Variable || !$loop->expr->dim instanceof PhpParser\Node\Scalar\String_ ||
+                !(($next=$body[$i+1] ?? null) instanceof T\Unset_) || count($next->vars)!==1 ||
+                !$next->vars[0] instanceof E\Variable || $next->vars[0]->name!==$loop->valueVar->name) continue;
+            $root=$loop->expr->var->name;
+            if ((new PhpParser\NodeFinder)->findFirst($loop->stmts,static fn($n)=>
+                ($n instanceof E\Variable && $n->name===$root) || $n instanceof T\Continue_ || $n instanceof T\Break_ ||
+                $n instanceof T\Return_ || $n instanceof E\Closure || $n instanceof E\AssignRef)) continue;
+            $copy=clone $loop;
+            $copy->byRef=false;
+            $copy->keyVar=new E\Variable('_iterationKey'.$loop->getStartLine());
+            $copy->stmts[]=new T\Expression(new E\Assign(new E\ArrayDimFetch($loop->expr,$copy->keyVar),$loop->valueVar));
+            $body[$i]=$copy;
+        }
         // The parser can attach trailing comments to an empty statement after a return.
         return array_values(array_filter($body,static fn($stmt)=>!$stmt instanceof T\Nop));
     }
