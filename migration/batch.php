@@ -27,12 +27,13 @@ if (!$files || ($existing && !$reuse) || glob("tests/{$prefix}_*.rs*")) {
 }
 $jobs = $modules = $cases = $sources = [];
 $review = 0;
+$pageInputs = browserPageInputs();
 foreach ($files as $path) {
     $relative = substr($path,strlen($root)+1);
     $id = substr(hash('sha256',$relative),0,16);
     $suite = $combined ? $prefix : $prefix.'_'.$id;
     $out = "tests/$suite.rs";
-    [$result, $body] = translatePest(file_get_contents($path));
+    [$result, $body] = translatePest(file_get_contents($path),null,$pageInputs);
     $review += $result['review'];
     if ($combined) {
         $module = "file_$id";
@@ -60,7 +61,8 @@ if ($existing) {
     }
 }
 if ($combined) {
-    saveSuite("tests/$prefix.rs", ['sources'=>$sources, 'by_file'=>true, 'review'=>$review, 'cases'=>$cases],
+    $extra = $pageInputs[1] ? ['page_sources'=>$pageInputs[1]] : [];
+    saveSuite("tests/$prefix.rs", $extra + ['sources'=>$sources, 'by_file'=>true, 'review'=>$review, 'cases'=>$cases],
         implode("\n", $modules), $existing);
 }
 if (!$existing) saveNew($index, $indexJson);

@@ -3,6 +3,7 @@ declare(strict_types=1);
 // Only parse source. Never load a tested file or execute its closures.
 use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
 require_once __DIR__.'/groups.php';
+require_once __DIR__.'/pages.php';
 require_once __DIR__.'/expectations.php';
 require __DIR__.'/../tenancy/vendor/autoload.php';
 $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
@@ -51,7 +52,8 @@ function explicitBrowserSelector(string $selector): bool
         (strpbrk($selector,'[#]>+~:*|^,=()')!==false || preg_match('/^\.|\.[A-Za-z_-]/',$selector)===1);
 }
 
-function scenario($node,$hook){
+function scenario($node,$hook,?BrowserPages $pages=null){
+    $objects=[];
     global $repeat,$checker;
     if ($node instanceof E\MethodCall && $node->name instanceof Identifier && (string)$node->name==='repeat'){
         [$times]=argsOf($node,1);
@@ -88,7 +90,14 @@ function scenario($node,$hook){
             must($x->name instanceof Identifier,$x,"dynamic method");
             array_unshift($chain,$x);$x=$x->var;
         }
-        if(called($x,['visit'])){
+        if ($pages && ($x instanceof E\New_ || ($x instanceof E\Variable &&
+            is_string($x->name) && isset($objects[$x->name])))) {
+            must($dest!==$page && ($chain || $dest!==null),$x,'invalid page object assignment');
+            $object = $x instanceof E\New_ ? $pages->construct($x,$page) : $objects[$x->name];
+            $chain = $pages->expand($object,$chain,$dest!==null);
+            if ($dest!==null) $objects[$dest]=$object;
+        }elseif(called($x,['visit'])){
+            $objects=[];
             [$url]=argsOf($x,1);
             $out[]='let page = app.visit('.quoteRs(pathOf($url,$hook)).').await;';
             $page=$dest;
@@ -137,13 +146,15 @@ function scenario($node,$hook){
     must($checks>0,$node,"no translatable assertions");
     return [$name,$out,$checks,((string)$node->name==='it'?'it ':'').$name];
 }
-function translatePest(string $source, ?array $tree = null): array
+function translatePest(string $source, ?array $tree = null, ?array $pageInputs = null): array
 {
     global $parser, $before, $after;
     $code = [];
     $rows=[];$cases=[];$hook=false;$block=false;
     try{
         $ast=$tree ?? $parser->parse($source);
+        [$pages,$hashes] = $pageInputs ?? browserPageInputs();
+        if ($pages) $ast = $pages->resolve($ast);
         $declarations = pestDeclarations($ast);
         foreach($declarations as $i=>[$stmt,$parents]){
             if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;
@@ -160,7 +171,7 @@ function translatePest(string $source, ?array $tree = null): array
         foreach($cases as $i=>[$node,$parents]){
             try {
                 must(!$block,$node,"file contains unrecognized setup or top-level statements");
-                [$name,$body,$checks,$label]=scenario($node,$hook);
+                [$name,$body,$checks,$label]=scenario($node,$hook,$pages);
                 foreach (array_reverse($parents) as $parent) $label = "`$parent` → ".$label;
                 $id='pest_'.($i+1).'_'.trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($name)),0,64),'_');
                 $rows[]=['line'=>$node->getStartLine(),'source'=>$name,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,'status'=>'generated'];
@@ -171,6 +182,7 @@ function translatePest(string $source, ?array $tree = null): array
     if(!$rows)$rows[]=['status'=>'review','reason'=>'no Pest tests'];
     $pending=count($rows)-count($code);
     $report=['sha256'=>hash('sha256',$source),'known_lifecycle'=>$hook,'review'=>$pending,'cases'=>$rows];
+    if (!empty($hashes)) $report['page_sources']=$hashes;
     return [$report, implode("\n", $code)];
 }
 

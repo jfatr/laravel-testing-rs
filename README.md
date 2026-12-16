@@ -127,6 +127,25 @@ bash migration/verify.sh
 
 Run from this directory. The migration command parses PHP with nikic/php-parser and does not execute the input. It accepts a new file name and writes a JSON manifest next to it. Batch processes files ending in Test.php recursively. Output suites include tests/support/application.rs, which must describe the target application. Do not point the standalone parser at a project and assume it has translated global Pest.php configuration or external traits.
 
+### Browser page objects
+
+Pass the PHP sources for page classes and their parents in
+`LARAVEL_TEST_PAGES`, separated by the platform path separator. Use the
+same setting during migration, reuse and comparison.
+
+```bash
+export LARAVEL_TEST_PAGES="/path/to/Form.php:/path/to/Shop.php"
+cargo laravel-test batch /path/to/tests/Browser shop --combined /path/to
+```
+
+The parser expands methods on an object constructed with the current
+browser page. It supports empty promoted page constructors, inherited
+public and protected helpers, string arguments and defaults, literal
+class constants, concatenation and fluent returns. It never loads page
+classes into PHP. Source hashes invalidate stale comparisons. Unsupported
+setup, waits, constructor effects and dynamic arguments keep the scenario
+in review.
+
 Batch reuses one PHP parser across files. By default it emits a suite per file.
 With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
 module per source file. The manifest matches Pest results by project-relative

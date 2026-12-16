@@ -4,6 +4,12 @@ declare(strict_types=1);
 // Pest JUnit identifies each test by its source file and full display label.
 function pestResults(array $manifest, string $report, string $root): array
 {
+    if (isset($manifest['page_sources'])) {
+        require_once __DIR__.'/pages.php';
+        if (array_keys(browserPageSources())!==$manifest['page_sources']) {
+            throw new RuntimeException('Page object source changed');
+        }
+    }
     $root = realpath($root);
     if (!$root || !is_file($report)) throw new RuntimeException('Missing Pest report or project');
     $xml = simplexml_load_file($report, SimpleXMLElement::class, LIBXML_NONET);

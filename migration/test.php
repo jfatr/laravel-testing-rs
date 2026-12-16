@@ -82,6 +82,78 @@ SOURCE;
     check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
         str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
         str_contains($rust,'app.assert_visibility(&page, "#pending", false)') && str_contains($rust,'assert!(!page.text('),'browser actions');
+    // The page-object version must produce the exact same executable body.
+    $basePage = <<<'SOURCE'
+<?php
+namespace Tests\Pages;
+use Pest\Browser\Api\PendingAwaitablePage;
+abstract class Form {
+    public function __construct(protected readonly PendingAwaitablePage $page) {}
+    protected function enter(string $field, string $input): static {
+        $this->page->assertVisible($field);
+        $this->page->fill($field,$input);
+        return $this;
+    }
+}
+SOURCE;
+    $shopPage = <<<'SOURCE'
+<?php
+namespace Tests\Pages;
+final class Shop extends Form {
+    private const FIELD = 'input[type="search"]';
+    public function open(string $tab='1'): static {
+        $this->page->navigate('/shop?tab='.$tab);
+        return $this;
+    }
+    public function search(string $input): static {
+        return $this->enter(self::FIELD,$input);
+    }
+    public function submit(): void {
+        $this->page->click('internal:role=button[name="Search"i]')->assertMissing('#pending');
+    }
+    public function unsupported(): static {
+        $this->page->assertSee('before');
+        throw new LogicException('not translatable');
+    }
+    public function again(): static { return $this->again(); }
+}
+SOURCE;
+    $pageTest = <<<'SOURCE'
+<?php
+use Tests\Pages\Shop as Catalog;
+test('browser flow',function(): void {
+    $screen = visit('/start');
+    $shop = (new Catalog($screen))->open();
+    $shop->search('strawberry')->submit();
+    expect($screen->text('#result'))->toContain('berry')
+        ->and($screen->url())->toEndWith('tab=1')
+        ->and($screen->text('#result'))->not->toStartWith('out');
+});
+SOURCE;
+    file_put_contents("$dir/Form.php",$basePage);
+    file_put_contents("$dir/Shop.php",$shopPage);
+    putenv("LARAVEL_TEST_PAGES=$dir/Form.php".PATH_SEPARATOR."$dir/Shop.php");
+    [$compiled,$pageRust] = translatePest($pageTest);
+    check($compiled['review']===0 && count($compiled['page_sources'])===2 &&
+        $pageRust===$rust,'page method expansion: '.json_encode($compiled));
+    foreach (['unsupported()','again()','submit()->open()','search($dynamic)','enter("a","b")'] as $invalid) {
+        [$bad,$code] = translatePest(str_replace("search('strawberry')->submit()",$invalid,$pageTest));
+        check($bad['review']===1 && $code==='','invalid page method: '.$invalid);
+    }
+    [$bad,$code] = translatePest(str_replace('new Catalog($screen)','new Catalog($unknown)',$pageTest));
+    check($bad['review']===1 && $code==='','unknown page handle');
+    file_put_contents("$dir/Shop.php",$shopPage."\n");
+    try {
+        pestResults($compiled,$xml,$dir);
+        throw new RuntimeException('accepted changed page class');
+    } catch (RuntimeException $error) {
+        check($error->getMessage()==='Page object source changed','stale page source detection');
+    }
+    file_put_contents("$dir/Form.php",str_replace(' $page) {}',' $page) { seed(); }',$basePage));
+    [$bad,$code] = translatePest($pageTest);
+    check($bad['review']===1 && $code==='','constructor side effects');
+    putenv('LARAVEL_TEST_PAGES');
+    echo "ok page objects, nested calls, inheritance and source checks\n";
     // Compile the actual emitted body against a test double. This
     // tests argument escaping, selectors and negation without a server.
     if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
