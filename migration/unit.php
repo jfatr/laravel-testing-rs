@@ -94,6 +94,7 @@ final class UnitCompiler
         if (isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
         must(in_array($name,[
+            'PHPUnit\\Framework\\Constraint\\IsEqual','PHPUnit\\Framework\\Constraint\\IsIdentical',
             'PhpToken','Ramsey\\Uuid\\Uuid','OpenSpout\\Reader\\CSV\\Reader',
             'DirectoryTree\\ImapEngine\\MessageParser','ZBateson\\MailMimeParser\\MailMimeParser',
             'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
@@ -1378,6 +1379,41 @@ final class UnitCompiler
             }
             if (isset($this->extensions[$method])) {
                 $this->extension($call,$actual,$negated);
+                $negated = false;
+                continue;
+            }
+            $formats = ['toBeDigits','toBeAlpha','toBeAlphaNumeric','toBeLowercase','toBeUppercase',
+                'toBeSnakeCase','toBeKebabCase','toBeCamelCase','toBeStudlyCase','toBeUuid','toBeUlid',
+                'toBeEmail','toBeUrl','toBeSlug','toBeIpAddress','toBeMacAddress','toBeHostname',
+                'toBeDomain','toBeBase64','toBeHexadecimal'];
+            $format = in_array($method,$formats,true);
+            $arity = match ($method) {
+                'toBeList','toBeCallable','toBeResource','toBeInfinite','toBeNan','toBeJson'=>0,
+                'toBeBetween'=>2,
+                'toHaveLength','toHaveSameSize','toContainOnlyInstancesOf','toMatchConstraint',
+                'toHaveProperties','toMatchObject'=>1,
+                'toHaveProperty'=>min(2,count($call->args)),
+                'toContainEqual'=>count($call->args),
+                default=>$format ? 0 : null,
+            };
+            if ($arity!==null) {
+                must($arity || !in_array($method,['toHaveProperty','toContainEqual'],true),$call,'missing argument');
+                $args = argsOf($call,count($call->args)===$arity+1 ? $arity+1 : $arity);
+                $message = count($args)>$arity ? array_pop($args) : null;
+                $inputs = [$actual.'.clone()'];
+                foreach ($args as $arg) $inputs[] = $this->value($arg);
+                $detail = $this->assertionDetail($call,$method,$message);
+                $function = $format ? 'formatPredicate' : 'valuePredicate';
+                $result = $this->invoke($function."('".$method."',...\$args)",$inputs);
+                if ($format) {
+                    $this->recordCheck();
+                } else {
+                    ++$this->checks;
+                    $this->lines[] = 'let Int(_evaluated) = '.$result.'.get(&Int(1))? else { return Err("invalid check count".into()); };';
+                    $this->lines[] = '_checks.set(_checks.get() + usize::try_from(_evaluated)?);';
+                    $result .= '.get(&Int(0))?';
+                }
+                $this->lines[] = 'assert_eq!('.$result.', Bool('.($negated?'false':'true').'), '.$detail.');';
                 $negated = false;
                 continue;
             }

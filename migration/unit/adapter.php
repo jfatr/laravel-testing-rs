@@ -585,6 +585,109 @@ function checkedCounter(object $fake, string $hash, \Closure $read): \Closure
     return $read->bindTo($fake,$fake);
 }
 
+// Keep PHP's Unicode, ctype and filter semantics. Invalid input must not
+// become a successful negative assertion.
+function formatPredicate(string $method, mixed $value): bool
+{
+    if (in_array($method,['toBeUuid','toBeUlid','toBeIpAddress','toBeMacAddress',
+        'toBeHostname','toBeDomain','toBeBase64','toBeHexadecimal'],true) && !is_string($value)) {
+        throw new \TypeError("$method expects a string");
+    }
+    $text = (string)$value;
+    return match ($method) {
+        'toBeDigits'=>ctype_digit($text),
+        'toBeAlpha'=>ctype_alpha($text),
+        'toBeAlphaNumeric'=>ctype_alnum($text),
+        'toBeLowercase'=>ctype_lower($text),
+        'toBeUppercase'=>ctype_upper($text),
+        'toBeSnakeCase'=>preg_match('~^[\p{Ll}_]+$~u',$text)===1,
+        'toBeKebabCase'=>preg_match('~^[\p{Ll}-]+$~u',$text)===1,
+        'toBeCamelCase'=>preg_match('~^\p{Ll}[\p{Ll}\p{Lu}]+$~u',$text)===1,
+        'toBeStudlyCase'=>preg_match('~^\p{Lu}+\p{Ll}[\p{Ll}\p{Lu}]+$~u',$text)===1,
+        'toBeUuid'=>preg_match('~^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$~iD',$text)===1,
+        'toBeUlid'=>preg_match('~^[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{26}$~',$text)===1,
+        'toBeEmail'=>(bool)filter_var($text,FILTER_VALIDATE_EMAIL),
+        'toBeUrl'=>(bool)filter_var($text,FILTER_VALIDATE_URL),
+        'toBeIpAddress'=>(bool)filter_var($text,FILTER_VALIDATE_IP),
+        'toBeMacAddress'=>(bool)filter_var($text,FILTER_VALIDATE_MAC),
+        'toBeHostname'=>(bool)filter_var($text,FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME),
+        'toBeDomain'=>str_contains($text,'.') && filter_var($text,FILTER_VALIDATE_DOMAIN,FILTER_FLAG_HOSTNAME)!==false,
+        'toBeSlug'=>!empty(trim((string)preg_replace('~[^0-9A-Za-z]+~','-',$text),'-')),
+        'toBeHexadecimal'=>ctype_xdigit($text),
+        'toBeBase64'=>($bytes = base64_decode($text,true))!==false && base64_encode($bytes)===$text,
+    };
+}
+
+// Return the number of constraints actually evaluated, including the first
+// failure on a negated compound check. Rust makes the pass/fail decision.
+function valuePredicate(string $method, mixed $value, mixed ...$args): array
+{
+    $assert = \PHPUnit\Framework\Assert::class;
+    $before = $assert::getCount();
+    try {
+        switch ($method) {
+            case 'toBeList': $assert::assertIsList($value); break;
+            case 'toBeCallable': $assert::assertIsCallable($value); break;
+            case 'toBeResource': $assert::assertIsResource($value); break;
+            case 'toBeInfinite': $assert::assertInfinite($value); break;
+            case 'toBeNan': $assert::assertNan($value); break;
+            case 'toBeJson':
+                $assert::assertIsString($value);
+                $assert::assertJson($value);
+                break;
+            case 'toBeBetween':
+                foreach ($args as $bound) {
+                    if (!is_int($bound) && !is_float($bound) && !$bound instanceof \DateTimeInterface) {
+                        throw new \TypeError('Expected numeric or date bounds');
+                    }
+                }
+                $assert::assertGreaterThanOrEqual($args[0],$value);
+                $assert::assertLessThanOrEqual($args[1],$value);
+                break;
+            case 'toHaveLength':
+                if (!is_int($args[0])) throw new \TypeError('Expected integer length');
+                if (is_string($value)) $assert::assertEquals($args[0],mb_strlen($value));
+                elseif (is_iterable($value)) $assert::assertCount($args[0],$value);
+                elseif (is_object($value)) $assert::assertCount($args[0],method_exists($value,'toArray') ? $value->toArray() : (array)$value);
+                else throw new \BadMethodCallException('Expected a string, iterable or object');
+                break;
+            case 'toHaveSameSize': $assert::assertSameSize($args[0],$value); break;
+            case 'toContainOnlyInstancesOf': $assert::assertContainsOnlyInstancesOf($args[0],$value); break;
+            case 'toMatchConstraint': $assert::assertThat($value,$args[0]); break;
+            case 'toContainEqual':
+                if (!is_iterable($value)) throw new \TypeError('Expected iterable');
+                foreach ($args as $item) $assert::assertContainsEquals($item,$value);
+                break;
+            case 'toHaveProperty':
+            case 'toHaveProperties':
+            case 'toMatchObject':
+                if ($method==='toHaveProperty') {
+                    $properties = [0=>$args[0]];
+                } elseif ($method==='toMatchObject') {
+                    if (!is_object($args[0]) && !is_array($args[0])) throw new \TypeError('Expected object or array');
+                    $properties = (array)$args[0];
+                } else {
+                    if (!is_iterable($args[0])) throw new \TypeError('Expected iterable');
+                    $properties = $args[0];
+                }
+                foreach ($properties as $key=>$expected) {
+                    $compare = $method==='toMatchObject' || !is_int($key);
+                    $name = $compare ? $key : $expected;
+                    if ($method!=='toMatchObject') $assert::assertIsObject($value);
+                    $assert::assertTrue(property_exists($value,$name));
+                    if ($compare) $assert::assertEquals($expected,$value->$name);
+                    elseif ($method==='toHaveProperty' && count($args)===2) $assert::assertEquals($args[1],$value->$name);
+                }
+                break;
+            default: throw new \LogicException('Unknown expectation');
+        }
+        $matched = true;
+    } catch (\PHPUnit\Framework\AssertionFailedError) {
+        $matched = false;
+    }
+    return [$matched,$assert::getCount()-$before];
+}
+
 function responseStatus(mixed $response): int
 {
     if (!$response instanceof \Illuminate\Testing\TestResponse) throw new \RuntimeException('Expected a Laravel test response');

@@ -6,6 +6,59 @@ trap 'rm -rf -- "$dest"' EXIT
 suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+test('letter and number formats',function(){
+    expect('ABC')->toBeUppercase()->toBeAlpha()->toBeAlphaNumeric();
+    expect('a')->toBeLowercase()->not->toBeCamelCase();
+    expect(120)->toBeDigits();
+    expect('0aF')->toBeHexadecimal()->not->toBeDigits();
+    expect('mañana_é')->toBeSnakeCase();
+    expect('café-noir')->toBeKebabCase();
+    expect('redSky')->toBeCamelCase();
+    expect('RedSky')->toBeStudlyCase();
+});
+test('network and identifier formats',function(){
+    expect('user@example.org')->toBeEmail();
+    expect('https://example.org/a')->toBeUrl();
+    expect('::1')->toBeIpAddress();
+    expect('00:11:22:33:44:55')->toBeMacAddress();
+    expect('localhost')->toBeHostname()->not->toBeDomain();
+    expect('example.org')->toBeDomain();
+    expect('dGVzdA==')->toBeBase64();
+    expect('dGVzdA')->not->toBeBase64();
+    expect('This can be slugged!')->toBeSlug();
+    expect('01ARZ3NDEKTSV4RRFFQ69G5FAV')->toBeUlid();
+    expect('00000000-0000-0000-0000-000000000000')->toBeUuid();
+});
+test('inclusive numeric intervals',function(){
+    expect(5)->toBeBetween(5,6)->toBeBetween(4,5);
+    expect(3)->not->toBeBetween(4,5);
+    expect(6)->not->toBeBetween(4,5);
+    expect(sqrt(-1))->toBeNan();
+    expect(pow(10,400))->toBeInfinite();
+});
+test('length and list constraints',function(){
+    expect('ñé')->toHaveLength(2);
+    expect([1,2])->toHaveLength(2)->toHaveSameSize(['a','b'])->toBeList();
+    expect(['x'=>1])->not->toBeList();
+    expect(['1','2'])->toContainEqual(1,2)->not->toContainEqual(1,3);
+    expect([new stdClass()])->toContainOnlyInstancesOf(stdClass::class);
+});
+test('object properties and subsets',function(){
+    $item = (object)['size'=>2,'color'=>null];
+    expect($item)->toHaveProperty('color',null)->toHaveProperty('size')
+        ->toHaveProperties(['color','size'=>'2'])->toMatchObject(['size'=>2]);
+    expect($item)->not->toHaveProperty('missing')->not->toHaveProperty('size',4);
+});
+test('callable JSON and resource types',function(){
+    expect('strlen')->toBeCallable();
+    expect('{"a":1}')->toBeJson();
+    expect('{')->not->toBeJson();
+    expect(1)->not->toBeResource();
+    $stream = fopen('php://memory','w+');
+    expect($stream)->toBeResource();
+    fclose($stream);
+    expect(2)->toMatchConstraint(new \PHPUnit\Framework\Constraint\IsIdentical(2));
+});
 dataset('quantities', ['one'=>[1],'two'=>[2]]);
 test('resolve provider type from data',function() {
     $types = ['collection'=>ArrayObject::class,'contract'=>Countable::class];
@@ -205,15 +258,21 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==37 || $original!==$actual) {
+if (count($actual)!==43 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 37 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 43 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
+test('invalid format type',function(){ expect(123)->not->toBeUuid(); });
+test('wrong domain',function(){ expect('local')->toBeDomain('domain required'); });
+test('negated valid JSON',function(){ expect('[]')->not->toBeJson(); });
+test('missing property',function(){ expect(new stdClass())->toHaveProperty('x'); });
+test('wrong range',function(){ expect(4)->toBeBetween(1,3); });
+test('negated invalid length',function(){ expect(42)->not->toHaveLength(1); });
 test('malformed number',function () { expect('1e+')->toBeNumeric('invalid exponent'); });
 test('dynamic mismatch',function () {
     $type = Countable::class;
@@ -247,7 +306,7 @@ php migration/unit.php "$dest/Negative.php" "$dest/negative"
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 trap 'cat "$dest/errors" >&2' ERR
-grep -q '0 passed; 15 failed' "$dest/errors"
+grep -q '0 passed; 21 failed' "$dest/errors"
 for detail in 'wrong runtime type' 'Expected a known class or interface' 'expected iterable for toBeIn' 'missing member' 'Expected a local path string' 'file is not directory'; do
     grep -q "$detail" "$dest/errors"
 done
