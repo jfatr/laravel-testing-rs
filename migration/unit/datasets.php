@@ -420,6 +420,57 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr, bool $nested = false): E
     {
+        if ($expr instanceof E\StaticCall && $expr->class instanceof Name && $expr->name instanceof Identifier &&
+            !$expr->args && (string)$expr->name!=='cases') {
+            $class=ltrim($this->name($expr->class,true),'\\');
+            $enum=$this->enumSources[$class][1] ?? null;
+            $fn=$enum?->getMethod((string)$expr->name);
+            if ($fn && $fn->isPublic() && $fn->isStatic() && !$fn->params && !$fn->byRef &&
+                count($fn->stmts ?? [])===1 && $fn->stmts[0] instanceof T\Return_ &&
+                ($list=$fn->stmts[0]->expr) instanceof E\Array_) {
+                $all=$this->enumRows(new E\StaticCall($expr->class,'cases'));
+                $lookup=$items=[];
+                foreach ($all->items as $item) $lookup[(string)$item->value->name]=$item;
+                foreach ($list->items as $item) {
+                    if (!$item || $item->key || $item->unpack || $item->byRef ||
+                        !$item->value instanceof E\ClassConstFetch || !$item->value->class instanceof Name ||
+                        (string)$item->value->class!=='self' || !$item->value->name instanceof Identifier ||
+                        !isset($lookup[(string)$item->value->name])) return $expr;
+                    $items[]=$lookup[(string)$item->value->name];
+                }
+                return new E\Array_($items,$expr->getAttributes());
+            }
+        }
+        // Cartesian products of named and positional tables in generator datasets.
+        if ($expr instanceof E\Closure && !$expr->params && !$expr->uses && !$expr->byRef && !$expr->attrGroups &&
+            !$expr->returnType && count($expr->stmts)===2 && $expr->stmts[0] instanceof T\Expression &&
+            ($assign=$expr->stmts[0]->expr) instanceof E\Assign && $assign->expr instanceof E\Array_ &&
+            $assign->var instanceof E\Variable && ($outer=$expr->stmts[1]) instanceof T\Foreach_ &&
+            !$outer->byRef && $outer->expr instanceof E\Variable && $outer->expr->name===$assign->var->name &&
+            $outer->keyVar instanceof E\Variable && $outer->valueVar instanceof E\Variable && count($outer->stmts)===1 &&
+            ($inner=$outer->stmts[0]) instanceof T\Foreach_ && !$inner->byRef && !$inner->keyVar &&
+            $inner->valueVar instanceof E\Variable && $inner->expr instanceof E\Array_ && count($inner->stmts)===1 &&
+            $inner->stmts[0] instanceof T\Expression && ($yield=$inner->stmts[0]->expr) instanceof E\Yield_ &&
+            $yield->key instanceof S\InterpolatedString && $yield->value instanceof E\Array_) {
+            $items=[];
+            $project=new E\ArrowFunction(['params'=>array_map(static fn($v)=>new PhpParser\Node\Param($v),
+                [$outer->keyVar,$outer->valueVar,$inner->valueVar]),'expr'=>$yield->value]);
+            foreach ($assign->expr->items as $left) foreach ($inner->expr->items as $right) {
+                must($left && $right && !$left->byRef && !$right->byRef && !$left->unpack && !$right->unpack &&
+                    $left->key instanceof S\String_ && $left->value instanceof E\ClassConstFetch &&
+                    $right->value instanceof S\String_ && count($items)<1024,$expr,'generator tables');
+                $label='';
+                foreach ($yield->key->parts as $part) {
+                    if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label.=$part->value;
+                    elseif ($part instanceof E\Variable && $part->name===$outer->keyVar->name) $label.=$left->key->value;
+                    elseif ($part instanceof E\Variable && $part->name===$inner->valueVar->name) $label.=$right->value->value;
+                    else throw new DomainException('dataset label');
+                }
+                $items[]=new ArrayItem($this->projectRow($project,[$left->key,$left->value,$right->value]),new S\String_($label));
+            }
+            return new E\Array_($items,$expr->getAttributes());
+        }
+
         if (!$nested && called($expr,['range']) && count($expr->args)===2) {
             [$first,$last] = array_map($this->datasetScalar(...),argsOf($expr,2));
             must($first instanceof S\Int_ && $last instanceof S\Int_ &&
@@ -634,6 +685,10 @@ trait UnitDatasetExpressions
                 must($found,$excluded,'unknown excluded case');
                 return new E\Array_($items,$expr->getAttributes());
             }
+            $rows=$this->enumRows($range);
+            if ($rows!==$range)
+                return new E\Array_(array_map(fn($row)=>new ArrayItem($this->projectRow($fn,[$row->value])),$rows->items),
+                    $expr->getAttributes());
             if (!called($range,['range'])) return $expr;
             [$first,$last] = array_map($this->datasetScalar(...),argsOf($range,2));
             must($first instanceof S\Int_ && $last instanceof S\Int_ &&

@@ -144,7 +144,7 @@ trait UnitFakes
                 }
                 must(in_array($method,['assertSent','assertNotSent'],true) && count($args)===1 &&
                     ($args[0] instanceof E\Closure || $args[0] instanceof E\ArrowFunction ||
-                    $args[0] instanceof E\Variable || ($args[0] instanceof E\FuncCall && $args[0]->isFirstClassCallable())),$call,'HTTP fake assertion');
+                    $args[0] instanceof E\Variable || $args[0] instanceof E\PropertyFetch || ($args[0] instanceof E\FuncCall && $args[0]->isFirstClassCallable())),$call,'HTTP fake assertion');
                 $values[] = $this->value($args[0]);
                 if ($method==='assertNotSent') $want = 'Int(0)';
             }

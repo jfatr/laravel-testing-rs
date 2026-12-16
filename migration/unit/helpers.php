@@ -32,6 +32,45 @@ trait UnitHelpers
         return $stmt;
     }
 
+    // A trait declared and installed in one file is a group of typed
+    // test helpers. Resolve calls before registration, keeping local imports.
+    private function localTestTraits(array $tree): array
+    {
+        $traits=[];
+        foreach ($tree as $i=>$stmt) if ($stmt instanceof T\Trait_ && !$stmt->attrGroups)
+            $traits[(string)$stmt->name]=[$i,$stmt];
+        if (!$traits) return $tree;
+        $methods=[];
+        foreach ($tree as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !called($stmt->expr,['uses']) || count($stmt->expr->args)!==1) continue;
+            [$arg]=argsOf($stmt->expr,1);
+            if (!$arg instanceof E\ClassConstFetch || !$arg->class instanceof Name || !$arg->class->isUnqualified() ||
+                !$arg->name instanceof Identifier || (string)$arg->name!=='class' || !isset($traits[(string)$arg->class])) continue;
+            [$index,$trait]=$traits[(string)$arg->class];
+            foreach ($trait->stmts as $method) {
+                must($method instanceof T\ClassMethod && !$method->isStatic() && !$method->byRef && !$method->attrGroups &&
+                    $method->stmts && !isset($methods[(string)$method->name]),$method,'local trait method');
+                $methods[(string)$method->name]='@local_'.$trait->name.'_'.$method->name;
+            }
+            unset($tree[$i],$tree[$index]);
+            $visitor=new class($methods) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private array $methods) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                    if ($node instanceof E\MethodCall && $node->var instanceof E\Variable && $node->var->name==='this' &&
+                        $node->name instanceof Identifier && isset($this->methods[(string)$node->name]))
+                        return new E\FuncCall(new Name($this->methods[(string)$node->name]),$node->args,$node->getAttributes());
+                    return null;
+                }
+            };
+            $rewrite=new PhpParser\NodeTraverser($visitor);
+            foreach ($trait->stmts as $method)
+                $this->helpers[$methods[(string)$method->name]]=[$rewrite->traverse([$method])[0],null,$this->strict];
+            return $rewrite->traverse(array_values($tree));
+        }
+        return $tree;
+    }
+
     // Resolve only the plugin functions which directly forward to the active
     // test case. Apply the aliases to this file before shared helpers enter scope.
     private function lowerLaravelImports(array $tree): array
@@ -906,7 +945,7 @@ trait UnitHelpers
             }
             foreach ($fn->params as $i=>$param) {
                 must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
-                    $param->type instanceof Identifier && (string)$param->type==='array')),$param,'helper reference or attribute');
+                    (!$param->type || ($param->type instanceof Identifier && in_array((string)$param->type,['array','int'],true))))),$param,'helper reference or attribute');
                 if ($param->variadic && $spread) {
                     // Let PHP enforce the variadic type and reject duplicate named inputs.
                     $prefix = [];

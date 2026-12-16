@@ -141,3 +141,33 @@ PHP
 php migration/unit.php "$dest/ExampleTest.php" "$dest/out" "$dest/Helpers.php" --sources="$dest/support" || { cat "$dest/out/report.json"; exit 1; }
 rustc --test --edition=2021 -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
 UNIT_BOOTSTRAP="$dest/context.php" "$dest/out/run"
+cat > "$dest/SharedTest.php" <<'PHP'
+<?php
+trait LocalValues {
+    protected function offset(int $x): int {return $x+3;}
+}
+uses(LocalValues::class);
+$items=[];
+$record=function(int $item) use (&$items){ $items[]=$item; };
+afterEach(function() use (&$items){
+    expect($items)->toBe([7]);
+    $items=[];
+});
+dataset('pairs',function(){
+    $classes=['first'=>App\Calculator::class,'second'=>App\Recorder::class];
+    foreach($classes as $label=>$class) {
+        foreach(['a','b'] as $name) {
+            yield "{$label} {$name}"=>[$class,$name];
+        }
+    }
+});
+test('shared cleanup',function(string $class,string $name) use($record){
+    $record($this->offset(4));
+    expect($class)->toBeString();
+    expect($name)->toBeString();
+})->with('pairs');
+PHP
+php migration/unit.php "$dest/SharedTest.php" "$dest/shared" || { cat "$dest/shared/report.json"; exit 1; }
+rustc --test --edition=2021 -Dwarnings "$dest/shared/tests.rs" -o "$dest/shared/run"
+UNIT_BOOTSTRAP="$dest/context.php" "$dest/shared/run" > "$dest/shared.log"
+grep -q '4 passed' "$dest/shared.log"

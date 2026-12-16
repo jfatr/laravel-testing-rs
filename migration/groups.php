@@ -8,7 +8,7 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
 {
     $result = [];
     if ($capture) {
-        $fixtures=[];
+        $sharedFixtures=$fixtures=[];
         foreach ($tree as $statement) {
             if ($statement instanceof T\Expression && ($assign=$statement->expr) instanceof E\Assign &&
                 $assign->var instanceof E\Variable && is_string($assign->var->name)) {
@@ -20,6 +20,19 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
                 if ($hook instanceof E\ArrowFunction && !$hook->params && !$hook->byRef &&
                     !$hook->attrGroups && !$hook->returnType) {
                     $hook = new E\Closure(['stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
+                }
+                if ($hook instanceof E\Closure && $hook->uses && called($statement->expr,['afterEach'])) {
+                    must($hook->stmts,$hook,'empty cleanup');
+                    foreach ($hook->uses as $use) {
+                        $key=$use->var->name;
+                        $initial=$fixtures[$key]->expr->expr ?? null;
+                        must($use->byRef && $initial instanceof E\Array_ && !$initial->items,$use,'shared cleanup array');
+                        $sharedFixtures[$key]=true;
+                    }
+                    $hook=clone $hook;
+                    $hook->uses=[];
+                    $hook->stmts[0]=clone $hook->stmts[0];
+                    $hook->stmts[0]->setAttribute('sharedFixtures',$sharedFixtures);
                 }
                 if ($hook instanceof E\Closure && $hook->uses && called($statement->expr,['beforeEach'])) {
                     $init=[];
@@ -79,7 +92,7 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
         if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable &&
             is_string($expr->var->name) && ($expr->expr instanceof E\ArrowFunction ||
                 ($expr->expr instanceof E\Closure && !array_filter($expr->expr->uses,
-                    static fn($use)=>$use->byRef || !isset($locals[$use->var->name]))) ||
+                    static fn($use)=>($use->byRef && !isset($sharedFixtures[$use->var->name])) || !isset($locals[$use->var->name]))) ||
                 ($constant && $constant($expr->expr)))) {
             $locals[$expr->var->name] = $statement;
             continue;

@@ -34,7 +34,7 @@ final class UnitCompiler
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
         'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1',
-        'PHP_BINARY','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
+        'PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
@@ -71,7 +71,7 @@ final class UnitCompiler
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
         'memory_get_usage','hrtime','mb_check_encoding','ob_get_level','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
-        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','data_get','__',
+        'app','now','today','config','route','collect','auth','resolve','tenant','fake','optional','key','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
         'str_replace','json_encode','json_decode','is_array','is_string','in_array','implode','sprintf','range',
@@ -186,7 +186,8 @@ final class UnitCompiler
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
             'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
             'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry','Laravel\\Telescope\\Watchers\\RequestWatcher',
-            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
+            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','Lcobucci\\JWT\\JwtFacade',
+            'Symfony\\Component\\Mailer\\Exception\\UnexpectedResponseException','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
@@ -350,7 +351,7 @@ final class UnitCompiler
         }
         $laravel = ['assertJson','assertJsonPath','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
             'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
-            'assertJsonMissingValidationErrors','assertSessionHasNoErrors','assertJsonValidationErrorFor','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
+            'assertJsonMissingValidationErrors','assertSessionHasErrorsIn','assertSessionHasNoErrors','assertJsonValidationErrorFor','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
             'assertSeeText','assertDontSeeText','assertViewHas','assertContent','assertRedirect','assertRedirectToRoute'];
         if ($status===null && !in_array($method,$laravel,true)) return false;
         // Keep the framework's document validation, including JSON:API media
@@ -861,8 +862,8 @@ final class UnitCompiler
             count($x->args)===1 && ($x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
             $x->args[0]->value->name instanceof Identifier && (string)$x->args[0]->value->name==='class')
             return $this->call('\Mockery::mock',$x);
-        if (called($x,['array_pop','array_shift','array_push','shuffle','data_set','data_forget'])) {
-            $args = argsOf($x,in_array((string)$x->name,['array_push','data_set','data_forget'],true) ? count($x->args) : 1);
+        if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
+            $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
             must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
             $values = array_map($this->value(...),$args);
@@ -2041,7 +2042,7 @@ final class UnitCompiler
 
     private function capturedFixture(E $expr): bool
     {
-        if ($expr->getAttribute('modelRegistration')) return true;
+        if ($expr->getAttribute('modelRegistration') || $expr->getAttribute('mappedTable')) return true;
         if (called($expr,['implode']) && count($expr->args)===2 &&
             $this->constantValue($expr->args[0]->value) && $this->constantValue($expr->args[1]->value)) return true;
         $new=$expr instanceof E\ClassConstFetch && $expr->name instanceof Identifier &&
@@ -2723,6 +2724,11 @@ final class UnitCompiler
             $op = $x instanceof E\PostInc || $x instanceof E\PreInc ? '++' : '--';
             $value = $this->value($x->var);
             $this->assignLocal($x->var->name,$this->invoke('('.$op.'$args[0])',[$value]));
+            return;
+        }
+        if ($x instanceof E\AssignOp\Concat && $x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier &&
+            $x->var->var instanceof E\Variable) {
+            $this->invoke('$args[0]->'.$x->var->name.' .= $args[1]',[$this->value($x->var->var),$this->value($x->expr)]);
             return;
         }
         if ($x instanceof E\BinaryOp\Coalesce) {
@@ -3684,6 +3690,24 @@ final class UnitCompiler
             if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
                 $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
                 $value=$statement->expr->expr;
+                if (called($value,['array_map']) && count($value->args)===2 &&
+                    ($map=$value->args[0]->value ?? null) instanceof E\Closure && !$map->uses && !$map->byRef &&
+                    count($map->params)===1 && !$map->params[0]->byRef && count($map->stmts)===1 &&
+                    $map->stmts[0] instanceof T\Return_ && $map->stmts[0]->expr instanceof E\Array_ &&
+                    ($key=$value->args[1]->value ?? null) instanceof E\Variable && is_string($key->name) &&
+                    ($input=$tables[$key->name] ?? null) instanceof E\Array_ && $this->constantValue($input) &&
+                    !(new PhpParser\NodeFinder)->findFirst($map->stmts,
+                        static fn($n)=>($n instanceof E\FuncCall && !called($n,['round'])) ||
+                            $n instanceof E\MethodCall || $n instanceof E\StaticCall || $n instanceof E\New_ ||
+                            ($n instanceof E\Variable && $n->name!==$map->params[0]->var->name))) {
+                    argsOf($value,2);
+                    $value=clone $value;
+                    $value->args[1]=new PhpParser\Node\Arg($input);
+                    $value->setAttribute('mappedTable',true);
+                    $statement=clone $statement;
+                    $statement->expr=clone $statement->expr;
+                    $statement->expr->expr=$value;
+                }
                 if (called($value,['array_merge']) && count($value->args)===2 &&
                     ($source=$value->args[0]->value ?? null) instanceof E\Variable && is_string($source->name) &&
                     ($left=$tables[$source->name] ?? null) instanceof E\Array_ &&
@@ -4012,7 +4036,14 @@ final class UnitCompiler
             $this->lines[] = 'let _dataset_'.$j.' = '.$this->value($value).';';
         }
         $body = $this->capturedReferences($body,$locals);
-        $initialized=[];
+        $initialized=$sharedCleanup=$cleanupStartup=[];
+        foreach (($cleanup[0][0] ?? null)?->getAttribute('sharedFixtures',[]) ?? [] as $name=>$_) {
+            must(!isset($this->variables[$name]),$body,'shadowed cleanup capture');
+            $slot='_cleanup_'.count($sharedCleanup);
+            $sharedCleanup[$name]=$this->variables[$name]=$this->references[$name]=$slot;
+            $initialized[$name]=true;
+            $cleanupStartup[]="let $slot = std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])));";
+        }
         $initialize=function($name) use (&$initialize,&$initialized,$locals) {
             if (isset($initialized[$name])) return;
             $value=$locals[$name]->expr->expr;
@@ -4026,7 +4057,7 @@ final class UnitCompiler
             }
             if ($value instanceof E\Closure) foreach ($value->uses as $dependency) {
                 $key=$dependency->var->name;
-                must(!$dependency->byRef && isset($locals[$key]) &&
+                must((!$dependency->byRef || isset($this->references[$key])) && isset($locals[$key]) &&
                     $locals[$key]->getStartLine()<$locals[$name]->getStartLine(),$dependency,'fixture dependency');
                 $initialize($key);
             }
@@ -4126,7 +4157,8 @@ final class UnitCompiler
         if ($cleanup) {
             $main = $this->lines;
             $this->lines = $this->variables = [];
-            $startup = [];
+            $startup = $cleanupStartup;
+            $this->variables=$sharedCleanup;
             if (isset($cleanup[0][0]) && ($snapshot=$cleanup[0][0]->getAttribute('environmentSnapshot'))) {
                 $this->privateTemp = true;
                 $this->variables[$snapshot->var->name] = '_before_env';
@@ -4140,7 +4172,7 @@ final class UnitCompiler
                     $entry->expr->name instanceof Identifier && preg_match('/paths$/iD',(string)$entry->expr->name))
                     $this->privateTemp = $this->hasTemporaryFile = true;
             }
-            $this->prepareReferences($cleanup[0]);
+            $this->prepareReferences($cleanup[0],$sharedCleanup);
             foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->statement($stmt);
             $this->lines = [
                 ...$startup,
@@ -4230,7 +4262,7 @@ final class UnitCompiler
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
             }
-            $tree = $this->lowerLaravelImports($flat);
+            $tree = $this->localTestTraits($this->lowerLaravelImports($flat));
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
             foreach (pestDeclarations($this->registrationGroups($this->environmentCleanup($this->conditionalGroups($tree))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
