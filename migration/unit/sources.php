@@ -44,6 +44,7 @@ trait UnitSources
     }
 
     private array $sourceHashes = [];
+    private array $concurrencyProbes = [];
 
     private array $applicationFunctions = [];
 
@@ -88,6 +89,9 @@ trait UnitSources
         sort($paths,SORT_STRING);
         foreach ($paths as $path) {
             $source = file_get_contents($path);
+            if (preg_match('~/(tests/Support/[A-Za-z0-9_/]+/concurrency_probe\.php)$~D',$path,$m) &&
+                !preg_match('/\b(?:Pest|PHPUnit|test|describe|it)\s*[\\\\(]/i',$source))
+                $this->concurrencyProbes[$m[1]]=hash('sha256',$source);
             $tree = $this->sourceTree($source,$path);
             $strict = false;
             foreach ($tree as $stmt) {
@@ -102,6 +106,9 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && ($node->getMethod('getKind') || $node->getMethod('getIntegrationSystem') ||
+                        ($node->getMethod('kinds') && $node->getMethod('load'))))
+                        $this->definitionSources[$name]=[$hash,$node,$imports];
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\Support\\') &&
                         $this->connectionGuard($node,$imports)) $this->connectionGuards[$name]=$hash;
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\') && $node->getMethod('all'))

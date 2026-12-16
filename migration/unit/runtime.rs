@@ -822,3 +822,24 @@ fn check_preset(groups: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+fn local_store_unavailable() -> bool {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 9000));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return true;
+    };
+    let limit = Some(Duration::from_secs(2));
+    if stream.set_read_timeout(limit).is_err()
+        || stream.set_write_timeout(limit).is_err()
+        || stream
+            .write_all(b"GET /minio/health/live HTTP/1.0\r\nHost: 127.0.0.1:9000\r\n\r\n")
+            .is_err()
+    {
+        return true;
+    }
+    let mut prefix = [0; 5];
+    stream.read_exact(&mut prefix).is_err() || &prefix != b"HTTP/"
+}

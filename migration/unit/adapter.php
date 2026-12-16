@@ -210,6 +210,26 @@ final class FixtureChild
         return (new \PhpParser\PrettyPrinter\Standard)->prettyPrint($tree);
     }
 
+    public static function probe(array $indexed,string $path,string $id,string $log,string $duration,string $out): self
+    {
+        if (!defined('UNIT_PRIVATE_TEMP') || !\app()->environment('testing') ||
+            !preg_match('/^[0-9]{1,12}$/D',$id) || !preg_match('/^[1-9][0-9]{0,3}$/D',$duration))
+            throw new \LogicException('Expected an isolated testing probe');
+        TemporaryFiles::check($log);
+        TemporaryFiles::check($out);
+        $root=realpath(\base_path());
+        $file=realpath($path);
+        if (!$root || !$file || $file!==$path || !str_starts_with($file,$root.'/tests/Support/') ||
+            basename($file)!=='concurrency_probe.php' ||
+            ($indexed[substr($file,strlen($root)+1)] ?? null)!==hash_file('sha256',$file))
+            throw new \LogicException('Missing or changed concurrency probe');
+        $ports=[0=>['file','/dev/null','r'],1=>['file',$out,'a'],2=>['file',$out,'a']];
+        $env=[...getenv(),'CACHE_STORE'=>'redis','APP_ENV'=>'testing'];
+        $handle=proc_open([PHP_BINARY,$file,$id,$log,$duration],$ports,$pipes,null,$env);
+        if (!is_resource($handle)) throw new \RuntimeException('Cannot start test probe');
+        return new self($handle);
+    }
+
     public static function start(string $code,bool $output): array
     {
         if (!defined('UNIT_PRIVATE_TEMP')) throw new \LogicException('Expected private process');

@@ -7,11 +7,58 @@ trait UnitInactive
 {
     private bool $preserveInactive = false;
 
+    // Recognize a shared local health check. Never include the source
+    // closure or turn arbitrary socket expressions into network calls.
+    private function localHealthHooks(array $tree): array
+    {
+        $health=<<<'PHP'
+function (): bool {
+    $connection = @fsockopen('127.0.0.1', 9000, $errno, $errstr, 1);
+    if ($connection === false) {
+        return true;
+    }
+    stream_set_timeout($connection, 2);
+    @fwrite($connection, "GET /minio/health/live HTTP/1.0\r\nHost: 127.0.0.1:9000\r\n\r\n");
+    $statusLine = @fgets($connection, 128);
+    fclose($connection);
+    return !is_string($statusLine) || !str_starts_with($statusLine, 'HTTP/');
+}
+PHP;
+        $checks=[];
+        foreach ($tree as $statement) {
+            if (!$statement instanceof T\Expression) continue;
+            $node=$statement->expr;
+            if ($node instanceof E\Assign && $node->var instanceof E\Variable && is_string($node->var->name)) {
+                unset($checks[$node->var->name]);
+                if ($node->expr instanceof E\Closure && (new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($node->expr)===$health)
+                    $checks[$node->var->name]=true;
+                continue;
+            }
+            if (!$checks) continue;
+            $probe=new E\FuncCall(new PhpParser\Node\Name('localHealthUnavailable'),[],['localHealth'=>true]);
+            if ($node instanceof E\MethodCall && $node->name instanceof Identifier && (string)$node->name==='skip' &&
+                ($arg=$node->args[0]->value ?? null) instanceof E\Variable && isset($checks[$arg->name])) {
+                $node->args[0]->value=$probe;
+            }
+            if (called($node,['afterEach']) && ($hook=$node->args[0]->value ?? null) instanceof E\Closure &&
+                count($hook->uses)===1 && !$hook->uses[0]->byRef && isset($checks[$name=$hook->uses[0]->var->name]) &&
+                ($first=$hook->stmts[0] ?? null) instanceof T\If_ && !$first->else && !$first->elseifs &&
+                count($first->stmts)===1 && $first->stmts[0] instanceof T\Return_ && !$first->stmts[0]->expr &&
+                $first->cond instanceof E\FuncCall && !$first->cond->args && $first->cond->name instanceof E\Variable &&
+                $first->cond->name->name===$name) {
+                $hook->uses=[];
+                $hook->stmts=[new T\If_(new E\BooleanNot($probe),['stmts'=>array_slice($hook->stmts,1)])];
+            }
+        }
+        return $tree;
+    }
+
     // Lower a simple conditional group to the same runtime predicate on
     // each direct child. Keep the original tree intact for the inventory.
     private function conditionalGroups(array $tree): array
     {
         if (!$this->preserveInactive) return $tree;
+        $tree=$this->localHealthHooks($tree);
         foreach ($tree as $index=>$statement) {
             if (!$statement instanceof T\Expression) continue;
             $call = $statement->expr;

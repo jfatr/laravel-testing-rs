@@ -129,6 +129,8 @@ trait UnitDatasetExpressions
         $enum = $this->enumSources[$class][1];
         $evaluate = fn(E $e)=>$this->enumPredicate($e,$case,$param,$internal);
         if ($expr instanceof E\Variable && $expr->name===$param) return (string)$case->name;
+        if ($internal && $expr instanceof E\ConstFetch && in_array((string)$expr->name,['true','false'],true))
+            return (string)$expr->name==='true';
         if ($expr instanceof S\Int_) return $expr->value;
         if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Name && $expr->name instanceof Identifier &&
             ($internal ? (string)$expr->class==='self' : ltrim($this->name($expr->class,true),'\\')===$class)) {
@@ -248,6 +250,96 @@ trait UnitDatasetExpressions
     }
 
     // Fold two finite provider loops into the named rows they append.
+    private array $definitionSources=[];
+
+    private function definitionName(Name $name,string $scope,array $imports): string
+    {
+        if ($name instanceof Name\FullyQualified) return (string)$name;
+        must($name->isUnqualified(),$name,'definition alias');
+        return $imports[strtolower((string)$name)] ?? substr($scope,0,strrpos($scope,'\\')+1).$name;
+    }
+
+    private function definitionValue(string $name,string $getter,E $source): array
+    {
+        for ($depth=0;$depth<8;$depth++) {
+            must(isset($this->definitionSources[$name]),$source,'indexed definition '.$name);
+            [$this->sourceHashes[$name],$node,$imports]=$this->definitionSources[$name];
+            must(!$node->getMethod('__construct'),$source,'definition constructor');
+            if ($method=$node->getMethod($getter)) {
+                must($method->isPublic() && !$method->isStatic() && !$method->params &&
+                    count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+                    ($value=$method->stmts[0]->expr),$source,'literal definition getter');
+                if ($value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+                    (string)$value->class==='self' && $value->name instanceof Identifier) {
+                    foreach ($node->getConstants() as $decl) foreach ($decl->consts as $constant)
+                        if ((string)$constant->name===(string)$value->name) return [$constant->value,$name,$imports];
+                }
+                return [$value,$name,$imports];
+            }
+            must($node->extends,$source,'missing definition getter');
+            $name=$this->definitionName($node->extends,$name,$imports);
+        }
+        throw new DomainException('definition inheritance depth');
+    }
+
+    // Expand a closed registry of constructor-free definitions. Validate
+    // every member, including excluded rows, before returning a dataset.
+    private function registryDataset(E\Closure $fn): ?E\Array_
+    {
+        [$init,$loop,$end]=$fn->stmts;
+        if (!$loop instanceof T\Foreach_ || !$loop->expr instanceof E\StaticCall ||
+            !$loop->expr->class instanceof Name || !$loop->expr->name instanceof Identifier ||
+            (string)$loop->expr->name!=='kinds' || $loop->expr->args) return null;
+        $class=ltrim($this->name($loop->expr->class,true),'\\');
+        if (!isset($this->definitionSources[$class])) return null;
+        [$this->sourceHashes[$class],$registry,$imports]=$this->definitionSources[$class];
+        $pp=new PhpParser\PrettyPrinter\Standard;
+        must(!$loop->keyVar && !$loop->byRef && $loop->valueVar instanceof E\Variable &&
+            is_string($key=$loop->valueVar->name) && $end instanceof T\Return_ && $end->expr instanceof E\Variable &&
+            is_string($table=$end->expr->name) && $key!==$table && $pp->prettyPrint([$init])==='$'.$table.' = [];' &&
+            count($loop->stmts)===1 && ($if=$loop->stmts[0]) instanceof T\If_ && !$if->else && !$if->elseifs &&
+            $pp->prettyPrint($if->stmts)==='$'.$table.'[$'.$key.'] = [$'.$key.'];' &&
+            $if->cond instanceof E\MethodCall && $if->cond->name instanceof Identifier &&
+            $pp->prettyPrintExpr($if->cond)===$loop->expr->class.'::get($'.$key.')->getIntegrationSystem()->'.$if->cond->name.'()',
+            $fn,'filtered registry provider');
+        $load=$registry->getMethod('load');
+        $all=$registry->getMethod('all');
+        $get=$registry->getMethod('get');
+        must($load && $all && $get && $load->isStatic() && !$load->params &&
+            str_contains($pp->prettyPrint($all->stmts),'self::load()') &&
+            str_contains($pp->prettyPrint($registry->getMethod('kinds')->stmts),'array_keys(self::all())') &&
+            str_contains($pp->prettyPrint($get->stmts),'return $definitions[$kind];') &&
+            str_contains($pp->prettyPrint($load->stmts),'$collected[$instance->getKind()] = $instance;'),
+            $fn,'registry mapping');
+        $items=$seen=[];
+        foreach ($load->stmts as $stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                !$stmt->expr->var instanceof E\Variable || $stmt->expr->var->name!=='candidates' ||
+                !$stmt->expr->expr instanceof E\Array_) continue;
+            foreach ($stmt->expr->expr->items as $item) {
+                must($item && !$item->unpack && !$item->byRef && !$item->key && $item->value instanceof E\ClassConstFetch &&
+                    $item->value->class instanceof Name && (string)$item->value->name==='class',$fn,'registry member');
+                $member=$this->definitionName($item->value->class,$class,$imports);
+                [$label]=$this->definitionValue($member,'getKind',$fn);
+                [$system,$scope,$aliases]=$this->definitionValue($member,'getIntegrationSystem',$fn);
+                must($label instanceof S\String_ && !isset($seen[$label->value]) &&
+                    $system instanceof E\ClassConstFetch && $system->class instanceof Name &&
+                    $system->name instanceof Identifier,$fn,'registry kind');
+                $seen[$label->value]=true;
+                $enum=$this->definitionName($system->class,$scope,$aliases);
+                must(isset($this->enumSources[$enum]),$fn,'indexed integration enum');
+                [$this->sourceHashes[$enum],$node]=$this->enumSources[$enum];
+                $case=new E\ClassConstFetch(new Name\FullyQualified($enum),$system->name);
+                $predicate=new E\MethodCall(new E\Variable('case'),$if->cond->name);
+                $include=$this->enumPredicate($predicate,$case,'case');
+                must(is_bool($include),$fn,'boolean registry predicate');
+                if ($include) $items[]=new ArrayItem(new E\Array_([new ArrayItem($label)]),$label);
+            }
+        }
+        must($items,$fn,'empty registry selection');
+        return new E\Array_($items,$fn->getAttributes());
+    }
+
     private function loopDataset(E $expr): ?E\Array_
     {
         $fn = $expr;
@@ -257,6 +349,7 @@ trait UnitDatasetExpressions
         } elseif (!$expr instanceof E\Closure || $expr->uses) return null;
         if ($fn->params || $fn->attrGroups || $fn->byRef || !$fn->returnType instanceof Identifier ||
             (string)$fn->returnType!=='array' || !in_array(count($fn->stmts),[3,4],true)) return null;
+        if ($fn instanceof E\Closure && count($fn->stmts)===3 && ($rows=$this->registryDataset($fn))) return $rows;
         $body = $fn->stmts;
         $end = array_pop($body);
         $outer = array_pop($body);

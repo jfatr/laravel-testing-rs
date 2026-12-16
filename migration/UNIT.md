@@ -811,3 +811,22 @@ A Rust callback performs the competing work in the child while the holder
 polls for a lock and commits. Both the group and the case may declare runtime
 skip predicates. Run `bash migration/verify-races.sh` with pcntl and posix
 to exercise the process boundary without a database.
+
+For registries that list constructor-free definitions, index both the
+registry and the definitions with `--sources`, together with the enum used
+to select the rows. The compiler reads literal getters and the enum match
+as syntax. It assumes the default registry has no runtime overrides.
+Regenerate when changing definitions or their registration order.
+
+The local storage fixture recognizes the loopback MinIO health check on
+port 9000. It keeps both the source skip reason and the guard on cleanup.
+Only run these cases with a disposable test bucket. The generated test
+retains the original upload and deletion operations. An indexed
+`tests/Support/*/concurrency_probe.php` is executable application code.
+Include only trusted sources. The isolated CLI runner checks its path,
+digest, temporary files and testing environment before starting the process.
+A real lock test requires a dedicated test Redis store.
+
+Run `bash migration/verify-infrastructure.sh` to test registry expansion,
+a synthetic subprocess, source drift and a simulated unavailable endpoint.
+It needs neither Redis nor MinIO.

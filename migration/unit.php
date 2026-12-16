@@ -495,6 +495,33 @@ final class UnitCompiler
 
     private function fixtureProcess(E\FuncCall $call): string
     {
+        if (count($call->args)===5) {
+            [$command,$descriptors,$pipes,$cwd,$environment]=argsOf($call,5);
+            $pp=new PhpParser\PrettyPrinter\Standard;
+            must($command instanceof E\Array_ && count($command->items)===5 &&
+                $descriptors instanceof E\Array_ && count($descriptors->items)===2 &&
+                $pipes instanceof E\Variable && $pp->prettyPrintExpr($cwd)==='null' &&
+                $pp->prettyPrintExpr($environment)==="[...getenv(), 'CACHE_STORE' => 'redis']",
+                $call,'isolated lock probe configuration');
+            foreach ($command->items as $item) must($item && !$item->key && !$item->byRef && !$item->unpack,$call,'probe argv');
+            [$bin,$script,$id,$log,$time]=array_map(static fn($item)=>$item->value,$command->items);
+            must($bin instanceof E\ConstFetch && (string)$bin->name==='PHP_BINARY' && $script instanceof E\Variable &&
+                $id instanceof E\Cast\String_ && $log instanceof E\Variable && $time instanceof E\Cast\String_ &&
+                $this->concurrencyProbes,$call,'indexed lock probe');
+            $out=null;
+            foreach ($descriptors->items as $i=>$item) {
+                must($item && !$item->byRef && !$item->unpack && $item->key instanceof S\Int_ && $item->key->value===$i+1 &&
+                    $item->value instanceof E\Array_ && count($item->value->items)===3,$call,'probe descriptor');
+                $file=$item->value->items[1]->value;
+                must($file instanceof E\ArrayDimFetch && (!$out || $pp->prettyPrintExpr($file)===$pp->prettyPrintExpr($out)) &&
+                    $pp->prettyPrintExpr($item->value)==="['file', ".$pp->prettyPrintExpr($file).", 'a']",$call,'probe output file');
+                $out=$file;
+            }
+            $this->privateTemp=true;
+            foreach ($this->concurrencyProbes as $name=>$hash) $this->sourceHashes[$name]=$hash;
+            return $this->invoke('FixtureChild::probe('.var_export($this->concurrencyProbes,true).',...$args)',
+                array_map($this->value(...),[$script,$id,$log,$time,$out]));
+        }
         [$command,$descriptors,$pipes] = argsOf($call,3);
         must($command instanceof E\Array_ && count($command->items)===3 && $descriptors instanceof E\Array_ &&
             $pipes instanceof E\Variable && is_string($pipes->name),$call,'fixture process signature');
@@ -573,6 +600,40 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if (called($x,['config']) && count($x->args)===1 && ($settings=$x->args[0]->value ?? null) instanceof E\Array_ &&
+            count($settings->items)===1 && ($disk=$settings->items[0]) && $disk->key instanceof S\String_ &&
+            preg_match('/^filesystems\.disks\.[a-z0-9_]+$/D',$disk->key->value) && $disk->value instanceof E\Array_) {
+            $entries=[];
+            foreach ($disk->value->items as $item) {
+                if (!$item || !$item->key instanceof S\String_ || $item->byRef || $item->unpack) break;
+                $entries[$item->key->value]=$item->value;
+            }
+            if (isset($entries['key'],$entries['secret']) && called($entries['key'],['env']) && called($entries['secret'],['env'])) {
+                $values=[];
+                foreach ($entries as $key=>$entry) {
+                    if ($key==='key' || $key==='secret') {
+                        [$var,$default]=argsOf($entry,2);
+                        must($var instanceof S\String_ && $default instanceof S\String_ &&
+                            preg_match('/^[A-Z][A-Z_0-9]*_MINIO_'.strtoupper($key).'$/D',$var->value),
+                            $entry,'local storage environment');
+                        $values[$key]='\env('.var_export($var->value,true).','.var_export($default->value,true).')';
+                    } else {
+                        if ($entry instanceof E\ConstFetch) $entry=$this->constants[(string)$entry->name] ?? $entry;
+                        must($entry instanceof S\String_ || ($entry instanceof E\ConstFetch &&
+                            (string)$entry->name==='true'),$entry,'local storage literal');
+                        $values[$key]=$entry instanceof S\String_ ? var_export($entry->value,true) : 'true';
+                    }
+                }
+                must(count($entries)===count($disk->value->items) && ($values['endpoint'] ?? null)==="'http://127.0.0.1:9000'" &&
+                    ($values['driver'] ?? null)==="'s3'" && str_ends_with($values['bucket'] ?? '',"-test'") &&
+                    !array_diff(array_keys($entries),['key','secret','region','endpoint','driver','bucket','root','use_path_style_endpoint']),
+                    $x,'local storage test disk');
+                $pairs=[];
+                foreach ($values as $key=>$value) $pairs[]=var_export($key,true).'=>'.$value;
+                return $this->invoke('\config(['.var_export($disk->key->value,true).'=>['.implode(',',$pairs).']])',[]);
+            }
+        }
+        if ($x instanceof E\FuncCall && $x->getAttribute('localHealth')) return 'Bool(local_store_unavailable())';
         if ($x instanceof E\Closure && ($race=$x->getAttribute('lockRace'))) {
             $this->privateTemp=true;
             return $this->invoke('lockRace(...$args)',[$this->callback($x),...array_map($this->value(...),$race)]);
@@ -3654,7 +3715,13 @@ final class UnitCompiler
             $this->variables = [];
         }
         $this->references = [];
+        $preflight=[];
         foreach ($x->getAttribute('skipPredicate',[]) as $skip) {
+            if ($skip[0]->getAttribute('localHealth')) {
+                must($skip[1] instanceof S\String_,$skip[1],'health check skip reason');
+                $preflight[]='if local_store_unavailable() { skip_case(text('.quoteRs($skip[1]->value).'))?; }';
+                continue;
+            }
             $test = $this->value($skip[0]);
             $this->lines[] = 'if ('.$test.').truthy() {';
             $this->skipCase($skip[1]);
@@ -3869,6 +3936,7 @@ final class UnitCompiler
             ? 'let mut app = Application::isolated()?;' : 'let mut app = Application::start()?;');
         if ($this->fakeDisk) array_unshift($this->lines,
             'let _disk_guard = FAKE_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);');
+        if ($preflight) array_unshift($this->lines,...$preflight);
         $this->lines[] = $this->calls ? 'app.finish()' : 'Ok(())';
         $id = 'case_'.$i;
         $attribute = str_starts_with($i,'f') ? '#[cfg_attr(test, test)]' : '#[test]';
