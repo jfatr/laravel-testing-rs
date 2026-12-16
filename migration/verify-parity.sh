@@ -6,6 +6,40 @@ trap 'rm -rf -- "$dest"' EXIT
 suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+test('sequence repeats mixed callbacks and values',function(){
+    $threshold = 1;
+    expect([1,'2',3,2])->sequence(fn($n) => $n->toBeGreaterThanOrEqual($threshold),2)->toHaveCount(4);
+});
+test('sequence preserves keys and values',function(){
+    expect(['x'=>7,'y'=>8])->sequence(
+        function (\Pest\Expectation $entry, $key): void {
+            $key->toBe('x');
+            $entry->toBe(7);
+        },
+        fn($entry,$key) => $entry->toBe(8)->and($key->value)->toBe('y'),
+    );
+});
+test('sequence iterates traversable',function(){
+    expect(new ArrayIterator([1,2,1]))->sequence(1,2);
+});
+test('conditional callbacks retain their subject',function(){
+    $value = 7;
+    expect(7)->when(true, function ($item) use ($value): void {
+        $item->toBe($value)->toBeInt();
+    })->unless(true, fn($item) => $item->toBe(9))->toBe(7);
+});
+test('lazy conditions skip unselected assertions',function(){
+    $enabled = false;
+    expect('word')->when(fn() => $enabled, fn($item) => $item->toBe(1))
+        ->unless(fn() => $enabled, fn($item) => $item->toBeString())->toBe('word');
+});
+test('match dispatches callback and scalar arms',function(){
+    expect(2)->match(fn() => '2',[1=>0,2=>fn($v) => $v->toBeInt()])->toBe(2);
+    expect('3')->match('selected',['other'=>false,'selected'=>3]);
+});
+test('match visits loosely equal callback keys',function(){
+    expect(7)->match(1,['01'=>fn($v) => $v->toBeInt(),1=>fn($v) => $v->toBe(7)]);
+});
 test('recursive key formats',function(){
     expect(['root_key'=>[['inner_key'=>1]]])->toHaveSnakeCaseKeys();
     expect(['outer-key'=>['inner-key'=>2]])->toHaveKebabCaseKeys();
@@ -269,15 +303,23 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==45 || $original!==$actual) {
+if (count($actual)!==52 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 45 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 52 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'
 <?php
+test('short sequence',function(){ expect([1])->sequence(1,2); });
+test('sequence cycle mismatch',function(){ expect([1,2,3])->sequence(1,2); });
+test('sequence wrong key',function(){ expect([1])->sequence(fn($v,$key) => $key->toBe(1)); });
+test('bad when',function(){ expect(false)->when(true,fn($v) => $v->toBeTrue()); });
+test('bad unless',function(){ expect(false)->unless(false,fn($v) => $v->toBeTrue()); });
+test('unhandled option',function(){ expect(3)->match('none',['other'=>3]); });
+test('wrong scalar match',function(){ expect(3)->match(1,[1=>4]); });
+test('wrong callback match',function(){ expect(3)->match(1,[1=>fn($v) => $v->toBe(4)]); });
 test('nested invalid key',function(){ expect(['outer'=>[['badKey'=>1]]])->toHaveSnakeCaseKeys(); });
 test('invalid JSON syntax',function(){ expect('{')->json()->toBeNull(); });
 test('invalid JSON type',function(){ expect(2)->json()->toBe(2); });
@@ -316,11 +358,11 @@ test('wrong type',function () {
     expect($item)->not->toBeNull();
 });
 PHP
-php migration/unit.php "$dest/Negative.php" "$dest/negative"
+php migration/unit.php "$dest/Negative.php" "$dest/negative" || { cat "$dest/negative/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/negative/tests.rs" -o "$dest/negative/bad"
 if "$dest/negative/bad" >"$dest/errors" 2>&1; then exit 1; fi
 trap 'cat "$dest/errors" >&2' ERR
-grep -q '0 passed; 24 failed' "$dest/errors"
+grep -q '0 passed; 32 failed' "$dest/errors"
 for detail in 'wrong runtime type' 'Expected a known class or interface' 'expected iterable for toBeIn' 'missing member' 'Expected a local path string' 'file is not directory'; do
     grep -q "$detail" "$dest/errors"
 done

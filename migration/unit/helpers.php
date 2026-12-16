@@ -538,7 +538,12 @@ trait UnitHelpers
         $guards = [];
         if ($negated && !$single) {
             $label = 'opposite_'.count($this->lines);
+            $predicates = [];
             foreach ($fn->stmts as $stmt) {
+                if ($stmt instanceof T\Foreach_) array_push($predicates,...$this->functionBody($stmt->stmts));
+                else $predicates[] = $stmt;
+            }
+            foreach ($predicates as $stmt) {
                 if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign) continue;
                 must($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall,$call,'negated compound extension');
                 $node = $stmt->expr;

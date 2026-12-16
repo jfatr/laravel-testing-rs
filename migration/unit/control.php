@@ -490,7 +490,19 @@ trait UnitControl
             $targets[$target->name] = true;
             $this->variables[$target->name] = '_'.$role.'_'.$id;
         }
-        if (!$this->calls || $loop->expr instanceof E\Array_) {
+        $start = $this->beginIteration($value,$id,!$this->calls || $loop->expr instanceof E\Array_);
+        if ($loop->valueVar instanceof E\List_) {
+            $before = $this->variables;
+            $this->unpackList($loop->valueVar,"_value_$id");
+            $targets += array_diff_assoc($this->variables,$before);
+        }
+        $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
+        $this->lines[] = '}';
+    }
+
+    private function beginIteration(string $value, int $id, bool $arrayOnly): int
+    {
+        if ($arrayOnly) {
             $this->lines[] = "let Array(_entries_$id) = $value else { return Err(\"expected array for foreach\".into()); };";
             $start = count($this->lines);
             $this->lines[] = "for (_key_$id, _value_$id) in _entries_$id {";
@@ -510,13 +522,7 @@ trait UnitControl
             $this->lines[] = "($pair.get(&Int(0))?, $pair.get(&Int(1))?)";
             $this->lines[] = "} else if let Some(pair) = _items_$id.next() { pair } else { break };";
         }
-        if ($loop->valueVar instanceof E\List_) {
-            $before = $this->variables;
-            $this->unpackList($loop->valueVar,"_value_$id");
-            $targets += array_diff_assoc($this->variables,$before);
-        }
-        $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
-        $this->lines[] = '}';
+        return $start;
     }
 
     private function functionBody(array $body): array

@@ -140,7 +140,7 @@ test('passes named function as a callback',function () {
 });
 PHP
 compile_suite() {
-    php migration/unit.php "$dest/$1.php" "$dest/$1" "$dest/helper.php"
+    php migration/unit.php "$dest/$1.php" "$dest/$1" "$dest/helper.php" || { cat "$dest/$1/report.json"; exit 1; }
     rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
 }
 compile_suite input
@@ -170,11 +170,27 @@ compile_suite invalid
 if "$dest/invalid/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 3 failed' "$dest/errors"
 grep -q 'Expected 3 rows, got 2' "$dest/errors"
-sed 's/->toExpose/->not->toExpose/' "$dest/compound.php" > "$dest/opposite.php"
-status=0
-php migration/unit.php "$dest/opposite.php" "$dest/opposite" "$dest/helper.php" || status=$?
-test "$status" = 2
-grep -q 'negated compound extension' "$dest/opposite/report.json"
+cat > "$dest/opposite.php" <<'PHP'
+<?php
+test('missing column stops the loop',function(){
+    expect(['a'=>1])->not->toExpose(['a','b','c'])->toBeArray();
+});
+test('custom checks in callbacks',function(){
+    expect([['a'=>1],['a'=>2]])->sequence(fn($v) => $v->toExpose(['a']));
+    expect(['a'=>1])->when(true,fn($v) => $v->toExpose(['a']));
+});
+PHP
+compile_suite opposite
+UNIT_REPORT_CHECKS=1 "$dest/opposite/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+test "$(grep -c ': 3 checks' "$dest/checks")" = 2
+cat > "$dest/allfound.php" <<'PHP'
+<?php
+test('all keys present',function(){ expect(['a'=>1])->not->toExpose(['a']); });
+test('empty loop has no failed predicate',function(){ expect([])->not->toExpose([]); });
+PHP
+compile_suite allfound
+if "$dest/allfound/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 2 failed' "$dest/errors"
 
 cat > "$dest/inspection.php" <<'PHP'
 <?php
