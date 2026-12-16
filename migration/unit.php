@@ -39,7 +39,7 @@ final class UnitCompiler
         'STR_PAD_LEFT','STR_PAD_RIGHT','STR_PAD_BOTH','PHP_QUERY_RFC3986','PHP_QUERY_RFC1738','ARRAY_FILTER_USE_KEY','ARRAY_FILTER_USE_BOTH','PHP_EOL','NAN','INF','CURLE_COULDNT_CONNECT','CURLE_COULDNT_RESOLVE_HOST',
         'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
         'PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
-                'JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
+                'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const ARRAY_CALLBACKS = ['file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
@@ -67,7 +67,7 @@ final class UnitCompiler
         'strrpos','strpos','stripos','strrchr','mb_strpos','mb_strcut','mb_convert_case','mb_convert_encoding',
         'is_scalar','is_object','is_callable','is_iterable','is_countable','class_exists','method_exists',
         'property_exists','get_class','get_debug_type','get_object_vars','date','strtotime',
-        'getrusage','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
+        'memory_get_usage','hrtime','mb_check_encoding','memory_reset_peak_usage','memory_get_peak_usage','getrusage','gethostname','value','activity','getimagesizefromstring','microtime','sqrt','pow','fmod','log10','array_change_key_case','chunk_split','wordwrap','nl2br',
         'app','now','today','config','route','collect','auth','resolve','tenant','fake','data_get','__',
         'str_repeat','mb_strlen','strlen','count','trim','strtolower','strtoupper','array_values','array_keys',
         'array_merge','array_column','array_unique','array_diff','str_contains','str_starts_with','str_ends_with',
@@ -103,14 +103,17 @@ final class UnitCompiler
         $parts = $class->getParts();
         $first = strtolower($parts[0]);
         must(!$class->isRelative() && !in_array($first,['self','parent','static'],true),$class,'relative class');
+        if ($class->isUnqualified() && isset($this->namedDoubles[$first])) {
+            return '\\'.($this->doubleNamespace!=='' ? $this->doubleNamespace.'\\' : '').$class;
+        }
         if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
         if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
-        if (!$type && in_array($name,['Bus','DB','Http','Queue','Cache','Mail','Storage','Event','Log','Notification'],true)) {
+        if (!$type && in_array($name,['Schema','Bus','DB','Http','Queue','Cache','Mail','Storage','Event','Log','Notification'],true)) {
             return '\\Illuminate\\Support\\Facades\\'.$name;
         }
         if (!$type && $name==='Str') return '\\Illuminate\\Support\\Str';
-        if (isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
+        if (isset($this->fixtureClasses[$name]) || isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
         must(in_array($name,[
             'PHPUnit\\Framework\\Constraint\\IsEqual','PHPUnit\\Framework\\Constraint\\IsIdentical',
@@ -119,7 +122,9 @@ final class UnitCompiler
             'Sentry\\ClientBuilder','Sentry\\State\\Hub','Sentry\\SentrySdk','Sentry\\Transport\\ResultStatus',
             'Sentry\\Transport\\Result','Illuminate\\Database\\Schema\\Builder',
             'ReflectionClassConstant','ReflectionObject','Cron\\CronExpression','Dotenv\\Dotenv',
-            'Sentry\\Event','Sentry\\Transport\\TransportInterface','League\\Flysystem\\UnableToReadFile',
+            'Sentry\\Breadcrumb','Sentry\\ClientBuilder','Sentry\\Transport\\Result','Sentry\\Transport\\ResultStatus',
+            'Sentry\\Laravel\\Http\\SetRequestMiddleware','Sentry\\Tracing\\Span','Sentry\\Tracing\\SpanContext',
+            'Laravel\\Telescope\\Telescope','Sentry\\Event','Sentry\\Transport\\TransportInterface','League\\Flysystem\\UnableToReadFile',
             'Laravel\\Vapor\\VaporJobTimedOutException','DirectoryTree\\ImapEngine\\Message',
             'ReflectionEnum','ReflectionEnumUnitCase','ReflectionEnumBackedCase','Laravel\\Octane\\CurrentApplication',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Collections\\MediaCollection',
@@ -144,10 +149,16 @@ final class UnitCompiler
             'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
             'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
-            'Dom\\HTMLDocument','BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
+            'Dom\\HTMLDocument','Psr\\Http\\Message\\StreamInterface','BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
             'Webklex\\PHPIMAP\\Support\\AttachmentCollection','Webklex\\PHPIMAP\\Connection\\Protocols\\Response',
             'Symfony\\Component\\Mime\\Email','Symfony\\Component\\Mailer\\SentMessage',
-            'GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
+            'Minishlink\\WebPush\\VAPID','GuzzleHttp\\Psr7\\FnStream','Webklex\\PHPIMAP\\Support\\FolderCollection',
+            'League\\Flysystem\\UnableToCheckExistence','League\\Flysystem\\UnableToListContents',
+            'Laravel\\Octane\\Events\\RequestReceived','Laravel\\Octane\\ApplicationGateway','Laravel\\Octane\\ApplicationFactory','Laravel\\Octane\\Events\\TaskReceived',
+            'GuzzleHttp\\Exception\\ConnectException',
+            'PragmaRX\\Google2FA\\Google2FA','NunoMaduro\\Essentials\\Configurables\\SetDefaultPassword',
+            'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
+            'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
             'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry',
             'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
@@ -157,7 +168,7 @@ final class UnitCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called');
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called: '.$name);
         return '\\'.$name;
     }
 
@@ -347,6 +358,13 @@ final class UnitCompiler
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
             }
+            if (in_array($method,['assertDownload','assertHasSubject','assertHasTo','assertHasCc','assertHasBcc',
+                'assertHasFrom','assertHasReplyTo','assertSeeInHtml','assertSeeInText','assertHasAttachment'],true)) {
+                $guard = $method==='assertDownload' ? 'httpResponse' : 'mailable';
+                $this->call($guard.'($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
             if (count($checks)===1 && $this->fakeAssertion($check,$response)) continue;
             if (in_array($method,['assertExists','assertMissing','assertDirectoryEmpty','assertEmpty','assertCount'],true)) {
                 must(!$check->isFirstClassCallable(),$check,'filesystem assertion callable');
@@ -513,6 +531,15 @@ final class UnitCompiler
         if ($x instanceof E\PreInc && $x->var instanceof E\Variable && is_string($x->var->name) && isset($this->variables[$x->var->name])) {
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
+        }
+        if ($x instanceof E\Assign && $x->var instanceof E\StaticPropertyFetch) {
+            return $this->invoke('('.$this->doubleProperty($x->var).' = $args[0])',[$this->value($x->expr)]);
+        }
+        if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
+            $x->name instanceof PhpParser\Node\VarLikeIdentifier &&
+            in_array((string)$x->name,['filterUsing','tagUsing'],true) &&
+            $this->name($x->class)==='\\Laravel\\Telescope\\Telescope') {
+            return $this->invoke('\\Laravel\\Telescope\\Telescope::$'.$x->name,[]);
         }
         if (called($x,['putenv'])) {
             [$setting] = argsOf($x,1);
@@ -710,7 +737,7 @@ final class UnitCompiler
                 $target = $this->invoke('verifiedFake($args[0],'.var_export($class,true).','.var_export($hash,true).')',[$this->value($x->var)]);
                 return $this->call('$args[0]->'.$member,$x,[$target]);
             }
-            must($x instanceof E\PropertyFetch || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation');
+            must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);
             if ($x instanceof E\MethodCall && $x->var->getAttribute('fakeReceiver')) {
                 must(!$x->isFirstClassCallable(),$x,'fake callable');
@@ -725,10 +752,10 @@ final class UnitCompiler
         if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
             $x->name instanceof PhpParser\Node\VarLikeIdentifier) {
             $symbol = $this->name($x->class).'::$'.$x->name;
-            must(in_array($symbol,['\\Illuminate\\Database\\Schema\\Builder::$defaultStringLength',
+            if (in_array($symbol,['\\Illuminate\\Database\\Schema\\Builder::$defaultStringLength',
                 '\\Laravel\\Telescope\\Telescope::$hiddenRequestHeaders',
-                '\\Laravel\\Telescope\\Telescope::$hiddenRequestParameters'],true),$x,'unsupported static property');
-            return $this->invoke($symbol,[]);
+                '\\Laravel\\Telescope\\Telescope::$hiddenRequestParameters'],true)) return $this->invoke($symbol,[]);
+            return $this->invoke($this->doubleProperty($x),[]);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof E\New_ && $x->name->class instanceof Name &&
             str_starts_with($this->name($x->name->class),'\\App\\')) {
@@ -750,7 +777,7 @@ final class UnitCompiler
             return $this->invoke('\\Closure::bind(fn()'.$type.' => $this->'.$reader->expr->name.
                 ',$args[0],'.$class.'::class)()',[$this->value($object)]);
         }
-        if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
+        if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
@@ -1270,7 +1297,7 @@ final class UnitCompiler
             return $this->call('applicationFunction('.var_export($name,true).','.var_export($hash,true).')',$x);
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Name) throw new DomainException('unsupported function '.$x->name);
-        throw new DomainException('unsupported value '.$x->getType());
+        throw new DomainException('line '.$x->getStartLine().' unsupported value '.$x->getType().($x instanceof E\ConstFetch ? ' '.$x->name : ''));
     }
 
     private function simpleKey($x): bool
@@ -1796,6 +1823,21 @@ final class UnitCompiler
             $this->assignLocal($x->var->var->name,$updated);
             return;
         }
+        if ($x instanceof E\Assign && ($x->var instanceof E\StaticPropertyFetch ||
+            ($x->var instanceof E\ArrayDimFetch && $x->var->var instanceof E\StaticPropertyFetch))) {
+            $target = $x->var;
+            $values = [];
+            $suffix = '';
+            if ($target instanceof E\ArrayDimFetch) {
+                if ($target->dim) $values[] = $this->value($target->dim);
+                $suffix = $target->dim ? '[$args[0]]' : '[]';
+                $target = $target->var;
+            }
+            $symbol = $this->doubleProperty($target).$suffix.' = $args['.count($values).']';
+            $values[] = $this->value($x->expr);
+            $this->invoke('('.$symbol.')',$values);
+            return;
+        }
         if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch) {
             $this->updateArray($x->var,$x->expr);
             return;
@@ -1838,6 +1880,13 @@ final class UnitCompiler
             $object = $this->value($x->var->var);
             $val = $this->value($x->expr);
             $this->invoke('($args[0]->'.$x->var->name.' = $args[1])',[$object,$val]);
+            return;
+        }
+        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE && called($x->expr,['base_path'])) {
+            [$file] = argsOf($x->expr,1);
+            must($file instanceof S\String_ && preg_match('~^routes/[a-zA-Z0-9_-]+[.]php$~D',$file->value),
+                $x,'literal route filename');
+            $this->invoke('(static function () { require \\base_path('.var_export($file->value,true).'); })()',[]);
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable) throw new DomainException('dynamic assignment');
@@ -2001,7 +2050,7 @@ final class UnitCompiler
                 }
                 if ($negated) must(count($call->args)===1,$call,'negated exception with message');
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
-                    !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && (string)$subject->returnType==='mixed')) &&
+                    !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
                         $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
@@ -2342,7 +2391,7 @@ final class UnitCompiler
         must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
             $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
         $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
-        if ($inline && isset($args[1]) && ($args[1] instanceof E\ClassConstFetch ||
+        if ($inline && isset($args[1]) && ($args[1] instanceof E\Variable || $args[1] instanceof E\ClassConstFetch ||
             $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||
             ($args[1] instanceof E\MethodCall &&
                 ($args[1]->var instanceof E\ClassConstFetch || $args[1]->var instanceof E\StaticCall)) ||
@@ -2363,7 +2412,7 @@ final class UnitCompiler
     // helper code during discovery or defer side effects until after setup.
     private function datasetBuilder(E $value): bool
     {
-        if ($this->constantValue($value) || $this->repeatedString($value)) return true;
+        if ($value->getAttribute('uuidDataset') || $this->constantValue($value) || $this->repeatedString($value)) return true;
         if ($value instanceof E\UnaryMinus || $value instanceof E\Cast\Object_ ||
             $value instanceof E\Cast\Int_ || $value instanceof E\Cast\String_) return $this->datasetBuilder($value->expr);
         if ($value instanceof E\ArrowFunction && !$value->byRef && !$value->attrGroups) return true;
@@ -2382,7 +2431,7 @@ final class UnitCompiler
             foreach (argsOf($value,2) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return true;
         }
-        if (called($value,['intdiv','range','str_split','chunk_split','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
+        if (called($value,['strlen','intdiv','range','str_split','chunk_split','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
             'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','md5','sha1','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return (string)$value->name!=='str_replace' || count($value->args)===3;
@@ -2390,6 +2439,27 @@ final class UnitCompiler
         if (!$value instanceof E\FuncCall || !$value->name instanceof Name ||
             !$value->name->isUnqualified() || $value->isFirstClassCallable()) return false;
         $fn = $this->helpers[(string)$value->name][0] ?? null;
+        if ($fn && !$fn->byRef && count($fn->stmts)===1 && $fn->stmts[0] instanceof T\Return_) {
+            $result = $fn->stmts[0]->expr;
+            if ($result instanceof E\Array_ || $result instanceof E\ArrowFunction || called($result,['array_replace_recursive'])) {
+                foreach ($value->args as $arg) {
+                    if ($arg->byRef || ($arg->unpack && !called($arg->value,['array_fill'])) || !$this->datasetBuilder($arg->value)) return false;
+                }
+                if ($result instanceof E\ArrowFunction) return true;
+                if (!(new PhpParser\NodeFinder)->findFirst($result,static fn($node)=>
+                    $node instanceof E && !($node instanceof E\Array_ || $node instanceof E\Variable ||
+                        $node instanceof S\String_ || $node instanceof S\Int_ || $node instanceof E\ConstFetch ||
+                        (called($node,['array_filter','array_replace_recursive']) && count($node->args)<=2)))) return true;
+            }
+        }
+        if ($fn && $fn->returnType instanceof Identifier && (string)$fn->returnType==='array' &&
+            count($fn->stmts)===3 && $fn->stmts[1] instanceof T\For_ && $fn->stmts[2] instanceof T\Return_) {
+            foreach (argsOf($value,1) as $arg) if (!$arg instanceof S\Int_ || $arg->value>1000) return false;
+            foreach ((new PhpParser\NodeFinder)->findInstanceOf($fn->stmts,E\FuncCall::class) as $call) {
+                if (!$call->name instanceof Name || !isset($this->helpers[(string)$call->name])) return false;
+            }
+            return true;
+        }
         if (!$fn || !$fn->returnType instanceof Identifier || !in_array((string)$fn->returnType,['string','array'],true)) return false;
         foreach ($value->args as $arg) {
             if ($arg->byRef || $arg->unpack || !$this->constantValue($arg->value)) return false;
@@ -2515,7 +2585,12 @@ final class UnitCompiler
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $label = $this->caseLabel($x,$parents,$dataset);
-        must($body instanceof E\Closure && count($body->params) >= count($params) && !$body->byRef &&
+        // A single bound closure may return all positional arguments.
+        // Evaluate it exactly once after setup (it can reference $this).
+        $tuple = $body instanceof E\Closure && count($body->params)>1 && count($params)===1 &&
+            ($params[0] instanceof E\ArrowFunction || $params[0] instanceof E\Closure) &&
+            !$params[0]->params && ($body->params[0]->type instanceof Identifier || $body->params[0]->type instanceof Name) && !in_array((string)$body->params[0]->type,['Closure','callable'],true);
+        must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
         $this->usesHelperCells = false;
@@ -2550,13 +2625,25 @@ final class UnitCompiler
         }
         $setupChecks = $this->checks;
         $this->lines[] = 'let _setup_checks = _checks.get();';
+        if ($tuple) {
+            $result = $this->invoke('asClosure($args[0])()',[$this->callback($params[0])]);
+            $this->lines[] = 'let _args = '.$result.';';
+            $this->lines[] = 'assert!(_args.check("toHaveCount",&Int('.count($body->params).'))?);';
+        }
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
+            if ($tuple) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'bound dataset parameter');
+                $resolved = $this->checkedType($type,'_args.get(&Int('.$j.'))?');
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
+                continue;
+            }
             $value = $params[$j] ?? $param->default;
             must($value && (isset($params[$j]) || $this->constantValue($value)),$param,'missing dataset argument');
             if ($value instanceof E\ArrowFunction || $value instanceof E\Closure) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups &&
-                    ($type instanceof Name || ($type instanceof Identifier &&
+                    ($type instanceof Name || $type instanceof PhpParser\Node\NullableType || ($type instanceof Identifier &&
                     in_array((string)$type,['string','int','bool','float','array','callable','mixed'],true))),
                     $param,'ambiguous bound dataset parameter');
                 // Dataset closures are created outside the test's parameter scope.
@@ -2704,9 +2791,11 @@ final class UnitCompiler
         $this->sourceHashes = [];
         $this->namedDoubles = [];
         $this->doubleLoader = null;
+        $this->doubleNamespace = '';
         $this->helpers = $this->fixtures;
         $this->constants = $this->fixtureConstants;
-        $this->datasets = $this->imports = $this->required = [];
+        $this->datasets = $this->sharedDatasets;
+        $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
         $tree = $this->sourceTree($source,$path);
         $inventory = new PestInventory;
@@ -2722,6 +2811,7 @@ final class UnitCompiler
                 if ($entry instanceof T\Namespace_) {
                     must(!$this->namespaced && $entry->name && $entry->name->getFirst()==='Tests',$entry,'unsupported namespace');
                     $this->namespaced = true;
+                    $this->doubleNamespace = (string)$entry->name;
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
             }
@@ -2741,7 +2831,7 @@ final class UnitCompiler
                     }
                     continue;
                 }
-                if ($stmt instanceof T\Class_ && !$this->namespaced && $stmt->name) {
+                if ($stmt instanceof T\Class_ && $stmt->name) {
                     $key = strtolower((string)$stmt->name);
                     must(!isset($this->namedDoubles[$key]),$stmt,'duplicate named double');
                     $this->namedDoubles[$key] = $stmt;
@@ -2882,7 +2972,7 @@ final class UnitCompiler
             $fn = $mode ? 'invokeStrict' : 'invokeService';
             $header = $mode ? '' : "require __DIR__.'/strict.php';\nrequire __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
-            $scope = $loaders ? "namespace {\n$loaders\n}\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
+            $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
             $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;
             $bindings .= "function $fn(int \$id,array \$args): mixed {\n    return match (\$id) {\n";
             foreach ($this->bindings as $symbol=>$id) {

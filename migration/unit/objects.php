@@ -10,32 +10,51 @@ trait UnitObjects
     private array $namedDoubles = [];
     private array $doubleLoaders = [];
     private ?string $doubleLoader = null;
+    private string $doubleNamespace = '';
 
     // A batch can include unrelated application interfaces. Declare each
     // file's doubles lazily, after bootstrap, preserving their PHP names.
     private function registerDoubles(): void
     {
         global $pp;
-        $body = '';
+        $body = $reset = '';
+        $prefix = $this->doubleNamespace === '' ? '' : $this->doubleNamespace.'\\';
         foreach ($this->namedDoubles as $key=>$class) {
             $stream = $class->isFinal() && $class->getMethod('stream_open') &&
                 $class->getMethod('stream_read') && $class->getMethod('stream_eof');
             $probe = $class->isFinal() && $class->getTraitUses();
-            must(!isset($this->imports[$key]) && ($class->implements || $class->extends || $stream || $probe) &&
+            $stateful = $class->isFinal() && $class->getProperties() &&
+                !array_filter($class->getProperties(),static fn($p)=>!$p->isStatic());
+            must(!isset($this->imports[$key]) && ($class->implements || $class->extends || $stream || $probe || $stateful) &&
                 !$class->isAbstract(),$class,'expected a concrete named double');
-            foreach ($class->stmts as $stmt) {
-                must(!($stmt instanceof T\Property && $stmt->isStatic()),$stmt,'static property in named double');
+            $name = $prefix.$class->name;
+            foreach ($class->getProperties() as $property) {
+                if (!$property->isStatic()) continue;
+                foreach ($property->props as $prop) {
+                    must($prop->default && $this->constantValue($prop->default),$property,'static double default');
+                    $reset .= "(new \\ReflectionProperty('$name', '$prop->name'))->setValue(null, "
+                        .$pp->prettyPrintExpr($this->doubleNode($prop->default)).");\n";
+                }
             }
-            $name = (string)$class->name;
             $body .= "if (class_exists('$name',false) || interface_exists('$name',false) || trait_exists('$name',false)) "
                 ."throw new \\Error('Named double already loaded: $name');\n";
             $body .= $pp->prettyPrint([$this->doubleNode($class)])."\n";
         }
         $mode = (int)$this->strict;
-        $id = 'pestRustDouble_'.hash('sha256',$mode.$body);
-        $this->doubleLoaders[$mode][$id] = "function $id(): void {\n"
-            ."static \$loaded = false;\nif (\$loaded) return;\n".$body."\$loaded = true;\n}";
-        $this->doubleLoader = '\\'.$id;
+        $id = 'pestRustDouble_'.hash('sha256',$mode.$prefix.$body);
+        $this->doubleLoaders[$mode][$id] = "namespace $this->doubleNamespace {\nfunction $id(): void {\n"
+            ."static \$loaded = false;\nif (\$loaded) {\n".$reset."return;\n}\n".$body."\$loaded = true;\n}\n}";
+        $this->doubleLoader = '\\'.$prefix.$id;
+    }
+
+    private function doubleProperty(E\StaticPropertyFetch $property): string
+    {
+        must($property->class instanceof Name && $property->class->isUnqualified() &&
+            $property->name instanceof PhpParser\Node\VarLikeIdentifier,$property,'literal static property');
+        $class = $this->namedDoubles[strtolower((string)$property->class)] ?? null;
+        $member = $class?->getProperty((string)$property->name);
+        must($member && $member->isStatic() && $member->isPublic(),$property,'public double property');
+        return $this->name($property->class).'::$'.$property->name;
     }
 
     private function variableConstructor(E\New_ $new): string
@@ -128,7 +147,7 @@ trait UnitObjects
                 ]);
                 return new E\FuncCall($closure,$this->doubleNode($node->args));
             }
-            must(called($node,[...self::FUNCTIONS,'array_shift','abort','compact','end','reset']) &&
+            must(called($node,[...self::FUNCTIONS,'hash_init','hash_update','hash_final','array_shift','abort','compact','end','reset']) &&
                 !isset($this->helpers[(string)$node->name]),$node,'unsupported function in double');
             $copy = clone $node;
             $copy->name = new Name\FullyQualified((string)$node->name);
@@ -151,7 +170,7 @@ trait UnitObjects
                 $node instanceof T\ClassConst || $node instanceof T\TraitUse || $node instanceof T\TraitUseAdaptation ||
                 $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
                 $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
-                $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
+                $node instanceof T\While_ || $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
         }
         must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||
             $node instanceof E\Exit_ || $node instanceof E\ShellExec || $node instanceof E\Print_ ||

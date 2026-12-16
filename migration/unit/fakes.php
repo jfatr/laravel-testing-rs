@@ -48,12 +48,26 @@ trait UnitFakes
         // Preserve the framework's own matchers, including request ordering
         // and disk-specific checks that cannot be reduced to a count.
         $methods = match ($class) {
+            '\\Illuminate\\Support\\Facades\\Queue'=>['assertPushedOn'],
             '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
             '\\Illuminate\\Support\\Facades\\Storage'=>['assertExists','assertMissing','assertDirectoryEmpty'],
             '\\Illuminate\\Support\\Sleep'=>['assertSlept','assertNeverSlept','assertSleptTimes','assertSequence'],
             '\\Laravel\\Ai\\AnonymousAgent'=>['assertPrompted','assertNeverPrompted','assertNotPrompted'],
             default=>[],
         };
+        if (in_array($class,[$prefix.'Bus',$prefix.'Queue'],true) &&
+            in_array($method,['assertDispatchedTimes','assertPushedTimes','assertDispatched','assertPushed'],true) &&
+            isset($call->args[0]) && (($first = $call->args[0]->value) instanceof E\Closure || $first instanceof E\ArrowFunction)) {
+            $type = $first->params[0]->type ?? null;
+            must($type instanceof Name,$first,'typed job matcher');
+            $callback = $this->callback($first);
+            $wrapped = $this->invoke('static fn('.$this->name($type).' $job) => $args[0]($job)',[$callback]);
+            $tail = clone $call;
+            array_shift($tail->args);
+            $this->call($class.'::'.$method,$tail,[$wrapped]);
+            $this->recordCheck();
+            return;
+        }
         if (in_array($method,$methods,true)) {
             $this->call($class.'::'.$method,$call);
             $this->recordCheck();

@@ -66,7 +66,7 @@ trait UnitControl
         $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
             (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
         // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
-        if (!$direct && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
+        if (!$direct && !$outputs && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
         $pending = $this->invoke('pendingCommand($args[0])',[$this->value($base)]);
         foreach ($outputs as $output) {
             must(!$output->isFirstClassCallable(),$output,'command expectation callable');
