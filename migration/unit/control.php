@@ -715,6 +715,8 @@ trait UnitControl
         }
         foreach (array_slice($body,0,-1) as $stmt) {
             if (!$finder->findFirstInstanceOf([$stmt],T\Return_::class)) continue;
+            if ($stmt instanceof T\If_ && !$stmt->elseifs && !$stmt->else && count($stmt->stmts)===1 &&
+                $stmt->stmts[0] instanceof T\Return_ && $stmt->stmts[0]->expr) continue;
             // Direct foreach chains can return from the guarded Result<Value> closure.
             if (!$stmt instanceof T\Foreach_) return false;
             while ($stmt instanceof T\Foreach_) {

@@ -198,7 +198,7 @@ final class UnitCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\'),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
         return '\\'.$name;
     }
 
@@ -870,7 +870,7 @@ final class UnitCompiler
             if ($key instanceof S\String_ && (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$key->value) ||
                 in_array($key->value,['CODEX_HOME','ALL_PROXY'],true)) && $key->getAttribute('restoreOnly'))
                 return $this->invoke('FixtureEnvironment::reserve($args[0])',[$this->value($key)]);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || in_array($key->value,['HOME','USER','PATH','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || preg_match('/^[A-Z]+_EVAL_(ENABLED|ITERATIONS|SCENARIO|MODEL|VERBOSE|NO_CACHE)$/D',$key->value) || in_array($key->value,['HOME','USER','PATH','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -956,6 +956,12 @@ final class UnitCompiler
             must($option instanceof S\String_ && $option->value==='default_socket_timeout',$x,'unsupported ini setting');
             $this->privateTemp = true;
             return $this->invoke('\\ini_set("default_socket_timeout",$args[0])',[$this->value($setting)]);
+        }
+        if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->var instanceof E\Variable &&
+            $x->var->dim instanceof E\Variable && $x->expr instanceof E\Variable &&
+            isset($this->references[$x->var->var->name]) && $x->var->var->name!==$x->expr->name) {
+            $this->updateArray($x->var,$x->expr);
+            return $this->value($x->expr);
         }
         if ($x instanceof E\Assign && $x->var instanceof E\ArrayDimFetch && $x->var->dim instanceof S\String_ &&
             $x->var->var instanceof E\ArrayDimFetch && ($x->var->var->dim instanceof S\String_ ||
@@ -1663,6 +1669,8 @@ final class UnitCompiler
             if ($path instanceof S\String_ && preg_match('~^[a-z][a-z0-9]{2,40}://[a-zA-Z0-9_-]+$~D',$path->value) &&
                 !str_starts_with($path->value,'php://') && $mode instanceof S\String_ && $mode->value==='rb')
                 return $this->invoke('FixtureStreams::readFixture($args[0])',[$values[0]]);
+            if ($mode instanceof S\String_ && $mode->value==='r' && $path instanceof E\Variable && !$this->hasTemporaryFile)
+                return $this->invoke('FixtureStreams::openCsv($args[0])',[$values[0]]);
             $memory = $path instanceof S\String_ && in_array($path->value,['php://memory','php://temp'],true);
             must(($memory || ($this->hasTemporaryFile && !$path instanceof S\String_)) &&
                 $mode instanceof S\String_ && preg_match('/^[rwa](?:b?\+?|\+b)$/D',$mode->value),
@@ -1801,6 +1809,10 @@ final class UnitCompiler
         if (called($x,['md5_file'])) {
             [$path] = argsOf($x,1);
             return $this->invoke('localFileDigest($args[0])',[$this->value($path)]);
+        }
+        if ($x instanceof E\ErrorSuppress && called($x->expr,['filesize'])) {
+            [$file]=argsOf($x->expr,1);
+            return $this->invoke('(stream_is_local($args[0]) && !str_contains($args[0],"://") ? @filesize($args[0]) : false)',[$this->value($file)]);
         }
         if ($x instanceof E\ErrorSuppress && called($x->expr,['file_get_contents'])) {
             [$file] = argsOf($x->expr,1);
@@ -2766,6 +2778,10 @@ final class UnitCompiler
         if ($stmt instanceof T\Echo_ && $owner instanceof E\Closure && count($stmt->exprs)===1 &&
             called($stmt->exprs[0],['str_repeat'])) {
             $this->invoke('(static function($text){echo $text;})($args[0])',[$this->value($stmt->exprs[0])]);
+            return;
+        }
+        if ($stmt instanceof T\Static_ && $stmt->getAttribute('literalList')) {
+            $this->assignLocal($stmt->vars[0]->var->name,$this->value($stmt->vars[0]->default));
             return;
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
@@ -3957,6 +3973,46 @@ final class UnitCompiler
         return array_values($tree);
     }
 
+    // A runtime provider registers either a skip diagnostic or a loop of
+    // cases. Keep both declarations and evaluate the guards in Rust.
+    private function runtimeRows(array $tree): array
+    {
+        if (count($tree)<2) return $tree;
+        [$init,$choice]=array_slice($tree,-2);
+        if (!$init instanceof T\Expression || !$init->expr instanceof E\Assign ||
+            !($rows=$init->expr->var) instanceof E\Variable || !is_string($rows->name) ||
+            !$init->expr->expr instanceof E\FuncCall || $init->expr->expr->args ||
+            !$choice instanceof T\If_ || $choice->elseifs || !$choice->else ||
+            count($choice->stmts)!==1 || count($choice->else->stmts)!==1 ||
+            !$choice->cond instanceof E\BinaryOp\Identical || !$choice->cond->left instanceof E\Variable ||
+            $choice->cond->left->name!==$rows->name || !$choice->cond->right instanceof E\Array_ ||
+            $choice->cond->right->items || !($loop=$choice->else->stmts[0]) instanceof T\Foreach_ ||
+            $loop->byRef || !$loop->expr instanceof E\Variable || $loop->expr->name!==$rows->name ||
+            !$loop->keyVar instanceof E\Variable || !$loop->valueVar instanceof E\Variable ||
+            count($loop->stmts)!==1 || !($empty=$choice->stmts[0]) instanceof T\Expression ||
+            !($entry=$loop->stmts[0]) instanceof T\Expression || !called($empty->expr,['test','it']) ||
+            !called($entry->expr,['test','it'])) return $tree;
+        [$label,$fallback]=argsOf($empty->expr,2);
+        [$title,$body]=argsOf($entry->expr,2);
+        if (!$fallback instanceof E\Closure || !$body instanceof E\Closure ||
+            $fallback->uses || $fallback->params || $body->params || count($body->uses)!==1 ||
+            $body->uses[0]->byRef || $body->uses[0]->var->name!==$loop->valueVar->name ||
+            !$title instanceof S\InterpolatedString || count($title->parts)!==2 ||
+            !$title->parts[1] instanceof E\Variable || $title->parts[1]->name!==$loop->keyVar->name ||
+            !($last=end($fallback->stmts)) instanceof T\Expression || !$last->expr instanceof E\MethodCall ||
+            !$last->expr->name instanceof Identifier || (string)$last->expr->name!=='markTestSkipped') return $tree;
+        $skip=static fn($msg)=>new T\Expression(new E\MethodCall(new E\Variable('this'),'markTestSkipped',
+            [new PhpParser\Node\Arg(new S\String_($msg))]));
+        $fallback->stmts=[$init,new T\If_(new E\BooleanNot($choice->cond),['stmts'=>[$skip('Provider returned rows')]]),...$fallback->stmts];
+        $empty->expr->setAttribute('skipDiagnostic',true);
+        $entry->expr->args[0]->value=new S\String_($title->parts[0]->value.'{'.$loop->keyVar->name.'}');
+        $body->uses=[];
+        $iteration=clone $loop;
+        $iteration->stmts=$body->stmts;
+        $body->stmts=[$init,new T\If_($choice->cond,['stmts'=>[$skip('No provider rows registered')]]),$iteration];
+        return [...array_slice($tree,0,-2),$empty,$entry];
+    }
+
     private function registrationGroups(array $tree): array
     {
         // A helper returning a generated CSV path must keep all writes private.
@@ -4459,7 +4515,7 @@ final class UnitCompiler
         $diagnostic=$exception===null && count($body->stmts)===1 && $body->stmts[0] instanceof T\Expression &&
             called($body->stmts[0]->expr,['logger']) && count($body->stmts[0]->expr->args)===1 &&
             ($body->stmts[0]->expr->args[0]->value ?? null) instanceof E\MethodCall;
-        if ($exception===[] || $diagnostic) {
+        if ($exception===[] || $diagnostic || $x->getAttribute('skipDiagnostic')) {
             // throwsNoExceptions declares an assertion-free body. Every
             // service call propagates its failure through ? as usual.
             // fail() in a catch is terminal. It cannot register a successful check.
@@ -4604,7 +4660,7 @@ final class UnitCompiler
             }
             $tree = $this->enumFileRows($this->localTestTraits($this->lowerLaravelImports($flat)));
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
-            foreach (pestDeclarations($this->registrationGroups($this->environmentCleanup($this->conditionalGroups($tree))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
+            foreach (pestDeclarations($this->registrationGroups($this->runtimeRows($this->environmentCleanup($this->conditionalGroups($tree)))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
                     (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_) {
                     $this->strict = $stmt->declares[0]->value->value===1;

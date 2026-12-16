@@ -352,6 +352,13 @@ final class FixtureStreams
         return self::register(fopen($path,$mode));
     }
 
+    public static function openCsv(string $path)
+    {
+        if (str_contains($path,'://') || !is_file($path) || !stream_is_local($path) ||
+            !str_ends_with(strtolower($path),'.csv')) throw new \LogicException('Expected local CSV');
+        return self::register(fopen($path,'r'));
+    }
+
     public static function listener()
     {
         return self::register(stream_socket_server('tcp://127.0.0.1:0'));

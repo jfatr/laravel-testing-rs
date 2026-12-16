@@ -1065,6 +1065,20 @@ trait UnitHelpers
                 $cells[$counter] = $this->variables[$counter] = $slot;
                 array_shift($stmts);
             }
+            // A static literal list read only by pure membership / formatting calls
+            // can be materialized at its declaration even within a loop.
+            $finder=new PhpParser\NodeFinder;
+            foreach ($finder->findInstanceOf($stmts,T\Static_::class) as $static) {
+                if (count($static->vars)!==1 || !($decl=$static->vars[0])->default instanceof E\Array_ ||
+                    !$this->literalValue($decl->default) || !is_string($key=$decl->var->name)) continue;
+                $reads=[spl_object_id($decl->var)=>true];
+                foreach ($finder->findInstanceOf($stmts,E\FuncCall::class) as $read) {
+                    if (called($read,['in_array','implode']) && ($arg=$read->args[1]->value ?? null) instanceof E\Variable &&
+                        $arg->name===$key) $reads[spl_object_id($arg)]=true;
+                }
+                if (!$finder->findFirst($stmts,static fn($n)=>$n instanceof E\Variable && $n->name===$key &&
+                    !isset($reads[spl_object_id($n)]))) $static->setAttribute('literalList',true);
+            }
             $stmts=$this->lockRaceStatements($stmts);
             if ($fn instanceof T\ClassMethod) foreach ($stmts as $loop) {
                 if (!$loop instanceof T\While_) continue;
@@ -1085,6 +1099,15 @@ trait UnitHelpers
             $this->prepareReferences($stmts,$cells);
             if ($fn instanceof T\Function_ && ($mutation=$this->traitMutation($stmts,$fn))!==null) return $mutation;
             $last = array_pop($stmts);
+            if ($last instanceof T\TryCatch && $this->terminalTry($last,[]) &&
+                !$this->terminalTry($last,$stmts)) {
+                $local='_guarded_helper_'.count($this->lines);
+                $this->lines[]="let $local = (|| -> Result<Value> {";
+                foreach ($stmts as $stmt) $this->statement($stmt,$fn);
+                $result=$this->guardedReturn($last,$fn);
+                $this->lines[]="Ok($result) })()?;";
+                return $local;
+            }
             if ($this->terminalTry($last,$stmts)) {
                 foreach ($stmts as $stmt) $this->statement($stmt);
                 return $this->guardedReturn($last,$fn);
