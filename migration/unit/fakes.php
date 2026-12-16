@@ -48,6 +48,8 @@ trait UnitFakes
         // Preserve the framework's own matchers, including request ordering
         // and disk-specific checks that cannot be reduced to a count.
         $methods = match ($class) {
+            $prefix.'Bus'=>['assertChained','assertDispatchedSync','assertNotDispatchedSync'],
+            '\\Workflow\\WorkflowStub'=>['assertDispatched','assertNotDispatched','assertDispatchedTimes','assertNothingDispatched'],
             $prefix.'Log'=>['assertLogged'],
             '\\Illuminate\\Support\\Facades\\Queue'=>['assertPushedOn'],
             '\\Illuminate\\Support\\Facades\\Http'=>['assertSentInOrder'],
@@ -156,7 +158,8 @@ trait UnitFakes
             };
             $base = 'assert'.$action;
             must(count($args)>=1 && count($args)<=2 && ($args[0] instanceof E\ClassConstFetch ||
-                $args[0] instanceof PhpParser\Node\Scalar\String_),$call,'fake subject');
+                $args[0] instanceof PhpParser\Node\Scalar\String_ ||
+                ($facade==='Event' && $args[0] instanceof E\BinaryOp\Concat && $this->constantValue($args[0]))),$call,'fake subject');
             $values[] = $this->value($args[0]);
             if ($method===$base.'Once' && count($args)===1) $want = 'Int(1)';
             elseif ($method===$base.'Times') $want = isset($args[1]) ? $this->value($args[1]) : 'Int(1)';

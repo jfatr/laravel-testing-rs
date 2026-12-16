@@ -469,7 +469,7 @@ final class UnitCompiler
                 $this->recordCheck(2);
                 continue;
             }
-            if ($method === 'assertStatus') {
+            if (in_array($method,['assertStatus','assertStatusCode'],true)) {
                 $args = argsOf($check,count($check->args)===2 ? 2 : 1);
                 $want = $this->value($args[0]);
                 $message = $args[1] ?? null;
@@ -1211,7 +1211,14 @@ final class UnitCompiler
                 $guard = $member==='expects' ? 'expectsTarget' : 'mockTarget';
                 return $this->call($guard.'($args[0])->'.$member,$x,[$this->value($x->var)]);
             }
-            if ($x instanceof E\MethodCall && in_array($member,['mock','partialMock','spy'],true) &&
+            if ($x instanceof E\MethodCall && $member==='andReturnUsing' && count($x->args)===1 &&
+                ($fn=$x->args[0]->value ?? null) instanceof E\Closure &&
+                array_filter($fn->params,static fn($p)=>$p->byRef)) {
+                argsOf($x,1);
+                return $this->invoke('$args[0]->andReturnUsing($args[1])',
+                    [$this->value($x->var),$this->callback($fn,outputParameters:true)]);
+            }
+            if ($x instanceof E\MethodCall && in_array($member,['mock','partialMock','spy','mockArtisan'],true) &&
                 (($x->var instanceof E\Variable && $x->var->name==='this') || (called($x->var,['test']) && !$x->var->args))) {
                 return $this->call('$args[0]->'.$member,$x,[$this->value($x->var)]);
             }
@@ -1507,7 +1514,11 @@ final class UnitCompiler
                 $returned = $quiet && ($path instanceof E\Variable ||
                     ($path instanceof E\ArrayDimFetch && $path->var instanceof E\Variable &&
                         $path->dim instanceof S\String_ && $path->dim->value==='path'));
-                must($returned || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
+                $base=$path instanceof E\BinaryOp\Concat && $path->right instanceof S\String_ &&
+                    preg_match('/^\.[a-z0-9.]+$/iD',$path->right->value) ? $path->left : $path;
+                $fixture=$base instanceof E\PropertyFetch && $base->var instanceof E\Variable &&
+                    $base->var->name==='this' && $base->name instanceof Identifier && (string)$base->name==='fixturePath';
+                must($returned || $fixture || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
                     (string)$path->name==='tempFilePath'),$x,'unlink outside temporary fixture');
                 $this->privateTemp = true;
             }
@@ -1875,6 +1886,10 @@ final class UnitCompiler
             }
             if ($class==='\\Illuminate\\Support\\Facades\\Auth' && $x instanceof E\StaticCall &&
                 (string)$x->name==='shouldUse') {
+                return $this->call($symbol,$x);
+            }
+            if ($class==='\\Workflow\\WorkflowStub' && $x instanceof E\StaticCall && (string)$x->name==='mock') {
+                argsOf($x,2);
                 return $this->call($symbol,$x);
             }
             if ($class==='\\Mockery' && $x instanceof E\StaticCall) {
@@ -3551,6 +3566,20 @@ final class UnitCompiler
             if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
                 $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
                 $value=$statement->expr->expr;
+                if (called($value,['array_merge']) && count($value->args)===2 &&
+                    ($source=$value->args[0]->value ?? null) instanceof E\Variable && is_string($source->name) &&
+                    ($left=$tables[$source->name] ?? null) instanceof E\Array_ &&
+                    ($right=$value->args[1]->value ?? null) instanceof E\Array_ &&
+                    $this->constantValue($left) && $this->constantValue($right)) {
+                    argsOf($value,2);
+                    $items=[];
+                    foreach ([...$left->items,...$right->items] as $entry) {
+                        if (!$entry->key || $entry->key instanceof S\Int_) $items[]=new PhpParser\Node\ArrayItem($entry->value);
+                        elseif ($entry->key instanceof S\String_ && !is_numeric($entry->key->value)) $items[$entry->key->value]=$entry;
+                        else throw new DomainException('nonliteral merged fixture key');
+                    }
+                    $value=$statement->expr->expr=new E\Array_(array_values($items),$value->getAttributes());
+                }
                 if ($value instanceof E\StaticCall && $value->class instanceof Name &&
                     $value->name instanceof Identifier && (string)$value->name==='modelClassesUnder' &&
                     count($value->args)===1 && ($path=$value->args[0]->value ?? null) instanceof E\BinaryOp\Concat &&

@@ -39,6 +39,11 @@ function sampleEntries(?string $add=null): array {
     $list=[];
     return $output;
 }
+$first=[4=>'a','source'=>'old'];
+$merged=array_merge($first,[8=>'b','source'=>'new']);
+test('merged fixtures',function() use ($merged){
+    expect($merged)->toBe(['a','source'=>'new','b']);
+});
 test('local history',function(){
     sampleEntries('alpha');
     sampleEntries('beta');

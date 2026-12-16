@@ -63,7 +63,7 @@ trait UnitControl
             array_unshift($outputs,$base);
             $base = $base->var;
         }
-        $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && (string)$base->name==='artisan' &&
+        $direct = $base instanceof E\MethodCall && $base->name instanceof Identifier && in_array((string)$base->name,['artisan','mockArtisan'],true) &&
             (($base->var instanceof E\Variable && $base->var->name==='this') || (called($base->var,['test']) && !$base->var->args));
         // Status helpers are ambiguous on HTTP responses. The adapter checks PendingCommand at runtime.
         if (!$direct && !$outputs && !$returnCode && !in_array($method,['assertExitCode','assertNotExitCode'],true)) return null;
@@ -1002,7 +1002,7 @@ trait UnitControl
         return false;
     }
 
-    private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false): string
+    private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false,bool $outputParameters = false): string
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
         $outer = $this->variables;
@@ -1021,7 +1021,7 @@ trait UnitControl
         } else {
             $captures = $outer;
         }
-        $parameters = $arguments = [];
+        $parameters = $arguments = $outputs = [];
         $name = '_callback_'.count($this->lines);
         $this->lines[] = "let $name = {";
         $inner = [];
@@ -1054,7 +1054,7 @@ trait UnitControl
         $this->lines[] = 'app.register(move |app, _args| {';
         $this->lines[] = 'let _ = &app;';
         foreach ($callback->params as $i=>$param) {
-            must(!$param->byRef && !$param->attrGroups,$param,'callback parameter');
+            must((!$param->byRef || ($outputParameters && !$param->variadic)) && !$param->attrGroups,$param,'callback parameter');
             $default = '';
             if ($param->default) {
                 $node = $param->default;
@@ -1074,10 +1074,14 @@ trait UnitControl
                 must(!$param->default && $i===count($callback->params)-1,$param,'variadic callback parameter');
                 $prefix = ($param->type ? $this->typeSignature($param->type).' ' : '').'...';
             }
+            if ($param->byRef) {
+                $outputs[$i]=$arg;
+                $prefix=($param->type ? $this->typeSignature($param->type).' ' : '').'&';
+            }
             $parameters[] = $prefix.$arg.$default;
             $arguments[] = $arg;
-            $value = $this->checkedType($param->variadic ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
-            $local = '_arg_'.count($this->lines);
+            $value = $this->checkedType(($param->variadic || $param->byRef) ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
+            $local = ($param->byRef ? '_promoted_' : '_arg_').count($this->lines);
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;
         }
@@ -1114,6 +1118,22 @@ trait UnitControl
         $this->lines[] = "Ok($value) }) };";
         $this->variables = $outer;
         $this->references = $outerRefs;
+        if ($outputs) {
+            // Alias each output slot on the application side. A Rust
+            // assignment updates the same property even across callbacks.
+            $target='$__callback';
+            while (in_array($target,$arguments,true)) $target.='_';
+            $setup='';
+            foreach ($outputs as $index=>$arg) {
+                $box='$__slot'.$index;
+                while (in_array($box,$arguments,true)) $box.='_';
+                $setup.=$box.'=new \stdClass;'.$box.'->value=&'.$arg.';';
+                $arguments[$index]=$box;
+            }
+            $wrapper='(static fn('.$target.')=>static function('.implode(',',$parameters).') use ('.$target.'){'
+                .$setup.'return '.$target.'('.implode(',',$arguments).');})($args[0])';
+            return $this->invoke($wrapper,[$name]);
+        }
         // A PHP signature preserves named arguments and fills omitted defaults.
         $target = '$args[0]';
         if (in_array('$args',$arguments,true)) {

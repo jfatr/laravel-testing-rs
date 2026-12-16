@@ -43,3 +43,37 @@ php migration/unit.php "$dest/mismatch.php" "$dest/mismatch"
 rustc --edition 2021 --test -D warnings "$dest/mismatch/tests.rs" -o "$dest/mismatch/run"
 if "$dest/mismatch/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q '1 failed' "$dest/log"
+cat > "$dest/boot.php" <<'PHP'
+<?php
+namespace App;
+require getenv('AUTOLOAD_PATH');
+interface SampleOutputs {
+    public function quote(int $id,array &$totals,array &$keys): int;
+}
+PHP
+export AUTOLOAD_PATH="$UNIT_BOOTSTRAP" UNIT_BOOTSTRAP="$dest/boot.php"
+cat > "$dest/outputs.php" <<'PHP'
+<?php
+use App\SampleOutputs;
+test('output parameters',function(){
+    $mock=Mockery::mock(SampleOutputs::class);
+    $net=5;
+    $mock->shouldReceive('quote')->once()->andReturnUsing(function(int $id,array &$totals,array &$keys) use ($net){
+        $totals['net']=$net;
+        $keys=[$id];
+        return $id+1;
+    });
+    $driver=new class {
+        public function run(SampleOutputs $mock): array {
+            $totals=['old'=>7];
+            $keys=[];
+            $result=$mock->quote(9,$totals,$keys);
+            return [$result,$totals,$keys];
+        }
+    };
+    expect($driver->run($mock))->toBe([10,['old'=>7,'net'=>5],[9]]);
+});
+PHP
+php migration/unit.php "$dest/outputs.php" "$dest/outputs" || { cat "$dest/outputs/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/outputs/tests.rs" -o "$dest/outputs/run"
+"$dest/outputs/run"
