@@ -3393,6 +3393,7 @@ final class UnitCompiler
             $this->variables[$param->var->name] = '_dataset_'.$j;
             $this->lines[] = 'let _dataset_'.$j.' = '.$this->value($value).';';
         }
+        $body = $this->capturedReferences($body,$locals);
         foreach ($body->uses as $use) {
             must(!$use->byRef && isset($locals[$use->var->name]),$use,'unknown or reference capture');
             $this->statement($locals[$use->var->name]);
@@ -3715,7 +3716,12 @@ final class UnitCompiler
                             $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
                         }
                         $id = $prefix.$i.($dataset===null && !$node->hasAttribute('rowLocals') ? '' : '_'.$j);
-                        $generated[] = $this->compileCase($node,$node->getAttribute('groupParents',$parents),$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
+                        $originalHelpers = $this->helpers;
+                        try {
+                            $generated[] = $this->compileCase($node,$node->getAttribute('groupParents',$parents),$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
+                        } finally {
+                            $this->helpers = $originalHelpers;
+                        }
                     }
                     $report[array_filter($generated,static fn($entry)=>$entry[0]['calls']) ? 'service':'standalone']++;
                     foreach ($generated as [$row,$body]) {

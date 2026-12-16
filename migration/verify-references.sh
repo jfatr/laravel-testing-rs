@@ -23,6 +23,18 @@ function record(int $n): array {
     });
     return [$n,$items];
 }
+describe('closed reference helper',function(){
+    $add = function(int $n,array &$out): void {
+        $out[] = $n;
+        if ($n<0) throw new RuntimeException('negative');
+    };
+    test('direct call shares, arrow copies',function() use ($add) {
+        $items = [];
+        $add(2,$items);
+        expect(fn()=>$add(-1,$items))->toThrow(RuntimeException::class,'negative');
+        expect($items)->toBe([2]);
+    });
+});
 test('captures survive calls and keep snapshots separate',function () {
     if ($bound = Source::pair(1,2)) { expect($bound)->toBe([1,2]); }
     expect($bound)->toHaveCount(2);
@@ -99,7 +111,7 @@ compile_suite example
 sed 's/++$n;/--$n;/;s/$log\[\] =/$log[0] =/;s/toBe(9)/toBe(0)/' "$dest/example.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '0 passed; 3 failed' "$dest/log"
+grep -q '1 passed; 3 failed' "$dest/log"
 cat > "$dest/review.php" <<'PHP'
 <?php
 test('unknown capture',function () {

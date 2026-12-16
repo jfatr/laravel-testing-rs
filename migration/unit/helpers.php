@@ -793,6 +793,17 @@ trait UnitHelpers
         foreach ($call->args as $i=>$arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'helper argument modifier');
             if ($arg->unpack) {
+                if (!$variadic && !$named && $i===0 && count($call->args)===1 && $fixed>0) {
+                    $names = [];
+                    foreach ($fn->params as $p) {
+                        must(!$p->byRef && !$p->default,$p,'fixed spread requires mandatory inputs');
+                        $names[] = '$'.$p->var->name;
+                    }
+                    $list = implode(',',$names);
+                    $args = $this->invoke('(static fn('.$list.') => ['.$list.'])(...$args[0])',[$this->value($arg->value)]);
+                    foreach ($names as $offset=>$_) $actuals[$offset] = $args.'.get(&Int('.$offset.'))?';
+                    break;
+                }
                 must($variadic && !$named && $i===$fixed && $i===count($call->args)-1,$arg,'helper spread position');
                 $spread = true;
             }

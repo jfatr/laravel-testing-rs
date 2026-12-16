@@ -58,6 +58,42 @@ trait UnitReferences
     /** Shared Rust cells in the current PHP function, indexed by local variable name. */
     private array $references = [];
 
+    // A captured callback with reference inputs needs caller-owned cells.
+    // Inline only direct invocations of a closed, stateless helper.
+    private function capturedReferences(E\Closure $body,array $locals): E\Closure
+    {
+        foreach ($body->uses as $i=>$use) {
+            $name = $use->var->name;
+            $fn = $locals[$name]->expr->expr ?? null;
+            if ($use->byRef || !$fn instanceof E\Closure || $fn->uses ||
+                !array_filter($fn->params,static fn($p)=>$p->byRef)) continue;
+            $key = '@ref_'.$name;
+            $visitor = new class($name,$key) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private string $name,private string $key) {}
+                public function enterNode(PhpParser\Node $node) {
+                    if ($node instanceof E\ArrowFunction && !$node->params && !$node->byRef && !$node->attrGroups)
+                        return null;
+                    if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\Class_) {
+                        must(!(new PhpParser\NodeFinder)->findFirst([$node],fn($v)=>$v instanceof E\Variable &&
+                            $v->name===$this->name),$node,'nested reference helper');
+                        return self::DONT_TRAVERSE_CHILDREN;
+                    }
+                    if ($node instanceof E\FuncCall && $node->name instanceof E\Variable &&
+                        $node->name->name===$this->name && !$node->isFirstClassCallable()) {
+                        $node->name = new PhpParser\Node\Name($this->key);
+                    }
+                    must(!$node instanceof E\Variable || $node->name!==$this->name,$node,'indirect reference helper');
+                    return null;
+                }
+            };
+            $body = clone $body;
+            $body->stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor(),$visitor))->traverse($body->stmts);
+            unset($body->uses[$i]);
+            $this->helpers[$key] = [$fn,null,$this->strict];
+        }
+        return $body;
+    }
+
     // Scan only this lexical scope. A nested closure owns its own locals.
     private function referenceNames($node): iterable
     {
