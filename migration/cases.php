@@ -44,9 +44,13 @@ trait PestCasePlanning
                 $parts[] = '…';
                 break;
             }
-            if ($v instanceof S\String_) {
-                must(strlen($v->value)<=36 && !preg_match('/[\x00-\x1f\x7f]/',$v->value),$v,'complex dataset label');
-                $parts[] = "'".str_replace('...','…',$v->value)."'";
+            if ($v->hasAttribute('enumLabel')) {
+                $parts[] = $v->getAttribute('enumLabel');
+            } elseif ($v instanceof S\String_) {
+                must(preg_match('//u',$v->value) && !preg_match('/[\x00-\x1f\x7f]/',$v->value),$v,'complex dataset label');
+                $label = "'".$v->value."'";
+                if (mb_strlen($label)>40) $label = mb_substr($label,0,30).'…'.mb_substr($label,-7);
+                $parts[] = str_replace('...','…',$label);
             } elseif ($v instanceof S\Int_) $parts[] = (string)$v->value;
             elseif ($v instanceof E\UnaryMinus && $v->expr instanceof S\Int_) $parts[] = (string)(-$v->expr->value);
             elseif ($v instanceof E\ConstFetch) $parts[] = strtolower((string)$v->name);
@@ -196,6 +200,7 @@ trait PestCasePlanning
                 $table->stmts[0]->expr) $table = $table->stmts[0]->expr;
         }
         $table = $this->datasetTable($table);
+        if ($this instanceof UnitCompiler) $table = $this->enumRows($table);
         must($table instanceof E\Array_ && $table->items,$table,'dynamic dataset');
         $rows = $keys = [];
         foreach ($table->items as $item) {
@@ -209,6 +214,30 @@ trait PestCasePlanning
             } else $values[] = $item->value;
             foreach ($values as $index=>$value) {
                 if (!$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+                    $value->name instanceof Identifier && (string)$value->name!=='class' &&
+                    isset($this->enumSources[ltrim($this->name($value->class,true),'\\')])) {
+                    $cases = $this->enumRows(new E\StaticCall($value->class,'cases'));
+                    foreach ($cases->items as $case) {
+                        if ((string)$case->value->name===(string)$value->name) $values[$index] = $case->value;
+                    }
+                }
+                if ($this instanceof UnitCompiler && !$item->key && $value instanceof E\PropertyFetch && $value->var instanceof E\ClassConstFetch &&
+                    $value->var->class instanceof Name && $value->var->name instanceof Identifier &&
+                    $value->name instanceof Identifier && in_array((string)$value->name,['value','name'],true)) {
+                    $class = ltrim($this->name($value->var->class,true),'\\');
+                    if (isset($this->enumSources[$class])) {
+                        [$hash,$enum] = $this->enumSources[$class];
+                        foreach ($enum->stmts as $case) {
+                            if (!$case instanceof T\EnumCase || (string)$case->name!==(string)$value->var->name) continue;
+                            $scalar = (string)$value->name==='name' ? new S\String_((string)$case->name) : $case->expr;
+                            if ($scalar instanceof S\String_ || $scalar instanceof S\Int_) {
+                                $this->sourceHashes[$class] = $hash;
+                                $values[$index] = $scalar;
+                            }
+                        }
+                    }
+                }
+                if (!$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&
                     $value->name instanceof Identifier && (string)$value->name==='class') {
                     $values[$index] = new S\String_(ltrim($this->name($value->class),'\\'),$value->getAttributes());
                 }
@@ -216,7 +245,7 @@ trait PestCasePlanning
             foreach ($values as $value) {
                 if ($item->key && ($value instanceof E\ArrowFunction || ($value instanceof E\Closure && !$value->uses)) &&
                     !$value->byRef && !$value->attrGroups) continue;
-                if ($item->key && $this->datasetBuilder($value)) continue;
+                if ($value->hasAttribute('enumLabel') || ($item->key && $this->datasetBuilder($value))) continue;
                 must($this->literalValue($value),$item,'literal dataset required');
             }
             if ($item->key) {

@@ -31,6 +31,9 @@ it('checks model keys and an explicit connection', function (): void {
     $this->assertDatabaseHas('accounts',['name'=>'Alice'],'default');
     $this->assertDatabaseMissing($this->user,['name'=>'Bob']);
     $this->assertModelExists($this->user);
+    $this->assertNotSoftDeleted('accounts',['name'=>'Alice']);
+    Account::query()->update(['deleted_at'=>'2025-01-01 00:00:00']);
+    $this->assertSoftDeleted('accounts',['name'=>'Alice']);
     $this->user->delete();
     $this->assertModelMissing($this->user);
     $this->assertDatabaseEmpty('accounts');

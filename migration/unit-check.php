@@ -43,6 +43,7 @@ function checkBatch(UnitCompiler $compiler, array $files, string $dir): array
 $helpers = $roots = [];
 foreach (array_slice($argv,2) as $arg) {
     if (str_starts_with($arg,'--helper=')) $helpers[] = substr($arg,9);
+    elseif (str_starts_with($arg,'--sources=')) $helpers[] = $arg;
     else $roots[] = $arg;
 }
 if (!$roots || file_exists($argv[1])) throw new InvalidArgumentException(

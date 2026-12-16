@@ -18,6 +18,7 @@ final class Registry
 final class FixtureCertificates
 {
     private static ?\WeakMap $owned = null;
+    private static array $exports = [];
 
     private static function options(array $options): array
     {
@@ -51,10 +52,17 @@ final class FixtureCertificates
                 $key = self::owned($args[2],\OpenSSLAsymmetricKey::class);
                 $value = openssl_csr_sign($request,$issuer,$key,$args[3],self::options($args[4] ?? []),$args[5] ?? 0);
                 break;
+            case 'openssl_pkey_get_private':
+                // Only re-import unencrypted material exported by this case.
+                if (!is_string($args[0]) || !isset(self::$exports[hash('sha256',$args[0])]))
+                    throw new \Error('Expected an exported case fixture');
+                $value = openssl_pkey_get_private($args[0]);
+                break;
             case 'openssl_pkey_get_details':
                 return openssl_pkey_get_details(self::owned($args[0],\OpenSSLAsymmetricKey::class));
             case 'openssl_pkey_export':
                 $ok = openssl_pkey_export(self::owned($args[0],\OpenSSLAsymmetricKey::class),$output,$args[1] ?? null);
+                if ($ok && !isset($args[1])) self::$exports[hash('sha256',$output)] = true;
                 return [$ok,$output];
             case 'openssl_x509_export':
                 $ok = openssl_x509_export(self::owned($args[0],\OpenSSLCertificate::class),$output,$args[1] ?? true);
@@ -74,6 +82,7 @@ final class FixtureCertificates
     public static function clear(): void
     {
         self::$owned = null;
+        self::$exports = [];
     }
 }
 
@@ -471,6 +480,8 @@ final class TemporaryFiles
     {
         $dir = self::$directory;
         $parent = dirname($path);
+        if (defined('UNIT_PRIVATE_TEMP') && ($parent===UNIT_PRIVATE_TEMP ||
+            (dirname($parent)===UNIT_PRIVATE_TEMP && !is_link($parent)))) $dir = UNIT_PRIVATE_TEMP;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
@@ -511,6 +522,12 @@ final class TemporaryFiles
     {
         self::check($path);
         return file_put_contents($path,$data);
+    }
+
+    public static function touch(string $path): bool
+    {
+        self::check($path);
+        return touch($path);
     }
 
     public static function remove(string $path, bool $quiet): bool
@@ -877,8 +894,101 @@ function runSession(array $streams, mixed $context, bool $octane): void
 }
 
 if (!isset($octaneStream)) {
+    $root = getenv('UNIT_CASE_TEMP');
+    if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
+        realpath($root)===$root && !is_link($root)) define('UNIT_PRIVATE_TEMP',$root);
     runSession([STDIN,STDOUT],require $argv[1],false);
 } elseif (!isset($reuseSession)) {
     // Older launchers run the adapter as part of the first include.
     runSession($octaneStream,$octaneContext,true);
+}
+
+function verifiedFake(object $object, string $class, string $hash): object
+{
+    $file = (new \ReflectionClass($object))->getFileName();
+    if ($object::class!==$class || !$file || hash_file('sha256',$file)!==$hash)
+        throw new \LogicException('Unexpected test double or changed assertion source');
+    return $object;
+}
+
+function fakeField(object $object, string $field): mixed
+{
+    $property = new \ReflectionProperty($object,$field);
+    if ($property->isStatic() || $property->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance field on the test double');
+    return $property->getValue($object);
+}
+
+function applicationGuard(object $service, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($service,$method);
+    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!=='void' ||
+        !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
+        throw new \Error('Expected an application precondition');
+    return $ref->getClosure($service);
+}
+
+function localImagePath(string $path): string
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local image');
+    return $path;
+}
+
+function applicationFunction(string $name, string $hash): \Closure
+{
+    $function = new \ReflectionFunction($name);
+    $path = $function->getFileName();
+    if (!$path || hash_file('sha256',$path)!==$hash) throw new \LogicException('Application function changed: '.$name);
+    return $function->getClosure();
+}
+
+function stringOffset(mixed $key): string
+{
+    if (!is_string($key) || !is_string(array_key_first([$key=>true])))
+        throw new \Error('Expected a non-integer string key for unset');
+    return $key;
+}
+
+function fakeMethod(object $object, string $method): \Closure
+{
+    $ref = new \ReflectionMethod($object,$method);
+    if ($ref->isStatic() || $ref->getDeclaringClass()->getName()!==$object::class)
+        throw new \LogicException('Expected an instance method on the test double');
+    return $ref->getClosure($object);
+}
+
+// Read a frozen count map as data only. Do not execute a PHP include.
+function literalBaseline(string $path): array
+{
+    $root = realpath(\base_path('tests/Support/Arch/Baselines'));
+    $file = realpath($path);
+    if (!$root || !$file || !str_starts_with($file,$root.'/') || !str_ends_with($file,'.php'))
+        throw new \LogicException('Expected a local test baseline');
+    $parser = (new \PhpParser\ParserFactory)->createForNewestSupportedVersion();
+    $body = $parser->parse(readLocalFile($file));
+    if (count($body)!==1 || !$body[0] instanceof \PhpParser\Node\Stmt\Return_ ||
+        !$body[0]->expr instanceof \PhpParser\Node\Expr\Array_)
+        throw new \LogicException('Expected a literal return array');
+    $result = [];
+    foreach ($body[0]->expr->items as $item) {
+        if (!$item || $item->byRef || $item->unpack || !$item->key instanceof \PhpParser\Node\Scalar\String_ ||
+            !$item->value instanceof \PhpParser\Node\Scalar\Int_)
+            throw new \LogicException('Expected literal baseline counts');
+        $result[$item->key->value] = $item->value->value;
+    }
+    return $result;
+}
+
+function readLocalLines(string $path,int $flags = 0): array|false
+{
+    if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path) ||
+        ($flags & ~(FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES))) throw new \Error('Expected local text file');
+    return file($path,$flags);
+}
+
+function schemaClass(mixed $class): string
+{
+    if (!is_string($class) || !is_subclass_of($class,\LaravelJsonApi\Contracts\Schema\Schema::class))
+        throw new \Error('Expected a JSON:API schema class');
+    return $class;
 }

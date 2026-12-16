@@ -1,0 +1,251 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
+
+// Additional declarations are opt-in. Never include the application's files.
+trait UnitSources
+{
+    private array $enumSources = [];
+    private array $fakeSources = [];
+    private array $traitChecks = [];
+    private array $staticAssertions = [];
+    private array $fakeActions = [];
+    private array $sourceHashes = [];
+
+    private array $applicationFunctions = [];
+
+    // A single, explicitly supplied Composer file may expose global functions.
+    // Only inspect declarations, including the usual function_exists guard.
+    private function indexFunctions(string $path): void
+    {
+        $source = file_get_contents($path);
+        $hash = hash('sha256',$source);
+        foreach ($this->sourceTree($source,$path) as $stmt) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
+                $stmt->cond instanceof E\BooleanNot && called($stmt->cond->expr,['function_exists']) &&
+                count($stmt->cond->expr->args)===1 && ($stmt->cond->expr->args[0]->value ?? null) instanceof S\String_ &&
+                $stmt->stmts[0] instanceof T\Function_ &&
+                $stmt->cond->expr->args[0]->value->value===(string)$stmt->stmts[0]->name) $stmt = $stmt->stmts[0];
+            if (!$stmt instanceof T\Function_ || $stmt->byRef) continue;
+            foreach ($stmt->params as $param) if ($param->byRef) continue 2;
+            $name = (string)$stmt->name;
+            if (isset($this->applicationFunctions[$name])) throw new DomainException("Duplicate function $name");
+            $this->applicationFunctions[$name] = $hash;
+        }
+    }
+
+    private function indexSources(string $directory): void
+    {
+        if (is_file($directory) && str_ends_with($directory,'.php')) {
+            $this->indexFunctions($directory);
+            return;
+        }
+        if (!is_dir($directory)) throw new InvalidArgumentException('Missing source directory');
+        $paths = [];
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory)) as $path) {
+            if ($path->isFile() && !$path->isLink() && $path->getExtension()==='php') $paths[] = $path->getRealPath();
+        }
+        sort($paths,SORT_STRING);
+        foreach ($paths as $path) {
+            $source = file_get_contents($path);
+            $tree = $this->sourceTree($source,$path);
+            $strict = false;
+            foreach ($tree as $stmt) {
+                if ($stmt instanceof T\Declare_ && (string)$stmt->declares[0]->key==='strict_types')
+                    $strict = $stmt->declares[0]->value->value===1;
+                if (!$stmt instanceof T\Namespace_ || !$stmt->name) continue;
+                $imports = [];
+                foreach ($stmt->stmts as $node) {
+                    if ($node instanceof T\Use_ && $node->type===T\Use_::TYPE_NORMAL) {
+                        foreach ($node->uses as $use) $imports[strtolower((string)$use->getAlias())] = (string)$use->name;
+                    }
+                    if (!$node instanceof T\ClassLike || !$node->name) continue;
+                    $name = $stmt->name.'\\'.$node->name;
+                    $hash = hash('sha256',$source);
+                    if ($node instanceof T\Enum_) {
+                        if (isset($this->enumSources[$name])) throw new DomainException("Duplicate enum $name");
+                        $this->enumSources[$name] = [$hash,$node];
+                    }
+                    if ($node instanceof T\Trait_ && str_starts_with($name,'Tests\\')) {
+                        foreach ($node->getMethods() as $method) {
+                            if (!$method->isStatic() && !$method->isPrivate() && $method->stmts &&
+                                (str_contains((string)$method->name,'Assert') || str_starts_with((string)$method->name,'assert')) && $method->returnType instanceof Identifier &&
+                                (string)$method->returnType==='void')
+                                $this->traitChecks[(string)$method->name][$name] = [$hash,$node,$imports,$strict];
+                        }
+                    }
+                    if (!$node instanceof T\Class_ || !str_starts_with($name,'Tests\\')) continue;
+                    foreach ($node->getMethods() as $method) {
+                        if ($method->isPublic() && !$method->isStatic() && $method->returnType instanceof Name &&
+                            (string)$method->returnType==='self' && preg_match('/^should(Fail|Reject)/',(string)$method->name))
+                            $this->fakeActions[(string)$method->name][$name] = $hash;
+                        if (!$method->isPublic() || !$method->stmts ||
+                            !str_starts_with((string)$method->name,'assert') ||
+                            !$method->returnType instanceof Identifier || (string)$method->returnType!=='void') continue;
+                        if ($method->isStatic()) {
+                            $constants = [];
+                            foreach ($node->getConstants() as $declaration) {
+                                foreach ($declaration->consts as $constant) {
+                                    if ($constant->value instanceof S\String_ || $constant->value instanceof S\Int_)
+                                        $constants[(string)$constant->name] = $constant->value;
+                                }
+                            }
+                            $this->staticAssertions[$name.'::'.$method->name] = [$hash,$method,$imports,$strict,$constants];
+                            continue;
+                        }
+                        $this->fakeSources[(string)$method->name][$name] = [$hash,$method,$imports,$strict];
+                    }
+                }
+            }
+        }
+    }
+
+    // Only ignore an expectation's return when all references to the
+    // callback parameter are direct, discarded invocations.
+    private function discardedCallback(T\ClassMethod $method, string $param): bool
+    {
+        $finder = new PhpParser\NodeFinder;
+        $refs = $finder->find($method->stmts,static fn($node) =>
+            $node instanceof E\Variable && $node->name===$param);
+        $calls = $finder->find($method->stmts,static fn($node) =>
+            $node instanceof T\Expression && $node->expr instanceof E\FuncCall &&
+            $node->expr->name instanceof E\Variable && $node->expr->name->name===$param);
+        return $calls && count($refs)===count($calls);
+    }
+
+    private function traitAssertion(E\MethodCall $call): bool
+    {
+        $method = (string)$call->name;
+        $choices = $this->traitChecks[$method] ?? [];
+        if (count($choices)!==1 || !$call->var instanceof E\Variable || $call->var->name!=='this') return false;
+        $class = array_key_first($choices);
+        [$hash,$node,$imports,$strict] = $choices[$class];
+        $fn = $node->getMethod($method);
+        $this->sourceHashes[$class] = $hash;
+        $this->context = true;
+        $this->invoke('requireContext('.var_export($class,true).')',[]);
+        $visitor = new class($node,$class) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private T\Trait_ $node,private string $class) {}
+            public function leaveNode(PhpParser\Node $expr) {
+                if ($expr instanceof E\MethodCall && $expr->var instanceof E\Variable &&
+                    $expr->var->name==='this' && $expr->name instanceof Identifier &&
+                    $this->node->getMethod((string)$expr->name)) {
+                    return new E\FuncCall(new Name('@'.str_replace('\\','_',$this->class).'_'.$expr->name),
+                        $expr->args,$expr->getAttributes());
+                }
+                return null;
+            }
+        };
+        $prefix = '@'.str_replace('\\','_',$class).'_';
+        $added = [];
+        foreach ($node->getMethods() as $item) {
+            if (!$item->stmts || $item->isStatic()) continue;
+            $copy = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$item])[0];
+            $added[$prefix.$item->name] = [$copy,$imports,$strict];
+        }
+        $this->helpers += $added;
+        $checks = $this->checks;
+        try {
+            $args = $call->args;
+            foreach ($args as $i=>$arg) {
+                if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !$arg->value instanceof E\ArrowFunction ||
+                    !isset($fn->params[$i]) || !$this->discardedCallback($fn,$fn->params[$i]->var->name)) continue;
+                $args[$i] = clone $arg;
+                $args[$i]->value = clone $arg->value;
+                $args[$i]->value->setAttribute('discardExpectation',true);
+            }
+            $this->helper(new E\FuncCall(new Name('traitAssertion'),$args),$prefix.$method);
+            must($this->checks>$checks,$call,'trait helper without checks');
+        } finally {
+            $this->helpers = array_diff_key($this->helpers,$added);
+        }
+        return true;
+    }
+
+    private function staticAssertion(E\StaticCall $call): bool
+    {
+        $class = ltrim($this->name($call->class,true),'\\');
+        $key = $class.'::'.$call->name;
+        if (!isset($this->staticAssertions[$key])) return false;
+        [$hash,$fn,$imports,$strict,$constants] = $this->staticAssertions[$key];
+        $this->sourceHashes[$class] = $hash;
+        $visitor = new class($constants) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $constants) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof E\ClassConstFetch && $node->class instanceof Name &&
+                    (string)$node->class==='self' && $node->name instanceof Identifier &&
+                    isset($this->constants[(string)$node->name])) return clone $this->constants[(string)$node->name];
+                return null;
+            }
+        };
+        $copy = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$fn])[0];
+        $this->helpers[$key] = [$copy,$imports,$strict];
+        $checks = $this->checks;
+        try {
+            $this->helper(new E\FuncCall(new Name('staticAssertion'),$call->args),$key);
+            must($this->checks>$checks,$call,'static helper without checks');
+        } finally {
+            unset($this->helpers[$key]);
+        }
+        return true;
+    }
+
+    private function enumRows(E $expr): E
+    {
+        if (!$expr instanceof E\StaticCall || !$expr->class instanceof Name ||
+            !$expr->name instanceof Identifier || (string)$expr->name!=='cases' || $expr->args) return $expr;
+        $class = ltrim($this->name($expr->class,true),'\\');
+        if (!isset($this->enumSources[$class])) return $expr;
+        [$hash,$node] = $this->enumSources[$class];
+        $this->sourceHashes[$class] = $hash;
+        $items = [];
+        foreach ($node->stmts as $case) {
+            if (!$case instanceof T\EnumCase) continue;
+            $value = new E\ClassConstFetch($expr->class,$case->name,$expr->getAttributes());
+            $label = $class.' Enum ('.$case->name;
+            if ($case->expr instanceof S\String_) {
+                must(!preg_match('/[\x00-\x1f\x7f]/',$case->expr->value),$expr,'complex enum string');
+                $label .= ", '".$case->expr->value."'";
+            } elseif ($case->expr instanceof S\Int_) $label .= ', '.$case->expr->value;
+            else must(!$case->expr,$expr,'computed enum value');
+            $value->setAttribute('enumLabel',str_replace('...','…',$label.')'));
+            $items[] = new PhpParser\Node\ArrayItem($value);
+        }
+        return new E\Array_($items,$expr->getAttributes());
+    }
+
+    // Lower an explicitly indexed fake's assertion as an ordinary inlined
+    // helper. The runtime verifies both the receiver and its source revision.
+    private function fakeAssertion(E\MethodCall $call, string $receiver): bool
+    {
+        $method = (string)$call->name;
+        $choices = $this->fakeSources[$method] ?? [];
+        if (count($choices)!==1) return false;
+        $class = array_key_first($choices);
+        [$hash,$fn,$imports,$strict] = $choices[$class];
+        $this->sourceHashes[$class] = $hash;
+        $target = $this->invoke('verifiedFake($args[0],'.var_export($class,true).','.var_export($hash,true).')',[$receiver.'.clone()']);
+        $visitor = new class extends PhpParser\NodeVisitorAbstract {
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof E\Variable && $node->name==='this') {
+                    return new E\Variable('@fake',['fakeReceiver'=>true]);
+                }
+                return null;
+            }
+        };
+        $copy = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$fn])[0];
+        array_unshift($copy->params,new PhpParser\Node\Param(new E\Variable('@fake')));
+        $arg = new PhpParser\Node\Arg(new E\Variable('receiver',['rustReceiver'=>$target]));
+        $key = '@'.$class.'::'.$method;
+        $this->helpers[$key] = [$copy,$imports,$strict];
+        $checks = $this->checks;
+        try {
+            $this->helper(new E\FuncCall(new Name('fakeAssertion'),[$arg,...$call->args]),$key);
+            must($this->checks>$checks,$call,'fake without checks');
+        } finally {
+            unset($this->helpers[$key]);
+        }
+        return true;
+    }
+}

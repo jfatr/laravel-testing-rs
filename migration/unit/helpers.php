@@ -96,6 +96,10 @@ trait UnitHelpers
     {
         global $parser;
         foreach ($paths as $path) {
+            if (str_starts_with($path,'--sources=')) {
+                $this->indexSources(substr($path,10));
+                continue;
+            }
             if (!is_file($path)) throw new InvalidArgumentException('Missing helper source');
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);

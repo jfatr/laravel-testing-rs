@@ -236,10 +236,17 @@ trait UnitControl
         return $expanded;
     }
 
+    // A terminal break still has to publish the iteration's writes.
     private function loopStatements(array $body, $owner, bool $hasStep): ?string
     {
         // Fold a guard around the rest of the iteration. A guarded break
         // must commit writes to the outer state before exiting the loop.
+        $last = end($body);
+        $terminal = !$hasStep && $last instanceof T\Break_ && !$last->num;
+        if ($terminal) {
+            array_pop($body);
+            must(!(new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\Continue_::class),$last,'continue before terminal break');
+        }
         $tail = [];
         $flag = null;
         foreach (array_reverse($this->nestedGuards($body)) as $inner) {
@@ -266,6 +273,7 @@ trait UnitControl
         }
         if ($flag !== null) $this->variables[$flag] = 'Bool(false)';
         foreach (array_reverse($tail) as $inner) $this->statement($inner,$owner);
+        if ($terminal) return 'Bool(true)';
         return $flag === null ? null : $this->localValue($flag);
     }
 
@@ -277,13 +285,20 @@ trait UnitControl
         must($property || ($root instanceof E\Variable && is_string($root->name)),$root,'local array required');
         $values = [$property ? $this->value($root->var) : null];
         $slot = $property ? '$args[0]->'.$root->name : '$items';
-        foreach ($path as $dim) {
+        foreach ($path as $index=>$dim) {
             // Removing integer keys loses PHP's next append index during transport.
-            if (!$expr) must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            $lastUnset = !$expr && $index===count($path)-1;
+            if ($lastUnset && $dim instanceof PhpParser\Node\Scalar) {
+                must($dim instanceof PhpParser\Node\Scalar\String_ && $this->simpleKey($dim),$target,'unset string keys only');
+            }
             if (!$dim) $slot .= '[]';
             else {
                 $slot .= '[$args['.count($values).']]';
-                $values[] = $this->value($dim);
+                $key = $this->value($dim);
+                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar) {
+                    $key = $this->invoke('stringOffset($args[0])',[$key]);
+                }
+                $values[] = $key;
             }
         }
         if ($expr) {
@@ -368,13 +383,15 @@ trait UnitControl
         [$init,$cond,$step] = [$loop->init[0],$loop->cond[0],$loop->loop[0]];
         // A computed bound must be read after each step, including after continue.
         if ($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            (!($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
+            ($step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus ||
+                !($cond instanceof E\BinaryOp\Smaller || $cond instanceof E\BinaryOp\SmallerOrEqual) ||
                 !$init->expr instanceof PhpParser\Node\Scalar\Int_ ||
                 !($cond->right instanceof PhpParser\Node\Scalar\Int_ || $cond->right instanceof E\Variable))) {
             $name = $init->var->name;
             $target = $step instanceof E\MethodCall ? $step->var :
                 (($step instanceof E\PostInc || $step instanceof E\PreInc ||
-                    $step instanceof E\PostDec || $step instanceof E\PreDec) ? $step->var : null);
+                    $step instanceof E\PostDec || $step instanceof E\PreDec ||
+                    $step instanceof E\AssignOp\Plus || $step instanceof E\AssignOp\Minus) ? $step->var : null);
             must($target instanceof E\Variable && $target->name === $name && !isset($this->references[$name]),
                 $loop,'unsupported loop step');
             $this->statement(new T\Expression($init),$owner);
@@ -523,6 +540,26 @@ trait UnitControl
             $this->lines[] = "} else if let Some(pair) = _items_$id.next() { pair } else { break };";
         }
         return $start;
+    }
+
+    // A successful guard can finish a test early. Keep the remaining
+    // statements in the else arm so cleanup and the check counter still run.
+    private function testStatements(array $body): array
+    {
+        $tail = [];
+        foreach (array_reverse($body) as $stmt) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>1) {
+                $prefix = $stmt->stmts;
+                $last = array_pop($prefix);
+                if ($last instanceof T\Return_ && !$last->expr) {
+                    $tail = [new T\If_($stmt->cond,['stmts'=>$prefix,
+                        'else'=>new T\Else_(array_reverse($tail))])];
+                    continue;
+                }
+            }
+            $tail[] = $stmt;
+        }
+        return array_reverse($tail);
     }
 
     private function functionBody(array $body): array
