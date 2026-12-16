@@ -9,6 +9,23 @@ throw new RuntimeException('helpers must never execute');
 const DEFAULT_SIZE = 3;
 function triple(int $amount): int { return $amount * DEFAULT_SIZE; }
 function applyValue(Closure $f, int $n): int { return $f($n); }
+expect()->extend('toIdentify',function (string $kind): object {
+    $row = $this->value;
+    expect($row)->toHaveKey('kind')->toHaveKey('code')->toHaveKey('details');
+    expect($row['kind'])->toBe($kind);
+    return $this;
+});
+expect()->extend('toExpose',function (array $columns): object {
+    $values = $this->value;
+    foreach ($columns as $column) {
+        expect($values)->toHaveKey($column);
+    }
+    return $this;
+});
+expect()->extend('toListEntries',function (int $size): object {
+    expect($this->value)->toBeArray()->toHaveCount($size,"Expected $size rows, got ".count($this->value));
+    return $this;
+});
 expect()->extend('toIncludeCode',function (string $code): object {
     $codes = array_column($this->value,'code');
     expect($codes)->toContain($code);
@@ -121,3 +138,29 @@ sed -e "s/2,9,3/2,8,3/" -e "s/1=>1/1=>2/" -e "s/Values::MESSAGE/Values::WRONG/" 
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 8 failed' "$dest/errors"
+cat > "$dest/compound.php" <<'PHP'
+<?php
+test('chained checks retain subject',function(){
+    expect(['code'=>1,'kind'=>'book','details'=>[]])->toIdentify('book')->toBeArray();
+});
+test('loop over columns',function(){
+    expect(['a'=>null,'b'=>2])->toExpose(['a','b']);
+});
+test('chain with message',function(){
+    expect([1,2])->toListEntries(2);
+});
+PHP
+compile_suite compound
+UNIT_REPORT_CHECKS=1 "$dest/compound/run" --test-threads=1 --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+grep -q 'case_0: 5 checks' "$dest/checks"
+test "$(grep -c ': 2 checks' "$dest/checks")" = 2
+sed -e "s/'code'=>1/'other'=>1/" -e "s/'b'=>2/'z'=>2/" -e 's/toListEntries(2)/toListEntries(3)/' "$dest/compound.php" > "$dest/invalid.php"
+compile_suite invalid
+if "$dest/invalid/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/errors"
+grep -q 'Expected 3 rows, got 2' "$dest/errors"
+sed 's/->toIdentify/->not->toIdentify/' "$dest/compound.php" > "$dest/opposite.php"
+status=0
+php migration/unit.php "$dest/opposite.php" "$dest/opposite" "$dest/helper.php" || status=$?
+test "$status" = 2
+grep -q 'negated compound extension' "$dest/opposite/report.json"

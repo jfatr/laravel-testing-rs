@@ -167,6 +167,7 @@ final class UnitCompiler
         $method = (string)$expr->name;
         $arity = match ($method) {
             'assertDatabaseHas','assertDatabaseMissing'=>[1,2,3],
+            'assertSoftDeleted','assertNotSoftDeleted'=>[1,2,3,4],
             'assertDatabaseCount'=>[2,3],
             'assertDatabaseEmpty','expectsDatabaseQueryCount'=>[1,2],
             'assertModelExists','assertModelMissing'=>[1],
@@ -196,8 +197,16 @@ final class UnitCompiler
             }
             $data = isset($args[1]) ? $this->value($args[1]) : 'Array(vec![])';
             $conn = isset($args[2]) ? $this->value($args[2]) : 'Null';
-            $actual = $this->invoke('databaseHas($args[0],$args[1],$args[2])',[$table,$data,$conn]);
-            $want = str_ends_with($method,'Missing') ? 'Bool(false)' : 'Bool(true)';
+            if ($method==='assertSoftDeleted' || $method==='assertNotSoftDeleted') {
+                $column = isset($args[3]) ? $this->value($args[3]) : 'text("deleted_at")';
+                $deleted = $method==='assertSoftDeleted' ? 'true' : 'false';
+                $actual = $this->invoke('databaseSoftState($args[0],$args[1],$args[2],$args[3],'.$deleted.')',
+                    [$table,$data,$conn,$column]);
+                $want = 'Bool(true)';
+            } else {
+                $actual = $this->invoke('databaseHas($args[0],$args[1],$args[2])',[$table,$data,$conn]);
+                $want = str_ends_with($method,'Missing') ? 'Bool(false)' : 'Bool(true)';
+            }
         }
         $this->lines[] = 'assert_eq!('.$actual.', '.$want.', "'.$method.' at PHP line '.$expr->getStartLine().'");';
         $this->recordCheck();

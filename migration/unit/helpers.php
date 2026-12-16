@@ -303,8 +303,36 @@ trait UnitHelpers
         return true;
     }
 
-    // Only inline extensions whose entire body is a sequence of local
-    // projections followed by one expectation and a fluent return.
+    // Keep every check in a fluent extension. Only a single predicate can
+    // use the existing "not" rewrite; negating the final check alone is unsafe.
+    private function extensionChecks(array $body, bool $inLoop = false): ?bool
+    {
+        $checks = 0;
+        $compound = false;
+        foreach ($body as $stmt) {
+            if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
+                $stmt->expr->var instanceof E\Variable && !$checks) continue;
+            if (!$inLoop && $stmt instanceof T\Foreach_ && !$stmt->byRef &&
+                $stmt->expr instanceof E\Variable && $stmt->valueVar instanceof E\Variable &&
+                $this->extensionChecks($this->functionBody($stmt->stmts),true)!==null) {
+                $compound = true;
+                ++$checks;
+                continue;
+            }
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\MethodCall) return null;
+            $base = $stmt->expr;
+            while ($base instanceof E\MethodCall) {
+                if (!$base->name instanceof Identifier || $base->isFirstClassCallable()) return null;
+                ++$checks;
+                $base = $base->var;
+                if ($base instanceof E\PropertyFetch && $base->name instanceof Identifier &&
+                    (string)$base->name==='not') $base = $base->var;
+            }
+            if (!called($base,['expect']) || count($base->args)!==1) return null;
+        }
+        return $checks ? !$compound && $checks===1 : null;
+    }
+
     private function indexExtension(E\MethodCall $call, array $imports, bool $strict): void
     {
         if (!$call->name instanceof Identifier || (string)$call->name!=='extend' ||
@@ -318,15 +346,8 @@ trait UnitHelpers
         $body = $this->functionBody($fn->stmts);
         $return = array_pop($body);
         if (!$return instanceof T\Return_ || !$return->expr instanceof E\Variable || $return->expr->name!=='this' || !$body) return;
-        $check = end($body);
-        if (!$check instanceof T\Expression || !$check->expr instanceof E\MethodCall) return;
-        $base = $check->expr->var;
-        if ($base instanceof E\PropertyFetch && $base->name instanceof Identifier && (string)$base->name==='not') $base = $base->var;
-        if (!called($base,['expect']) || count($base->args)!==1) return;
-        foreach (array_slice($body,0,-1) as $stmt) {
-            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
-                !$stmt->expr->var instanceof E\Variable) return;
-        }
+        $single = $this->extensionChecks($body);
+        if ($single===null) return;
         $visitor = new class extends PhpParser\NodeVisitorAbstract {
             public bool $valid = true;
             public function enterNode(PhpParser\Node $node) {
@@ -348,15 +369,16 @@ trait UnitHelpers
             'params'=>[new PhpParser\Node\Param(new E\Variable('@subject')),...$fn->params],
             'stmts'=>$body,
         ]);
-        $this->extensions[$name] = [$helper,$imports,$strict];
+        $this->extensions[$name] = [$helper,$imports,$strict,$single];
     }
 
     private function extension(E\MethodCall $call, string $actual, bool $negated): void
     {
         $name = '@'.(string)$call->name;
-        [$fn,$imports,$strict] = $this->extensions[(string)$call->name];
+        [$fn,$imports,$strict,$single] = $this->extensions[(string)$call->name];
         must(!isset($this->expanding[$name]),$call,'recursive extension');
         if ($negated) {
+            must($single,$call,'negated compound extension');
             $fn = clone $fn;
             $index = array_key_last($fn->stmts);
             $inner = clone $fn->stmts[$index]->expr;

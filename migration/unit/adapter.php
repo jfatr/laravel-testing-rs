@@ -261,6 +261,25 @@ function databaseHas($table, array $data, ?string $connection): bool
     return databaseQuery($table,$connection)->where($data)->exists();
 }
 
+// Both assertions require an existing row. A missing row is not a live row.
+function databaseSoftState(string|\Illuminate\Database\Eloquent\Model $table, array $data,
+    ?string $connection, string $column, bool $deleted): bool
+{
+    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    if ($table instanceof \Illuminate\Database\Eloquent\Model) {
+        if (in_array(\Illuminate\Database\Eloquent\SoftDeletes::class,class_uses_recursive($table),true)) {
+            $data[$table->getKeyName()] = $table->getKey();
+            $connection = $table->getConnectionName();
+            $column = $table->getDeletedAtColumn();
+        }
+    } elseif (is_subclass_of($table,\Illuminate\Database\Eloquent\Model::class)) {
+        $table = new $table();
+        $column = $table->getDeletedAtColumn() ?: $column;
+    }
+    $query = databaseQuery($table,$connection)->where($data);
+    return ($deleted ? $query->whereNotNull($column) : $query->whereNull($column))->exists();
+}
+
 function queryParams(string $query): array
 {
     parse_str($query,$params);

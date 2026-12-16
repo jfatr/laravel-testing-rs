@@ -83,6 +83,63 @@ run_case() {
 }
 run_case example
 (
+export UNIT_BOOTSTRAP="$dest/deletion-boot.php"
+cat > "$dest/deletion-boot.php" <<'PHP'
+<?php
+namespace App;
+require getenv('AUTOLOAD_PATH');
+final class Entry extends \Illuminate\Database\Eloquent\Model {
+    use \Illuminate\Database\Eloquent\SoftDeletes;
+    protected $table = 'entries';
+    protected $primaryKey = 'code';
+    const DELETED_AT = 'removed';
+}
+$app = new \Illuminate\Container\Container();
+\Illuminate\Container\Container::setInstance($app);
+$capsule = new \Illuminate\Database\Capsule\Manager($app);
+$capsule->addConnection(['driver'=>'sqlite','database'=>':memory:']);
+$capsule->bootEloquent();
+$app->instance('db',$capsule->getDatabaseManager());
+$db = $capsule->getConnection();
+$db->statement('create table entries (code integer primary key, removed text null, deleted_at text null)');
+$db->table('entries')->insert([
+    ['code'=>1,'removed'=>null,'deleted_at'=>null],
+    ['code'=>2,'removed'=>'2025-01-01','deleted_at'=>null],
+    ['code'=>3,'removed'=>null,'deleted_at'=>'2025-01-01'],
+]);
+return new \stdClass();
+PHP
+cat > "$dest/deletions.php" <<'PHP'
+<?php
+use App\Entry;
+test('default column',function(){
+    $this->assertSoftDeleted('entries',['code'=>3]);
+    test()->assertNotSoftDeleted('entries',['code'=>2]);
+});
+test('custom column and connection',function(){
+    $this->assertSoftDeleted('entries',['code'=>2],'default','removed');
+    $this->assertNotSoftDeleted(Entry::class,['code'=>3]);
+});
+test('model key and column',function(){
+    $this->assertSoftDeleted(Entry::withTrashed()->findOrFail(2));
+    $this->assertNotSoftDeleted(Entry::findOrFail(1));
+});
+PHP
+run_case deletions
+cat > "$dest/bad-deletions.php" <<'PHP'
+<?php
+use App\Entry;
+test('missing is not deleted',function(){ $this->assertSoftDeleted('entries',['code'=>99]); });
+test('missing is not active',function(){ $this->assertNotSoftDeleted('entries',['code'=>99]); });
+test('live model',function(){ $this->assertSoftDeleted(Entry::findOrFail(1)); });
+test('deleted model',function(){ $this->assertNotSoftDeleted(Entry::withTrashed()->findOrFail(2)); });
+PHP
+if (set -e; run_case bad-deletions) > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 4 failed' "$dest/errors" || { cat "$dest/errors"; exit 1; }
+test "$(grep -c 'assertSoftDeleted at PHP line' "$dest/errors")" = 2
+test "$(grep -c 'assertNotSoftDeleted at PHP line' "$dest/errors")" = 2
+)
+(
 export UNIT_BOOTSTRAP="$dest/counter-boot.php"
 cat > "$dest/counter-boot.php" <<'PHP'
 <?php
