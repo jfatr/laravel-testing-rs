@@ -457,6 +457,21 @@ final class TemporaryFiles
         return self::$directory;
     }
 
+    private static ?string $originalBase = null;
+
+    public static function fixtureRoot(string $dir): void
+    {
+        if (!defined('UNIT_PRIVATE_TEMP') || self::$originalBase!==null ||
+            !preg_match('~^tests/Support/Fixtures/[a-zA-Z0-9_-]+/$~D',$dir))
+            throw new \Error('Expected an isolated fixture directory');
+        $base = self::directory().'/application';
+        if (file_exists($base) || is_link($base) || !mkdir($base.'/'.$dir,0700,true))
+            throw new \Error('Cannot prepare temporary application root');
+        self::$originalBase = \app()->basePath();
+        \app()->setBasePath($base);
+        if (\base_path()!==$base) throw new \Error('Cannot redirect fixture output');
+    }
+
     public static function create(string $prefix): string
     {
         $path = tempnam(self::directory(),$prefix);
@@ -466,6 +481,10 @@ final class TemporaryFiles
 
     public static function clear(): void
     {
+        if (self::$originalBase!==null) {
+            \app()->setBasePath(self::$originalBase);
+            self::$originalBase = null;
+        }
         $dir = self::$directory;
         self::$directory = null;
         if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.

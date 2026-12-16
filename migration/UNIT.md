@@ -677,3 +677,12 @@ travels to Rust for immediate validation. A changed helper file or a
 different number of observed checks fails the case. Other assertion
 patterns remain subject to review. See `migration/verify-fixtures.sh`
 for a complete example.
+
+For commands that clean up a literal `tests/Support/Fixtures/<folder>/`
+glob with a named `tmp-` prefix, the isolated adapter redirects the
+booted application's base path to a fresh temporary tree. This requires
+a Laravel application with `setBasePath`. The original root is restored
+at session cleanup. Tests reading unrelated files through the base path
+may require additional fixtures. Explicit UUID test directories under
+`storage_path('app/...-test-'.Str::uuid()->toString())` are also placed
+in private temporary storage. The file adapter checks every removal.

@@ -140,3 +140,48 @@ PHP
 php migration/unit.php "$dest/CounterTest.php" "$dest/counter" --preserve-inactive || { cat "$dest/counter/report.json"; exit 1; }
 rustc --edition 2021 --test -Dwarnings "$dest/counter/tests.rs" -o "$dest/counter/run"
 "$dest/counter/run"
+export ORIGINAL_BASE="$dest/original"
+mkdir -p "$ORIGINAL_BASE/tests/Support/Fixtures/Reports"
+printf 'preserve' > "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-original"
+cat > "$UNIT_BOOTSTRAP" <<'PHP'
+<?php
+require getenv('UNIT_AUTOLOAD');
+new Illuminate\Foundation\Application(getenv('ORIGINAL_BASE'));
+return new stdClass;
+PHP
+cat > "$dest/ReportTest.php" <<'PHP'
+<?php
+use Illuminate\Support\Str;
+const REPORT_PREFIX = 'tmp-report-';
+function testInbox(): string {
+    static $path = null;
+    return $path ??= storage_path('app/inbox-test-'.Str::uuid()->toString());
+}
+beforeEach(function(){
+    if (true) { return; }
+    $this->markTestSkipped('unavailable');
+});
+afterEach(function(){
+    foreach(glob(base_path('tests/Support/Fixtures/Reports/'.REPORT_PREFIX.'*')) ?: [] as $path){
+        @unlink($path);
+    }
+});
+test('isolated reports',function(){
+    $file = base_path('tests/Support/Fixtures/Reports/'.REPORT_PREFIX.'new');
+    expect(glob(base_path('tests/Support/Fixtures/Reports/*.txt')))->toBe([]);
+    file_put_contents($file,'demo');
+    expect(glob(base_path('tests/Support/Fixtures/Reports/'.REPORT_PREFIX.'*')))->toBe([$file]);
+    mkdir(testInbox(),0700);
+    file_put_contents(testInbox().'/message','mail');
+    expect(array_map(unlink(...),glob(testInbox().'/*') ?: []))->toBe([true]);
+    rmdir(testInbox());
+    $caught = null;
+    try { throw new RuntimeException('sample'); } catch (RuntimeException $caught) {}
+    expect($caught->getMessage())->toBe('sample');
+});
+PHP
+php migration/unit.php "$dest/ReportTest.php" "$dest/reports" --preserve-inactive || { cat "$dest/reports/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/reports/tests.rs" -o "$dest/reports/run"
+"$dest/reports/run"
+test "$(cat "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-original")" = preserve
+test ! -e "$ORIGINAL_BASE/tests/Support/Fixtures/Reports/tmp-report-new"

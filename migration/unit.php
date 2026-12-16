@@ -767,6 +767,21 @@ final class UnitCompiler
             argsOf($x,0);
             return $this->invoke((string)$x->name==='ob_start' ? 'FixtureBuffer::start()' : 'FixtureBuffer::take()',[]);
         }
+        // A UUID-suffixed test directory is passed to the application as
+        // an explicit path. Keep it in the same private root as tempnam().
+        if (called($x,['storage_path']) && count($x->args)===1 &&
+            ($path=$x->args[0]->value ?? null) instanceof E\BinaryOp\Concat &&
+            $path->left instanceof S\String_ && preg_match('~^app/[a-z0-9-]+-test-$~D',$path->left->value) &&
+            $path->right instanceof E\MethodCall && $path->right->name instanceof Identifier &&
+            (string)$path->right->name==='toString' && !$path->right->args &&
+            $path->right->var instanceof E\StaticCall && $path->right->var->class instanceof Name &&
+            $this->name($path->right->var->class)==='\\Illuminate\\Support\\Str' &&
+            $path->right->var->name instanceof Identifier && (string)$path->right->var->name==='uuid' &&
+            !$path->right->var->args) {
+            argsOf($x,1);
+            $this->hasTemporaryFile = $this->privateTemp = true;
+            return $this->invoke('TemporaryFiles::directory()."/".basename($args[0])',[$this->value($path)]);
+        }
         if (called($x,['sys_get_temp_dir'])) {
             argsOf($x,0);
             $this->hasTemporaryFile = true;
@@ -928,7 +943,8 @@ final class UnitCompiler
                 $values = array_map($this->value(...),$args);
                 return $this->invoke('\\'.$x->name.'(...$args)',$values);
             }
-            if (!$filter && $count===2 && $callback instanceof S\String_ && $callback->value==='unlink') {
+            if (!$filter && $count===2 && (($callback instanceof S\String_ && $callback->value==='unlink') ||
+                (called($callback,['unlink']) && $callback->isFirstClassCallable()))) {
                 $paths = $this->value($args[1]);
                 must($this->hasTemporaryFile,$x,'unlink outside temporary fixture');
                 return $this->invoke('array_map(static fn($p)=>TemporaryFiles::remove($p,false),$args[0])',[$paths]);
@@ -2321,20 +2337,21 @@ final class UnitCompiler
             return true;
         }
         if (called($value,['intdiv','range','array_replace','array_replace_recursive','array_diff','array_unique','str_repeat','array_values','array_keys','array_combine','str_replace','strtolower','strtoupper','implode','array_merge','array_fill',
-            'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
+            'trim','substr','sprintf','base64_encode','array_fill_keys','array_slice','hash','md5','sha1','bin2hex','rawurlencode','getcwd']) && !$value->isFirstClassCallable()) {
             foreach (argsOf($value,count($value->args)) as $arg) if (!$this->datasetBuilder($arg)) return false;
             return (string)$value->name!=='str_replace' || count($value->args)===3;
         }
         if (!$value instanceof E\FuncCall || !$value->name instanceof Name ||
             !$value->name->isUnqualified() || $value->isFirstClassCallable()) return false;
         $fn = $this->helpers[(string)$value->name][0] ?? null;
-        if (!$fn || !$fn->returnType instanceof Identifier || (string)$fn->returnType!=='string') return false;
+        if (!$fn || !$fn->returnType instanceof Identifier || !in_array((string)$fn->returnType,['string','array'],true)) return false;
         foreach ($value->args as $arg) {
             if ($arg->byRef || $arg->unpack || !$this->constantValue($arg->value)) return false;
         }
         foreach ($fn->params as $param) {
             if ($param->byRef || $param->variadic || !$param->type instanceof Identifier ||
-                (string)$param->type!=='string' || ($param->default && !$param->default instanceof S\String_)) return false;
+                !in_array((string)$param->type,['string','int','array'],true) ||
+                ($param->default && !$this->constantValue($param->default))) return false;
         }
         $body = $this->functionBody($fn->stmts);
         if (!end($body) instanceof T\Return_) return false;
@@ -2344,8 +2361,34 @@ final class UnitCompiler
         }
         return !(new PhpParser\NodeFinder)->findFirst($body,static fn($node) =>
             $node instanceof E && !($node instanceof S\String_ || $node instanceof S\InterpolatedString ||
-                $node instanceof E\Variable || $node instanceof E\BinaryOp\Concat ||
+                $node instanceof S\Int_ || $node instanceof S\Float_ || $node instanceof E\Array_ ||
+                $node instanceof E\Variable || $node instanceof E\BinaryOp\Concat || $node instanceof E\BinaryOp\Plus ||
+                (called($node,['pack','crc32','str_repeat','implode','array_merge','array_replace']) &&
+                    !$node->isFirstClassCallable()) ||
                 $node instanceof E\BinaryOp\Identical || $node instanceof E\Ternary || $node instanceof E\Assign));
+    }
+
+    // A command writing under base_path() and its teardown must agree
+    // on the same disposable application root. Only recognize fixed
+    // tests/Support/Fixtures subdirectories with an explicit temp prefix.
+    private function fixtureOutputDirectory(array $cleanup): ?string
+    {
+        if (count($cleanup[0] ?? [])!==1) return null;
+        $loop = $cleanup[0][0];
+        if (!$loop instanceof T\Foreach_ || !$loop->expr instanceof E\Ternary ||
+            !called($loop->expr->cond,['glob']) || count($loop->stmts)!==1 ||
+            !$loop->stmts[0] instanceof T\Expression || !$loop->stmts[0]->expr instanceof E\ErrorSuppress ||
+            !called($loop->stmts[0]->expr->expr,['unlink'])) return null;
+        $base = $loop->expr->cond->args[0]->value ?? null;
+        if (!called($base,['base_path'])) return null;
+        $pattern = $base->args[0]->value ?? null;
+        if (!$pattern instanceof E\BinaryOp\Concat || !$pattern->right instanceof S\String_ ||
+            $pattern->right->value!=='*' || !$pattern->left instanceof E\BinaryOp\Concat ||
+            !$pattern->left->left instanceof S\String_ || !$pattern->left->right instanceof E\ConstFetch) return null;
+        $dir = $pattern->left->left->value;
+        $prefix = $this->constants[(string)$pattern->left->right->name] ?? null;
+        return preg_match('~^tests/Support/Fixtures/[a-zA-Z0-9_-]+/$~D',$dir) &&
+            $prefix instanceof S\String_ && str_starts_with($prefix->value,'tmp-') ? $dir : null;
     }
 
     private function compileCase($x, array $parents, array $locals, array $hooks, array $cleanup, string $i, ?string $dataset, array $params, ?array $exception): array
@@ -2360,13 +2403,17 @@ final class UnitCompiler
         $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
+        if ($dir = $this->fixtureOutputDirectory($cleanup)) {
+            $this->privateTemp = $this->hasTemporaryFile = true;
+            $this->invoke('TemporaryFiles::fixtureRoot($args[0])',[$this->value(new S\String_($dir))]);
+        }
         if ($this->doubleLoader) $this->invoke($this->doubleLoader.'()',[]);
         foreach ($this->required as $class) {
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
         foreach ($hooks as $hook) {
-            $hook = $this->hookAliases($hook);
+            $hook = $this->testStatements($this->hookAliases($hook));
             $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
             $this->variables = [];

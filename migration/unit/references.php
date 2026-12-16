@@ -84,6 +84,7 @@ trait UnitReferences
             // A write in a catch can outlive the Rust branch that handled
             // the exception. Keep the prior value on a successful call.
             if ($node instanceof T\Catch_) {
+                if ($node->var) yield $node->var->name;
                 foreach ($node->stmts as $stmt) {
                     if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
                         $stmt->expr->var instanceof E\Variable && is_string($stmt->expr->var->name) &&

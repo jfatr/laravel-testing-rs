@@ -351,7 +351,7 @@ trait UnitControl
                 is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
-            if ($catch->var) unset($this->variables[$catch->var->name]);
+            if ($catch->var && !isset($this->references[$catch->var->name])) unset($this->variables[$catch->var->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Foreach_::class) as $loop) {
             $targets = array_filter([$loop->keyVar,$loop->valueVar]);
@@ -467,10 +467,9 @@ trait UnitControl
                 }
                 $this->lines[] = ($i?'else ':'').'if '.implode(' || ',$tests).' {';
                 if ($catch->var) {
-                    must(!isset($this->references[$catch->var->name]),$catch,'shared catch target');
                     $local = '_caught_'.count($this->lines);
                     $this->lines[] = "let $local = error.exception.clone();";
-                    $this->variables[$catch->var->name] = $local;
+                    $this->assignLocal($catch->var->name,$local);
                 }
                 $body = $this->functionBody($catch->stmts);
                 // Only return from an enclosing helper or callback. A finally
@@ -555,7 +554,7 @@ trait UnitControl
     {
         $tail = [];
         foreach (array_reverse($body) as $stmt) {
-            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>1) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>0) {
                 $prefix = $stmt->stmts;
                 $last = array_pop($prefix);
                 if ($last instanceof T\Return_ && !$last->expr) {
