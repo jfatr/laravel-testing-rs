@@ -743,6 +743,7 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
             "toBeClasses" => row.get(&Int(1))? == Bool(true),
             "toBeEnums" => row.get(&Int(2))? == Bool(true),
             "toHaveSuffix" => class.ends_with(target),
+            "toUseTrait" => row.get(&Int(6))?.check("toContain", &text(target))?,
             "toImplement" => row.get(&Int(3))?.check("toContain", &text(target))?,
             "toHaveMethod" => row
                 .get(&Int(4))?

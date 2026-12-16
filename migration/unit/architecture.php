@@ -84,7 +84,7 @@ trait UnitArchitecture
         return [lit($expr)];
     }
 
-    private function architectureCase(E $expr,array $parents,string $index,array $hooks): array
+    private function architectureCase(E $expr,array $parents,string $index,array $hooks,array $locals): array
     {
         $chain = [];
         for ($root=$expr;$root instanceof E\MethodCall || $root instanceof E\PropertyFetch;$root=$root->var)
@@ -92,7 +92,7 @@ trait UnitArchitecture
         [$title] = argsOf($root,1);
         $label = $this->testTitle($title);
         foreach (array_reverse($parents) as $p) $label = "$p → ".$label;
-        $targets = $ignore = $rules = [];
+        $targets = $ignore = $rules = $dynamic = [];
         $classes = $not = false;
         $parent = $preset = null;
         foreach ($chain as $step) {
@@ -118,9 +118,22 @@ trait UnitArchitecture
                 continue;
             }
             must($preset===null || $method==='ignoring',$step,'preset modifier');
+            if ($method==='ignoring' && !$not && $preset===null && ($list=argsOf($step,1)[0]) instanceof E\Array_ &&
+                ($list->items[0]->unpack ?? false)) {
+                foreach ($list->items as $item) {
+                    must($item && $item->unpack && $item->value instanceof E\Variable && is_string($key=$item->value->name) &&
+                        isset($locals[$key]),$list,'architecture exclusion list');
+                    $source=$locals[$key]->expr->expr;
+                    $parentList=$source->getAttribute('modelRegistration');
+                    must($parentList || $source instanceof E\Array_,$source,'architecture exclusion source');
+                    if ($parentList && $parentList!==true) $dynamic[$parentList]=$locals[$parentList];
+                    $dynamic[$key]=$locals[$key];
+                }
+                continue;
+            }
             $values = in_array($method,['classes','toBeClasses','toBeEnums'],true)
                 ? argsOf($step,0) : $this->archValues(argsOf($step,1)[0]);
-            if (in_array($method,['toBeClasses','toBeEnums','toHaveSuffix','toHaveMethod','toImplement','toUse'],true)) {
+            if (in_array($method,['toBeClasses','toBeEnums','toHaveSuffix','toHaveMethod','toImplement','toUseTrait','toUse'],true)) {
                 must($targets && ($method!=='toUse' || $not) && ($method!=='toHaveSuffix' || count($values)===1),
                     $step,'unsupported architecture rule');
                 foreach ($values ?: [''] as $value) $rules[] = [$method,$value,$not];
@@ -141,6 +154,7 @@ trait UnitArchitecture
         $this->calls = $this->checks = $this->subjects = 0;
         $this->context = $this->privateTemp = $this->hasTemporaryFile = $this->fakeDisk = false;
         $this->lines = ['let mut app = Application::start()?;'];
+        if ($dynamic) $this->lines[] = 'let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));';
         foreach ($hooks as $hook) {
             $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
@@ -156,7 +170,12 @@ trait UnitArchitecture
             $rules = $specs;
         } else {
             $flags = [$targets,$ignore,$classes,$parent,array_column($rules,0)];
-            $rows = $this->invoke('architectureFacts('.var_export($flags,true).')',[]);
+            $extra=[];
+            foreach ($dynamic as $stmt) {
+                $this->statement($stmt);
+                if ($stmt->expr->expr->getAttribute('modelRegistration')!==true) $extra[]=$this->value($stmt->expr->var);
+            }
+            $rows = $this->invoke('architectureFacts('.var_export($flags,true).',...$args)',$extra);
             foreach ($rules as [$method,$value,$negative]) {
                 $this->lines[] = 'check_architecture(&'.$rows.', '.quoteRs($method).', '.quoteRs($value).', '.
                     ($negative?'true':'false').')?;';

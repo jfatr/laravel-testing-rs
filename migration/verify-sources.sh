@@ -9,7 +9,12 @@ cat > "$dest/sources/context.php" <<'PHP'
 namespace Tests\Samples;
 use PHPUnit\Framework\AssertionFailedError;
 trait AllValues { public static function values(): array { return array_column(self::cases(), 'value'); } }
+enum Mode {case Home;case Work;}
 enum Kind:string { use AllValues; case Remote='remote'; case Office='office';
+    public function mode(): Mode { return match($this){self::Remote=>Mode::Home,default=>Mode::Work}; }
+    public static function offices(): array {
+        return array_values(array_filter(self::cases(),static fn(self $k): bool=>$k->mode()===Mode::Work));
+    }
     public function onsite(): bool { return $this===self::Office; }
     public function days(): int { return match($this){self::Remote=>0,default=>5}; }
 }
@@ -299,6 +304,9 @@ test('dynamic unset', function () {
     unset($rows[0][$key]);
     expect($rows)->toBe([['b'=>2]]);
 });
+test('case catalog',function (Kind $kind) {
+    expect($kind->value)->toBe('office');
+})->with(collect(Kind::offices())->mapWithKeys(fn(Kind $k):array=>[$k->value=>[$k]])->all());
 test('selected enum cases',function (Kind $kind) {
     expect($kind->value)->toBe('office');
 })->with([Kind::Office]);

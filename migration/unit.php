@@ -1843,6 +1843,7 @@ final class UnitCompiler
 
     private function capturedFixture(E $expr): bool
     {
+        if ($expr->getAttribute('modelRegistration')) return true;
         if (called($expr,['collect']) && !$expr->args) return true;
         if (!$expr instanceof E\Array_) return $this->constantValue($expr);
         foreach ($expr->items as $item) {
@@ -3443,6 +3444,30 @@ final class UnitCompiler
         foreach ($tree as $statement) {
             if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
                 $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
+                $value=$statement->expr->expr;
+                if ($value instanceof E\StaticCall && $value->class instanceof Name &&
+                    $value->name instanceof Identifier && (string)$value->name==='modelClassesUnder' &&
+                    count($value->args)===1 && ($path=$value->args[0]->value ?? null) instanceof E\BinaryOp\Concat &&
+                    $path->right instanceof S\String_ && $path->right->value==='/app/Models' &&
+                    called($path->left,['dirname']) && count($path->left->args)===2) {
+                    [$dir,$depth]=argsOf($path->left,2);
+                    if ($dir instanceof S\String_ && $dir->getAttribute('sourceDirectory') &&
+                        $depth instanceof S\Int_ && $depth->value>0 && $depth->value<=12 &&
+                        basename(dirname($dir->value,$depth->value-1))==='tests') {
+                        $value->setAttribute('modelRegistration',true);
+                        $value->args[0]->value=new E\FuncCall(new Name('app_path'),[new PhpParser\Node\Arg(new S\String_('Models'))]);
+                    }
+                }
+                if (called($value,['array_values']) && count($value->args)===1 &&
+                    ($filter=$value->args[0]->value ?? null) instanceof E && called($filter,['array_filter']) &&
+                    count($filter->args)===2 && ($source=$filter->args[0]->value ?? null) instanceof E\Variable &&
+                    is_string($source->name) && isset($tables[$source->name]) &&
+                    $tables[$source->name]->getAttribute('modelRegistration')===true &&
+                    ($fn=$filter->args[1]->value ?? null) instanceof E\ArrowFunction && count($fn->params)===1 &&
+                    called($fn->expr,['is_subclass_of']) && count($fn->expr->args)===2 &&
+                    $fn->expr->args[0]->value instanceof E\Variable && $fn->expr->args[0]->value->name===$fn->params[0]->var->name &&
+                    $fn->expr->args[1]->value instanceof E\ClassConstFetch)
+                    $value->setAttribute('modelRegistration',$source->name);
                 $tables[$statement->expr->var->name] = $statement->expr->expr;
             }
             if ($statement instanceof T\Foreach_ && count($statement->stmts)===1 &&
@@ -4046,7 +4071,7 @@ final class UnitCompiler
                     }
                     if ($cases[$i][5] ?? false) {
                         must(!$cleanup,$case,'architecture cleanup');
-                        $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks);
+                        $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks,$locals);
                     }
                     else foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
                         $rowLocals = $locals;

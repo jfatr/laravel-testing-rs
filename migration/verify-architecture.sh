@@ -26,7 +26,7 @@ PHP
 cat > "$dest/context.php" <<'PHP'
 <?php
 require getenv('UNIT_AUTOLOAD');
-function app_path() { return __DIR__.'/app'; }
+function app_path($path='') { return __DIR__.'/app'.($path ? '/'.$path : ''); }
 spl_autoload_register(function($class){
     if (!str_starts_with($class,'App\\')) return;
     $path = app_path().'/'.str_replace('\\','/',substr($class,4)).'.php';
@@ -112,3 +112,43 @@ sed 's/class Worker {}/class Worker { public function debug() { var_dump(1); } }
 mv "$dest/change" "$dest/app/Services/Worker.php"
 if "$dest/preset/run" > "$dest/preset-negative" 2>&1; then exit 1; fi
 grep -q '1 passed; 2 failed' "$dest/preset-negative"
+mkdir -p "$dest/tests/Rules"
+cat >> "$dest/context.php" <<'PHP'
+require __DIR__.'/inspector.php';
+PHP
+cat > "$dest/inspector.php" <<'PHP'
+<?php
+namespace Tests\Support;
+final class ArchInspector {
+    public static function modelClassesUnder(string $path): array {
+        return [\App\Models\UserModel::class,\App\Models\SkipModel::class];
+    }
+}
+PHP
+cat > "$dest/app/Models/SkipModel.php" <<'PHP'
+<?php
+namespace App\Models;
+class SkipModel extends \ArrayIterator {}
+PHP
+cat > "$dest/app/Models/UserModel.php" <<'PHP'
+<?php
+namespace App\Models;
+trait Sample {}
+trait Nested { use Sample; }
+class BaseModel { use Nested; }
+class UserModel extends BaseModel {}
+PHP
+cat > "$dest/tests/Rules/ModelTest.php" <<'PHP'
+<?php
+use Tests\Support\ArchInspector;
+$models=ArchInspector::modelClassesUnder(dirname(__DIR__,2).'/app/Models');
+$skip=array_values(array_filter($models,fn(string $name):bool=>is_subclass_of($name,ArrayIterator::class)));
+arch('inherited')->expect('App\Models')->toUseTrait(App\Models\Sample::class)->ignoring([...$skip]);
+PHP
+php migration/unit.php "$dest/tests/Rules/ModelTest.php" "$dest/models" || { cat "$dest/models/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/models/tests.rs" -o "$dest/models/run"
+"$dest/models/run"
+sed 's/use Nested;//' "$dest/app/Models/UserModel.php" > "$dest/change"
+mv "$dest/change" "$dest/app/Models/UserModel.php"
+if "$dest/models/run" > "$dest/missing" 2>&1; then exit 1; fi
+grep -q 'toUseTrait' "$dest/missing"

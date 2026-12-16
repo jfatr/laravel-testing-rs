@@ -1658,9 +1658,10 @@ function applicationDependencies(string $class): array
     return architectureFacts([[$class],[],false,null,['toUse']]);
 }
 
-function architectureFacts(array $filters): array
+function architectureFacts(array $filters,array ...$extra): array
 {
     [$targets,$ignore,$classes,$parent,$methods] = $filters;
+    $ignore=array_merge($ignore,...$extra);
     $uses = in_array('toUse',$methods,true);
     $interfaces = in_array('toImplement',$methods,true);
     $methodNames = in_array('toHaveMethod',$methods,true);
@@ -1690,8 +1691,17 @@ function architectureFacts(array $filters): array
                 if (!$description || $description->name!==$name) throw new \RuntimeException("Cannot inspect $name");
                 $dependencies = array_values(array_unique(iterator_to_array($description->uses)));
             }
+            $traits=[];
+            if (in_array('toUseTrait',$methods,true)) {
+                for ($type=$reflection;$type;$type=$type->getParentClass()) {
+                    foreach ($type->getTraits() as $trait) {
+                        $traits[]=$trait->getName();
+                        array_push($traits,...$trait->getTraitNames());
+                    }
+                }
+            }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
-                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies];
+                $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits];
         }
     }
     return $rows;

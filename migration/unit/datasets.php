@@ -162,6 +162,72 @@ trait UnitDatasetExpressions
         throw new DomainException('unsupported enum predicate');
     }
 
+    // A catalog can select cases by a pure match on the case itself.
+    // Resolve the returned enum in the declaring file's import scope.
+    private function enumCatalog(E $source): ?E\Array_
+    {
+        if (!$source instanceof E\StaticCall || !$source->class instanceof Name ||
+            !$source->name instanceof Identifier || $source->args || (string)$source->name==='cases') return null;
+        $class=ltrim($this->name($source->class,true),'\\');
+        if (!isset($this->enumSources[$class])) return null;
+        [,$enum,$imports]=$this->enumSources[$class];
+        $fn=$enum->getMethod((string)$source->name);
+        if (!$fn || !$fn->isPublic() || !$fn->isStatic() || $fn->params || $fn->byRef ||
+            count($fn->stmts ?? [])!==1 || !$fn->stmts[0] instanceof T\Return_ ||
+            !($values=$fn->stmts[0]->expr) || !called($values,['array_values'])) return null;
+        [$filter]=argsOf($values,1);
+        must(called($filter,['array_filter']),$source,'enum catalog filter');
+        [$cases,$predicate]=argsOf($filter,2);
+        must($cases instanceof E\StaticCall && $cases->class instanceof Name && (string)$cases->class==='self' &&
+            $cases->name instanceof Identifier && (string)$cases->name==='cases' && !$cases->args &&
+            $predicate instanceof E\ArrowFunction && !$predicate->byRef && count($predicate->params)===1 &&
+            !$predicate->params[0]->byRef && $predicate->params[0]->type instanceof Name &&
+            (string)$predicate->params[0]->type==='self' && $predicate->returnType instanceof Identifier &&
+            (string)$predicate->returnType==='bool' && ($eq=$predicate->expr) instanceof E\BinaryOp\Identical &&
+            ($call=$eq->left) instanceof E\MethodCall && !$call->args && $call->name instanceof Identifier &&
+            $call->var instanceof E\Variable && $call->var->name===$predicate->params[0]->var->name,
+            $source,'enum catalog predicate');
+        $method=$enum->getMethod((string)$call->name);
+        must($method && !$method->isStatic() && !$method->params && !$method->byRef &&
+            $method->returnType instanceof Name && $method->returnType->isUnqualified() &&
+            count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+            ($match=$method->stmts[0]->expr) instanceof E\Match_ && $match->cond instanceof E\Variable &&
+            $match->cond->name==='this',$source,'enum catalog match');
+        $type=(string)$method->returnType;
+        $result=$imports[strtolower($type)] ?? substr($class,0,strrpos($class,'\\')+1).$type;
+        must(isset($this->enumSources[$result]),$source,'indexed catalog result');
+        [$this->sourceHashes[$result],$target]=$this->enumSources[$result];
+        $read=static function(E $value) use ($type,$target) {
+            must($value instanceof E\ClassConstFetch && $value->class instanceof Name &&
+                (string)$value->class===$type && $value->name instanceof Identifier,$value,'enum catalog value');
+            foreach ($target->stmts as $stmt) if ($stmt instanceof T\EnumCase &&
+                (string)$stmt->name===(string)$value->name) return (string)$value->name;
+            throw new DomainException('unknown catalog case');
+        };
+        $wanted=$read($eq->right);
+        $map=[];
+        $default=null;
+        foreach ($match->arms as $arm) {
+            $value=$read($arm->body);
+            if (!$arm->conds) $default=$value;
+            foreach ($arm->conds ?? [] as $cond) {
+                must($cond instanceof E\ClassConstFetch && $cond->class instanceof Name &&
+                    (string)$cond->class==='self' && $cond->name instanceof Identifier,$cond,'enum catalog key');
+                $map[(string)$cond->name] ??= $value;
+            }
+        }
+        $all=clone $source;
+        $all->name=new Identifier('cases');
+        $rows=$this->enumRows($all);
+        $items=[];
+        foreach ($rows->items as $item) {
+            $value=$map[(string)$item->value->name] ?? $default;
+            must($value!==null,$source,'incomplete catalog match');
+            if ($value===$wanted) $items[]=$item;
+        }
+        return new E\Array_($items,$source->getAttributes());
+    }
+
     private function filterCases(E $source,E $filter,bool $reject): E\Array_
     {
         $rows = $this->enumRows($source);
@@ -395,7 +461,7 @@ trait UnitDatasetExpressions
                     abs($last->value-$first->value)<1024,$source,'bounded collection range');
                 $source = new E\Array_(array_map(static fn($n)=>new ArrayItem(new S\Int_($n)),range($first->value,$last->value)));
             }
-            $rows = $this->enumRows($source);
+            $rows = $this->enumCatalog($source) ?? $this->enumRows($source);
             must($rows instanceof E\Array_ && ($source!==$rows || $this->constantValue($rows)),$source,'literal collection');
             $source = $rows;
             $items = $seen = [];
