@@ -43,7 +43,11 @@ grep -q 'toBeLessThan at PHP line' "$dest/bad.log"
 grep -q '0 passed; 2 failed' "$dest/bad.log"
 export CLEANUP_LOG="$dest/cleanup"
 cat >> "$dest/context.php" <<'PHP'
-enum Kind { case Example; }
+enum Kind {
+    case Example;
+    public static function label(): string { return 'sample'; }
+    public static function broken(): void { throw new \RuntimeException('failure'); }
+}
 return new class {
     public function setup(): void {}
     public function cleanup(): void { file_put_contents(getenv('CLEANUP_LOG'),"done\n",FILE_APPEND); }
@@ -57,6 +61,20 @@ $read = fn(Label $kind = Label::Example) => $kind->name;
 test('range and cleanup',function () use ($read) {
     try {
         expect($read())->toBe('Example');
+        $problems = [];
+        $type = Label::class;
+        foreach (['broken','label'] as $method) {
+            try { $type::$method(); } catch (Throwable $e) { $problems[] = $e->getMessage(); }
+        }
+        expect($problems)->toBe(['failure']);
+        $ok = [];
+        foreach (['broken','label'] as $method) {
+            try {
+                if ($method==='broken') { $type::$method(); } else { $type::$method(); }
+            } catch (Throwable) { continue; }
+            $ok[] = $method;
+        }
+        expect($ok)->toBe(['label']);
         for ($i=0; $i<=2; ++$i) {
             expect(['a','b','c'])->toContain('a','c');
             expect($i)->toBeLessThan(3, "iteration $i");
@@ -68,7 +86,7 @@ test('range and cleanup',function () use ($read) {
 PHP
 compile_suite loops
 "$dest/loops/run" --nocapture > "$dest/log" 2>&1
-grep -q 'case_0: 10 checks' "$dest/log"
+grep -q 'case_0: 12 checks' "$dest/log"
 sed 's/LessThan(3/LessThan(2/' "$dest/loops.php" > "$dest/wrong.php"
 compile_suite wrong
 if "$dest/wrong/run" > "$dest/log" 2>&1; then exit 1; fi

@@ -208,6 +208,16 @@ final class FixtureBuffer
     }
 }
 
+function invokeEnumMethod(string $class,string $name): mixed
+{
+    if (!str_starts_with($class,'App\\') || !enum_exists($class))
+        throw new \LogicException('Expected an application enum');
+    $method = new \ReflectionMethod($class,$name);
+    if (!$method->isStatic() || !$method->isPublic() || $method->getNumberOfRequiredParameters() ||
+        $method->getDeclaringClass()->getName()!==$class) throw new \LogicException('Expected a public static enum method');
+    return $class::$name();
+}
+
 function enumCaseNamed(string $class,string $name): \UnitEnum
 {
     foreach ($class::cases() as $case) if ($case->name===$name) return $case;

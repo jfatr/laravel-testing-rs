@@ -123,11 +123,8 @@ trait UnitReferences
             // the exception. Keep the prior value on a successful call.
             if ($node instanceof T\Catch_) {
                 if ($node->var) yield $node->var->name;
-                foreach ($node->stmts as $stmt) {
-                    if ($stmt instanceof T\Expression && $stmt->expr instanceof E\Assign &&
-                        $stmt->expr->var instanceof E\Variable && is_string($stmt->expr->var->name) &&
-                        $stmt->expr->var->name!==$node->var?->name) yield $stmt->expr->var->name;
-                }
+                yield from $this->tryWrites($node->stmts);
+
             }
             // Match output can be written inside a short-circuited Rust
             // expression and consumed after its block has gone out of scope.

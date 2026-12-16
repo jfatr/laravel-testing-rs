@@ -265,7 +265,7 @@ trait UnitControl
             throw new DomainException('modified loop counter');
         }
         foreach ($slots as $name=>$slot) {
-            if (!isset($this->variables[$name])) throw new DomainException('undefined loop state');
+            if (!isset($this->variables[$name])) throw new DomainException('undefined loop state '.$name);
             $value = $this->variables[$name];
             $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) ? '' : 'mut ';
             $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
@@ -308,7 +308,8 @@ trait UnitControl
                 $retry = count($catch->stmts)===1 && $catch->stmts[0] instanceof T\Continue_ && !$catch->stmts[0]->num;
                 if (($exit instanceof T\Break_ && !$exit->num && !$retry) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\Expression &&
-                        $exit->expr instanceof E\Assign && $exit->expr->var instanceof E\Variable)) {
+                        $exit->expr instanceof E\Assign && $exit->expr->var instanceof E\Variable) ||
+                    ($retry && count($loop->stmts)===1 && $exit instanceof T\If_ && $exit->else && !$exit->elseifs)) {
                     $loop = clone $loop;
                     $jump = new E\Variable('@attempt_'.count($this->lines).'_'.$i);
                     $loop->setAttribute('loopResult',$jump->name);
@@ -623,8 +624,21 @@ trait UnitControl
     {
         if (!$last instanceof T\TryCatch || $last->catches || !$last->finally) return false;
         $body = $this->functionBody($last->stmts);
-        return end($body) instanceof T\Return_ &&
-            !(new PhpParser\NodeFinder)->findFirstInstanceOf([...$prefix,...array_slice($body,0,-1)],T\Return_::class);
+        if (!end($body) instanceof T\Return_) return false;
+        $finder = new PhpParser\NodeFinder;
+        if ($finder->findFirstInstanceOf($prefix,T\Return_::class)) return false;
+        foreach (array_slice($body,0,-1) as $stmt) {
+            if (!$finder->findFirstInstanceOf([$stmt],T\Return_::class)) continue;
+            // Direct foreach chains can return from the guarded Result<Value> closure.
+            if (!$stmt instanceof T\Foreach_) return false;
+            while ($stmt instanceof T\Foreach_) {
+                $block = $stmt->stmts;
+                $stmt = array_pop($block);
+                if ($finder->findFirstInstanceOf($block,T\Return_::class)) return false;
+            }
+            if (!$stmt instanceof T\Return_ || !$stmt->expr) return false;
+        }
+        return true;
     }
 
     // Compute the return value before cleanup, and run cleanup on both
@@ -636,7 +650,7 @@ trait UnitControl
         $this->lines[] = "let _pending_$id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {";
         $body = $this->functionBody($last->stmts);
         $exit = array_pop($body);
-        foreach ($body as $stmt) $this->statement($stmt);
+        foreach ($body as $stmt) $this->statement($stmt,$owner);
         $result = $this->functionResult($owner,$exit->expr);
         $this->lines[] = "Ok($result) }));";
         $this->variables = $savedLocals;
@@ -826,6 +840,17 @@ trait UnitControl
             !array_filter($loop->expr->items,static fn($item)=>!$item || $item->unpack)) ||
             (called($loop->expr,['range']) && count($loop->expr->args)===2))
             $this->retainLoopAssignments($loop->stmts,$outer,$targets);
+        if ($owner && $loop->stmts && $loop->stmts[array_key_last($loop->stmts)] instanceof T\Return_ &&
+            !array_filter(array_slice($loop->stmts,0,-1),static fn($s)=>!$s instanceof T\Expression)) {
+            $body = $loop->stmts;
+            $last = array_pop($body);
+            foreach ($body as $stmt) $this->statement($stmt,$owner);
+            $result = $this->functionResult($owner,$last->expr);
+            $this->lines[] = "return Ok($result); }";
+            // Only the empty iterator can reach the following statement.
+            $this->variables = $outer;
+            return;
+        }
         $this->loopBody($loop->stmts,$outer,$targets,$start,$owner);
         $this->lines[] = '}';
     }

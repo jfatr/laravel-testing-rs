@@ -530,6 +530,24 @@ test('break only the nested loop', function () {
     }
     expect($total)->toBe(4);
 });
+function firstValue(array $groups,string $path): array {
+    try {
+        foreach ($groups as $group) {
+            foreach ($group as $row) {
+                return $row;
+            }
+        }
+        return [];
+    } finally { file_put_contents($path,'closed'); }
+}
+test('first nested value still closes the fixture',function(){
+    $path = sys_get_temp_dir().'/first.txt';
+    expect(firstValue([[],[[1],[2]]],$path))->toBe([1]);
+    expect(file_get_contents($path))->toBe('closed');
+    unlink($path);
+    expect(firstValue([],$path))->toBe([]);
+    expect(file_get_contents($path))->toBe('closed');
+});
 test('write and read a private file', function () {
     $path = sys_get_temp_dir().'/example.csv';
     $stream = fopen($path,'w');

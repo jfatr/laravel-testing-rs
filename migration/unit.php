@@ -1544,6 +1544,11 @@ final class UnitCompiler
             return $this->invoke("traitFixture('".$x->name."',[".implode(',',$traits).'])',[]);
         }
         if ($x instanceof E\ClassConstFetch || $x instanceof E\StaticCall) {
+            if ($x instanceof E\StaticCall && $x->class instanceof E\Variable &&
+                $x->name instanceof E\Variable && !$x->args) {
+                return $this->invoke('invokeEnumMethod($args[0],$args[1])',
+                    [$this->value($x->class),$this->value($x->name)]);
+            }
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
                 return $this->invoke($this->name($x->class,true).'::class',[]);
