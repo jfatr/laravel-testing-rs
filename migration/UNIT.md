@@ -111,6 +111,61 @@ Even a successful check cannot verify application setup, shared hooks,
 data isolation or parity with Pest. Executable batches still reject
 incomplete files.
 
+## Handwritten Eloquent factory tests
+
+The `unit` option on `#[laravel_test]` injects a PHP Unit session.
+Import `laravel_testing::unit::TestApp` for these tests. The HTTP and
+browser tests keep their existing `laravel_testing::TestApp` and macro
+options. Use a separate test binary for handwritten Unit tests.
+
+```rust
+use laravel_testing::{laravel_test, unit::{Model, Result, TestApp}};
+
+struct User;
+
+impl Model for User {
+    const CLASS: &'static str = r"App\Models\User";
+}
+
+#[laravel_test(unit)]
+async fn creates_a_user(app: TestApp) -> Result<()> {
+    let user = app.factory::<User>().create().await?;
+    assert!(user.exists());
+    assert!(!user.key().is_empty());
+    Ok(())
+}
+```
+
+The marker selects an Eloquent class at runtime. PHP runs its default
+factory and checks the database for the returned key. The Rust result
+stores that key and a snapshot of the check. It does not expose every
+model attribute or issue another query when `exists()` is called.
+The Unit transport makes synchronous calls on the test's own thread.
+
+For a self-contained smoke test, supply a Composer installation with
+Laravel, Octane and Faker. The script creates a temporary SQLite
+application and checks that two tests share a process and connection
+without sharing rows.
+
+    bash migration/verify-manual.sh /absolute/path/to/vendor/autoload.php
+
+For your own application use a disposable testing database with its
+schema already prepared. The CLI bootstrap must load Composer and boot
+the Laravel console kernel. The Octane launcher uses its own bootstrap.
+An optional UNIT_OCTANE_CONTEXT closure can prepare each sandbox.
+
+    UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php cargo test --example unit
+    cargo test --example unit --no-run
+    UNIT_LARAVEL_ROOT=/absolute/path/to/app php migration/octane.php \
+        migration/unit/octane-bootstrap.php 4 --manual --reuse /path/to/test-binary
+
+Use the test executable printed by Cargo. Omit `--reuse` for per-case
+forking. The launcher boots the application with APP_ENV=testing.
+The adapter starts a transaction on each selected model connection and
+rolls it back after the case. Factory callbacks that write to other
+connections, commit transactions or perform external actions need
+separate isolation. Keep those tests on disposable infrastructure.
+
 ## Application setup
 
 Keep the binary beside adapter.php, bindings.php and strict.php. The last
@@ -616,6 +671,7 @@ failure can prevent cleanup.
 
 ## Verification
 
+    bash migration/verify-string-transport.sh
     bash migration/verify-case-semantics.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-projections.sh
 

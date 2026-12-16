@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Callback(usize),
     Object(u64),
     Stream(u64),
@@ -132,12 +132,12 @@ impl Value {
         };
         // Packed lists have their integer key at the corresponding position.
         // Sparse and reordered PHP arrays still need a key lookup.
-        if let Int(index) = key {
-            if let Some((stored, value)) = entries.get(*index as usize) {
-                if stored == key {
-                    return Ok(value.clone());
-                }
-            }
+        let packed = match key {
+            Int(index) => entries.get(*index as usize),
+            _ => None,
+        };
+        if let Some((_, value)) = packed.filter(|(stored, _)| stored == key) {
+            return Ok(value.clone());
         }
         entries
             .iter()
@@ -194,7 +194,9 @@ impl Value {
             "d" => Float(f64::from_bits(u64::from_str_radix(data, 16)?)),
             "s" if data.len() % 2 == 0 => Text(
                 data.as_bytes()
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| {
                         let hi = (pair[0] as char).to_digit(16).ok_or("invalid hex")?;
                         let lo = (pair[1] as char).to_digit(16).ok_or("invalid hex")?;
@@ -399,7 +401,7 @@ impl Drop for CaseDirectory {
     }
 }
 
-struct Application {
+pub(crate) struct Application {
     tokens: std::collections::HashMap<usize, Value>,
     _directory: Option<CaseDirectory>,
     helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
@@ -418,10 +420,14 @@ impl Application {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
             return Err("application temporary files require a fresh PHP CLI process".into());
         }
-        Self::cli(Some(CaseDirectory::create()?))
+        Self::cli(Some(CaseDirectory::create()?), None)
     }
 
     fn start() -> Result<Self> {
+        Self::start_with(None)
+    }
+
+    pub(crate) fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -430,23 +436,22 @@ impl Application {
             let workers: usize = std::env::var("UNIT_OCTANE_WORKERS")?.parse()?;
             let reuse = std::env::var_os("UNIT_OCTANE_CHANNELS").is_some();
             let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-            if reuse {
-                if let Some(mut channel) = idle.pop() {
-                    drop(idle);
-                    writeln!(channel.input, "keep {suite}")?;
-                    return Ok(Self {
-                        _directory: None,
-                        child: None,
-                        persistent: true,
-                        input: Some(channel.input),
-                        reader: channel.reader,
-                        lease: Some(channel.lease),
-                        tokens: Default::default(),
-                        helper_locals: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    });
-                }
+            let available = if reuse { idle.pop() } else { None };
+            if let Some(mut channel) = available {
+                drop(idle);
+                writeln!(channel.input, "keep {suite}")?;
+                return Ok(Self {
+                    _directory: None,
+                    child: None,
+                    persistent: true,
+                    input: Some(channel.input),
+                    reader: channel.reader,
+                    lease: Some(channel.lease),
+                    tokens: Default::default(),
+                    helper_locals: Default::default(),
+                    callbacks: Vec::new(),
+                    depth: 0,
+                });
             }
             for i in 0..workers {
                 let lease = File::open(dir.join(format!("{i}.lock")))?;
@@ -490,10 +495,10 @@ impl Application {
             }
             return Err("No free Octane slot".into());
         }
-        Self::cli(None)
+        Self::cli(None, bindings)
     }
 
-    fn cli(directory: Option<CaseDirectory>) -> Result<Self> {
+    fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
         let mut command = Command::new("php");
         command.env_remove("UNIT_CASE_TEMP");
         if let Some(dir) = &directory {
@@ -504,7 +509,10 @@ impl Application {
         }
         let mut child = command
             .args(["-d", "display_errors=stderr"])
-            .arg(std::env::current_exe()?.with_file_name("bindings.php"))
+            .arg(match bindings {
+                Some(path) => path.to_owned(),
+                None => std::env::current_exe()?.with_file_name("bindings.php"),
+            })
             .arg(
                 std::env::var_os("UNIT_BOOTSTRAP")
                     .ok_or("set UNIT_BOOTSTRAP to a trusted PHP autoloader")?,
@@ -599,7 +607,7 @@ impl Application {
         self.call(id, args)
     }
 
-    fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub(crate) fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
@@ -654,7 +662,7 @@ impl Application {
         Ok(value)
     }
 
-    fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             self.input.take();
             if !child.wait()?.success() {

@@ -1,6 +1,7 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
 mod frontend;
+pub mod unit;
 mod effects;
 #[doc(hidden)]
 pub mod pool;

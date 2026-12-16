@@ -2,6 +2,8 @@
 
 Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application.
 
+For handwritten Rust tests using Eloquent factories, see [Unit tests with an injected application](migration/UNIT.md#handwritten-eloquent-factory-tests).
+
 ## Integration versions
 
 Cargo fetches the Browser revision pinned in Cargo.toml and Cargo.lock.
