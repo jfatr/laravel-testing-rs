@@ -468,9 +468,30 @@ to preserve PHP equality semantics. Mixed numeric comparisons reject
 integers outside the exactly representable range of a double. Addition
 and subtraction of floating-point values use the same conversion limit
 for integer operands. Integer-only arithmetic checks for overflow. Rust
-counts an inclusive comparison once. PHPUnit can report two constraints
-for the same comparison (equality or strict ordering). None of these
-requires a Pest runner.
+counts both constraints of an inclusive comparison, matching PHPUnit's
+equality and strict ordering checks.
+
+### Fluent control operators
+
+- `sequence` cycles through inline callbacks and expected values. Callbacks
+  receive an expectation for the item and optionally one for its key.
+  A sequence with fewer items than expectations fails.
+- `when` and `unless` evaluate a boolean or callable condition once and
+  execute the selected inline callback. The chain keeps its original value.
+- `match` accepts a selector or a selector closure and a literal array.
+  Keys follow PHP array normalization and loose comparison. Matching
+  callbacks continue to the next key. A scalar match ends the search.
+  An unmatched selector fails the case.
+
+Use inline arrow functions or closures for expectation callbacks. The
+translator rejects nested closures, early returns and captures by reference
+in these callbacks. A callback can read the subject through `$item->value`.
+Dynamic callback arms and negated control operators are unsupported.
+
+Custom expectations may use an arrow, a void body, a returned expectation
+or a final `return $this`. Negation of supported compound predicates stops
+at the first mismatch, including inside a column loop. Service exceptions
+propagate. A predicate that cannot be short-circuited rejects translation.
 
 Value-aware toHaveKey checks distinguish absent keys from null values.
 A literal dotted key wins over a nested path. The value comparison uses

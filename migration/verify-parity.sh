@@ -6,6 +6,20 @@ trap 'rm -rf -- "$dest"' EXIT
 suite=$(basename "$dest")
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
+use PHPUnit\Framework\Assert as Verify;
+function checkInvalidDocument(string $payload): void {
+    try {
+        json_decode($payload,true,512,JSON_THROW_ON_ERROR);
+    } catch (JsonException $error) {
+        Verify::assertCount(1,[$error]);
+        Verify::assertSame(4,$error->getCode());
+        return;
+    }
+    Verify::fail('expected malformed input');
+}
+test('helper validates a caught error before returning',function(){
+    checkInvalidDocument('{');
+});
 test('sequence repeats mixed callbacks and values',function(){
     $threshold = 1;
     expect([1,'2',3,2])->sequence(fn($n) => $n->toBeGreaterThanOrEqual($threshold),2)->toHaveCount(4);
@@ -303,11 +317,11 @@ foreach (simplexml_load_file("$dir/original.xml")->xpath('//testcase') as $case)
     if ($case->children()->count()) throw new RuntimeException('Unexpected non-passing case');
     $original[] = [(string)$case['name'],(int)$case['assertions']];
 }
-if (count($actual)!==52 || $original!==$actual) {
+if (count($actual)!==53 || $original!==$actual) {
     echo json_encode(compact('original','actual'),JSON_PRETTY_PRINT),"\n";
     exit(1);
 }
-echo "Verified 52 Pest and Rust cases with matching names and assertion counts\n";
+echo "Verified 53 Pest and Rust cases with matching names and assertion counts\n";
 PHP
 php "$dest/compare.php" "$dest"
 cat > "$dest/Negative.php" <<'PHP'

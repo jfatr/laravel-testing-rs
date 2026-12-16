@@ -9,6 +9,14 @@ throw new RuntimeException('helpers must never execute');
 const DEFAULT_SIZE = 3;
 function triple(int $amount): int { return $amount * DEFAULT_SIZE; }
 function applyValue(Closure $f, int $n): int { return $f($n); }
+expect()->extend('toHaveLabel',fn(string $label) => expect($this->value['label'])->toBe($label));
+expect()->extend('toDescribeEntry',function(string $label): void {
+    expect($this->value)->toHaveKey('label');
+    expect($this->value['label'])->toEqual($label);
+});
+expect()->extend('toHaveRank',function(int $rank) {
+    return expect($this->value['rank'])->toBe($rank);
+});
 expect()->extend('toPassInspection',function (): object {
     $input = $this->value;
     expect($input)->toBeString('inspection requires text');
@@ -233,3 +241,24 @@ if "$dest/notwrong/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 2 failed' "$dest/errors" || { cat "$dest/errors"; exit 1; }
 grep -q 'unexpected match for toPassInspection' "$dest/errors"
 grep -Eq 'ServiceException|unexpected exception from PHP service' "$dest/errors" || { cat "$dest/errors"; exit 1; }
+cat > "$dest/variants.php" <<'PHP'
+<?php
+test('arrow, void and returned expectations retain subject',function(){
+    expect(['label'=>'a','rank'=>3])->toHaveLabel('a')->toDescribeEntry('a')->toHaveRank(3)->toBeArray();
+});
+test('opposite equality stops after mismatch',function(){
+    expect(['label'=>'a'])->not->toDescribeEntry('b');
+    expect([])->not->toDescribeEntry('b');
+});
+PHP
+compile_suite variants
+"$dest/variants/run"
+cat > "$dest/invalidvariants.php" <<'PHP'
+<?php
+test('wrong arrow value',function(){ expect(['label'=>'a'])->toHaveLabel('b'); });
+test('wrong returned value',function(){ expect(['rank'=>3])->toHaveRank(4); });
+test('opposite accepts no matches',function(){ expect(['label'=>'a'])->not->toDescribeEntry('a'); });
+PHP
+compile_suite invalidvariants
+if "$dest/invalidvariants/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/errors" || { cat "$dest/errors"; exit 1; }

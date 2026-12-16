@@ -492,13 +492,21 @@ trait UnitHelpers
             !called($call->var,['expect']) || $call->var->args || count($call->args)!==2) return;
         $method = $call->args[0]->value ?? null;
         $fn = $call->args[1]->value ?? null;
-        if (!$method instanceof S\String_ || !$fn instanceof E\Closure || $fn->uses ||
+        if (!$method instanceof S\String_ || !($fn instanceof E\Closure || $fn instanceof E\ArrowFunction) ||
+            !empty($fn->uses) ||
             $fn->static || $fn->byRef || $fn->attrGroups ||
-            ($fn->returnType && !($fn->returnType instanceof Identifier && (string)$fn->returnType==='object'))) return;
+            ($fn->returnType && !($fn->returnType instanceof Identifier &&
+                in_array((string)$fn->returnType,['void','object'],true)))) return;
         foreach ($call->args as $arg) if ($arg->name || $arg->unpack || $arg->byRef) return;
-        $body = $this->functionBody($fn->stmts);
-        $return = array_pop($body);
-        if (!$return instanceof T\Return_ || !$return->expr instanceof E\Variable || $return->expr->name!=='this' || !$body) return;
+        $body = $fn instanceof E\ArrowFunction ? [new T\Return_($fn->expr)] : $this->functionBody($fn->stmts);
+        $return = end($body);
+        if ($return instanceof T\Return_) {
+            array_pop($body);
+            if ($return->expr instanceof E\MethodCall) {
+                $body[] = new T\Expression($return->expr);
+            } elseif ($return->expr && !($return->expr instanceof E\Variable && $return->expr->name==='this')) return;
+        } elseif ((string)$fn->returnType==='object') return;
+        if (!$body) return;
         $single = $this->extensionChecks($body);
         if ($single===null) return;
         $visitor = new class extends PhpParser\NodeVisitorAbstract {

@@ -1356,6 +1356,13 @@ final class UnitCompiler
             return;
         }
         if ($x instanceof E\Assign && $x->var instanceof E\Variable) throw new DomainException('dynamic assignment');
+        // Test helpers often import PHPUnit's Assert under a local alias.
+        // Share the same explicit assertion list as test-case methods.
+        if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
+            (str_starts_with((string)$x->name,'assert') || (string)$x->name==='fail') &&
+            $this->name($x->class,true)==='\\PHPUnit\\Framework\\Assert') {
+            $x = new E\MethodCall(new E\FuncCall(new Name('test')),$x->name,$x->args,$x->getAttributes());
+        }
         if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
             str_starts_with((string)$x->name,'assert')) {
             $symbol = $this->name($x->class).'::'.$x->name;
@@ -1772,7 +1779,8 @@ final class UnitCompiler
                 $this->lines[] = '} else { '.$predicate.' };';
                 $predicate = '_matched';
             }
-            $this->recordCheck();
+            $inclusive = in_array($method,['toBeGreaterThanOrEqual','toBeLessThanOrEqual'],true);
+            $this->recordCheck($inclusive ? 2 : 1);
             $this->emitPredicate($call,$predicate,$detail,$negated);
             $negated = false;
         }
