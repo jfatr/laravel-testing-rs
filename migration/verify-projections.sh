@@ -126,6 +126,7 @@ dataset('catalogue',function(){
 });
 test('catalogue',function(string $enum){
     expect($enum::values())->toBe(['on']);
+    expect(['mode'=>Mode::On,'ok'=>true])->mode->value->toBe('on')->ok->toBeTrue();
     expect($enum::default())->toBe($enum::tryFrom('on'));
     $data = ['a'=>true,'b'=>null];
     expect(isset($data['a'],$data['b']))->toBeFalse();

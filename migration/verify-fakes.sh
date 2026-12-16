@@ -383,6 +383,7 @@ use App\Rule;
 test('collection callbacks',function(){
     $rows = collect([2,4,6]);
     $rows->each(fn ($value)=>expect($value)->toBeGreaterThan(1));
+    $rows->each(fn ($value): \Pest\Expectation => expect($value)->toBeGreaterThan(1));
 });
 test('application guard',function(){
     $validate = Rule::assertPositive(...);

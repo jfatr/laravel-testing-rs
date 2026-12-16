@@ -34,6 +34,7 @@ test('accepted with empty body',function () {
 });
 test('single resource',function () {
     $response = $this->document('{"data":{"type":"posts","id":"7"}}')->assertFetchedOne(['type'=>'posts','id'=>'7']);
+    $response->assertJson(fn($json)=>$json->where('data.type','posts')->has('data.id')->etc());
     expect($response->assertOk()->json('data'))->toHaveKeys(['type','id'])->not->toHaveKeys(['links','meta']);
 });
 test('collection',function () {

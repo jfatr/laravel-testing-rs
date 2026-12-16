@@ -268,6 +268,12 @@ trait UnitDatasetExpressions
         foreach ($expr->items as $item) {
             must($item && !$item->byRef,$expr,'dataset reference');
             $value = $this->expandDataset($item->value,true);
+            if (!$nested && !$item->key && $value instanceof E\ConstFetch && $value->name->isUnqualified()) {
+                $name = (string)$value->name;
+                if (str_starts_with($name,'CURLE_') && in_array($name,self::BUILTIN_CONSTANTS,true) &&
+                    !isset($this->constants[$name]) && defined($name) && is_int(constant($name)))
+                    $value = new S\Int_(constant($name),$value->getAttributes());
+            }
             if ($item->unpack) {
                 // A spread inside a named argument may still be a supported
                 // runtime expression. Keep it intact for datasetBuilder().

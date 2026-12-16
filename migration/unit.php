@@ -315,7 +315,18 @@ final class UnitCompiler
             default=>null,
         };
         if ($method==='assertJson') {
-            must(count($check->args)>=1 && ($check->args[0]->value ?? null) instanceof E\Array_,$check,'literal JSON subset');
+            $subset = $check->args[0]->value ?? null;
+            if ($subset instanceof E\ArrowFunction && count($subset->params)===1 && !$subset->returnType) {
+                $cursor = $subset->expr;
+                $tested = false;
+                while ($cursor instanceof E\MethodCall && $cursor->name instanceof Identifier &&
+                    in_array((string)$cursor->name,['where','has','etc'],true)) {
+                    $tested = $tested || (string)$cursor->name!=='etc';
+                    $cursor = $cursor->var;
+                }
+                must($tested && $cursor instanceof E\Variable && $cursor->name===$subset->params[0]->var->name,
+                    $check,'fluent JSON subset');
+            } else must($subset instanceof E\Array_,$check,'literal JSON subset');
         }
         $laravel = ['assertJson','assertJsonPath','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
             'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
@@ -866,6 +877,12 @@ final class UnitCompiler
                 $fn = $x->args[0]->value;
                 $root = $fn->expr;
                 while ($root instanceof E\MethodCall || $root instanceof E\PropertyFetch) $root = $root->var;
+                if ($fn->returnType instanceof Name && $this->name($fn->returnType,true)==='\\Pest\\Expectation' &&
+                    $fn->expr instanceof E\MethodCall && called($fn->expr->var,['expect']) &&
+                    $fn->expr->name instanceof Identifier && str_starts_with((string)$fn->expr->name,'to')) {
+                    $fn = clone $fn;
+                    $fn->returnType = null;
+                }
                 if (called($root,['expect']) && !$fn->returnType) {
                     argsOf($x,1);
                     $collection = $this->value($x->var);
@@ -2310,8 +2327,8 @@ final class UnitCompiler
                     $negated = true;
                     continue;
                 }
-                must(!preg_match('/^(to[A-Z]|__)/',$method) && !in_array($method,[
-                    'each','value','and','json','dump','dd','ddWhen','ddUnless','ray','sequence',
+                must(($method!=='value' || $pendingProperty) && !preg_match('/^(to[A-Z]|__)/',$method) && !in_array($method,[
+                    'each','and','json','dump','dd','ddWhen','ddUnless','ray','sequence',
                     'match','when','unless','any','opposite','expectation','original',
                 ],true) && $actual!=='exception',$call,'unsupported property');
                 if ($root===null) {
@@ -2770,8 +2787,6 @@ final class UnitCompiler
         }
         if ($value instanceof E\Ternary && $this->literalValue($value->cond) && $value->if &&
             $this->datasetBuilder($value->if) && $this->datasetBuilder($value->else)) return true;
-        if ($value instanceof E\BinaryOp\Concat && $value->left instanceof S\String_)
-            return $this->datasetBuilder($value->right);
         if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
             $this->name($value->class,true)==='\\Illuminate\\Support\\Str' && !$value->args &&
             in_array((string)$value->name,['uuid','orderedUuid'],true)) return true;
