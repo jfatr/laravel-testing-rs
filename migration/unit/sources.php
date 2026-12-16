@@ -63,6 +63,7 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\')) $this->indexCatalogues($node,$name,$hash);
                     if ($node instanceof T\Enum_) {
                         if (isset($this->enumSources[$name])) throw new DomainException("Duplicate enum $name");
                         $this->enumSources[$name] = [$hash,$node];

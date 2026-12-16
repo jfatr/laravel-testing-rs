@@ -51,6 +51,23 @@ trait UnitDatasetExpressions
 
     private function expandDataset(E $expr): E
     {
+        if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
+        if (called($expr,['array_map']) && count($expr->args)===3) {
+            [$projection,$keys,$input] = argsOf($expr,3);
+            if (!called($keys,['array_keys']) || count($keys->args)!==1 ||
+                fingerprint($keys->args[0]->value)!==fingerprint($input)) return $expr;
+            $table = $this->datasetProvider($input);
+            if (!$table || !$this->literalValue($table)) return $expr;
+            $rows = $seen = [];
+            foreach ($table->items as $entry) {
+                must($entry->key instanceof S\String_ && !is_numeric($entry->key->value) &&
+                    !isset($seen[$entry->key->value]),$entry,'unique provider keys');
+                $seen[$entry->key->value] = true;
+                $row = $this->projectRow($projection,[$entry->key,$entry->value]);
+                $rows[] = new ArrayItem($this->expandDataset($row));
+            }
+            return new E\Array_($rows);
+        }
         if ($expr instanceof E\Closure && ($expr->stmts[1] ?? null) instanceof T\Expression && $expr->stmts[1]->expr instanceof E\Yield_ && !$expr->uses && !$expr->params && !$expr->byRef &&
             ($expr->stmts[0] ?? null) instanceof T\Expression && $expr->stmts[0]->expr instanceof E\Assign) {
             $assignment = $expr->stmts[0]->expr;

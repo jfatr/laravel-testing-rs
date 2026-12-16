@@ -591,6 +591,11 @@ function responseOk(mixed $response): bool
     return responseStatus($response) === 200;
 }
 
+function mcpList(\Laravel\Mcp\Server\Testing\TestListResponse $response): object
+{
+    return $response;
+}
+
 function mailable(\Illuminate\Mail\Mailable $mail): \Illuminate\Mail\Mailable
 {
     return $mail;
