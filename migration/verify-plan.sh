@@ -13,8 +13,8 @@ metadata = json.loads((dest / "metadata.json").read_text())
 package = next(p for p in metadata["packages"] if p["name"] == "laravel-testing-rs")
 browser = next(d for d in package["dependencies"] if d["name"] == "laravel-browser-rs")
 locked = next(p for p in packages if p["name"] == browser["name"])
-rev = browser["source"].split("?rev=")[1]
-assert len(rev) == 40 and locked["source"] == browser["source"] + "#" + rev
+assert locked["source"] == browser["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+assert len(locked["checksum"]) == 64
 manifest = '[package]\nname="plan-contract"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
 for name in ["anyhow", "serde_json"]:
     version = next(p["version"] for p in packages if p["name"] == name)

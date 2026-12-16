@@ -297,6 +297,12 @@ final class UnitCompiler
                 return $this->outputArguments($x,$outputs,$values[0],$target,$signature['names']);
             }
         }
+        $parts = $this->arguments($x,$values);
+        return $this->invoke($target.'('.$parts.')',$values);
+    }
+
+    private function arguments($x, array &$values): string
+    {
         $parts = [];
         foreach ($x->args as $arg) {
             must($arg instanceof PhpParser\Node\Arg && !$arg->byRef,$arg,'unsupported parameter');
@@ -310,11 +316,33 @@ final class UnitCompiler
                 $values[] = $this->value($expr);
             }
         }
-        $expression=$target.'('.implode(', ',$parts).')';
-        if ($x->getAttribute('discardDispatch')) {
-            $expression='(static function() use ($args) { '.$expression.'; })()';
+        return implode(', ',$parts);
+    }
+
+    // PendingDispatch submits in its destructor. Run the whole statement in one
+    // PHP call so the bridge never retains it past the statement.
+    private function discardedDispatch($x): bool
+    {
+        $links=[];
+        $names=[];
+        for ($base=$x; $base instanceof E\MethodCall; $base=$base->var) {
+            if (!$base->name instanceof Identifier || $base->isFirstClassCallable()) return false;
+            $links[]=$base;
+            $names[]=(string)$base->name;
         }
-        return $this->invoke($expression,$values);
+        $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
+        if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
+        $names[]=(string)$base->name;
+        if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
+        foreach ($names as $name) must(!preg_match('/^(assert|expect|test|mock|should)/i',$name),$x,'test helper');
+        $values=[];
+        $target=$static ? $this->name($base->class).'::'.$base->name : '\\dispatch';
+        $expression=$target.'('.$this->arguments($base,$values).')';
+        foreach (array_reverse($links) as $link) {
+            $expression.='->'.$link->name.'('.$this->arguments($link,$values).')';
+        }
+        $this->invoke('(static function() use ($args) { '.$expression.'; })()',$values);
+        return true;
     }
 
     private function databaseCheck($expr): bool
@@ -3426,15 +3454,7 @@ final class UnitCompiler
                 return;
             }
         }
-        // A discarded dispatch must release PendingDispatch while the
-        // original transaction is still active, before the next assertion.
-        if ($x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
-            (string)$x->name==='dispatch') {
-            $call=clone $x;
-            $call->setAttribute('discardDispatch',true);
-            $this->value($call);
-            return;
-        }
+        if ($this->discardedDispatch($x)) return;
         // A discarded Laravel PendingCommand runs at the end of the PHP
         // statement. The bridge otherwise retains it until after expectException.
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='artisan' &&
