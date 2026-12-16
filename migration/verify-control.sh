@@ -25,6 +25,7 @@ final class Processor {
     public static int $calls = 0;
     public static function once(): int { return ++self::$calls; }
     public static function twice(int $n): int { return 2*$n; }
+    public function raiseError(): int { throw new \LogicException('unexpected branch'); }
     public static function fail(): int { throw new \LogicException('unexpected branch'); }
 }
 PHP
@@ -65,6 +66,11 @@ test('nested writes and offsets', function () {
     $values['before']['keep'][] = 'a';
     unset($values['before']['remove']);
     $amount = null;
+    $field = 'key';
+    $map = [];
+    $map[$field] ??= 3;
+    $map[$field] ??= Processor::fail();
+    expect($map)->toBe(['key'=>3]);
     $amount ??= 4;
     $amount ??= Processor::fail();
     $amount += 2;
@@ -145,6 +151,12 @@ test('break does not run the for step',function() {
         $sum += $i;
     }
     expect($sum)->toBe(3)->and($limit)->toBe(3);
+});
+function throwingFactory(): Closure { return fn()=>Processor::fail(); }
+test('exception from closure factory',function() {
+    expect(throwingFactory())->toThrow(LogicException::class,'unexpected branch');
+    $processor = new Processor();
+    expect(fn()=>$processor?->raiseError())->toThrow(LogicException::class);
 });
 test('return after verifying a caught service exception',function() {
     try { Processor::fail(); }

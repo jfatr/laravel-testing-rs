@@ -72,6 +72,7 @@ test('recorded operations',function () {
     Queue::assertCount(1);
     Queue::assertPushed(Item::class,fn(Item $item)=>$item->id===4);
     Queue::assertPushedTimes(Item::class,1);
+    Queue::assertPushed(Item::class,0+1);
     Event::dispatch($job);
     Event::assertDispatched(Item::class);
     Bus::dispatchSync($job);

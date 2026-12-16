@@ -46,6 +46,7 @@ test('verify a mock without expect',function() {
 test('dynamic subset and numeric path',function() {
     $subset = ['n'=>3];
     expect(['n'=>3,'x'=>4])->toMatchArray($subset);
+    expect(['n'=>3,'x'=>4])->toMatchArray(array_merge([],$subset));
     expect(['ok'])->{0}->toBe('ok');
 });
 PHP

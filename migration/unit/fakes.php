@@ -160,7 +160,8 @@ trait UnitFakes
             $values[] = $this->value($args[0]);
             if ($method===$base.'Once' && count($args)===1) $want = 'Int(1)';
             elseif ($method===$base.'Times') $want = isset($args[1]) ? $this->value($args[1]) : 'Int(1)';
-            elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch)) {
+            elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch ||
+                (($args[1] ?? null) instanceof E\BinaryOp\Plus && $this->constantValue($args[1])))) {
                 $want = $this->value($args[1]);
             } else {
                 must($method===$base || $method==='assertNot'.$action,$call,'fake assertion');

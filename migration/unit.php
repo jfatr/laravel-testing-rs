@@ -320,7 +320,7 @@ final class UnitCompiler
         $laravel = ['assertJson','assertJsonPath','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
             'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
             'assertJsonMissingValidationErrors','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
-            'assertSeeText','assertDontSeeText','assertContent','assertRedirect','assertRedirectToRoute'];
+            'assertSeeText','assertDontSeeText','assertViewHas','assertContent','assertRedirect','assertRedirectToRoute'];
         if ($status===null && !in_array($method,$laravel,true)) return false;
         // Keep the framework's document validation, including JSON:API media
         // types, IDs and ordering. Never reduce these checks to HTTP status.
@@ -1883,7 +1883,7 @@ final class UnitCompiler
         }
         if ($stmt instanceof T\Expression && $stmt->expr instanceof E\AssignOp\Coalesce &&
             $stmt->expr->var instanceof E\ArrayDimFetch && $stmt->expr->var->var instanceof E\Variable &&
-            $this->simpleKey($stmt->expr->var->dim)) {
+            ($this->simpleKey($stmt->expr->var->dim) || $stmt->expr->var->dim instanceof E\Variable)) {
             $target = $stmt->expr->var;
             $value = new E\BinaryOp\Coalesce($target,$stmt->expr->expr);
             $this->updateArray($target,$value);
@@ -2320,6 +2320,17 @@ final class UnitCompiler
             }
             $pendingProperty = false;
             if ($method === 'toThrow' && $actual === null) {
+                if ($subject instanceof E\FuncCall && $subject->name instanceof Name &&
+                    ($factory=$this->helpers[(string)$subject->name][0] ?? null) &&
+                    $factory->returnType instanceof Name && $this->name($factory->returnType,true)==='\\Closure') {
+                    // Creating the callback can itself fail. Only invoking it
+                    // belongs inside the expected-exception boundary.
+                    $value = $this->value($subject);
+                    $local = '_exception_callback_'.count($this->lines);
+                    $this->lines[] = "let $local = $value;";
+                    $subject = new E\Variable('@'.$local);
+                    $this->variables[$subject->name] = $local;
+                }
                 if ($subject instanceof E\Variable) {
                     $subject = new E\ArrowFunction(['expr'=>new E\FuncCall($subject)]);
                 }
@@ -2327,7 +2338,7 @@ final class UnitCompiler
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
-                        $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ ||
+                        $subject->expr instanceof E\NullsafeMethodCall || $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ ||
                         $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
                 $inspect = null;
@@ -2576,7 +2587,8 @@ final class UnitCompiler
             }
             if ($method === 'toMatchArray' && !$negated) {
                 [$matches] = argsOf($call,1);
-                if ($matches instanceof E\Variable || ($matches instanceof E\Array_ &&
+                if ($matches instanceof E\Variable || $matches instanceof E\FuncCall ||
+                    $matches instanceof E\ArrayDimFetch || $matches instanceof E\MethodCall || $matches instanceof E\StaticCall || ($matches instanceof E\Array_ &&
                     array_filter($matches->items,static fn($item)=>$item?->unpack || $item?->key instanceof E\PropertyFetch))) {
                     $expected = $this->value($matches);
                     $this->lines[] = 'let Array(_subset) = '.$expected.' else { return Err("expected array subset".into()) };';
