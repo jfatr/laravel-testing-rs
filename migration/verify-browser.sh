@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Execute generated Rust against a local DOM using the locked Playwright version.
+# The public fixture supplies only the page handle and the async runtime boundary.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=$(mktemp -d)
+trap 'rm -rf -- "$dest"' EXIT
+mkdir "$dest/src" "$dest/driver"
+ln -s "$(command -v node)" "$dest/driver/node"
+ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/driver/package"
+test -f "$dest/driver/package/cli.js"
+export PLAYWRIGHT_DRIVER_PATH="$dest/driver" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1
+cat > "$dest/Panel.php" <<'PHP'
+<?php
+namespace Tests\Pages;
+abstract class Controls {
+    public function __construct(protected readonly \Pest\Browser\Api\PendingAwaitablePage $page) {}
+    protected static function row(int $index): string {
+        return "[data-row=\"$index\"]";
+    }
+    protected static function action(int $index): string {
+        return self::row($index).' >> button';
+    }
+    protected function choose(string $selector): static {
+        $this->page->assertVisible($selector);
+        $this->page->assertEnabled($selector);
+        $this->page->click($selector);
+        return $this;
+    }
+}
+final class Panel extends Controls {
+    public function select(int $index): static {
+        $this->page->assertDisabled('#locked');
+        $this->page->wait(0.01);
+        return $this->choose(self::action($index));
+    }
+}
+PHP
+cat > "$dest/FlowTest.php" <<'PHP'
+<?php
+use Tests\Pages\Panel;
+test('real controls',function(): void {
+    $screen = visit('/panel');
+    $panel = new Panel($screen);
+    $panel->select(2);
+    $screen->assertVisible('#done')->assertMissing('#waiting');
+    expect($screen->text('#done'))->toBe('second');
+});
+PHP
+export LARAVEL_TEST_PAGES="$dest/Panel.php"
+php migration/migrate.php "$dest/FlowTest.php" "$dest/page.rs" || { cat "$dest/page.rs.json"; exit 1; }
+python3 - "$dest" <<'PY'
+from pathlib import Path
+import sys, tomllib
+dest = Path(sys.argv[1])
+packages = tomllib.loads(Path('Cargo.lock').read_text())['package']
+manifest = '[package]\nname="browser-contract"\nversion="0.0.0"\nedition="2024"\n[profile.dev]\ndebug=0\n[dependencies]\n'
+for name, features in [('playwright-rs',['ring','native-tls']),('tokio',['rt-multi-thread','macros','time'])]:
+    version = next(p['version'] for p in packages if p['name']==name)
+    manifest += f'{name} = {{ version = "={version}", default-features = false, features = {features} }}\n'
+(dest/'Cargo.toml').write_text(manifest)
+PY
+cat > "$dest/src/main.rs" <<'RUST'
+mod laravel_browser {
+    pub use playwright_rs;
+    pub struct Page(pub playwright_rs::protocol::Page);
+    impl Page {
+        pub fn playwright(&self) -> &playwright_rs::protocol::Page { &self.0 }
+        pub fn url(&self) -> String { self.0.url() }
+        pub async fn click(&self, target:&str) {
+            self.0.locator(target).click(None).await.unwrap();
+        }
+        pub async fn text(&self, target:&str) -> String {
+            self.0.locator(target).inner_text().await.unwrap()
+        }
+    }
+    pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
+}
+struct TestApp(playwright_rs::protocol::Page);
+impl TestApp {
+    async fn visit(&self, path:&str) -> laravel_browser::Page {
+        assert_eq!(path, "/panel");
+        self.0.set_content(r#"
+          <button id="locked" disabled>Closed</button>
+          <div data-row="1"><button>One</button></div>
+          <div data-row="2"><button disabled id="choice">Two</button></div>
+          <div id="waiting">Waiting</div><div hidden id="done"></div>
+          <script>
+            const button = document.querySelector('#choice');
+            setTimeout(() => button.disabled = false, 250);
+            button.onclick = () => {
+                document.querySelector('#waiting').remove();
+                const result = document.querySelector('#done');
+                result.textContent = 'second';
+                result.hidden = false;
+            };
+          </script>"#, None).await.unwrap();
+        laravel_browser::Page(self.0.clone())
+    }
+}
+#[tokio::main]
+async fn main() {
+    let driver = playwright_rs::protocol::Playwright::launch().await.unwrap();
+    let browser = driver.chromium().launch().await.unwrap();
+    let context = browser.new_context().await.unwrap();
+    let page = context.new_page().await.unwrap();
+    pest_1_real_controls(TestApp(page)).await;
+    context.close().await.unwrap();
+    browser.close().await.unwrap();
+    println!("Verified generated Rust page actions in Chromium");
+}
+RUST
+cat src/browser.rs >> "$dest/src/main.rs"
+sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" >> "$dest/src/main.rs"
+cargo run --manifest-path "$dest/Cargo.toml"

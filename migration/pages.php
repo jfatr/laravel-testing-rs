@@ -85,24 +85,74 @@ final class BrowserPages
         return [$lineage,$field->var->name];
     }
 
-    private function literal(E $expr, T\Class_ $class, array $params): S\String_
+    private function parameters(T\ClassMethod $method, array $args, E $call): array
     {
-        if ($expr instanceof E\Variable && is_string($expr->name) && isset($params[$expr->name])) return $params[$expr->name];
-        if ($expr instanceof E\BinaryOp\Concat) {
-            return new S\String_($this->literal($expr->left,$class,$params)->value.
-                $this->literal($expr->right,$class,$params)->value);
+        must(count($args)<=count($method->params),$call,'extra page argument');
+        $params = [];
+        foreach ($method->params as $i=>$param) {
+            $value = $args[$i] ?? $param->default;
+            $kind = match (true) {
+                $value instanceof S\String_=>'string',
+                $value instanceof S\Int_=>'int',
+                $value instanceof S\Float_=>'float',
+                default=>null,
+            };
+            must(!$param->byRef && !$param->variadic && $kind &&
+                (!$param->type || ($param->type instanceof Identifier &&
+                    ((string)$param->type===$kind || ((string)$param->type==='float' && $kind==='int')))),
+                $call,'expected literal page parameter');
+            $params[$param->var->name] = $value;
         }
-        if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Name &&
-            (string)$expr->class==='self' && $expr->name instanceof Identifier) {
-            foreach ($class->getConstants() as $group) foreach ($group->consts as $constant) {
-                if ((string)$constant->name===(string)$expr->name) {
-                    $expr = $constant->value;
-                    break 2;
+        return $params;
+    }
+
+    // Resolve self:: in the defining class, even when a subclass overrides
+    // a helper. Only pure, single-return builders are evaluated.
+    private function literal(E $expr, T\Class_ $class, array $params, int $depth=0): E
+    {
+        must($depth<24,$expr,'recursive page expression');
+        if ($expr instanceof E\Variable && is_string($expr->name) && isset($params[$expr->name])) return $params[$expr->name];
+        if ($expr instanceof S\String_ || $expr instanceof S\Int_ || $expr instanceof S\Float_) return $expr;
+        if ($expr instanceof E\BinaryOp\Concat || $expr instanceof S\InterpolatedString) {
+            $parts = $expr instanceof E\BinaryOp\Concat ? [$expr->left,$expr->right] : $expr->parts;
+            $text = '';
+            foreach ($parts as $part) {
+                $value = $part instanceof PhpParser\Node\InterpolatedStringPart ? $part
+                    : $this->literal($part,$class,$params,$depth+1);
+                must(!$value instanceof S\Float_,$expr,'float in page selector');
+                $text .= $value->value;
+                must(strlen($text)<=65536,$expr,'page selector too long');
+            }
+            return new S\String_($text);
+        }
+        if (($expr instanceof E\ClassConstFetch || $expr instanceof E\StaticCall) &&
+            $expr->class instanceof Name && (string)$expr->class==='self' && $expr->name instanceof Identifier) {
+            $owner = $class;
+            while ($owner) {
+                if ($expr instanceof E\ClassConstFetch) {
+                    foreach ($owner->getConstants() as $group) foreach ($group->consts as $constant) {
+                        if ((string)$constant->name!==(string)$expr->name) continue;
+                        must($owner===$class || !$group->isPrivate(),$expr,'private page constant');
+                        return $this->literal($constant->value,$owner,[],$depth+1);
+                    }
+                } elseif ($method = $owner->getMethod((string)$expr->name)) {
+                    must($method->isStatic() && !$method->byRef && ($owner===$class || !$method->isPrivate()) &&
+                        $method->returnType instanceof Identifier && (string)$method->returnType==='string' &&
+                        count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Return_ &&
+                        $method->stmts[0]->expr,$expr,'expected pure selector builder');
+                    $args = [];
+                    foreach (argsOf($expr,count($expr->args)) as $arg) {
+                        $args[] = $this->literal($arg,$class,$params,$depth+1);
+                    }
+                    $bound = $this->parameters($method,$args,$expr);
+                    $result = $this->literal($method->stmts[0]->expr,$owner,$bound,$depth+1);
+                    must($result instanceof S\String_,$expr,'expected string selector');
+                    return $result;
                 }
+                $owner = $owner->extends ? ($this->classes[$this->name($owner->extends)] ?? null) : null;
             }
         }
-        must($expr instanceof S\String_,$expr,'expected literal page argument');
-        return $expr;
+        throw new DomainException('line '.$expr->getStartLine().' unsupported page argument');
     }
 
     public function expand(array $object, array $chain, bool $assigned, int $depth=0): array
@@ -121,15 +171,7 @@ final class BrowserPages
                 ($method->isPublic() || ($depth && $method->isProtected())) &&
                 !str_starts_with((string)$method->name,'__'),$call,'unsupported page method '.$call->name);
             $args = argsOf($call,count($call->args));
-            must(count($args)<=count($method->params),$call,'extra page argument');
-            $params = [];
-            foreach ($method->params as $i=>$param) {
-                $value = $args[$i] ?? $param->default;
-                must(!$param->byRef && !$param->variadic && $value instanceof S\String_ &&
-                    (!$param->type || ($param->type instanceof Identifier && (string)$param->type==='string')),
-                    $call,'expected string page parameter');
-                $params[$param->var->name] = $value;
-            }
+            $params = $this->parameters($method,$args,$call);
             $body = array_values(array_filter($method->stmts,static fn($s)=>!$s instanceof T\Nop));
             $fluent = false;
             foreach ($body as $i=>$stmt) {

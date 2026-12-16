@@ -70,7 +70,7 @@ try {
 test('browser flow',function(): void {
     $screen = visit('/start');
     $screen->navigate('/shop?tab=1')->assertVisible('input[type="search"]');
-    $screen->fill('input[type="search"]','strawberry');
+    $screen->assertEnabled('input[type="search"]')->fill('input[type="search"]','strawberry');
     $screen->click('internal:role=button[name="Search"i]')->assertMissing('#pending');
     expect($screen->text('#result'))->toContain('berry')
         ->and($screen->url())->toEndWith('tab=1')
@@ -78,7 +78,7 @@ test('browser flow',function(): void {
 });
 SOURCE;
     [$plan,$rust] = translatePest($scenario);
-    check($plan['review']===0 && $plan['cases'][0]['assertions']===5,'browser assertion count');
+    check($plan['review']===0 && $plan['cases'][0]['assertions']===6,'browser assertion count');
     check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
         str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
         str_contains($rust,'app.assert_visibility(&page, "#pending", false)') && str_contains($rust,'assert!(!page.text('),'browser actions');
@@ -89,9 +89,15 @@ namespace Tests\Pages;
 use Pest\Browser\Api\PendingAwaitablePage;
 abstract class Form {
     public function __construct(protected readonly PendingAwaitablePage $page) {}
+    protected static function role(string $label): string {
+        return 'internal:role=button[name="'.$label.'"i]';
+    }
+    protected static function selector(string $label): string {
+        return self::role($label);
+    }
     protected function enter(string $field, string $input): static {
         $this->page->assertVisible($field);
-        $this->page->fill($field,$input);
+        $this->page->assertEnabled($field)->fill($field,$input);
         return $this;
     }
 }
@@ -109,8 +115,12 @@ final class Shop extends Form {
         return $this->enter(self::FIELD,$input);
     }
     public function submit(): void {
-        $this->page->click('internal:role=button[name="Search"i]')->assertMissing('#pending');
+        $this->page->click(self::selector('Search'))->assertMissing('#pending');
     }
+    private static function cycle(): string { return self::cycle(); }
+    private static function unsafeSelector(): string { seed(); return '#pending'; }
+    public function recursiveSelector(): void { $this->page->click(self::cycle()); }
+    public function impureSelector(): void { $this->page->click(self::unsafeSelector()); }
     public function unsupported(): static {
         $this->page->assertSee('before');
         throw new LogicException('not translatable');
@@ -136,7 +146,7 @@ SOURCE;
     [$compiled,$pageRust] = translatePest($pageTest);
     check($compiled['review']===0 && count($compiled['page_sources'])===2 &&
         $pageRust===$rust,'page method expansion: '.json_encode($compiled));
-    foreach (['unsupported()','again()','submit()->open()','search($dynamic)','enter("a","b")'] as $invalid) {
+    foreach (['recursiveSelector()','impureSelector()','unsupported()','again()','submit()->open()','search($dynamic)','enter("a","b")'] as $invalid) {
         [$bad,$code] = translatePest(str_replace("search('strawberry')->submit()",$invalid,$pageTest));
         check($bad['review']===1 && $code==='','invalid page method: '.$invalid);
     }
@@ -189,6 +199,8 @@ mod laravel_browser {
         pub fn expect(visible:bool) -> Check { Check(visible) }
         impl Check {
             pub fn not(self) -> Self { Check(!self.0) }
+            pub async fn to_be_enabled(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
+            pub async fn to_be_disabled(self) -> Result<(),()> { (!self.0).then_some(()).ok_or(()) }
             pub async fn to_be_visible(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
         }
     }
@@ -225,7 +237,7 @@ SOURCE;
         [$bad,$code] = translatePest(str_replace('/shop?tab=1',$url,$scenario));
         check($bad['review']===1 && $code==='','invalid browser navigation');
     }
-    foreach (['assertVisible("ambiguous")','assertMissing("@name")','navigate($url)','unknown()'] as $action) {
+    foreach (['assertEnabled("ambiguous")','wait(-1)','wait($delay)','assertVisible("ambiguous")','assertMissing("@name")','navigate($url)','unknown()'] as $action) {
         [$bad,$code] = translatePest(str_replace("assertMissing('#pending')",$action,$scenario));
         check($bad['review']===1 && $code==='','partial browser scenario');
     }
@@ -265,6 +277,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     $laravel = __DIR__.'/../tenancy/vendor/autoload.php';
     foreach ([
         ['verify-plan.sh'],
+        ['verify-browser.sh'],
         ['verify-control.sh'],
         ['verify-datasets.sh'],
         ['verify-extensions.sh'],

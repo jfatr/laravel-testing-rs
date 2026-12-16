@@ -17,4 +17,26 @@ impl crate::TestApp {
             panic!("expected visible={visible} for {selector} at {}: {error:?}", page.url())
         });
     }
+
+    /// Wait for the requested state on the same Playwright page as the next action.
+    pub async fn assert_enabled(
+        &self,
+        page: &laravel_browser::Page,
+        selector: &'static str,
+        enabled: bool,
+    ) {
+        let handle = page.playwright().clone();
+        laravel_browser::run(async move {
+            let check = laravel_browser::playwright_rs::expect(handle.locator(selector));
+            if enabled {
+                check.to_be_enabled().await
+            } else {
+                check.to_be_disabled().await
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!("expected enabled={enabled} for {selector} at {}: {error:?}", page.url())
+        });
+    }
 }

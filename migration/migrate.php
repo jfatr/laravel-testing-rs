@@ -119,12 +119,22 @@ function scenario($node,$hook,?BrowserPages $pages=null){
                 $out[]='page.visit('.quoteRs(pathOf($url,$hook)).').await;';
                 continue;
             }
-            if (in_array($method,['assertVisible','assertMissing'],true)) {
+            if ($method==='wait') {
+                [$seconds]=argsOf($call,1);
+                must(($seconds instanceof S\Int_ || $seconds instanceof S\Float_) &&
+                    is_finite($seconds->value) && $seconds->value>=0 && $seconds->value<=3600,
+                    $call,'expected bounded literal browser wait');
+                $millis=(int)round($seconds->value*1000);
+                $out[]='tokio::time::sleep(std::time::Duration::from_millis('.$millis.')).await;';
+                continue;
+            }
+            if (in_array($method,['assertVisible','assertMissing','assertEnabled','assertDisabled'],true)) {
                 [$selector]=argsOf($call,1);
                 $target=lit($selector);
-                must(explicitBrowserSelector($target),$call,'expected explicit visibility selector');
-                $visible=$method==='assertVisible' ? 'true' : 'false';
-                $out[]='app.assert_visibility(&page, '.quoteRs($target).', '.$visible.').await;';
+                must(explicitBrowserSelector($target),$call,'expected explicit state selector');
+                $check=in_array($method,['assertVisible','assertMissing'],true) ? 'assert_visibility' : 'assert_enabled';
+                $positive=in_array($method,['assertVisible','assertEnabled'],true) ? 'true' : 'false';
+                $out[]='app.'.$check.'(&page, '.quoteRs($target).', '.$positive.').await;';
                 ++$checks;
                 continue;
             }
