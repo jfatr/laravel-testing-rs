@@ -26,10 +26,22 @@ class Calculator {
 }
 return new \stdClass;
 PHP
+cat > "$dest/Helpers.php" <<'PHP'
+<?php
+function nextItem(int $value): int {return $value+1;}
+PHP
 cat > "$dest/ExampleTest.php" <<'PHP'
 <?php
 use App\Calculator;
 use Tests\Support\Spy;
+require_once __DIR__.'/Helpers.php';
+$numbers=[3,4];
+beforeEach(function() use ($numbers){ $this->numbers=$numbers; });
+$increment=function(int $n){ return nextItem($n); };
+$twice=function(int $n) use ($increment){ return $increment($increment($n)); };
+test('hook inputs and captured functions',function() use ($twice){
+    expect($twice($this->numbers[1]))->toBe(6);
+});
 function sampleEntries(?string $add=null): array {
     static $list=[];
     if ($add!==null) {
@@ -102,6 +114,6 @@ test('context reference',function(){
     expect(Spy::$values)->toBe(['two']);
 });
 PHP
-php migration/unit.php "$dest/ExampleTest.php" "$dest/out" --sources="$dest/support" || { cat "$dest/out/report.json"; exit 1; }
+php migration/unit.php "$dest/ExampleTest.php" "$dest/out" "$dest/Helpers.php" --sources="$dest/support" || { cat "$dest/out/report.json"; exit 1; }
 rustc --test --edition=2021 -Dwarnings "$dest/out/tests.rs" -o "$dest/out/run"
 UNIT_BOOTSTRAP="$dest/context.php" "$dest/out/run"

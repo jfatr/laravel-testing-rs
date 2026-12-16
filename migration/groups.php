@@ -8,12 +8,28 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
 {
     $result = [];
     if ($capture) {
+        $fixtures=[];
         foreach ($tree as $statement) {
+            if ($statement instanceof T\Expression && ($assign=$statement->expr) instanceof E\Assign &&
+                $assign->var instanceof E\Variable && is_string($assign->var->name)) {
+                unset($fixtures[$assign->var->name]);
+                if ($constant && $constant($assign->expr)) $fixtures[$assign->var->name]=$statement;
+            }
             if ($statement instanceof T\Expression && called($statement->expr,['beforeEach','afterEach'])) {
                 [$hook] = argsOf($statement->expr,1);
                 if ($hook instanceof E\ArrowFunction && !$hook->params && !$hook->byRef &&
                     !$hook->attrGroups && !$hook->returnType) {
                     $hook = new E\Closure(['stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
+                }
+                if ($hook instanceof E\Closure && $hook->uses && called($statement->expr,['beforeEach'])) {
+                    $init=[];
+                    foreach ($hook->uses as $use) {
+                        must(!$use->byRef && isset($fixtures[$use->var->name]),$use,'fixture hook capture');
+                        $init[]=$fixtures[$use->var->name];
+                    }
+                    $hook=clone $hook;
+                    $hook->uses=[];
+                    $hook->stmts=[...$init,...$hook->stmts];
                 }
                 must($hook instanceof E\Closure && !$hook->params && !$hook->uses && !$hook->byRef
                     && !$hook->attrGroups && pestVoid($hook),$hook,'complex lifecycle hook');
@@ -62,7 +78,8 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
         }
         if ($capture && $expr instanceof E\Assign && $expr->var instanceof E\Variable &&
             is_string($expr->var->name) && ($expr->expr instanceof E\ArrowFunction ||
-                ($expr->expr instanceof E\Closure && !$expr->expr->uses) ||
+                ($expr->expr instanceof E\Closure && !array_filter($expr->expr->uses,
+                    static fn($use)=>$use->byRef || !isset($locals[$use->var->name]))) ||
                 ($constant && $constant($expr->expr)))) {
             $locals[$expr->var->name] = $statement;
             continue;

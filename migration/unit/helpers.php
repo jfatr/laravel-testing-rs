@@ -98,6 +98,8 @@ trait UnitHelpers
         return (new PhpParser\NodeTraverser($visitor))->traverse($tree);
     }
 
+    private array $declarationFiles=[];
+
     public function __construct(array $paths = [])
     {
         global $parser;
@@ -111,6 +113,11 @@ trait UnitHelpers
             $source = file_get_contents($path);
             $this->fixtureHashes[] = hash('sha256',$source);
             $tree = $this->sourceTree($source,$path);
+            if ($tree && !array_filter($tree,static fn($s)=>!($s instanceof T\Function_ ||
+                $s instanceof T\Use_ || $s instanceof T\GroupUse || $s instanceof T\Nop ||
+                ($s instanceof T\Declare_ && !$s->stmts && count($s->declares)===1 &&
+                    (string)$s->declares[0]->key==='strict_types'))))
+                $this->declarationFiles[realpath($path)]=true;
             $imports = [];
             $strict = false;
             foreach ($tree as $stmt) {

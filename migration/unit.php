@@ -170,7 +170,10 @@ final class UnitCompiler
             'OpenSpout\\Reader\\XLSX\\Reader','Symfony\\Component\\Mime\\Address',
             'Exception','InvalidArgumentException','DomainException','LogicException','RuntimeException','UnexpectedValueException','OutOfBoundsException','DateTimeImmutable','DateTime','DateTimeZone','ReflectionClass','ReflectionMethod','ReflectionProperty','ReflectionFunction','ReflectionException','Symfony\\Component\\Console\\Command\\Command',
             'Webklex\\PHPIMAP\\Message','Webklex\\PHPIMAP\\Header','Webklex\\PHPIMAP\\Attachment',
-            'LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
+            'LaravelJsonApi\\Core\\Schema\\Container','LaravelJsonApi\\Core\\Schema\\Schema',
+            'LaravelJsonApi\\Core\\Support\\ContainerResolver','LaravelJsonApi\\Core\\Server\\ServerRepository',
+            'LaravelJsonApi\\Contracts\\Schema\\Schema','LaravelJsonApi\\Contracts\\Schema\\Container',
+            'LaravelJsonApi\\Contracts\\Server\\Server','LaravelJsonApi\\Core\\Exceptions\\JsonApiException','LaravelJsonApi\\Testing\\TestResponse',
             'Spatie\\MediaLibrary\\MediaCollections\\Models\\Media','Laravel\\Mcp\\Request','Arcanist\\StepResult',
             'Dom\\HTMLDocument','Psr\\Http\\Message\\StreamInterface','BackedEnum','UnitEnum','ReflectionParameter','PDOException','SoapFault',
             'Webklex\\PHPIMAP\\Support\\AttachmentCollection','Webklex\\PHPIMAP\\Connection\\Protocols\\Response',
@@ -183,7 +186,7 @@ final class UnitCompiler
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
             'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
             'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry','Laravel\\Telescope\\Watchers\\RequestWatcher',
-            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
+            'DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
             'JsonException','LengthException','OverflowException','UnderflowException','RangeException','BadMethodCallException',
             'Mockery','Mockery\\MockInterface','Mockery\\LegacyMockInterface','Mockery\\Expectation',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionLanguage'],true) ||
@@ -408,7 +411,7 @@ final class UnitCompiler
                 $this->recordCheck();
                 continue;
             }
-            if (count($checks)===1 && $this->fakeAssertion($check,$response)) continue;
+            if ((count($checks)===1 || isset($this->fluentChecks[$method])) && $this->fakeAssertion($check,$response)) continue;
             if (in_array($method,['assertExists','assertMissing','assertDirectoryEmpty','assertEmpty','assertCount'],true)) {
                 must(!$check->isFirstClassCallable(),$check,'filesystem assertion callable');
                 $result = $this->call('filesystemAdapter($args[0])->'.$method,$check,[$response.'.clone()']);
@@ -1259,6 +1262,8 @@ final class UnitCompiler
                 $member!=='shouldSend' && !$x->isFirstClassCallable()) {
                 return $this->call('applicationPredicate($args[0],'.var_export($member,true).')',$x,[$this->value($x->var)]);
             }
+            if ($x instanceof E\MethodCall && $member==='fail' && count($x->args)>=3)
+                return $this->call('applicationGuard($args[0],"fail")',$x,[$this->value($x->var)]);
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             $object = $this->value($x->var);
             if ($x instanceof E\MethodCall && $member==='certificateBuildAs' && count($x->args)===4 &&
@@ -1872,6 +1877,9 @@ final class UnitCompiler
             $symbol = $class.'::'.$x->name;
             if ($x instanceof E\StaticCall && $symbol==='\\GuzzleHttp\\Middleware::history') {
                 [$var] = argsOf($x,1);
+                if ($var instanceof E\Variable && is_string($var->name) && !isset($this->references[$var->name]))
+                    return $this->invoke('(static fn(\ArrayObject $history)=>\GuzzleHttp\Middleware::history($history))($args[0])',
+                        [$this->value($var)]);
                 must($var instanceof E\Variable && is_string($var->name) && isset($this->references[$var->name]) &&
                     ($this->variables[$var->name] ?? null)===$this->references[$var->name],$x,'shared history list');
                 $cell = $this->references[$var->name];
@@ -1976,6 +1984,15 @@ final class UnitCompiler
     private function capturedFixture(E $expr): bool
     {
         if ($expr->getAttribute('modelRegistration')) return true;
+        if (called($expr,['implode']) && count($expr->args)===2 &&
+            $this->constantValue($expr->args[0]->value) && $this->constantValue($expr->args[1]->value)) return true;
+        $new=$expr instanceof E\ClassConstFetch && $expr->name instanceof Identifier &&
+            (string)$expr->name==='class' ? $expr->class : $expr;
+        if ($new instanceof E\New_ && $new->class instanceof T\Class_ && !$new->class->extends &&
+            !array_filter($new->args,fn($arg)=>!$this->constantValue($arg->value))) {
+            $ctor=$new->class->getMethod('__construct');
+            return (!$ctor || $ctor->stmts===[]) && !$new->class->getMethod('__destruct');
+        }
         if (called($expr,['collect']) && !$expr->args) return true;
         if (!$expr instanceof E\Array_) return $this->constantValue($expr);
         foreach ($expr->items as $item) {
@@ -2343,7 +2360,9 @@ final class UnitCompiler
         if ($stmt instanceof T\Expression && ($write=$stmt->expr) instanceof E\Assign) {
             if ($write->var instanceof E\ArrayDimFetch && called($write->var->var,['app']) &&
                 !$write->var->var->args && $write->var->dim instanceof S\String_ && $write->var->dim->value==='env') {
-                must($write->expr instanceof S\String_ || $write->expr instanceof E\Variable,$write,'test environment label');
+                must($write->expr instanceof S\String_ || $write->expr instanceof E\Variable ||
+                    ($write->expr instanceof E\PropertyFetch && $write->expr->var instanceof E\Variable &&
+                        $write->expr->var->name==='this' && $write->expr->name instanceof Identifier),$write,'test environment label');
                 $this->privateTemp = true;
                 $this->invoke('FixtureEnvironment::applicationLabel($args[0])',[$this->value($write->expr)]);
                 return;
@@ -3914,9 +3933,22 @@ final class UnitCompiler
             $this->lines[] = 'let _dataset_'.$j.' = '.$this->value($value).';';
         }
         $body = $this->capturedReferences($body,$locals);
+        $initialized=[];
+        $initialize=function($name) use (&$initialize,&$initialized,$locals) {
+            if (isset($initialized[$name])) return;
+            $value=$locals[$name]->expr->expr;
+            if ($value instanceof E\Closure) foreach ($value->uses as $dependency) {
+                $key=$dependency->var->name;
+                must(!$dependency->byRef && isset($locals[$key]) &&
+                    $locals[$key]->getStartLine()<$locals[$name]->getStartLine(),$dependency,'fixture dependency');
+                $initialize($key);
+            }
+            $this->statement($locals[$name]);
+            $initialized[$name]=true;
+        };
         foreach ($body->uses as $use) {
             must(!$use->byRef && isset($locals[$use->var->name]),$use,'unknown or reference capture');
-            $this->statement($locals[$use->var->name]);
+            $initialize($use->var->name);
         }
         $bodyCalls = $this->calls;
         $bodyFailures = $this->explicitFailures;
@@ -4132,6 +4164,10 @@ final class UnitCompiler
                     continue;
                 }
                 $x = $stmt instanceof T\Expression ? $stmt->expr : null;
+                if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE_ONCE &&
+                    $x->expr instanceof E\BinaryOp\Concat && $x->expr->left instanceof S\String_ &&
+                    $x->expr->left->getAttribute('sourceDirectory') && $x->expr->right instanceof S\String_ &&
+                    isset($this->declarationFiles[realpath($x->expr->left->value.$x->expr->right->value)])) continue;
                 if (called($x,['dataset'])) {
                     $this->registerDataset($x);
                     continue;

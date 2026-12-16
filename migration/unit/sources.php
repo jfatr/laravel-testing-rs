@@ -10,6 +10,7 @@ trait UnitSources
     private array $dataFactories = [];
     private array $valueTraits = [];
     private array $fakeSources = [];
+    private array $fluentChecks = [];
     private array $traitChecks = [];
     private array $staticAssertions = [];
     private array $fakeActions = [];
@@ -154,8 +155,9 @@ trait UnitSources
                     if ($node instanceof T\Trait_ && str_starts_with($name,'Tests\\')) {
                         foreach ($node->getMethods() as $method) {
                             if (!$method->isStatic() && !$method->isPrivate() && $method->stmts &&
-                                (str_contains((string)$method->name,'Assert') || str_starts_with((string)$method->name,'assert')) && $method->returnType instanceof Identifier &&
-                                (string)$method->returnType==='void')
+                                (str_contains((string)$method->name,'Assert') || str_starts_with((string)$method->name,'assert')) &&
+                                (($method->returnType instanceof Identifier && (string)$method->returnType==='void') ||
+                                ($method->returnType instanceof Name && (string)$method->returnType==='TestResponse')))
                                 $this->traitChecks[(string)$method->name][$name] = [$hash,$node,$imports,$strict];
                         }
                     }
@@ -164,6 +166,18 @@ trait UnitSources
                         if ($method->isPublic() && !$method->isStatic() && $method->returnType instanceof Name &&
                             (string)$method->returnType==='self' && preg_match('/^should(Fail|Reject)/',(string)$method->name))
                             $this->fakeActions[(string)$method->name][$name] = $hash;
+                        if ($method->isPublic() && !$method->isStatic() && $method->stmts &&
+                            str_starts_with((string)$method->name,'assert') && $method->returnType instanceof Name &&
+                            (string)$method->returnType==='static' && ($last=$method->stmts[array_key_last($method->stmts)]) instanceof T\Return_ &&
+                            $last->expr instanceof E\Variable && $last->expr->name==='this' &&
+                            count((new PhpParser\NodeFinder)->findInstanceOf($method->stmts,T\Return_::class))===1) {
+                            $copy=clone $method;
+                            array_pop($copy->stmts);
+                            $copy->returnType=new Identifier('void');
+                            $this->fakeSources[(string)$method->name][$name]=[$hash,$copy,$imports,$strict];
+                            $this->fluentChecks[(string)$method->name]=true;
+                            continue;
+                        }
                         if (!$method->isPublic() || !$method->stmts ||
                             !str_starts_with((string)$method->name,'assert') ||
                             !$method->returnType instanceof Identifier || (string)$method->returnType!=='void') continue;
