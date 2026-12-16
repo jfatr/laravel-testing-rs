@@ -49,7 +49,12 @@ test('catch and rethrow boundaries', function () {
     })->toThrow(DomainException::class);
 });
 test('uses defaults', function () {
-    expect(findFirstPositiveItem([0,5,7]))->toBe(5);
+    expect(findFirstPositiveItem([0,5,7],9))->toBe(5);
+    $mode = 'picked';
+    match ($mode) {
+        'skipped'=>expect(false)->toBeTrue(),
+        'picked'=>expect(4)->toBe(4),
+    };
     expect(leafTypes(['a'=>[5,'x']]))->toBe(['a'=>['int','string']]);
     expect(SHARED_BYTES)->toBe("A\nB");
     expect(SHARED_INPUT['value'])->toBe(42);

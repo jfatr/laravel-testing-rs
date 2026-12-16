@@ -767,12 +767,24 @@ trait UnitHelpers
                 static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
                     $node->name->isUnqualified() && (string)$node->name===$name)))
             return $this->recursiveCall($call,$name,$fn);
+        if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
         must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
             $call,'recursive or attributed helper');
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
         $fixed = count($fn->params)-(int)$variadic;
-        must($variadic || count($call->args)<=$fixed,$call,'helper argument count');
+        // PHP accepts surplus positional inputs for user functions. Only
+        // discard literal extras in helpers that cannot inspect the argument list.
+        if (!$variadic && count($call->args)>$fixed) {
+            must($fn instanceof T\Function_ && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,
+                static fn($n)=>called($n,['func_get_arg','func_get_args','func_num_args'])),$call,'helper argument count');
+            foreach ($call->args as $i=>$arg) {
+                must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->byRef && !$arg->unpack &&
+                    ($i<$fixed || $this->literalValue($arg->value)),$call,'helper argument count');
+            }
+            $call = clone $call;
+            $call->args = array_slice($call->args,0,$fixed);
+        }
         $actuals = $aliases = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;

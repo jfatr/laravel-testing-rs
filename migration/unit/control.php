@@ -120,7 +120,17 @@ trait UnitControl
         $this->branch($branch,$owner);
     }
 
-    private function selection(E\Match_ $expr): string
+    private function matchArm(E $body, bool $discard): string
+    {
+        $base = $body;
+        while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
+        if (!$discard || !called($base,['expect'])) return $this->block($body);
+        $offset = count($this->lines);
+        $this->statement(new T\Expression($body));
+        return "{\n".implode("\n",array_splice($this->lines,$offset))."\nNull\n}";
+    }
+
+    private function selection(E\Match_ $expr,bool $discard=false): string
     {
         $var = '_subject_'.count($this->lines);
         $subject = $this->value($expr->cond);
@@ -135,10 +145,10 @@ trait UnitControl
             }
             $tests = [];
             foreach ($arm->conds as $cond) $tests[] = $var.' == '.$this->block($cond);
-            $arms[] = 'if '.implode(' || ',$tests).' '.$this->block($arm->body);
+            $arms[] = 'if '.implode(' || ',$tests).' '.$this->matchArm($arm->body,$discard);
         }
         must($arms,$expr,'match requires a conditional arm');
-        $arms[] = $fallback ? $this->block($fallback) : '{ return Err("unhandled match expression".into()); }';
+        $arms[] = $fallback ? $this->matchArm($fallback,$discard) : '{ return Err("unhandled match expression".into()); }';
         $name = '_match_'.count($this->lines);
         $this->lines[] = "let $name = ".implode(' else ',$arms).';';
         return $name;

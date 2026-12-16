@@ -158,7 +158,12 @@ trait UnitSources
             $method = reset($choices)[1]->getMethod((string)$call->name);
             foreach ($call->args as $i=>$arg) {
                 if (!$arg instanceof PhpParser\Node\Arg || $arg->name || $arg->unpack || !isset($method->params[$i])) continue;
-                $index = array_search($arg->value,$refs,true);
+                $forwarded = $arg->value;
+                if ($forwarded instanceof E\ArrowFunction && !$forwarded->returnType &&
+                    !$forwarded->byRef && $forwarded->expr instanceof E\FuncCall &&
+                    $forwarded->expr->name instanceof E\Variable && !$forwarded->expr->isFirstClassCallable())
+                    $forwarded = $forwarded->expr->name;
+                $index = array_search($forwarded,$refs,true);
                 if ($index!==false && $this->discardedCallback($method,$method->params[$i]->var->name,reset($choices)[1])) unset($refs[$index]);
             }
         }
@@ -175,7 +180,8 @@ trait UnitSources
             !isset($this->helpers[(string)$assign->expr->name])) return $stmt;
         $slots = [];
         foreach ($assign->var->items as $index=>$item) {
-            if (!$item || $item->key || $item->byRef || !$item->value instanceof E\Variable ||
+            if (!$item) continue;
+            if ($item->key || $item->byRef || !$item->value instanceof E\Variable ||
                 !is_string($item->value->name)) return $stmt;
             if ($this->discardedTraitInput($body,$item->value->name,$item->value)) $slots[] = $index;
         }
@@ -187,20 +193,58 @@ trait UnitSources
         return $stmt;
     }
 
-    private function markTupleResults(T\Function_ $fn, array $slots): T\Function_
+    // Forward discarded callback slots only through a selection by the
+    // first scalar column. The predicate must not call or expose the slot.
+    private function markSelection(E $selection,array $slots): void
+    {
+        if (!$selection instanceof E\MethodCall || !$selection->name instanceof Identifier ||
+            (string)$selection->name!=='firstOrFail' || count($selection->args)!==1 ||
+            !called($selection->var,['collect']) || count($selection->var->args)!==1 ||
+            !($source=$selection->var->args[0]->value ?? null) instanceof E\FuncCall ||
+            !$source->name instanceof Name || !isset($this->helpers[(string)$source->name]) ||
+            !($fn=$selection->args[0]->value ?? null) instanceof E\ArrowFunction || count($fn->params)!==1 ||
+            !$fn->expr instanceof E\BinaryOp\Identical || !$fn->expr->right instanceof E\Variable ||
+            !($column=$fn->expr->left) instanceof E\ArrayDimFetch || !$column->var instanceof E\Variable ||
+            $column->var->name!==$fn->params[0]->var->name || !$column->dim instanceof S\Int_ ||
+            $column->dim->value!==0 || in_array(0,$slots,true)) return;
+        $source->setAttribute('discardRows',$slots);
+    }
+
+    private function markTupleResults(T\Function_ $fn, array $slots, bool $table = false): T\Function_
     {
         $tree = new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor());
         [$fn] = $tree->traverse([$fn]);
         $last = end($fn->stmts);
         if (!$last instanceof T\Return_) return $fn;
+        if (!$last->expr) return $fn;
+        if (!$table) $this->markSelection($last->expr,$slots);
         $arrays = $last->expr instanceof E\Match_
             ? array_map(static fn($arm)=>$arm->body,$last->expr->arms) : [$last->expr];
+        if ($table && $last->expr instanceof E\Array_) {
+            $arrays = [];
+            foreach ($last->expr->items as $item) {
+                if (!$item || $item->unpack || $item->byRef) return $fn;
+                $arrays[] = $item->value;
+            }
+        }
         foreach ($arrays as $tuple) {
             if (!$tuple instanceof E\Array_) continue;
             foreach ($tuple->items as $item) if (!$item || $item->unpack || $item->key || $item->byRef) continue 2;
             foreach ($slots as $i) {
                 $expr = $tuple->items[$i]->value ?? null;
                 if ($expr instanceof E\ArrowFunction && !$expr->returnType) $expr->setAttribute('discardExpectation',true);
+                if ($table || !$expr instanceof E\Variable) continue;
+                $refs = (new PhpParser\NodeFinder)->find($fn->stmts,static fn($node)=>
+                    $node instanceof E\Variable && $node->name===$expr->name);
+                if (count($refs)!==2) continue;
+                foreach ($fn->stmts as $stmt) {
+                    if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
+                        !$stmt->expr->var instanceof E\List_) continue;
+                    foreach ($stmt->expr->var->items as $slot=>$target) {
+                        if ($target && !$target->key && !$target->byRef && $target->value instanceof E\Variable &&
+                            $target->value->name===$expr->name) $this->markSelection($stmt->expr->expr,[$slot]);
+                    }
+                }
             }
         }
         return $fn;

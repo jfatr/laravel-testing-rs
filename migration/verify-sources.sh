@@ -108,7 +108,15 @@ function tupleWithCheck(string $label): array {
         default=>['other',fn(int $number)=>expect($number)->toBe(5)],
     };
 }
+function choices(): array {
+    return ['row'=>['key',fn(int $number)=>expect($number)->toBe(4)]];
+}
+function byKey(string $key): array {
+    return collect(choices())->firstOrFail(fn(array $row):bool=>$row[0]===$key);
+}
 test('tuple assertion callback',function(){
+    [, $verify] = byKey('key');
+    $this->recordAssertValue(4,fn(int $n)=>$verify($n));
     [$value,$check] = tupleWithCheck('sample');
     expect($value)->toBe('ok');
     $this->recordAssertValue(4,$check);
@@ -146,6 +154,15 @@ if (count($r["cases"])!==17 || !str_contains($r["cases"][2]["name"],"Kind Enum (
 ' "$dest/source/report.json"
 cat > "$dest/boot.php" <<'PHP'
 <?php
+function collect(array $items) {
+    return new class($items) {
+        public function __construct(private array $items) {}
+        public function firstOrFail(callable $fn) {
+            foreach ($this->items as $item) if ($fn($item)) return $item;
+            throw new LogicException('no matching row');
+        }
+    };
+}
 function class_uses_recursive($object) { return class_uses($object); }
 return require __DIR__.'/sources/context.php';
 PHP

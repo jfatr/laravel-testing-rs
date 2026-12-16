@@ -1981,7 +1981,7 @@ final class UnitCompiler
                 $this->matchStatement($x,$owner);
                 return;
             }
-            $this->selection($x);
+            $this->selection($x,true);
             return;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
