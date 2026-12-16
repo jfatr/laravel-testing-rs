@@ -15,6 +15,11 @@ use Illuminate\Support\Testing\Fakes\{BusFake, EventFake, QueueFake, MailFake, N
 require getenv('AUTOLOAD_PATH');
 if (getenv('FIXTURE_PHPUNIT')) require getenv('FIXTURE_PHPUNIT');
 final class SampleResponse {
+    public static function payload(): \Illuminate\Testing\TestResponse {
+        return new \Illuminate\Testing\TestResponse(new \Illuminate\Http\JsonResponse([
+            'items'=>[['label'=>'blue sky','count'=>3]],
+        ]));
+    }
     public static function make(int $status): \Illuminate\Testing\TestResponse {
         return new \Illuminate\Testing\TestResponse(new \Illuminate\Http\Response('', $status));
     }
@@ -211,6 +216,35 @@ echo '// changed' >> "$dest/recorder.php"
 if "$dest/counters/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q 'Counter source changed' "$dest/errors"
 )
+cat > "$dest/paths.php" <<'PHP'
+<?php
+use App\SampleResponse;
+test('path predicates and strict literals chain',function(){
+    $word = 'sky';
+    $check = fn(int $count): bool => $count === 3;
+    SampleResponse::payload()->assertOk()
+        ->assertJsonPath('items.0.label', fn(string $label): bool => str_contains($label, $word))
+        ->assertJsonPath('items.0.count', $check)
+        ->assertJsonPath('items.0.count', 3)
+        ->assertJsonPath('items.0.label', 'blue sky');
+});
+PHP
+run_case paths
+cat > "$dest/badpaths.php" <<'PHP'
+<?php
+use App\SampleResponse;
+test('false predicate',function(){
+    SampleResponse::payload()->assertJsonPath('items.0.count', fn($n) => $n === 4);
+});
+test('truthy predicate',function(){
+    SampleResponse::payload()->assertJsonPath('items.0.count', fn($n) => $n);
+});
+test('wrong scalar type',function(){
+    SampleResponse::payload()->assertJsonPath('items.0.count', '3');
+});
+PHP
+if (set -e; run_case badpaths) > "$dest/paths.log" 2>&1; then exit 1; fi
+grep -q '0 passed; 3 failed' "$dest/paths.log" || { cat "$dest/paths.log"; exit 1; }
 cat > "$dest/ranges.php" <<'PHP'
 <?php
 use App\SampleResponse;

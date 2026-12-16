@@ -230,7 +230,7 @@ final class UnitCompiler
         if ($method==='assertJson') {
             must(count($check->args)>=1 && ($check->args[0]->value ?? null) instanceof E\Array_,$check,'literal JSON subset');
         }
-        $laravel = ['assertJson','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
+        $laravel = ['assertJson','assertJsonPath','assertJsonFragment','assertJsonFragments','assertJsonMissing','assertJsonMissingExact',
             'assertJsonMissingPath','assertJsonStructure','assertExactJson','assertJsonValidationErrors',
             'assertJsonMissingValidationErrors','assertHeader','assertHeaderMissing','assertSee','assertDontSee',
             'assertSeeText','assertDontSeeText','assertContent','assertRedirect','assertRedirectToRoute'];
@@ -334,24 +334,17 @@ final class UnitCompiler
                 $this->recordCheck(2);
                 continue;
             }
-            if ($method === 'assertJsonPath') {
-                [$path,$wanted] = argsOf($check,2);
-                $key = $this->value($path);
-                $want = $this->value($wanted);
-                $actual = $this->invoke('responseJson($args[0],$args[1])',[$response.'.clone()',$key]);
+            if ($method === 'assertStatus') {
+                [$code] = argsOf($check,1);
+                $want = $this->value($code);
             } else {
-                if ($method === 'assertStatus') {
-                    [$code] = argsOf($check,1);
-                    $want = $this->value($code);
-                } else {
-                    must(isset($status[$method]),$check,'unsupported '.$method);
-                    argsOf($check,0);
-                    $want = 'Int('.$status[$method].')';
-                }
-                $read = $method==='assertOk' ? 'responseOk' : 'responseStatus';
-                if ($method==='assertOk') $want = 'Bool(true)';
-                $actual = $this->invoke($read.'($args[0])',[$response.'.clone()']);
+                must(isset($status[$method]),$check,'unsupported '.$method);
+                argsOf($check,0);
+                $want = 'Int('.$status[$method].')';
             }
+            $read = $method==='assertOk' ? 'responseOk' : 'responseStatus';
+            if ($method==='assertOk') $want = 'Bool(true)';
+            $actual = $this->invoke($read.'($args[0])',[$response.'.clone()']);
             $this->lines[] = 'assert_eq!('.$actual.', '.$want.', "'.$method.' at PHP line '.$check->getStartLine().'");';
             $this->recordCheck();
         }
