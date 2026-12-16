@@ -76,3 +76,39 @@ UNIT_BOOTSTRAP="$dest/scan.php" "$dest/scan/run"
 sed "s/grep -rlE /grep -r /" "$dest/ScanTest.php" > "$dest/OtherTest.php"
 if php migration/unit.php "$dest/OtherTest.php" "$dest/other"; then exit 1; fi
 test ! -e "$dest/other/tests.rs"
+
+mkdir "$dest/presets"
+cat > "$dest/presets/Php.php" <<'PHP'
+<?php
+namespace Pest\ArchPresets;
+final class Php {
+    public function execute(): void {
+        $this->expectations[] = expect(['var_dump','print'])->not->toBeUsed();
+    }
+}
+PHP
+cat > "$dest/presets/Laravel.php" <<'PHP'
+<?php
+namespace Pest\ArchPresets;
+final class Laravel {
+    public function execute(): void {
+        $this->expectations[] = expect('App\Models')->classes()->toExtend('ArrayObject');
+        $this->expectations[] = expect('App\Models')->toHaveMethod('changed');
+        $this->expectations[] = expect('App\Enums')->toBeEnums();
+        $this->expectations[] = expect('App\Models')->not->toHavePublicMethodsBesides(['changed']);
+    }
+}
+PHP
+cat > "$dest/PresetsTest.php" <<'PHP'
+<?php
+arch('php')->preset()->php();
+arch('laravel')->preset()->laravel();
+arch('all')->expect('App')->not->toUse('var_dump');
+PHP
+php migration/unit.php "$dest/PresetsTest.php" "$dest/preset" --sources="$dest/presets"
+rustc --edition 2021 --test -Dwarnings "$dest/preset/tests.rs" -o "$dest/preset/run"
+"$dest/preset/run"
+sed 's/class Worker {}/class Worker { public function debug() { var_dump(1); } }/' "$dest/app/Services/Worker.php" > "$dest/change"
+mv "$dest/change" "$dest/app/Services/Worker.php"
+if "$dest/preset/run" > "$dest/preset-negative" 2>&1; then exit 1; fi
+grep -q '1 passed; 2 failed' "$dest/preset-negative"

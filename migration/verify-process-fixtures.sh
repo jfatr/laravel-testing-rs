@@ -87,3 +87,16 @@ test('only artificial values reach the command',function(){
 PHP
 compile_suite ProbeTest
 UNIT_BOOTSTRAP="$dest/probe.php" "$dest/ProbeTest/run"
+echo 'return new stdClass;' >> "$dest/boot.php"
+cat > "$dest/CallbackTest.php" <<'PHP'
+<?php
+beforeEach(function(){
+    $this->assertNumber = function(int $number): void { expect($number)->toBe(5); };
+});
+test('callback',function(){ ($this->assertNumber)(5); });
+test('failure',function(){ ($this->assertNumber)(6); });
+PHP
+compile_suite CallbackTest
+"$dest/CallbackTest/run" --exact case_0
+if "$dest/CallbackTest/run" --exact case_1 > "$dest/failed" 2>&1; then exit 1; fi
+grep -q 'case_1 .*FAILED' "$dest/failed"

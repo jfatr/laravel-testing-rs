@@ -734,6 +734,23 @@ final class TemporaryFiles
 
     private static array $links = [];
 
+    public static function readPng(string $path): \GdImage|false
+    {
+        self::check($path);
+        return imagecreatefrompng($path);
+    }
+
+    public static function renderPage(int $page,string $output,string $input): void
+    {
+        self::check($input);
+        self::check($output);
+        if ($page<1 || $input===$output || str_contains($output,'%') ||
+            file_get_contents($input,false,null,0,5)!=='%PDF-') throw new \LogicException('Expected local PDF');
+        $process = new \Symfony\Component\Process\Process(['gs','-q','-dNOPAUSE','-dBATCH','-dSAFER',
+            '-sDEVICE=pnggray','-r72','-dFirstPage='.$page,'-dLastPage='.$page,'-sOutputFile='.$output,$input]);
+        $process->mustRun();
+    }
+
     public static function linkDirectory(string $target,string $path): bool
     {
         self::check($path);
@@ -1568,4 +1585,88 @@ function architectureFacts(array $filters): array
         }
     }
     return $rows;
+}
+
+// Return the projected facts for each rule. Keep comparisons and
+// assertion failures in Rust, including namespace dependency checks.
+function presetFacts(array $rules): array
+{
+    $root = realpath(\app_path());
+    if (!$root || !is_dir($root)) throw new \LogicException('Expected application root');
+    \PHPUnit\Architecture\Services\ServiceContainer::init();
+    $groups = [];
+    foreach ($rules as $id=>[$scope,$ignore,$classes,$op,$expected,$negative]) {
+        $groups[$id] = [$op,$expected,$negative,[]];
+    }
+    $matches = static function(string $name,array $prefixes): bool {
+        foreach ($prefixes as $prefix) {
+            if ($prefix===$name || str_starts_with($name,$prefix.'\\')) return true;
+        }
+        return false;
+    };
+    $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root,\FilesystemIterator::SKIP_DOTS));
+    $seen = 0;
+    foreach ($files as $file) {
+        if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php') continue;
+        $path = $file->getPathname();
+        $name = 'App\\'.str_replace('/','\\',substr($path,strlen($root)+1,-4));
+        $applicable = [];
+        foreach ($rules as $id=>[$scope,$ignore]) {
+            if ($matches($name,$scope) && !$matches($name,$ignore)) $applicable[] = $id;
+        }
+        if (!$applicable) continue;
+        $description = \PHPUnit\Architecture\Elements\ObjectDescription::make($path);
+        if (!$description) continue;
+        $name = $description->name;
+        $ref = $description->reflectionClass ?? null;
+        $class = $ref && !$ref->isTrait() && !$ref->isEnum() && !$ref->isInterface();
+        $uses = null;
+        ++$seen;
+        foreach ($applicable as $id) {
+            [$scope,$ignore,$classes,$op] = $rules[$id];
+            if (!$matches($name,$scope) || $matches($name,$ignore) || ($classes && !$class)) continue;
+            if ($op==='toUse') {
+                if ($uses===null) {
+                    $uses = iterator_to_array($description->uses);
+                    $finder = new \PhpParser\NodeFinder;
+                    foreach ($finder->find($description->stmts,static fn($node)=>in_array($node->getType(),
+                        ['Expr_Clone','Expr_Empty','Expr_Eval','Expr_Exit','Expr_Isset','Expr_Print'],true)) as $node) {
+                        $uses[] = $node instanceof \PhpParser\Node\Expr\Exit_ ?
+                            ($node->getAttribute('kind')===\PhpParser\Node\Expr\Exit_::KIND_DIE ? 'die':'exit') :
+                            strtolower(substr($node->getType(),5));
+                    }
+                    $uses = array_values(array_unique($uses));
+                }
+                $result = $uses;
+            } elseif (!$ref) continue;
+            else $result = match ($op) {
+                'toBeTraits'=>$ref->isTrait(),
+                'toBeEnums'=>$ref->isEnum(),
+                'toBeClasses'=>$class,
+                'toHaveSuffix'=>$name,
+                'toImplement'=>$ref->getInterfaceNames(),
+                'toExtend'=>array_values(class_parents($name)),
+                'toHaveMethod'=>array_map(static fn($m)=>$m->name,$ref->getMethods()),
+                'toHaveAttribute'=>array_map(static fn($a)=>$a->getName(),$ref->getAttributes()),
+                'toHavePublicMethodsBesides'=>declaredPublicMethods($ref),
+                default=>throw new \LogicException('Unknown preset operation'),
+            };
+            $groups[$id][3][$name] = $result;
+        }
+    }
+    if (!$seen) throw new \LogicException('Empty application source tree');
+    return $groups;
+}
+
+function declaredPublicMethods(\ReflectionClass $ref): array
+{
+    $names = [];
+    foreach ($ref->getTraits() as $trait) {
+        foreach ($trait->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) $names[$method->name] = true;
+    }
+    $out = [];
+    foreach ($ref->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+        if ($method->getDeclaringClass()->name===$ref->name && !isset($names[$method->name])) $out[] = $method->name;
+    }
+    return $out;
 }

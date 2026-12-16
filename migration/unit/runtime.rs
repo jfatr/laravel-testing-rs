@@ -763,3 +763,61 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
     }
     Ok(())
 }
+
+fn check_preset(groups: &Value) -> Result<()> {
+    fn string(value: &Value) -> Result<&str> {
+        let Text(bytes) = value else {
+            return Err("expected architecture symbol".into());
+        };
+        Ok(std::str::from_utf8(bytes)?)
+    }
+    fn strings(value: &Value) -> Result<Vec<&str>> {
+        let Array(values) = value else {
+            return Err("expected architecture values".into());
+        };
+        values.iter().map(|(_, v)| string(v)).collect()
+    }
+    let Array(rules) = groups else {
+        return Err("expected architecture rules".into());
+    };
+    for (_, group) in rules {
+        let name = group.get(&Int(0))?;
+        let op = string(&name)?;
+        let args = group.get(&Int(1))?;
+        let targets = strings(&args)?;
+        let negated = group.get(&Int(2))? == Bool(true);
+        let Array(rows) = group.get(&Int(3))? else {
+            return Err("missing preset rows".into());
+        };
+        for (symbol, fact) in &rows {
+            let class = string(symbol)?;
+            let found = match op {
+                "toBeTraits" | "toBeClasses" | "toBeEnums" => fact == &Bool(true),
+                "toHaveSuffix" => targets.iter().any(|suffix| class.ends_with(suffix)),
+                "toHavePublicMethodsBesides" => {
+                    strings(fact)?.iter().any(|name| !targets.contains(name))
+                }
+                "toHaveMethod" => strings(fact)?
+                    .iter()
+                    .any(|name| targets.iter().any(|m| name.eq_ignore_ascii_case(m))),
+                "toUse" => strings(fact)?.iter().any(|dep| {
+                    targets.iter().any(|target| {
+                        dep == target
+                            || dep
+                                .strip_prefix(target)
+                                .is_some_and(|tail| tail.starts_with('\\'))
+                    })
+                }),
+                "toImplement" | "toExtend" | "toHaveAttribute" => {
+                    strings(fact)?.iter().any(|name| targets.contains(name))
+                }
+                _ => return Err("unknown preset rule".into()),
+            };
+            assert_ne!(
+                found, negated,
+                "{class}: {op} {targets:?} (negated={negated})"
+            );
+        }
+    }
+    Ok(())
+}

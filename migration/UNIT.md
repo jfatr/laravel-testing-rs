@@ -791,3 +791,10 @@ at session cleanup. Tests reading unrelated files through the base path
 may require additional fixtures. Explicit UUID test directories under
 `storage_path('app/...-test-'.Str::uuid()->toString())` are also placed
 in private temporary storage. The file adapter checks every removal.
+
+For built-in architecture presets, supply the matching project version with
+`--sources=vendor/pestphp/pest/src/ArchPresets`. The compiler reads the PHP
+syntax without loading Pest. Unsupported rule chains remain in review.
+Run `migration/verify-architecture.sh path/to/vendor/autoload.php` to check
+both conforming and deliberately failing examples. Setup callbacks must execute
+a check in the test body, even when their assertions were defined in a hook.

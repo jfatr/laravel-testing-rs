@@ -1278,6 +1278,9 @@ final class UnitCompiler
             foreach (array_keys(array_slice($args,1,null,true)) as $i) $parts[] = '$args['.$i.']';
             return $this->invoke('\\'.$x->name.'('.implode(',',$parts).')',array_map($this->value(...),$args));
         }
+        if (called($x,['imagecreatefrompng']) && $this->hasTemporaryFile) {
+            return $this->invoke('TemporaryFiles::readPng($args[0])',[$this->value(argsOf($x,1)[0])]);
+        }
         if (called($x,['tempnam'])) {
             [$dir,$prefix] = argsOf($x,2);
             must(called($dir,['sys_get_temp_dir']) && !$dir->args,$x,'custom temporary directory');
@@ -2273,6 +2276,15 @@ final class UnitCompiler
             (string)$x->name==='markTestSkipped' && (($x->var instanceof E\Variable && $x->var->name==='this') ||
             (called($x->var,['test']) && !$x->var->args))) {
             $this->skipCase($x->args ? argsOf($x,1)[0] : null);
+            return;
+        }
+        if (called($x,['exec']) && count($x->args)===1 && called($x->args[0]->value ?? null,['sprintf'])) {
+            [$format,$page,$out,$in] = argsOf($x->args[0]->value,4);
+            must($this->hasTemporaryFile && $format instanceof S\String_ &&
+                $format->value==='gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=pnggray -r72 -dFirstPage=%1$d -dLastPage=%1$d -sOutputFile=%2$s %3$s 2>/dev/null' &&
+                called($out,['escapeshellarg']) && called($in,['escapeshellarg']),$x,'expected PDF page render');
+            $this->invoke('TemporaryFiles::renderPage(...$args)',[$this->value($page),
+                $this->value(argsOf($out,1)[0]),$this->value(argsOf($in,1)[0])]);
             return;
         }
         if ($this->preserveInactive && called($x,['exec']) && count($x->args)===3) {
@@ -3651,7 +3663,14 @@ final class UnitCompiler
                 $this->lines[] = 'assert!('.$count.'.check("toBeGreaterThan", &Int(0))?);';
                 $this->recordCheck();
             }
-            must($this->checks > $setupChecks,$x,'no assertions');
+            // The body can invoke a closure installed by a setup hook.
+            // Its checks are already compiled, but the runtime counter
+            // below must still increase after setup.
+            $setupCallback = $setupChecks && (new PhpParser\NodeFinder)->findFirst($body->stmts,
+                static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof E\PropertyFetch &&
+                    $node->name->var instanceof E\Variable && $node->name->var->name==='this' &&
+                    $node->name->name instanceof Identifier && str_starts_with((string)$node->name->name,'assert'));
+            must($this->checks > $setupChecks || $setupCallback,$x,'no assertions');
             $this->lines[] = 'if _checks.get() == _setup_checks { return Err("test body executed no checks".into()); }';
         }
         if ($cleanup) {
