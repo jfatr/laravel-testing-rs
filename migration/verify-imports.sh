@@ -153,6 +153,8 @@ test('multiple guards',function(){
     expect($total)->toBe(8);
 });
 test('uses context',function(){
+    \Pest\Laravel\seed();
+    expect(\Pest\Laravel\getJson('/b'))->toBe('seed:/b');
     seed();
     actingAs('alice');
     expect(fetchJson('/a'))->toBe('seed:alice/a');

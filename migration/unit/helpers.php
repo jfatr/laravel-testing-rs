@@ -58,13 +58,17 @@ trait UnitHelpers
             if ($keep) $stmt->uses = $keep;
             else unset($tree[$index]);
         }
-        if (!$functions) return array_values($tree);
         $visitor = new class($functions) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private array $functions) {}
             public function leaveNode(PhpParser\Node $node) {
-                if (!$node instanceof E\FuncCall || !$node->name instanceof Name ||
-                    !$node->name->isUnqualified()) return null;
-                $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                if (!$node instanceof E\FuncCall || !$node->name instanceof Name) return null;
+                if ($node->name instanceof Name\FullyQualified &&
+                    in_array((string)$node->name,['Pest\\Laravel\\seed','Pest\\Laravel\\actingAs',
+                        'Pest\\Laravel\\postJson','Pest\\Laravel\\getJson'],true)) {
+                    $method = $node->name->getLast();
+                } elseif ($node->name->isUnqualified()) {
+                    $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                } else return null;
                 if (!$method) return null;
                 must(!$node->isFirstClassCallable(),$node,'imported function callable');
                 return new E\MethodCall(new E\FuncCall(new Name('test')), $method, $node->args, $node->getAttributes());

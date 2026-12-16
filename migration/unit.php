@@ -1109,8 +1109,13 @@ final class UnitCompiler
             $arg = $this->value($path);
             if ($this->testingLinks && !$quiet) return $this->invoke('removeTestingLink($args[0])',[$arg]);
             if (!$this->hasTemporaryFile) {
-                must($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
-                    (string)$path->name==='tempFilePath',$x,'unlink outside temporary fixture');
+                // Exporters can return the private path directly or in a result array.
+                // Suppression never bypasses TemporaryFiles::check at runtime.
+                $returned = $quiet && ($path instanceof E\Variable ||
+                    ($path instanceof E\ArrayDimFetch && $path->var instanceof E\Variable &&
+                        $path->dim instanceof S\String_ && $path->dim->value==='path'));
+                must($returned || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
+                    (string)$path->name==='tempFilePath'),$x,'unlink outside temporary fixture');
                 $this->privateTemp = true;
             }
             return $this->invoke('TemporaryFiles::remove($args[0],'.($quiet?'true':'false').')',[$arg]);

@@ -82,6 +82,12 @@ test('service export',function() {
     expect(file_get_contents($result->tempFilePath))->toBe('output');
     @unlink($result->tempFilePath);
     expect(file_exists($result->tempFilePath))->toBeFalse();
+    $path = Export::make()->tempFilePath;
+    @unlink($path);
+    expect(file_exists($path))->toBeFalse();
+    $entry = ['path'=>Export::make()->tempFilePath];
+    @unlink($entry['path']);
+    expect(file_exists($entry['path']))->toBeFalse();
 });
 test('spread',function(){
     $needles = [2,3];
