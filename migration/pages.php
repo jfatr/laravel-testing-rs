@@ -22,7 +22,9 @@ function browserPageSources(): array
 function browserPageInputs(): array
 {
     $sources = browserPageSources();
-    return [$sources ? new BrowserPages($sources) : null,array_keys($sources)];
+    $hashes = array_keys($sources);
+    if ($adapter = browserRoleSource()) $hashes[] = hash_file('sha256',$adapter);
+    return [$sources ? new BrowserPages($sources) : null,$hashes];
 }
 
 final class BrowserPages

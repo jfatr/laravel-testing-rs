@@ -4,6 +4,7 @@ declare(strict_types=1);
 use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
 require_once __DIR__.'/groups.php';
 require_once __DIR__.'/pages.php';
+require_once __DIR__.'/browser-setup.php';
 require_once __DIR__.'/expectations.php';
 require __DIR__.'/../tenancy/vendor/autoload.php';
 $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
@@ -65,9 +66,19 @@ function scenario($node,$hook,?BrowserPages $pages=null){
     $name=lit($label);
     must($closure instanceof E\Closure && !$closure->params && !$closure->uses && !$closure->byRef && pestVoid($closure) && !$closure->attrGroups,$node,"nontrivial closure");
     $out=[];$page=null;$checks=0;$canCheck=false;
+    $fakes = ['mail'=>false,'http'=>false,'storage'=>[]];
+    $setup = true;
+    $frontend = null;
+    $roles = false;
     foreach($closure->stmts as $stmt){
         must($stmt instanceof T\Expression,$stmt,"unsupported statement");
         $x=$stmt->expr;
+        if ($setup && browserFake($x,$fakes)) continue;
+        if ($setup && ($fakes['mail'] || $fakes['http'] || $fakes['storage'])) {
+            $out[]='app.browser_fakes('.($fakes['mail']?'true':'false').', '.($fakes['http']?'true':'false').
+                ', &['.implode(', ',array_map('quoteRs',$fakes['storage'])).']);';
+        }
+        $setup = false;
         if ($hook && $x instanceof E\Assign && fingerprint($x)===$checker){
             $canCheck=true;continue;
         }
@@ -85,6 +96,15 @@ function scenario($node,$hook,?BrowserPages $pages=null){
             must($x->var instanceof E\Variable && is_string($x->var->name) && !in_array($x->var->name,['check','this'],true),$x,"unsupported assignment");
             $dest=$x->var->name;$x=$x->expr;
         }
+        if (browserContextCall($x) && str_starts_with((string)$x->name,'browsingAs')) {
+            must($frontend && ($dest===null || ($dest!==$page && !isset($objects[$dest]))),$x,'expected frontend role assignment');
+            if (!$roles) {
+                $out[]='mod browser_roles { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/browser_roles.rs")); }';
+                $roles = true;
+            }
+            $out[]=browserRole($x,$page);
+            continue;
+        }
         $chain=[];
         while($x instanceof E\MethodCall || $x instanceof E\PropertyFetch){
             must($x->name instanceof Identifier,$x,"dynamic method");
@@ -99,7 +119,10 @@ function scenario($node,$hook,?BrowserPages $pages=null){
         }elseif(called($x,['visit'])){
             $objects=[];
             [$url]=argsOf($x,1);
-            $out[]='let page = app.visit('.quoteRs(pathOf($url,$hook)).').await;';
+            $path = frontendVisit($url);
+            must($frontend===null || $frontend===($path!==null),$url,'mixed browser origins');
+            $frontend = $path!==null;
+            $out[]='let page = app.'.($frontend?'visit_frontend':'visit').'('.quoteRs($path ?? pathOf($url,$hook)).').await;';
             $page=$dest;
         }elseif(called($x,['expect'])){
             [$text]=argsOf($x,1);
@@ -168,6 +191,7 @@ function scenario($node,$hook,?BrowserPages $pages=null){
             $args=argsOf($call,$method==='fill'?2:1);
             if(str_starts_with($method,'assert'))$checks++;
             if($method==='assertUrlIs'){
+                must(!$frontend,$call,'frontend URL needs an explicit origin');
                 $out[]='assert_eq!(page.url(), format!("{}{}", app.url(), '.quoteRs(pathOf($args[0],$hook)).'));';continue;
             }
             $values=array_map('lit',$args);
@@ -189,7 +213,7 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
     try{
         $ast=$tree ?? $parser->parse($source);
         [$pages,$hashes] = $pageInputs ?? browserPageInputs();
-        if ($pages) $ast = $pages->resolve($ast);
+        $ast = ($pages ?? new BrowserPages([]))->resolve($ast);
         $declarations = pestDeclarations($ast);
         foreach($declarations as $i=>[$stmt,$parents]){
             if($stmt instanceof T\Declare_ && !$stmt->stmts && count($stmt->declares)===1 && (string)$stmt->declares[0]->key==='strict_types' && $stmt->declares[0]->value instanceof S\Int_)continue;

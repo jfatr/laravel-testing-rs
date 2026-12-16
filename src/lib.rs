@@ -1,5 +1,6 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
+mod frontend;
 mod effects;
 #[doc(hidden)]
 pub mod pool;
@@ -85,6 +86,7 @@ fn http_client() -> reqwest::Client {
 }
 
 pub struct TestApp {
+    fixture_dir: Option<PathBuf>,
     url: String,
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
@@ -190,6 +192,7 @@ pub fn run_case(
 }
 
 async fn exercise(
+    fixture_dir: Option<PathBuf>,
     url: &str,
     case_id: Option<String>,
     effects: Effects,
@@ -198,6 +201,7 @@ async fn exercise(
     let url = Browse::normalize_url(url);
     let browser = Arc::new(OnceCell::new());
     test(TestApp {
+        fixture_dir: fixture_dir.clone(),
         case_id,
         url,
         browser: browser.clone(),
@@ -205,6 +209,10 @@ async fn exercise(
         effects,
     })
     .await;
+    if let Some(dir) = fixture_dir {
+        assert!(!dir.join("browser.json").exists() || dir.join("browser.ready").exists(),
+            "PHP did not acknowledge the browser fake plan");
+    }
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
         context.close().await;
@@ -221,7 +229,7 @@ fn startup_port(line: &str) -> Option<u16> {
 #[doc(hidden)]
 pub async fn run_php(test: impl AsyncFn(TestApp)) {
     if let Ok(url) = std::env::var("PHP_BASE_URL") {
-        return exercise(&url, None, Effects::External, test).await;
+        return exercise(None, &url, None, Effects::External, test).await;
     }
     if let Some(lease) = pool::Lease::acquire()
         .await
@@ -229,6 +237,7 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
     {
         let recorder = Recorder::create(&lease.dir.path().join("effects.jsonl"));
         exercise(
+            None,
             &lease.url,
             Some(lease.id.clone()),
             Effects::Php(Box::new(Mutex::new(recorder))),
@@ -271,6 +280,7 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
         }
     });
     exercise(
+        Some(dir.path().to_owned()),
         &url,
         None,
         Effects::Php(Box::new(Mutex::new(recorder))),
@@ -282,13 +292,13 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
 #[doc(hidden)]
 pub async fn run_rust(factory: fn() -> Application, test: impl AsyncFn(TestApp)) {
     if let Ok(url) = std::env::var("RUST_BASE_URL") {
-        return exercise(&url, None, Effects::External, test).await;
+        return exercise(None, &url, None, Effects::External, test).await;
     }
     let app = factory();
     app.scope(async || {
         let effects = Effects::Native(mail::fake(), queue::fake());
         let server = TestServer::start(&app).await;
-        exercise(&server.url(), None, effects, test).await;
+        exercise(None, &server.url(), None, effects, test).await;
         server.shutdown().await
     })
     .await;

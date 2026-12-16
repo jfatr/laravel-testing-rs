@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Sourced by verify-browser.sh, sharing the Chromium driver and temporary crate.
+mkdir -p "$dest/tests/support"
+cat > "$dest/RoleTest.php" <<'PHP'
+<?php
+use Illuminate\Support\Facades\{Http, Mail as Outbox, Storage};
+test('frontend role', function(): void {
+    Outbox::fake();
+    Storage::fake('assets');
+    Http::fake();
+    $tab = visit($this->frontendSignInEntrypoint());
+    $owner = $this->browsingAsCompanyUser($tab, 'owner@example.test', ['reports']);
+    expect($tab->text('#status'))->toBe('owner reports');
+});
+test('frontend relative', function(): void {
+    $tab = visit($this->frontendUrl('details.html?row=3'));
+    $tab->assertVisible('#selection');
+});
+PHP
+translator="$PWD/migration/migrate.php"
+(
+    cd "$dest"
+    status=0
+    php "$translator" RoleTest.php absent.rs || status=$?
+    test "$status" = 2 && grep -q 'missing tests/support/browser_roles.rs' absent.rs.json || exit 1
+    cat > tests/support/browser_roles.rs <<'RUST'
+pub async fn sign_in(_: &crate::TestApp, page: &crate::laravel_browser::Page, role: &str,
+    email: Option<&str>, modules: &[&str]) -> Result<(), String> {
+    assert_eq!(role, "browsingAsCompanyUser");
+    assert_eq!(email, Some("owner@example.test"));
+    assert_eq!(modules, &["reports"]);
+    page.click("#choose-owner").await;
+    assert_eq!(page.text("#status").await, "owner reports");
+    Ok(())
+}
+RUST
+    php "$translator" RoleTest.php roles.rs
+    for change in 's/assets/..\/other/' 's/Http::fake();/Http::fake([]);/' 's/($tab, /($other, /' 's/CompanyUser/Unknown/' 's/Outbox::fake();/Other::fake();/' 's/expect($tab/Http::fake(); expect($tab/' 's/expect($tab/expect($owner/'; do
+        sed "$change" RoleTest.php > Bad.php
+        rm -f bad.rs bad.rs.json
+        status=0
+        php "$translator" Bad.php bad.rs || status=$?
+        test "$status" = 2 && ! grep -q 'fn pest_1_' bad.rs || exit 1
+    done
+)
+cat > "$dest/router.php" <<'PHP'
+<?php
+use Illuminate\Support\Facades\{Facade,Mail,Http,Storage};
+$path = parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if (!in_array($path,['/api/auth/csrf','/selected'],true)) return false;
+require getenv('BRIDGE_ROOT').'/php/vendor/autoload.php';
+$app = new Illuminate\Foundation\Application(__DIR__);
+$app->instance('env','testing');
+$app->instance('config',new Illuminate\Config\Repository(['mail'=>['default'=>'array'],'queue'=>['default'=>'sync']]));
+$app->register(Illuminate\Mail\MailServiceProvider::class);
+$app->register(Illuminate\Queue\QueueServiceProvider::class);
+Facade::setFacadeApplication($app);
+TestingBridge\Bridge::install($app);
+class Welcome extends Illuminate\Mail\Mailable {}
+if ($path==='/api/auth/csrf') {
+    if (!Http::get('https://fixture.invalid/status')->ok()) throw new RuntimeException('HTTP fake');
+    Storage::disk('assets')->put('report','reports');
+    echo '<form method="post" action="/selected"><button id="choose-owner" name="role" value="owner">Owner</button></form>';
+} elseif (($_POST['role']??'')==='owner') {
+    Mail::to('owner@example.test')->send(new Welcome());
+    echo '<div id="status">owner '.Storage::disk('assets')->get('report').'</div>';
+}
+PHP

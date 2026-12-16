@@ -136,6 +136,7 @@ for change in 's/->first()->isEnabled()/->last()->isEnabled()/' 's/if ($ok)/if (
     LARAVEL_TEST_PAGES="$dest/Other.php" php migration/migrate.php "$dest/FlowTest.php" "$dest/rejected.rs" || status=$?
     test "$status" = 2 && test ! -f "$dest/rejected.rs" || exit 1
 done
+source migration/verify-frontend.sh
 mkdir "$dest/site"
 cat > "$dest/site/details.html" <<'HTML'
 <div id="selection"></div>
@@ -148,7 +149,7 @@ import sys, tomllib
 dest = Path(sys.argv[1])
 packages = tomllib.loads(Path('Cargo.lock').read_text())['package']
 manifest = '[package]\nname="browser-contract"\nversion="0.0.0"\nedition="2024"\n[profile.dev]\ndebug=0\n[dependencies]\n'
-for name, features in [('playwright-rs',['ring','native-tls']),('tokio',['rt-multi-thread','macros','time'])]:
+for name, features in [('serde_json',['std']),('playwright-rs',['ring','native-tls']),('tokio',['rt-multi-thread','macros','time','sync'])]:
     version = next(p['version'] for p in packages if p['name']==name)
     manifest += f'{name} = {{ version = "={version}", default-features = false, features = {features} }}\n'
 (dest/'Cargo.toml').write_text(manifest)
@@ -156,6 +157,17 @@ PY
 cat > "$dest/src/main.rs" <<'RUST'
 mod laravel_browser {
     pub use playwright_rs;
+    pub struct Browse(String);
+    impl Browse {
+        pub fn normalize_url(s:&str) -> String { s.trim_end_matches('/').to_owned() }
+        pub async fn connect(s:&str) -> Self { Self(s.to_owned()) }
+        pub fn url(&self) -> &str { &self.0 }
+        pub async fn visit(&self, path:&str) -> Page {
+            let page = crate::TAB.get().unwrap().clone();
+            page.goto(&format!("{}{path}",self.0),None).await.unwrap();
+            Page(page)
+        }
+    }
     pub struct Page(pub playwright_rs::protocol::Page);
     impl Page {
         pub fn playwright(&self) -> &playwright_rs::protocol::Page { &self.0 }
@@ -169,12 +181,20 @@ mod laravel_browser {
     }
     pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
 }
-struct TestApp(playwright_rs::protocol::Page);
+static TAB: std::sync::OnceLock<playwright_rs::protocol::Page> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct TestApp {
+    browser: tokio::sync::OnceCell<laravel_browser::Browse>,
+    case_id: Option<String>,
+    http: std::sync::OnceLock<()>,
+    fixture_dir: Option<std::path::PathBuf>,
+}
 impl TestApp {
     async fn visit(&self, path:&str) -> laravel_browser::Page {
         assert_eq!(path, "/panel");
-        self.0.goto(&std::env::var("PEST_FRONTEND_URL").unwrap(), None).await.unwrap();
-        self.0.set_content(r#"
+        let tab = TAB.get().unwrap();
+        tab.goto(&std::env::var("PEST_FRONTEND_URL").unwrap(), None).await.unwrap();
+        tab.set_content(r#"
           <button id="locked" disabled>Closed</button>
           <div data-row="1"><button>One</button></div>
           <div data-row="2"><button disabled id="choice" hidden>Two</button></div>
@@ -201,7 +221,7 @@ impl TestApp {
                 }, 180);
             };
           </script>"#, None).await.unwrap();
-        laravel_browser::Page(self.0.clone())
+        laravel_browser::Page(tab.clone())
     }
 }
 #[tokio::main]
@@ -210,21 +230,35 @@ async fn main() {
     let browser = driver.chromium().launch().await.unwrap();
     let context = browser.new_context().await.unwrap();
     let page = context.new_page().await.unwrap();
-    pest_1_real_controls(TestApp(page)).await;
+    assert!(TAB.set(page).is_ok());
+    pest_1_real_controls(TestApp::default()).await;
+    pest_1_frontend_role(TestApp { fixture_dir: Some(env!("CARGO_MANIFEST_DIR").into()), ..TestApp::default() }).await;
+    pest_2_frontend_relative(TestApp::default()).await;
     context.close().await.unwrap();
     browser.close().await.unwrap();
     println!("Verified generated Rust page actions in Chromium");
 }
 RUST
-cat src/browser.rs >> "$dest/src/main.rs"
-sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" >> "$dest/src/main.rs"
+cat src/browser.rs src/frontend.rs >> "$dest/src/main.rs"
+sed '/^include!/d; /^#\[laravel_test\]/d' "$dest/page.rs" "$dest/roles.rs" >> "$dest/src/main.rs"
 python3 - "$dest" <<'PY'
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-import functools, os, subprocess, sys, threading
-dest = sys.argv[1]
-handler = functools.partial(SimpleHTTPRequestHandler, directory=dest+'/site')
-with ThreadingHTTPServer(('127.0.0.1',0),handler) as server:
-    threading.Thread(target=server.serve_forever,daemon=True).start()
-    os.environ['PEST_FRONTEND_URL'] = f'http://127.0.0.1:{server.server_port}/'
-    subprocess.run(['cargo','run','--manifest-path',dest+'/Cargo.toml'],check=True)
+from pathlib import Path
+import json, os, re, subprocess, sys
+dest = Path(sys.argv[1])
+os.environ['BRIDGE_ROOT'] = str(Path.cwd())
+os.environ['LARAVEL_TEST_EFFECTS'] = str(dest/'effects.jsonl')
+subprocess.run(['cargo','build','--manifest-path',str(dest/'Cargo.toml')],check=True)
+with subprocess.Popen(['php','-S','127.0.0.1:0','-t',str(dest/'site'),str(dest/'router.php')],
+        stderr=subprocess.PIPE,text=True) as server:
+    try:
+        banner = server.stderr.readline()
+        os.environ['PEST_FRONTEND_URL'] = re.search(r'http://127[.]0[.]0[.]1:[0-9]+',banner)[0] + '/'
+        subprocess.run([str(dest/'target/debug/browser-contract')],check=True,timeout=90)
+        rows = [json.loads(row) for row in (dest/'effects.jsonl').read_text().splitlines()]
+        assert (dest/'browser.ready').is_file() and len(rows)==2
+        assert rows[-1]['sent']=={'Welcome':1} and all(row['status']==200 for row in rows)
+        print('Verified frontend role adapter and Laravel Mail, Storage, HTTP fakes')
+    finally:
+        server.terminate()
+        print(server.communicate(timeout=10)[1])
 PY

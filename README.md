@@ -165,6 +165,41 @@ when executing Rust. The adapter reuses the Playwright page and requires
 an explicit origin. Start Next.js separately and supply the correct port
 for each worker. The adapter does not infer a port or start the server.
 
+### Initial frontend visits, roles and browser fakes
+
+Run migration from the testing crate root. In isolated mode, a first
+`visit($this->frontendUrl('reports'))` opens `/reports` at
+`PEST_FRONTEND_URL`. A direct `BrowserEnv::frontendUrl()` concatenated with
+a literal path works too. `frontendSignInEntrypoint()` targets
+`/api/auth/csrf`. Supply a running frontend for each worker and configure
+its backend routing. Missing or unreachable origins fail the run instead of
+a PHP skip. Case-proxied Octane visits and mixed initial origins are rejected.
+
+Role calls on the current frontend page require a project-owned
+`tests/support/browser_roles.rs`. Its source hash participates in suite
+reuse. It must define the following function, returning success only after
+provisioning the requested role and checking the signed-in UI.
+
+```rust,ignore
+pub async fn sign_in(app: &crate::TestApp, page: &laravel_browser::Page,
+    helper: &str, email: Option<&str>, modules: &[&str]) -> Result<(), String>
+```
+
+The adapter receives the original helper name, including company, advisor,
+taxi and admin variants. Admin takes email before page in PHP. Other
+supported helpers take page first. Only positional literal emails and
+lists of literal modules are supported. Calls requiring a returned PHP
+model, employee relationships or a missing adapter stay in review.
+See `migration/verify-frontend.sh` for a synthetic role implementation.
+
+Use the isolated PHP CLI server with `TestingBridge\Bridge::install` for
+a leading block of imported Laravel `Mail::fake()`, `Storage::fake('disk')`
+and `Http::fake()` calls. They share a per-test plan. RecordedMail captures
+mail, the disk persists between requests until the test directory is removed,
+and HTTP fakes apply to the Laravel client on each request. Browser and
+Next.js network calls are outside that client. Later fake resets, custom
+response maps and unsupported backends are rejected.
+
 Other loop bodies, constructor effects and unresolved arguments keep the
 scenario in review. Page classes are parsed without executing them. Source
 hashes invalidate stale comparisons.
