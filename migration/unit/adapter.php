@@ -1612,6 +1612,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         Registry::$input = Registry::$output = null;
         FixtureCertificates::clear();
         FixtureJobs::$originals=[];
+        if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
         FixtureStreams::clear();
         TemporaryFiles::clear();
         FixtureBuffer::finish();

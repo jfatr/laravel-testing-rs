@@ -341,7 +341,7 @@ trait UnitControl
             if ($loop instanceof T\TryCatch && !$loop->finally && count($loop->catches)===1) {
                 $catch = $loop->catches[0];
                 $exit = $loop->stmts[array_key_last($loop->stmts)] ?? null;
-                $last=$catch->stmts[array_key_last($catch->stmts)] ?? null;
+                $last=$catch->stmts ? end($catch->stmts) : null;
                 $retry=$last instanceof T\Continue_ && !$last->num;
                 if (($exit instanceof T\Break_ && !$exit->num && !$retry) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\Expression &&
@@ -371,7 +371,7 @@ trait UnitControl
                     $expanded[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('false'))));
                     $prefix[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));
                     $rest = array_slice($loop->stmts,$j+1);
-                    $exit = $rest[array_key_last($rest)] ?? null;
+                    $exit = $rest ? end($rest) : null;
                     if ($exit instanceof T\Continue_ && !$exit->num) {
                         array_pop($rest);
                         $rest[] = new T\Expression(new E\Assign($flag,new E\ConstFetch(new PhpParser\Node\Name('true'))));

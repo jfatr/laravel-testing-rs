@@ -13,11 +13,50 @@ require PHP. Generated files may contain private application data.
 Helper files after the output path are optional. Supply the same files to
 both commands. The compiler indexes global functions and literal constants without
 executing the files. It recognizes simple function_exists guards. It does
-not install Pest.php hooks, configure tenants or resolve runtime datasets.
+not install Pest.php hooks, configure tenants or provision runtime datasets.
 It records the source and helper hashes in the manifest. Pass the helper
 files referenced by the suite explicitly, as separate arguments after
 Pest.php. The compiler does not follow arbitrary includes. Keep that list
 fixed when comparing compiler versions.
+
+### Browser cases with a Laravel test context
+
+Use `--browser-page` only for browser tests. Pass shared scenario directories
+with `--sources` to both audit and generation. A static factory returning a
+bound scenario closure is compiled from its syntax, including its assertions.
+The generated Rust controls the test. The PHP adapter invokes application
+helpers on the context returned by the bootstrap. It forwards page commands
+to a separate Node process running Playwright. It aliases the three supported
+page types before loading the bootstrap, so existing type hints work without
+loading the Pest browser plugin.
+
+    php migration/unit-audit.php tests/Browser audit.json --browser-page --preserve-inactive --sources=tests/Browser/Shared
+    php migration/unit-batch.php out --browser-page --preserve-inactive --sources=tests/Browser/Shared tests/Browser/DemoTest.php
+    rustc --edition 2021 -Dwarnings out/tests.rs -o out/run
+    NODE_PATH="$PWD/baseline/node_modules" UNIT_BROWSER_URL=http://127.0.0.1:3101 UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
+
+Install Playwright from the baseline lockfile and its Chromium build before
+running. The bootstrap must return a prepared test object for the correct
+tenant, including any traits the file requires. Run against an isolated test
+application and frontend. The compiler does not provision them or run Pest
+hooks. A relative visit uses `UNIT_BROWSER_URL`. Each visit starts a fresh
+Chromium session, which is closed at case teardown. The adapter implements
+navigation, scripts, form input, keyboard actions, uploads, page checks and
+locator screenshots. Unknown commands fail. A translated test may still
+fail at runtime because of its fixtures, selectors or application state.
+
+Run `bash migration/verify-browser-page.sh` for a loopback-only browser
+regression that checks a successful case, a source skip and a failing
+condition. It uses a synthetic context and does not boot Laravel.
+
+### Conditional fixture registration
+
+A provider that chooses between a skip diagnostic and a loop of tests is
+compiled as two guarded Rust entries. The loop evaluates its rows at runtime.
+The manifest counts the declaration once, regardless of the runtime row count.
+The generated batch runner recognizes dynamic skip results. The standard
+`rustc --test` harness treats them as errors. Use the batch runner for these
+cases. Literal skip and todo markers remain ignored with `--preserve-inactive`.
 
 ### Additional source directories
 

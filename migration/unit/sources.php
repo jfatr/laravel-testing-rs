@@ -111,6 +111,8 @@ trait UnitSources
                     if (!$node instanceof T\ClassLike || !$node->name) continue;
                     $name = $stmt->name.'\\'.$node->name;
                     $hash = hash('sha256',$source);
+                    if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\Browser\\'))
+                        $this->browserSources[$name]=[$hash,$node,$imports,$strict];
                     if ($node instanceof T\Class_ && str_starts_with($name,'Tests\\Support\\')) {
                         foreach ($node->getProperties() as $property) if ($property->isPublic() && $property->isStatic())
                             foreach ($property->props as $prop) $this->publicFixtureProperties[$name][(string)$prop->name]=$hash;

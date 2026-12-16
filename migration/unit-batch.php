@@ -6,7 +6,7 @@ require_once __DIR__.'/unit.php';
 $helpers = $paths = [];
 foreach (array_slice($argv,2) as $arg) {
     if (str_starts_with($arg,'--helper=')) $helpers[] = substr($arg,9);
-    elseif ($arg==='--preserve-inactive' || str_starts_with($arg,'--sources=')) $helpers[] = $arg;
+    elseif ($arg==='--browser-page' || $arg==='--preserve-inactive' || str_starts_with($arg,'--sources=')) $helpers[] = $arg;
     else $paths[] = $arg;
 }
 if (!$paths || file_exists($argv[1])) {

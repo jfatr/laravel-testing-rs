@@ -143,6 +143,7 @@ trait UnitHelpers
     {
         global $parser;
         foreach ($paths as $path) {
+            if ($path==='--browser-page') { $this->browserPage=true; continue; }
             if ($path==='--preserve-inactive') { $this->preserveInactive = true; continue; }
             if (str_starts_with($path,'--sources=')) {
                 $this->indexSources(substr($path,10));

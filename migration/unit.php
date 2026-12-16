@@ -45,7 +45,7 @@ final class UnitCompiler
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
-    private const ARRAY_CALLBACKS = ['count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
+    private const ARRAY_CALLBACKS = ['mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
@@ -88,6 +88,8 @@ final class UnitCompiler
     private bool $hasTemporaryFile = false;
     private bool $privateTemp = false;
     private bool $testingLinks = false;
+    private array $browserSources=[];
+    private bool $browserPage = false;
     private bool $fakeDisk = false;
     private array $required = [];
     private array $variables = [];
@@ -622,6 +624,17 @@ final class UnitCompiler
 
     private function value($x): string
     {
+        if ($this->browserPage && called($x,['visit'])) {
+            [$url]=argsOf($x,1);
+            return $this->invoke('BrowserPage::visit($args[0])',[$this->value($url)]);
+        }
+        if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
+            in_array((string)$x->name,['assertVisible','assertMissing','assertPathIs','assertNoJavaScriptErrors',
+                'assertSee','assertDontSee','assertPresent','assertValue','assertUrlIs'],true)) {
+            $page=$this->call('BrowserPage::checked($args[0])->'.$x->name,$x,[$this->value($x->var)]);
+            $this->recordCheck();
+            return $page;
+        }
         if (called($x,['config']) && count($x->args)===1 && ($settings=$x->args[0]->value ?? null) instanceof E\Array_ &&
             count($settings->items)===1 && ($disk=$settings->items[0]) && $disk->key instanceof S\String_ &&
             preg_match('/^filesystems\.disks\.[a-z0-9_]+$/D',$disk->key->value) && $disk->value instanceof E\Array_) {
@@ -1494,6 +1507,14 @@ final class UnitCompiler
             if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))
                 return $this->call('applicationGuard($args[0],"fail")',$x,[$this->value($x->var)]);
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
+            if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
+                $x->var->name==='this' && !$x->isFirstClassCallable()) {
+                $this->context=true;
+                $result=$this->call('BrowserPage::helper('.var_export($member,true).')',$x);
+                if (in_array($member,['waitForTestId','waitForCondition','waitForBrowserCondition','waitForText',
+                    'waitForBrowserText','waitForAnyText','waitForPath','waitForRowCount'],true)) $this->recordCheck();
+                return $result;
+            }
             $object = $this->value($x->var);
             if ($x instanceof E\MethodCall && $member==='certificateBuildAs' && count($x->args)===4 &&
                 ($x->args[3]->value ?? null) instanceof S\String_ && $x->args[3]->value->value==='PKCS12') {
@@ -3099,6 +3120,51 @@ final class UnitCompiler
             return;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && $this->traitAssertion($x)) return;
+        if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier) {
+            if (in_array((string)$x->name,['assertVisible','assertMissing','assertPathIs','assertNoJavaScriptErrors',
+                'assertSee','assertDontSee','assertPresent','assertValue','assertUrlIs'],true)) {
+                $this->value($x);
+                return;
+            }
+            if ($x->var instanceof E\Variable && $x->var->name==='this' &&
+                in_array((string)$x->name,['expectTestIdTextDigits','expectTestIdValueDigits'],true)) {
+                $this->context=true;
+                $this->call('BrowserPage::helper('.var_export((string)$x->name,true).')',$x);
+                $this->recordCheck();
+                return;
+            }
+            if ((string)$x->name==='call' && ($factory=$x->var) instanceof E\StaticCall &&
+                $factory->name instanceof Identifier && $factory->class instanceof Name && !$factory->args &&
+                isset($this->browserSources[$class=ltrim($this->name($factory->class,true),'\\')])) {
+                [$receiver]=argsOf($x,1);
+                [$hash,$definition,$imports,$strict]=$this->browserSources[$class];
+                $method=$definition->getMethod((string)$factory->name);
+                must($receiver instanceof E\Variable && $receiver->name==='this' && $method && $method->isStatic() &&
+                    $method->isPublic() && !$method->params && count($method->stmts ?? [])===1 &&
+                    $method->stmts[0] instanceof T\Return_ && ($fn=$method->stmts[0]->expr) instanceof E\Closure &&
+                    !$fn->params && !$fn->uses && !$fn->static && !$fn->byRef && pestVoid($fn) &&
+                    ($start=$fn->stmts[0]->expr ?? null) instanceof E\Assign && $start->var instanceof E\Variable &&
+                    $start->expr instanceof E\Variable && $start->expr->name==='this',$x,'bound browser scenario');
+                $this->sourceHashes[$class]=$hash;
+                $visitor=new class($start->var->name) extends PhpParser\NodeVisitorAbstract {
+                    public function __construct(private string $alias) {}
+                    public function enterNode(PhpParser\Node $n) {
+                        if ($n instanceof E\Variable && $n->name===$this->alias) return new E\Variable('this');
+                        return null;
+                    }
+                };
+                $body=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse(array_slice($fn->stmts,1));
+                $saved=[$this->variables,$this->references,$this->imports,$this->strict];
+                $this->variables=[];
+                $this->imports=$imports;
+                $this->strict=$strict;
+                try {
+                    $this->prepareReferences($body);
+                    foreach ($this->testStatements($body) as $line) $this->statement($line);
+                } finally { [$this->variables,$this->references,$this->imports,$this->strict]=$saved; }
+                return;
+            }
+        }
         if ($this->fakeCounterCheck($x) || $this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
@@ -4865,6 +4931,12 @@ function writeUnitSuite(string $dest,array $report,string $code,string $bindings
     if ($code !== '') {
         saveNew("$dest/tests.rs",file_get_contents(__DIR__.'/unit/runtime.rs')."\n".$code."\n");
         if ($report['service']) {
+            if (str_contains($bindings.$strict,'BrowserPage::')) {
+                $bindings=str_replace("require __DIR__.'/strict.php';",
+                    "require_once __DIR__.'/page.php';\nrequire __DIR__.'/strict.php';",$bindings);
+                foreach (['page.php','page.cjs'] as $asset)
+                    saveNew("$dest/$asset",file_get_contents(__DIR__.'/unit/'.$asset));
+            }
             saveNew("$dest/adapter.php",file_get_contents(__DIR__.'/unit/adapter.php'));
             saveNew("$dest/bindings.php",$bindings);
             saveNew("$dest/strict.php",$strict);
