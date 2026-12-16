@@ -13,6 +13,8 @@ trait UnitHelpers
     private array $expanding = [];
     private array $fixtureHashes = [];
     private array $fakeCounters = [];
+    private array $traitSources = [];
+    private array $activeTraitMethods = [];
 
     private function unwrapGuardedHelper(T $stmt): T
     {
@@ -101,8 +103,12 @@ trait UnitHelpers
             $strict = false;
             foreach ($tree as $stmt) {
                 if ($stmt instanceof T\Namespace_) {
+                    if ($stmt->name && (string)$stmt->name==='Tests\\Support\\Traits') {
+                        $this->indexTraitSource($stmt,$strict,hash('sha256',$source));
+                        continue;
+                    }
                     if (!$stmt->name || !str_starts_with((string)$stmt->name,'Tests\\Support\\Fakes\\')) {
-                        throw new DomainException('Expected global helper file or test fake');
+                        throw new DomainException('Expected global helper file, test trait or test fake');
                     }
                     $this->indexFakeCounters($stmt,hash('sha256',$source));
                     continue;
@@ -136,6 +142,58 @@ trait UnitHelpers
                 $this->fixtures[$name] = [$stmt,$imports,$strict];
             }
         }
+    }
+
+    // Index explicitly supplied trait definitions without importing them into
+    // unrelated cases. Only uses(...) in the current file activates a method.
+    private function indexTraitSource(T\Namespace_ $scope, bool $strict, string $hash): void
+    {
+        $imports = [];
+        foreach ($scope->stmts as $stmt) {
+            if ($stmt instanceof T\Nop) continue;
+            if ($stmt instanceof T\Use_ || $stmt instanceof T\GroupUse) {
+                foreach ($stmt->uses as $use) {
+                    must(($use->type ?: $stmt->type)===T\Use_::TYPE_NORMAL,$use,'trait function import');
+                    $alias = strtolower((string)$use->getAlias());
+                    must(!isset($imports[$alias]),$use,'duplicate trait import');
+                    $imports[$alias] = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
+                }
+                continue;
+            }
+            must($stmt instanceof T\Trait_ && !$stmt->getTraitUses(),$stmt,'expected a standalone test trait');
+            $type = $scope->name.'\\'.$stmt->name;
+            must(!isset($this->traitSources[$type]),$stmt,'duplicate test trait');
+            $this->traitSources[$type] = [$stmt->getMethods(),$imports,$strict,$hash];
+        }
+    }
+
+    private function activateTraits(): void
+    {
+        $this->activeTraitMethods = [];
+        if (!$this->traitSources) return;
+        foreach ($this->required as $requirement) {
+            $type = ltrim($this->name($requirement,true),'\\');
+            if (!isset($this->traitSources[$type])) continue;
+            [$methods,$imports,$strict,$hash] = $this->traitSources[$type];
+            foreach ($methods as $method) {
+                if ($method->isStatic() || $method->isAbstract()) continue;
+                $name = (string)$method->name;
+                $key = $type.'::'.$name;
+                must(!isset($this->activeTraitMethods[$name]),$method,'ambiguous test trait method');
+                $this->helpers[$key] = [$method,$imports,$strict];
+                $this->activeTraitMethods[$name] = [$key,$type,$hash,$method->getStartLine()];
+            }
+        }
+    }
+
+    private function traitCall(E\MethodCall $call, string $name): string
+    {
+        [$key,$type,$hash,$line] = $this->activeTraitMethods[$name];
+        must(!$call->isFirstClassCallable(),$call,'trait method callable');
+        $this->context = true;
+        $this->invoke('requireTraitMethod('.var_export($type,true).','.var_export($name,true).
+            ','.var_export($hash,true).','.$line.')',[]);
+        return $this->helper(new E\FuncCall(new Name($name),$call->args,$call->getAttributes()),$key);
     }
 
     // Explicit helper inputs only. Read the fake's call log without running
@@ -391,7 +449,7 @@ trait UnitHelpers
             $this->references = $this->variables = [];
             if ($imports !== null) {
                 $this->imports = $imports;
-                $this->namespaced = false;
+                $this->namespaced = $fn instanceof T\ClassMethod;
                 $this->constants = $this->fixtureConstants;
             }
             foreach ($fn->params as $i=>$param) {

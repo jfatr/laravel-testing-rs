@@ -116,3 +116,56 @@ PHP
 compile_fixture reject
 if "$dest/reject/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q 'Expected a certificate fixture from this case' "$dest/errors"
+
+cat > "$dest/helpers/checks.php" <<'PHP'
+<?php
+declare(strict_types=1);
+namespace Tests\Support\Traits;
+use Closure as Transform;
+trait Measurements {
+    protected function assertReading(int $raw, Transform $convert, int $wanted): void {
+        $converted = $convert($raw);
+        expect($this->magnitude($converted))->toBe($wanted, 'reading mismatch');
+    }
+    private function magnitude(int $n): int {
+        expect($n)->not->toBe(0);
+        return $n < 0 ? -$n : $n;
+    }
+}
+PHP
+cat > "$dest/check-context.php" <<'PHP'
+<?php
+require __DIR__.'/helpers/checks.php';
+function class_uses_recursive(object $object): array { return class_uses($object); }
+return new class {
+    use \Tests\Support\Traits\Measurements;
+};
+PHP
+export UNIT_BOOTSTRAP="$dest/check-context.php"
+cat > "$dest/specs/readings.php" <<'PHP'
+<?php
+use Tests\Support\Traits\Measurements;
+uses(Measurements::class);
+function readings(): array {
+    return ['up'=>[3,fn(int $n): int => $n + 1,4],'down'=>[1,fn(int $n): int => $n - 3,2]];
+}
+test('trait assertion',function(int $n, Closure $convert, int $wanted) {
+    $this->assertReading($n,$convert,wanted: $wanted);
+})->with(fn(): array => readings());
+PHP
+compile_readings() {
+    php migration/unit.php "$dest/specs/$1.php" "$dest/$1" "$dest/helpers/checks.php" || { cat "$dest/$1/report.json"; exit 1; }
+    rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
+}
+compile_readings readings
+UNIT_REPORT_CHECKS=1 "$dest/readings/run" --nocapture --test-threads=1 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
+test "$(grep -c ': 2 checks' "$dest/checks")" = 2
+sed -e 's/+ 1,4/+ 1,5/' -e 's/- 3,2/- 1,2/' "$dest/specs/readings.php" > "$dest/specs/incorrect.php"
+compile_readings incorrect
+if "$dest/incorrect/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 2 failed' "$dest/errors"
+grep -q 'reading mismatch' "$dest/errors"
+grep -q 'toBe at PHP line' "$dest/errors"
+sed 's/^};$/    public function assertReading(...$args): void {} };/g' "$dest/check-context.php" > "$dest/override.php"
+if UNIT_BOOTSTRAP="$dest/override.php" "$dest/readings/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q 'Test trait method changed' "$dest/errors"

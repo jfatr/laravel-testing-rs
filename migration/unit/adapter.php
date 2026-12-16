@@ -278,6 +278,17 @@ function context(): object
     return Registry::$context;
 }
 
+function requireTraitMethod(string $type, string $name, string $hash, int $line): void
+{
+    $method = new \ReflectionMethod(context(),$name);
+    $source = new \ReflectionMethod($type,$name);
+    $file = $source->getFileName();
+    if (!$file || $file!==$method->getFileName() || $source->getStartLine()!==$method->getStartLine() ||
+        $source->getStartLine()!==$line || hash_file('sha256',$file)!==$hash) {
+        throw new \Error('Test trait method changed: '.$name);
+    }
+}
+
 function requireContext(string $type): void
 {
     $instance = context();

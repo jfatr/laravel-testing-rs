@@ -487,6 +487,10 @@ final class UnitCompiler
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
             $member = (string)$x->name;
+            if ($x instanceof E\MethodCall && isset($this->activeTraitMethods[$member]) &&
+                $x->var instanceof E\Variable && $x->var->name==='this') {
+                return $this->traitCall($x,$member);
+            }
             if ($member==='each' && $x instanceof E\MethodCall && count($x->args)===1 &&
                 ($x->args[0]->value ?? null) instanceof E\ArrowFunction) {
                 $fn = $x->args[0]->value;
@@ -1179,6 +1183,12 @@ final class UnitCompiler
             str_starts_with((string)$x->name,'assert')) {
             if (str_starts_with($this->name($x->class),'\\App\\')) $this->value($x);
             else $this->fakeCheck($x);
+            return;
+        }
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
+            $x->var instanceof E\Variable && $x->var->name==='this' &&
+            isset($this->activeTraitMethods[(string)$x->name])) {
+            $this->traitCall($x,(string)$x->name);
             return;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
@@ -2053,6 +2063,7 @@ final class UnitCompiler
                 $this->datasets[$key] = $provider;
             }
             if ($this->namedDoubles) $this->registerDoubles();
+            $this->activateTraits();
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
                 $saved = $this->bindings;
                 try {
