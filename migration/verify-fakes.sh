@@ -159,7 +159,16 @@ namespace Tests\Support\Fakes\Delivery;
 use App\Channel;
 final class Recorder {
     private array $log = [];
-    public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; }
+    private int $serial = 10;
+    public function send(Channel $channel): void { $this->log[] = ['via'=>$channel->value]; ++$this->serial; }
+    public function assertNotGenerated(): void { $this->assertGenerated(0); }
+    public function assertGenerated(int $times = 1): void {
+        $seen = count($this->log);
+        expect($seen)->toBe($times,"generated $seen instead of $times");
+    }
+    public function assertCounterValue(int $value): void {
+        expect($this->serial)->toBe($value,"serial {$this->serial} instead of $value");
+    }
     public function assertSendCalled(int $times = 1): void {
         $seen = count($this->log);
         expect($seen)->toBe($times,"expected $times but saw $seen");
@@ -200,6 +209,33 @@ compile_counters() {
 }
 compile_counters counters
 "$dest/counters/run"
+cat > "$dest/serial.php" <<'PHP'
+<?php
+use Tests\Support\Fakes\Delivery\Recorder;
+use App\Channel;
+test('generation counts',function(){
+    $recorder = new Recorder();
+    $recorder->assertNotGenerated();
+    $recorder->send(Channel::Push);
+    $recorder->assertGenerated();
+    $recorder->send(Channel::Mail);
+    $recorder->assertGenerated(times: 2);
+});
+test('serial value',function(){
+    $recorder = new Recorder();
+    $recorder->assertCounterValue(10);
+    $recorder->send(Channel::Mail);
+    $recorder->assertCounterValue(11);
+});
+PHP
+compile_counters serial
+"$dest/serial/run"
+sed -e 's/assertGenerated();/assertNotGenerated();/' -e 's/assertCounterValue(11)/assertCounterValue(10)/' "$dest/serial.php" > "$dest/badserial.php"
+compile_counters badserial
+if "$dest/badserial/run" > "$dest/errors" 2>&1; then exit 1; fi
+for detail in '0 passed; 2 failed' 'generated 1 instead of 0' 'serial 11 instead of 10'; do
+    grep -q "$detail" "$dest/errors" || { cat "$dest/errors"; exit 1; }
+done
 sed -e 's/times: 2/times: 1/' -e 's/Channel::Push,0/Channel::Push,1/' "$dest/counters.php" > "$dest/wrong.php"
 echo 'test("wrong receiver",function(){ (new stdClass())->assertSendCalled(); });' >> "$dest/wrong.php"
 compile_counters wrong

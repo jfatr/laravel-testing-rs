@@ -270,9 +270,45 @@ trait UnitHelpers
             $class = $scope->name.'\\'.$stmt->name;
             foreach ($stmt->getMethods() as $method) {
                 $name = (string)$method->name;
-                if (!preg_match('/^assert[A-Z].*Called(?:For)?$/D',$name) || !$method->isPublic() ||
+                if (!$method->isPublic() ||
                     $method->isStatic() || $method->byRef || !$method->returnType instanceof Identifier ||
-                    (string)$method->returnType!=='void' ||
+                    (string)$method->returnType!=='void') continue;
+                if ($name==='assertCounterValue' && count($method->params)===1 &&
+                    count($method->stmts ?? [])===1 && $method->stmts[0] instanceof T\Expression) {
+                    $check = $method->stmts[0]->expr;
+                    $param = $method->params[0];
+                    if (!$param->type instanceof Identifier || (string)$param->type!=='int' ||
+                        $param->byRef || $param->variadic || $param->default ||
+                        !$check instanceof E\MethodCall || !$check->name instanceof Identifier ||
+                        (string)$check->name!=='toBe' || !called($check->var,['expect'])) continue;
+                    try {
+                        [$field] = argsOf($check->var,1);
+                        $args = argsOf($check,count($check->args)===2 ? 2 : 1);
+                    } catch (DomainException) { continue; }
+                    $expected = $param->var->name;
+                    if (!$args[0] instanceof E\Variable || $args[0]->name!==$expected ||
+                        !$field instanceof E\PropertyFetch || !$field->var instanceof E\Variable ||
+                        $field->var->name!=='this' || !$field->name instanceof Identifier) continue;
+                    $property = $stmt->getProperty((string)$field->name);
+                    if (!$property || $property->isStatic() || !$property->type instanceof Identifier ||
+                        (string)$property->type!=='int' || !empty($property->hooks)) continue;
+                    $message = $args[1] ?? new S\String_('');
+                    if (!$message instanceof S\String_ && !$message instanceof S\InterpolatedString) continue;
+                    foreach ($message->parts ?? [] as $part) {
+                        if ($part instanceof PhpParser\Node\InterpolatedStringPart ||
+                            ($part instanceof E\Variable && $part->name===$expected) ||
+                            ($part instanceof E\PropertyFetch && $part->var instanceof E\Variable &&
+                            $part->var->name==='this' && $part->name instanceof Identifier &&
+                            (string)$part->name===(string)$field->name)) continue;
+                        continue 2;
+                    }
+                    $closure = 'function (int $'.$expected.') { return ['.$pp->prettyPrintExpr($field).
+                        ', $'.$expected.', '.$pp->prettyPrintExpr($message).']; }';
+                    $this->fakeCounters[$name][$class] = [$hash,$closure];
+                    continue;
+                }
+                if (!preg_match('/^assert(?:[A-Z].*Called(?:For)?|Generated)$/D',$name) ||
+                    ($name==='assertGenerated' && count($method->params)!==1) ||
                     count($method->stmts ?? [])!==2 || !in_array(count($method->params),[1,2],true)) continue;
                 [$first,$last] = $method->stmts;
                 $set = $first->expr ?? null;
@@ -339,6 +375,22 @@ trait UnitHelpers
                     ' return [$'.$actual.', $'.$expected.', '.$pp->prettyPrintExpr($message).']; }';
                 $this->fakeCounters[$name][$class] = [$hash,$closure];
             }
+            // Resolve a zero-call wrapper only after validating its target in this class.
+            $wrapper = $stmt->getMethod('assertNotGenerated');
+            $target = $this->fakeCounters['assertGenerated'][$class] ?? null;
+            if (!$target || $target[0]!==$hash || !$wrapper || !$wrapper->isPublic() ||
+                $wrapper->isStatic() || $wrapper->byRef || $wrapper->params ||
+                !$wrapper->returnType instanceof Identifier || (string)$wrapper->returnType!=='void' ||
+                count($wrapper->stmts ?? [])!==1 || !$wrapper->stmts[0] instanceof T\Expression) continue;
+            $call = $wrapper->stmts[0]->expr;
+            if (!$call instanceof E\MethodCall || !$call->var instanceof E\Variable ||
+                $call->var->name!=='this' || !$call->name instanceof Identifier ||
+                (string)$call->name!=='assertGenerated') continue;
+            try { [$zero] = argsOf($call,1); } catch (DomainException) { continue; }
+            if (!$zero instanceof S\Int_ || $zero->value!==0) continue;
+            $this->fakeCounters['assertNotGenerated'][$class] = [
+                $hash,'function () { return ('.$target[1].')(0); }',
+            ];
         }
     }
 
@@ -347,6 +399,7 @@ trait UnitHelpers
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier ||
             !isset($this->fakeCounters[(string)$expr->name])) return false;
         $name = (string)$expr->name;
+        if ($name==='assertNotGenerated') argsOf($expr,0);
         must(!$expr->isFirstClassCallable(),$expr,'fake counter callable');
         $branches = [];
         foreach ($this->fakeCounters[$name] as $class=>[$hash,$closure]) {
