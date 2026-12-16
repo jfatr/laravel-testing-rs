@@ -1080,6 +1080,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
         foreach (Registry::$environment as $name=>$value) {
             putenv($value===false ? $name : "$name=$value");
         }
+        if (class_exists(ManualFactories::class,false)) ManualFactories::rollback();
         FixtureEnvironment::clear();
         Registry::$environment = [];
         Registry::$queryCounts = [];

@@ -125,10 +125,13 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
 
 if ($argc < 4 || !is_file($argv[1]) || !ctype_digit($argv[2]) || $argv[2]<1 || $argv[2]>64 ||
     PHP_SAPI !== 'cli' || !function_exists('pcntl_fork') || !function_exists('posix_mkfifo')) {
-    throw new RuntimeException('Usage: php migration/octane.php BOOTSTRAP WORKERS [--reuse] RUN [RUN ...] (CLI with pcntl and posix)');
+    throw new RuntimeException('Usage: php migration/octane.php BOOTSTRAP WORKERS [--manual] [--reuse] RUN [RUN ...] (CLI with pcntl and posix)');
 }
 putenv('APP_ENV=testing');
 $runs = array_slice($argv,3);
+$manual = $runs[0] === '--manual';
+if ($manual) array_shift($runs);
+if (!$runs) throw new InvalidArgumentException('Expected a Unit binary');
 $reuse = $runs[0] === '--reuse';
 if ($reuse) {
     array_shift($runs);
@@ -137,6 +140,10 @@ if ($reuse) {
 $files = [];
 foreach ($runs as $run) {
     if (!is_file($run) || !is_executable($run)) throw new RuntimeException("Invalid binary: $run");
+    if ($manual) {
+        $files[] = __DIR__.'/unit/manual.php';
+        continue;
+    }
     $dir = dirname(realpath($run));
     if ($reuse && (!is_file($dir.'/adapter.php') ||
         !str_contains(file_get_contents($dir.'/adapter.php'),'function runSession('))) {
@@ -181,6 +188,7 @@ try {
     }
     if ($failed) throw new RuntimeException('Octane boot failed');
     putenv('UNIT_BOOTSTRAP');
+    putenv($manual ? 'UNIT_OCTANE_MANUAL=1' : 'UNIT_OCTANE_MANUAL');
     putenv($reuse ? 'UNIT_OCTANE_CHANNELS=1' : 'UNIT_OCTANE_CHANNELS');
     putenv("UNIT_OCTANE_DIR=$dir");
     putenv("UNIT_OCTANE_WORKERS=$argv[2]");
