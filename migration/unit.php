@@ -2413,7 +2413,7 @@ final class UnitCompiler
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
         foreach ($hooks as $hook) {
-            $hook = $this->testStatements($this->hookAliases($hook));
+            $hook = $this->testStatements($this->hookAliases($hook),setup:true);
             $this->prepareReferences($hook);
             foreach ($hook as $stmt) $this->statement($stmt);
             $this->variables = [];

@@ -550,11 +550,11 @@ trait UnitControl
 
     // A successful guard can finish a test early. Keep the remaining
     // statements in the else arm so cleanup and the check counter still run.
-    private function testStatements(array $body): array
+    private function testStatements(array $body, bool $setup = false): array
     {
         $tail = [];
         foreach (array_reverse($body) as $stmt) {
-            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>0) {
+            if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)>($setup ? 0 : 1)) {
                 $prefix = $stmt->stmts;
                 $last = array_pop($prefix);
                 if ($last instanceof T\Return_ && !$last->expr) {
