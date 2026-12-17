@@ -1,0 +1,89 @@
+# Run a translated suite
+
+`cargo laravel-test suite` translates a project's Pest tests to Rust, builds them and runs them
+against the Laravel application with Octane. The binary carries the runner. The project keeps
+`laravel-testing.toml`, an optional hook file and the translated tests.
+
+While you work, run one file or folder. Add as many as you need:
+
+```bash
+cargo laravel-test suite test tests/Feature/Invoices
+cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
+```
+
+`test` translates the selected tests that changed, compiles them and runs them. The paths can
+leave out `tests/` and `.php`, or name the Rust file. It keeps binaries and durations in
+`.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+
+For the whole suite:
+
+```bash
+cargo laravel-test suite translate
+cargo laravel-test suite contexts
+cargo laravel-test suite pipeline --output out --timings timings.json
+```
+
+Every command reads `laravel-testing.toml` in the current folder, or the file in `--config`,
+and takes the same files and folders.
+
+| Phase | What it does |
+| --- | --- |
+| `test` | Translates what changed, compiles and runs. |
+| `translate` | Writes one Rust file for each test file, and `enums.rs` with the application's enums that they use. |
+| `contexts` | Writes the PHP class that each test file runs in. |
+| `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. |
+| `run` | Runs the compiled tests. |
+| `pipeline` | Compiles and runs at the same time. |
+
+`--timings` keeps each case's duration, so the next run
+starts the longest ones first. Use it: without it, one long case can extend the run.
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `root` | required | The Laravel application. |
+| `tests` | `.` | The folder of the Rust tests. |
+| `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
+| `databases` | `[database]` | The databases that each worker gets a copy of. |
+| `workers` | CPU cores | PHP processes that run cases at the same time. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
+| `shared` | `["tests/Feature/"]` | Folders whose cases reuse one PHP process for each batch. |
+| `isolated` | `process` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
+| `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
+| `reuse_postgres` | `false` | Keep PostgreSQL connections between cases. |
+| `unprepared` | `false` | Send queries without server-side prepared statements. |
+| `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
+
+`[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
+The tracing JIT makes suites with much PHP work faster. Do not use the `function` mode, which
+can hang PHP 8.5 on ARM:
+
+```toml
+[ini]
+"opcache.jit" = "tracing"
+"opcache.jit_buffer_size" = "128M"
+```
+
+Cases of one file can run at the same time. Limit the ones that share a fixed file or database:
+
+```toml
+[[limits]]
+file = "tests/Feature/ExportTest.php"
+group = "export-file"
+max = 1
+```
+
+Files with the same `group` share the limit. `tests` restricts it to the named tests.
+
+A file that changes constants or other state of the whole process needs a new one:
+
+```toml
+[[fresh]]
+file = "tests/Feature/ConstantsTest.php"
+```
+
+## Slots
+
+When a binary has no more cases to start, it gives its PHP processes back and the next binary
+starts on them. A case's duration does not include the time that it waits for a process.

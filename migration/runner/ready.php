@@ -4,8 +4,8 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 // While the builder still compiles, yield each batch once its binary is
-// verified. Every pool uses the same priority order; the atomic claim in
-// pool.php still runs each batch exactly once.
+// verified, and null when none is ready yet. Every pool uses the same priority
+// order; the atomic claim in pool.php still runs each batch exactly once.
 function readyBatches(array $order, array $runs, string $queue): \Generator
 {
     if (getenv('UNIT_BUILD_QUEUE')!==$queue) {
@@ -23,6 +23,6 @@ function readyBatches(array $order, array $runs, string $queue): \Generator
             unset($order[$key]);
             yield $index;
         }
-        if ($order) usleep(10000);
+        if ($order) yield null;
     }
 }

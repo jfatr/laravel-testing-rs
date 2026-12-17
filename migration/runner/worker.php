@@ -81,10 +81,6 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
 $spawn = static function (string $case, string $directory): bool {
     $report = json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR);
     if (in_array($case,$report['isolated'] ?? [],true)) return true;
-    $path = Suite::source($case,$directory);
-    foreach (Suite::config()['fresh'] as $fresh) {
-        if ($fresh['file']===$path && (!isset($fresh['os']) || $fresh['os']===PHP_OS_FAMILY)) return true;
-    }
-    return false;
+    return Suite::fresh($case,$directory);
 };
 return [$worker,$context,$spawn];

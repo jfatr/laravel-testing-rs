@@ -81,6 +81,8 @@ fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) ->
                     CASE.set(name);
                     ASSERTED.set(0);
                     RESPONSES.with_borrow_mut(std::collections::HashMap::clear);
+                    SOURCE_TOKENS.with_borrow_mut(std::collections::HashMap::clear);
+                    WAITED.set(std::time::Duration::ZERO);
                     let start = std::time::Instant::now();
                     let outcome = std::panic::catch_unwind(test);
                     if report {
@@ -91,7 +93,7 @@ fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) ->
                         };
                         // PHP workers also write profiles to stderr. Emit one complete line.
                         let line =
-                            format!("{status} {name} {:.6}\n", start.elapsed().as_secs_f64());
+                            format!("{status} {name} {:.6}\n", start.elapsed().saturating_sub(WAITED.get()).as_secs_f64());
                         eprint!("{line}");
                     }
                     match outcome {
@@ -106,6 +108,7 @@ fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) ->
                     }
                     failures.fetch_add(1, Ordering::Relaxed);
                 }
+                retire_worker();
             });
         }
     });

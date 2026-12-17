@@ -1221,9 +1221,16 @@ final class TemporaryFiles
         return $storage && getenv('UNIT_POOL')==='1' && sys_get_temp_dir()===realpath($storage).'/case';
     }
 
+    // The suite runner deletes its temporary directory when it ends.
+    private static function suite(): bool
+    {
+        $temporary = getenv('UNIT_SUITE_TEMP');
+        return $temporary && sys_get_temp_dir()===$temporary;
+    }
+
     public static function owns(string $path): bool
     {
-        return self::disposable() && str_starts_with($path,sys_get_temp_dir().'/') &&
+        return (self::disposable() || self::suite()) && str_starts_with($path,sys_get_temp_dir().'/') &&
             realpath(dirname($path))===dirname($path) && !in_array(basename($path),['.','..'],true) &&
             (!is_link($path) || str_starts_with((string)realpath($path),sys_get_temp_dir().'/'));
     }
@@ -1231,6 +1238,8 @@ final class TemporaryFiles
     public static function directory(): string
     {
         if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
+        // The application and the test must see the same directory. The suite's cases share it.
+        if (self::suite()) return self::$directory = sys_get_temp_dir();
         if (self::$directory === null) {
             // The application and the test must see the same sys_get_temp_dir().
             if (self::disposable()) {
@@ -1322,7 +1331,7 @@ final class TemporaryFiles
         self::$links = [];
         $dir = self::$directory;
         self::$directory = null;
-        if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
+        if (self::suite() || (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP)) return; // Rust owns this root.
         if ($dir === null || is_link($dir) || !is_dir($dir)) return;
         $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
         foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
@@ -1379,12 +1388,16 @@ final class TemporaryFiles
         // The application can create its own workspace. Allow it when the
         // runner gave this worker a disposable temporary directory.
         elseif (self::disposable() && str_starts_with($path,sys_get_temp_dir().'/')) $dir = sys_get_temp_dir();
+        if (self::suite() && str_starts_with($path,sys_get_temp_dir().'/')) $dir = sys_get_temp_dir();
+        // The suite's own storage directory, outside the application.
+        $storage = realpath((string)getenv('LARAVEL_STORAGE_PATH'));
+        if ($storage && str_starts_with($path,$storage.'/') && !str_starts_with($storage.'/',realpath((string)getenv('UNIT_LARAVEL_ROOT')).'/')) $dir = $storage;
         if (self::recent($path)) return;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
-            throw new \Error('Expected a case-local temporary file');
+            throw new \Error("Expected a case-local temporary file, not $path");
         }
     }
 
@@ -1926,6 +1939,9 @@ function encode(mixed $value, int $depth = 0): string
     if (is_object($value)) {
         $id = spl_object_id($value);
         Registry::$objects[$id] = $value;
+        if ($value::class===\PhpToken::class) {
+            return "k$id i$value->id ".encode($value->text)."i$value->line i$value->pos ".($value->isIgnorable() ? 't ' : 'f ');
+        }
         return $value instanceof \Illuminate\Testing\TestResponse ? testResponse($value,$id) : "o$id ";
     }
     if (is_array($value)) {
@@ -1955,13 +1971,6 @@ function testResponse(\Illuminate\Testing\TestResponse $response, int $id): stri
     return "h$id ".encode([$base->getStatusCode(),$headers,$body]);
 }
 
-// The configured guard. A request through another one makes that the default until the case ends.
-function defaultGuard(): string
-{
-    static $guard = null;
-    return $guard ??= (require \config_path('auth.php'))['defaults']['guard'];
-}
-
 // The steps that Rust names itself, for requests, models and the database. Their ids
 // start at 2^62, above those of the PHP snippets.
 function testingStep(int $step, array $args): mixed
@@ -1970,7 +1979,7 @@ function testingStep(int $step, array $args): mixed
     switch ($step) {
         case 0:
             [$method,$uri,$kind,$data,$headers,$user,$guard] = $args;
-            if ($user!==null) $test->actingAs($user,$guard ?? defaultGuard());
+            if ($user!==null) $test->actingAs($user,$guard);
             return $kind==='json' ? $test->json($method,$uri,$data,$headers)
                 : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
         case 1:
@@ -2087,10 +2096,7 @@ function dispatch(string $line): void
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
-        // Only application TypeErrors belong to the test. A bad transport
-        // argument in the generated binding must still fail the run.
-        if ($e instanceof \TypeError && in_array($e->getFile(),[__DIR__.'/strict.php',__DIR__.'/bindings.php'],true) &&
-            !str_contains(file($e->getFile())[$e->getLine()-1] ?? '','new \TypeError(')) throw $e; // A test may throw its own.
+        // A TypeError can come from the PHP of a test, which stays in the bindings and may expect it.
         if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
@@ -2619,7 +2625,7 @@ function architectureFacts(array $filters,array ...$extra): array
             }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
                 $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits,
-                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : []];
+                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target];
         }
     }
     return $rows;

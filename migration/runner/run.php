@@ -21,6 +21,8 @@ $workers = $config['workers'];
 $pools = $config['pools'];
 if ($workers<1 || $workers>64 || $pools<1 || $workers%$pools!==0) throw new \InvalidArgumentException('Invalid worker or pool count');
 $width = intdiv($workers,$pools);
+$ini = [];
+foreach (Suite::config()['ini'] as $name=>$value) array_push($ini,'-d',"$name=$value");
 $runs = [];
 foreach (array_slice($argv,2) as $path) {
     // With a pipelined build, pool.php checks each binary once it is published.
@@ -37,8 +39,11 @@ if (!$app->environment('testing') || config('database.connections.'.config('data
     throw new \RuntimeException('Refusing unexpected database configuration');
 }
 putenv("UNIT_SUITE_QUEUE=$queue");
+$note = static fn(string $what)=>fwrite(STDERR,sprintf("START %6.2f %s\n",microtime(true)-$_SERVER['REQUEST_TIME_FLOAT'],$what));
+$note('application booted');
 $files = json_decode(file_get_contents("$queue/files"),true,flags:JSON_THROW_ON_ERROR);
 Suite::hook('boot')?->__invoke($app,$files);
+$note('template ready');
 $_SERVER['LARAVEL_PARALLEL_TESTING'] = 1;
 // The worker checks Laravel's parallel token before it fakes a disk.
 putenv('UNIT_OCTANE_DISKS=token');
@@ -53,6 +58,7 @@ try {
         // Each pool needs only its own range of databases. Prepare the next
         // range while the previous pool already runs.
         foreach (range($i*$width+1,($i+1)*$width) as $token) $prepare($token);
+        $note("databases of pool $i");
         gc_collect_cycles();
         gc_mem_caches();
         // Keep each pool's output contiguous for the result reader.
@@ -60,7 +66,9 @@ try {
         if ($log===false) throw new \RuntimeException('Cannot buffer pool output');
         $process = proc_open([
             PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
-            '-d','opcache.max_accelerated_files=32531',__DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
+            '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
+            ...$ini,
+            __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
         ],$log ? [1=>$log,2=>$log] : [],$pipes);
         if (!$process) throw new \RuntimeException('Cannot start a worker pool');
         $children[] = [$process,$log];

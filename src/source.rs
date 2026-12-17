@@ -29,26 +29,51 @@ pub fn rust_path(dir: &Path, test: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{relative}.rs")))
 }
 
-pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
+/// Whether a test file is one of the paths, or inside one of them. No paths: every file.
+pub fn selected(paths: &[String], file: &str) -> bool {
+    paths.is_empty()
+        || paths.iter().any(|path| file == path || file.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// `excluded`: the tests of each file whose group phpunit.xml leaves out of the suite.
+/// `fresh`: the files whose cases each run in a new PHP process.
+pub fn generate(
+    dir: &Path,
+    target: &Path,
+    only: &[String],
+    excluded: &BTreeMap<String, Vec<String>>,
+    fresh: &[&str],
+) -> Result<Vec<PathBuf>> {
     // A folder's tests share binaries. Cases that need their own PHP process keep
     // a binary from sharing the pool's boot, so their files go apart.
     let mut groups: BTreeMap<(String, bool), Vec<TestFile>> = BTreeMap::new();
-    for (path, row) in read_manifest(dir)? {
-        if only.is_some_and(|only| path != only && !path.starts_with(&format!("{}/", only.trim_end_matches('/')))) {
+    for (path, mut row) in read_manifest(dir)? {
+        if !selected(only, &path) {
             continue;
         }
+        if let (Some(left_out), Some(cases)) = (excluded.get(&path), row["cases"].as_array_mut()) {
+            // A dataset adds its row to the name.
+            cases.retain(|case| {
+                let name = case[1].as_str().unwrap_or("");
+                !left_out.iter().any(|test| {
+                    name.strip_prefix(test.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with "))
+                })
+            });
+        }
         let cases = row["cases"].as_array().context("manifest cases")?;
-        let isolated = cases.iter().any(|case| case[2].as_str() == Some("isolated"));
+        let isolated = fresh.contains(&path.as_str()) || cases.iter().any(|case| case[2].as_str() == Some("isolated"));
         let folders: Vec<&str> = path.split('/').skip(1).collect();
         let group = folders[..folders.len().saturating_sub(1).min(2)].join("-");
         let source = if cases.is_empty() { None } else { Some(rust_path(dir, &path)?) };
         groups.entry((group, isolated)).or_default().push(TestFile { path, source, row });
     }
     let shared = read_shared(dir)?;
+    let enums = read_enums(&dir.join(ENUMS))?;
     let mut batches = Vec::new();
     for ((group, isolated), files) in groups {
         // A partial run keeps its binaries apart from those of the whole suite.
-        let group = if only.is_some() { format!("only-{group}") } else { group };
+        let group = if !only.is_empty() { format!("only-{group}") } else { group };
         let group = match (group.as_str(), isolated) {
             ("", false) => "root".to_string(),
             ("", true) => "root-isolated".to_string(),
@@ -64,7 +89,7 @@ pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<Pat
                 None => 0,
             };
             if !batch.is_empty() && size + bytes > BATCH_BYTES {
-                batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared)?);
+                batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared, &enums)?);
                 batch.clear();
                 size = 0;
                 number += 1;
@@ -72,9 +97,9 @@ pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<Pat
             size += bytes;
             batch.push(file);
         }
-        batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared)?);
+        batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared, &enums)?);
     }
-    ensure!(!batches.is_empty(), "No test matches {}", only.unwrap_or("the suite"));
+    ensure!(!batches.is_empty(), "No test matches {}", if only.is_empty() { "the suite".into() } else { only.join(", ") });
     Ok(batches)
 }
 
@@ -89,8 +114,8 @@ type Shared = [BTreeMap<String, String>; 2];
 const SHARED_FILES: [&str; 2] = ["helpers.php", "helpers-strict.php"];
 
 // Move the functions that several files repeat into helpers.php. A shared name ends in the
-// hash of its body, so equal names are equal functions. Returns the files it wrote.
-pub fn share(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+// hash of its body, so equal names are equal functions.
+pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
     const NOTE: &str = "\n// PHP functions of the test file that the steps above call.\n";
     let mut seen: [BTreeMap<String, usize>; 2] = Default::default();
     let mut sources = Vec::new();
@@ -145,28 +170,65 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
         }
         fs::write(file, if tail.is_empty() { head } else { format!("{head}{NOTE}{tail}") })?;
     }
-    let mut written = Vec::new();
     for mode in 0..2 {
-        if shared[mode].is_empty() {
-            continue;
-        }
-        let mut php = format!(
-            "<?php\ndeclare(strict_types={mode});\n// Generated by `cargo laravel-test suite translate`: PHP functions that several tests call.\nnamespace PestRustUnit;\n"
-        );
-        for item in shared[mode].values() {
-            write!(php, "\n{item}\n")?;
-        }
-        let path = dir.join(SHARED_FILES[mode]);
-        fs::write(&path, php)?;
-        written.push(path);
+        write_shared(dir, mode, shared[mode].values().copied())?;
     }
-    Ok(written)
+    Ok(())
 }
 
 fn shared_name(function: &str) -> Option<&str> {
     let name = identifier(function.strip_prefix("function ")?);
     let (_, hash) = name.rsplit_once('_')?;
     (hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+pub const ENUMS: &str = "enums.rs";
+
+// The enums of enums.rs by their Rust name.
+pub fn read_enums(path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut enums = BTreeMap::new();
+    if !path.is_file() {
+        return Ok(enums);
+    }
+    let text = fs::read_to_string(path)?;
+    let Some(start) = text.find("// enum ") else { return Ok(enums) };
+    for item in top_level(&text[start..], "// enum ") {
+        let name = item.split_once("pub enum ").map(|(_, rest)| identifier(rest)).with_context(|| format!("Invalid {}", path.display()))?;
+        enums.insert(name.to_string(), item);
+    }
+    Ok(enums)
+}
+
+/// Add a partial translation's enums and shared functions to the ones that the other tests use.
+pub fn merge(dir: &Path, stage: &Path) -> Result<()> {
+    let mut enums = read_enums(&dir.join(ENUMS))?;
+    enums.extend(read_enums(&stage.join(ENUMS))?);
+    if !enums.is_empty() {
+        let note = "// Generated by `cargo laravel-test suite translate`: the application's enums that the tests use.\n";
+        let items: Vec<&str> = enums.values().map(|item| item.trim_end()).collect();
+        fs::write(stage.join(ENUMS), format!("{note}\n{}\n", items.join("\n\n")))?;
+    }
+    let (mut shared, new) = (read_shared(dir)?, read_shared(stage)?);
+    for (mode, functions) in new.into_iter().enumerate() {
+        shared[mode].extend(functions);
+        write_shared(stage, mode, shared[mode].values())?;
+    }
+    Ok(())
+}
+
+fn write_shared<'a>(dir: &Path, mode: usize, functions: impl Iterator<Item = &'a String>) -> Result<()> {
+    let mut php = format!(
+        "<?php\ndeclare(strict_types={mode});\n// Generated by `cargo laravel-test suite translate`: PHP functions that several tests call.\nnamespace PestRustUnit;\n"
+    );
+    let mut empty = true;
+    for item in functions {
+        write!(php, "\n{}\n", item.trim_end())?;
+        empty = false;
+    }
+    if !empty {
+        fs::write(dir.join(SHARED_FILES[mode]), php)?;
+    }
+    Ok(())
 }
 
 pub fn shared_files(dir: &Path) -> [PathBuf; 2] {
@@ -205,16 +267,17 @@ fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]
     }
 }
 
-fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared) -> Result<PathBuf> {
+fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMap<String, String>) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
     let mut rust = String::from(
-        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_parens)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\n",
+        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\n",
     );
     let (mut active, mut ignored) = (String::new(), String::new());
     let (mut cases, mut inactive, mut isolated, mut listed) = (vec![], vec![], vec![], vec![]);
     // Functions and class loaders are named after their content, so equal ones are one.
     let mut functions: [BTreeSet<String>; 2] = Default::default();
     let mut loaders: [BTreeSet<String>; 2] = Default::default();
+    let mut used_enums = BTreeSet::new();
     let mut scopes = Vec::new();
     for (index, file) in files.iter().enumerate() {
         listed.push(json!({"path": file.path, "sha256": file.row["sha256"]}));
@@ -238,10 +301,13 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared) -> Result<PathB
             collect(&code, index as u64, &mut php, &mut functions, &mut loaders)
                 .with_context(|| format!("Cannot read the PHP of {}", source.display()))?;
             add_shared(&code, shared, &mut functions);
+            used_enums.extend(code.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter_map(|word| enums.get_key_value(word)));
             write!(rust, "#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}\n")?;
         }
         scopes.push(php);
     }
+    let used: String = used_enums.into_iter().map(|(_, item)| item.as_str()).collect();
+    write!(rust, "mod enums {{\n{used}}}\n")?;
     write!(
         rust,
         "include!(\"../batch.rs\");\n#[cfg(not(test))]\nfn main() -> Result<()> {{\n    run_batch(&[\n{active}    ], &[\n{ignored}    ])\n}}\n"
@@ -388,25 +454,75 @@ fn collect(
     Ok(())
 }
 
-/// `$name` is the argument of that name, and `$this` is the test case.
+/// `$name` is the argument of that name, and `$this` is the test case. PHP does not read
+/// variables in a single-quoted string, a nowdoc or a comment.
 fn resolve(text: &str, names: &[&str]) -> String {
     let own = text.starts_with("/* own $this */");
     let mut out = String::with_capacity(text.len() + 16);
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        let word = identifier(&rest[at + 1..]);
-        match names.iter().position(|name| *name == word) {
-            Some(i) => write!(out, "$args[{i}]").unwrap(),
-            None if word == "this" && !own => out.push_str("context()"),
-            None => {
-                out.push('$');
-                out.push_str(word);
-            }
+    let mut quoted = false; // Inside "...", where an apostrophe is text.
+    let mut heredoc = 0; // The end of the heredoc that started last.
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let first = rest.chars().next().unwrap();
+        if !quoted && at >= heredoc && rest.starts_with("<<<") && !rest.starts_with("<<<'") {
+            heredoc = at + document(rest, 3 + usize::from(rest.starts_with("<<<\"")));
         }
-        rest = &rest[at + 1 + word.len()..];
+        let inside = quoted || at < heredoc;
+        let plain = if inside { None } else { php_literal(rest) };
+        let length = match first {
+            _ if plain.is_some() => plain.unwrap(),
+            '\\' if inside => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            '$' => {
+                let word = identifier(&rest[1..]);
+                match names.iter().position(|name| *name == word) {
+                    Some(i) => write!(out, "$args[{i}]").unwrap(),
+                    None if word == "this" && !own => out.push_str("context()"),
+                    None => out.push_str(&rest[..1 + word.len()]),
+                }
+                at += 1 + word.len();
+                continue;
+            }
+            _ => {
+                quoted ^= first == '"' && at >= heredoc;
+                first.len_utf8()
+            }
+        };
+        out.push_str(&rest[..length]);
+        at += length;
     }
-    out + rest
+    out
+}
+
+/// The length of the single-quoted string, nowdoc or comment that starts here.
+fn php_literal(rest: &str) -> Option<usize> {
+    if rest.starts_with('\'') {
+        let mut escaped = false;
+        return Some(
+            rest[1..]
+                .char_indices()
+                .find(|(_, c)| {
+                    let end = *c == '\'' && !escaped;
+                    escaped = *c == '\\' && !escaped;
+                    end
+                })
+                .map_or(rest.len(), |(i, _)| i + 2),
+        );
+    }
+    if rest.starts_with("/*") {
+        return Some(rest[2..].find("*/").map_or(rest.len(), |i| i + 4));
+    }
+    if rest.starts_with("//") || rest.starts_with('#') && !rest.starts_with("#[") {
+        return Some(rest.find('\n').unwrap_or(rest.len()));
+    }
+    rest.starts_with("<<<'").then(|| document(rest, 4))
+}
+
+/// The length of the heredoc or nowdoc that starts here, up to its closing label.
+fn document(rest: &str, label: usize) -> usize {
+    let word = identifier(&rest[label..]);
+    let mut lines = rest.match_indices('\n').map(|(i, _)| i + 1);
+    lines.find(|i| rest[*i..].trim_start().starts_with(word)).unwrap_or(rest.len())
 }
 
 fn top_level(text: &str, keyword: &str) -> Vec<String> {
@@ -516,6 +632,31 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn php_literals_keep_their_dollars() {
+        let names = ["a"];
+        assert_eq!(
+            resolve("f('$this->x $a', $a, $this->y)", &names),
+            "f('$this->x $a', $args[0], context()->y)"
+        );
+        assert_eq!(
+            resolve(r#"f("it's $a", 'q\'$a', $a)"#, &names),
+            r#"f("it's $args[0]", 'q\'$a', $args[0])"#
+        );
+        assert_eq!(
+            resolve("f(/* it's $a */ $a) // $a", &names),
+            "f(/* it's $a */ $args[0]) // $a"
+        );
+        assert_eq!(
+            resolve("f(<<<'X'\n$a it's\nX, $a)", &names),
+            "f(<<<'X'\n$a it's\nX, $args[0])"
+        );
+        assert_eq!(
+            resolve("<<<X\nit's $a\nX", &names),
+            "<<<X\nit's $args[0]\nX"
+        );
+    }
 
     #[test]
     fn collects_nested_steps_with_named_arguments() {

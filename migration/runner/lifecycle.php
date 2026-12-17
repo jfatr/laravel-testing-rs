@@ -3,7 +3,6 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
-use Illuminate\Contracts\Console\Kernel;
 use Pest\TestSuite;
 
 // Every class of the contexts map uses this trait. Rust reaches the test's
@@ -45,20 +44,14 @@ trait FeatureLifecycle
 
     // A shared batch boots each case's application from the configuration and
     // routes the pool compiled once. A test that reboots gets a normal boot.
+    // The project's own createApplication() always runs.
     public function createApplication(): \Illuminate\Foundation\Application
     {
-        if (Suite::$sharedBatch && Suite::config()['cached_boot'] && !$this->booted) {
-            $this->booted = true;
-            $app = require Suite::root().'/bootstrap/app.php';
-            Suite::useConnector($app);
-            Suite::useCachedBoot($app);
-            $app->make(Kernel::class)->bootstrap();
-        } else {
-            if ($this->booted) Suite::forgetCachedBoot();
-            $this->booted = true;
-            $app = parent::createApplication();
-            Suite::useConnector($app);
-        }
+        if ($this->booted) Suite::forgetCachedBoot();
+        elseif (Suite::$sharedBatch && Suite::config()['cached_boot']) Suite::useCachedBoot();
+        $this->booted = true;
+        $app = parent::createApplication();
+        Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
         return $app;
     }

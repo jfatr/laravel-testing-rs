@@ -19,7 +19,7 @@ final class RustSource
     private array $taken = [];
     private static ?array $adapterFunctions = null;
 
-    public function __construct(private string $code, string $bindings, string $strict)
+    public function __construct(private string $code, string $bindings, string $strict, private ?Closure $enumName = null)
     {
         $items = [];
         foreach ([$bindings,$strict] as $mode=>$php) $items[$mode] = $php==='' ? '' : $this->read($php,$mode);
@@ -28,6 +28,7 @@ final class RustSource
     private array $items;
     private array $natives = [];
     private array $models = [];
+    public array $enums = []; // PHP class => Rust name
 
     // The match arms by id, and the functions after them.
     private function read(string $php, int $mode): string
@@ -99,7 +100,7 @@ final class RustSource
         $mask = self::mask($code);
         $out = '';
         $at = 0;
-        while (preg_match('~\bapp\.(call|scalar)\(|\b(arg|json_arg|model)!\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
+        while (preg_match('~\bapp\.(call|scalar)\(|\b(arg|json_arg|model|app_enum)!\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
             $start = $m[0][1];
             $open = strpos($mask,'(',$start);
             $end = self::close($mask,$open);
@@ -108,6 +109,7 @@ final class RustSource
                 ($m[1][1] ?? -1)>=0 => $this->call($m[1][0],$inner),
                 ($m[2][1] ?? -1)<0 => $this->arrayOf($inner),
                 $m[2][0]==='arg' => $this->value($inner),
+                $m[2][0]==='app_enum' => $this->enumCase($inner),
                 $m[2][0]==='json_arg' => $this->json($inner) ?? $this->value($inner),
                 default => $this->model(substr($inner,1,-1)),
             };
@@ -202,12 +204,14 @@ final class RustSource
             $end = self::close($mask,$open);
             $body = substr($mask,$open,$end-$open);
             $case = str_starts_with($line,'pub ');
-            if ($case || str_contains($body,'.await')) {
+            // A helper can call itself, which an async function cannot do without a box, so it waits.
+            $setup = str_starts_with($functions[1][$i][0],'setup_');
+            if ($case || $setup && str_contains($body,'.await')) {
                 $async[$functions[1][$i][0]] = $case;
                 $edits[$start+($case ? 4 : 0)] = [0,'async '];
             }
             preg_match_all('~\|[^|\n]*\|\s*(?:->[^{;]+)?\{~',$body,$closures,PREG_OFFSET_CAPTURE);
-            $inside = [];
+            $inside = $case || $setup ? [] : [[-1,strlen($body)]];
             foreach ($closures[0] as [$text,$at]) $inside[] = [$at,self::close($body,$at+strlen($text)-1)];
             preg_match_all('~\.await\b(\??)~',$body,$waits,PREG_OFFSET_CAPTURE);
             foreach ($waits[0] as [$text,$at]) {
@@ -234,7 +238,21 @@ final class RustSource
         if (preg_match('~\AInt\((-?\d+)\)\z~',$code,$m)) return $m[1];
         if (preg_match('~\ABool\((true|false)\)\z~',$code,$m)) return $m[1];
         if (preg_match('~\A([a-z_]\w*)\.clone\(\)\z~',$code,$m)) return '&'.$m[1];
+        if (preg_match('~\AValue::from\((app_enum!\([^()]*\))\)\z~',$code,$m)) return $this->transform($m[1]);
         return $this->transform($code);
+    }
+
+    private function enumCase(string $inner): string
+    {
+        static $runtime = null;
+        $runtime ??= self::rustItems();
+        [$class,$case,$read] = self::split($inner);
+        $class = str_replace('::','\\',trim($class,'"'));
+        $name = ($this->enumName)($class);
+        $this->enums[$class] = $name;
+        // A model or an item of the runtime can have the name already.
+        $name = isset($runtime[$name]) ? "enums::$name" : $name;
+        return "$name::$case.$read()";
     }
 
     // The rows of a dataset run the same test: write it once, with the row's values as parameters.
@@ -253,7 +271,7 @@ final class RustSource
             $body = substr($inner,strlen($start));
             $values = [];
             // Only values written in the source: nothing that PHP has to run.
-            while (preg_match('~\A\s*let (mut )?(\w+) = ((?:text|Int|Bool|Float)\(|Null;|(?:list|array)!\[)~',$body,$m)) {
+            while (preg_match('~\A\s*let (mut )?(\w+) = ((?:text|Int|Bool|Float)\(|Value::from\((?:enums::)?[A-Z]\w*::\w+\.|Null;|(?:list|array)!\[)~',$body,$m)) {
                 $end = strpos(self::mask($body),';');
                 $value = substr($body,strpos($body,' = ')+3,$end-strpos($body,' = ')-3);
                 if (preg_match('~\b(?:app|checks)\b|!\(|\?|;|[a-z_]\w*\.clone~',self::mask($value)) || isset($values[$m[2]])) break;
@@ -426,16 +444,16 @@ final class RustSource
             if ($previous && $previous->is(T_WHITESPACE)) $previous = $tokens[$i-2] ?? null;
             if ($previous && !in_array($previous->text,['(','[',',','=>','=','.','?',':','??','+','-','*','/','<','>','<=','>=','==','===','!=','!==','&&','||','!'],true)) continue;
             for ($depth=0,$j=$i;$j<$n;++$j) {
-                if (in_array($tokens[$j]->text,['(','[','{'],true)) ++$depth;
-                elseif (in_array($tokens[$j]->text,[')',']','}'],true) && --$depth===0) break;
+                if (RustTidy::turn($tokens[$j])>0) ++$depth;
+                elseif (RustTidy::turn($tokens[$j])<0 && --$depth===0) break;
             }
             $next = $tokens[$j+1]->text ?? '';
             if ($j===$n || !in_array($next,['->',')',',',']',''],true)) continue;
             $plain = $j>$i+1 && ($tokens[$i+1]->is([T_VARIABLE,T_STRING,T_NAME_FULLY_QUALIFIED]) || $tokens[$i+1]->text==='(');
             for ($depth=0,$k=$i+1;$plain && $k<$j;++$k) {
                 $t = $tokens[$k];
-                if (in_array($t->text,[')',']','}'],true)) { --$depth; continue; }
-                if (in_array($t->text,['(','[','{'],true)) { ++$depth; continue; }
+                if (RustTidy::turn($t)<0) { --$depth; continue; }
+                if (RustTidy::turn($t)>0) { ++$depth; continue; }
                 if (!$depth) $plain = $t->is([T_VARIABLE,T_STRING,T_NAME_FULLY_QUALIFIED,T_OBJECT_OPERATOR,T_DOUBLE_COLON,T_CLASS]);
             }
             if ($plain) $drop[$i] = $drop[$j] = true;
@@ -466,7 +484,7 @@ final class RustSource
         $code = $this->code;
         $code = preg_replace('~^#\[(?:cfg_attr\(test, test\)|test)\]\n~m','',$code);
         $code = preg_replace_callback('~^fn (case_\w+)\(\) -> Result<\(\)> \{~m',static fn($m)=>'pub fn '.$names[$m[1]].'() -> Result<()> {',$code);
-        $code = preg_replace('~Application::start_case\("case_\w+"\)~','Application::for_case()',$code);
+        $code = preg_replace('~Application::(?:start_case\("case_\w+"\)|start\(\))~','Application::for_case()',$code);
         $code = preg_replace('~Application::start_isolated\("case_\w+"\)~','Application::for_isolated_case()',$code);
         $code = preg_replace('~\bfinish_checks\("case_\w+", &checks, setup_checks\)~','checks.finish(setup_checks)',$code);
         $code = preg_replace('~\breport_checks\("case_\w+", &checks\)~','checks.report()',$code);
@@ -481,6 +499,11 @@ final class RustSource
             $head .= "models! {\n";
             foreach ($this->models as $model=>$name) $head .= "    $model".(str_ends_with("::$model","::$name") ? '' : " as $name").";\n";
             $head .= "}\n";
+        }
+        if ($this->enums) {
+            $short = array_diff($this->enums,array_keys(self::rustItems()));
+            sort($short,SORT_STRING|SORT_FLAG_CASE);
+            if ($short) $head .= 'use enums::{'.implode(', ',$short)."};\n";
         }
         if ($this->uses) {
             ksort($this->uses,SORT_STRING|SORT_FLAG_CASE);
@@ -515,11 +538,13 @@ if (realpath($argv[0])===__FILE__) {
         $path = substr((string)$file,strlen($root)+1);
         if (str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/')) $files[] = $path;
     }
+    // A partial translation: files, or folders with everything in them.
+    if ($only=$config['only'] ?? []) $files = array_values(array_filter($files,static fn($path)=>
+        array_any($only,static fn($part)=>$path===$part || str_starts_with($path,rtrim($part,'/').'/'))));
+    if (!$files) throw new RuntimeException('No test matches '.implode(', ',$only));
     sort($files,SORT_STRING);
     $compiler = new UnitCompiler($helpers);
     $compiler->testingApi = true;
-    // Laravel Rust finds the guard by the user. Only another guard than the default is written.
-    if (is_file("$root/config/auth.php") && preg_match("~'guard'\s*=>\s*(?:env\([^,]+,\s*)?'(\w+)'~",file_get_contents("$root/config/auth.php"),$guard)) $compiler->defaultGuard = $guard[1];
     $jobs = max(1,min((int)$config['jobs'],count($files)));
     // Largest first, so that the last process is busy for less time.
     $order = $files;
@@ -532,29 +557,35 @@ if (realpath($argv[0])===__FILE__) {
         if ($pid) { $children[$pid] = $rows; continue; }
         try {
             $out = fopen($rows,'w');
+            $enums = [];
             foreach ($order as $i=>$path) {
                 if ($i % $jobs !== $job) continue;
-                fwrite($out,json_encode([$path,translate($compiler,$path,$root,$target)],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
+                fwrite($out,json_encode([$path,translate($compiler,$path,$root,$target,$enums)],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
             }
+            fwrite($out,json_encode([null,array_keys($enums)],JSON_THROW_ON_ERROR)."\n");
             exit(0);
         } catch (Throwable $error) {
             fwrite(STDERR,"$path: ".$error->getMessage().' at '.basename($error->getFile()).':'.$error->getLine()."\n");
             exit(1);
         }
     }
-    $manifest = [];
+    $manifest = $enums = [];
     $failed = false;
     foreach ($children as $pid=>$rows) {
         pcntl_waitpid($pid,$status);
         if (!pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0) $failed = true;
         foreach (file($rows) as $line) {
             [$path,$row] = json_decode($line,true,flags:JSON_THROW_ON_ERROR);
-            $manifest[$path] = $row;
+            if ($path===null) $enums += array_fill_keys($row,true);
+            else $manifest[$path] = $row;
         }
         unlink($rows);
     }
     if ($failed) exit(1);
     ksort($manifest,SORT_STRING);
+    ksort($enums,SORT_STRING);
+    if ($enums) file_put_contents("$target/enums.rs","// Generated by `cargo laravel-test suite translate`: the application's enums that the tests use.\n\n".
+        implode("\n",array_map($compiler->rustEnum(...),array_keys($enums))));
     // One line per test file keeps two branches that change different tests free of conflicts.
     $lines = [];
     foreach ($manifest as $path=>$row) $lines[] = json_encode($path,JSON_UNESCAPED_SLASHES).': '.json_encode($row,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
@@ -565,7 +596,7 @@ if (realpath($argv[0])===__FILE__) {
     foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
 }
 
-function translate(UnitCompiler $compiler, string $path, string $root, string $target): array
+function translate(UnitCompiler $compiler, string $path, string $root, string $target, array &$enums): array
 {
     [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
     $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
@@ -579,7 +610,9 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
     $labels = [];
     foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);
-    [$source,$names] = (new RustSource($code,$bindings,$strict))->render($labels,$path);
+    $rust = new RustSource($code,$bindings,$strict,$compiler->enumName(...));
+    [$source,$names] = $rust->render($labels,$path);
+    $enums += $rust->enums;
     foreach ($labels as $id=>$label) {
         $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];
     }

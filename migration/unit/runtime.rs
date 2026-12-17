@@ -372,6 +372,13 @@ impl Value {
                 Response::remember(id, Self::decode(tokens, depth + 1)?)?;
                 Object(id)
             }
+            "k" => {
+                let id = data.parse()?;
+                let mut next = || Self::decode(tokens, depth + 1);
+                let token = SourceToken { id: next()?, text: next()?, line: next()?, pos: next()?, ignorable: next()? };
+                SOURCE_TOKENS.with_borrow_mut(|all| all.insert(id, token));
+                Object(id)
+            }
             "n" if data.is_empty() => Null,
             "t" if data.is_empty() => Bool(true),
             "f" if data.is_empty() => Bool(false),
@@ -511,6 +518,53 @@ impl Response {
     }
 }
 
+/// A PhpToken. Tests that read source code ask for these many times.
+struct SourceToken {
+    id: Value,
+    text: Value,
+    line: Value,
+    pos: Value,
+    ignorable: Value,
+}
+
+impl SourceToken {
+    // None when PHP must answer: another object, or an argument PHP would reject.
+    fn read(op: &str, args: &[Value]) -> Option<Value> {
+        let Some(Object(object)) = args.first() else { return None };
+        SOURCE_TOKENS.with_borrow(|all| {
+            let token = all.get(object)?;
+            match (op, &args[1..]) {
+                ("token_id", []) => Some(token.id.clone()),
+                ("token_text", []) => Some(token.text.clone()),
+                ("token_line", []) => Some(token.line.clone()),
+                ("token_pos", []) => Some(token.pos.clone()),
+                ("token_ignorable", []) => Some(token.ignorable.clone()),
+                ("token_is", [kind]) => token.is(kind).map(Bool),
+                _ => None,
+            }
+        })
+    }
+
+    fn is(&self, kind: &Value) -> Option<bool> {
+        match kind {
+            Int(_) => Some(self.id == *kind),
+            Text(_) => Some(self.text == *kind),
+            Array(kinds) => {
+                for (_, kind) in kinds {
+                    if !matches!(kind, Int(_) | Text(_)) {
+                        return None;
+                    }
+                    if self.is(kind)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct ServiceException {
     // None for the teardown request, which has no generated binding.
     binding: Option<usize>,
@@ -629,6 +683,30 @@ macro_rules! text {
         let values = vec![$(Value::from($value)),*];
         $app.format_text($format, values)
     }};
+}
+/// An enum of the application, with PHP's case names:
+/// `php_enum! { pub enum Status: &'static str { ACTIVE = "active" } }`
+#[allow(unused_macros)]
+macro_rules! php_enum {
+    (pub enum $name:ident { $($case:ident),* $(,)? }) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($case),* }
+        impl $name {
+            pub const CASES: &'static [Self] = &[$(Self::$case),*];
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$case => stringify!($case)),* }
+            }
+        }
+    };
+    (pub enum $name:ident: $type:ty { $($case:ident = $value:expr),* $(,)? }) => {
+        php_enum! { pub enum $name { $($case),* } }
+        impl $name {
+            pub fn value(self) -> $type {
+                match self { $(Self::$case => $value),* }
+            }
+        }
+    };
 }
 // The suite build reads these: imports and functions of the generated PHP.
 #[allow(unused_macros)]
@@ -910,9 +988,12 @@ impl Expectation {
 thread_local! {
     // The case this thread runs. The batch runner sets it before each one.
     static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    // How long the case waited for a PHP process. It is not part of its duration.
+    static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
     // The HTTP responses of the case, by object. PHP sends each one once.
     static RESPONSES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Response>>> = Default::default();
+    static SOURCE_TOKENS: std::cell::RefCell<std::collections::HashMap<u64, SourceToken>> = Default::default();
     // The assertions that test responses and the database count themselves.
     static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1057,77 +1138,88 @@ impl Application {
             } else {
                 String::new()
             };
-            let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-            let available = if reuse { idle.pop() } else { None };
-            if let Some(mut channel) = available {
-                drop(idle);
-                writeln!(channel.input, "keep {suite}{suffix}")?;
-                return Ok(Self::with(Connection {
-                    _directory: None,
-                    child: None,
-                    persistent: true,
-                    input: Some(channel.input),
-                    reader: channel.reader,
-                    lease: Some(channel.lease),
-                    tokens: Default::default(),
-                    callbacks: Vec::new(),
-                    depth: 0,
-                }));
-            }
-            for i in 0..workers {
-                let lease = File::open(dir.join(format!("{i}.lock")))?;
-                match lease.try_lock() {
-                    Ok(()) => (),
-                    Err(std::fs::TryLockError::WouldBlock) => continue,
-                    Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            // Two binaries can share the slots. Wait for one that the other gives back.
+            let shared = std::env::var_os("UNIT_OCTANE_SHARED").is_some();
+            let asked = std::time::Instant::now();
+            loop {
+                let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
+                let available = if reuse { idle.pop() } else { None };
+                if let Some(mut channel) = available {
+                    drop(idle);
+                    WAITED.set(asked.elapsed());
+                    writeln!(channel.input, "keep {suite}{suffix}")?;
+                    return Ok(Self::with(Connection {
+                        _directory: None,
+                        child: None,
+                        persistent: true,
+                        input: Some(channel.input),
+                        reader: channel.reader,
+                        lease: Some(channel.lease),
+                        tokens: Default::default(),
+                        callbacks: Vec::new(),
+                        depth: 0,
+                    }));
+                }
+                for i in 0..workers {
+                    let lease = File::open(dir.join(format!("{i}.lock")))?;
+                    match lease.try_lock() {
+                        Ok(()) => (),
+                        Err(std::fs::TryLockError::WouldBlock) => continue,
+                        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+                    }
+                    drop(idle);
+                    WAITED.set(asked.elapsed());
+                    let command = if reuse { "keep" } else { "case" };
+                    let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
+                        if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
+                            let mut socket =
+                                std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
+                            writeln!(socket, "{command} {suite}{suffix}")?;
+                            (
+                                Box::new(SocketWriter(socket.try_clone()?)),
+                                Box::new(socket),
+                            )
+                        } else {
+                            let mut writer = File::options()
+                                .write(true)
+                                .open(dir.join(format!("{i}.in")))?;
+                            writeln!(writer, "{command} {suite}{suffix}")?;
+                            (
+                                Box::new(writer),
+                                Box::new(File::open(dir.join(format!("{i}.out")))?),
+                            )
+                        };
+                    let mut reader = BufReader::new(output);
+                    // A failed reusable child may have reverted to per-case forks.
+                    let persistent = if reuse {
+                        let mut mode = String::new();
+                        reader.read_line(&mut mode)?;
+                        match mode.as_str() {
+                            "reuse\n" => true,
+                            "isolated\n" => false,
+                            _ => return Err("missing worker mode".into()),
+                        }
+                    } else {
+                        false
+                    };
+                    return Ok(Self::with(Connection {
+                        _directory: None,
+                        child: None,
+                        persistent,
+                        input: Some(input),
+                        reader,
+                        lease: Some(lease),
+                        tokens: Default::default(),
+                        callbacks: Vec::new(),
+                        depth: 0,
+                    }));
                 }
                 drop(idle);
-                let command = if reuse { "keep" } else { "case" };
-                let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
-                    if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
-                        let mut socket =
-                            std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
-                        writeln!(socket, "{command} {suite}{suffix}")?;
-                        (
-                            Box::new(SocketWriter(socket.try_clone()?)),
-                            Box::new(socket),
-                        )
-                    } else {
-                        let mut writer = File::options()
-                            .write(true)
-                            .open(dir.join(format!("{i}.in")))?;
-                        writeln!(writer, "{command} {suite}{suffix}")?;
-                        (
-                            Box::new(writer),
-                            Box::new(File::open(dir.join(format!("{i}.out")))?),
-                        )
-                    };
-                let mut reader = BufReader::new(output);
-                // A failed reusable child may have reverted to per-case forks.
-                let persistent = if reuse {
-                    let mut mode = String::new();
-                    reader.read_line(&mut mode)?;
-                    match mode.as_str() {
-                        "reuse\n" => true,
-                        "isolated\n" => false,
-                        _ => return Err("missing worker mode".into()),
-                    }
-                } else {
-                    false
-                };
-                return Ok(Self::with(Connection {
-                    _directory: None,
-                    child: None,
-                    persistent,
-                    input: Some(input),
-                    reader,
-                    lease: Some(lease),
-                    tokens: Default::default(),
-                    callbacks: Vec::new(),
-                    depth: 0,
-                }));
+                if !shared {
+                    return Err("No free Octane slot".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            return Err("No free Octane slot".into());
         }
         Self::cli(None, bindings)
     }
@@ -1207,10 +1299,16 @@ impl Application {
 
     // Keep common token-loop operations local. PHP handles coercions and overflow.
     fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        if op.starts_with("token_") {
+            if let Some(value) = SourceToken::read(op, &args) {
+                return Ok(value);
+            }
+            return self.call(id, args);
+        }
         // Exact parameter types need no PHP coercion, even in strict mode.
         if matches!(
             (op, args.as_slice()),
-            ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
+            ("bool", [Bool(_)]) | ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
         ) {
             return args
                 .into_iter()
@@ -1288,6 +1386,9 @@ impl Application {
             ("strlen", [Text(value)]) => Some(Int(value.len() as i64)),
             ("starts", [Text(value), Text(prefix)]) => Some(Bool(value.starts_with(prefix))),
             ("ends", [Text(value), Text(suffix)]) => Some(Bool(value.ends_with(suffix))),
+            ("strrchr", [Text(value), Text(needle)]) if needle.len() == 1 => Some(
+                value.iter().rposition(|byte| *byte == needle[0]).map_or(Bool(false), |at| Text(value[at..].to_vec())),
+            ),
             ("is_string", [v]) => Some(Bool(matches!(v, Text(_)))),
             ("strpos", [Text(value), Text(needle)]) if !needle.is_empty() && needle.len() <= 32 => {
                 let found = value.windows(needle.len()).position(|part| part == needle);
@@ -1469,6 +1570,19 @@ impl Application {
     }
 }
 
+/// This thread has no more cases. Give its PHP process back and tell the pool,
+/// which starts the next binary on it.
+#[allow(dead_code)]
+fn retire_worker() {
+    #[cfg(unix)]
+    if std::env::var_os("UNIT_OCTANE_SHARED").is_some() {
+        if let Ok(mut pool) = std::fs::File::options().write(true).open("/dev/fd/3") {
+            let _ = pool.write_all(b".");
+        }
+        drop(IDLE.lock().ok().and_then(|mut idle| idle.pop()));
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.input.take();
@@ -1505,6 +1619,8 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
             "toHaveMethod" => row
                 .get(&Int(4))?
                 .check("toContain", &text(target.to_ascii_lowercase().as_str()))?,
+            // Pest never compares a namespace with itself.
+            "toUse" if row.get(&Int(8))? == text(target) => continue,
             "toUse" => {
                 let Array(uses) = row.get(&Int(5))? else {
                     return Err("missing dependencies".into());

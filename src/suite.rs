@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite translate|contexts|build|run|pipeline --config laravel-testing.toml \
-[--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--only TEST_FILE_OR_FOLDER]";
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +66,9 @@ struct Config {
     shared: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// php.ini settings of the processes that run the cases, such as the JIT's.
+    #[serde(default)]
+    ini: BTreeMap<String, String>,
     #[serde(default)]
     fresh: Vec<Fresh>,
     #[serde(default)]
@@ -138,15 +141,20 @@ struct Options {
     cache: Option<PathBuf>,
     timings: Option<PathBuf>,
     report: Option<PathBuf>,
-    only: Option<String>,
+    /// Test files and folders. Empty: the whole suite.
+    only: Vec<String>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
-    ensure!(["translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
-    let mut o = Options { phase, config_path: PathBuf::new(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: None };
+    ensure!(["test", "translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
+    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new() };
     while let Some(flag) = it.next() {
+        if !flag.starts_with('-') {
+            o.only.push(flag.clone());
+            continue;
+        }
         let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
         match flag.as_str() {
             "--config" => o.config_path = value.into(),
@@ -156,11 +164,10 @@ fn options(args: &[String]) -> Result<Options> {
             "--cache" => o.cache = Some(value.into()),
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
-            "--only" => o.only = Some(value.clone()),
+            "--only" => o.only.push(value.clone()),
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
-    ensure!(!o.config_path.as_os_str().is_empty(), USAGE);
     Ok(o)
 }
 
@@ -196,9 +203,51 @@ impl Suite {
     }
 
     // Group the Rust tests into batches, after checking that they match the application's tests.
-    fn plan(&mut self, only: Option<&str>) -> Result<()> {
-        let known = source::read_manifest(&self.tests)?;
-        let mut missing = Vec::new();
+    // tests/Feature/UserTest.php, from any way to write it: without .php, absolute, or the Rust file.
+    fn select(&self, paths: &[String]) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for given in paths {
+            let mut path = PathBuf::from(given);
+            if path.is_relative() && !self.root.join(&path).exists() && !self.root.join(format!("{given}.php")).exists() && path.exists() {
+                path = path.canonicalize()?;
+            }
+            let relative = match (path.strip_prefix(&self.tests), path.strip_prefix(&self.root)) {
+                (Ok(rest), _) => Path::new("tests").join(rest),
+                (_, Ok(rest)) => rest.to_path_buf(),
+                _ => path.clone(),
+            };
+            let relative = relative.to_str().context("test path")?.trim_start_matches("./").trim_end_matches('/').to_string();
+            let relative = relative.strip_suffix(".rs").map_or(relative.clone(), |name| format!("{name}.php"));
+            let name = ["", "tests/"]
+                .iter()
+                .flat_map(|folder| [format!("{folder}{relative}"), format!("{folder}{relative}.php")])
+                .find(|name| self.root.join(name).exists())
+                .unwrap_or(relative);
+            ensure!(
+                name == "tests" || name.starts_with("tests/") && self.root.join(&name).exists(),
+                "{given} is not a test file or folder of {}",
+                self.root.display()
+            );
+            found.push(name);
+        }
+        Ok(found)
+    }
+
+    // The selected tests that have no translation or that changed after it.
+    fn stale(&self, only: &[String]) -> Result<Vec<String>> {
+        let known = if self.tests.join("manifest.json").is_file() { source::read_manifest(&self.tests)? } else { BTreeMap::new() };
+        let mut stale = Vec::new();
+        for path in self.test_files()? {
+            let row = known.get(&path).and_then(|row| row["sha256"].as_str());
+            if source::selected(only, &path) && row != Some(digest(&self.root.join(&path))?.as_str()) {
+                stale.push(path);
+            }
+        }
+        Ok(stale)
+    }
+
+    fn test_files(&self) -> Result<Vec<String>> {
+        let mut files = Vec::new();
         let mut folders = vec![self.root.join("tests")];
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(&folder)? {
@@ -206,14 +255,53 @@ impl Suite {
                 let relative = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
                 if path.is_dir() && relative != "tests/Browser" {
                     folders.push(path);
-                } else if relative.ends_with("Test.php") && !known.contains_key(&relative) {
-                    missing.push(relative);
+                } else if relative.ends_with("Test.php") {
+                    files.push(relative);
                 }
             }
         }
-        missing.sort();
-        ensure!(missing.is_empty(), "Not translated: {}. Run suite translate", missing.join(", "));
-        self.batches = source::generate(&self.tests, self.generated.path(), only)?;
+        files.sort();
+        Ok(files)
+    }
+
+    // PHP enums that changed after their translation.
+    fn stale_enums(&self) -> Result<Vec<String>> {
+        let mut stale = Vec::new();
+        for item in source::read_enums(&self.tests.join(source::ENUMS))?.values() {
+            let mut words = item.split_whitespace().skip(2);
+            let (Some(class), Some(hash)) = (words.next(), words.next()) else { bail!("Invalid {}", source::ENUMS) };
+            let file = self.root.join(class.replacen("App\\", "app\\", 1).replacen("Tests\\", "tests\\", 1).replace('\\', "/")).with_extension("php");
+            if file.is_file() && digest(&file)? != hash {
+                stale.push(class.to_string());
+            }
+        }
+        Ok(stale)
+    }
+
+    fn plan(&mut self, only: &[String]) -> Result<()> {
+        let known = source::read_manifest(&self.tests)?;
+        let missing: Vec<String> =
+            self.test_files()?.into_iter().filter(|path| source::selected(only, path) && !known.contains_key(path)).collect();
+        ensure!(
+            missing.is_empty(),
+            "Not translated: {}. Run suite translate",
+            missing.join(", ")
+        );
+        let stale = self.stale_enums()?;
+        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
+        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
+        let excluded = self
+            .config
+            .contexts
+            .as_ref()
+            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
+        let excluded: BTreeMap<String, Vec<String>> = match excluded {
+            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()))?,
+            _ => BTreeMap::new(),
+        };
+        let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
+        self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh)?;
         Ok(())
     }
 
@@ -504,7 +592,8 @@ fn plan(suite: &Suite, history: &Value, width: usize) -> Result<(Vec<usize>, BTr
 #[derive(Default)]
 struct Outcome {
     passed: usize,
-    failed: Vec<String>,
+    // Batch index and case.
+    failed: Vec<(usize, String)>,
     skipped: usize,
     // Per batch index: case -> milliseconds, from PASS lines.
     times: BTreeMap<usize, BTreeMap<String, u64>>,
@@ -524,14 +613,36 @@ fn read_results(log: &Path) -> Result<Outcome> {
                 let ms = (secs.parse::<f64>()? * 1000.0).round() as u64;
                 ensure!(outcome.times.entry(index).or_default().insert(case.to_string(), ms).is_none(), "Duplicated case {case}");
             }
-            ["FAIL", case, ..] if case.starts_with("case_") => {
-                outcome.failed.push(format!("{} {case}", batch.map_or("?".into(), |b| b.to_string())))
-            }
+            ["FAIL", case, ..] if case.starts_with("case_") => outcome
+                .failed
+                .push((batch.context("A case outside a batch")?, case.to_string())),
             ["SKIP", case, ..] if case.starts_with("case_") => outcome.skipped += 1,
             _ => {}
         }
     }
     Ok(outcome)
+}
+
+// tests/UserTest.php: it saves a user
+fn failed_tests(suite: &Suite, failed: &[(usize, String)]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (index, case) in failed {
+        let report = read_json(&suite.batches[*index].join("report.json"))?;
+        let found = report["cases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["rust"].as_str() == Some(case));
+        let file =
+            found.and_then(|c| report["files"][c["file"].as_u64()? as usize]["path"].as_str());
+        names.push(format!(
+            "{}: {}",
+            file.unwrap_or("?"),
+            found.and_then(|c| c["name"].as_str()).unwrap_or(case)
+        ));
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
@@ -552,7 +663,12 @@ fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
 
 fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
     let config = &suite.config;
-    let workers = o.workers.unwrap_or(config.workers);
+    // A small selection needs no more processes, each with its databases, than it has cases.
+    let mut cases = 0;
+    for batch in &suite.batches {
+        cases += read_json(&batch.join("report.json"))?["cases"].as_array().map_or(0, Vec::len);
+    }
+    let workers = o.workers.unwrap_or(config.workers).min(cases.max(1));
     let pools = if workers.is_multiple_of(config.pools) { config.pools } else { 1 };
     let empty = json!({});
     let history = match &o.timings {
@@ -565,6 +681,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     let (order, priorities) = plan(suite, &history, workers / pools)?;
     report_line(&format!("Duration profile covers {}/{} batches.", priorities.len(), suite.batches.len()));
     let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
+    // What the application writes to the temporary directory goes away with the run.
+    let temporary = queue.path().canonicalize()?.join("t");
+    fs::create_dir(&temporary)?;
     fs::write(queue.path().join("order"), serde_json::to_vec(&order)?)?;
     fs::write(queue.path().join("priorities"), serde_json::to_vec(&priorities)?)?;
     let mut files = Vec::new();
@@ -582,6 +701,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "workers": workers,
         "pools": pools,
         "memory": config.memory,
+        "ini": config.ini,
         "reuse_postgres": config.reuse_postgres,
         "unprepared": config.unprepared,
         "isolated": config.isolated,
@@ -607,6 +727,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .env("PULSE_ENABLED", "false")
         .env("UNIT_LARAVEL_ROOT", &suite.root)
         .env("UNIT_REPORT_CASES", "1")
+        .env("TMPDIR", &temporary)
+        .env("UNIT_SUITE_TEMP", &temporary)
         .env("UNIT_SUITE", &settings_path)
         .env("DB_DATABASE", &config.database)
         .env_remove("UNIT_OCTANE_CONTEXT")
@@ -660,6 +782,10 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         pools,
         env!("CARGO_PKG_VERSION")
     ));
+    let failed = failed_tests(suite, &outcome.failed)?;
+    for name in failed.iter().take(200) {
+        println!("Failed: {name}");
+    }
     if let Some(path) = &o.report {
         let report = json!({
             "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
@@ -671,7 +797,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             "expected": expected,
             "passed": outcome.passed,
             "skipped": outcome.skipped,
-            "failed": outcome.failed,
+            "failed": failed,
             "completed_batches": completed,
             "batches": suite.batches.len(),
             "success": success,
@@ -721,8 +847,18 @@ fn contexts(suite: &Suite) -> Result<()> {
     Ok(())
 }
 
-// Translate every Pest file into a new directory, format it, and only then replace the old one.
-fn translate(suite: &Suite, jobs: usize) -> Result<()> {
+// A partial translation rewrites the manifest without reordering the other rows.
+fn manifest_row(row: &Value) -> Result<String> {
+    let row = row.as_object().context("manifest row")?;
+    let order = |key: &str| ["sha256", "cases", "inactive"].iter().position(|k| *k == key).unwrap_or(3);
+    let mut keys: Vec<&String> = row.keys().collect();
+    keys.sort_by_key(|key| order(key));
+    let fields = keys.into_iter().map(|key| Ok(format!("{}:{}", json!(key), serde_json::to_string(&row[key])?))).collect::<Result<Vec<_>>>()?;
+    Ok(format!("{{{}}}", fields.join(",")))
+}
+
+// Translate the Pest files into a new directory, format it, and only then replace the old one.
+fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     let started = Instant::now();
     let stage = tempfile::tempdir_in(&suite.tests)?;
     let options = suite.generated.path().join("translate.json");
@@ -730,7 +866,7 @@ fn translate(suite: &Suite, jobs: usize) -> Result<()> {
     fs::write(
         &options,
         serde_json::to_vec(&json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
-            "preserve_inactive": settings.preserve_inactive, "jobs": jobs}))?,
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only}))?,
     )?;
     let status = Command::new("php")
         .current_dir(&suite.root)
@@ -750,7 +886,7 @@ fn translate(suite: &Suite, jobs: usize) -> Result<()> {
         }
     }
     let translated: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
-    let shared = source::share(stage.path(), &translated)?;
+    source::share(stage.path(), &translated)?;
     for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 200)) {
         let status = Command::new("rustfmt")
             .args(["--edition", "2021", "--config", "max_width=120,use_small_heuristics=Max"])
@@ -759,33 +895,60 @@ fn translate(suite: &Suite, jobs: usize) -> Result<()> {
             .context("Cannot start rustfmt")?;
         ensure!(status.success(), "rustfmt rejected the translation; the previous files are unchanged");
     }
-    if suite.tests.join("manifest.json").is_file() {
-        for path in source::read_manifest(&suite.tests)?.keys() {
+    let mut kept = if suite.tests.join("manifest.json").is_file() { source::read_manifest(&suite.tests)? } else { BTreeMap::new() };
+    if !only.is_empty() {
+        source::merge(&suite.tests, stage.path())?;
+    }
+    {
+        for path in kept.keys().filter(|path| source::selected(only, path)) {
             let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
         }
     }
-    for path in source::shared_files(&suite.tests) {
-        let _ = fs::remove_file(path);
-    }
-    for path in &shared {
-        fs::rename(path, suite.tests.join(path.file_name().context("helpers file")?))?;
+    kept.retain(|path, _| !source::selected(only, path));
+    for path in source::shared_files(&suite.tests).into_iter().chain([suite.tests.join(source::ENUMS)]) {
+        let _ = fs::remove_file(&path);
+        let new = stage.path().join(path.file_name().context("file name")?);
+        if new.is_file() {
+            fs::rename(new, path)?;
+        }
     }
     for (from, to) in &files {
         fs::create_dir_all(to.parent().context("test directory")?)?;
         fs::rename(from, to)?;
     }
-    fs::rename(stage.path().join("manifest.json"), suite.tests.join("manifest.json"))?;
+    if kept.is_empty() {
+        fs::rename(stage.path().join("manifest.json"), suite.tests.join("manifest.json"))?;
+    } else {
+        kept.extend(manifest);
+        // One line per test file, as source.php writes them.
+        let rows = kept.iter().map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?))).collect::<Result<Vec<_>>>()?;
+        fs::write(suite.tests.join("manifest.json"), format!("{{\n{}\n}}\n", rows.join(",\n")))?;
+    }
     println!("Translated {} files in {:.1} s", files.len(), started.elapsed().as_secs_f64());
     Ok(())
 }
 
 pub fn main(args: &[String]) -> Result<()> {
-    let o = options(args)?;
+    let mut o = options(args)?;
     let mut suite = Suite::load(&o.config_path)?;
+    o.only = suite.select(&o.only)?;
     match o.phase.as_str() {
         "contexts" => return contexts(&suite),
-        "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers)),
-        _ => suite.plan(o.only.as_deref())?,
+        "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
+        "test" => {
+            // Translate what changed, and keep binaries and durations beside the configuration.
+            let stale = suite.stale(&o.only)?;
+            if !stale.is_empty() {
+                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
+            }
+            let home = suite.base.join(".laravel-test");
+            fs::create_dir_all(&home)?;
+            o.output.get_or_insert_with(|| home.join("out"));
+            o.cache.get_or_insert_with(|| home.join("cache"));
+            o.timings.get_or_insert_with(|| home.join("timings.json"));
+            suite.plan(&o.only)?
+        }
+        _ => suite.plan(&o.only)?,
     }
     let suite = suite;
     let output = o.output.clone().context("Set --output to a directory for the binaries")?;

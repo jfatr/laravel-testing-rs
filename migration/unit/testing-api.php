@@ -11,7 +11,6 @@ use PhpParser\Node\Scalar as S;
 trait UnitTestingApi
 {
     public bool $testingApi = false;
-    public string $defaultGuard = 'web';
     private array $responseVariables = [];
 
     private const array STATUS_CHECKS = ['assertOk','assertCreated','assertAccepted','assertMovedPermanently','assertFound',
@@ -82,7 +81,7 @@ trait UnitTestingApi
         if ($actor) {
             [$user,$guard] = self::plainArguments($actor)+[1=>null];
             $steps .= '.acting_as('.$this->borrowed($user).')';
-            if ($guard && !($guard instanceof S\String_ && $guard->value===$this->defaultGuard)) $steps .= '.guard('.$this->arg($guard).')';
+            if ($guard) $steps .= '.guard('.$this->arg($guard).')';
         }
         foreach ($prepares as $prepare) $this->call('context()->'.$prepare->name,$prepare);
         $uri = $this->arg($args[0]);

@@ -25,7 +25,7 @@ final class Suite
         $path = getenv('UNIT_SUITE');
         if (!$path || !is_file($path)) throw new \RuntimeException('Run through cargo laravel-test suite');
         $config = json_decode(file_get_contents($path),true,flags:JSON_THROW_ON_ERROR);
-        foreach (['root','database','databases','workers','pools','memory','reuse_postgres','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
+        foreach (['root','database','databases','workers','pools','memory','ini','reuse_postgres','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
         if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
@@ -38,6 +38,26 @@ final class Suite
     public static function root(): string
     {
         return self::config()['root'];
+    }
+
+    // The run's own directory, deleted at its end. Each forked slot replaces it with one inside.
+    public static function temporaryDirectory(): string
+    {
+        return realpath((string)getenv('UNIT_SUITE_TEMP')) ?: throw new \RuntimeException('Missing the temporary directory of the suite');
+    }
+
+    // A new temporary directory for this process and the ones it starts.
+    public static function useOwnTemporaryDirectory(): string
+    {
+        $directory = self::temporaryDirectory().'/unit-'.bin2hex(random_bytes(12));
+        if (!mkdir($directory,0700)) throw new \RuntimeException('Cannot create a temporary directory');
+        putenv("TMPDIR=$directory");
+        putenv("UNIT_SUITE_TEMP=$directory");
+        $process = getmypid();
+        register_shutdown_function(static function () use ($directory,$process): void {
+            if (getmypid()===$process) (new \Illuminate\Filesystem\Filesystem)->deleteDirectory($directory);
+        });
+        return $directory;
     }
 
     public static function memoryLimit(): string
@@ -97,20 +117,22 @@ final class Suite
     {
         $reuse = self::config()['reuse_postgres'];
         $unprepared = self::config()['unprepared'];
-        if (!$reuse && !$unprepared) return;
+        if ((!$reuse && !$unprepared) || $app->bound('db.connector.pgsql')) return;
         require_once __DIR__.'/connection.php';
         $app->instance('db.connector.pgsql',new ReusedPostgresConnector($reuse,$unprepared));
     }
 
-    // Boot from the configuration and routes compiled once by the pool.
-    public static function useCachedBoot(Application $app): void
+    // Boot the next application from the configuration and routes compiled once by the pool.
+    // Laravel asks for the configuration first, before any provider can open a connection.
+    public static function useCachedBoot(): void
     {
-        $app->instance('config_loaded_from_cache',true);
-        LoadConfiguration::alwaysUse(static fn()=>CachedState::$cachedConfig);
-        if (CachedState::$cachedRoutes===null) return;
-        $app->booting(static function () use ($app): void {
-            $app->instance('routes.cached',true);
-            RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
+        LoadConfiguration::alwaysUse(static function (Application $app): array {
+            self::useConnector($app);
+            if (CachedState::$cachedRoutes!==null) $app->booting(static function () use ($app): void {
+                $app->instance('routes.cached',true);
+                RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
+            });
+            return CachedState::$cachedConfig;
         });
     }
 
@@ -169,6 +191,18 @@ final class Suite
         if (self::$contexts===null) throw new \LogicException('Suite not initialized');
         if (!array_key_exists($path,self::$contexts)) throw new \RuntimeException("Unmapped test file $path. Regenerate the contexts map.");
         return self::$contexts[$path];
+    }
+
+    // Whether the case's file is one of the [[fresh]] files, which run in a new PHP process.
+    public static function fresh(string $case, string $directory): bool
+    {
+        return self::freshFile(self::source($case,$directory));
+    }
+
+    public static function freshFile(string $path): bool
+    {
+        return array_any(self::config()['fresh'],static fn($fresh)=>
+            $fresh['file']===$path && (!isset($fresh['os']) || $fresh['os']===PHP_OS_FAMILY));
     }
 
     // A case's source file, relative to the application root, from its batch report.

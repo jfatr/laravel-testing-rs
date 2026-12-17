@@ -4,6 +4,8 @@ Run the same scenario against a PHP server, a Rust application, or both. The def
 
 For handwritten Rust tests using Eloquent factories, see [Unit tests with an injected application](migration/UNIT.md#handwritten-eloquent-factory-tests).
 
+To translate a whole Pest suite and run it, see [Run a translated suite](migration/SUITE.md).
+
 ## Integration versions
 
 Install the packaged runner with Rust 1.99 or newer. For migration, install

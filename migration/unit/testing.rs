@@ -111,7 +111,7 @@ impl<'a> TestRequest<'a> {
         self
     }
 
-    /// The guard of [`acting_as`](Self::acting_as), when it isn't the default one.
+    /// The guard of [`acting_as`](Self::acting_as), when the test names one.
     fn guard(mut self, name: impl Into<Value>) -> Self {
         self.guard = name.into();
         self
@@ -587,6 +587,8 @@ fn contains(actual: &Value, expected: &Value) -> bool {
 fn same_json(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Array(a), Array(b)) => a.len() == b.len() && actual.is_list() == expected.is_list() && b.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| same_json(found, item))),
+        // PHP writes the float 1000.0 as the JSON number 1000.
+        (Int(a), Float(b)) | (Float(b), Int(a)) => *a as f64 == *b,
         _ => actual == expected,
     }
 }

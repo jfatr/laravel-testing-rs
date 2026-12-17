@@ -156,6 +156,13 @@ final class RustTidy
         return array_slice(PhpToken::tokenize('<?php '.$php),1);
     }
 
+    // 1 for an opening bracket and -1 for a closing one. The text of a string can look like either.
+    public static function turn(PhpToken $t): int
+    {
+        if ($t->is([T_ENCAPSED_AND_WHITESPACE,T_CONSTANT_ENCAPSED_STRING,T_INLINE_HTML])) return 0;
+        return in_array($t->text,['(','[','{','#[','${'],true) ? 1 : (in_array($t->text,[')',']','}'],true) ? -1 : 0);
+    }
+
     // A value written in PHP. Names of Rust variables that it reads are added to $names.
     private static function phpValue(string $code, array &$names): ?string
     {
@@ -216,8 +223,8 @@ final class RustTidy
     {
         $depth = 0;
         foreach (self::tokens($php) as $t) {
-            if (in_array($t->text,[')',']','}'],true)) --$depth;
-            elseif (in_array($t->text,['(','[','{'],true)) ++$depth;
+            if (self::turn($t)<0) --$depth;
+            elseif (self::turn($t)>0) ++$depth;
             elseif (!$depth && !$t->is([T_VARIABLE,T_STRING,T_NAME_FULLY_QUALIFIED,T_OBJECT_OPERATOR,T_DOUBLE_COLON])) return false;
         }
         return !str_starts_with($php,'(') && !str_starts_with($php,'[');
@@ -431,9 +438,9 @@ final class RustTidy
             $open = [];
             $drop = null;
             foreach ($tokens as $i=>$t) {
-                if (in_array($t->text,['(','[','{'],true)) $open[] = $i;
-                elseif (in_array($t->text,[')',']','}'],true)) {
-                    $start = array_pop($open);
+                if (self::turn($t)>0) $open[] = $i;
+                elseif (self::turn($t)<0) {
+                    $start = array_pop($open) ?? throw new RuntimeException("Unbalanced PHP: $php");
                     if ($t->text===')' && in_array(self::previous($tokens,$start),['','(','[',',','=>','='],true) &&
                         in_array(self::next($tokens,$i),['',')',']',',','=>'],true) && self::next($tokens,$start)!==')') $drop = [$start,$i];
                 }
@@ -457,9 +464,9 @@ final class RustTidy
         $tokens = self::tokens($php);
         $break = $closed = $stack = [];
         foreach ($tokens as $i=>$t) {
-            if ($t->text==='[') $stack[] = [$i,0];
-            elseif (in_array($t->text,['(','{'],true)) $stack[] = [-1,0];
-            elseif (in_array($t->text,[')','}',']'],true)) {
+            if ($t->text==='[' && self::turn($t)) $stack[] = [$i,0];
+            elseif (self::turn($t)>0) $stack[] = [-1,0];
+            elseif (self::turn($t)<0) {
                 $open = array_pop($stack);
                 if ($t->text===']' && $open[0]>=0) $closed[$open[0]] = $i;
             }
@@ -483,9 +490,9 @@ final class RustTidy
                 $text .= (str_ends_with(rtrim($text),',') ? '' : ',')."\n".str_repeat('    ',count(array_filter($levels))).$t->text;
                 continue;
             }
-            if (in_array($t->text,[')','}',']'],true)) array_pop($levels);
+            if (self::turn($t)<0) array_pop($levels);
             $text .= $t->text;
-            if (in_array($t->text,['(','{','['],true)) $levels[] = isset($break[$i]);
+            if (self::turn($t)>0) $levels[] = isset($break[$i]);
             if (isset($break[$i]) || $t->text===',' && end($levels)===true) {
                 $text .= "\n".str_repeat('    ',count(array_filter($levels)));
                 $space = true;
@@ -548,6 +555,7 @@ final class RustTidy
                 } else $subject = RustSource::plainValue($subject);
             }
             $method = strtolower(preg_replace('~(?<!^)[A-Z]~','_$0',$matcher));
+            while ($from>0 && strpbrk($code[$from-1]," \t")) --$from;
             $edits[] = [$from,$end+2-$from,(substr($code,$from-1,1)==="\n" ? '' : "\n")."{$m[1][0]}.expect($subject)".($m[2][0]==='!' ? '.not()' : '').".$method($value)?;"];
         }
         foreach (array_reverse($edits) as [$from,$length,$text]) $code = substr_replace($code,$text,$from,$length);
