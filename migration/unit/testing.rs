@@ -327,8 +327,7 @@ impl Response {
 
     #[track_caller]
     fn json(&self) -> &Value {
-        let json = self.json.get_or_init(|| parse_json(self.body.as_deref()?).filter(|json| !matches!(json, Null | Bool(false))));
-        json.as_ref().unwrap_or_else(|| panic!("expected a JSON response\n\n{}", self.excerpt()))
+        self.body_json().unwrap_or_else(|| panic!("expected a JSON response\n\n{}", self.excerpt()))
     }
 }
 
@@ -339,6 +338,58 @@ macro_rules! assert_statuses {
             self.assert_status($status)
         })*
     };
+}
+
+impl Application {
+    /// Run the PHP of one step. The suite build wrote it to a file under this id.
+    fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+        if code == "$this" {
+            // The test's own object, the same one for the whole case.
+            if let Some(test) = self.shared.borrow().tokens.get(&usize::MAX) {
+                return Ok(test.clone());
+            }
+            let test = self.call(id, args).map_err(|error| located(error, id, code))?;
+            self.shared.borrow_mut().tokens.insert(usize::MAX, test.clone());
+            return Ok(test);
+        }
+        if let [Object(object)] = args.as_slice() {
+            if let Some(value) = RESPONSES.with_borrow(|all| all.get(object)?.answer(code)) {
+                return Ok(value);
+            }
+        }
+        self.call(id, args).map_err(|error| located(error, id, code))
+    }
+}
+
+impl Response {
+    // What these steps read of a response. PHP answers the others, and reports an invalid body.
+    fn answer(&self, code: &str) -> Option<Value> {
+        let code = code.replace("(static fn(TestResponse $v) => $v)", "");
+        let read = |before: &str, after: &str| {
+            let name = code.strip_prefix(before)?.strip_suffix(after)?.trim_start_matches('(').trim_end_matches(')');
+            let name = name.strip_prefix('$')?;
+            name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()).then_some(())
+        };
+        if ["()", ")"].iter().any(|end| code.ends_with(end)) {
+            if read("responseStatus(", ")").or_else(|| read("", "->status()")).or_else(|| read("", "->getStatusCode()")).is_some() {
+                return Some(Int(self.status));
+            }
+            if read("responseOk(", ")").is_some() {
+                return Some(Bool(self.status == 200));
+            }
+            if read("", "->json()").is_some() {
+                return self.body_json().cloned();
+            }
+        }
+        let (response, path) = code.strip_suffix("')")?.split_once("->json('")?;
+        let name = response.strip_prefix('$')?;
+        let plain = name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) && !path.contains(['\'', '\\']);
+        plain.then(|| self.body_json().map(|json| descend(json, path)))?
+    }
+
+    fn body_json(&self) -> Option<&Value> {
+        self.json.get_or_init(|| parse_json(self.body.as_deref()?).filter(|json| !matches!(json, Null | Bool(false)))).as_ref()
+    }
 }
 
 // A translated test keeps every PHP value in a Value, also its responses.

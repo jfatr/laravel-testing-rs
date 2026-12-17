@@ -63,6 +63,10 @@ pub fn generate(
         }
         let cases = row["cases"].as_array().context("manifest cases")?;
         let isolated = fresh.contains(&path.as_str()) || cases.iter().any(|case| case[2].as_str() == Some("isolated"));
+        // Every test is in a group that phpunit.xml leaves out.
+        if cases.is_empty() && excluded.contains_key(&path) && row["inactive"].as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
         let folders: Vec<&str> = path.split('/').skip(1).collect();
         let group = folders[..folders.len().saturating_sub(1).min(2)].join("-");
         let source = if cases.is_empty() { None } else { Some(rust_path(dir, &path)?) };

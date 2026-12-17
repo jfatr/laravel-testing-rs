@@ -19,13 +19,13 @@ trait UnitNative
         'pack|unpack|gz(?:compress|uncompress|encode|decode|deflate|inflate)|date|mktime|gmdate|checkdate|basename|dirname|pathinfo|version_compare|similar_text|levenshtein|'.
         'app|resolve|config|route|url|request|tenancy|collect|now|today|data_get|data_set|data_fill|data_forget|head|last|tenant|fake|optional|value|tap|with|transform|blank|filled|e|__|trans|trans_choice|'.
         'class_basename|class_uses_recursive|image\w+|getimagesize\w*|mime_content_type|simplexml_load_string|libxml_\w+|iconv|utf8_\w+|filesize|filemtime|file|file_exists|file_get_contents|glob|realpath|'.
-        'hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
+        'token_get_all|token_name|hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
         'base_path|app_path|database_path|resource_path|lang_path|config_path|throw_if|throw_unless|once|literal|fluent|logger|str)$/D';
     private const NATIVE_CLASSES = '/^\\\\(?:App\\\\|Database\\\\|Carbon\\\\|Ramsey\\\\Uuid\\\\|PhpOffice\\\\|Spatie\\\\Permission\\\\|Laravel\\\\Pennant\\\\Feature$|Symfony\\\\Component\\\\ExpressionLanguage\\\\|LaravelJsonApi\\\\|GuzzleHttp\\\\|Psr\\\\|Symfony\\\\Component\\\\HttpFoundation\\\\|'.
         'Faker\\\\|Tests\\\\(?!(?:\\w+\\\\)*\\w*TestCase$)|Laravel\\\\Sanctum\\\\Sanctum$|Illuminate\\\\Testing\\\\TestResponse$|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
         'Illuminate\\\\Support\\\\(?:Once|Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
         'Illuminate\\\\Support\\\\Facades\\\\(?:Http|Config|URL|DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema)$|'.
-        '(?:DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
+        '(?:PhpToken|Symfony\\\\Component\\\\Finder\\\\(?:Finder|SplFileInfo)|SplFileInfo|FilesystemIterator|Recursive\w+|DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
         'Reflection\w+|\w*Exception|\w*Error|Throwable|UnitEnum|BackedEnum|DOM\w+|SimpleXMLElement|Imagick\w*|ZipArchive|finfo|NumberFormatter|IntlDateFormatter|Normalizer)$)/D';
     // Writers only run through a guard that keeps them in the temporary or storage roots.
     private const NATIVE_WRITERS = ['file_put_contents','unlink','mkdir','rmdir','touch','rename','copy','fopen'];

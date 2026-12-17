@@ -1068,12 +1068,6 @@ impl Application {
         Self::start_isolated(CASE.get())
     }
 
-    /// Run the PHP of one step. The suite build wrote it to a file under this id.
-    #[allow(dead_code)]
-    fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
-        self.call(id, args).map_err(|error| located(error, id, code))
-    }
-
     #[allow(dead_code)]
     fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         self.scalar(op, id, args).map_err(|error| located(error, id, code))
