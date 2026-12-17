@@ -1346,8 +1346,9 @@ final class TemporaryFiles
             $code .= $text;
         }
         if ($code!==null && !preg_match('/\b(?:TemporaryFiles|FixtureStreams|FixtureEnvironment|FixtureChild)::/',$code)) return;
-        self::$present = [];
-        foreach (@scandir('/tmp',SCANDIR_SORT_NONE) ?: [] as $name) self::$present[$name] = @lstat('/tmp/'.$name)['ino'] ?? null;
+        // Names only: a stat per entry costs ten times more. A name that existed before
+        // stays refused, even if the application replaces it.
+        self::$present = array_flip(@scandir('/tmp',SCANDIR_SORT_NONE) ?: []);
     }
 
     // Application code may hardcode /tmp. Accept what this process has just made there.
@@ -1356,7 +1357,7 @@ final class TemporaryFiles
     {
         $name = explode('/',substr($path,5))[0];
         $top = '/tmp/'.$name;
-        if (self::$present===null || (isset(self::$present[$name]) && self::$present[$name]===(@lstat($top)['ino'] ?? null))) return false;
+        if (self::$present===null || isset(self::$present[$name])) return false;
         $parent = dirname($path);
         // An unused UUID is a new output file that the application is about to fill.
         if ($parent==='/tmp' && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D',basename($path)) &&
