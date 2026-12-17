@@ -36,7 +36,9 @@ if (!$app->environment('testing') || config('database.connections.'.config('data
     config('database.connections.'.config('database.default').'.url')) {
     throw new \RuntimeException('Refusing unexpected database configuration');
 }
-Suite::hook('boot')?->__invoke($app);
+putenv("UNIT_SUITE_QUEUE=$queue");
+$files = json_decode(file_get_contents("$queue/files"),true,flags:JSON_THROW_ON_ERROR);
+Suite::hook('boot')?->__invoke($app,$files);
 $_SERVER['LARAVEL_PARALLEL_TESTING'] = 1;
 // The worker checks Laravel's parallel token before it fakes a disk.
 putenv('UNIT_OCTANE_DISKS=token');

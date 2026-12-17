@@ -60,7 +60,19 @@ function runPoolBatch(string $dir, int $slots, string $binary, int $index, strin
                         putenv('UNIT_OCTANE_SLOT='.($offset+$i+1));
                         [$worker,$context,$spawn] = (static fn()=>require $bootstrap)();
                         if ($reuse) serveBatch($worker,[$in,$out],$bindings,$context,(string)$index,$match[1]);
-                        if ($spawn && $spawn($match[1],dirname($bindings))) {
+                        $private = $spawn && $spawn($match[1],dirname($bindings));
+                        if ($private && Suite::config()['isolated']==='fork') {
+                            // A fork of the booted slot, with its own temporary directory.
+                            $temp = realpath(sys_get_temp_dir()).'/unit-'.bin2hex(random_bytes(12));
+                            if (!mkdir($temp,0700)) throw new \RuntimeException('Cannot create private case directory');
+                            define('UNIT_PRIVATE_TEMP',$temp);
+                            // serveCase exits the child.
+                            register_shutdown_function(static fn()=>(new \Illuminate\Filesystem\Filesystem)->deleteDirectory($temp));
+                            fwrite($out,"isolated\n");
+                            serveCase($worker,[$in,$out],$bindings,$context,false,$match[1]);
+                            exit(0);
+                        }
+                        if ($private) {
                             $temp = realpath(sys_get_temp_dir()).'/unit-'.bin2hex(random_bytes(12));
                             if (!mkdir($temp,0700)) throw new \RuntimeException('Cannot create private case directory');
                             try {

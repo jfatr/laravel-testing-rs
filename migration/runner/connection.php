@@ -14,9 +14,19 @@ final class ReusedPostgresConnector extends PostgresConnector
     private static ?array $settings = null;
     private bool $connected = false;
 
+    public function __construct(private readonly bool $reuse, private readonly bool $unprepared) {}
+
+    // PDO sends PREPARE, EXECUTE and DEALLOCATE for every query. Unprepared, it sends
+    // the statement and its typed parameters in one message: PostgreSQL still binds them.
+    public function getOptions(array $config)
+    {
+        $options = parent::getOptions($config);
+        return $this->unprepared ? $options+[\Pdo\Pgsql::ATTR_DISABLE_PREPARES=>true] : $options;
+    }
+
     public function createConnection($dsn, array $config, array $options): \PDO
     {
-        if (($config['name'] ?? null)!==config('database.default') || $this->connected ||
+        if (!$this->reuse || ($config['name'] ?? null)!==config('database.default') || $this->connected ||
             ($config['database'] ?? null)!==getenv('DB_DATABASE')) {
             return parent::createConnection($dsn,$config,$options);
         }

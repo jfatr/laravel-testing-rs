@@ -34,6 +34,9 @@ struct Config {
     prefix: String,
     /// The project's hook file.
     hooks: Option<PathBuf>,
+    /// A trait of the hook file that every context class uses.
+    #[serde(rename = "trait")]
+    project_trait: Option<String>,
     /// DB_DATABASE of the run. It must end with _testing or _test.
     database: String,
     /// Every database each worker gets its own copy of. Default: [database].
@@ -47,6 +50,13 @@ struct Config {
     memory: String,
     #[serde(default)]
     reuse_postgres: bool,
+    /// Send queries without server-side prepared statements.
+    #[serde(default)]
+    unprepared: bool,
+    /// How a case that needs its own PHP process runs: "process" starts PHP
+    /// again; "fork" forks the booted slot with a private temporary directory.
+    #[serde(default = "process")]
+    isolated: String,
     #[serde(default = "yes")]
     cached_boot: bool,
     /// Directories whose batches share the pool's boot.
@@ -92,6 +102,9 @@ fn pools() -> usize {
 }
 fn memory() -> String {
     "512M".into()
+}
+fn process() -> String {
+    "process".into()
 }
 fn yes() -> bool {
     true
@@ -236,7 +249,6 @@ impl Build<'_> {
             );
             item["path"] = json!(path);
         }
-        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
         for file in ["bindings.php", "strict.php"] {
             let _ = fs::remove_file(dest.join(file));
             if source.join(file).is_file() {
@@ -244,6 +256,7 @@ impl Build<'_> {
             }
         }
         fs::copy(self.suite.asset("unit/adapter.php"), dest.join("adapter.php"))?;
+        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
         fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
         let binary = dest.join("run");
         let command: Vec<String> = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name"]
@@ -521,6 +534,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "pools": pools,
         "memory": config.memory,
         "reuse_postgres": config.reuse_postgres,
+        "unprepared": config.unprepared,
+        "isolated": config.isolated,
         "cached_boot": config.cached_boot,
         "shared": config.shared,
         "fresh": config.fresh,
@@ -600,7 +615,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         let report = json!({
             "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
                 "octane": true, "workers": workers, "pools": pools, "pipeline": pipeline,
-                "cached_boot": config.cached_boot, "reuse_postgres": config.reuse_postgres, "shared": config.shared,
+                "cached_boot": config.cached_boot, "reuse_postgres": config.reuse_postgres,
+                "unprepared": config.unprepared, "isolated": config.isolated, "shared": config.shared,
                 "fresh": config.fresh.len()},
             "seconds": elapsed,
             "expected": expected,
@@ -648,6 +664,7 @@ fn contexts(suite: &Suite) -> Result<()> {
         .arg(suite.asset("runner/contexts.php"))
         .arg(&suite.config.prefix)
         .arg(&target)
+        .args(&suite.config.project_trait)
         .stdin(Stdio::null())
         .status()?;
     ensure!(status.success(), "Cannot build the contexts map");

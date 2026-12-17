@@ -25,9 +25,10 @@ final class Suite
         $path = getenv('UNIT_SUITE');
         if (!$path || !is_file($path)) throw new \RuntimeException('Run through cargo laravel-test suite');
         $config = json_decode(file_get_contents($path),true,flags:JSON_THROW_ON_ERROR);
-        foreach (['root','database','databases','workers','pools','memory','reuse_postgres','cached_boot','fresh','limits','shared'] as $key) {
+        foreach (['root','database','databases','workers','pools','memory','reuse_postgres','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
+        if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
         if (!str_ends_with($config['database'],'_testing') && !str_ends_with($config['database'],'_test')) {
             throw new \RuntimeException('The suite database name must end with _testing or _test');
         }
@@ -45,7 +46,8 @@ final class Suite
     }
 
     // The project's hook file returns an array of optional closures:
-    //   boot(Application): once in the controller, before the worker databases are prepared
+    //   boot(Application, array $files): once in the controller, before the worker databases are prepared;
+    //     Suite::loadContexts() gives it the context classes
     //   prepare(int $token): prepare one worker database (default: Laravel's ParallelTesting callbacks)
     //   pool(Application, array $files): once in each pool, after boot; preload what every case reads
     //   application(Application): each time a test case creates its application
@@ -91,6 +93,15 @@ final class Suite
         }
     }
 
+    public static function useConnector(Application $app): void
+    {
+        $reuse = self::config()['reuse_postgres'];
+        $unprepared = self::config()['unprepared'];
+        if (!$reuse && !$unprepared) return;
+        require_once __DIR__.'/connection.php';
+        $app->instance('db.connector.pgsql',new ReusedPostgresConnector($reuse,$unprepared));
+    }
+
     // Boot from the configuration and routes compiled once by the pool.
     public static function useCachedBoot(Application $app): void
     {
@@ -126,16 +137,24 @@ final class Suite
     public static function initialize(Application $app, array $files): void
     {
         if (self::$contexts!==null) return;
+        self::loadContexts();
+        self::hook('pool')?->__invoke($app,$files);
+    }
+
+    // The contexts map, with what its classes need: Pest's files and the project's hooks.
+    public static function loadContexts(): array
+    {
+        if (self::$contexts!==null) return self::$contexts;
         $root = self::root();
         (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',$root.'/phpunit.xml']);
         \Pest\TestSuite::getInstance($root,'tests');
         (new \Pest\Bootstrappers\BootFiles)->boot();
         require_once __DIR__.'/lifecycle.php';
+        self::hook('boot');
         $map = self::config()['contexts'] ?? null;
         $contexts = $map ? require $map : [];
         if (!is_array($contexts)) throw new \RuntimeException('The contexts map must return an array');
-        self::$contexts = $contexts;
-        self::hook('pool')?->__invoke($app,$files);
+        return self::$contexts = $contexts;
     }
 
     // The context class of a test file, or null for a test that runs without Laravel.

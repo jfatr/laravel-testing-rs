@@ -12,7 +12,7 @@ use Pest\TestSuite;
 trait FeatureLifecycle
 {
     public $app;
-    private string $featurePath = '';
+    protected string $featurePath = '';
     private bool $booted = false;
 
     public function scenario(): void {}
@@ -50,16 +50,14 @@ trait FeatureLifecycle
         if (Suite::$sharedBatch && Suite::config()['cached_boot'] && !$this->booted) {
             $this->booted = true;
             $app = require Suite::root().'/bootstrap/app.php';
-            if (Suite::config()['reuse_postgres']) {
-                require_once __DIR__.'/connection.php';
-                $app->instance('db.connector.pgsql',new ReusedPostgresConnector);
-            }
+            Suite::useConnector($app);
             Suite::useCachedBoot($app);
             $app->make(Kernel::class)->bootstrap();
         } else {
             if ($this->booted) Suite::forgetCachedBoot();
             $this->booted = true;
             $app = parent::createApplication();
+            Suite::useConnector($app);
         }
         Suite::hook('application')?->__invoke($app);
         return $app;

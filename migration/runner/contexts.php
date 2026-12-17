@@ -7,8 +7,10 @@ declare(strict_types=1);
 // A file without a test case runs without Laravel: the map holds null for it.
 use Pest\TestSuite;
 
-[,$prefix,$target]=$argv+[1=>null,null];
-if (!$target) exit("Usage: build-contexts.php PREFIX FILE\n");
+[,$prefix,$target,$project]=$argv+[1=>null,null,null];
+// The project's own trait, declared in its hook file, joins every context class.
+$project=$project ? "    use \\$project;\n" : '';
+if (!$target) exit("Usage: contexts.php PREFIX FILE [TRAIT]\n");
 $root=getcwd();
 require $root.'/vendor/autoload.php';
 $suite=TestSuite::getInstance($root,'tests');
@@ -93,7 +95,7 @@ foreach ($files as $file) {
             str_starts_with($property->getDeclaringClass()->getName(),'Tests\\'))
             $properties.="    public ".typeName($property->getType())." \$".$property->getName().";\n";
     foreach ($traits as $trait) localDeclarations($trait,$preambles);
-    $classes[$name]="class $name extends \\$base {\n    use \\PestRustUnit\\FeatureLifecycle;\n".
+    $classes[$name]="class $name extends \\$base {\n    use \\PestRustUnit\\FeatureLifecycle;\n$project".
         implode('',array_map(static fn($trait)=>"    use \\$trait;\n",$traits)).$properties."}\n";
     $contexts[$file]=$name;
 }

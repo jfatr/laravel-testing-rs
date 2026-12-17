@@ -709,6 +709,18 @@ impl Application {
         Self::cli(Some(CaseDirectory::create()?), None)
     }
 
+    /// A case that needs its own PHP process. A pool runs it in a private slot,
+    /// which the batch report lists; elsewhere it starts PHP itself.
+    #[allow(dead_code)]
+    fn start_isolated(name: &'static str) -> Result<Self> {
+        if std::env::var_os("UNIT_OCTANE_DIR").is_some()
+            && std::env::var_os("UNIT_OCTANE_CHANNELS").is_some()
+        {
+            return Self::start_case(name);
+        }
+        Self::isolated()
+    }
+
     fn start() -> Result<Self> {
         Self::start_with(None)
     }

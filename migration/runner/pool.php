@@ -44,8 +44,7 @@ try {
     putenv('UNIT_OCTANE_SOCKETS=1');
     putenv('UNIT_OCTANE_NAMED=1');
     putenv("UNIT_OCTANE_DIR=$dir");
-    putenv("UNIT_SUITE_QUEUE=$queue");
-    putenv("UNIT_OCTANE_WORKERS=$slots");
+        putenv("UNIT_OCTANE_WORKERS=$slots");
     foreach (readyBatches($order,$runs,$queue) as $index) {
         // mkdir is an atomic claim shared by all pools. A batch without its
         // completion record fails the run, even if a pool exits early.

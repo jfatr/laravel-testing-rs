@@ -5323,7 +5323,7 @@ final class PestCompiler
             return $rendered;
         }
         if ($this->calls) array_unshift($this->lines,$this->privateTemp
-            ? 'let mut app = Application::isolated()?;' : 'let mut app = Application::start_case("case_'.$i.'")?;');
+            ? 'let mut app = Application::start_isolated("case_'.$i.'")?;' : 'let mut app = Application::start_case("case_'.$i.'")?;');
         if ($this->fakeDisk || $this->testingLinks) {
             // Laravel suffixes Storage::fake roots with the parallel token. Explicit
             // testing paths and symlinks may still be shared, so always lock those.
@@ -5344,7 +5344,7 @@ final class PestCompiler
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,
             'octaneSandbox'=>$this->calls>0 && !$this->context && !$this->freshApplication &&
                 !$this->privateTemp && !$this->testingLinks && !$this->fakeDisk,
-            'line'=>$x->getStartLine()],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
+            'line'=>$x->getStartLine(),...($this->calls && $this->privateTemp ? ['isolated'=>true] : [])],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
     }
 
     public function compile(string $source, ?string $path = null, ?BrowserCompiler $browser = null, ?array $tree = null): array
@@ -5380,7 +5380,12 @@ final class PestCompiler
                 $summary['incomplete'][] = ['file'=>$index,'review'=>$report['review']];
             }
             foreach (['declared','standalone','service'] as $key) $summary[$key] += $report[$key];
-            foreach ($report['cases'] as $case) $summary['cases'][] = ['file'=>$index]+$case;
+            foreach ($report['cases'] as $case) {
+                // Cases that need a PHP process of their own, by name: a pool gives each one a private slot.
+                if ($case['isolated'] ?? false) $summary['isolated'][] = $case['rust'];
+                unset($case['isolated']);
+                $summary['cases'][] = ['file'=>$index]+$case;
+            }
             foreach ($report['inactive'] ?? [] as $case) $summary['inactive'][] = ['file'=>$index]+$case;
             unset($report['cases'],$report['review'],$report['inactive']);
             $summary['files'][] = ['path'=>$path]+$report;
