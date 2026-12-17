@@ -8,6 +8,7 @@ use Illuminate\Contracts\Console\Kernel;
 // One pool: php pool.php SLOTS OFFSET QUEUE BINARY...
 // It boots the application once and forks a child per case slot.
 require_once __DIR__.'/temporary.php';
+require_once __DIR__.'/functions.php';
 require_once __DIR__.'/suite.php';
 require_once dirname(__DIR__).'/unit/octane-task.php';
 require_once __DIR__.'/dispatch.php';
@@ -35,6 +36,7 @@ $check = $order;
 sort($check);
 if ($check!==array_keys($runs)) throw new \RuntimeException('Invalid batch schedule');
 Suite::initialize($shared->application(),$files);
+Suite::rememberMissingServiceNames();
 foreach (array_keys($shared->application()['db']->getConnections()) as $name) $shared->application()['db']->purge($name);
 // Short: the path of a Unix socket has at most 103 bytes.
 $dir = Suite::temporaryDirectory().'/u'.bin2hex(random_bytes(4));

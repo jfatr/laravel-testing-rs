@@ -137,15 +137,20 @@ final class Suite
 
     // Boot the next application from the configuration and routes compiled once by the pool.
     // Laravel asks for the configuration first, before any provider can open a connection.
+    private static ?array $bootConfig = null;
+
     public static function useCachedBoot(): void
     {
+        self::$bootConfig = CachedState::$cachedConfig;
+        require_once __DIR__.'/scans.php';
         LoadConfiguration::alwaysUse(static function (Application $app): array {
             self::useConnector($app);
+            BootScans::reuse($app);
             if (CachedState::$cachedRoutes!==null) $app->booting(static function () use ($app): void {
                 $app->instance('routes.cached',true);
                 RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
             });
-            return CachedState::$cachedConfig;
+            return self::$bootConfig;
         });
     }
 
@@ -158,6 +163,8 @@ final class Suite
     public static function compileBoot(Application $app): void
     {
         if (CachedState::$cachedConfig!==null) return;
+        require_once __DIR__.'/scans.php';
+        BootScans::compile($app);
         CachedState::$cachedConfig = $app['config']->all();
         $routes = $app['router']->getRoutes();
         $routes->refreshNameLookups();
@@ -168,6 +175,25 @@ final class Suite
             // Two routes with one name cannot be cached, as in route:cache. Cases register their routes.
             fwrite(STDERR,'Routes are not cached: '.$error->getMessage()."\n");
         }
+    }
+
+    // On each make(), the container asks whether the service name, such as "config" or "db",
+    // is a subclass of every type that has a before-resolving callback. PHP then runs every
+    // autoloader for that name. Run them once for a name that is not a class: a lower-case
+    // name without a namespace. The autoloaders registered later still run.
+    public static function rememberMissingServiceNames(): void
+    {
+        $loaders = spl_autoload_functions();
+        foreach ($loaders as $loader) spl_autoload_unregister($loader);
+        spl_autoload_register(static function (string $class) use ($loaders): void {
+            static $missing = [];
+            if (isset($missing[$class])) return;
+            foreach ($loaders as $loader) {
+                $loader($class);
+                if (class_exists($class,false) || interface_exists($class,false) || trait_exists($class,false)) return;
+            }
+            if (preg_match('/^[a-z][a-z0-9._-]*$/D',$class)) $missing[$class] = true;
+        });
     }
 
     private static ?array $contexts = null;

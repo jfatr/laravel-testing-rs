@@ -11,6 +11,7 @@ use Laravel\Octane\Octane;
 
 // The bootstrap of each case slot, forked from a pool, or of a case that
 // needs a new PHP process. It returns [worker, context factory, spawn rule].
+require_once __DIR__.'/functions.php';
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/permits.php';
 $slot = getenv('UNIT_OCTANE_SLOT');

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+use Illuminate\Foundation\Testing\CachedState;
 use Pest\TestSuite;
 
 // Every class of the contexts map uses this trait. Rust reaches the test's
@@ -47,10 +48,20 @@ trait FeatureLifecycle
     // The project's own createApplication() always runs.
     public function createApplication(): \Illuminate\Foundation\Application
     {
-        if ($this->booted) Suite::forgetCachedBoot();
-        elseif (Suite::$sharedBatch && Suite::config()['cached_boot']) Suite::useCachedBoot();
+        $cached = !$this->booted && Suite::$sharedBatch && Suite::config()['cached_boot'];
+        if ($cached) Suite::useCachedBoot();
+        elseif ($this->booted) Suite::forgetCachedBoot();
         $this->booted = true;
-        $app = parent::createApplication();
+        // With a cached configuration and the WithCachedConfig trait, Laravel replaces the suite's
+        // resolver before the application boots. Hide it until then.
+        $config = CachedState::$cachedConfig;
+        if ($cached) CachedState::$cachedConfig = null;
+        try {
+            $app = parent::createApplication();
+        } finally {
+            CachedState::$cachedConfig = $config;
+        }
+        if ($cached) BootScans::finish($app);
         Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
         return $app;
