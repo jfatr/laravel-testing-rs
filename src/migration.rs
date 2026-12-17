@@ -58,7 +58,9 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/octane-bootstrap.php",
     "unit/octane-task.php",
     "unit/page.cjs",
+    "unit/native.php",
     "unit/page.php",
+    "unit/readable.php",
     "unit/references.php",
     "unit/runtime.rs",
     "unit/sources.php",
@@ -72,4 +74,48 @@ pub fn extract(root: &Path) -> Result<()> {
         fs::write(path, body)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FILES;
+
+    // Every file a packaged script loads through __DIR__ must be packaged too:
+    // the installed binary has no repository to fall back on.
+    #[test]
+    fn packaged_scripts_only_load_packaged_files() {
+        let names: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        let mut missing = Vec::new();
+        for (name, body) in FILES {
+            if !name.ends_with(".php") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(body);
+            let dir = name.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for part in text.split("__DIR__.'/").skip(1) {
+                let Some(target) = part.split('\'').next() else { continue };
+                if target.is_empty() || target.contains('$') || target.ends_with('/') {
+                    continue;
+                }
+                let mut path: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
+                for piece in target.split('/') {
+                    match piece {
+                        ".." => {
+                            path.pop();
+                        }
+                        "." | "" => {}
+                        piece => path.push(piece),
+                    }
+                }
+                let resolved = path.join("/");
+                // Only files that live in this source tree are packaged.
+                if std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migration").join(&resolved).is_file()
+                    && !names.contains(&resolved.as_str())
+                {
+                    missing.push(format!("{name} loads {resolved}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not packaged: {missing:#?}");
+    }
 }
