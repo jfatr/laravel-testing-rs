@@ -80,20 +80,22 @@ trait UnitFakes
             '\\Laravel\\Ai\\AnonymousAgent'=>['assertPrompted','assertNeverPrompted','assertNotPrompted'],
             default=>[],
         };
-        // BusFake reflects the first matcher in a chain to find the job class.
+        // BusFake reflects every matcher in a chain to find its job class.
         if ($class===$prefix.'Bus' && $method==='assertChained' &&
-            ($chain=$call->args[0]->value ?? null) instanceof E\Array_ &&
-            ($item=$chain->items[0] ?? null) && !$item->key && !$item->unpack &&
-            ($item->value instanceof E\ArrowFunction || $item->value instanceof E\Closure)) {
-            $type=$item->value->params[0]->type ?? null;
-            must($type instanceof Name,$item->value,'typed first job in chain');
-            $callback=$this->callback($item->value);
-            $wrapped=$this->invoke('static fn('.$this->name($type).' $job) => $args[0]($job)',[$callback]);
+            ($chain=$call->args[0]->value ?? null) instanceof E\Array_) {
+            $chain=clone $chain;
+            foreach ($chain->items as $index=>$item) {
+                if (!$item || $item->key || $item->unpack ||
+                    !($item->value instanceof E\ArrowFunction || $item->value instanceof E\Closure)) continue;
+                $type=$item->value->params[0]->type ?? null;
+                must($type instanceof Name,$item->value,'typed job in chain');
+                $wrapped=$this->invoke('static fn('.$this->name($type).' $job) => $args[0]($job)',[$this->callback($item->value)]);
+                $chain->items[$index]=clone $item;
+                $chain->items[$index]->value=new E\Variable('matcher',['rustReceiver'=>$wrapped]);
+            }
             $call=clone $call;
             $call->args[0]=clone $call->args[0];
-            $call->args[0]->value=$chain=clone $chain;
-            $chain->items[0]=clone $item;
-            $chain->items[0]->value=new E\Variable('matcher',['rustReceiver'=>$wrapped]);
+            $call->args[0]->value=$chain;
         }
         if (in_array($class,[$prefix.'Bus',$prefix.'Queue'],true) &&
             in_array($method,['assertDispatchedTimes','assertPushedTimes','assertDispatched','assertPushed'],true) &&

@@ -29,6 +29,59 @@ final class Processor {
     public function raiseError(): int { throw new \LogicException('unexpected branch'); }
     public static function fail(): int { throw new \LogicException('unexpected branch'); }
 }
+final class Vault {
+    protected function secret(int $n): int { return 40+$n; }
+}
+PHP
+mkdir -p "$dest/sample/app" "$dest/sample/tests/Unit"
+cat > "$dest/sample/app/Ledger.php" <<'PHP'
+<?php
+namespace App;
+final class Ledger {
+    public static array $log = [];
+    public static function take(): array { $log = self::$log; self::$log = []; return $log; }
+    public function fill(int $n, ?array &$found = null, ?string &$label = null): int { $found[] = $n; $label = 'n'.$n; return $n; }
+    public static function rows(): \Generator { try { yield 1; yield 2; } finally { self::$log[] = 'closed'; } }
+}
+PHP
+cat > "$dest/sample/app/Restore.php" <<'PHP'
+<?php
+namespace App;
+final class Restore {
+    public function __destruct() { Ledger::$log[] = 'restored'; }
+}
+PHP
+cat "$dest/sample/app/Ledger.php" <(tail -n +3 "$dest/sample/app/Restore.php") > "$dest/ledger.php"
+cat > "$dest/sample/tests/Unit/LedgerTest.php" <<'PHP'
+<?php
+use App\Ledger;
+use App\Restore;
+function fillLedger(Ledger $ledger): array {
+    $found=[];
+    $total=$ledger->fill(3,$found)+$ledger->fill(4,$found);
+    return [$total,$found];
+}
+test('application methods write to local arguments',function(){
+    $ledger=new Ledger;
+    $label=null;
+    $ledger->fill(5,label: $label);
+    expect($label)->toBe('n5')->and(fillLedger($ledger))->toBe([7,[3,4]]);
+});
+test('an exception leaves and closes a generator',function(){
+    try {
+        foreach (Ledger::rows() as $row) {
+            throw new RuntimeException('stop');
+        }
+    } catch (RuntimeException $error) {
+        expect($error->getMessage())->toBe('stop');
+    }
+    expect(Ledger::take())->toBe(['closed']);
+});
+test('unset runs a fixture destructor',function(){
+    $restore=new Restore;
+    unset($restore);
+    expect(Ledger::take())->toBe(['restored']);
+});
 PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
@@ -396,6 +449,7 @@ function base_path(string $path): string { return database_path(substr($path,9))
 function app(): object { return new class {
     public function environment(string $name): bool { return $name==='testing'; }
 }; }
+function config(string $key): mixed { return $key==='app.env' ? 'testing' : null; }
 PHP
 echo '<?php return 42;' > "$dest/operations/example.php"
 printf 'sample' > "$dest/input.txt"
@@ -462,12 +516,12 @@ PHP
 php migration/unit.php "$dest/files.php" "$dest/files"
 rustc --edition 2021 --test -D warnings "$dest/files/tests.rs" -o "$dest/files/run"
 if TMPDIR="$dest/tmp" "$dest/files/run" --nocapture > "$dest/files.log" 2>&1; then exit 1; fi
-grep -q '0 passed; 6 failed' "$dest/files.log"
-grep -q 'Expected a case-local directory' "$dest/files.log"
-grep -q 'failure' "$dest/files.log"
-test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 3
-test "$(cat "$dest/keep")" = unchanged
-test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+{ grep -q '0 passed; 6 failed' "$dest/files.log" &&
+  grep -q 'Expected a case-local directory' "$dest/files.log" &&
+  grep -q 'failure' "$dest/files.log" &&
+  test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 3 &&
+  test "$(cat "$dest/keep")" = unchanged &&
+  test -z "$(find "$dest/tmp" -mindepth 1 -print)"; } || { cat "$dest/files.log"; find "$dest/tmp" -mindepth 1; exit 1; }
 
 cat > "$dest/private-stream.php" <<'PHP'
 <?php
@@ -614,6 +668,25 @@ test('increment inside a lazy condition',function(){
     }
     expect($guard)->toBe(3);
 });
+test('array union keeps the left value',function(){
+    $left=['a'=>1,'b'=>null];
+    $union=$left+['b'=>2,'c'=>3];
+    expect($union)->toBe(['a'=>1,'b'=>null,'c'=>3]);
+});
+test('functions that write their first argument keep it across iterations',function(){
+    $batches=[[1,2],[],[3]];
+    $items=[];
+    foreach ($batches as $batch) {
+        array_push($items,...$batch);
+    }
+    expect($items)->toBe([1,2,3]);
+    $queue=['a','b','c'];
+    $seen=[];
+    foreach ([1,2] as $turn) {
+        $seen[]=array_shift($queue);
+    }
+    expect($seen)->toBe(['a','b'])->and($queue)->toBe(['c']);
+});
 test('last reference stays attached to an object',function(){
     $box=(object)['letters'=>['a','b']];
     foreach ($box->letters as &$letter) {}
@@ -621,7 +694,108 @@ test('last reference stays attached to an object',function(){
     unset($letter);
     expect($box->letters)->toBe(['a','c']);
 });
+function doubledRow(int $n): array { return ['n'=>$n,'twice'=>App\Processor::twice($n)]; }
+test('closures and helpers without checks run in PHP',function(){
+    $offset=10;
+    $rows=array_map(fn(int $n): array=>doubledRow($n+$offset),[1,2]);
+    $offset=20;
+    expect($rows)->toBe([['n'=>11,'twice'=>22],['n'=>12,'twice'=>24]]);
+    $seen=[];
+    App\Processor::apply([1,2],function(int $n) use (&$seen): int {
+        expect($n)->toBeGreaterThan(0);
+        $seen[]=$n;
+        return $n;
+    });
+    expect($seen)->toBe([1,2]);
+});
+test('joined calls keep the order of their operands',function(){
+    $processor=new App\Processor;
+    $before=App\Processor::once();
+    $pair=[App\Processor::once(),$processor->next(App\Processor::once())->values()['id'],App\Processor::once()];
+    expect($pair)->toBe([$before+1,7,$before+3]);
+});
+test('a bound closure reaches protected members',function(){
+    $vault=new App\Vault;
+    $extra=2;
+    $value=(fn()=>$this->secret($extra))->call($vault);
+    expect($value)->toBe(42);
+});
+test('memory measured around a step stays in PHP',function(){
+    foreach (['small'=>10,'large'=>2000] as $shape=>$size) {
+        $before=memory_get_usage();
+        $kept=array_fill(0,$size,'value');
+        $retained=memory_get_usage()-$before;
+        expect($retained)->toBeGreaterThan($size*8,$shape);
+        unset($kept);
+    }
+});
+test('a loop with value checks runs in PHP and counts them',function(){
+    $seen=0;
+    foreach ([1,2,3] as $n) {
+        $twice=App\Processor::twice($n);
+        $label=str_repeat('x',$n);
+        if ($n>1) {
+            expect($twice)->toBe($n*2,json_encode(['n'=>$n]))
+                ->and(strlen($label))->toBeGreaterThan(1);
+        }
+        expect([$n,$twice])->toContain($n*2)->toHaveCount(2)
+            ->and(['a'=>['b'=>$n]])->toHaveKey('a.b')->not->toHaveKey('a.c')
+            ->and(new ArrayIterator([$n,'x']))->toContain('x')->not->toContain('y')
+            ->and($label)->not->toBeEmpty()->toStartWith('x');
+        $seen++;
+    }
+    expect($seen)->toBe(3);
+});
+test('a loop without checks runs in PHP and keeps its writes',function(){
+    $rows=[];
+    $total=0;
+    $untouched='same';
+    for ($i=0;$i<3;$i++) {
+        $rows[$i]['twice']=array_map(fn($n)=>App\Processor::twice($n)+$total-$total,[$i])[0]+intval('0')*abs(0);
+        $total+=$i;
+    }
+    expect($rows)->toBe([['twice'=>0],['twice'=>2],['twice'=>4]])
+        ->and($total)->toBe(3)
+        ->and($untouched)->toBe('same');
+});
+test('reads of a local array follow PHP keys',function(){
+    $data=['7'=>'seven','a'=>['b'=>null,'c'=>3],'x'=>null];
+    $key='7';
+    $found=[];
+    foreach (['7','a','x','y'] as $name) {
+        $found[]=isset($data[$name]);
+    }
+    expect($found)->toBe([true,true,false,false])
+        ->and($data[$key])->toBe('seven')
+        ->and($data['a']['b'] ?? 'default')->toBe('default')
+        ->and($data['a']['c'] ?? 'default')->toBe(3)
+        ->and($data['y']['z'] ?? 'default')->toBe('default')
+        ->and(count($data))->toBe(3);
+});
 PHP
 php migration/unit.php "$dest/loops.php" "$dest/loops" || { cat "$dest/loops/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/loops/tests.rs" -o "$dest/loops/run"
+grep -q "function native_doubledRow_" "$dest/loops/bindings.php" || grep -q "function native_doubledRow_" "$dest/loops/strict.php"
+grep -q 'for (\$i = 0; \$i < 3; \$i++)' "$dest/loops/bindings.php" "$dest/loops/strict.php"
 UNIT_BOOTSTRAP="$dest/service.php" "$dest/loops/run"
+grep -q 'native_check($__checks, .toContain.' "$dest/loops/bindings.php" "$dest/loops/strict.php"
+cat > "$dest/checkfail.php" <<'PHP'
+<?php
+test('a failing check inside a PHP loop fails the test with its line',function(){
+    foreach ([1,2,3] as $n) {
+        $twice=App\Processor::twice($n);
+        $label=str_repeat('x',$n);
+        expect($twice)->toBe(2,'only one');
+    }
+});
+PHP
+php migration/unit.php "$dest/checkfail.php" "$dest/checkfail" || { cat "$dest/checkfail/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/checkfail/tests.rs" -o "$dest/checkfail/run"
+grep -q 'native_check(' "$dest/checkfail/bindings.php" "$dest/checkfail/strict.php"
+if UNIT_BOOTSTRAP="$dest/service.php" "$dest/checkfail/run" > "$dest/checkfail.out" 2>&1; then
+    echo "a failing native check passed"; exit 1
+fi
+grep -q 'toBe at PHP line 6 - only one' "$dest/checkfail.out"
+php migration/unit.php "$dest/sample/tests/Unit/LedgerTest.php" "$dest/ledger" || { cat "$dest/ledger/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/ledger/tests.rs" -o "$dest/ledger/run"
+UNIT_BOOTSTRAP="$dest/ledger.php" "$dest/ledger/run"

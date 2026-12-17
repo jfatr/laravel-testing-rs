@@ -1123,6 +1123,7 @@ trait UnitHelpers
             $actuals[$i] = $id;
         }
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
+        $receivers = $this->fixtureReceivers;
         $browserScope=$this->browser?->enterHelper($handles);
         $this->expanding[$name] = true;
         try {
@@ -1176,6 +1177,10 @@ trait UnitHelpers
                     $id = $aliases[$i];
                 }
                 $this->variables[$param->var->name] = $id;
+                // The declared class tells which of its methods write to their arguments.
+                unset($this->fixtureReceivers['$'.$param->var->name]);
+                if ($param->type instanceof Name && !$param->type->isSpecialClassName())
+                    $this->fixtureReceivers['$'.$param->var->name] = ltrim($this->name($param->type,true),'\\');
             }
             $this->strict = $strict;
             $stmts = $this->boundMutators($this->functionBody($fn->stmts),$fn,$call);
@@ -1291,6 +1296,7 @@ trait UnitHelpers
             if ($browserScope!==null) $this->browser->leaveHelper($browserScope);
             unset($this->expanding[$name]);
             [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references] = $saved;
+            $this->fixtureReceivers = $receivers;
         }
     }
 }

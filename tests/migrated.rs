@@ -1,23 +1,23 @@
 include!("support/application.rs");
 #[laravel_test]
 async fn pest_1_press_button(app: TestApp) {
-    pest_cases_bfc974048001::pest_1_press_button(app)
+    pest_cases_faa11ff78056::pest_1_press_button(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_2_click_link(app: TestApp) {
-    pest_cases_bfc974048001::pest_2_click_link(app)
+    pest_cases_faa11ff78056::pest_2_click_link(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_3_issue_receipt(app: TestApp) {
-    pest_cases_bfc974048001::pest_3_issue_receipt(app)
+    pest_cases_faa11ff78056::pest_3_issue_receipt(app)
         .await
         .expect("Pest case");
 }
-mod pest_cases_bfc974048001 {
+mod pest_cases_faa11ff78056 {
     #![forbid(unsafe_code)]
     #![allow(dead_code)]
 
@@ -51,7 +51,7 @@ mod pest_cases_bfc974048001 {
             "toBe at PHP line 27"
         );
         if _checks.get() == _setup_checks {
-            return Err("test body executed no checks".into());
+            without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
             eprintln!("case_0: {} checks", _checks.get());
@@ -119,7 +119,7 @@ mod pest_cases_bfc974048001 {
         };
         _checks.set(_checks.get() + 3);
         if _checks.get() == _setup_checks {
-            return Err("test body executed no checks".into());
+            without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
             eprintln!("case_1: {} checks", _checks.get());
@@ -168,7 +168,7 @@ mod pest_cases_bfc974048001 {
         browser.assert_pushed::<GeneratePdf>("GeneratePdf", 1);
         _checks.set(_checks.get() + 3);
         if _checks.get() == _setup_checks {
-            return Err("test body executed no checks".into());
+            without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
             eprintln!("case_2: {} checks", _checks.get());

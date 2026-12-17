@@ -19,6 +19,33 @@ final class Registry
     public static array $environment = [];
     public static array $queryCounts = [];
     public static array $testGlobals = [];
+    public static ?\Throwable $fatal = null;
+
+    private static array $iterations = [];
+
+    public static function iterating(\Closure $pull,object $source): \Closure
+    {
+        self::$iterations[] = [spl_object_id($pull),spl_object_id($source)];
+        return $pull;
+    }
+
+    public static function iterations(): int
+    {
+        return count(self::$iterations);
+    }
+
+    public static function leaveIterations(int $mark): void
+    {
+        foreach (array_splice(self::$iterations,$mark) as [$pull,$source]) {
+            if ((self::$objects[$source] ?? null) instanceof \Generator) unset(self::$objects[$source]);
+            unset(self::$objects[$pull]);
+        }
+    }
+
+    public static function discard(object $value): void
+    {
+        if (method_exists($value,'__destruct')) unset(self::$objects[spl_object_id($value)]);
+    }
     public static mixed $context;
     public static mixed $input = STDIN;
     public static mixed $output = STDOUT;
@@ -419,6 +446,18 @@ final class FixtureStreams
         return $id;
     }
 
+    // A test callback may return a read-only stream for the application to consume.
+    public static function adopt($stream)
+    {
+        return self::check($stream);
+    }
+
+    private static function readable($stream): bool
+    {
+        return !isset(self::$streams[get_resource_id($stream)]) && get_resource_type($stream)==='stream' &&
+            in_array(stream_get_meta_data($stream)['mode'],['r','rb'],true);
+    }
+
     public static function release(int $id): void
     {
         unset(self::$streams[$id]);
@@ -426,6 +465,7 @@ final class FixtureStreams
 
     public static function check($stream)
     {
+        if (is_resource($stream) && self::readable($stream)) self::register($stream);
         if (!is_resource($stream) || self::get(get_resource_id($stream)) !== $stream)
             throw new \Error('Expected an open fixture stream');
         return $stream;
@@ -860,9 +900,10 @@ function notificationFake(\Illuminate\Support\Testing\Fakes\NotificationFake $fa
     return $fake;
 }
 
-function mockTarget(\Mockery\LegacyMockInterface $mock): \Mockery\LegacyMockInterface
+function mockTarget(\Mockery\LegacyMockInterface|\Mockery\ExpectationInterface|\Mockery\HigherOrderMessage $mock): object
 {
-    return $mock;
+    // An expectation continues the chain on its mock: ->andReturn($a)->shouldReceive('b').
+    return $mock instanceof \Mockery\ExpectationInterface ? $mock->getMock() : $mock;
 }
 
 function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilder $target): object
@@ -870,13 +911,89 @@ function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilde
     return $target;
 }
 
-function asClosure(\Closure|array|\Illuminate\Database\Seeder $value): \Closure
+// Datasets may name the class under test, such as a seeder.
+function applicationClass(mixed $class): string
+{
+    // A JSON:API schema may name a package model, such as a permission role.
+    if (is_string($class) && is_subclass_of($class,\Illuminate\Database\Eloquent\Model::class)) return $class;
+    if (!is_string($class) || !class_exists($class) ||
+        !preg_match('/^\\\\?(?:App|Database|Tests\\\\Support)\\\\/',$class)) throw new \Error('Unlisted constructor');
+    return $class;
+}
+
+// A loop that runs whole in PHP checks its expectations here, with the rules of
+// Value::check in runtime.rs. The count goes back to Rust, and a failure stops the test.
+final class NativeCheckFailed extends \Error {}
+
+function native_check(int &$checks, string $matcher, bool $negated, int $line, mixed $actual, mixed ...$args): void
+{
+    $want = $args[0] ?? null;
+    $unary = in_array($matcher, ['toBeTrue','toBeFalse','toBeNull','toBeEmpty','toBeString','toBeInt','toBeArray','toBeBool','toBeFloat'], true);
+    $hasKey = static function (mixed $array, int|string $key): bool {
+        $lookup = static fn(mixed $value, string $segment): array => is_array($value) && array_key_exists($segment, $value) ? [true, $value[$segment]] : [false, null];
+        if (is_array($actual = $array) && array_key_exists($key, $actual)) return true;
+        if (is_int($key)) return false;
+        foreach (explode('.', $key) as $segment) {
+            [$found, $actual] = $lookup($actual, $segment);
+            if (!$found) return false;
+        }
+        return true;
+    };
+    $number = static fn(mixed $value): float|int => is_int($value) || is_float($value) ? $value :
+        (is_string($value) && is_numeric($value) ? +$value : throw new \Error("unsupported operands for $matcher"));
+    $passed = match ($matcher) {
+        'toBe' => $actual === $want,
+        'toBeTrue' => $actual === true,
+        'toBeFalse' => $actual === false,
+        'toBeNull' => $actual === null,
+        'toHaveCount' => is_countable($actual) && is_int($want) ? count($actual) === $want :
+            throw new \Error("unsupported operands for $matcher"),
+        // Objects and mixed operands take the path of the regular translation.
+        'toContain' => match (true) {
+            is_object($actual) || (is_string($actual) && !is_string($want)) => containsValue($actual, $want),
+            is_array($actual) => in_array($want, $actual, true),
+            is_string($actual) => str_contains($actual, $want),
+            default => throw new \Error("unsupported operands for $matcher"),
+        },
+        'toEqual' => (new \PHPUnit\Framework\Constraint\IsEqual($want))->evaluate($actual, '', true),
+        'toEqualCanonicalizing' => (new \PHPUnit\Framework\Constraint\IsEqualCanonicalizing($want))->evaluate($actual, '', true),
+        'toEqualWithDelta' => (new \PHPUnit\Framework\Constraint\IsEqualWithDelta($want, $args[1]))->evaluate($actual, '', true),
+        'toBeEmpty' => $actual instanceof \Countable ? count($actual) === 0 :
+            (is_object($actual) ? throw new \Error("unsupported operands for $matcher") : empty($actual)),
+        'toHaveKey' => is_int($want) || is_string($want) ? $hasKey(is_array($actual) ? $actual : keySubject($actual), $want) :
+            throw new \Error("unsupported operands for $matcher"),
+        'toBeInstanceOf' => is_string($want) ? $actual instanceof $want : throw new \Error("unsupported operands for $matcher"),
+        'toStartWith' => is_string($actual) && is_string($want) ? str_starts_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toEndWith' => is_string($actual) && is_string($want) ? str_ends_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toBeString' => is_string($actual),
+        'toBeInt' => is_int($actual),
+        'toBeArray' => is_array($actual),
+        'toBeBool' => is_bool($actual),
+        'toBeFloat' => is_float($actual),
+        'toBeGreaterThan' => $number($actual) > $number($want),
+        'toBeLessThan' => $number($actual) < $number($want),
+        'toBeGreaterThanOrEqual' => $number($actual) >= $number($want),
+        'toBeLessThanOrEqual' => $number($actual) <= $number($want),
+    };
+    ++$checks;
+    if ($passed === $negated) {
+        $message = $args[$unary ? 0 : ($matcher === 'toEqualWithDelta' ? 2 : 1)] ?? '';
+        throw new NativeCheckFailed(($negated ? 'not ' : '')."$matcher at PHP line $line".($message === '' ? '' : " - $message"));
+    }
+}
+
+function asClosure(array|object $value): \Closure
 {
     if ($value instanceof \Closure) return $value;
-    if ($value instanceof \Illuminate\Database\Seeder) return \Closure::fromCallable($value);
+    // PHP invokes any object with __invoke, such as Laravel's SerializableClosure
+    // in batch callbacks or a Seeder.
+    if (is_object($value)) {
+        if (!is_callable($value)) throw new \Error('Expected an invokable object');
+        return \Closure::fromCallable($value);
+    }
     // Laravel config files commonly use [ApplicationClass::class, 'method'].
-    if (!array_is_list($value) || count($value)!==2 || !is_string($value[0]) ||
-        !str_starts_with($value[0],'App\\') || !is_string($value[1]) || !is_callable($value)) {
+    if (!array_is_list($value) || count($value)!==2 || !(is_string($value[0]) || is_object($value[0])) ||
+        !str_starts_with(is_object($value[0]) ? $value[0]::class : $value[0],'App\\') || !is_string($value[1]) || !is_callable($value)) {
         throw new \Error('Expected an application callable');
     }
     return \Closure::fromCallable($value);
@@ -923,8 +1040,9 @@ function payloadOption(object $payload, string $method, mixed $value): object
 }
 
 // Catalogue contracts call label(), code() and other non-boolean enum methods.
-function enumCaseMethod(\UnitEnum $case, string $name): mixed
+function enumCaseMethod(object $case, string $name): mixed
 {
+    if ($case instanceof \PHPUnit\Framework\TestCase || $case instanceof \Mockery\LegacyMockInterface) throw new \Error('Expected an application object');
     if (!method_exists($case,$name) || str_starts_with($name,'__')) throw new \Error('Unknown enum method');
     $method = new \ReflectionMethod($case,$name);
     if (!$method->isPublic() || $method->isStatic() || $method->getNumberOfRequiredParameters())
@@ -1088,10 +1206,29 @@ final class TemporaryFiles
         return true;
     }
 
+    // The pool runner gives each worker its own empty temporary directory.
+    private static function disposable(): bool
+    {
+        $storage = getenv('UNIT_STORAGE');
+        return $storage && getenv('UNIT_POOL')==='1' && sys_get_temp_dir()===realpath($storage).'/case';
+    }
+
+    public static function owns(string $path): bool
+    {
+        return self::disposable() && str_starts_with($path,sys_get_temp_dir().'/') &&
+            realpath(dirname($path))===dirname($path) && !in_array(basename($path),['.','..'],true) &&
+            (!is_link($path) || str_starts_with((string)realpath($path),sys_get_temp_dir().'/'));
+    }
+
     public static function directory(): string
     {
         if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
         if (self::$directory === null) {
+            // The application and the test must see the same sys_get_temp_dir().
+            if (self::disposable()) {
+                self::$directory = sys_get_temp_dir();
+                return self::$directory;
+            }
             $root = realpath(sys_get_temp_dir());
             if ($root === false) throw new \Error('Missing temporary directory');
             $dir = $root.'/unit-'.bin2hex(random_bytes(16));
@@ -1184,7 +1321,33 @@ final class TemporaryFiles
             if ($entry->isLink() || !$entry->isDir()) unlink($entry->getPathname());
             else rmdir($entry->getPathname());
         }
-        rmdir($dir);
+        if ($dir!==sys_get_temp_dir()) rmdir($dir);
+    }
+
+    private static ?array $present = null;
+
+    // Remember what /tmp held before any test code ran.
+    public static function observe(): void
+    {
+        self::$present = [];
+        foreach (@scandir('/tmp') ?: [] as $name) self::$present[$name] = @lstat('/tmp/'.$name)['ino'] ?? null;
+    }
+
+    // Application code may hardcode /tmp. Accept what this process has just made there.
+    // The ctime alone does not tell: adding a file to an older directory renews it.
+    private static function recent(string $path): bool
+    {
+        $name = explode('/',substr($path,5))[0];
+        $top = '/tmp/'.$name;
+        if (self::$present===null || (isset(self::$present[$name]) && self::$present[$name]===(@lstat($top)['ino'] ?? null))) return false;
+        $parent = dirname($path);
+        // An unused UUID is a new output file that the application is about to fill.
+        if ($parent==='/tmp' && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D',basename($path)) &&
+            @lstat($path)===false) return true;
+        return str_starts_with($path,'/tmp/') && !str_contains($path,"\0") && !is_link($top) && file_exists($top) &&
+            fileowner($top)===posix_geteuid() && filectime($top)>=($_SERVER['REQUEST_TIME'] ?? PHP_INT_MAX) &&
+            ($parent==='/tmp' || realpath($parent)===realpath('/tmp').substr($parent,4)) && !is_link($path) &&
+            (!file_exists($path) || (is_file($path) && stat($path)['nlink']===1));
     }
 
     public static function check(string $path): void
@@ -1193,12 +1356,30 @@ final class TemporaryFiles
         $parent = dirname($path);
         // The canonical parent check below rejects links and path traversal.
         if (defined('UNIT_PRIVATE_TEMP')) $dir = UNIT_PRIVATE_TEMP;
+        // The application can create its own workspace. Allow it when the
+        // runner gave this worker a disposable temporary directory.
+        elseif (self::disposable() && str_starts_with($path,sys_get_temp_dir().'/')) $dir = sys_get_temp_dir();
+        if (self::recent($path)) return;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
             throw new \Error('Expected a case-local temporary file');
         }
+    }
+
+    // File writes of a helper that stays in PHP. Same roots as the application.
+    public static function nativeWrite(string $function, mixed ...$args): mixed
+    {
+        $reads = $function==='fopen' && (in_array($args[1] ?? '',['r','rb'],true) || str_starts_with((string)$args[0],'php://'));
+        $paths = $reads ? [] : ($function==='copy' ? [$args[1]] : ($function==='rename' ? [$args[0],$args[1]] : [$args[0]]));
+        $roots = array_filter(array_unique([self::directory(),sys_get_temp_dir(),realpath(sys_get_temp_dir()),'/tmp',
+            function_exists('storage_path') ? \storage_path() : null]));
+        foreach ($paths as $path) {
+            $inside = array_filter($roots,static fn($root)=>str_starts_with((string)$path,$root.'/'));
+            if (!$inside || preg_match('~(^|/)\.\.(/|$)|\x00~',(string)$path)) throw new \Error('Expected a temporary or storage path');
+        }
+        return $function(...$args);
     }
 
     public static function makeDirectory(string $path, int $mode = 0777, bool $recursive = false): bool
@@ -1328,6 +1509,9 @@ final class TemporaryFiles
             unset(self::$links[$path]);
             return unlink($path);
         }
+        // The application may have cleaned up its own file already.
+        // What another process left in /tmp is not ours to delete either.
+        if ($quiet && dirname($path)==='/tmp' && !self::recent($path)) return false;
         self::check($path);
         return $quiet ? @unlink($path) : unlink($path);
     }
@@ -1335,7 +1519,9 @@ final class TemporaryFiles
 
 function loadOperation(string $file,bool $base): mixed
 {
-    if (!\app()->environment('testing')) throw new \LogicException('Operation fixtures require a testing application');
+    // Tests may switch app()['env'] to exercise production branches. The
+    // configuration still names the environment the application booted in.
+    if (\config('app.env')!=='testing') throw new \LogicException('Operation fixtures require a testing application');
     if (!preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$file)) throw new \LogicException('Invalid operation name');
     $path=$base ? base_path('database/'.$file) : database_path($file);
     if (!is_file($path) || is_link($path) || realpath(dirname($path))!==realpath(database_path('operations')))
@@ -1345,7 +1531,7 @@ function loadOperation(string $file,bool $base): mixed
 
 function loadMigration(string $file,bool $base=false): mixed
 {
-    if (!\app()->environment('testing')) throw new \LogicException('Migration fixtures require a testing application');
+    if (\config('app.env')!=='testing') throw new \LogicException('Migration fixtures require a testing application');
     $path = $base ? base_path('database/'.$file) : database_path($file);
     if (!preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
         realpath(dirname($path))!==realpath(database_path('migrations')).substr(dirname($file),10)) throw new \LogicException('Invalid migration path');
@@ -1354,6 +1540,8 @@ function loadMigration(string $file,bool $base=false): mixed
 
 function testDiskPath(string $file): string
 {
+    // An application may work in the temporary directory of this worker instead.
+    if (TemporaryFiles::owns($file)) return $file;
     $root = realpath(storage_path('framework/testing/disks'));
     $parent = realpath(dirname($file));
     if (!$root || !$parent || !str_starts_with($parent.'/', $root.'/') ||
@@ -1451,7 +1639,24 @@ function responseOk(mixed $response): bool
     if ($response instanceof \Laravel\Mcp\Server\Testing\TestResponse) {
         return $response->assertOk() === $response;
     }
+    if ($response instanceof \Illuminate\Testing\PendingCommand) return successful($response)===true;
     return responseStatus($response) === 200;
+}
+
+// HTTP responses and pending Artisan commands both have assertSuccessful (and
+// assertOk). On failure, return the HTTP status or Laravel's command message.
+function successful(mixed $subject): bool|int|string
+{
+    if (!$subject instanceof \Illuminate\Testing\PendingCommand) {
+        $status = responseStatus($subject);
+        return $status>=200 && $status<300 ? true : $status;
+    }
+    try {
+        $subject->assertSuccessful()->run();
+    } catch (\PHPUnit\Framework\AssertionFailedError $failure) {
+        return $failure->getMessage();
+    }
+    return true;
 }
 
 function mcpList(\Laravel\Mcp\Server\Testing\TestListResponse $response): object
@@ -1696,7 +1901,7 @@ function encode(mixed $value, int $depth = 0): string
         if ($compact!==null) return $compact;
     }
     if (is_resource($value)) {
-        return 'r'.get_resource_id(FixtureStreams::check($value)).' ';
+        return 'r'.get_resource_id(FixtureStreams::adopt($value)).' ';
     }
     if (is_object($value)) {
         $id = spl_object_id($value);
@@ -1723,16 +1928,17 @@ function iteration(\Traversable $source): \Closure
     $pairs = (static function () use ($source) {
         foreach ($source as $key=>$value) yield [$key,$value];
     })();
-    return static function () use ($pairs): ?array {
+    return Registry::iterating(static function () use ($pairs): ?array {
         static $started = false;
         if ($started) $pairs->next();
         $started = true;
         return $pairs->current();
-    };
+    },$source);
 }
 
 function reply(string $data): void
 {
+    if (Registry::$fatal) throw new \Error('The bridge already failed: '.Registry::$fatal->getMessage(),0,Registry::$fatal);
     $data .= "\n";
     for ($i = 0; $i < strlen($data); $i += $written) {
         $written = fwrite(Registry::$output,substr($data,$i));
@@ -1757,7 +1963,7 @@ function callback(int $id): \Closure
                     $words = explode(' ',trim($line));
                     $i = 1;
                     $exception = token($words,$i);
-                    if (!$exception instanceof \Exception || $i !== count($words)) throw new \Error('Invalid callback exception');
+                    if (!$exception instanceof \Throwable || $i !== count($words)) throw new \Error('Invalid callback exception');
                     throw $exception;
                 }
                 if (str_starts_with($line,'= ')) {
@@ -1765,7 +1971,14 @@ function callback(int $id): \Closure
                     $i = 1;
                     return token($words,$i);
                 }
-                dispatch($line);
+                try {
+                    dispatch($line);
+                } catch (\Throwable $e) {
+                    // Rust got no answer. The application may catch this and go on,
+                    // so the next frame has to repeat it instead of losing the order.
+                    Registry::$fatal ??= $e;
+                    throw $e;
+                }
             }
             throw new \Error('Rust callback disconnected');
         } finally {
@@ -1774,9 +1987,33 @@ function callback(int $id): \Closure
     };
 }
 
+// Run the callbacks Laravel's tearDown runs first, while Rust still serves
+// the closures a test registered. tearDown later finds none left.
+function teardown(): void
+{
+    $context = Registry::$context;
+    if ($context instanceof \Illuminate\Foundation\Testing\TestCase) {
+        $failure = (function (): ?\Throwable {
+            if (!$this->app) return null;
+            $this->callBeforeApplicationDestroyedCallbacks();
+            $this->beforeApplicationDestroyedCallbacks = [];
+            $failure = $this->callbackException;
+            $this->callbackException = null;
+            return $failure;
+        })->call($context);
+        if ($failure) {
+            reply("! ".encode([$failure::class,...array_values(class_parents($failure)),...array_values(class_implements($failure))]).encode($failure->getMessage()).encode($failure));
+            return;
+        }
+    }
+    reply(encode(null));
+}
+
 function dispatch(string $line): void
 {
     $words = explode(' ',trim($line));
+    // A cast would run binding 0 for a frame that is out of step.
+    if (!ctype_digit($words[0])) throw new \Error('Unexpected frame: '.substr($line,0,80));
     $args = [];
     $index = 1;
     while ($index < count($words)) $args[] = token($words,$index);
@@ -1787,7 +2024,8 @@ function dispatch(string $line): void
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
         // Only application TypeErrors belong to the test. A bad transport
         // argument in the generated binding must still fail the run.
-        if ($e instanceof \TypeError && in_array($e->getFile(),[__DIR__.'/strict.php',__DIR__.'/bindings.php'],true)) throw $e;
+        if ($e instanceof \TypeError && in_array($e->getFile(),[__DIR__.'/strict.php',__DIR__.'/bindings.php'],true) &&
+            !str_contains(file($e->getFile())[$e->getLine()-1] ?? '','new \TypeError(')) throw $e; // A test may throw its own.
         if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
@@ -1822,7 +2060,7 @@ final class FixtureEnvironment
     public static function applicationLabel(string $label): void
     {
         $app = \app();
-        if (!defined('UNIT_PRIVATE_TEMP') || !in_array($label,['testing','staging','production'],true) ||
+        if (!defined('UNIT_PRIVATE_TEMP') || !in_array($label,['testing','local','develop','development','staging','production'],true) ||
             (self::$application===null ? $app['env']!=='testing' : self::$application!==$app)) {
             throw new \LogicException('Expected an isolated testing application');
         }
@@ -1872,8 +2110,9 @@ final class FixtureEnvironment
     {
         TemporaryFiles::check($path);
         $source = readLocalFile($path);
-        // Only a fixture printing a literal, optionally failing. No substitution or external commands.
-        if (!preg_match("~\\A#!/bin/sh\\n(?:echo|printf) '[^'\\r\\n]*'(?: >&2)?(?:; exit [01])?\\n\\z~D",$source)) {
+        // Only a fixture printing a literal or just exiting, optionally failing.
+        // No substitution or external commands.
+        if (!preg_match("~\\A#!/bin/sh\\n(?:sleep [0-9]|(?:echo|printf) '[^'\\r\\n]*'(?: >&2)?(?:; exit [01])?|exit [01])\\n\\z~D",$source)) {
             throw new \LogicException('Expected a local output fixture');
         }
         self::$executables[$path] = $source;
@@ -1898,8 +2137,16 @@ final class FixtureEnvironment
 
     public static function process(array $command): \Symfony\Component\Process\Process
     {
-        if (!preg_match('/^[a-zA-Z0-9_-]+$/D',$command[0]) || !isset(Registry::$environment['PATH'])) {
-            throw new \LogicException('Expected an isolated executable search path');
+        if (!preg_match('/^[a-zA-Z0-9_-]+$/D',$command[0])) throw new \LogicException('Expected an isolated executable');
+        // Without a fixture PATH, a test only describes a process, such as
+        // the one behind a timeout. Never let that one start.
+        if (!isset(Registry::$environment['PATH'])) {
+            return new class($command) extends \Symfony\Component\Process\Process {
+                public function start(?callable $callback = null, array $env = []): void
+                {
+                    throw new \LogicException('Expected an isolated executable search path');
+                }
+            };
         }
         $path = getenv('PATH').'/'.$command[0];
         TemporaryFiles::check($path);
@@ -1912,7 +2159,10 @@ final class FixtureEnvironment
 
     public static function key(string $name): string
     {
-        if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name) || preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/',$name)) {
+        // A credential of the host never reaches a test. One that is missing there, or that
+        // the test itself installed, is only a name.
+        if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/',$name) &&
+            (Registry::$environment[$name] ?? getenv($name,true))!==false)) {
             throw new \LogicException('Expected a test variable');
         }
         return $name;
@@ -1998,7 +2248,7 @@ final class FixtureEnvironment
 function setTestEnvironment(string $setting): bool
 {
     $name = explode('=', $setting, 2)[0];
-    Registry::$environment[$name] ??= getenv($name, true);
+    if (!array_key_exists($name,Registry::$environment)) Registry::$environment[$name] = getenv($name, true);
     return putenv($setting);
 }
 
@@ -2009,6 +2259,10 @@ function runSession(array $streams, mixed $context, bool $octane): void
     try {
         while (($line = fgets(Registry::$input)) !== false) {
             if ($octane && $line === "finish\n") break;
+            if ($line === "teardown\n") {
+                teardown();
+                continue;
+            }
             dispatch($line);
         }
         if ($octane && $line === false) throw new \Error('Incomplete Octane task');
@@ -2045,6 +2299,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
     }
 }
 
+TemporaryFiles::observe();
 if (!isset($octaneStream)) {
     $root = getenv('UNIT_CASE_TEMP');
     if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
@@ -2113,7 +2368,7 @@ function pdfToolStatus(string $tool): int
 function boundApplicationCall(string $scope,object $subject,string $method,array $args): mixed
 {
     if (!$subject instanceof $scope || !str_starts_with($scope,'App\\') ||
-        preg_match('/^(assert|expect|mock|should|__|test)/i',$method))
+        preg_match('/^(mock|should|__)/i',$method))
         throw new \LogicException('Expected an application operation');
     $ref=new \ReflectionMethod($scope,$method);
     if ($ref->isStatic() || !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
@@ -2150,7 +2405,7 @@ function fixtureStaticMethod(object|string $target,string $method): \Closure
 function applicationGuard(object $service, string $method,string $returnType='void'): \Closure
 {
     $ref = new \ReflectionMethod($service,$method);
-    if (!$ref->isPublic() || $ref->isStatic() || (string)$ref->getReturnType()!==$returnType ||
+    if (!$ref->isPublic() || $ref->isStatic() || ((string)$ref->getReturnType()!==$returnType && strtolower($method)!=='fail') ||
         !str_starts_with($ref->getDeclaringClass()->getName(),'App\\'))
         throw new \Error('Expected an application precondition');
     return $ref->getClosure($service);

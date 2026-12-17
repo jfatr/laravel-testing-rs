@@ -16,6 +16,7 @@ require_once __DIR__.'/unit/fakes.php';
 require_once __DIR__.'/unit/objects.php';
 
 require_once __DIR__.'/unit/references.php';
+require_once __DIR__.'/unit/native.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
@@ -31,7 +32,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -113,6 +114,13 @@ final class PestCompiler
     private bool $strict = false;
     private array $reflectionWrappers=[];
     private array $literalMethods = [];
+
+    private function pendingArtisan(E $x): bool
+    {
+        return $x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='artisan' &&
+            (($x->var instanceof E\Variable && $x->var->name==='this') ||
+             (called($x->var,['test']) && !$x->var->args));
+    }
 
     private function name(Name $class, bool $type = false): string
     {
@@ -219,10 +227,7 @@ final class PestCompiler
         if ($symbol==='\Ramsey\Uuid\Uuid::uuid7()') $symbol='TemporaryFiles::freshUuid()';
         // Explicit container resolution, facade state and the test harness
         // require the regular application lifecycle, even in a Unit batch.
-        if (str_contains($symbol,'\\Illuminate\\Support\\Facades\\') ||
-            preg_match('/\b(?:app|resolve|request|session|cache|auth|event|config|route|redirect|view)\(/i',$symbol)) {
-            $this->freshApplication = true;
-        }
+        if ($this->needsFreshApplication($symbol)) $this->freshApplication = true;
         $operation = match ($symbol) {
             '(static fn(string $v) => $v)($args[0])' => 'string',
             '(static fn(int $v) => $v)($args[0])' => 'int',
@@ -232,13 +237,13 @@ final class PestCompiler
             '($args[0][$args[1]][$args[2]][$args[3]] ?? null)' => 'lookup',
             'isset($args[0][$args[2]][$args[1]])' => 'isset_nested',
             '(static function(array $a,$i,$j){$a[$i][$j] ??= [];return $a;})(...$args)' => 'ensure_array',
-            '(static function(array|\ArrayObject $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
-            '(static function(array|\ArrayObject $items,array $args) { $items[$args[1]][$args[2]] = $args[3]; return $items; })($args[0],$args)',
-            '(static function(array|\ArrayObject $items,array $args) { $items[$args[1]][$args[2]][$args[3]] = $args[4]; return $items; })($args[0],$args)' => 'put_nested',
+            '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
+            '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]] = $args[3]; return $items; })($args[0],$args)',
+            '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]][$args[3]] = $args[4]; return $items; })($args[0],$args)' => 'put_nested',
             '\\is_array($args[0])' => 'array',
             '\\in_array($args[0], $args[1], $args[2])' => 'contains',
-            '($args[0] . $args[1])' => 'concat',
-            'array_key_first([$args[0] => true])' => 'key',
+            '($args[0] . $args[1])', 'implode("",$args)' => 'concat',
+            '(is_object($args[0]) ? $args[0] : array_key_first([$args[0] => true]))' => 'key',
             '(++$args[0])' => 'inc',
             '(--$args[0])' => 'dec',
             '($args[0] - $args[1])' => 'sub',
@@ -253,6 +258,8 @@ final class PestCompiler
             '\\is_string($args[0])' => 'is_string',
             '\\strpos($args[0], $args[1])' => 'strpos',
             '\\substr($args[0], $args[1])' => 'substr',
+            '\\substr($args[0], $args[1], $args[2])' => 'substr',
+            '\\strpos($args[0], $args[1], $args[2])' => 'strpos',
             '\\explode($args[0], $args[1])' => 'explode',
             '\\array_values($args[0])' => 'values',
             '\\count($args[0])' => 'count',
@@ -262,7 +269,9 @@ final class PestCompiler
                 in_array(substr($symbol,1),self::BUILTIN_CONSTANTS,true) ? 'token' : null,
         };
         $invoke = $operation === null ? 'app.call(' : 'app.scalar("'.$operation.'", ';
+        if ($operation===null && $index===null) [$symbol,$args] = $this->fuse($symbol,$args);
         $symbol = (int)$this->strict.$symbol;
+        $fresh = !isset($this->bindings[$symbol]);
         $id = $this->bindings[$symbol] ??= count($this->bindings);
         $temp = '_result_'.$this->calls++;
         if ($operation==='isset_nested' && preg_match('/^(_state_[0-9]+_[0-9]+)\.clone\(\)$/D',$args[0],$match)) {
@@ -276,7 +285,19 @@ final class PestCompiler
             $this->lines[] = "None => app.call($id, vec![".$args[0].", inner, outer])?, } ".($index!==null ? "} " : "")."};";
             return $temp;
         }
-        $this->lines[] = 'let '.$temp.' = '.$invoke.$id.', vec!['.implode(', ',$args).'])?;';
+        $peek = match (true) {
+            in_array($operation,['lookup','count'],true) => $operation,
+            $symbol===(int)$this->strict.'isset($args[0][$args[1]])' => 'isset',
+            default => null,
+        };
+        if ($peek && preg_match('/^(_[a-z]+(?:_[0-9]+)+)\.clone\(\)$/D',$args[0],$match)) {
+            // Borrow the local instead of copying the whole array for one read.
+            $this->lines[] = "let $temp = { let keys = [".implode(', ',array_slice($args,1))."]; match ".$match[1].".peek(\"$peek\", &keys) { Some(found) => found,";
+            $this->lines[] = 'None => { let mut args = vec!['.$args[0].']; args.extend(keys); '.$invoke.$id.', args)? } } };';
+            return $temp;
+        }
+        $this->lines[] = $line = 'let '.$temp.' = '.$invoke.$id.', vec!['.implode(', ',$args).'])?;';
+        if ($operation===null) $this->issued = [$temp=>[$symbol,$args,$line,$fresh]]+array_slice($this->issued,0,12,true);
         return $temp;
     }
 
@@ -290,10 +311,13 @@ final class PestCompiler
                 ($class=$x->var->args[0]->value) instanceof E\ClassConstFetch &&
                 $class->class instanceof Name && (string)$class->name==='class') {
                 $owner=ltrim($this->name($class->class,true),'\\');
-            } elseif ($x->var instanceof E\PropertyFetch && ($receiverKey=$this->callbackKey($x->var))!==null) {
+            } elseif ($x->var instanceof E\New_ && $x->var->class instanceof Name) {
+                $owner=ltrim($this->name($x->var->class,true),'\\');
+            } elseif (($receiverKey=$this->callbackKey($x->var))!==null) {
                 $owner=$this->fixtureReceivers[$receiverKey] ?? null;
             }
-            $signature=$owner===null ? null : $this->serviceOutputs[$owner][strtolower((string)$x->name)] ?? null;
+            $signature=$owner===null ? null : $this->serviceOutputs[$owner][strtolower((string)$x->name)] ??
+                $this->applicationOutputs($owner,(string)$x->name,$x);
             if ($signature) {
                 $this->sourceHashes[$owner]=$signature['hash'];
                 $outputs=$signature['positions'];
@@ -565,6 +589,14 @@ final class PestCompiler
                 'assertServerError'=>'500..=599',
                 default=>null,
             };
+            if ($method==='assertSuccessful') {
+                // Also a PendingCommand method: decide on the receiver at runtime.
+                argsOf($check,0);
+                $actual = $this->invoke('successful($args[0])',[$response.'.clone()']);
+                $this->lines[] = 'assert!(matches!('.$actual.', Bool(true)), "assertSuccessful at PHP line '.$check->getStartLine().': {:?}", '.$actual.');';
+                $this->recordCheck();
+                continue;
+            }
             if ($range !== null) {
                 argsOf($check,0);
                 $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
@@ -736,6 +768,18 @@ final class PestCompiler
     }
 
     private function value($x): string
+    {
+        // Calls issued from here on belong to the block that evaluates this expression.
+        $floor=$this->fuseFloor;
+        $this->fuseFloor=count($this->lines);
+        try {
+            return $this->lowerValue($x);
+        } finally {
+            $this->fuseFloor=$floor;
+        }
+    }
+
+    private function lowerValue($x): string
     {
         if ($this->browser && $x instanceof E) {
             if ($step=$x->getAttribute('pollStep')) {
@@ -1031,9 +1075,9 @@ final class PestCompiler
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
             return $this->invoke('$_SERVER[FixtureEnvironment::key($args[0])] ',[$this->value($x->dim)]);
         }
-        if (called($x,['array_key_exists']) && ($x->args[1]->value ?? null) instanceof E\Variable && $x->args[1]->value->name==='_SERVER') {
+        if (called($x,['array_key_exists']) && ($x->args[1]->value ?? null) instanceof E\Variable && in_array($x->args[1]->value->name,['_SERVER','_ENV'],true)) {
             [$key] = argsOf($x,2);
-            return $this->invoke('array_key_exists(FixtureEnvironment::key($args[0]),$_SERVER)',[$this->value($key)]);
+            return $this->invoke('array_key_exists(FixtureEnvironment::key($args[0]),$'.$x->args[1]->value->name.')',[$this->value($key)]);
         }
         if ($x instanceof E\Variable && in_array($x->name,['_SERVER','_ENV'],true)) {
             return $this->invoke('FixtureEnvironment::snapshot("'.$x->name.'")',[]);
@@ -1081,6 +1125,8 @@ final class PestCompiler
                 'throw new \LogicException("Expected a job"); unset($this->options[$key]);})->call($args[0],$args[1])',
                 [$this->value($job),$this->value($slot->dim)]);
         }
+        if (($bound=$this->boundCall($x))!==null) return $bound;
+        if (($bound=$this->boundCommand($x))!==null) return $bound;
         // A rebound arrow reads the receiver's private state, not the Pest test object.
         // Keep the property read in PHP's bound scope and lower the rest as usual.
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='call' &&
@@ -1833,6 +1879,10 @@ final class PestCompiler
         if ($x instanceof E\FuncCall && $x->name instanceof Name && $x->name->isUnqualified() &&
             isset($this->helpers[(string)$x->name])) {
             $name = (string)$x->name;
+            // Callers that only want some slots of a result keep the Rust version.
+            if (!$x->getAttribute('discardRows') && !$x->getAttribute('discardSlots') && !$x->isFirstClassCallable() &&
+                !array_filter($this->helpers[$name][0]->params,static fn($p)=>$p->byRef) &&
+                ($native=$this->nativeHelper($name))!==null) return $this->call('\\PestRustUnit\\'.$native,$x);
             return $x->isFirstClassCallable() ? $this->helperClosure($x,$name) : $this->helper($x,$name);
         }
         if (called($x,['end','reset'])) {
@@ -2233,8 +2283,8 @@ final class PestCompiler
         }
         if ($x instanceof E\BinaryOp\Coalesce) {
             if ($x->left instanceof E\ArrayDimFetch && $x->left->var instanceof E\Variable &&
-                $x->left->var->name==='_SERVER' && $x->left->dim) {
-                $lhs=$this->invoke('($_SERVER[FixtureEnvironment::key($args[0])] ?? null)',[$this->value($x->left->dim)]);
+                in_array($x->left->var->name,['_SERVER','_ENV'],true) && $x->left->dim) {
+                $lhs=$this->invoke('($'.$x->left->var->name.'[FixtureEnvironment::key($args[0])] ?? null)',[$this->value($x->left->dim)]);
             } elseif ($x->left instanceof E\ArrayDimFetch && $x->left->dim) {
                 // PHP's ?? guards the entire access path, including empty
                 // intermediate arrays. Keep one PHP fallback for ArrayAccess.
@@ -2404,7 +2454,8 @@ final class PestCompiler
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             !$x->args && in_array((string)$x->name,['query','cases'],true)) {
             $base = (string)$x->name==='query' ? '\\Illuminate\\Database\\Eloquent\\Model' : '\\UnitEnum';
-            $guard = 'is_string($args[0]) && is_subclass_of($args[0],'.$base.'::class)';
+            // $model::query() takes the class of an instance.
+            $guard = 'is_subclass_of($args[0],'.$base.'::class)';
             return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\Error("Invalid service class"))',
                 [$this->value($x->class)]);
         }
@@ -2579,7 +2630,7 @@ final class PestCompiler
     {
         $key = $this->value($x);
         // Let PHP apply its array key conversions, including numeric strings.
-        return $this->simpleKey($x) ? $key : $this->invoke('array_key_first([$args[0] => true])',[$key]);
+        return $this->simpleKey($x) ? $key : $this->invoke('(is_object($args[0]) ? $args[0] : array_key_first([$args[0] => true]))',[$key]);
     }
 
     private function capturedFixture(E $expr): bool
@@ -2924,11 +2975,13 @@ final class PestCompiler
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
         if ($target && $stmt instanceof T\Expression && ($key=$this->callbackKey($target))!==null) {
             $fn=$stmt->expr->expr;
-            unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key]);
-            if ($target instanceof E\PropertyFetch && $fn instanceof E\New_ && $fn->class instanceof Name) {
-                $class=ltrim($this->name($fn->class,true),'\\');
-                if (isset($this->serviceOutputs[$class])) $this->fixtureReceivers[$key]=$class;
-            }
+            unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key],$this->fixtureReceivers['call:'.$key]);
+            if ($fn instanceof E\Closure || $fn instanceof E\ArrowFunction) $this->fixtureReceivers['call:'.$key]=$fn;
+            $service=$fn instanceof E\New_ ? $fn->class :
+                (called($fn,['app','resolve']) && count($fn->args)===1 && ($fn->args[0]->value ?? null) instanceof E\ClassConstFetch &&
+                    $fn->args[0]->value->name instanceof Identifier && (string)$fn->args[0]->value->name==='class' ?
+                    $fn->args[0]->value->class : null);
+            if ($service instanceof Name) $this->fixtureReceivers[$key]=ltrim($this->name($service,true),'\\');
             if ($fn instanceof E\StaticCall && $fn->class instanceof Name && (string)$fn->class==='Closure' &&
                 $fn->name instanceof Identifier && (string)$fn->name==='bind') $fn=$fn->args[0]->value ?? null;
             if ($fn instanceof E\Closure && ($outputs=array_filter($fn->params,static fn($p)=>$p->byRef))) {
@@ -3068,6 +3121,11 @@ final class PestCompiler
             $this->value($stmt->expr);
             return;
         }
+        if (($stmt instanceof T\For_ || $stmt instanceof T\Foreach_ || $stmt instanceof T\While_ || $stmt instanceof T\Block) && $this->nativeLoop($stmt)) return;
+        if ($stmt instanceof T\Block) {
+            foreach ($stmt->stmts as $inner) $this->statement($inner,$owner);
+            return;
+        }
         if ($stmt instanceof T\While_ || $stmt instanceof T\Do_) {
             $outer = $this->variables;
             $this->forgetWrites($stmt);
@@ -3089,7 +3147,10 @@ final class PestCompiler
             foreach ($stmt->vars as $target) {
                 if ($target instanceof E\Variable && is_string($target->name)) {
                     must(!isset($this->references[$target->name]),$target,'unset shared local');
-                    unset($this->variables[$target->name]);
+                    // A fixture that restores state in its destructor has to run it here.
+                    if (isset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name]))
+                        $this->invoke('Registry::discard($args[0])',[$this->localValue($target->name)]);
+                    unset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name]);
                 } elseif ($target instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
                     in_array($target->var->name,['_SERVER','_ENV'],true) && $target->dim) {
                     $this->invoke('FixtureEnvironment::set("'.$target->var->name.'",$args[0],null)',[$this->value($target->dim)]);
@@ -3468,6 +3529,7 @@ final class PestCompiler
                 'assertArrayHasKey','assertArrayNotHasKey','assertStringContainsString','assertStringNotContainsString',
                 'assertMatchesRegularExpression','assertDoesNotMatchRegularExpression',
                 'assertStringStartsWith','assertStringEndsWith','assertInstanceOf','assertNotInstanceOf',
+                'assertEmpty','assertNotEmpty',
                 'assertGreaterThan','assertGreaterThanOrEqual','assertLessThan','assertLessThanOrEqual'],true)) {
             $method = (string)$x->name;
             if (in_array($method,['assertMatchesRegularExpression','assertDoesNotMatchRegularExpression'],true)) {
@@ -3536,9 +3598,7 @@ final class PestCompiler
         if ($this->discardedDispatch($x)) return;
         // A discarded Laravel PendingCommand runs at the end of the PHP
         // statement. The bridge otherwise retains it until after expectException.
-        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='artisan' &&
-            (($x->var instanceof E\Variable && $x->var->name==='this') ||
-             (called($x->var,['test']) && !$x->var->args))) {
+        if ($this->pendingArtisan($x)) {
             $this->invoke('$args[0] instanceof \Illuminate\Testing\PendingCommand ? $args[0]->run() : $args[0]',
                 [$this->value($x)]);
             return;
@@ -3771,7 +3831,9 @@ final class PestCompiler
                         }
                     }
                     $this->prepareReferences([$subject->expr],$inherited);
-                    $this->value($subject->expr);
+                    // toThrow() discards the result, which runs a PendingCommand.
+                    if ($this->pendingArtisan($subject->expr)) $this->statement(new T\Expression($subject->expr));
+                    else $this->value($subject->expr);
                     $this->variables = $outer;
                     $this->references = $outerRefs;
                 }
@@ -5202,7 +5264,15 @@ final class PestCompiler
                     $node->name->var instanceof E\Variable && $node->name->var->name==='this' &&
                     $node->name->name instanceof Identifier && str_starts_with((string)$node->name->name,'assert'));
             must($this->checks > $setupChecks || $setupCallback,$x,'no assertions');
-            $this->lines[] = 'if _checks.get() == _setup_checks { return Err("test body executed no checks".into()); }';
+            // Checks inside a branch may not run in every dataset. Mock expectations still count.
+            $mocks = (new PhpParser\NodeFinder)->findFirst($invoked,static fn($node)=>$node instanceof E\MethodCall &&
+                $node->name instanceof Identifier && (string)$node->name==='shouldReceive');
+            if ($mocks) {
+                $this->lines[] = 'if _checks.get() == _setup_checks {';
+                $count = $this->invoke('\\Mockery::getContainer()->mockery_getExpectationCount()',[]);
+                $this->lines[] = 'if '.$count.'.check("toBeGreaterThan", &Int(0))? { _checks.set(_checks.get() + 1); } }';
+            }
+            $this->lines[] = 'if _checks.get() == _setup_checks { without_checks()?; }';
         }
         if ($cleanup) {
             $main = $this->lines;
@@ -5274,6 +5344,7 @@ final class PestCompiler
     {
         $this->browser = $browser;
         $this->sharedFunctions = $this->doubleLoaders = $this->bindings = [];
+        $this->nativeFunctions = $this->nativeHelpers = $this->nativeFresh = [];
         $this->objectSites = new SplObjectStorage;
         try {
             [$report,$code] = $this->compileFile($source,'',$path,$tree);
@@ -5288,6 +5359,7 @@ final class PestCompiler
     public function compileBatch(array $paths, bool $checkOnly = false): array
     {
         $this->sharedFunctions = $this->doubleLoaders = $this->bindings = [];
+        $this->nativeFunctions = $this->nativeHelpers = $this->nativeFresh = [];
         $this->objectSites = new SplObjectStorage;
         $summary = ['declared'=>0,'standalone'=>0,'service'=>0,'cases'=>[],'files'=>[]];
         $parts = [];
@@ -5345,6 +5417,8 @@ final class PestCompiler
     {
         global $parser;
         $this->sourceHashes = [];
+        $this->applicationRoot = $path!==null && ($at=strrpos($path,'/tests/'))!==false && is_dir(substr($path,0,$at).'/app') ?
+            substr($path,0,$at) : $this->applicationRoot;
         $this->namedDoubles = [];
         $this->doubleLoader = null;
         $this->doubleNamespace = '';
@@ -5566,7 +5640,8 @@ final class PestCompiler
                 if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
             }
             $default = $mode ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
-            $sources[] = $bindings."        default => $default,\n    };\n}\n".($loaders ? "}\n" : '');
+            $sources[] = $bindings."        default => $default,\n    };\n}\n".
+                implode("\n",$this->nativeFunctions[$mode] ?? []).($loaders ? "}\n" : "\n");
         }
         return $sources;
     }

@@ -66,6 +66,31 @@ if "$dest/delta/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualWithDelta at PHP line' "$dest/log"
 grep -q 'explicit failure' "$dest/log"
 grep -q '1 passed; 2 failed' "$dest/log"
+cat > "$dest/nativeeq.php" <<'PHP'
+<?php
+test('equality checks in a PHP loop use the PHPUnit constraints',function () {
+    $class=App\Status::class;
+    foreach (['ready','closed'] as $value) {
+        $length=strlen($value);
+        $rounded=round($length/2,1);
+        expect($class::from($value)->value)->toBe($value)
+            ->and([$length,abs(-1)])->toEqualCanonicalizing([1,$length])
+            ->and((float)$length)->toEqual($length)->toEqualWithDelta($rounded*2+0.001,0.01);
+    }
+});
+test('a failing equality check in a PHP loop keeps its message',function () {
+    foreach ([1,2] as $n) {
+        $length=strlen((string)$n);
+        $half=round($n/2,1);
+        expect(abs($half))->toEqualWithDelta(5,0.1,'too far');
+    }
+});
+PHP
+compile_suite nativeeq
+grep -q 'native_check(' "$dest/nativeeq/bindings.php" "$dest/nativeeq/strict.php"
+if "$dest/nativeeq/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toEqualWithDelta at PHP line 16 - too far' "$dest/log"
+grep -q '1 passed; 1 failed' "$dest/log"
 cat > "$dest/keys.php" <<'PHP'
 <?php
 test('nested and literal keys',function () {

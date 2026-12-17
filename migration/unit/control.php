@@ -96,9 +96,60 @@ trait UnitControl
         return implode('\\',$parts)==='Illuminate\\Testing\\PendingCommand';
     }
 
+    // A PendingCommand only runs when the chain ends. An exit code check in the
+    // middle is stored like any other expectation, so it applies after them all.
+    private function exitCheckLast(E\MethodCall $expr): E\MethodCall
+    {
+        $links = [];
+        $exit = null;
+        for ($base=$expr; $base instanceof E\MethodCall && $base->name instanceof Identifier; $base=$base->var) {
+            $name = (string)$base->name;
+            if (in_array($name,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) {
+                if ($exit) return $expr;
+                $exit = $base;
+            } elseif (preg_match('/^(?:expects|doesntExpect)(?:Output|OutputToContain|Confirmation|Question|Choice|Table|Search)$/D',$name)) {
+                $links[] = $base;
+            } else break;
+        }
+        if (!$exit || $exit===$expr) return $expr;
+        $tail = $base;
+        foreach (array_reverse($links) as $link) {
+            $copy = clone $link;
+            $copy->var = $tail;
+            $tail = $copy;
+        }
+        $last = clone $exit;
+        $last->var = $tail;
+        return $last;
+    }
+
+    // $command = $this->artisan('x'); $command->expectsOutput('y'); $command->run();
+    // Only the last statement runs it. The others add expectations.
+    private function deferCommands(array $body): void
+    {
+        foreach ($body as $i=>$stmt) {
+            if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign || !$stmt->expr->var instanceof E\Variable ||
+                !$this->pendingArtisan($stmt->expr->expr)) continue;
+            $name = $stmt->expr->var->name;
+            $own = static fn($n)=>$n instanceof E\MethodCall && $n->name instanceof Identifier &&
+                $n->var instanceof E\Variable && $n->var->name===$name;
+            for ($end=$i+1; $end<count($body); $end++) {
+                if ($body[$end] instanceof T\Expression && $own($body[$end]->expr) && (string)$body[$end]->expr->name==='run') break;
+            }
+            if ($end===count($body)) continue;
+            foreach ((new PhpParser\NodeFinder)->find(array_slice($body,$i+1,$end-$i-1),$own) as $call) $call->setAttribute('deferredCommand',true);
+        }
+    }
+
     private function commandCheck($expr, bool $returnCode = false): ?string
     {
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier) return null;
+        if ($expr->getAttribute('deferredCommand')) {
+            $result = $this->call('$args[0]->'.$expr->name,$expr,[$this->invoke('pendingCommand($args[0])',[$this->value($expr->var)])]);
+            $this->recordCheck();
+            return $result;
+        }
+        $expr = $this->exitCheckLast($expr);
         $method = (string)$expr->name;
         $outputOnly = in_array($method,['expectsOutput','expectsOutputToContain','doesntExpectOutput','doesntExpectOutputToContain'],true);
         if (!$outputOnly && !in_array($method,['assertOk','assertSuccessful','assertFailed','assertExitCode','assertNotExitCode'],true)) return null;
@@ -637,7 +688,8 @@ trait UnitControl
             else {
                 $slot .= '[$args['.count($values).']]';
                 $key = $this->value($dim);
-                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar) {
+                // Without a later append, PHP's next index is never observed.
+                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar && !$target->getAttribute('noAppend')) {
                     $key = $this->invoke('stringOffset($args[0])',[$key]);
                 }
                 $values[] = $key;
@@ -657,7 +709,7 @@ trait UnitControl
             !isset($this->variables[$root->name]) && count($path)>0 && !array_filter($path,fn($dim)=>$dim && !$this->simpleKey($dim)))
             $this->assignLocal($root->name,'Array(vec![])');
         $values[0] = $this->value($root);
-        $binding = '(static function(array|\ArrayObject $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
+        $binding = '(static function(array|\ArrayAccess|null $items,array $args) { '.$statement.' return $items; })($args[0],$args)';
         // A loop's state is already a private copy. Avoid serializing the
         // whole prefix on every append. PHP assigns keys for sparse arrays.
         $state = $this->activeArraySlots[$root->name] ?? null;
@@ -707,6 +759,11 @@ trait UnitControl
         foreach ($finder->findInstanceOf($nodes,E\FuncCall::class) as $call) {
             if (called($call,['parse_str']) && ($call->args[1]->value ?? null) instanceof E\Variable &&
                 is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
+            // These write their first argument. Without this, every iteration
+            // starts again from the value before the loop.
+            if (called($call,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget']) &&
+                ($call->args[0]->value ?? null) instanceof E\Variable && is_string($name=$call->args[0]->value->name) &&
+                !isset($this->references[$name])) unset($this->variables[$name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
             if ($catch->var && !isset($this->references[$catch->var->name])) unset($this->variables[$catch->var->name]);
@@ -987,6 +1044,9 @@ PHP;
             ? array_pop($tryBody) : null;
         if ($stmt->catches) {
             $type = $return ? 'Value' : '()';
+            // PHP destroys the generator of a foreach that an exception leaves behind.
+            $mark = (new PhpParser\NodeFinder)->findFirstInstanceOf($stmt->stmts,T\Foreach_::class) ?
+                $this->invoke('Registry::iterations()',[]) : null;
             $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
         }
         foreach ($tryBody as $inner) {
@@ -1019,6 +1079,7 @@ PHP;
             }
             $this->lines[] = "if let Err(error) = _attempt_$id {";
             $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
+            if ($mark) $this->invoke('Registry::leaveIterations($args[0])',[$mark]);
             $outer = $this->variables;
             foreach ($stmt->catches as $i=>$catch) {
                 $tests = [];
@@ -1644,7 +1705,8 @@ PHP;
             }
             if ($stmt instanceof T\Unset_ && count($stmt->vars)===1 &&
                 ($target=$stmt->vars[0]) instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
-                $target->dim instanceof PhpParser\Node\Scalar\String_ && ctype_digit($target->dim->value) &&
+                (($target->dim instanceof PhpParser\Node\Scalar\String_ && ctype_digit($target->dim->value)) ||
+                 ($target->dim && !$target->dim instanceof PhpParser\Node\Scalar)) &&
                 !(new PhpParser\NodeFinder)->findFirst(array_slice($body,$i+1),static fn($n)=>
                     ($n instanceof E\ArrayDimFetch && !$n->dim) || $n instanceof E\AssignRef ||
                     called($n,['array_push']))) $target->setAttribute('noAppend',true);
@@ -1711,6 +1773,8 @@ PHP;
 
     private function functionBody(array $body): array
     {
+        $body=$this->measuredRuns($body);
+        $this->deferCommands($body);
         if ($listing=$this->fileListing($body)) {
             $body[1]=clone $body[1];
             $body[1]->setAttribute('fileListing',$listing);
@@ -1809,6 +1873,7 @@ PHP;
     private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false,bool $outputParameters = false): string
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
+        if (($native=$this->nativeClosure($callback))!==null) return $native;
         $outer = $this->variables;
         $outerRefs = $this->references;
         $outerOutputs=$this->callbackOutputs;
@@ -1884,6 +1949,8 @@ PHP;
                 $outputs[$i]=$arg;
                 $prefix=($param->type ? $this->typeSignature($param->type).' ' : '').'&';
             }
+            // Laravel reads the declared type of some callbacks, such as reportable(fn(Throwable $e)).
+            if ($prefix==='' && $param->type) $prefix = $this->typeSignature($param->type).' ';
             $parameters[] = $prefix.$arg.$default;
             $arguments[] = $arg;
             $value = $this->checkedType(($param->variadic || $param->byRef) ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');

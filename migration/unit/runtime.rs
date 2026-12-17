@@ -158,6 +158,15 @@ impl Value {
             }
             ("plus", Int(a), Int(b)) => Int(a.checked_add(b).ok_or("integer overflow")?),
             ("minus", Int(a), Int(b)) => Int(a.checked_sub(b).ok_or("integer overflow")?),
+            // PHP keeps the left value of a repeated key.
+            ("plus", Array(mut left), Array(right)) => {
+                for (key, item) in right {
+                    if !left.iter().any(|(found, _)| *found == key) {
+                        left.push((key, item));
+                    }
+                }
+                Array(left)
+            }
             ("plus", a, b) => Float(a.number()? + b.number()?),
             ("minus", a, b) => Float(a.number()? - b.number()?),
             ("same", a, b) => Bool(a == b),
@@ -167,8 +176,9 @@ impl Value {
     }
 
     // Numeric strings, objects and other coercible offsets need PHP semantics.
+    // PHP stores these offsets as they are. Numeric strings, floats and booleans become other keys.
     fn plain_offset(&self) -> bool {
-        matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
+        matches!(self, Int(_)) || matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
             .iter().any(|byte| !byte.is_ascii_digit()))
     }
 
@@ -177,6 +187,28 @@ impl Value {
             return items.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         }
         None
+    }
+
+    // Read an array that stays in its Rust local. None means that PHP has to decide.
+    fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
+        let mut value = self;
+        for key in keys {
+            if !matches!(key, Int(_)) && !key.plain_offset() {
+                return None;
+            }
+            match value {
+                Array(_) => value = value.plain_entry(key).unwrap_or(&Null),
+                Null => {}
+                _ => return None,
+            }
+        }
+        match (op, value) {
+            ("lookup", Null) if !matches!(self, Array(_) | Null) => None,
+            ("lookup", _) => Some(value.clone()),
+            ("isset", _) => Some(Bool(*value != Null)),
+            ("count", Array(items)) if value.is_list() => Some(Int(items.len() as i64)),
+            _ => None,
+        }
     }
 
     fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
@@ -329,7 +361,7 @@ impl Value {
         }
         let word = tokens.next().ok_or("incomplete response")?;
         if word.is_empty() || !word.is_ascii() {
-            return Err("invalid encoding".into());
+            return Err(format!("invalid encoding near {:?}", word.chars().take(40).collect::<String>()).into());
         }
         let (tag, data) = word.split_at(1);
         Ok(match tag {
@@ -365,7 +397,7 @@ impl Value {
                 }
                 Array(entries)
             }
-            _ => return Err("bad response type".into()),
+            _ => return Err(format!("bad response type {:?}", word.chars().take(40).collect::<String>()).into()),
         })
     }
 
@@ -447,7 +479,8 @@ impl Value {
 }
 
 struct ServiceException {
-    binding: usize,
+    // None for the teardown request, which has no generated binding.
+    binding: Option<usize>,
     classes: Value,
     message: Value,
     exception: Value,
@@ -463,7 +496,10 @@ impl std::fmt::Debug for ServiceException {
 
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "ServiceException at PHP binding {}", self.binding)?;
+        match self.binding {
+            Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
+            None => write!(out, "ServiceException at PHP teardown")?,
+        }
         let Array(classes) = &self.classes else {
             return Ok(());
         };
@@ -615,6 +651,16 @@ pub(crate) struct Application {
     reader: BufReader<Box<dyn std::io::Read + Send>>,
     // Drop the lease after closing both ends of the case's transport.
     lease: Option<std::fs::File>,
+}
+
+// PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
+#[allow(dead_code)]
+fn without_checks() -> Result<()> {
+    if std::env::var("UNIT_ALLOW_RISKY").as_deref() == Ok("1") {
+        eprintln!("RISKY test body executed no checks");
+        return Ok(());
+    }
+    Err("test body executed no checks".into())
 }
 
 impl Application {
@@ -878,6 +924,13 @@ impl Application {
                 let right = operands.next().ok_or("missing right operand")?;
                 return left.binary("concat", right);
             }
+            ("concat", parts) if parts.iter().all(|part| matches!(part, Text(_) | Int(_))) => {
+                let mut joined = Vec::new();
+                for part in args {
+                    joined.extend(part.concat_bytes()?);
+                }
+                return Ok(Text(joined));
+            }
             ("key", [Int(i)]) => Some(Int(*i)),
             ("inc", [Int(i)]) => i.checked_add(1).map(Int),
             ("dec", [Int(i)]) => i.checked_sub(1).map(Int),
@@ -897,6 +950,20 @@ impl Application {
             ("substr", [Text(value), Int(offset)]) if *offset >= 0 => usize::try_from(*offset)
                 .ok()
                 .map(|start| Text(value.get(start..).unwrap_or_default().to_vec())),
+            ("strpos", [Text(value), Text(needle), Int(offset)])
+                if !needle.is_empty()
+                    && needle.len() <= 32
+                    && usize::try_from(*offset).is_ok_and(|start| start <= value.len()) =>
+            {
+                let start = *offset as usize;
+                let found = value[start..].windows(needle.len()).position(|part| part == needle);
+                Some(found.map_or(Bool(false), |index| Int((start + index) as i64)))
+            }
+            ("substr", [Text(value), Int(offset), Int(length)]) if *offset >= 0 && *length >= 0 => {
+                let start = (*offset as usize).min(value.len());
+                let end = start.saturating_add(*length as usize).min(value.len());
+                Some(Text(value[start..end].to_vec()))
+            }
             ("key", [key @ Text(_)]) if key.plain_offset() => Some(key.clone()),
             ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => Some(Array(
                 value
@@ -944,6 +1011,11 @@ impl Application {
             v.encode(&mut input);
         }
         input.push('\n');
+        self.request(Some(id), &input)
+    }
+
+    // Serve callbacks until PHP answers the request.
+    fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
         self.input
             .as_mut()
             .ok_or("missing input pipe")?
@@ -985,7 +1057,7 @@ impl Application {
                 return Err("invalid exception".into());
             }
             return Err(Box::new(ServiceException {
-                binding: id,
+                binding,
                 classes,
                 message,
                 exception,
@@ -1000,6 +1072,9 @@ impl Application {
     }
 
     pub(crate) fn finish(mut self) -> Result<()> {
+        // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
+        // be Rust closures, so run them while this side still serves callbacks.
+        self.request(None, "teardown\n")?;
         if let Some(mut child) = self.child.take() {
             self.input.take();
             if !child.wait()?.success() {
