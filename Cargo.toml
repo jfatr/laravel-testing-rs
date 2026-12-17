@@ -1,6 +1,6 @@
 [package]
 name = "laravel-testing-rs"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
@@ -54,8 +54,8 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-laravel = { package = "laravel-rust", version = "0.3.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = "0.1.1"
+laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, features = ["database-sqlite"] }
+laravel-browser-rs = "0.2.0"
 laravel-testing-macros = { path = "macros", version = "0.1.0" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
