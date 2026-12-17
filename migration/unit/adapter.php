@@ -1334,11 +1334,20 @@ final class TemporaryFiles
 
     private static ?array $present = null;
 
-    // Remember what /tmp held before any test code ran.
-    public static function observe(): void
+    // Remember what /tmp held before any test code ran. Listing a crowded /tmp takes
+    // a tenth of a second per process, so skip it when no test code of the batch can
+    // reach check(). Without a list, recent() refuses every /tmp path.
+    public static function observe(string $batch): void
     {
+        $code = '';
+        foreach (['bindings.php','strict.php'] as $file) {
+            $text = @file_get_contents($batch.'/'.$file);
+            if ($text===false) { $code = null; break; }
+            $code .= $text;
+        }
+        if ($code!==null && !preg_match('/\b(?:TemporaryFiles|FixtureStreams|FixtureEnvironment|FixtureChild)::/',$code)) return;
         self::$present = [];
-        foreach (@scandir('/tmp') ?: [] as $name) self::$present[$name] = @lstat('/tmp/'.$name)['ino'] ?? null;
+        foreach (@scandir('/tmp',SCANDIR_SORT_NONE) ?: [] as $name) self::$present[$name] = @lstat('/tmp/'.$name)['ino'] ?? null;
     }
 
     // Application code may hardcode /tmp. Accept what this process has just made there.
@@ -2307,7 +2316,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
     }
 }
 
-TemporaryFiles::observe();
+TemporaryFiles::observe(__DIR__);
 if (!isset($octaneStream)) {
     $root = getenv('UNIT_CASE_TEMP');
     if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
