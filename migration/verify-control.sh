@@ -516,12 +516,12 @@ PHP
 php migration/unit.php "$dest/files.php" "$dest/files"
 rustc --edition 2021 --test -D warnings "$dest/files/tests.rs" -o "$dest/files/run"
 if TMPDIR="$dest/tmp" "$dest/files/run" --nocapture > "$dest/files.log" 2>&1; then exit 1; fi
-grep -q '0 passed; 6 failed' "$dest/files.log"
-grep -q 'Expected a case-local directory' "$dest/files.log"
-grep -q 'failure' "$dest/files.log"
-test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 3
-test "$(cat "$dest/keep")" = unchanged
-test -z "$(find "$dest/tmp" -mindepth 1 -print)"
+{ grep -q '0 passed; 6 failed' "$dest/files.log" &&
+  grep -q 'Expected a case-local directory' "$dest/files.log" &&
+  grep -q 'failure' "$dest/files.log" &&
+  test "$(grep -c 'Expected a case-local temporary file' "$dest/files.log")" -ge 3 &&
+  test "$(cat "$dest/keep")" = unchanged &&
+  test -z "$(find "$dest/tmp" -mindepth 1 -print)"; } || { cat "$dest/files.log"; find "$dest/tmp" -mindepth 1; exit 1; }
 
 cat > "$dest/private-stream.php" <<'PHP'
 <?php
