@@ -622,6 +622,14 @@ macro_rules! php_arg {
         Value::from($value)
     };
 }
+/// A PHP string with values in place of each {}: text!(app, "/users/{}", &id)?
+#[allow(unused_macros)]
+macro_rules! text {
+    ($app:expr, $format:literal $(, $value:expr)* $(,)?) => {{
+        let values = vec![$(Value::from($value)),*];
+        $app.format_text($format, values)
+    }};
+}
 // The suite build reads these: imports and functions of the generated PHP.
 #[allow(unused_macros)]
 macro_rules! php_use {
@@ -830,6 +838,7 @@ trait RecordChecks {
     fn record(&self, count: usize);
     fn report(&self);
     fn finish(&self, setup: usize) -> Result<()>;
+    fn expect(&self, value: impl Into<Value>) -> Expectation;
 }
 impl RecordChecks for Checks {
     fn record(&self, count: usize) {
@@ -841,6 +850,61 @@ impl RecordChecks for Checks {
     }
     fn finish(&self, setup: usize) -> Result<()> {
         finish_checks(CASE.get(), self, setup)
+    }
+    fn expect(&self, value: impl Into<Value>) -> Expectation {
+        self.record(1);
+        Expectation { value: value.into(), negated: false }
+    }
+}
+/// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
+/// itself fails, such as one that PHP rejects.
+struct Expectation {
+    value: Value,
+    negated: bool,
+}
+macro_rules! expectations {
+    ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),*) => {
+        #[allow(dead_code)]
+        impl Expectation {
+            $(#[track_caller]
+            fn $name(self) -> Result<()> {
+                self.matches($php, Null)
+            })*
+            $(#[track_caller]
+            fn $with(self, want: impl Into<Value>) -> Result<()> {
+                self.matches($php_with, want.into())
+            })*
+        }
+    };
+}
+expectations! {
+    to_be_null "toBeNull", to_be_true "toBeTrue", to_be_false "toBeFalse", to_be_empty "toBeEmpty", to_be_string "toBeString",
+    to_be_array "toBeArray", to_be_int "toBeInt", to_be_bool "toBeBool", to_be_float "toBeFloat", to_be_falsy "toBeFalsy",
+    to_be_truthy "toBeTruthy";
+    to_be "toBe", to_contain "toContain", to_have_count "toHaveCount", to_have_key "toHaveKey", to_start_with "toStartWith",
+    to_end_with "toEndWith", to_be_greater_than "toBeGreaterThan", to_be_less_than "toBeLessThan",
+    to_be_greater_than_or_equal "toBeGreaterThanOrEqual", to_be_less_than_or_equal "toBeLessThanOrEqual"
+}
+#[allow(dead_code)]
+impl Expectation {
+    fn not(mut self) -> Self {
+        self.negated = !self.negated;
+        self
+    }
+    #[track_caller]
+    fn matches(self, matcher: &str, want: Value) -> Result<()> {
+        if self.value.check(matcher, &want)? == self.negated {
+            let short = |value: &Value| {
+                let text = match value {
+                    Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
+                    other => format!("{other:?}"),
+                };
+                if text.chars().count() > 400 { text.chars().take(400).chain("...".chars()).collect() } else { text }
+            };
+            let not = if self.negated { "not " } else { "" };
+            panic!("{not}{matcher}: got {}, expected {}", short(&self.value), short(&want));
+        }
+        Ok(())
     }
 }
 thread_local! {
@@ -932,6 +996,28 @@ impl Application {
     #[allow(dead_code)]
     fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         self.scalar(op, id, args).map_err(|error| located(error, id, code))
+    }
+
+    fn format_text(&mut self, format: &str, values: Vec<Value>) -> Result<Value> {
+        let mut out = Vec::new();
+        let mut values = values.into_iter();
+        let mut chars = format.chars();
+        let mut buffer = [0; 4];
+        while let Some(c) = chars.next() {
+            if !matches!(c, '{' | '}') {
+                out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+                continue;
+            }
+            // {{ and }} are braces; {} takes the next value.
+            if chars.next() == Some(c) {
+                out.push(c as u8);
+                continue;
+            }
+            let value = values.next().ok_or("missing text value")?;
+            let value = if matches!(value, Text(_) | Int(_)) { value } else { self.call((1 << 62) | 5, vec![value])? };
+            out.extend(value.concat_bytes()?);
+        }
+        Ok(Text(out))
     }
 
     /// A case that needs its own PHP process. A pool runs it in a private slot,

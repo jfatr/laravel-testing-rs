@@ -346,6 +346,8 @@ SOURCE);
     rmdir($dir);
 }
 
+require __DIR__.'/unit/tidy-test.php';
+
 // Public fixtures use separate Composer projects for Laravel and PHPUnit.
 if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';

@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/unit.php';
+require_once __DIR__.'/unit/tidy.php';
 
 // Writes one readable Rust file per Pest file. The PHP that each step runs stays
 // next to it, as php!(app, "$issue->update($arg1)", issue, arg1 = array!["title" => "X"]).
@@ -63,12 +64,12 @@ final class RustSource
 
     // --- Rust -------------------------------------------------------------
 
-    private static function mask(string $code): string
+    public static function mask(string $code): string
     {
         return preg_replace_callback(self::TOKENS,static fn($m)=>str_repeat('_',strlen($m[0])),$code);
     }
 
-    private static function close(string $mask, int $open): int
+    public static function close(string $mask, int $open): int
     {
         for ($depth=0,$i=$open,$n=strlen($mask);$i<$n;++$i) {
             if (strpbrk($mask[$i],'([{')) ++$depth;
@@ -77,7 +78,7 @@ final class RustSource
         throw new RuntimeException('Unbalanced Rust code');
     }
 
-    private static function split(string $code): array
+    public static function split(string $code): array
     {
         $mask = self::mask($code);
         $parts = [];
@@ -234,6 +235,75 @@ final class RustSource
         if (preg_match('~\ABool\((true|false)\)\z~',$code,$m)) return $m[1];
         if (preg_match('~\A([a-z_]\w*)\.clone\(\)\z~',$code,$m)) return '&'.$m[1];
         return $this->transform($code);
+    }
+
+    // The rows of a dataset run the same test: write it once, with the row's values as parameters.
+    private function datasets(string $code): string
+    {
+        if (!preg_match_all('~^// ([^\n]*?) with data set ("[^\n]*) (\([\w.-]+:\d+\))\n((?:#[^\n]*\n)*)pub async fn (\w+)\(\) -> Result<\(\)> \{\n~m',$code,$tests,PREG_SET_ORDER|PREG_OFFSET_CAPTURE)) return $code;
+        $groups = [];
+        $mask = self::mask($code);
+        foreach ($tests as $test) {
+            [$whole,$label,$row,$line,$attributes,$name] = array_column($test,0);
+            $from = $test[0][1]+strlen($whole);
+            $inner = substr($code,$from,self::close($mask,$from-2)+2-$from);
+            if (!preg_match('~\A.*?^    let setup_checks = [^\n]*\n~ms',$inner,$head)) continue;
+            $whole .= $inner;
+            $start = $head[0];
+            $body = substr($inner,strlen($start));
+            $values = [];
+            // Only values written in the source: nothing that PHP has to run.
+            while (preg_match('~\A\s*let (mut )?(\w+) = ((?:text|Int|Bool|Float)\(|Null;|(?:list|array)!\[)~',$body,$m)) {
+                $end = strpos(self::mask($body),';');
+                $value = substr($body,strpos($body,' = ')+3,$end-strpos($body,' = ')-3);
+                if (preg_match('~\b(?:app|checks)\b|!\(|\?|;|[a-z_]\w*\.clone~',self::mask($value)) || isset($values[$m[2]])) break;
+                $values[$m[2]] = [$m[1],$value];
+                $body = ltrim(substr($body,$end+1),"\n");
+            }
+            $groups[$label.$line.$attributes.implode(',',array_keys($values)).$start.$body][] = [$whole,$test[0][1],$label,$row,$line,$attributes,$name,$start,$values,$body];
+        }
+        $edits = [];
+        foreach ($groups as $rows) {
+            if (count($rows)<2 || $rows[0][5]!=='') continue;
+            [,,$label,,$line,,$name,$start,$values,$body] = $rows[0];
+            $shared = [];
+            foreach ($values as $variable=>$value) {
+                if (count(array_unique(array_map(static fn($row)=>$row[8][$variable][1],$rows)))===1) $shared[$variable] = $value;
+            }
+            $parameters = array_diff_key($values,$shared);
+            $base = trim(preg_replace('~[^a-z0-9]+~','_',strtolower(iconv('UTF-8','ASCII//TRANSLIT//IGNORE',$label) ?: '')),'_');
+            if (strlen($base)>70) $base = rtrim(substr($base,0,strrpos(substr($base,0,71),'_') ?: 70),'_');
+            if ($base==='' || ctype_digit($base[0]) || !str_contains($base,'_')) $base = "test_$base";
+            for ($function=$base,$n=2;preg_match('~\bfn '.$function.'\b~',$code) || isset($taken[$function]);++$n) $function = $base.'_'.$n;
+            $taken[$function] = true;
+            $lets = '';
+            foreach ($shared as $variable=>[$mut,$value]) $lets .= "    let $mut$variable = $value;\n";
+            $list = [];
+            foreach ($parameters as $variable=>[$mut]) {
+                // The setup steps have variables too.
+                if (preg_match('~\b'.$variable.'\b~',self::mask($start))) {
+                    $lets .= "    let $mut$variable = row_$variable;\n";
+                    $list[] = "row_$variable: Value";
+                } else $list[] = "$mut$variable: Value";
+            }
+            $text = "// $label $line\nasync fn $function(".implode(', ',$list).
+                ") -> Result<()> {\n$start$lets$body";
+            foreach ($rows as $i=>[$whole,$at,,$row,,,$case,,$values]) {
+                $text .= "// with data set $row\npub async fn $case() -> Result<()> {\n    $function(".
+                    implode(', ',array_map(static fn($variable)=>$values[$variable][1],array_keys($parameters))).").await\n}\n";
+                $edits[$at] = [strlen($whole),$i ? '' : null];
+            }
+            $edits[$rows[0][1]][1] = $text;
+        }
+        krsort($edits);
+        // The rows follow their test.
+        foreach ($edits as $at=>[$length,$text]) $code = substr_replace($code,$text,$at,$length);
+        return $code;
+    }
+
+    public static function plainValue(string $code): string
+    {
+        return preg_match('~\A(?:text|Int|Bool)\(("(?:\\\\.|[^"\\\\])*"|-?\d+|true|false)\)\z~s',$code,$m) ? $m[1] : $code;
     }
 
     private function call(string $kind, string $inner): ?string
@@ -402,9 +472,9 @@ final class RustSource
         $code = preg_replace('~\breport_checks\("case_\w+", &checks\)~','checks.report()',$code);
         $code = preg_replace('~if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("case_\w+: (\d+) checks"\); \}~','Checks::new(std::cell::Cell::new($1)).report();',$code);
         $code = preg_replace('~\bsetup_f0_~','setup_',$code);
-        $code = $this->transform($code);
+        $code = RustTidy::apply($this->transform($code));
         if (preg_match('~^.*(?<![\w-])case_f\d+_\d.*$~m',$code,$m)) throw new RuntimeException("A case id remains: ".substr(trim($m[0]),0,200));
-        $code = self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code));
+        $code = $this->datasets(self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code)));
         $head = "// $path\n";
         if ($this->models) {
             ksort($this->models,SORT_STRING|SORT_FLAG_CASE);

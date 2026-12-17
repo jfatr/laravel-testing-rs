@@ -1980,6 +1980,7 @@ function testingStep(int $step, array $args): mixed
         case 2: return databaseHas(...$args);
         case 3: return databaseQuery(...$args)->count();
         case 4: return databaseHas($args[0],[],null);
+        case 5: return (string)$args[0];
     }
     throw new \Error('Unknown testing step');
 }

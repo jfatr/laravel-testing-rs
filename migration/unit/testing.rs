@@ -442,6 +442,12 @@ impl Value {
         self
     }
 
+    /// The value at a path of the JSON body, or null.
+    #[track_caller]
+    fn json_path(&self, path: &str) -> Value {
+        descend(self.response().json(), path)
+    }
+
     #[track_caller]
     fn assert_json_missing_path(&self, path: impl Into<Value>) -> &Self {
         let (response, path) = (self.response(), path_of(path.into()));

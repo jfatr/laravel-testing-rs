@@ -77,6 +77,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/sources.php",
     "unit/test-context.php",
     "unit/testing-api.php",
+    "unit/tidy.php",
     "unit/testing.rs",
 ];
 
