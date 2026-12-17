@@ -205,8 +205,14 @@ echo "Verified leased batches, isolated fallback and recovery"
 cat > "$dest/sockets.php" <<'PHP'
 <?php
 require 'migration/unit/octane-task.php';
+require 'migration/runner/suite.php';
 require 'migration/runner/dispatch.php';
 $dir = $argv[1];
+file_put_contents("$dir/suite.json",json_encode(['root'=>$dir,'database'=>'probe_testing','databases'=>['probe_testing'],'workers'=>2,'pools'=>1,
+    'memory'=>'512M','ini'=>[],'reuse_postgres'=>false,'cached_boot'=>false,'fresh'=>[],'limits'=>[],'shared'=>[],'unprepared'=>false,'isolated'=>'process']));
+mkdir("$dir/t");
+putenv("UNIT_SUITE=$dir/suite.json");
+putenv("UNIT_SUITE_TEMP=$dir/t");
 foreach ([0,1] as $i) touch("$dir/$i.lock");
 putenv("UNIT_OCTANE_DIR=$dir");
 putenv('UNIT_OCTANE_WORKERS=2');
