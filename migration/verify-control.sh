@@ -796,6 +796,71 @@ if UNIT_BOOTSTRAP="$dest/service.php" "$dest/checkfail/run" > "$dest/checkfail.o
     echo "a failing native check passed"; exit 1
 fi
 grep -q 'toBe at PHP line 6 - only one' "$dest/checkfail.out"
+cat > "$dest/lowered.php" <<'PHP'
+<?php
+declare(strict_types=1);
+function widthValue(?string $width): float
+{
+    return (float) rtrim((string) $width, '%');
+}
+function widthSum(array $widths): float
+{
+    return array_sum(array_map('widthValue', array_filter($widths, fn ($width) => $width !== null)));
+}
+function namedPaths(): array
+{
+    $folders = ['a', 'c'];
+    $found = [];
+    // scandir() keeps the outer loop in Rust, so only the inner one can run in PHP.
+    foreach ([scandir(__DIR__) ? "x '../a/b' '/c/d' 'e'" : ''] as $source) {
+        preg_match_all("~'([^'\\n]+)'~", $source, $literals);
+        foreach ($literals[1] as $literal) {
+            $named = (string) preg_replace('~^(?:/?\.\./)*/?~', '', $literal);
+            $parts = array_values(array_filter(explode('/', $named), fn (string $part): bool => $part !== ''));
+            if (count($parts) >= 2 && in_array($parts[0], $folders, true)) {
+                $found[] = $named;
+            }
+        }
+    }
+    return $found;
+}
+test('a helper named in a string keeps its callable',function(){
+    expect(widthSum(['45%','20.5%',null,'34.5%']))->toBe(100.0);
+});
+test('a projected capture keeps its replacement',function(){
+    expect(namedPaths())->toBe(['a/b','c/d']);
+});
+PHP
+php migration/unit.php "$dest/lowered.php" "$dest/lowered" || { cat "$dest/lowered/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/lowered/tests.rs" -o "$dest/lowered/run"
+UNIT_BOOTSTRAP="$dest/service.php" "$dest/lowered/run"
+! grep -q "array_map('widthValue'" "$dest/lowered/strict.php"
+cat > "$dest/plain-context.php" <<'PHP'
+<?php
+// Laravel turns warnings into exceptions. A plain object is a valid test context.
+set_error_handler(static function (int $level, string $message): never { throw new ErrorException($message, 0, $level); });
+return new stdClass;
+PHP
+cat > "$dest/bound.php" <<'PHP'
+<?php
+beforeEach(function () {
+    $this->limit = 2;
+    $this->failures = function (array $values): array {
+        $failures = [];
+        foreach ($values as $value) {
+            if ($value > $this->limit) $failures[] = "$value is over $this->limit";
+        }
+        return $failures;
+    };
+});
+test('a closure reading the context runs against a plain object',function(){
+    expect(($this->failures)([1,2,3]))->toBe(['3 is over 2']);
+});
+PHP
+php migration/unit.php "$dest/bound.php" "$dest/bound" || { cat "$dest/bound/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/bound/tests.rs" -o "$dest/bound/run"
+grep -q 'bindContext(' "$dest/bound/bindings.php"
+UNIT_BOOTSTRAP="$dest/plain-context.php" "$dest/bound/run"
 php migration/unit.php "$dest/sample/tests/Unit/LedgerTest.php" "$dest/ledger" || { cat "$dest/ledger/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/ledger/tests.rs" -o "$dest/ledger/run"
 UNIT_BOOTSTRAP="$dest/ledger.php" "$dest/ledger/run"

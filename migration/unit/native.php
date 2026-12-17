@@ -120,7 +120,7 @@ trait UnitNative
         }
         if ($self) {
             $this->context=true;
-            $code='\\Closure::bind('.$code.', context(), context()::class)';
+            $code='bindContext('.$code.')';
         }
         return $this->invoke($captured ? '(static function(array $args) { '.$setup.'return '.$code.'; })($args)' : '('.$code.')',$values);
     }
@@ -156,6 +156,11 @@ trait UnitNative
     }
 
     // Each matcher with the number of arguments it takes before the optional message.
+    // Attributes of the parser and of the native translation itself. Any other one is a lowering.
+    private const NATIVE_ATTRIBUTES = ['startLine'=>1,'endLine'=>1,'startFilePos'=>1,'endFilePos'=>1,'startTokenPos'=>1,
+        'endTokenPos'=>1,'comments'=>1,'kind'=>1,'rawValue'=>1,'docLabel'=>1,'docIndentation'=>1,'origNode'=>1,
+        'sourceDirectory'=>1,'nativeCheck'=>1,'enumGuard'=>1];
+
     private const NATIVE_MATCHERS = ['toBe'=>1,'toBeTrue'=>0,'toBeFalse'=>0,'toBeNull'=>0,'toHaveCount'=>1,'toContain'=>1,
         'toBeGreaterThan'=>1,'toBeLessThan'=>1,'toBeGreaterThanOrEqual'=>1,'toBeLessThanOrEqual'=>1,'toBeEmpty'=>0,
         'toHaveKey'=>1,'toBeInstanceOf'=>1,'toStartWith'=>1,'toEndWith'=>1,'toBeString'=>0,'toBeInt'=>0,'toBeArray'=>0,
@@ -290,7 +295,7 @@ trait UnitNative
         if ($code===null) return false;
         if ($self) {
             $this->context=true;
-            $code='\\Closure::bind('.$code.', context(), context()::class)';
+            $code='bindContext('.$code.')';
         }
         $result=$this->invoke('('.$code.')($args)',array_map($this->localValue(...),$inputs));
         foreach ($outputs as $i=>$name) {
@@ -369,6 +374,11 @@ trait UnitNative
         $finder=new PhpParser\NodeFinder;
         $names=[];
         foreach ($finder->find([$fn],static fn()=>true) as $n) {
+            // A helper named in a string is a callable that the native copy would not find.
+            if ($n instanceof S\String_ && isset($this->helpers[ltrim($n->value,'\\')])) return null;
+            // Other passes mark nodes with lowerings that only Rust applies, such as a projected
+            // capture that moved a statement of the body into the loop. Keep any such node in Rust.
+            if (array_diff_key($n->getAttributes(),self::NATIVE_ATTRIBUTES)) return null;
             if ($n instanceof E\Variable) {
                 if (!is_string($n->name) || in_array($n->name,['GLOBALS','_SERVER','_ENV','_GET','_POST','_SESSION'],true)) return null;
                 if ($n->name==='this') $self=true;
