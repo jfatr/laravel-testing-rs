@@ -20,9 +20,9 @@ trait UnitNative
         'app|resolve|config|route|url|request|tenancy|collect|now|today|data_get|data_set|data_fill|data_forget|head|last|tenant|fake|optional|value|tap|with|transform|blank|filled|e|__|trans|trans_choice|'.
         'class_basename|class_uses_recursive|image\w+|getimagesize\w*|mime_content_type|simplexml_load_string|libxml_\w+|iconv|utf8_\w+|filesize|filemtime|file|file_exists|file_get_contents|glob|realpath|'.
         'hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
-        'base_path|app_path|database_path|resource_path|lang_path|config_path|throw_if|throw_unless|once|literal|fluent)$/D';
+        'base_path|app_path|database_path|resource_path|lang_path|config_path|throw_if|throw_unless|once|literal|fluent|logger|str)$/D';
     private const NATIVE_CLASSES = '/^\\\\(?:App\\\\|Database\\\\|Carbon\\\\|Ramsey\\\\Uuid\\\\|PhpOffice\\\\|Spatie\\\\Permission\\\\|Laravel\\\\Pennant\\\\Feature$|Symfony\\\\Component\\\\ExpressionLanguage\\\\|LaravelJsonApi\\\\|GuzzleHttp\\\\|Psr\\\\|Symfony\\\\Component\\\\HttpFoundation\\\\|'.
-        'Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
+        'Faker\\\\|Tests\\\\RequestFactories\\\\|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
         'Illuminate\\\\Support\\\\(?:Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
         'Illuminate\\\\Support\\\\Facades\\\\(?:DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema)$|'.
         '(?:DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
@@ -155,12 +155,81 @@ trait UnitNative
         return $out;
     }
 
+    // Each matcher with the number of arguments it takes before the optional message.
+    private const NATIVE_MATCHERS = ['toBe'=>1,'toBeTrue'=>0,'toBeFalse'=>0,'toBeNull'=>0,'toHaveCount'=>1,'toContain'=>1,
+        'toBeGreaterThan'=>1,'toBeLessThan'=>1,'toBeGreaterThanOrEqual'=>1,'toBeLessThanOrEqual'=>1,'toBeEmpty'=>0,
+        'toHaveKey'=>1,'toBeInstanceOf'=>1,'toStartWith'=>1,'toEndWith'=>1,'toBeString'=>0,'toBeInt'=>0,'toBeArray'=>0,
+        'toBeBool'=>0,'toBeFloat'=>0,'toEqual'=>1,'toEqualCanonicalizing'=>1,'toEqualWithDelta'=>2];
+
+    // expect($a)->toBeTrue($why)->and($b)->toBe($c) inside a loop becomes calls to
+    // native_check, so the loop can run in PHP. Other expectations keep the loop in Rust.
+    private function nativeChecks(PhpParser\Node $loop): array
+    {
+        $copy=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$loop])[0];
+        $visitor=new class(self::NATIVE_MATCHERS) extends PhpParser\NodeVisitorAbstract {
+            public bool $checked=false;
+            public function __construct(private array $matchers) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof PhpParser\Node\FunctionLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                return null;
+            }
+            public function leaveNode(PhpParser\Node $node) {
+                if (!$node instanceof T\Expression || !($call=$node->expr) instanceof E\MethodCall) return null;
+                $chain=[];
+                while ($call instanceof E\MethodCall || $call instanceof E\PropertyFetch) {
+                    if (!$call->name instanceof Identifier) return null;
+                    if ($call instanceof E\PropertyFetch) {
+                        if ((string)$call->name!=='not') return null;
+                    } else {
+                        if ($call->isFirstClassCallable()) return null;
+                        foreach ($call->args as $arg) if (!$arg instanceof PhpParser\Node\Arg || $arg->unpack || $arg->name) return null;
+                    }
+                    array_unshift($chain,$call);
+                    $call=$call->var;
+                }
+                if (!$call instanceof E\FuncCall || !$call->name instanceof Name || strtolower($call->name->toString())!=='expect' ||
+                    count($call->args)!==1 || !$call->args[0] instanceof PhpParser\Node\Arg || $call->args[0]->unpack) return null;
+                $subject=$call->args[0]->value;
+                $stmts=[];
+                $negated=false;
+                foreach ($chain as $link) {
+                    $name=(string)$link->name;
+                    if ($link instanceof E\PropertyFetch) {
+                        if ($negated) return null;
+                        $negated=true;
+                        continue;
+                    }
+                    if ($name==='and') {
+                        if ($negated || count($link->args)!==1) return null;
+                        $subject=$link->args[0]->value;
+                        continue;
+                    }
+                    $arity=$this->matchers[$name] ?? null;
+                    if ($arity===null || count($link->args)<$arity || count($link->args)>$arity+1) return null;
+                    $stmts[]=new T\Expression(new E\FuncCall(new Name\FullyQualified('PestRustUnit\\native_check'),[
+                        new PhpParser\Node\Arg(new E\Variable('__checks')),new PhpParser\Node\Arg(new S\String_($name)),
+                        new PhpParser\Node\Arg(new E\ConstFetch(new Name($negated ? 'true' : 'false'))),
+                        new PhpParser\Node\Arg(new S\Int_($link->getStartLine())),new PhpParser\Node\Arg($subject),...$link->args],
+                        ['nativeCheck'=>true]));
+                    $negated=false;
+                }
+                if (!$stmts || $negated) return null;
+                $this->checked=true;
+                return $stmts;
+            }
+        };
+        $copy=(new PhpParser\NodeTraverser($visitor))->traverse([$copy])[0];
+        return $visitor->checked ? [$copy,true] : [$loop,false];
+    }
+
     private function nativeLoop(T\For_|T\Foreach_|T\While_|T\Block $loop): bool
     {
         if ($this->browser) return false;
         $finder=new PhpParser\NodeFinder;
-        // One that returns cannot leave a closure.
+        [$loop,$checked]=$this->nativeChecks($loop);
+        if ($checked && $finder->findFirst([$loop],static fn($n)=>$n instanceof T\TryCatch)) return false;
         // A loop with one or two calls already has its own single-call forms.
+        // One that returns cannot leave a closure.
         if ((!$loop instanceof T\Block && count($finder->find([$loop],static fn($n)=>$n instanceof E\FuncCall || $n instanceof E\MethodCall ||
                 $n instanceof E\StaticCall || $n instanceof E\New_))<3) ||
             $finder->findFirst([$loop],static fn($n)=>$n instanceof T\Return_ || $n instanceof T\Static_ ||
@@ -200,14 +269,19 @@ trait UnitNative
         unset($read['this'],$written['this']);
         if (isset($read['args'])) return false;
         foreach (array_keys($written) as $name) {
-            if (isset($this->references[$name]) || str_starts_with($this->variables[$name] ?? '','_promoted_')) return false;
+            if (str_starts_with($this->variables[$name] ?? '','_promoted_')) return false;
         }
         $inputs=array_values(array_filter(array_keys($read),fn($name)=>isset($this->variables[$name])));
+        // A Rust closure called inside the loop could change a shared local while PHP holds a copy.
+        if (array_intersect_key($this->references,$read+$written))
+            foreach ($inputs as $name) if (str_starts_with($this->variables[$name],'_callback_') ||
+                isset($this->fixtureReceivers['call:$'.$name])) return false;
         $outputs=array_keys($written);
         $args=new E\Variable('args');
         $stmts=[];
         foreach ($inputs as $i=>$name)
             $stmts[]=new T\Expression(new E\Assign(new E\Variable($name),new E\ArrayDimFetch($args,new S\Int_($i))));
+        if ($checked) array_unshift($stmts,new T\Expression(new E\Assign(new E\Variable('__checks'),new S\Int_(0))));
         $stmts[]=$loop;
         $stmts[]=new T\Return_(new E\Array_(array_map(static fn($name)=>new PhpParser\Node\ArrayItem(
             new E\BinaryOp\Coalesce(new E\Variable($name),new E\ConstFetch(new Name('null')))),$outputs)));
@@ -220,9 +294,14 @@ trait UnitNative
         }
         $result=$this->invoke('('.$code.')($args)',array_map($this->localValue(...),$inputs));
         foreach ($outputs as $i=>$name) {
+            if ($name==='__checks') {
+                $this->lines[]="if let Int(n) = $result.get(&Int($i))? { _checks.set(_checks.get() + n as usize); }";
+                ++$this->checks;
+                continue;
+            }
             $local='_native_'.count($this->lines);
             $this->lines[]="let $local = $result.get(&Int($i))?;";
-            $this->variables[$name]=$local;
+            $this->assignLocal($name,$local);
             unset($this->callbackOutputs['$'.$name],$this->fixtureReceivers['$'.$name],$this->fixtureReceivers['call:$'.$name]);
         }
         return true;
@@ -233,13 +312,24 @@ trait UnitNative
     {
         if ($this->browser) return null;
         [$fn,$imports,$strict]=$this->helpers[$name]+[null,null,null];
+        // A trait method that never reads $this, self or static is a plain function.
+        if ($fn instanceof T\ClassMethod && $fn->stmts!==null && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,static fn($n)=>
+                ($n instanceof E\Variable && $n->name==='this') || ($n instanceof Name && $n->isSpecialClassName()) ||
+                $n instanceof S\MagicConst)) {
+            $function=new T\Function_($fn->name,['byRef'=>$fn->byRef,'params'=>$fn->params,'returnType'=>$fn->returnType,
+                'stmts'=>$fn->stmts,'attrGroups'=>$fn->attrGroups],$fn->getAttributes());
+            $original=$fn;
+            $fn=$function;
+        }
         if (!$fn instanceof T\Function_ || $fn->byRef || $fn->attrGroups) return null;
-        $key=spl_object_id($fn).'|'.(int)$strict;
+        // The cache keeps the source node alive, so its object id cannot name another helper.
+        $original??=$fn;
+        $key=spl_object_id($original).'|'.(int)$strict;
         if (array_key_exists($key,$this->nativeHelpers)) return $this->nativeHelpers[$key][1];
         if ($this->nativeDepth>12) return null;
         $target='native_'.preg_replace('/\W/','_',$name).'_'.$fn->getStartFilePos();
         // Reserve the name first: a helper may call itself.
-        $this->nativeHelpers[$key]=[$fn,$target];
+        $this->nativeHelpers[$key]=[$original,$target];
         $saved=[$this->imports,$this->namespaced,$this->constants,$this->strict];
         ++$this->nativeDepth;
         try {
@@ -258,14 +348,14 @@ trait UnitNative
             [$this->imports,$this->namespaced,$this->constants,$this->strict]=$saved;
         }
         if ($code===null || $self) {
-            $this->nativeHelpers[$key]=[$fn,null];
+            $this->nativeHelpers[$key]=[$original,null];
             return null;
         }
         $existing=$this->nativeFunctions[(int)$strict][$target] ?? null;
         if ($existing!==null && $existing!==$code) {
             $target.='_'.substr(hash('sha256',$code),0,12);
             $code=preg_replace('/^function \w+/','function '.$target,$code);
-            $this->nativeHelpers[$key]=[$fn,$target];
+            $this->nativeHelpers[$key]=[$original,$target];
         }
         $this->nativeFunctions[(int)$strict][$target]=$code;
         // Keep the lifecycle rule of invoke() for what the copy does inside.
@@ -285,6 +375,7 @@ trait UnitNative
                 if ($n->getAttribute('rustReceiver') || $n->getAttribute('fakeReceiver')) return null;
             } elseif ($n instanceof E\FuncCall) {
                 if ($n->getAttribute('pageClosure') || $n->getAttribute('recursiveBody')) return null;
+                if ($n->getAttribute('nativeCheck')) continue;
                 if (!$n->name instanceof Name) continue;
                 $called=(string)$n->name;
                 if ($n->name->isUnqualified() && isset($this->helpers[$called])) {
@@ -305,6 +396,9 @@ trait UnitNative
                 $n instanceof E\StaticPropertyFetch || $n instanceof E\Instanceof_) {
                 if (!$n->class instanceof Name) {
                     if ($n instanceof E\ClassConstFetch || $n instanceof E\Instanceof_) continue;
+                    // $enum::from($value) keeps the guard of the regular translation.
+                    if ($n instanceof E\StaticCall && $n->class instanceof E\Variable && $n->name instanceof Identifier &&
+                        in_array((string)$n->name,['from','tryFrom','cases'],true)) continue;
                     return null;
                 }
                 if ($n->class->isSpecialClassName()) return null;
@@ -338,6 +432,14 @@ trait UnitNative
                         array_unshift($node->args,new PhpParser\Node\Arg(new S\String_((string)$node->name)));
                     $node->name=$target && $node->name->isUnqualified() ? new Name\FullyQualified('PestRustUnit\\'.$target) : new Name\FullyQualified((string)$node->name);
                     return null;
+                }
+                if ($node instanceof E\StaticCall && $node->class instanceof E\Variable && !$node->getAttribute('enumGuard')) {
+                    $node->setAttribute('enumGuard',true);
+                    $class=$node->class;
+                    return new E\Ternary(new E\BinaryOp\BooleanAnd(
+                        new E\FuncCall(new Name\FullyQualified('is_string'),[new PhpParser\Node\Arg($class)]),
+                        new E\FuncCall(new Name\FullyQualified('enum_exists'),[new PhpParser\Node\Arg($class)])),
+                        $node,new E\Throw_(new E\New_(new Name\FullyQualified('Error'),[new PhpParser\Node\Arg(new S\String_('Expected enum class'))])));
                 }
                 if ($node instanceof E\ConstFetch) {
                     if (isset($this->constants[(string)$node->name])) return $this->constants[(string)$node->name];

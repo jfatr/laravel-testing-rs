@@ -729,6 +729,23 @@ test('memory measured around a step stays in PHP',function(){
         unset($kept);
     }
 });
+test('a loop with value checks runs in PHP and counts them',function(){
+    $seen=0;
+    foreach ([1,2,3] as $n) {
+        $twice=App\Processor::twice($n);
+        $label=str_repeat('x',$n);
+        if ($n>1) {
+            expect($twice)->toBe($n*2,json_encode(['n'=>$n]))
+                ->and(strlen($label))->toBeGreaterThan(1);
+        }
+        expect([$n,$twice])->toContain($n*2)->toHaveCount(2)
+            ->and(['a'=>['b'=>$n]])->toHaveKey('a.b')->not->toHaveKey('a.c')
+            ->and(new ArrayIterator([$n,'x']))->toContain('x')->not->toContain('y')
+            ->and($label)->not->toBeEmpty()->toStartWith('x');
+        $seen++;
+    }
+    expect($seen)->toBe(3);
+});
 test('a loop without checks runs in PHP and keeps its writes',function(){
     $rows=[];
     $total=0;
@@ -761,6 +778,24 @@ rustc --edition 2021 --test -D warnings "$dest/loops/tests.rs" -o "$dest/loops/r
 grep -q "function native_doubledRow_" "$dest/loops/bindings.php" || grep -q "function native_doubledRow_" "$dest/loops/strict.php"
 grep -q 'for (\$i = 0; \$i < 3; \$i++)' "$dest/loops/bindings.php" "$dest/loops/strict.php"
 UNIT_BOOTSTRAP="$dest/service.php" "$dest/loops/run"
+grep -q 'native_check($__checks, .toContain.' "$dest/loops/bindings.php" "$dest/loops/strict.php"
+cat > "$dest/checkfail.php" <<'PHP'
+<?php
+test('a failing check inside a PHP loop fails the test with its line',function(){
+    foreach ([1,2,3] as $n) {
+        $twice=App\Processor::twice($n);
+        $label=str_repeat('x',$n);
+        expect($twice)->toBe(2,'only one');
+    }
+});
+PHP
+php migration/unit.php "$dest/checkfail.php" "$dest/checkfail" || { cat "$dest/checkfail/report.json"; exit 1; }
+rustc --edition 2021 --test -D warnings "$dest/checkfail/tests.rs" -o "$dest/checkfail/run"
+grep -q 'native_check(' "$dest/checkfail/bindings.php" "$dest/checkfail/strict.php"
+if UNIT_BOOTSTRAP="$dest/service.php" "$dest/checkfail/run" > "$dest/checkfail.out" 2>&1; then
+    echo "a failing native check passed"; exit 1
+fi
+grep -q 'toBe at PHP line 6 - only one' "$dest/checkfail.out"
 php migration/unit.php "$dest/sample/tests/Unit/LedgerTest.php" "$dest/ledger" || { cat "$dest/ledger/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/ledger/tests.rs" -o "$dest/ledger/run"
 UNIT_BOOTSTRAP="$dest/ledger.php" "$dest/ledger/run"

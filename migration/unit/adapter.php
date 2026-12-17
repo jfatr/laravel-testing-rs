@@ -921,6 +921,67 @@ function applicationClass(mixed $class): string
     return $class;
 }
 
+// A loop that runs whole in PHP checks its expectations here, with the rules of
+// Value::check in runtime.rs. The count goes back to Rust, and a failure stops the test.
+final class NativeCheckFailed extends \Error {}
+
+function native_check(int &$checks, string $matcher, bool $negated, int $line, mixed $actual, mixed ...$args): void
+{
+    $want = $args[0] ?? null;
+    $unary = in_array($matcher, ['toBeTrue','toBeFalse','toBeNull','toBeEmpty','toBeString','toBeInt','toBeArray','toBeBool','toBeFloat'], true);
+    $hasKey = static function (mixed $array, int|string $key): bool {
+        $lookup = static fn(mixed $value, string $segment): array => is_array($value) && array_key_exists($segment, $value) ? [true, $value[$segment]] : [false, null];
+        if (is_array($actual = $array) && array_key_exists($key, $actual)) return true;
+        if (is_int($key)) return false;
+        foreach (explode('.', $key) as $segment) {
+            [$found, $actual] = $lookup($actual, $segment);
+            if (!$found) return false;
+        }
+        return true;
+    };
+    $number = static fn(mixed $value): float|int => is_int($value) || is_float($value) ? $value :
+        (is_string($value) && is_numeric($value) ? +$value : throw new \Error("unsupported operands for $matcher"));
+    $passed = match ($matcher) {
+        'toBe' => $actual === $want,
+        'toBeTrue' => $actual === true,
+        'toBeFalse' => $actual === false,
+        'toBeNull' => $actual === null,
+        'toHaveCount' => is_countable($actual) && is_int($want) ? count($actual) === $want :
+            throw new \Error("unsupported operands for $matcher"),
+        // Objects and mixed operands take the path of the regular translation.
+        'toContain' => match (true) {
+            is_object($actual) || (is_string($actual) && !is_string($want)) => containsValue($actual, $want),
+            is_array($actual) => in_array($want, $actual, true),
+            is_string($actual) => str_contains($actual, $want),
+            default => throw new \Error("unsupported operands for $matcher"),
+        },
+        'toEqual' => (new \PHPUnit\Framework\Constraint\IsEqual($want))->evaluate($actual, '', true),
+        'toEqualCanonicalizing' => (new \PHPUnit\Framework\Constraint\IsEqualCanonicalizing($want))->evaluate($actual, '', true),
+        'toEqualWithDelta' => (new \PHPUnit\Framework\Constraint\IsEqualWithDelta($want, $args[1]))->evaluate($actual, '', true),
+        'toBeEmpty' => $actual instanceof \Countable ? count($actual) === 0 :
+            (is_object($actual) ? throw new \Error("unsupported operands for $matcher") : empty($actual)),
+        'toHaveKey' => is_int($want) || is_string($want) ? $hasKey(is_array($actual) ? $actual : keySubject($actual), $want) :
+            throw new \Error("unsupported operands for $matcher"),
+        'toBeInstanceOf' => is_string($want) ? $actual instanceof $want : throw new \Error("unsupported operands for $matcher"),
+        'toStartWith' => is_string($actual) && is_string($want) ? str_starts_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toEndWith' => is_string($actual) && is_string($want) ? str_ends_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toBeString' => is_string($actual),
+        'toBeInt' => is_int($actual),
+        'toBeArray' => is_array($actual),
+        'toBeBool' => is_bool($actual),
+        'toBeFloat' => is_float($actual),
+        'toBeGreaterThan' => $number($actual) > $number($want),
+        'toBeLessThan' => $number($actual) < $number($want),
+        'toBeGreaterThanOrEqual' => $number($actual) >= $number($want),
+        'toBeLessThanOrEqual' => $number($actual) <= $number($want),
+    };
+    ++$checks;
+    if ($passed === $negated) {
+        $message = $args[$unary ? 0 : ($matcher === 'toEqualWithDelta' ? 2 : 1)] ?? '';
+        throw new NativeCheckFailed(($negated ? 'not ' : '')."$matcher at PHP line $line".($message === '' ? '' : " - $message"));
+    }
+}
+
 function asClosure(array|object $value): \Closure
 {
     if ($value instanceof \Closure) return $value;
