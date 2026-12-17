@@ -1324,10 +1324,22 @@ final class TemporaryFiles
         if ($dir!==sys_get_temp_dir()) rmdir($dir);
     }
 
+    private static ?array $present = null;
+
+    // Remember what /tmp held before any test code ran.
+    public static function observe(): void
+    {
+        self::$present = [];
+        foreach (@scandir('/tmp') ?: [] as $name) self::$present[$name] = @lstat('/tmp/'.$name)['ino'] ?? null;
+    }
+
     // Application code may hardcode /tmp. Accept what this process has just made there.
+    // The ctime alone does not tell: adding a file to an older directory renews it.
     private static function recent(string $path): bool
     {
-        $top = '/tmp/'.explode('/',substr($path,5))[0];
+        $name = explode('/',substr($path,5))[0];
+        $top = '/tmp/'.$name;
+        if (self::$present===null || (isset(self::$present[$name]) && self::$present[$name]===(@lstat($top)['ino'] ?? null))) return false;
         $parent = dirname($path);
         // An unused UUID is a new output file that the application is about to fill.
         if ($parent==='/tmp' && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D',basename($path)) &&
@@ -2287,6 +2299,7 @@ function runSession(array $streams, mixed $context, bool $octane): void
     }
 }
 
+TemporaryFiles::observe();
 if (!isset($octaneStream)) {
     $root = getenv('UNIT_CASE_TEMP');
     if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
