@@ -746,6 +746,14 @@ function context(): object
     return Registry::$context;
 }
 
+// Run test code that reads $this against the context. PHP refuses the scope of an
+// internal class such as stdClass, whose properties are all public anyway.
+function bindContext(\Closure $code): \Closure
+{
+    $context = context();
+    return \Closure::bind($code,$context,(new \ReflectionObject($context))->isInternal() ? 'static' : $context::class);
+}
+
 function requireTraitMethod(string $type, string $name, string $hash, int $line): void
 {
     $method = new \ReflectionMethod(context(),$name);
