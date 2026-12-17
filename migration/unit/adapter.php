@@ -1342,6 +1342,8 @@ final class TemporaryFiles
         $code = '';
         foreach (['bindings.php','strict.php'] as $file) {
             $text = @file_get_contents($batch.'/'.$file);
+            // A batch without strict test code has no strict.php.
+            if ($text===false && $file==='strict.php' && is_file($batch.'/bindings.php')) continue;
             if ($text===false) { $code = null; break; }
             $code .= $text;
         }

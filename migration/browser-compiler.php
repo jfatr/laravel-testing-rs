@@ -1486,7 +1486,7 @@ final class BrowserCompiler
         if ($services) {
             $runtime .= "\nfn services(browser: &TestApp) -> Result<Application> {\n".
                 '    let dir = CaseDirectory::create()?;'."\n";
-            foreach (['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php')] as $name=>$content) {
+            foreach (array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php')],'strlen') as $name=>$content) {
                 $runtime .= '    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
             }
             $runtime .= '    Application::browser(dir, browser.fixture_directory()?)'."\n}\n";

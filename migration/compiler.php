@@ -5629,9 +5629,16 @@ final class PestCompiler
     private function bindingSources(): array
     {
         $sources = [];
+        // Code of strict test files keeps strict_types in strict.php. A batch without any has no strict.php.
+        $strict = ($this->nativeFunctions[1] ?? []) || ($this->doubleLoaders[1] ?? []);
+        foreach ($this->bindings as $symbol=>$id) if ((int)$symbol[0] === 1) $strict = true;
         foreach ([0,1] as $mode) {
+            if ($mode && !$strict) {
+                $sources[] = '';
+                continue;
+            }
             $fn = $mode ? 'invokeStrict' : 'invokeService';
-            $header = $mode ? '' : "require __DIR__.'/strict.php';\nrequire __DIR__.'/adapter.php';\n";
+            $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '')."require __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
             $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;
@@ -5639,7 +5646,7 @@ final class PestCompiler
             foreach ($this->bindings as $symbol=>$id) {
                 if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
             }
-            $default = $mode ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
+            $default = $mode || !$strict ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
             $sources[] = $bindings."        default => $default,\n    };\n}\n".
                 implode("\n",$this->nativeFunctions[$mode] ?? []).($loaders ? "}\n" : "\n");
         }
