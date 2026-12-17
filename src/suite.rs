@@ -749,6 +749,8 @@ fn translate(suite: &Suite, jobs: usize) -> Result<()> {
             files.push((file, source::rust_path(&suite.tests, path)?));
         }
     }
+    let translated: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
+    let shared = source::share(stage.path(), &translated)?;
     for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 200)) {
         let status = Command::new("rustfmt")
             .args(["--edition", "2021", "--config", "max_width=120,use_small_heuristics=Max"])
@@ -761,6 +763,12 @@ fn translate(suite: &Suite, jobs: usize) -> Result<()> {
         for path in source::read_manifest(&suite.tests)?.keys() {
             let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
         }
+    }
+    for path in source::shared_files(&suite.tests) {
+        let _ = fs::remove_file(path);
+    }
+    for path in &shared {
+        fs::rename(path, suite.tests.join(path.file_name().context("helpers file")?))?;
     }
     for (from, to) in &files {
         fs::create_dir_all(to.parent().context("test directory")?)?;

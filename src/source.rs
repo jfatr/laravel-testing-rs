@@ -44,6 +44,7 @@ pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<Pat
         let source = if cases.is_empty() { None } else { Some(rust_path(dir, &path)?) };
         groups.entry((group, isolated)).or_default().push(TestFile { path, source, row });
     }
+    let shared = read_shared(dir)?;
     let mut batches = Vec::new();
     for ((group, isolated), files) in groups {
         // A partial run keeps its binaries apart from those of the whole suite.
@@ -63,7 +64,7 @@ pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<Pat
                 None => 0,
             };
             if !batch.is_empty() && size + bytes > BATCH_BYTES {
-                batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch)?);
+                batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared)?);
                 batch.clear();
                 size = 0;
                 number += 1;
@@ -71,7 +72,7 @@ pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<Pat
             size += bytes;
             batch.push(file);
         }
-        batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch)?);
+        batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared)?);
     }
     ensure!(!batches.is_empty(), "No test matches {}", only.unwrap_or("the suite"));
     Ok(batches)
@@ -83,7 +84,128 @@ struct Php {
     arms: [BTreeMap<u64, String>; 2],
 }
 
-fn write_batch(dest: &Path, files: &[TestFile]) -> Result<PathBuf> {
+/// PHP functions that more than one test file calls, by mode and name.
+type Shared = [BTreeMap<String, String>; 2];
+const SHARED_FILES: [&str; 2] = ["helpers.php", "helpers-strict.php"];
+
+// Move the functions that several files repeat into helpers.php. A shared name ends in the
+// hash of its body, so equal names are equal functions. Returns the files it wrote.
+pub fn share(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    const NOTE: &str = "\n// PHP functions of the test file that the steps above call.\n";
+    let mut seen: [BTreeMap<String, usize>; 2] = Default::default();
+    let mut sources = Vec::new();
+    for file in files {
+        let code = fs::read_to_string(file)?;
+        let Some((head, tail)) = code.rsplit_once(NOTE) else { continue };
+        let mut items: [Vec<String>; 2] = Default::default();
+        let mut loaders: [Option<String>; 2] = Default::default();
+        let mut rest = tail.trim_start();
+        while !rest.is_empty() {
+            let word = identifier(rest);
+            let mode = match word {
+                "php_items" => 0,
+                "php_items_strict" => 1,
+                _ => bail!("Unexpected code after the functions of {}", file.display()),
+            };
+            let (text, after) = literal(rest[word.len()..].strip_prefix("!(").context("php_items!")?)?;
+            let functions = match text.trim_start().strip_prefix("//loaders\n") {
+                None => text,
+                Some(both) => {
+                    let (first, second) = both.split_once("\n//functions\n").context("php_items! loaders")?;
+                    loaders[mode] = Some(first.to_string());
+                    second
+                }
+            };
+            items[mode] = top_level(functions, "function ");
+            for item in &items[mode] {
+                *seen[mode].entry(item.clone()).or_default() += 1;
+            }
+            rest = after.trim_start().strip_prefix(");").context("php_items! end")?.trim_start();
+        }
+        sources.push((file, head.to_string(), items, loaders));
+    }
+    let shared: [BTreeMap<String, &String>; 2] = [0, 1].map(|mode| {
+        seen[mode].iter().filter(|(_, count)| **count > 1).filter_map(|(item, _)| Some((shared_name(item)?.to_string(), item))).collect()
+    });
+    for (file, head, items, loaders) in sources {
+        let mut tail = String::new();
+        for mode in 0..2 {
+            let own: Vec<&str> =
+                items[mode].iter().filter(|i| !shared_name(i).is_some_and(|n| shared[mode].contains_key(n))).map(String::as_str).collect();
+            if own.is_empty() && loaders[mode].is_none() {
+                continue;
+            }
+            let loaders = loaders[mode].as_ref().map_or(String::new(), |l| format!("//loaders\n{l}\n//functions\n"));
+            let text = format!("\n{loaders}{}\n", own.join("\n"));
+            let mut marks = "#".to_string();
+            while text.contains(&format!("\"{marks}")) {
+                marks.push('#');
+            }
+            writeln!(tail, "php_items{}!(r{marks}\"{text}\"{marks});", if mode == 1 { "_strict" } else { "" })?;
+        }
+        fs::write(file, if tail.is_empty() { head } else { format!("{head}{NOTE}{tail}") })?;
+    }
+    let mut written = Vec::new();
+    for mode in 0..2 {
+        if shared[mode].is_empty() {
+            continue;
+        }
+        let mut php = format!(
+            "<?php\ndeclare(strict_types={mode});\n// Generated by `cargo laravel-test suite translate`: PHP functions that several tests call.\nnamespace PestRustUnit;\n"
+        );
+        for item in shared[mode].values() {
+            write!(php, "\n{item}\n")?;
+        }
+        let path = dir.join(SHARED_FILES[mode]);
+        fs::write(&path, php)?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+fn shared_name(function: &str) -> Option<&str> {
+    let name = identifier(function.strip_prefix("function ")?);
+    let (_, hash) = name.rsplit_once('_')?;
+    (hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+}
+
+pub fn shared_files(dir: &Path) -> [PathBuf; 2] {
+    SHARED_FILES.map(|name| dir.join(name))
+}
+
+fn read_shared(dir: &Path) -> Result<Shared> {
+    let mut shared = Shared::default();
+    for (mode, path) in shared_files(dir).iter().enumerate() {
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(path)?;
+        let (_, functions) = text.split_once("\nnamespace PestRustUnit;\n").with_context(|| format!("Invalid {}", path.display()))?;
+        for item in top_level(functions, "function ") {
+            let name = shared_name(&item).with_context(|| format!("Unexpected function in {}", path.display()))?;
+            shared[mode].insert(name.to_string(), item);
+        }
+    }
+    Ok(shared)
+}
+
+// The shared functions that this code names, and those that they name in turn.
+fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]) {
+    let mut pending = vec![code];
+    while let Some(text) = pending.pop() {
+        for name in text.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter(|word| word.len() > 9) {
+            for mode in 0..2 {
+                if let Some(item) = shared[mode].get(name) {
+                    if functions[mode].insert(item.clone()) {
+                        pending.push(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
     let mut rust = String::from(
         "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_parens)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\n",
@@ -115,6 +237,7 @@ fn write_batch(dest: &Path, files: &[TestFile]) -> Result<PathBuf> {
             let code = fs::read_to_string(source)?;
             collect(&code, index as u64, &mut php, &mut functions, &mut loaders)
                 .with_context(|| format!("Cannot read the PHP of {}", source.display()))?;
+            add_shared(&code, shared, &mut functions);
             write!(rust, "#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}\n")?;
         }
         scopes.push(php);

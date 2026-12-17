@@ -10,7 +10,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitNative
 {
     private const NATIVE_FUNCTIONS = '/^(?:array_\w+|str_\w+|mb_(?:str\w*|substr\w*|convert_case|chr|ord)|is_\w+|ctype_\w+|json_(?:encode|decode|last_error|last_error_msg|validate)|preg_\w+|'.
-        'str(?:len|pos|rpos|ipos|str|rev|tolower|toupper|tr|cmp|casecmp|natcmp|ncmp|rchr|totime|val)|substr\w*|[a-z]?sort|u[ak]?sort|[ak]r?sort|rsort|natsort|natcasesort|[lr]?trim|chop|'.
+        'str(?:len|tok|pos|rpos|ipos|str|rev|tolower|toupper|tr|cmp|casecmp|natcmp|ncmp|rchr|totime|val)|substr\w*|[a-z]?sort|u[ak]?sort|[ak]r?sort|rsort|natsort|natcasesort|[lr]?trim|chop|'.
         'implode|explode|join|sprintf|vsprintf|number_format|ucfirst|lcfirst|ucwords|nl2br|wordwrap|chunk_split|chr|ord|addslashes|htmlspecialchars|html_entity_decode|htmlentities|strip_tags|'.
         'count|sizeof|in_array|range|compact|current|key|next|prev|reset|end|iterator_\w+|shuffle|min|max|abs|round|floor|ceil|intdiv|fmod|pow|sqrt|log|exp|pi|'.
         'mt_srand|mt_rand|mt_getrandmax|srand|rand|random_int|random_bytes|uniqid|intval|floatval|boolval|settype|gettype|get_debug_type|get_class|get_parent_class|'.
@@ -22,9 +22,9 @@ trait UnitNative
         'hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
         'base_path|app_path|database_path|resource_path|lang_path|config_path|throw_if|throw_unless|once|literal|fluent|logger|str)$/D';
     private const NATIVE_CLASSES = '/^\\\\(?:App\\\\|Database\\\\|Carbon\\\\|Ramsey\\\\Uuid\\\\|PhpOffice\\\\|Spatie\\\\Permission\\\\|Laravel\\\\Pennant\\\\Feature$|Symfony\\\\Component\\\\ExpressionLanguage\\\\|LaravelJsonApi\\\\|GuzzleHttp\\\\|Psr\\\\|Symfony\\\\Component\\\\HttpFoundation\\\\|'.
-        'Faker\\\\|Tests\\\\RequestFactories\\\\|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
-        'Illuminate\\\\Support\\\\(?:Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
-        'Illuminate\\\\Support\\\\Facades\\\\(?:DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema)$|'.
+        'Faker\\\\|Tests\\\\(?!(?:\\w+\\\\)*\\w*TestCase$)|Laravel\\\\Sanctum\\\\Sanctum$|Illuminate\\\\Testing\\\\TestResponse$|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
+        'Illuminate\\\\Support\\\\(?:Once|Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
+        'Illuminate\\\\Support\\\\Facades\\\\(?:Http|Config|URL|DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema)$|'.
         '(?:DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
         'Reflection\w+|\w*Exception|\w*Error|Throwable|UnitEnum|BackedEnum|DOM\w+|SimpleXMLElement|Imagick\w*|ZipArchive|finfo|NumberFormatter|IntlDateFormatter|Normalizer)$)/D';
     // Writers only run through a guard that keeps them in the temporary or storage roots.
@@ -415,6 +415,8 @@ trait UnitNative
                 if ($n instanceof E\ClassConstFetch || $n instanceof E\Instanceof_) continue;
                 try { $class=$this->name($n->class); } catch (DomainException) { return null; }
                 if (!preg_match(self::NATIVE_CLASSES,$class)) return null;
+                // Http::fake() only registers responses. Its recorder answers for PHP and for Rust.
+                if ($class==='\Illuminate\Support\Facades\Http' && $n instanceof E\StaticCall && $n->name instanceof Identifier && (string)$n->name==='fake') continue;
                 if ($n instanceof E\StaticCall && (!$n->name instanceof Identifier ||
                     preg_match('/^(?:assert|expect|should|mock|spy|partialMock|fake$|swap|dispatch|setTestNow|bind$)/i',(string)$n->name))) return null;
             } elseif ($n instanceof E\ConstFetch) {
@@ -452,7 +454,11 @@ trait UnitNative
                         $node,new E\Throw_(new E\New_(new Name\FullyQualified('Error'),[new PhpParser\Node\Arg(new S\String_('Expected enum class'))])));
                 }
                 if ($node instanceof E\ConstFetch) {
-                    if (isset($this->constants[(string)$node->name])) return $this->constants[(string)$node->name];
+                    if (isset($this->constants[(string)$node->name])) {
+                        // The traversal goes on inside the value. The original one belongs to every reader.
+                        $value=$this->constants[(string)$node->name];
+                        return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$value])[0];
+                    }
                     $node->name=new Name\FullyQualified((string)$node->name);
                     return null;
                 }
