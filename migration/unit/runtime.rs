@@ -1467,7 +1467,10 @@ impl Application {
         let mut line = String::new();
         loop {
             line.clear();
-            self.shared.borrow_mut().reader.read_line(&mut line)?;
+            if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
+                // PHP wrote why to its error output, just before this case's result.
+                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+            }
             let Some(request) = line.strip_prefix("? ") else {
                 break;
             };
