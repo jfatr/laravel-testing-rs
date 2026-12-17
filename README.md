@@ -12,7 +12,7 @@ LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
 The runner embeds the translator and uses laravel-browser-rs from crates.io.
 
 ```sh
-cargo install laravel-testing-rs --version 0.1.2 --locked
+cargo install laravel-testing-rs --version 0.2.0 --locked
 cargo laravel-test unit-check /tmp/new-inventory tests/Unit tests/Feature
 cargo laravel-test unit-bench /tmp/new-benchmark tests/Unit tests/Feature
 ```
