@@ -1,0 +1,415 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/unit.php';
+
+// Writes one readable Rust file per Pest file. The PHP that each step runs stays
+// next to it, as php!(app, "$issue->update($arg1)", issue, arg1 = array!["title" => "X"]).
+// `cargo laravel-test suite` collects those snippets into PHP files when it builds.
+final class RustSource
+{
+    // Strings and comments first, so that nothing inside them looks like code.
+    private const string TOKENS = '~r(#*)".*?"\1|"(?:\\\\.|[^"\\\\])*"|//[^\n]*|/\*.*?\*/|\'(?:\\\\.[^\']*|[^\'\\\\])\'~s';
+    private const array RESERVED = ['self','static','parent','string','int','float','bool','null','iterable','void','never',
+        'mixed','object','false','true','list','array','callable','function','class','match','enum','fn','new','readonly'];
+    private array $bindings = [[],[]];
+    private array $uses = [];
+    private array $aliases = [];
+    private array $taken = [];
+    private static ?array $adapterFunctions = null;
+
+    public function __construct(private string $code, string $bindings, string $strict)
+    {
+        $items = [];
+        foreach ([$bindings,$strict] as $mode=>$php) $items[$mode] = $php==='' ? '' : $this->read($php,$mode);
+        $this->items = $items;
+    }
+    private array $items;
+    private array $natives = [];
+
+    // The match arms by id, and the functions after them.
+    private function read(string $php, int $mode): string
+    {
+        $fn = $mode ? 'invokeStrict' : 'invokeService';
+        if (!preg_match("~\\A<\\?php\\ndeclare\\(strict_types=$mode\\);\\n(.*?)(?:namespace PestRustUnit(?:;| \\{))\\n((?:require[^\\n]*\\n)*)function $fn\\(int \\\$id,array \\\$args\\): mixed \\{\\n    return match \\(\\\$id\\) \\{\\n~s",$php,$m)) {
+            throw new RuntimeException('Unexpected bindings file');
+        }
+        $rest = substr($php,strlen($m[0]));
+        $end = preg_match('~^        default => [^\n]*\n    \};\n\}\n~m',$rest,$last,PREG_OFFSET_CAPTURE) ? $last[0] : throw new RuntimeException('Unexpected bindings');
+        $arms = substr($rest,0,$end[1]);
+        // An arm can span lines; every arm starts with its id at this indentation.
+        $parts = preg_split('~^        (\d+) => ~m',$arms,-1,PREG_SPLIT_DELIM_CAPTURE);
+        for ($i=1;$i<count($parts);$i+=2) $this->bindings[$mode][(int)$parts[$i]] = preg_replace('~,\n\z~','',$parts[$i+1]);
+        $items = substr($rest,$end[1]+strlen($end[0]));
+        $loaders = trim($m[1]);
+        if ($loaders!=='') $items = preg_replace('~\}\n\z~','',$items);
+        $items = trim($items);
+        // A name with the hash of its body is the same in every file that uses it.
+        if ($items!=='') {
+            foreach (preg_split('~^(?=function native_)~m',$items,-1,PREG_SPLIT_NO_EMPTY) as $function) {
+                if (preg_match('~^function (native_(\w+?)_\d+)\(~',$function,$name)) {
+                    $this->natives[$name[1]] = $name[2].'_'.substr(hash('sha256',$mode.$function),0,8);
+                }
+            }
+        }
+        return ($loaders==='' ? '' : "//loaders\n$loaders\n//functions\n").$items;
+    }
+
+    private function rename(string $php): string
+    {
+        return $this->natives ? preg_replace_callback('~\bnative_\w+~',fn($m)=>$this->natives[$m[0]] ?? $m[0],$php) : $php;
+    }
+
+    // --- Rust -------------------------------------------------------------
+
+    private static function mask(string $code): string
+    {
+        return preg_replace_callback(self::TOKENS,static fn($m)=>str_repeat('_',strlen($m[0])),$code);
+    }
+
+    private static function close(string $mask, int $open): int
+    {
+        for ($depth=0,$i=$open,$n=strlen($mask);$i<$n;++$i) {
+            if (strpbrk($mask[$i],'([{')) ++$depth;
+            elseif (strpbrk($mask[$i],')]}') && --$depth===0) return $i;
+        }
+        throw new RuntimeException('Unbalanced Rust code');
+    }
+
+    private static function split(string $code): array
+    {
+        $mask = self::mask($code);
+        $parts = [];
+        for ($depth=$from=$i=0,$n=strlen($mask);$i<$n;++$i) {
+            if (strpbrk($mask[$i],'([{')) ++$depth;
+            elseif (strpbrk($mask[$i],')]}')) --$depth;
+            elseif ($mask[$i]===',' && !$depth) {
+                $parts[] = trim(substr($code,$from,$i-$from));
+                $from = $i+1;
+            }
+        }
+        if (trim(substr($code,$from))!=='') $parts[] = trim(substr($code,$from));
+        return $parts;
+    }
+
+    private function transform(string $code): string
+    {
+        $mask = self::mask($code);
+        $out = '';
+        $at = 0;
+        while (preg_match('~\bapp\.(call|scalar)\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
+            $start = $m[0][1];
+            $open = strpos($mask,'(',$start);
+            $end = self::close($mask,$open);
+            $inner = substr($code,$open+1,$end-$open-1);
+            $new = isset($m[1]) ? $this->call($m[1][0],$inner) : $this->arrayOf($inner);
+            $out .= substr($code,$at,$start-$at).($new ?? substr($code,$start,$open+1-$start).$this->transform($inner).')');
+            $at = $end+1;
+        }
+        return $out.substr($code,$at);
+    }
+
+    private static function vec(string $code): ?array
+    {
+        if (!str_starts_with($code,'vec![')) return null;
+        return self::close(self::mask($code),4)===strlen($code)-1 ? self::split(substr($code,5,-1)) : null;
+    }
+
+    private function arrayOf(string $inner): ?string
+    {
+        $pairs = self::vec(trim($inner));
+        if ($pairs===null) return null;
+        $keys = $values = [];
+        foreach ($pairs as $pair) {
+            if (!str_starts_with($pair,'(') || self::close(self::mask($pair),0)!==strlen($pair)-1) return null;
+            $pair = self::split(substr($pair,1,-1));
+            if (count($pair)!==2) return null;
+            [$keys[],$values[]] = $pair;
+        }
+        $list = $keys===array_map(static fn($i)=>"Int($i)",array_keys($keys));
+        $values = array_map($this->value(...),$values);
+        if ($list) return 'list!['.implode(', ',$values).']';
+        return 'array!['.implode(', ',array_map(fn($k,$v)=>$this->value($k)." => $v",$keys,$values)).']';
+    }
+
+    // A value where the macro converts: text("a") is "a", Int(3) is 3, x.clone() is &x.
+    private function value(string $code): string
+    {
+        if (preg_match('~\Atext\(("(?:\\\\.|[^"\\\\])*"|r(#*)".*?"\2)\)\z~s',$code,$m)) return $m[1];
+        if (preg_match('~\AInt\((-?\d+)\)\z~',$code,$m)) return $m[1];
+        if (preg_match('~\ABool\((true|false)\)\z~',$code,$m)) return $m[1];
+        if (preg_match('~\A([a-z_]\w*)\.clone\(\)\z~',$code,$m)) return '&'.$m[1];
+        return $this->transform($code);
+    }
+
+    private function call(string $kind, string $inner): ?string
+    {
+        $parts = self::split($inner);
+        $op = $kind==='scalar' ? array_shift($parts) : null;
+        if (count($parts)!==2 || !ctype_digit($parts[0])) throw new RuntimeException("Unexpected call: $inner");
+        $mode = isset($this->bindings[0][(int)$parts[0]]) ? 0 : 1;
+        $php = $this->bindings[$mode][(int)$parts[0]] ?? throw new RuntimeException("Unknown binding $parts[0]");
+        $php = $this->snippet($php);
+        $args = self::vec($parts[1]);
+        if ($args===null) {
+            // The arguments are already a Vec: the snippet reads them as $args.
+            $macro = ($op===null ? 'php' : 'scalar').($mode ? '_strict' : '').'!';
+            return $macro.'(app, '.($op===null ? '' : "$op, ").self::literal($php).'; '.$this->transform($parts[1]).')';
+        }
+        $whole = preg_match('~\$args\b(?!\[\d+\])~',$php)===1;
+        $names = $list = [];
+        foreach ($args as $i=>$arg) {
+            $shorthand = preg_match('~\A([a-z_]\w*)(?:\.clone\(\))?\z~',$arg,$m) ? $m[1] : null;
+            if ($shorthand!==null && isset($names[$shorthand]) && !$whole && $op===null) {
+                $php = preg_replace('~\$args\['.$i.'\]~','$'.$shorthand,$php);
+                continue;
+            }
+            if ($shorthand!==null && (isset($names[$shorthand]) || $shorthand==='this' || $shorthand==='args' ||
+                preg_match('~\$'.$shorthand.'\b~',$php))) $shorthand = null;
+            $name = $shorthand ?? 'arg'.($i+1);
+            while ($shorthand===null && (isset($names[$name]) || preg_match('~\$'.$name.'\b~',$php))) $name .= '_';
+            $names[$name] = true;
+            if (!$whole) $php = preg_replace('~\$args\['.$i.'\]~','$'.$name,$php);
+            $list[] = $shorthand ?? "$name = ".$this->value($arg);
+        }
+        $macro = ($op===null ? 'php' : 'scalar').($mode ? '_strict' : '').'!';
+        return $macro.'(app, '.($op===null ? '' : "$op, ").self::literal($php).implode('',array_map(static fn($a)=>", $a",$list)).')';
+    }
+
+    public static function literal(string $text): string
+    {
+        if (!strpbrk($text,"\"\\")) return '"'.$text.'"';
+        $hashes = '#';
+        while (str_contains($text,'"'.$hashes)) $hashes .= '#';
+        return "r$hashes\"$text\"$hashes";
+    }
+
+    // --- PHP --------------------------------------------------------------
+
+    private static function adapterFunctions(): array
+    {
+        if (self::$adapterFunctions===null) {
+            preg_match_all('~^function &?(\w+)\(~m',file_get_contents(__DIR__.'/unit/adapter.php'),$m);
+            self::$adapterFunctions = array_fill_keys(array_map('strtolower',$m[1]),true);
+        }
+        return self::$adapterFunctions;
+    }
+
+    private static function tokens(string $php): array
+    {
+        return array_slice(PhpToken::tokenize('<?php '.$php),1);
+    }
+
+    // Names that a snippet resolves in the adapter's namespace cannot become an alias.
+    private function reserve(): void
+    {
+        $this->taken = array_fill_keys(self::RESERVED,true);
+        foreach ($this->bindings as $arms) foreach ($arms as $php) {
+            $tokens = array_values(array_filter(self::tokens($php),static fn($t)=>!$t->isIgnorable()));
+            foreach ($tokens as $i=>$t) {
+                $previous = $tokens[$i-1]->text ?? '';
+                if ($t->is(T_STRING) && !in_array($previous,['->','?->','::'],true) &&
+                    ((($tokens[$i+1]->text ?? '')!=='(' && ($tokens[$i+1]->text ?? '')!==':') || strtolower($previous)==='new')) $this->taken[strtolower($t->text)] = true;
+            }
+        }
+    }
+
+    private function snippet(string $php): string
+    {
+        $tokens = self::tokens($this->rename($php));
+        $text = '';
+        $count = count($tokens);
+        foreach ($tokens as $i=>$t) {
+            if (!$t->is(T_NAME_FULLY_QUALIFIED)) {
+                $text .= $t->text;
+                continue;
+            }
+            $previous = $next = '';
+            for ($j=$i-1;$j>=0;--$j) if (!$tokens[$j]->isIgnorable()) { $previous = strtolower($tokens[$j]->text); break; }
+            for ($j=$i+1;$j<$count;++$j) if (!$tokens[$j]->isIgnorable()) { $next = $tokens[$j]->text; break; }
+            $name = substr($t->text,1);
+            if ($next==='(' && $previous!=='new') {
+                $short = str_starts_with($name,'PestRustUnit\\') ? substr($name,13) : $name;
+                $text .= !str_contains($short,'\\') && ($short!==$name || !isset(self::adapterFunctions()[strtolower($name)])) ? $short : $t->text;
+            } elseif (in_array(strtolower($name),['null','true','false'],true)) $text .= $name;
+            elseif ($next!=='::' && !str_contains($name,'\\') && defined($name)) $text .= $t->text;
+            else $text .= $this->alias($name) ?? $t->text;
+        }
+        $text = self::unwrap($text);
+        return preg_match('~\$this\b~',$text) ? '/* own $this */ '.$text : preg_replace('~\bcontext\(\)~','$this',$text);
+    }
+
+    private function alias(string $name): ?string
+    {
+        if (isset($this->uses[$name])) return $this->uses[$name];
+        $alias = substr(strrchr('\\'.$name,'\\'),1);
+        $key = strtolower($alias);
+        if (isset($this->taken[$key])) return null;
+        $this->taken[$key] = true;
+        return $this->uses[$name] = $alias;
+    }
+
+    // ($a->b($c))->d() is $a->b($c)->d(): drop the parentheses around a plain chain.
+    private static function unwrap(string $php): string
+    {
+        $tokens = self::tokens($php);
+        $n = count($tokens);
+        $drop = [];
+        for ($i=0;$i<$n;++$i) {
+            if ($tokens[$i]->text!=='(') continue;
+            $previous = $i ? $tokens[$i-1] : null;
+            // Only after an operator or an opening bracket: anything else is a call, as in Sleep::for($x).
+            if ($previous && $previous->is(T_WHITESPACE)) $previous = $tokens[$i-2] ?? null;
+            if ($previous && !in_array($previous->text,['(','[',',','=>','=','.','?',':','??','+','-','*','/','<','>','<=','>=','==','===','!=','!==','&&','||','!'],true)) continue;
+            for ($depth=0,$j=$i;$j<$n;++$j) {
+                if (in_array($tokens[$j]->text,['(','[','{'],true)) ++$depth;
+                elseif (in_array($tokens[$j]->text,[')',']','}'],true) && --$depth===0) break;
+            }
+            $next = $tokens[$j+1]->text ?? '';
+            if ($j===$n || !in_array($next,['->',')',',',']',''],true)) continue;
+            $plain = $j>$i+1 && ($tokens[$i+1]->is([T_VARIABLE,T_STRING,T_NAME_FULLY_QUALIFIED]) || $tokens[$i+1]->text==='(');
+            for ($depth=0,$k=$i+1;$plain && $k<$j;++$k) {
+                $t = $tokens[$k];
+                if (in_array($t->text,[')',']','}'],true)) { --$depth; continue; }
+                if (in_array($t->text,['(','[','{'],true)) { ++$depth; continue; }
+                if (!$depth) $plain = $t->is([T_VARIABLE,T_STRING,T_NAME_FULLY_QUALIFIED,T_OBJECT_OPERATOR,T_DOUBLE_COLON,T_CLASS]);
+            }
+            if ($plain) $drop[$i] = $drop[$j] = true;
+        }
+        $text = '';
+        foreach ($tokens as $i=>$t) if (!isset($drop[$i])) $text .= $t->text;
+        return $text;
+    }
+
+    // --- File -------------------------------------------------------------
+
+    // $cases: rust id => label. Returns [source, rust id => function name].
+    public function render(array $cases, string $path): array
+    {
+        $this->reserve();
+        $names = $used = [];
+        foreach ($cases as $id=>$label) {
+            $name = trim(preg_replace('~[^a-z0-9]+~','_',strtolower(iconv('UTF-8','ASCII//TRANSLIT//IGNORE',
+                preg_replace('~(?<=[a-z0-9])(?=[A-Z])~','_',$label)) ?: '')),'_');
+            if (strlen($name)>80) $name = rtrim(substr($name,0,strrpos(substr($name,0,81),'_') ?: 80),'_');
+            if ($name==='' || ctype_digit($name[0])) $name = "case_$name";
+            if (!str_contains($name,'_')) $name = "test_$name"; // Never a keyword or a runtime item.
+            $base = $name;
+            for ($i=2;isset($used[$name]) || preg_match('~\bfn '.$name.'\b~',$this->code);++$i) $name = $base.'_'.$i;
+            $used[$name] = true;
+            $names[$id] = $name;
+        }
+        $code = $this->code;
+        $code = preg_replace('~^#\[(?:cfg_attr\(test, test\)|test)\]\n~m','',$code);
+        $code = preg_replace_callback('~^fn (case_\w+)\(\) -> Result<\(\)> \{~m',static fn($m)=>'pub fn '.$names[$m[1]].'() -> Result<()> {',$code);
+        $code = preg_replace('~Application::start_case\("case_\w+"\)~','Application::for_case()',$code);
+        $code = preg_replace('~Application::start_isolated\("case_\w+"\)~','Application::for_isolated_case()',$code);
+        $code = preg_replace('~\bfinish_checks\("case_\w+", &checks, setup_checks\)~','checks.finish(setup_checks)',$code);
+        $code = preg_replace('~\breport_checks\("case_\w+", &checks\)~','checks.report()',$code);
+        $code = preg_replace('~\bsetup_f0_~','setup_',$code);
+        $code = $this->transform($code);
+        if (preg_match('~\bcase_f\d+_~',self::mask($code)) || preg_match('~"case_f\d+_~',$code)) throw new RuntimeException("A case id remains in $path");
+        $head = "// $path\n";
+        if ($this->uses) {
+            ksort($this->uses,SORT_STRING|SORT_FLAG_CASE);
+            $head .= "php_use! {\n".implode('',array_map(static fn($name)=>'    '.str_replace('\\','::',$name).";\n",array_keys($this->uses)))."}\n";
+        }
+        $tail = '';
+        foreach ($this->items as $mode=>$items) {
+            if ($items==='') continue;
+            $tail .= ($mode ? 'php_items_strict!' : 'php_items!').'('.self::literal("\n".$this->rename($items)."\n").");\n";
+        }
+        return [$head."\n".trim($code)."\n".($tail==='' ? '' : "\n// PHP functions of the test file that the steps above call.\n$tail"),$names];
+    }
+}
+
+// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs}
+if (realpath($argv[0])===__FILE__) {
+    $config = json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
+    $root = getcwd();
+    $target = $config['target'];
+    $helpers = [];
+    foreach ($config['helpers'] as $pattern) {
+        $found = glob($root.'/'.$pattern) ?: throw new RuntimeException("No helper matches $pattern");
+        array_push($helpers,...$found);
+    }
+    foreach ($config['sources'] as $source) {
+        if (!file_exists("$root/$source")) throw new RuntimeException("Missing source $source");
+        $helpers[] = "--sources=$root/$source";
+    }
+    if ($config['preserve_inactive']) $helpers[] = '--preserve-inactive';
+    $files = [];
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests",FilesystemIterator::SKIP_DOTS)) as $file) {
+        $path = substr((string)$file,strlen($root)+1);
+        if (str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/')) $files[] = $path;
+    }
+    sort($files,SORT_STRING);
+    $compiler = new UnitCompiler($helpers);
+    $jobs = max(1,min((int)$config['jobs'],count($files)));
+    // Largest first, so that the last process is busy for less time.
+    $order = $files;
+    usort($order,static fn($a,$b)=>filesize($b)<=>filesize($a));
+    $children = [];
+    for ($job=0;$job<$jobs;++$job) {
+        $rows = tempnam(sys_get_temp_dir(),'translate');
+        $pid = pcntl_fork();
+        if ($pid<0) throw new RuntimeException('Cannot fork');
+        if ($pid) { $children[$pid] = $rows; continue; }
+        try {
+            $out = fopen($rows,'w');
+            foreach ($order as $i=>$path) {
+                if ($i % $jobs !== $job) continue;
+                fwrite($out,json_encode([$path,translate($compiler,$path,$root,$target)],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
+            }
+            exit(0);
+        } catch (Throwable $error) {
+            fwrite(STDERR,"$path: ".$error->getMessage().' at '.basename($error->getFile()).':'.$error->getLine()."\n");
+            exit(1);
+        }
+    }
+    $manifest = [];
+    $failed = false;
+    foreach ($children as $pid=>$rows) {
+        pcntl_waitpid($pid,$status);
+        if (!pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0) $failed = true;
+        foreach (file($rows) as $line) {
+            [$path,$row] = json_decode($line,true,flags:JSON_THROW_ON_ERROR);
+            $manifest[$path] = $row;
+        }
+        unlink($rows);
+    }
+    if ($failed) exit(1);
+    ksort($manifest,SORT_STRING);
+    // One line per test file keeps two branches that change different tests free of conflicts.
+    $lines = [];
+    foreach ($manifest as $path=>$row) $lines[] = json_encode($path,JSON_UNESCAPED_SLASHES).': '.json_encode($row,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
+    file_put_contents("$target/manifest.json","{\n".implode(",\n",$lines)."\n}\n");
+    $sum = static fn($key)=>array_sum(array_map(static fn($row)=>is_array($row[$key] ?? 0) ? count($row[$key]) : $row[$key],$manifest));
+    $incomplete = array_filter($manifest,static fn($row)=>isset($row['review']));
+    echo count($manifest)," files, ",$sum('cases')," active cases, ",count($incomplete)," incomplete files\n";
+    foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
+}
+
+function translate(UnitCompiler $compiler, string $path, string $root, string $target): array
+{
+    [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
+    $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
+    // Dataset names can contain truncated absolute paths.
+    $clean = static fn($name)=>str_replace([$root.'/',getenv('HOME').'/'],['','~/'],$name);
+    if ($report['incomplete'] ?? []) $row['review'] = json_decode(str_replace($root.'/','',json_encode($report['incomplete'][0]['review'],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR)),true);
+    foreach ($report['inactive'] ?? [] as $case) $row['inactive'][] = $clean($case['name']);
+    if (!$report['cases']) return $row;
+    $code = preg_replace_callback('~text\("'.preg_quote($root,'~').'/([^"]+)"\)~',
+        static fn($m)=>'text(&std::env::current_dir()?.join("'.$m[1].'").to_string_lossy())',$code);
+    if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
+    $labels = [];
+    foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);
+    [$source,$names] = (new RustSource($code,$bindings,$strict))->render($labels,$path);
+    foreach ($labels as $id=>$label) {
+        $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];
+    }
+    $file = $target.'/'.substr($path,strlen('tests/'),-strlen('.php')).'.rs';
+    if (!is_dir(dirname($file))) @mkdir(dirname($file),0777,true);
+    if (file_put_contents($file,$source)===false) throw new RuntimeException("Cannot write $file");
+    return $row;
+}

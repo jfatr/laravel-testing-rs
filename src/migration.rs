@@ -35,6 +35,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "page-select.php",
     "pages.php",
     "pest.php",
+    "source.php",
     "unit-audit.php",
     "unit-batch.php",
     "unit-bench.php",

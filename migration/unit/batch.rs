@@ -1,7 +1,7 @@
 // A fixed number of threads consume independent cases. Each case constructs
 // its own Application; only acknowledged Octane channels survive a case.
 #[cfg(not(test))]
-fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
+fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut threads = 1;
     let mut list = false;
@@ -78,6 +78,7 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
             scope.spawn(|| {
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (name, test) = cases[index];
+                    CASE.set(name);
                     let start = std::time::Instant::now();
                     let outcome = std::panic::catch_unwind(test);
                     if report {

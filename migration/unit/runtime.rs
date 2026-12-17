@@ -481,9 +481,140 @@ impl Value {
 struct ServiceException {
     // None for the teardown request, which has no generated binding.
     binding: Option<usize>,
+    code: Option<&'static str>,
     classes: Value,
     message: Value,
     exception: Value,
+}
+
+// Name the PHP that threw, so that a failure reads without the generated files.
+fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
+    if let Some(service) = error.downcast_mut::<ServiceException>() {
+        if service.binding == Some(id) {
+            service.code = Some(code);
+        }
+    }
+    error
+}
+
+// --- Steps of a translated test --------------------------------------------
+
+// The id of a snippet: its file in the batch, and a hash of the code and its
+// argument names. `cargo laravel-test suite` computes the same one.
+#[allow(dead_code)]
+const fn php_id(scope: usize, strict: bool, code: &str) -> usize {
+    let bytes = code.as_bytes();
+    let mut hash: u64 = if strict { 0x9ae1_6a3b_2f90_404f } else { 0xcbf2_9ce4_8422_2325 };
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    (scope << 48) | (hash & 0xffff_ffff_ffff) as usize
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        text(value)
+    }
+}
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Bool(value)
+    }
+}
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Int(value)
+    }
+}
+impl From<&Value> for Value {
+    fn from(value: &Value) -> Self {
+        value.clone()
+    }
+}
+
+/// `php!(app, "$user->update($data)", user, data = array!["name" => "X"])`
+#[allow(unused_macros)]
+macro_rules! php {
+    ($app:expr, $code:literal; $args:expr) => {{
+        const ID: usize = php_id(PHP_FILE, false, $code);
+        $app.php(ID, $code, $args)
+    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
+        const ID: usize = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
+        $app.php(ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+    }};
+}
+#[allow(unused_macros)]
+macro_rules! php_strict {
+    ($app:expr, $code:literal; $args:expr) => {{
+        const ID: usize = php_id(PHP_FILE, true, $code);
+        $app.php(ID, $code, $args)
+    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
+        const ID: usize = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
+        $app.php(ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+    }};
+}
+/// Like php!, but Rust answers when it can do `$op` with these arguments itself.
+#[allow(unused_macros)]
+macro_rules! scalar {
+    ($app:expr, $op:literal, $code:literal; $args:expr) => {{
+        const ID: usize = php_id(PHP_FILE, false, $code);
+        $app.php_scalar($op, ID, $code, $args)
+    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
+        const ID: usize = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
+        $app.php_scalar($op, ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+    }};
+}
+#[allow(unused_macros)]
+macro_rules! scalar_strict {
+    ($app:expr, $op:literal, $code:literal; $args:expr) => {{
+        const ID: usize = php_id(PHP_FILE, true, $code);
+        $app.php_scalar($op, ID, $code, $args)
+    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
+        const ID: usize = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
+        $app.php_scalar($op, ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+    }};
+}
+#[allow(unused_macros)]
+macro_rules! php_arg {
+    ($name:ident) => {
+        $name.clone()
+    };
+    ($name:ident = $value:expr) => {
+        Value::from($value)
+    };
+}
+// The suite build reads these: imports and functions of the generated PHP.
+#[allow(unused_macros)]
+macro_rules! php_use {
+    ($($name:tt)*) => {};
+}
+#[allow(unused_macros)]
+macro_rules! php_items {
+    ($code:literal) => {};
+}
+#[allow(unused_macros)]
+macro_rules! php_items_strict {
+    ($code:literal) => {};
+}
+/// A PHP array with keys.
+#[allow(unused_macros)]
+macro_rules! array {
+    ($($key:expr => $value:expr),* $(,)?) => {
+        Array(vec![$((Value::from($key), Value::from($value))),*])
+    };
+}
+/// A PHP list.
+#[allow(unused_macros)]
+macro_rules! list {
+    ($($value:expr),* $(,)?) => {
+        Array([$(Value::from($value)),*].into_iter().enumerate().map(|(i, v): (usize, Value)| (Int(i as i64), v)).collect())
+    };
 }
 
 // Keep the full PHP values for exception matching and callbacks, but never
@@ -497,6 +628,7 @@ impl std::fmt::Debug for ServiceException {
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.binding {
+            Some(_) if self.code.is_some() => write!(out, "ServiceException at `{}`", self.code.unwrap_or_default())?,
             Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
             None => write!(out, "ServiceException at PHP teardown")?,
         }
@@ -658,11 +790,23 @@ pub(crate) struct Application {
 type Checks = std::rc::Rc<std::cell::Cell<usize>>;
 trait RecordChecks {
     fn record(&self, count: usize);
+    fn report(&self);
+    fn finish(&self, setup: usize) -> Result<()>;
 }
 impl RecordChecks for Checks {
     fn record(&self, count: usize) {
         self.set(self.get() + count);
     }
+    fn report(&self) {
+        report_checks(CASE.get(), self);
+    }
+    fn finish(&self, setup: usize) -> Result<()> {
+        finish_checks(CASE.get(), self, setup)
+    }
+}
+thread_local! {
+    // The case this thread runs. The batch runner sets it before each one.
+    static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 #[allow(dead_code)]
 fn report_checks(case: &str, checks: &Checks) {
@@ -707,6 +851,27 @@ impl Application {
             return Err("application temporary files require a fresh PHP CLI process".into());
         }
         Self::cli(Some(CaseDirectory::create()?), None)
+    }
+
+    #[allow(dead_code)]
+    fn for_case() -> Result<Self> {
+        Self::start_case(CASE.get())
+    }
+
+    #[allow(dead_code)]
+    fn for_isolated_case() -> Result<Self> {
+        Self::start_isolated(CASE.get())
+    }
+
+    /// Run the PHP of one step. The suite build wrote it to a file under this id.
+    #[allow(dead_code)]
+    fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+        self.call(id, args).map_err(|error| located(error, id, code))
+    }
+
+    #[allow(dead_code)]
+    fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+        self.scalar(op, id, args).map_err(|error| located(error, id, code))
     }
 
     /// A case that needs its own PHP process. A pool runs it in a private slot,
@@ -1095,6 +1260,7 @@ impl Application {
             }
             return Err(Box::new(ServiceException {
                 binding,
+                code: None,
                 classes,
                 message,
                 exception,

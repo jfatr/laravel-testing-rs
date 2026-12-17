@@ -1,7 +1,7 @@
 // `cargo laravel-test suite`: build and run a translated suite against the
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
-use crate::migration;
+use crate::{migration, source};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite build|run|pipeline|contexts --config laravel-testing.toml \
+const USAGE: &str = "Usage: cargo laravel-test suite translate|contexts|build|run|pipeline --config laravel-testing.toml \
 [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE]";
 
 #[derive(Deserialize)]
@@ -24,9 +24,11 @@ const USAGE: &str = "Usage: cargo laravel-test suite build|run|pipeline|contexts
 struct Config {
     /// The Laravel application, relative to the configuration file.
     root: PathBuf,
-    /// The directory with the numbered batches, relative to the configuration file.
+    /// The directory of the Rust tests, laid out like the application's tests directory.
     #[serde(default = "here")]
-    batches: PathBuf,
+    tests: PathBuf,
+    #[serde(default)]
+    translate: Translate,
     /// The contexts map, written by `suite contexts`.
     contexts: Option<PathBuf>,
     /// Class name prefix of the contexts map.
@@ -68,6 +70,20 @@ struct Config {
     fresh: Vec<Fresh>,
     #[serde(default)]
     limits: Vec<Limit>,
+}
+
+/// What the translator reads besides the test files, relative to the application.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Translate {
+    /// Files with Pest's configuration, datasets and test functions. Globs are allowed.
+    #[serde(default)]
+    helpers: Vec<String>,
+    /// Code whose constants, enums and traits the tests use.
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    preserve_inactive: bool,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -127,7 +143,7 @@ struct Options {
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
-    ensure!(["build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
+    ensure!(["translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
     let mut o = Options { phase, config_path: PathBuf::new(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None };
     while let Some(flag) = it.next() {
         let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
@@ -150,7 +166,9 @@ struct Suite {
     config: Config,
     base: PathBuf,
     root: PathBuf,
+    tests: PathBuf,
     batches: Vec<PathBuf>,
+    generated: tempfile::TempDir,
     assets: tempfile::TempDir,
 }
 
@@ -169,19 +187,32 @@ impl Suite {
             config.databases.push(config.database.clone());
         }
         ensure!(config.databases.contains(&config.database), "databases must include database");
-        let dir = base.join(&config.batches);
-        let mut batches: Vec<PathBuf> = fs::read_dir(&dir)
-            .with_context(|| format!("Cannot list {}", dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    && p.join("tests.rs").is_file()
-            })
-            .collect();
-        batches.sort();
+        let tests = base.join(&config.tests).canonicalize().context("The Rust tests directory does not exist")?;
         let assets = tempfile::tempdir()?;
         migration::extract(assets.path())?;
-        Ok(Suite { config, base, root, batches, assets })
+        Ok(Suite { config, base, root, tests, batches: Vec::new(), generated: tempfile::tempdir()?, assets })
+    }
+
+    // Group the Rust tests into batches, after checking that they match the application's tests.
+    fn plan(&mut self) -> Result<()> {
+        let known = source::read_manifest(&self.tests)?;
+        let mut missing = Vec::new();
+        let mut folders = vec![self.root.join("tests")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder)? {
+                let path = entry?.path();
+                let relative = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
+                if path.is_dir() && relative != "tests/Browser" {
+                    folders.push(path);
+                } else if relative.ends_with("Test.php") && !known.contains_key(&relative) {
+                    missing.push(relative);
+                }
+            }
+        }
+        missing.sort();
+        ensure!(missing.is_empty(), "Not translated: {}. Run suite translate", missing.join(", "));
+        self.batches = source::generate(&self.tests, self.generated.path())?;
+        Ok(())
     }
 
     fn asset(&self, name: &str) -> PathBuf {
@@ -262,9 +293,23 @@ impl Build<'_> {
         let command: Vec<String> = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name"]
             .into_iter()
             .map(String::from)
-            .chain([format!("batch_{name}")])
+            .chain([format!("batch_{}", name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))])
             .collect();
+        // A typing mistake inside php!(...) fails here, like one in the Rust around it.
         let hit = self.compile(name, &dest.join("tests.rs"), &binary, &command)?;
+        if !hit {
+            for file in ["bindings.php", "strict.php"] {
+                if dest.join(file).is_file() {
+                    let check = Command::new("php").arg("-l").arg(dest.join(file)).output()?;
+                    if !check.status.success() {
+                        if let Some(cache) = &self.cache {
+                            let _ = fs::remove_file(cache.join(name).join("stamp"));
+                        }
+                        bail!("Invalid PHP in {name}: {}", String::from_utf8_lossy(&check.stdout).trim());
+                    }
+                }
+            }
+        }
         let listing = Command::new(&binary).arg("--list").output()?;
         ensure!(listing.status.success(), "Cannot list the cases of {name}");
         let mut listed: Vec<String> = String::from_utf8(listing.stdout)?
@@ -672,13 +717,65 @@ fn contexts(suite: &Suite) -> Result<()> {
     Ok(())
 }
 
+// Translate every Pest file into a new directory, format it, and only then replace the old one.
+fn translate(suite: &Suite, jobs: usize) -> Result<()> {
+    let started = Instant::now();
+    let stage = tempfile::tempdir_in(&suite.tests)?;
+    let options = suite.generated.path().join("translate.json");
+    let settings = &suite.config.translate;
+    fs::write(
+        &options,
+        serde_json::to_vec(&json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs}))?,
+    )?;
+    let status = Command::new("php")
+        .current_dir(&suite.root)
+        .env("LARAVEL_TEST_PARSER_AUTOLOAD", suite.root.join("vendor/autoload.php"))
+        .arg("-d")
+        .arg("memory_limit=4G")
+        .arg(suite.asset("source.php"))
+        .arg(&options)
+        .status()?;
+    ensure!(status.success(), "The translation failed; the previous files are unchanged");
+    let manifest = source::read_manifest(stage.path())?;
+    let mut files = Vec::new();
+    for path in manifest.keys() {
+        let file = source::rust_path(stage.path(), path)?;
+        if file.is_file() {
+            files.push((file, source::rust_path(&suite.tests, path)?));
+        }
+    }
+    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 200)) {
+        let status = Command::new("rustfmt")
+            .args(["--edition", "2021", "--config", "max_width=120,use_small_heuristics=Max"])
+            .args(chunk.iter().map(|(file, _)| file))
+            .status()
+            .context("Cannot start rustfmt")?;
+        ensure!(status.success(), "rustfmt rejected the translation; the previous files are unchanged");
+    }
+    if suite.tests.join("manifest.json").is_file() {
+        for path in source::read_manifest(&suite.tests)?.keys() {
+            let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
+        }
+    }
+    for (from, to) in &files {
+        fs::create_dir_all(to.parent().context("test directory")?)?;
+        fs::rename(from, to)?;
+    }
+    fs::rename(stage.path().join("manifest.json"), suite.tests.join("manifest.json"))?;
+    println!("Translated {} files in {:.1} s", files.len(), started.elapsed().as_secs_f64());
+    Ok(())
+}
+
 pub fn main(args: &[String]) -> Result<()> {
     let o = options(args)?;
-    let suite = Suite::load(&o.config_path)?;
-    ensure!(!suite.batches.is_empty(), "No numbered batches next to the configuration");
-    if o.phase == "contexts" {
-        return contexts(&suite);
+    let mut suite = Suite::load(&o.config_path)?;
+    match o.phase.as_str() {
+        "contexts" => return contexts(&suite),
+        "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers)),
+        _ => suite.plan()?,
     }
+    let suite = suite;
     let output = o.output.clone().context("Set --output to a directory for the binaries")?;
     let output = {
         fs::create_dir_all(&output)?;

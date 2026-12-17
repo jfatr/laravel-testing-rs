@@ -1,5 +1,6 @@
 mod migration;
 mod plan;
+mod source;
 mod startup;
 mod suite;
 use anyhow::{Context, Result, ensure};
