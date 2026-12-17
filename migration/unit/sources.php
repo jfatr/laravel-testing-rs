@@ -7,6 +7,59 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitSources
 {
     private array $serviceOutputs = [];
+    private ?string $applicationRoot = null;
+    private array $applicationMethods = [];
+
+    // By-reference parameters of an application method, read on demand through
+    // its PSR-4 path. Calls that pass something other than a local stay as they are.
+    private function applicationOutputs(string $owner,string $method,E\MethodCall $call): ?array
+    {
+        if ($this->applicationRoot===null || !str_starts_with($owner,'App\\')) return null;
+        $signature=$this->applicationMethod($owner,strtolower($method));
+        if (!$signature) return null;
+        $seen=false;
+        foreach ($call->args as $i=>$argument) {
+            if (!$argument instanceof PhpParser\Node\Arg || $argument->unpack) return null;
+            if ($argument->name) $i=array_search((string)$argument->name,$signature['names'],true);
+            if ($i===false) return null;
+            if (!isset($signature['positions'][$i])) continue;
+            $name=$argument->value instanceof E\Variable ? $argument->value->name : null;
+            if (!is_string($name) || $name==='this' ||
+                (isset($this->references[$name]) && !str_starts_with($this->references[$name],'_promoted_'))) return null;
+            $seen=true;
+        }
+        return $seen ? $signature : null;
+    }
+
+    private function applicationMethod(string $owner,string $method): ?array
+    {
+        $key=$this->applicationRoot.'|'.$owner;
+        if (!array_key_exists($key,$this->applicationMethods)) {
+            $this->applicationMethods[$key]=null;
+            $path=$this->applicationRoot.'/app/'.str_replace('\\','/',substr($owner,4)).'.php';
+            if (is_file($path)) {
+                $source=file_get_contents($path);
+                $tree=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($this->sourceTree($source,$path));
+                $node=(new PhpParser\NodeFinder)->findFirst($tree,static fn($n)=>$n instanceof T\ClassLike &&
+                    (string)($n->namespacedName ?? '')===$owner);
+                if ($node) $this->applicationMethods[$key]=[hash('sha256',$source),$node];
+            }
+        }
+        if (!$entry=$this->applicationMethods[$key]) return null;
+        [$hash,$node]=$entry;
+        if ($found=$node->getMethod($method)) {
+            $positions=[];
+            foreach ($found->params as $i=>$param) if ($param->byRef) $positions[$i]=$param->variadic;
+            return $positions && $found->isPublic() && !$found->isStatic() ?
+                ['hash'=>$hash,'names'=>array_map(static fn($p)=>$p->var->name,$found->params),'positions'=>$positions] : null;
+        }
+        $parents=[];
+        foreach ($node->getTraitUses() as $use) $parents=[...$parents,...$use->traits];
+        if ($node instanceof T\Class_ && $node->extends) $parents[]=$node->extends;
+        foreach ($parents as $parent) if (str_starts_with((string)$parent,'App\\') &&
+            ($signature=$this->applicationMethod((string)$parent,$method))) return $signature;
+        return null;
+    }
     private array $enumSources = [];
     private array $datasetModels = [];
     private array $indexedTrees = [];

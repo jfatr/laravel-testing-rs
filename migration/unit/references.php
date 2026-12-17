@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-use PhpParser\Node\{Expr as E, Stmt as T};
+use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier};
 
 trait UnitReferences
 {
@@ -17,6 +17,109 @@ trait UnitReferences
         return null;
     }
 
+    // (fn() => $this->protectedMethod($input))->call($service) runs in the scope of
+    // the service. Rust cannot reach its protected members, so keep the closure in
+    // PHP when it only holds application code and captured values.
+    private function boundCall(E $x): ?string
+    {
+        // $notify = fn($user) => $this->notify($user); $notify->call($service,$user);
+        // Nothing from the definition may change in between, so it cannot capture values.
+        $kept=$x instanceof E\MethodCall && $x->var instanceof E\Variable && ($key=$this->callbackKey($x->var))!==null ?
+            $this->fixtureReceivers['call:'.$key] ?? null : null;
+        if ($kept && !($kept->uses ?? [])) {
+            $x=clone $x;
+            $x->var=$kept;
+        }
+        if (!$x instanceof E\MethodCall || !$x->name instanceof Identifier || (string)$x->name!=='call' ||
+            $x->isFirstClassCallable() || !$x->args || !(($fn=$x->var) instanceof E\Closure || $fn instanceof E\ArrowFunction) ||
+            $fn->static || $fn->byRef || $fn->attrGroups) return null;
+        foreach ($x->args as $argument) if (!$argument instanceof PhpParser\Node\Arg || $argument->unpack || $argument->name) return null;
+        $object=$x->args[0]->value;
+        if ($object instanceof E\Variable && in_array($object->name,['this','test'],true)) return null;
+        $finder=new PhpParser\NodeFinder;
+        $body=$fn instanceof E\Closure ? $fn->stmts : [$fn->expr];
+        $own=static fn($n)=>$n instanceof E\Variable && $n->name==='this';
+        // Plain property reads already have a direct translation.
+        if (!$finder->findFirst($body,static fn($n)=>
+            ($n instanceof E\MethodCall && $own($n->var)) ||
+            ($n instanceof E\StaticCall && $n->class instanceof Name && in_array((string)$n->class,['self','static'],true)) ||
+            ($n instanceof E\Assign && $n->var instanceof E\PropertyFetch && $own($n->var->var)))) return null;
+        $captured=[];
+        if ($fn instanceof E\Closure) {
+            foreach ($fn->uses as $use) {
+                if ($use->byRef) return null;
+                $captured[$use->var->name]=true;
+            }
+        } else {
+            $inputs=array_map(static fn($p)=>$p->var->name,$fn->params);
+            foreach ($finder->findInstanceOf($body,E\Variable::class) as $variable) {
+                if (!is_string($variable->name)) return null;
+                if ($variable->name!=='this' && !in_array($variable->name,$inputs,true) && isset($this->variables[$variable->name]))
+                    $captured[$variable->name]=true;
+            }
+        }
+        if ($kept && $captured) return null;
+        foreach (array_keys($captured) as $name) if (!isset($this->variables[$name])) return null;
+        foreach ($finder->find([$fn],static fn($n)=>$n instanceof E) as $n) {
+            // test()->actingAs($user) only signs in. No check runs inside the closure.
+            if ($n instanceof E\MethodCall && $n->name instanceof Identifier && in_array((string)$n->name,['actingAs','be'],true) &&
+                called($n->var,['test']) && !$n->var->args) {
+                $n->var->setAttribute('testContext',true);
+                continue;
+            }
+            if ($n instanceof E\FuncCall && !$n->getAttribute('testContext') && (!$n->name instanceof Name || isset($this->helpers[(string)$n->name]) ||
+                isset($this->helpers[strtolower((string)$n->name)]) ||
+                in_array((string)$n->name,['expect','test','it','mock','spy','partialMock','func_get_args','compact','extract','get_defined_vars'],true))) return null;
+            if ($n instanceof E\ConstFetch && !in_array(strtolower((string)$n->name),['true','false','null'],true) &&
+                !defined((string)$n->name)) return null;
+            if ($n instanceof E\StaticCall && $n->class instanceof Name && preg_match('/(^|\\\\)(Assert|Mockery)$/D',(string)$n->class)) return null;
+            if ($n instanceof E\New_ && !$n->class instanceof Name) return null;
+            if ($n instanceof E\Yield_ || $n instanceof E\YieldFrom || $n instanceof E\Exit_ || $n instanceof E\Eval_ || $n instanceof E\Include_) return null;
+        }
+        $visitor=new class($this->name(...)) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private Closure $resolve) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof E\FuncCall && $node->getAttribute('testContext'))
+                    return new E\FuncCall(new Name\FullyQualified('PestRustUnit\\context'));
+                if ($node instanceof E\FuncCall || $node instanceof E\ConstFetch) {
+                    if (!$node->name instanceof Name\FullyQualified) $node->name=new Name\FullyQualified((string)$node->name);
+                    return null;
+                }
+                if ($node instanceof Name && !$node instanceof Name\FullyQualified && !$node->isSpecialClassName())
+                    return new Name\FullyQualified(ltrim(($this->resolve)($node,true),'\\'));
+                return null;
+            }
+        };
+        $copy=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$fn]);
+        $copy=(new PhpParser\NodeTraverser($visitor))->traverse($copy)[0];
+        $values=array_map(fn($argument)=>$this->value($argument->value),$x->args);
+        $setup='';
+        foreach (array_keys($captured) as $name) {
+            $setup.='$'.$name.'=$args['.count($values).']; ';
+            $values[]=$this->value(new E\Variable($name));
+        }
+        $inputs=implode(', ',array_map(static fn($i)=>'$args['.$i.']',array_keys($x->args)));
+        $code=(new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($copy);
+        return $this->invoke('(static function(array $args) { '.$setup.'return ('.$code.')->call('.$inputs.'); })($args)',$values);
+    }
+
+    // Artisan::command() binds its closure to the new command. Pass that command to Rust
+    // as the first argument of the callback.
+    private function boundCommand(E $x): ?string
+    {
+        if (!$x instanceof E\StaticCall || !$x->class instanceof Name || !$x->name instanceof Identifier ||
+            (string)$x->name!=='command' || $this->name($x->class,true)!=='\\Illuminate\\Support\\Facades\\Artisan' ||
+            count($x->args)!==2 || !($fn=$x->args[1]->value ?? null) instanceof E\Closure || $fn->static || $fn->params) return null;
+        $own=static fn($n)=>$n instanceof E\Variable && $n->name==='this';
+        if (!(new PhpParser\NodeFinder)->findFirst($fn->stmts,$own)) return null;
+        $copy=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$fn])[0];
+        foreach ((new PhpParser\NodeFinder)->find($copy->stmts,$own) as $variable) $variable->name='boundCommand';
+        $copy->params=[new PhpParser\Node\Param(new E\Variable('boundCommand'))];
+        return $this->invoke('\\Illuminate\\Support\\Facades\\Artisan::command($args[0],(static function($run) { '.
+            'return function() use ($run) { return $run($this); }; })(asClosure($args[1])))',
+            [$this->value($x->args[0]->value),$this->value($copy)]);
+    }
+
     // A closure may keep a reference after returning (e.g. an installed mock).
     // Pass the property of a persistent cell, not a local in the adapter.
     private function outputCall(E\FuncCall $call,array $outputs): string
@@ -30,10 +133,10 @@ trait UnitReferences
         $slots=[];
         foreach ($call->args as $i=>$argument) {
             must($argument instanceof PhpParser\Node\Arg && !$argument->byRef && !$argument->unpack &&
-                (!$argument->name || ($names[$i] ?? null)===(string)$argument->name),$argument,'positional output call');
+                (!$argument->name || in_array((string)$argument->name,$names,true)),$argument,'positional output call');
             $arg=$argument->value;
-            $slot='$args['.($i+1).']';
-            if (!isset($outputs[$i])) {
+            $slot=($argument->name ? $argument->name.': ' : '').'$args['.($i+1).']';
+            if (!isset($outputs[$argument->name ? array_search((string)$argument->name,$names,true) : $i])) {
                 $values[]=$this->value($arg);
                 $slots[]=$slot;
                 continue;

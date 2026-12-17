@@ -205,7 +205,7 @@ trait UnitObjects
         }
         must($allowed,$new,'no imported application or test support classes');
         $classes = implode(',',$allowed);
-        $target = "new (match (\$args[0]) { $classes => \$args[0], default => throw new \\Error('Unlisted constructor') })";
+        $target = "new (match (\$args[0]) { $classes => \$args[0], default => applicationClass(\$args[0]) })";
         return $this->call($target,$new,[$this->value($new->class)]);
     }
 

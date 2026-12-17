@@ -274,8 +274,9 @@ test('a dark pixel can change the next one before the guard reads it',function()
 });
 PHP
     compile_suite column
-    grep -q 'pixelCoordinates' "$dest/column/bindings.php"
-    grep -q 'nextMatchingPixel' "$dest/column/bindings.php"
+    # Each scan runs in PHP: as a pixel helper, or as the whole loop in one call.
+    grep -qE 'pixelCoordinates|for \(\$y = 0; \$y < \\App\\Grid::SIZE' "$dest/column/bindings.php"
+    grep -qE 'nextMatchingPixel|for \(\$y = 0; \$y < 5; \+\+\$y\)' "$dest/column/bindings.php"
     "$dest/column/run"
 fi
 cat > "$dest/tokens.php" <<'PHP'
@@ -458,7 +459,8 @@ test('string projection preserves existing sparse keys and append order',functio
 });
 PHP
 compile_suite projection
-grep -q 'iterable $source, $items' "$dest/projection/bindings.php"
+# One call for the whole projection: the dedicated helper or the loop itself.
+grep -qE 'iterable \$source, \$items|foreach \(\$paths->items\(\) as \$item\)' "$dest/projection/bindings.php"
 UNIT_BOOTSTRAP="$dest/projection-context.php" "$dest/projection/run"
 echo 'hit one' > "$dest/tree/nested/b.php"
 echo 'hit two' > "$dest/tree/ignored/a.php"
