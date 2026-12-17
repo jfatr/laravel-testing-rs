@@ -1,0 +1,688 @@
+// `cargo laravel-test suite`: build and run a translated suite against the
+// application, with the runner that this binary carries. Applications keep only
+// their configuration (laravel-testing.toml) and a hook file.
+use crate::migration;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BinaryHeap};
+use std::cmp::Reverse;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+const USAGE: &str = "Usage: cargo laravel-test suite build|run|pipeline|contexts --config laravel-testing.toml \
+[--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE]";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// The Laravel application, relative to the configuration file.
+    root: PathBuf,
+    /// The directory with the numbered batches, relative to the configuration file.
+    #[serde(default = "here")]
+    batches: PathBuf,
+    /// The contexts map, written by `suite contexts`.
+    contexts: Option<PathBuf>,
+    /// Class name prefix of the contexts map.
+    #[serde(default = "prefix")]
+    prefix: String,
+    /// The project's hook file.
+    hooks: Option<PathBuf>,
+    /// DB_DATABASE of the run. It must end with _testing or _test.
+    database: String,
+    /// Every database each worker gets its own copy of. Default: [database].
+    #[serde(default)]
+    databases: Vec<String>,
+    #[serde(default = "workers")]
+    workers: usize,
+    #[serde(default = "pools")]
+    pools: usize,
+    #[serde(default = "memory")]
+    memory: String,
+    #[serde(default)]
+    reuse_postgres: bool,
+    #[serde(default = "yes")]
+    cached_boot: bool,
+    /// Directories whose batches share the pool's boot.
+    #[serde(default = "shared")]
+    shared: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    fresh: Vec<Fresh>,
+    #[serde(default)]
+    limits: Vec<Limit>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Fresh {
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<String>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Limit {
+    file: String,
+    group: String,
+    max: usize,
+    #[serde(default)]
+    tests: Vec<String>,
+}
+
+fn here() -> PathBuf {
+    PathBuf::from(".")
+}
+fn prefix() -> String {
+    "Context".into()
+}
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+fn pools() -> usize {
+    1
+}
+fn memory() -> String {
+    "512M".into()
+}
+fn yes() -> bool {
+    true
+}
+fn shared() -> Vec<String> {
+    vec!["tests/Feature/".into()]
+}
+
+struct Options {
+    phase: String,
+    config_path: PathBuf,
+    output: Option<PathBuf>,
+    workers: Option<usize>,
+    jobs: Option<usize>,
+    cache: Option<PathBuf>,
+    timings: Option<PathBuf>,
+    report: Option<PathBuf>,
+}
+
+fn options(args: &[String]) -> Result<Options> {
+    let mut it = args.iter();
+    let phase = it.next().context(USAGE)?.clone();
+    ensure!(["build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
+    let mut o = Options { phase, config_path: PathBuf::new(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None };
+    while let Some(flag) = it.next() {
+        let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
+        match flag.as_str() {
+            "--config" => o.config_path = value.into(),
+            "--output" => o.output = Some(value.into()),
+            "--workers" => o.workers = Some(value.parse()?),
+            "--jobs" => o.jobs = Some(value.parse()?),
+            "--cache" => o.cache = Some(value.into()),
+            "--timings" => o.timings = Some(value.into()),
+            "--report" => o.report = Some(value.into()),
+            _ => bail!("Unknown option {flag}. {USAGE}"),
+        }
+    }
+    ensure!(!o.config_path.as_os_str().is_empty(), USAGE);
+    Ok(o)
+}
+
+struct Suite {
+    config: Config,
+    base: PathBuf,
+    root: PathBuf,
+    batches: Vec<PathBuf>,
+    assets: tempfile::TempDir,
+}
+
+impl Suite {
+    fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let mut config: Config = toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))?;
+        let base = path.canonicalize()?.parent().context("configuration directory")?.to_path_buf();
+        let root = base.join(&config.root).canonicalize().context("The application root does not exist")?;
+        ensure!(root.join("bootstrap/app.php").is_file(), "{} is not a Laravel application", root.display());
+        ensure!(
+            config.database.ends_with("_testing") || config.database.ends_with("_test"),
+            "The suite database name must end with _testing or _test"
+        );
+        if config.databases.is_empty() {
+            config.databases.push(config.database.clone());
+        }
+        ensure!(config.databases.contains(&config.database), "databases must include database");
+        let dir = base.join(&config.batches);
+        let mut batches: Vec<PathBuf> = fs::read_dir(&dir)
+            .with_context(|| format!("Cannot list {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    && p.join("tests.rs").is_file()
+            })
+            .collect();
+        batches.sort();
+        let assets = tempfile::tempdir()?;
+        migration::extract(assets.path())?;
+        Ok(Suite { config, base, root, batches, assets })
+    }
+
+    fn asset(&self, name: &str) -> PathBuf {
+        self.assets.path().join(name)
+    }
+
+    fn resolve(&self, path: &Path) -> PathBuf {
+        self.base.join(path)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(path: &Path) -> Result<String> {
+    Ok(hex(&Sha256::digest(fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?)))
+}
+
+fn report_line(line: &str) {
+    println!("{line}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY")
+        && let Ok(mut out) = fs::OpenOptions::new().append(true).open(summary)
+    {
+        let _ = writeln!(out, "{line}\n");
+    }
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    serde_json::from_slice(&fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?)
+        .with_context(|| format!("Invalid JSON in {}", path.display()))
+}
+
+// --- build -----------------------------------------------------------------
+
+struct Build<'a> {
+    suite: &'a Suite,
+    output: PathBuf,
+    cache: Option<PathBuf>,
+    shared: Vec<u8>,
+    ready: Option<PathBuf>,
+}
+
+impl Build<'_> {
+    fn prepare(suite: &Suite, output: &Path) -> Result<()> {
+        fs::create_dir_all(output)?;
+        // Batches include ../runtime.rs and ../batch.rs: this binary's own runtime.
+        fs::copy(suite.asset("unit/runtime.rs"), output.join("runtime.rs"))?;
+        fs::copy(suite.asset("unit/batch.rs"), output.join("batch.rs"))?;
+        Ok(())
+    }
+
+    fn one(&self, source: &Path) -> Result<(usize, bool)> {
+        let name = source.file_name().and_then(|n| n.to_str()).context("batch name")?;
+        let dest = self.output.join(name);
+        fs::create_dir_all(&dest)?;
+        let mut manifest = read_json(&source.join("report.json"))?;
+        for item in manifest["files"].as_array_mut().context("report files")? {
+            let relative = item["path"].as_str().context("file path")?.to_string();
+            let path = self.suite.root.join(&relative).canonicalize().with_context(|| format!("Missing test {relative}"))?;
+            ensure!(path.starts_with(self.suite.root.join("tests")), "Unexpected test path {relative}");
+            ensure!(
+                Some(digest(&path)?.as_str()) == item["sha256"].as_str(),
+                "Stale translation of {relative}: translate the suite again"
+            );
+            item["path"] = json!(path);
+        }
+        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
+        for file in ["bindings.php", "strict.php"] {
+            let _ = fs::remove_file(dest.join(file));
+            if source.join(file).is_file() {
+                fs::copy(source.join(file), dest.join(file))?;
+            }
+        }
+        fs::copy(self.suite.asset("unit/adapter.php"), dest.join("adapter.php"))?;
+        fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
+        let binary = dest.join("run");
+        let command: Vec<String> = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name"]
+            .into_iter()
+            .map(String::from)
+            .chain([format!("batch_{name}")])
+            .collect();
+        let hit = self.compile(name, &dest.join("tests.rs"), &binary, &command)?;
+        let listing = Command::new(&binary).arg("--list").output()?;
+        ensure!(listing.status.success(), "Cannot list the cases of {name}");
+        let mut listed: Vec<String> = String::from_utf8(listing.stdout)?
+            .lines()
+            .filter_map(|l| l.strip_suffix(": test").map(String::from))
+            .collect();
+        let cases = manifest["cases"].as_array().context("cases")?;
+        let mut expected: Vec<String> = cases
+            .iter()
+            .chain(manifest["inactive"].as_array().into_iter().flatten())
+            .filter_map(|c| c["rust"].as_str().map(String::from))
+            .collect();
+        listed.sort();
+        expected.sort();
+        ensure!(listed == expected, "Case list mismatch in {name}");
+        if let Some(ready) = &self.ready {
+            // Publish only after hashes and the executable inventory match.
+            fs::File::create_new(ready.join(format!("{name}.ready")))?;
+        }
+        if !hit {
+            println!("Compiled {name}, {} cases", expected.len());
+        }
+        Ok((cases.len(), hit))
+    }
+
+    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String]) -> Result<bool> {
+        let key = {
+            let mut h = Sha256::new();
+            h.update(&self.shared);
+            h.update(serde_json::to_vec(command)?);
+            h.update(digest(source)?.as_bytes());
+            hex(&h.finalize())
+        };
+        if let Some(cache) = &self.cache {
+            let entry = cache.join(name);
+            let artifact = entry.join("run");
+            if let Ok(stamp) = fs::read_to_string(entry.join("stamp")) {
+                let saved: Vec<&str> = stamp.split_whitespace().collect();
+                if saved.len() == 2
+                    && saved[0] == key
+                    && artifact.is_file()
+                    && !artifact.is_symlink()
+                    && digest(&artifact)? == saved[1]
+                {
+                    let _ = fs::remove_file(binary);
+                    // Keep the inode when possible: macOS repeats first-launch checks on copies.
+                    if fs::hard_link(&artifact, binary).is_err() {
+                        fs::copy(&artifact, binary)?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        let _ = fs::remove_file(binary);
+        let status = Command::new(&command[0]).args(&command[1..]).arg(source).arg("-o").arg(binary).status()?;
+        ensure!(status.success(), "rustc failed for batch {name}");
+        if let Some(cache) = &self.cache {
+            let entry = cache.join(name);
+            fs::create_dir_all(&entry)?;
+            let stage = entry.join(format!("stage-{}", std::process::id()));
+            let _ = fs::remove_file(&stage);
+            if fs::hard_link(binary, &stage).is_err() {
+                fs::copy(binary, &stage)?;
+            }
+            fs::rename(&stage, entry.join("run"))?;
+            fs::write(entry.join("stamp"), format!("{key} {}\n", digest(binary)?))?;
+        }
+        Ok(false)
+    }
+}
+
+fn toolchain() -> Result<Vec<u8>> {
+    let out = Command::new("rustc").arg("-vV").output()?;
+    ensure!(out.status.success(), "rustc -vV failed");
+    Ok(out.stdout)
+}
+
+fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, ready: Option<PathBuf>, order: Option<Vec<usize>>) -> Result<()> {
+    let manifests: Vec<Value> = suite.batches.iter().map(|b| read_json(&b.join("report.json"))).collect::<Result<_>>()?;
+    let mut files: Vec<&str> = manifests.iter().flat_map(|m| m["files"].as_array().into_iter().flatten()).filter_map(|f| f["path"].as_str()).collect();
+    let total_files = files.len();
+    files.sort_unstable();
+    files.dedup();
+    ensure!(files.len() == total_files, "A test file appears in two batches");
+    let cases: usize = manifests.iter().map(|m| m["cases"].as_array().map_or(0, Vec::len)).sum();
+    report_line(&format!("Inventory: {} test files, {cases} active cases in {} batches.", files.len(), suite.batches.len()));
+    Build::prepare(suite, output)?;
+    let mut shared = toolchain()?;
+    shared.extend(digest(&output.join("runtime.rs"))?.bytes());
+    shared.extend(digest(&output.join("batch.rs"))?.bytes());
+    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone() };
+    // The largest batches first, so the last worker is busy for less time; a
+    // pipelined run builds in the order the runner will claim them.
+    let order: Vec<usize> = match order {
+        Some(order) => order,
+        None => {
+            let mut sized: Vec<(u64, usize)> = suite
+                .batches
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (fs::metadata(b.join("tests.rs")).map_or(0, |m| m.len()), i))
+                .collect();
+            sized.sort_by(|a, b| b.cmp(a));
+            sized.into_iter().map(|(_, i)| i).collect()
+        }
+    };
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| -> Result<()> {
+        let workers: Vec<_> = (0..jobs.max(1))
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(&index) = order.get(at) else { return Ok(()) };
+                        let result = builder.one(&suite.batches[index]);
+                        if result.is_err() {
+                            // Stop handing out work; the error surfaces below.
+                            next.store(order.len(), Ordering::SeqCst);
+                        }
+                        results.lock().unwrap().push(result?);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().map_err(|_| anyhow::anyhow!("A build thread panicked"))??;
+        }
+        Ok(())
+    });
+    if outcome.is_err()
+        && let Some(ready) = &ready
+    {
+        let _ = fs::File::create(ready.join("build.failed"));
+    }
+    outcome?;
+    let results = results.into_inner().unwrap();
+    let total: usize = results.iter().map(|(n, _)| n).sum();
+    let hits = results.iter().filter(|(_, hit)| *hit).count();
+    ensure!(total == cases, "Incomplete inventory: {total} of {cases} cases");
+    report_line(&format!(
+        "Reused {hits}/{} binaries, compiled {} in {:.1} s. Verified {total} active cases.",
+        suite.batches.len(),
+        suite.batches.len() - hits,
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
+// --- run -------------------------------------------------------------------
+
+// Long batches start first. A batch whose source changed has no profile and
+// runs early, its cases in the original order.
+fn plan(suite: &Suite, history: &Value, width: usize) -> Result<(Vec<usize>, BTreeMap<String, String>)> {
+    let mut estimates = Vec::new();
+    let mut priorities = BTreeMap::new();
+    for (index, batch) in suite.batches.iter().enumerate() {
+        let name = batch.file_name().unwrap().to_string_lossy().to_string();
+        let source = batch.join("tests.rs");
+        let cases = read_json(&batch.join("report.json"))?["cases"].as_array().map_or(0, Vec::len);
+        let row = history.get(&name).and_then(Value::as_array);
+        let times: Option<Vec<u64>> = row
+            .filter(|r| r.len() == 2 && r[0].as_str() == Some(digest(&source).unwrap_or_default().as_str()))
+            .and_then(|r| r[1].as_array())
+            .and_then(|t| t.iter().map(Value::as_u64).collect())
+            .filter(|t: &Vec<u64>| !t.is_empty() && t.len() == cases);
+        match times {
+            None => estimates.push((0u8, Reverse(fs::metadata(&source).map_or(0, |m| m.len())), index)),
+            Some(times) => {
+                let mut slots: BinaryHeap<Reverse<u64>> = (0..width.max(1)).map(|_| Reverse(0)).collect();
+                let mut sorted = times.clone();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                for ms in sorted {
+                    let Reverse(least) = slots.pop().unwrap();
+                    slots.push(Reverse(least + ms));
+                }
+                let longest = slots.into_iter().map(|Reverse(v)| v).max().unwrap_or(0);
+                estimates.push((1, Reverse(longest), index));
+                priorities.insert(index.to_string(), times.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
+            }
+        }
+    }
+    estimates.sort();
+    Ok((estimates.into_iter().map(|(_, _, i)| i).collect(), priorities))
+}
+
+#[derive(Default)]
+struct Outcome {
+    passed: usize,
+    failed: Vec<String>,
+    skipped: usize,
+    // Per batch index: case -> milliseconds, from PASS lines.
+    times: BTreeMap<usize, BTreeMap<String, u64>>,
+}
+
+fn read_results(log: &Path) -> Result<Outcome> {
+    let mut outcome = Outcome::default();
+    let mut batch: Option<usize> = None;
+    for line in BufReader::new(fs::File::open(log)?).lines() {
+        let line = String::from_utf8_lossy(line?.as_bytes()).to_string();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["BATCH", index] => batch = Some(index.parse()?),
+            ["PASS", case, secs] if case.starts_with("case_") => {
+                outcome.passed += 1;
+                let index = batch.context("A case outside a batch")?;
+                let ms = (secs.parse::<f64>()? * 1000.0).round() as u64;
+                ensure!(outcome.times.entry(index).or_default().insert(case.to_string(), ms).is_none(), "Duplicated case {case}");
+            }
+            ["FAIL", case, ..] if case.starts_with("case_") => {
+                outcome.failed.push(format!("{} {case}", batch.map_or("?".into(), |b| b.to_string())))
+            }
+            ["SKIP", case, ..] if case.starts_with("case_") => outcome.skipped += 1,
+            _ => {}
+        }
+    }
+    Ok(outcome)
+}
+
+fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
+    // <php><env name="..." value="..."/> from phpunit.xml, as Pest applies them.
+    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
+    let mut env = Vec::new();
+    for tag in text.split("<env ").skip(1) {
+        let tag = tag.split('>').next().unwrap_or("");
+        let attr = |name: &str| {
+            tag.split(&format!("{name}=\"")).nth(1).and_then(|v| v.split('"').next()).map(|v| v.replace("&amp;", "&"))
+        };
+        if let (Some(name), Some(value)) = (attr("name"), attr("value")) {
+            env.push((name, value));
+        }
+    }
+    Ok(env)
+}
+
+fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
+    let config = &suite.config;
+    let workers = o.workers.unwrap_or(config.workers);
+    let pools = if workers.is_multiple_of(config.pools) { config.pools } else { 1 };
+    let empty = json!({});
+    let history = match &o.timings {
+        Some(path) if path.is_file() => read_json(path).unwrap_or_else(|_| {
+            println!("::warning::Ignoring an unreadable timing profile");
+            json!({})
+        }),
+        _ => empty,
+    };
+    let (order, priorities) = plan(suite, &history, workers / pools)?;
+    report_line(&format!("Duration profile covers {}/{} batches.", priorities.len(), suite.batches.len()));
+    let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
+    fs::write(queue.path().join("order"), serde_json::to_vec(&order)?)?;
+    fs::write(queue.path().join("priorities"), serde_json::to_vec(&priorities)?)?;
+    let mut files = Vec::new();
+    for batch in &suite.batches {
+        for f in read_json(&batch.join("report.json"))?["files"].as_array().into_iter().flatten() {
+            let relative = f["path"].as_str().context("file path")?;
+            files.push(json!(suite.root.join(relative).canonicalize()?));
+        }
+    }
+    fs::write(queue.path().join("files"), serde_json::to_vec(&files)?)?;
+    let settings = json!({
+        "root": suite.root,
+        "database": config.database,
+        "databases": config.databases,
+        "workers": workers,
+        "pools": pools,
+        "memory": config.memory,
+        "reuse_postgres": config.reuse_postgres,
+        "cached_boot": config.cached_boot,
+        "shared": config.shared,
+        "fresh": config.fresh,
+        "limits": config.limits,
+        "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
+        "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
+    });
+    let settings_path = queue.path().join("suite.json");
+    fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+    let binaries: Vec<PathBuf> = suite.batches.iter().map(|b| output.join(b.file_name().unwrap()).join("run")).collect();
+    let mut command = Command::new("php");
+    for (name, value) in phpunit_env(&suite.root)? {
+        if std::env::var_os(&name).is_none() {
+            command.env(name, value);
+        }
+    }
+    command
+        .envs(&config.env)
+        .env("APP_ENV", "testing")
+        .env("PULSE_ENABLED", "false")
+        .env("UNIT_LARAVEL_ROOT", &suite.root)
+        .env("UNIT_REPORT_CASES", "1")
+        .env("UNIT_SUITE", &settings_path)
+        .env("DB_DATABASE", &config.database)
+        .env_remove("UNIT_OCTANE_CONTEXT")
+        .current_dir(&suite.root)
+        .arg("-d")
+        .arg(format!("memory_limit={}", config.memory))
+        .arg(suite.asset("runner/run.php"))
+        .arg(queue.path())
+        .args(&binaries);
+    if pipeline {
+        command.env("UNIT_BUILD_QUEUE", queue.path());
+    }
+    let log_path = queue.path().join("cases.log");
+    let log = fs::File::create(&log_path)?;
+    command.stdout(log.try_clone()?).stderr(log);
+    let started = Instant::now();
+    let status = std::thread::scope(|scope| -> Result<std::process::ExitStatus> {
+        let builder = pipeline.then(|| {
+            // Leave CPU for PHP and the database while rustc runs.
+            let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
+            let order = order.clone();
+            let ready = queue.path().to_path_buf();
+            scope.spawn(move || build(suite, output, jobs, o.cache.clone(), Some(ready), Some(order)))
+        });
+        let status = command.status().context("Cannot start php")?;
+        if let Some(builder) = builder {
+            builder.join().map_err(|_| anyhow::anyhow!("The build thread panicked"))??;
+        }
+        Ok(status)
+    })?;
+    let elapsed = started.elapsed().as_secs_f64();
+    std::io::stdout().write_all(&fs::read(&log_path)?)?;
+    let outcome = read_results(&log_path)?;
+    let completed = (0..suite.batches.len()).filter(|i| queue.path().join(format!("{i}.time")).is_file()).count();
+    let expected: usize = suite
+        .batches
+        .iter()
+        .map(|b| read_json(&b.join("report.json")).map(|m| m["cases"].as_array().map_or(0, Vec::len)))
+        .sum::<Result<usize>>()?;
+    let success = status.success()
+        && completed == suite.batches.len()
+        && outcome.failed.is_empty()
+        && outcome.passed + outcome.skipped == expected;
+    report_line(&format!(
+        "**Rust suite** {} passed, {} skipped, {} failed of {expected} cases in {:.1} s ({} workers, {} pools, laravel-testing-rs {}).",
+        outcome.passed,
+        outcome.skipped,
+        outcome.failed.len(),
+        elapsed,
+        workers,
+        pools,
+        env!("CARGO_PKG_VERSION")
+    ));
+    if let Some(path) = &o.report {
+        let report = json!({
+            "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
+                "octane": true, "workers": workers, "pools": pools, "pipeline": pipeline,
+                "cached_boot": config.cached_boot, "reuse_postgres": config.reuse_postgres, "shared": config.shared,
+                "fresh": config.fresh.len()},
+            "seconds": elapsed,
+            "expected": expected,
+            "passed": outcome.passed,
+            "skipped": outcome.skipped,
+            "failed": outcome.failed,
+            "completed_batches": completed,
+            "batches": suite.batches.len(),
+            "success": success,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
+    // Learn the durations of each batch whose cases all passed; keep the
+    // previous profile of the others.
+    if completed == suite.batches.len() && let Some(path) = &o.timings {
+        let mut profile = history.as_object().cloned().unwrap_or_default();
+        for (index, batch) in suite.batches.iter().enumerate() {
+            let cases = read_json(&batch.join("report.json"))?;
+            let times = outcome.times.get(&index);
+            let row: Option<Vec<u64>> = cases["cases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| c["rust"].as_str().and_then(|name| times.and_then(|t| t.get(name).copied())))
+                .collect();
+            if let Some(row) = row {
+                profile.insert(batch.file_name().unwrap().to_string_lossy().into(), json!([digest(&batch.join("tests.rs"))?, row]));
+            }
+        }
+        let stage = path.with_extension("tmp");
+        fs::write(&stage, serde_json::to_vec(&profile)?)?;
+        fs::rename(stage, path)?;
+    }
+    Ok(success)
+}
+
+fn contexts(suite: &Suite) -> Result<()> {
+    let target = suite.resolve(suite.config.contexts.as_ref().context("Set contexts in the configuration")?);
+    let status = Command::new("php")
+        .current_dir(&suite.root)
+        .env("APP_ENV", "testing")
+        .env("PULSE_ENABLED", "false")
+        .arg("-d")
+        .arg("memory_limit=4G")
+        .arg(suite.asset("runner/contexts.php"))
+        .arg(&suite.config.prefix)
+        .arg(&target)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "Cannot build the contexts map");
+    println!("Wrote {}", target.display());
+    Ok(())
+}
+
+pub fn main(args: &[String]) -> Result<()> {
+    let o = options(args)?;
+    let suite = Suite::load(&o.config_path)?;
+    ensure!(!suite.batches.is_empty(), "No numbered batches next to the configuration");
+    if o.phase == "contexts" {
+        return contexts(&suite);
+    }
+    let output = o.output.clone().context("Set --output to a directory for the binaries")?;
+    let output = {
+        fs::create_dir_all(&output)?;
+        output.canonicalize()?
+    };
+    let jobs = o.jobs.unwrap_or_else(workers);
+    let cache = o.cache.as_ref().map(|c| fs::create_dir_all(c).and_then(|_| c.canonicalize())).transpose()?;
+    let o = Options { cache, ..o };
+    let ok = match o.phase.as_str() {
+        "build" => {
+            build(&suite, &output, jobs, o.cache.clone(), None, None)?;
+            true
+        }
+        "run" => run(&suite, &o, &output, false)?,
+        _ => {
+            Build::prepare(&suite, &output)?;
+            run(&suite, &o, &output, true)?
+        }
+    };
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}

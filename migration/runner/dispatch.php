@@ -56,7 +56,7 @@ function runPoolBatch(string $dir, int $slots, string $binary, int $index, strin
                         if (!preg_match("/^keep $index (case_[a-z0-9_]+)\\n$/D",(string)$command,$match)) {
                             throw new \RuntimeException('Expected a named test case');
                         }
-                        define('SUPPORT_FEATURE_BATCH',$reuse);
+                        Suite::$sharedBatch = $reuse;
                         putenv('UNIT_OCTANE_SLOT='.($offset+$i+1));
                         [$worker,$context,$spawn] = (static fn()=>require $bootstrap)();
                         if ($reuse) serveBatch($worker,[$in,$out],$bindings,$context,(string)$index,$match[1]);
@@ -64,7 +64,7 @@ function runPoolBatch(string $dir, int $slots, string $binary, int $index, strin
                             $temp = realpath(sys_get_temp_dir()).'/unit-'.bin2hex(random_bytes(12));
                             if (!mkdir($temp,0700)) throw new \RuntimeException('Cannot create private case directory');
                             try {
-                                $task = proc_open([PHP_BINARY,'-d','sys_temp_dir='.$temp,dirname(__DIR__).'/octane.php',
+                                $task = proc_open([PHP_BINARY,'-d','memory_limit='.Suite::memoryLimit(),'-d','sys_temp_dir='.$temp,dirname(__DIR__).'/octane.php',
                                     '--task',$bootstrap,$bindings,$match[1]], [1=>['redirect',2],3=>$in,4=>$out],
                                     $unused,null,['UNIT_CASE_TEMP'=>$temp]+getenv());
                                 if (!$task) throw new \RuntimeException('Cannot start private task');

@@ -1,6 +1,7 @@
 mod migration;
 mod plan;
 mod startup;
+mod suite;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -62,6 +63,10 @@ fn main() -> Result<()> {
     let mut args = env::args_os().collect::<Vec<_>>();
     if args.get(1).is_some_and(|s| s == "laravel-test") {
         args.remove(1);
+    }
+    if args.get(1).is_some_and(|s| s == "suite") {
+        let rest: Vec<String> = args[2..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        return suite::main(&rest);
     }
     if let Some(
         op @ ("migrate" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"

@@ -1,0 +1,160 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\LoadConfiguration;
+use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
+use Illuminate\Foundation\Testing\CachedState;
+
+// The suite configuration that `cargo laravel-test suite` writes for one run,
+// and the project's hooks. Every runner process reads the same file.
+final class Suite
+{
+    // Set in each forked slot: true when the batch shares the pool's booted state.
+    public static bool $sharedBatch = false;
+    // The pool's booted Octane worker, inherited by every forked slot.
+    public static ?\Laravel\Octane\Worker $worker = null;
+    private static ?array $config = null;
+    private static ?array $hooks = null;
+
+    public static function config(): array
+    {
+        if (self::$config!==null) return self::$config;
+        $path = getenv('UNIT_SUITE');
+        if (!$path || !is_file($path)) throw new \RuntimeException('Run through cargo laravel-test suite');
+        $config = json_decode(file_get_contents($path),true,flags:JSON_THROW_ON_ERROR);
+        foreach (['root','database','databases','workers','pools','memory','reuse_postgres','cached_boot','fresh','limits','shared'] as $key) {
+            if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
+        }
+        if (!str_ends_with($config['database'],'_testing') && !str_ends_with($config['database'],'_test')) {
+            throw new \RuntimeException('The suite database name must end with _testing or _test');
+        }
+        return self::$config = $config;
+    }
+
+    public static function root(): string
+    {
+        return self::config()['root'];
+    }
+
+    public static function memoryLimit(): string
+    {
+        return self::config()['memory'];
+    }
+
+    // The project's hook file returns an array of optional closures:
+    //   boot(Application): once in the controller, before the worker databases are prepared
+    //   prepare(int $token): prepare one worker database (default: Laravel's ParallelTesting callbacks)
+    //   pool(Application, array $files): once in each pool, after boot; preload what every case reads
+    //   application(Application): each time a test case creates its application
+    //   open(object $test, string $path): after the test case's setUp and Pest's beforeEach hooks
+    public static function hook(string $name): ?\Closure
+    {
+        if (self::$hooks===null) {
+            $path = self::config()['hooks'] ?? null;
+            $hooks = $path ? require $path : [];
+            if (!is_array($hooks)) throw new \RuntimeException('The hook file must return an array of closures');
+            foreach ($hooks as $key=>$hook) {
+                if (!in_array($key,['boot','prepare','pool','application','open'],true) || !$hook instanceof \Closure) {
+                    throw new \RuntimeException("Unknown or invalid suite hook $key");
+                }
+            }
+            self::$hooks = $hooks;
+        }
+        return self::$hooks[$name] ?? null;
+    }
+
+    // Worker N uses `<name>_test_N` for every suite database, as Laravel's parallel testing does.
+    public static function workerDatabase(string $name, int|string $slot): string
+    {
+        return $name.'_test_'.$slot;
+    }
+
+    public static function useWorkerDatabases(int|string $slot): void
+    {
+        // Only DB_DATABASE: other variables may name the suite database on purpose.
+        foreach (['TEST_TOKEN'=>(string)$slot,'DB_DATABASE'=>self::workerDatabase(self::config()['database'],$slot)] as $key=>$value) {
+            putenv("$key=$value");
+            $_SERVER[$key] = $_ENV[$key] = $value;
+        }
+    }
+
+    public static function pointConnections(Application $app, int|string $slot): void
+    {
+        $names = self::config()['databases'];
+        foreach ($app['config']->get('database.connections',[]) as $connection=>$settings) {
+            if (in_array($settings['database'] ?? null,$names,true)) {
+                $app['config']->set("database.connections.$connection.database",self::workerDatabase($settings['database'],$slot));
+            }
+        }
+    }
+
+    // Boot from the configuration and routes compiled once by the pool.
+    public static function useCachedBoot(Application $app): void
+    {
+        $app->instance('config_loaded_from_cache',true);
+        LoadConfiguration::alwaysUse(static fn()=>CachedState::$cachedConfig);
+        $app->booting(static function () use ($app): void {
+            $app->instance('routes.cached',true);
+            RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
+        });
+    }
+
+    public static function forgetCachedBoot(): void
+    {
+        LoadConfiguration::alwaysUse(null);
+        RouteServiceProvider::loadCachedRoutesUsing(null);
+    }
+
+    public static function compileBoot(Application $app): void
+    {
+        if (CachedState::$cachedConfig!==null) return;
+        CachedState::$cachedConfig = $app['config']->all();
+        $routes = $app['router']->getRoutes();
+        $routes->refreshNameLookups();
+        $routes->refreshActionLookups();
+        CachedState::$cachedRoutes = $routes->compile();
+    }
+
+    private static ?array $contexts = null;
+
+    // Once per process that runs cases: PHPUnit's configuration, Pest's own
+    // files (tests/Pest.php and its uses() rules), the contexts map and the
+    // project's pool hook. Forked children inherit all of it.
+    public static function initialize(Application $app, array $files): void
+    {
+        if (self::$contexts!==null) return;
+        $root = self::root();
+        (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',$root.'/phpunit.xml']);
+        \Pest\TestSuite::getInstance($root,'tests');
+        (new \Pest\Bootstrappers\BootFiles)->boot();
+        require_once __DIR__.'/lifecycle.php';
+        $map = self::config()['contexts'] ?? null;
+        $contexts = $map ? require $map : [];
+        if (!is_array($contexts)) throw new \RuntimeException('The contexts map must return an array');
+        self::$contexts = $contexts;
+        self::hook('pool')?->__invoke($app,$files);
+    }
+
+    // The context class of a test file, or null for a test that runs without Laravel.
+    public static function contextFor(string $path): ?string
+    {
+        if (self::$contexts===null) throw new \LogicException('Suite not initialized');
+        if (!array_key_exists($path,self::$contexts)) throw new \RuntimeException("Unmapped test file $path. Regenerate the contexts map.");
+        return self::$contexts[$path];
+    }
+
+    // A case's source file, relative to the application root, from its batch report.
+    public static function source(string $case, string $directory): string
+    {
+        static $files = [];
+        if (!preg_match('/^case_f(\d+)_/D',$case,$match)) throw new \LogicException('Expected a named batch case');
+        $files[$directory] ??= json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR)['files'];
+        $path = $files[$directory][(int)$match[1]]['path'] ?? throw new \LogicException("Unknown case $case");
+        $prefix = self::root().'/';
+        if (!str_starts_with($path,$prefix.'tests/')) throw new \LogicException('Unexpected test source');
+        return substr($path,strlen($prefix));
+    }
+}
