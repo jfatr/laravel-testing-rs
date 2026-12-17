@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+use Illuminate\Database\Connectors\PostgresConnector;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
@@ -117,9 +118,21 @@ final class Suite
     {
         $reuse = self::config()['reuse_postgres'];
         $unprepared = self::config()['unprepared'];
-        if ((!$reuse && !$unprepared) || $app->bound('db.connector.pgsql')) return;
+        if ((!$reuse && !$unprepared) || $app->bound(ReusesPostgres::class)) return;
         require_once __DIR__.'/connection.php';
-        $app->instance('db.connector.pgsql',new ReusedPostgresConnector($reuse,$unprepared));
+        $app->instance(ReusesPostgres::class,true);
+        if (!$app->bound('db.connector.pgsql')) $app->bind('db.connector.pgsql',PostgresConnector::class);
+        // A provider may bind its own connector later. The container still extends that one.
+        $connector = null;
+        $app->extend('db.connector.pgsql',static function (object $inner, Application $app) use (&$connector,$reuse,$unprepared): object {
+            $parent = new \ReflectionClass($inner);
+            if (!$inner instanceof PostgresConnector || $parent->isFinal() || $parent->isAnonymous()) return $inner;
+            $class = 'Reused'.hash('xxh64',$parent->getName());
+            if (!class_exists(__NAMESPACE__.'\\'.$class,false)) {
+                eval('namespace '.__NAMESPACE__."; final class $class extends \\{$parent->getName()} { use ReusesPostgres; }");
+            }
+            return $connector ??= $app->build(__NAMESPACE__.'\\'.$class)->configure($reuse,$unprepared);
+        });
     }
 
     // Boot the next application from the configuration and routes compiled once by the pool.

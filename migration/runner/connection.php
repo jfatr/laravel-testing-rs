@@ -3,18 +3,24 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
-use Illuminate\Database\Connectors\PostgresConnector;
-
-// One instance per new Laravel application. Only the first default connection
-// may borrow the previous application's session, never a reconnect, a second
-// connection, a different configuration, or an unfinished transaction.
-final class ReusedPostgresConnector extends PostgresConnector
+// The methods of the connector that useConnector() derives from the application's own, one
+// instance per Laravel application. Each connection name of the worker database may borrow the
+// session that the previous application left with the same configuration: never a reconnect,
+// a database of another worker, or an unfinished transaction. Two names never share a session.
+trait ReusesPostgres
 {
-    private static ?\PDO $idle = null;
-    private static ?array $settings = null;
-    private bool $connected = false;
+    /** @var array<string, array{array, \PDO}> */
+    private static array $idle = [];
+    private array $connected = [];
+    private bool $reuse = false;
+    private bool $unprepared = false;
 
-    public function __construct(private readonly bool $reuse, private readonly bool $unprepared) {}
+    public function configure(bool $reuse, bool $unprepared): static
+    {
+        $this->reuse = $reuse;
+        $this->unprepared = $unprepared;
+        return $this;
+    }
 
     // PDO sends PREPARE, EXECUTE and DEALLOCATE for every query. Unprepared, it sends
     // the statement and its typed parameters in one message: PostgreSQL still binds them.
@@ -24,24 +30,27 @@ final class ReusedPostgresConnector extends PostgresConnector
         return $this->unprepared ? $options+[\Pdo\Pgsql::ATTR_DISABLE_PREPARES=>true] : $options;
     }
 
-    public function createConnection($dsn, array $config, array $options): \PDO
+    public function createConnection($dsn, array $config, array $options)
     {
-        if (!$this->reuse || ($config['name'] ?? null)!==config('database.default') || $this->connected ||
+        $name = $config['name'] ?? null;
+        if (!$this->reuse || !is_string($name) || isset($this->connected[$name]) ||
             ($config['database'] ?? null)!==getenv('DB_DATABASE')) {
             return parent::createConnection($dsn,$config,$options);
         }
-        $this->connected = true;
+        $this->connected[$name] = true;
         $key = [$dsn,$config,$options];
-        $session = self::$idle;
-        self::$idle = null;
-        if ($session && self::$settings===$key && !$session->inTransaction()) {
+        [$settings,$session] = self::$idle[$name] ?? [null,null];
+        unset(self::$idle[$name]);
+        try {
             // Laravel reapplies its isolation, timezone and search path after
             // this method returns. Drop temporary objects, locks and GUCs first.
-            $session->exec('DISCARD ALL');
-        } else {
-            $session = parent::createConnection($dsn,$config,$options);
+            // A session that a test closed, or left inside a transaction, fails here.
+            if (!$session || $settings!==$key || $session->inTransaction() || $session->exec('DISCARD ALL')===false) $session = null;
+        } catch (\PDOException) {
+            $session = null;
         }
-        self::$settings = $key;
-        return self::$idle = $session;
+        $session ??= parent::createConnection($dsn,$config,$options);
+        self::$idle[$name] = [$key,$session];
+        return $session;
     }
 }
