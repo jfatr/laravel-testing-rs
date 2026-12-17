@@ -90,6 +90,37 @@ final class Suite
         return self::$hooks[$name] ?? null;
     }
 
+    // For a boot hook: run $build only when the files under $paths (folders or files; default: the
+    // project's database folder) or $key changed since the last build of the suite database. The fingerprint is a comment on the
+    // PostgreSQL database, written once $build succeeds; tests only ever change the workers' copies.
+    public static function freshTemplate(Application $app, \Closure $build, array $paths = ['database'], string $key = ''): bool
+    {
+        $connection = $app['db']->connection();
+        $database = $connection->getDatabaseName();
+        if ($connection->getDriverName()!=='pgsql' || $database!==self::config()['database']) {
+            $build();
+            return true;
+        }
+        $hash = hash_init('sha256');
+        hash_update($hash,PHP_VERSION.' '.$database.' '.$key);
+        foreach ($paths as $path) {
+            $root = self::root().'/'.$path;
+            $names = is_dir($root) ? array_map('strval',array_values(iterator_to_array(
+                new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root,\FilesystemIterator::SKIP_DOTS))))) : (is_file($root) ? [$root] : []);
+            sort($names);
+            foreach ($names as $file) hash_update($hash,"$file\0".hash_file('sha256',$file)."\0");
+        }
+        $mark = 'laravel-testing '.hash_final($hash);
+        $quoted = '"'.str_replace('"','""',$database).'"';
+        $current = $connection->scalar("select shobj_description(oid,'pg_database') from pg_database where datname = ?",[$database]);
+        if ($current===$mark) return false;
+        $connection->statement("comment on database $quoted is null");
+        $build();
+        // The mark is ASCII letters, digits and a space.
+        $app['db']->connection()->statement("comment on database $quoted is '$mark'");
+        return true;
+    }
+
     // Worker N uses `<name>_test_N` for every suite database, as Laravel's parallel testing does.
     public static function workerDatabase(string $name, int|string $slot): string
     {
