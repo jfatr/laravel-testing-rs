@@ -121,6 +121,36 @@ final class Suite
         return true;
     }
 
+    // For a prepare hook: copy a PostgreSQL template into a worker database. The previous copy is only
+    // renamed here; run.php drops it once the pools run, off the path to the first case.
+    public static function copyDatabase(\PDO $pdo, string $template, string $copy): void
+    {
+        $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
+        $old = $copy.'_old';
+        if (strlen($old)>63) throw new \RuntimeException("The database name $copy is too long");
+        $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
+        $exists->execute([$copy]);
+        if ($exists->fetchColumn()) {
+            $pdo->exec('drop database if exists '.$quote($old));
+            $pdo->exec('alter database '.$quote($copy).' rename to '.$quote($old));
+            file_put_contents(self::temporaryDirectory().'/old-databases',$old."\n",FILE_APPEND|LOCK_EX);
+        }
+        $pdo->exec('create database '.$quote($copy).' template '.$quote($template).' strategy file_copy');
+    }
+
+    // The copies that copyDatabase() renamed.
+    public static function dropOldDatabases(Application $app): void
+    {
+        $list = self::temporaryDirectory().'/old-databases';
+        if (!is_file($list)) return;
+        $connection = $app['db']->connection();
+        foreach (array_unique(array_filter(explode("\n",(string)file_get_contents($list)))) as $old) {
+            $connection->statement('drop database if exists "'.str_replace('"','""',$old).'"');
+        }
+        unlink($list);
+        $connection->disconnect();
+    }
+
     // Worker N uses `<name>_test_N` for every suite database, as Laravel's parallel testing does.
     public static function workerDatabase(string $name, int|string $slot): string
     {

@@ -74,6 +74,7 @@ try {
         if (!$process) throw new \RuntimeException('Cannot start a worker pool');
         $children[] = [$process,$log];
     }
+    Suite::dropOldDatabases($app);
 } finally {
     foreach ($children as [$process,$log]) {
         if (proc_close($process)!==0) $status = 1;
