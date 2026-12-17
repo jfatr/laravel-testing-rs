@@ -18,6 +18,7 @@ require_once __DIR__.'/unit/objects.php';
 require_once __DIR__.'/unit/references.php';
 require_once __DIR__.'/unit/native.php';
 require_once __DIR__.'/unit/readable.php';
+require_once __DIR__.'/unit/testing-api.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
@@ -33,7 +34,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -428,6 +429,7 @@ final class PestCompiler
             $this->recordCheck();
             return true;
         }
+        if ($this->testingApi && $this->nativeDatabase($method,$args)) return true;
         $table = $this->value($args[0]);
         if ($method==='assertDatabaseCount' || $method==='assertDatabaseEmpty') {
             $empty = $method==='assertDatabaseEmpty';
@@ -525,11 +527,13 @@ final class PestCompiler
             'assertNotAcceptable'=>406,'assertRequestTimeout'=>408,'assertGone'=>410,'assertUnsupportedMediaType'=>415,
             'assertFailedDependency'=>424,'assertServiceUnavailable'=>503,'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
             'assertUnprocessable'=>422,'assertTooManyRequests'=>429,'assertInternalServerError'=>500];
+        $http = $this->testingApi && $this->isResponse($x);
         $value = $this->value($x);
         $response = '_response_'.count($this->lines);
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if ($this->testingApi && $this->nativeCheck($check,$response,$http)) continue;
             if (count($checks)===1 && preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method)) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
@@ -1666,6 +1670,7 @@ final class PestCompiler
                 }
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
+            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeModel($x))!==null) return $native;
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && isset($this->activeTraitMethods[$member]) &&
                 $x->var instanceof E\Variable && $x->var->name==='this') {
@@ -2975,6 +2980,9 @@ final class PestCompiler
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        if ($this->testingApi && $target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression) {
+            $this->responseVariables[$target->name] = $this->isResponse($stmt->expr->expr);
+        }
         if ($target && $stmt instanceof T\Expression && ($key=$this->callbackKey($target))!==null) {
             $fn=$stmt->expr->expr;
             unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key],$this->fixtureReceivers['call:'.$key]);
@@ -4942,7 +4950,7 @@ final class PestCompiler
         must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
-        $this->rustNames = $this->resultHints = [];
+        $this->rustNames = $this->resultHints = $this->responseVariables = [];
         $this->usesHelperCells = false;
         $this->testingLinks = $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;

@@ -29,11 +29,14 @@ pub fn rust_path(dir: &Path, test: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{relative}.rs")))
 }
 
-pub fn generate(dir: &Path, target: &Path) -> Result<Vec<PathBuf>> {
+pub fn generate(dir: &Path, target: &Path, only: Option<&str>) -> Result<Vec<PathBuf>> {
     // A folder's tests share binaries. Cases that need their own PHP process keep
     // a binary from sharing the pool's boot, so their files go apart.
     let mut groups: BTreeMap<(String, bool), Vec<TestFile>> = BTreeMap::new();
     for (path, row) in read_manifest(dir)? {
+        if only.is_some_and(|only| path != only && !path.starts_with(&format!("{}/", only.trim_end_matches('/')))) {
+            continue;
+        }
         let cases = row["cases"].as_array().context("manifest cases")?;
         let isolated = cases.iter().any(|case| case[2].as_str() == Some("isolated"));
         let folders: Vec<&str> = path.split('/').skip(1).collect();
@@ -43,6 +46,8 @@ pub fn generate(dir: &Path, target: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut batches = Vec::new();
     for ((group, isolated), files) in groups {
+        // A partial run keeps its binaries apart from those of the whole suite.
+        let group = if only.is_some() { format!("only-{group}") } else { group };
         let group = match (group.as_str(), isolated) {
             ("", false) => "root".to_string(),
             ("", true) => "root-isolated".to_string(),
@@ -68,6 +73,7 @@ pub fn generate(dir: &Path, target: &Path) -> Result<Vec<PathBuf>> {
         }
         batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch)?);
     }
+    ensure!(!batches.is_empty(), "No test matches {}", only.unwrap_or("the suite"));
     Ok(batches)
 }
 
@@ -80,7 +86,7 @@ struct Php {
 fn write_batch(dest: &Path, files: &[TestFile]) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
     let mut rust = String::from(
-        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\ninclude!(\"../runtime.rs\");\n",
+        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_parens)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\n",
     );
     let (mut active, mut ignored) = (String::new(), String::new());
     let (mut cases, mut inactive, mut isolated, mut listed) = (vec![], vec![], vec![], vec![]);
@@ -93,7 +99,7 @@ fn write_batch(dest: &Path, files: &[TestFile]) -> Result<PathBuf> {
         for (n, case) in file.row["cases"].as_array().into_iter().flatten().enumerate() {
             let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {}", file.path) };
             let id = format!("case_f{index}_{n}");
-            writeln!(active, "        (\"{id}\", f{index}::{function}),")?;
+            writeln!(active, "        (\"{id}\", || run(f{index}::{function}())),")?;
             if case[2].as_str() == Some("isolated") {
                 isolated.push(id.clone());
             }

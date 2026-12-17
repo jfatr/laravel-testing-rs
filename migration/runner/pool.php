@@ -21,7 +21,7 @@ if (PHP_SAPI!=='cli' || $argc<5 || !ctype_digit($argv[1]) || !ctype_digit($argv[
 [$shared] = require dirname(__DIR__).'/unit/octane-bootstrap.php';
 $shared->application()->make(Kernel::class)->bootstrap();
 // A forked child must never share a live database connection.
-if ($shared->application()['db']->getConnections()) throw new \RuntimeException('Unexpected open connection');
+foreach (array_keys($shared->application()['db']->getConnections()) as $name) $shared->application()['db']->purge($name);
 Suite::$worker = $shared;
 $slots = (int)$argv[1];
 $offset = (int)$argv[2];
@@ -34,6 +34,7 @@ $check = $order;
 sort($check);
 if ($check!==array_keys($runs)) throw new \RuntimeException('Invalid batch schedule');
 Suite::initialize($shared->application(),$files);
+foreach (array_keys($shared->application()['db']->getConnections()) as $name) $shared->application()['db']->purge($name);
 $dir = sys_get_temp_dir().'/unit-'.bin2hex(random_bytes(8));
 if (!mkdir($dir,0700)) throw new \RuntimeException('Cannot create private pipe directory');
 $exit = 0;

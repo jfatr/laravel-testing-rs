@@ -76,6 +76,8 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/runtime.rs",
     "unit/sources.php",
     "unit/test-context.php",
+    "unit/testing-api.php",
+    "unit/testing.rs",
 ];
 
 pub fn extract(root: &Path) -> Result<()> {

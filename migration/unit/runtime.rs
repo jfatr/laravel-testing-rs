@@ -367,6 +367,11 @@ impl Value {
         Ok(match tag {
             "r" => Stream(data.parse()?),
             "o" => Object(data.parse()?),
+            "h" => {
+                let id = data.parse()?;
+                Response::remember(id, Self::decode(tokens, depth + 1)?)?;
+                Object(id)
+            }
             "n" if data.is_empty() => Null,
             "t" if data.is_empty() => Bool(true),
             "f" if data.is_empty() => Bool(false),
@@ -475,6 +480,34 @@ impl Value {
             ("toBeLessThanOrEqual", x, y) => x.number()? <= y.number()?,
             _ => return Err(format!("unsupported operands for {method}").into()),
         })
+    }
+}
+
+/// What a test can assert on a response without asking PHP again.
+#[allow(dead_code)]
+struct Response {
+    status: i64,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    // None for a streamed or binary response.
+    body: Option<Vec<u8>>,
+    json: std::cell::OnceCell<Option<Value>>,
+}
+
+impl Response {
+    fn remember(id: u64, parts: Value) -> Result<()> {
+        let Array(parts) = parts else { return Err("invalid response".into()) };
+        let mut parts = parts.into_iter().map(|(_, part)| part);
+        let (Some(Int(status)), Some(Array(headers)), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err("invalid response".into());
+        };
+        let mut lines = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            lines.push((name.concat_bytes()?, value.concat_bytes()?));
+        }
+        let body = if let Text(bytes) = body { Some(bytes) } else { None };
+        let response = Self { status, headers: lines, body, json: Default::default() };
+        RESPONSES.with_borrow_mut(|all| all.insert(id, std::rc::Rc::new(response)));
+        Ok(())
     }
 }
 
@@ -772,9 +805,14 @@ impl Drop for CaseDirectory {
 }
 
 pub(crate) struct Application {
+    helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
+    // Factories reach the application of their case without naming it, as Laravel's do.
+    shared: std::rc::Rc<std::cell::RefCell<Connection>>,
+}
+
+struct Connection {
     tokens: std::collections::HashMap<usize, Value>,
     _directory: Option<CaseDirectory>,
-    helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
     callbacks: Vec<CallbackFn>,
     depth: usize,
     child: Option<Child>,
@@ -798,6 +836,7 @@ impl RecordChecks for Checks {
         self.set(self.get() + count);
     }
     fn report(&self) {
+        self.record(ASSERTED.get());
         report_checks(CASE.get(), self);
     }
     fn finish(&self, setup: usize) -> Result<()> {
@@ -807,6 +846,11 @@ impl RecordChecks for Checks {
 thread_local! {
     // The case this thread runs. The batch runner sets it before each one.
     static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+    // The HTTP responses of the case, by object. PHP sends each one once.
+    static RESPONSES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Response>>> = Default::default();
+    // The assertions that test responses and the database count themselves.
+    static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[allow(dead_code)]
 fn report_checks(case: &str, checks: &Checks) {
@@ -825,6 +869,9 @@ fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
 }
 #[allow(dead_code)]
 fn without_checks() -> Result<()> {
+    if ASSERTED.get() > 0 {
+        return Ok(());
+    }
     if std::env::var("UNIT_ALLOW_RISKY").as_deref() == Ok("1") {
         eprintln!("RISKY test body executed no checks");
         return Ok(());
@@ -836,6 +883,19 @@ impl Application {
     #[allow(dead_code)]
     fn helper_context(&mut self) -> &mut Self {
         self
+    }
+
+    fn with(connection: Connection) -> Self {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(connection));
+        CURRENT.set(std::rc::Rc::downgrade(&shared));
+        Self { helper_locals: Default::default(), shared }
+    }
+
+    /// The application of the case that this thread runs.
+    #[allow(dead_code)]
+    fn current() -> Result<Self> {
+        let shared = CURRENT.with_borrow(std::rc::Weak::upgrade).ok_or("no application is running")?;
+        Ok(Self { helper_locals: Default::default(), shared })
     }
 
     fn isolated() -> Result<Self> {
@@ -916,7 +976,7 @@ impl Application {
             if let Some(mut channel) = available {
                 drop(idle);
                 writeln!(channel.input, "keep {suite}{suffix}")?;
-                return Ok(Self {
+                return Ok(Self::with(Connection {
                     _directory: None,
                     child: None,
                     persistent: true,
@@ -924,10 +984,9 @@ impl Application {
                     reader: channel.reader,
                     lease: Some(channel.lease),
                     tokens: Default::default(),
-                    helper_locals: Default::default(),
                     callbacks: Vec::new(),
                     depth: 0,
-                });
+                }));
             }
             for i in 0..workers {
                 let lease = File::open(dir.join(format!("{i}.lock")))?;
@@ -970,7 +1029,7 @@ impl Application {
                 } else {
                     false
                 };
-                return Ok(Self {
+                return Ok(Self::with(Connection {
                     _directory: None,
                     child: None,
                     persistent,
@@ -978,10 +1037,9 @@ impl Application {
                     reader,
                     lease: Some(lease),
                     tokens: Default::default(),
-                    helper_locals: Default::default(),
                     callbacks: Vec::new(),
                     depth: 0,
-                });
+                }));
             }
             return Err("No free Octane slot".into());
         }
@@ -1021,7 +1079,7 @@ impl Application {
             .spawn()?;
         let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
             as Box<dyn std::io::Read + Send>);
-        Ok(Self {
+        Ok(Self::with(Connection {
             input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
             _directory: directory,
             child: Some(child),
@@ -1029,35 +1087,35 @@ impl Application {
             lease: None,
             reader,
             tokens: Default::default(),
-            helper_locals: Default::default(),
             callbacks: Vec::new(),
             depth: 0,
-        })
+        }))
     }
 
     fn register(
         &mut self,
         callback: impl Fn(&mut Self, Vec<Value>) -> Result<Value> + 'static,
     ) -> Value {
-        let id = self.callbacks.len();
-        self.callbacks.push(std::rc::Rc::new(callback));
+        let callbacks = &mut self.shared.borrow_mut().callbacks;
+        let id = callbacks.len();
+        callbacks.push(std::rc::Rc::new(callback));
         Callback(id)
     }
 
     fn dispatch(&mut self, request: &str) -> Result<Value> {
-        if self.depth >= 32 {
+        if self.shared.borrow().depth >= 32 {
             return Err("callback recursion limit".into());
         }
         let mut words = request.trim_end().split(' ');
         let id: usize = words.next().ok_or("missing callback id")?.parse()?;
-        let handler = self.callbacks.get(id).ok_or("unknown callback")?.clone();
+        let handler = self.shared.borrow().callbacks.get(id).ok_or("unknown callback")?.clone();
         let mut args = Vec::new();
         while words.clone().next().is_some() {
             args.push(Value::decode(&mut words, 0)?);
         }
-        self.depth += 1;
+        self.shared.borrow_mut().depth += 1;
         let result = handler(self, args);
-        self.depth -= 1;
+        self.shared.borrow_mut().depth -= 1;
         result
     }
 
@@ -1109,11 +1167,11 @@ impl Application {
             }
             ("isset_nested", [root, inner, outer]) => root.nested_isset(outer, inner).map(Bool),
             ("token", []) => {
-                if let Some(value) = self.tokens.get(&id) {
+                if let Some(value) = self.shared.borrow().tokens.get(&id) {
                     return Ok(value.clone());
                 }
                 let value = self.call(id, args)?;
-                self.tokens.insert(id, value.clone());
+                self.shared.borrow_mut().tokens.insert(id, value.clone());
                 return Ok(value);
             }
             ("array", [v]) => Some(Bool(matches!(v, Array(_)))),
@@ -1216,16 +1274,19 @@ impl Application {
         self.request(Some(id), &input)
     }
 
+    fn write(&self, frame: &str) -> Result<()> {
+        let mut connection = self.shared.borrow_mut();
+        connection.input.as_mut().ok_or("missing input pipe")?.write_all(frame.as_bytes())?;
+        Ok(())
+    }
+
     // Serve callbacks until PHP answers the request.
     fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
-        self.input
-            .as_mut()
-            .ok_or("missing input pipe")?
-            .write_all(input.as_bytes())?;
+        self.write(input)?;
         let mut line = String::new();
         loop {
             line.clear();
-            self.reader.read_line(&mut line)?;
+            self.shared.borrow_mut().reader.read_line(&mut line)?;
             let Some(request) = line.strip_prefix("? ") else {
                 break;
             };
@@ -1239,16 +1300,13 @@ impl Application {
                         answer = String::from("! ");
                         service.exception.encode(&mut answer);
                     } else {
-                        self.input.take();
+                        self.shared.borrow_mut().input.take();
                         return Err(error);
                     }
                 }
             }
             answer.push('\n');
-            self.input
-                .as_mut()
-                .ok_or("missing callback pipe")?
-                .write_all(answer.as_bytes())?;
+            self.write(&answer)?;
         }
         if let Some(rest) = line.strip_prefix("! ") {
             let mut fields = rest.trim_end().split(' ');
@@ -1278,35 +1336,37 @@ impl Application {
         // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
         // be Rust closures, so run them while this side still serves callbacks.
         self.request(None, "teardown\n")?;
-        if let Some(mut child) = self.child.take() {
-            self.input.take();
+        let mut connection = self.shared.borrow_mut();
+        let connection = &mut *connection;
+        if let Some(mut child) = connection.child.take() {
+            connection.input.take();
             if !child.wait()?.success() {
                 return Err("service failed".into());
             }
         } else {
             writeln!(
-                self.input.as_mut().ok_or("missing worker stream")?,
+                connection.input.as_mut().ok_or("missing worker stream")?,
                 "finish"
             )?;
             // Close before the isolated supervisor opens its next FIFO.
-            if !self.persistent {
-                self.input.take();
+            if !connection.persistent {
+                connection.input.take();
             }
             let mut line = String::new();
-            self.reader.read_line(&mut line)?;
+            connection.reader.read_line(&mut line)?;
             if line != "done\n" {
                 return Err("Octane task did not finish".into());
             }
             line.clear();
-            self.reader.read_line(&mut line)?;
-            if self.persistent && line == "ready\n" {
+            connection.reader.read_line(&mut line)?;
+            if connection.persistent && line == "ready\n" {
                 let channel = IdleChannel {
-                    input: self.input.take().ok_or("missing worker stream")?,
+                    input: connection.input.take().ok_or("missing worker stream")?,
                     reader: std::mem::replace(
-                        &mut self.reader,
+                        &mut connection.reader,
                         BufReader::with_capacity(0, Box::new(std::io::empty())),
                     ),
-                    lease: self.lease.take().ok_or("missing worker lease")?,
+                    lease: connection.lease.take().ok_or("missing worker lease")?,
                 };
                 IDLE.lock()
                     .map_err(|_| "worker selection failed")?
@@ -1316,14 +1376,14 @@ impl Application {
             } else {
                 // ok is the supervisor's last frame after waitpid. Close our reader
                 // while holding the lease instead of waiting for a second FIFO EOF.
-                self.reader = BufReader::with_capacity(0, Box::new(std::io::empty()));
+                connection.reader = BufReader::with_capacity(0, Box::new(std::io::empty()));
             }
         }
         Ok(())
     }
 }
 
-impl Drop for Application {
+impl Drop for Connection {
     fn drop(&mut self) {
         self.input.take();
         if let Some(child) = self.child.as_mut() {

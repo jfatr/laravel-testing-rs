@@ -79,6 +79,8 @@ fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) ->
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (name, test) = cases[index];
                     CASE.set(name);
+                    ASSERTED.set(0);
+                    RESPONSES.with_borrow_mut(std::collections::HashMap::clear);
                     let start = std::time::Instant::now();
                     let outcome = std::panic::catch_unwind(test);
                     if report {

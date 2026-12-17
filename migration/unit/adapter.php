@@ -1926,7 +1926,7 @@ function encode(mixed $value, int $depth = 0): string
     if (is_object($value)) {
         $id = spl_object_id($value);
         Registry::$objects[$id] = $value;
-        return "o$id ";
+        return $value instanceof \Illuminate\Testing\TestResponse ? testResponse($value,$id) : "o$id ";
     }
     if (is_array($value)) {
         $out = 'a'.count($value).' ';
@@ -1939,6 +1939,49 @@ function encode(mixed $value, int $depth = 0): string
         is_string($value)=>'s'.bin2hex($value).' ',
         default=>throw new \RuntimeException('Unsupported service result'),
     };
+}
+
+// Rust asserts on a response by itself, so the first mention carries its contents.
+function testResponse(\Illuminate\Testing\TestResponse $response, int $id): string
+{
+    static $sent = new \WeakMap;
+    $base = $response->baseResponse;
+    if (isset($sent[$response]) || !$base instanceof \Symfony\Component\HttpFoundation\Response) return "o$id ";
+    $sent[$response] = true;
+    $headers = [];
+    foreach ($base->headers->all() as $name=>$values) $headers[$name] = (string)($values[0] ?? '');
+    $body = $base instanceof \Symfony\Component\HttpFoundation\StreamedResponse ||
+        $base instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse ? null : (string)$base->getContent();
+    return "h$id ".encode([$base->getStatusCode(),$headers,$body]);
+}
+
+// The configured guard. A request through another one makes that the default until the case ends.
+function defaultGuard(): string
+{
+    static $guard = null;
+    return $guard ??= (require \config_path('auth.php'))['defaults']['guard'];
+}
+
+// The steps that Rust names itself, for requests, models and the database. Their ids
+// start at 2^62, above those of the PHP snippets.
+function testingStep(int $step, array $args): mixed
+{
+    $test = context();
+    switch ($step) {
+        case 0:
+            [$method,$uri,$kind,$data,$headers,$user,$guard] = $args;
+            if ($user!==null) $test->actingAs($user,$guard ?? defaultGuard());
+            return $kind==='json' ? $test->json($method,$uri,$data,$headers)
+                : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
+        case 1:
+            [$class,$count,$attributes] = $args;
+            $factory = $class::factory();
+            return ($count===null ? $factory : $factory->count($count))->create($attributes);
+        case 2: return databaseHas(...$args);
+        case 3: return databaseQuery(...$args)->count();
+        case 4: return databaseHas($args[0],[],null);
+    }
+    throw new \Error('Unknown testing step');
 }
 
 // Pull one entry at a time so the loop body runs before the next yield.
@@ -2039,7 +2082,8 @@ function dispatch(string $line): void
     while ($index < count($words)) $args[] = token($words,$index);
     try {
         Registry::$browserSync?->beforeService();
-        $result = invokeService((int)$words[0],$args);
+        $id = (int)$words[0];
+        $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
         // Only application TypeErrors belong to the test. A bad transport

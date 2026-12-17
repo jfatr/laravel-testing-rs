@@ -107,6 +107,7 @@ final class Suite
     {
         $app->instance('config_loaded_from_cache',true);
         LoadConfiguration::alwaysUse(static fn()=>CachedState::$cachedConfig);
+        if (CachedState::$cachedRoutes===null) return;
         $app->booting(static function () use ($app): void {
             $app->instance('routes.cached',true);
             RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
@@ -126,7 +127,12 @@ final class Suite
         $routes = $app['router']->getRoutes();
         $routes->refreshNameLookups();
         $routes->refreshActionLookups();
-        CachedState::$cachedRoutes = $routes->compile();
+        try {
+            CachedState::$cachedRoutes = $routes->compile();
+        } catch (\LogicException $error) {
+            // Two routes with one name cannot be cached, as in route:cache. Cases register their routes.
+            fwrite(STDERR,'Routes are not cached: '.$error->getMessage()."\n");
+        }
     }
 
     private static ?array $contexts = null;

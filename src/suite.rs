@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite translate|contexts|build|run|pipeline --config laravel-testing.toml \
-[--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE]";
+[--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--only TEST_FILE_OR_FOLDER]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,13 +138,14 @@ struct Options {
     cache: Option<PathBuf>,
     timings: Option<PathBuf>,
     report: Option<PathBuf>,
+    only: Option<String>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
     ensure!(["translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
-    let mut o = Options { phase, config_path: PathBuf::new(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None };
+    let mut o = Options { phase, config_path: PathBuf::new(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: None };
     while let Some(flag) = it.next() {
         let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
         match flag.as_str() {
@@ -155,6 +156,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--cache" => o.cache = Some(value.into()),
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
+            "--only" => o.only = Some(value.clone()),
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
@@ -194,7 +196,7 @@ impl Suite {
     }
 
     // Group the Rust tests into batches, after checking that they match the application's tests.
-    fn plan(&mut self) -> Result<()> {
+    fn plan(&mut self, only: Option<&str>) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let mut missing = Vec::new();
         let mut folders = vec![self.root.join("tests")];
@@ -211,7 +213,7 @@ impl Suite {
         }
         missing.sort();
         ensure!(missing.is_empty(), "Not translated: {}. Run suite translate", missing.join(", "));
-        self.batches = source::generate(&self.tests, self.generated.path())?;
+        self.batches = source::generate(&self.tests, self.generated.path(), only)?;
         Ok(())
     }
 
@@ -262,6 +264,7 @@ impl Build<'_> {
         // Batches include ../runtime.rs and ../batch.rs: this binary's own runtime.
         fs::copy(suite.asset("unit/runtime.rs"), output.join("runtime.rs"))?;
         fs::copy(suite.asset("unit/batch.rs"), output.join("batch.rs"))?;
+        fs::copy(suite.asset("unit/testing.rs"), output.join("testing.rs"))?;
         Ok(())
     }
 
@@ -400,6 +403,7 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     let mut shared = toolchain()?;
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());
     shared.extend(digest(&output.join("batch.rs"))?.bytes());
+    shared.extend(digest(&output.join("testing.rs"))?.bytes());
     let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone() };
     // The largest batches first, so the last worker is busy for less time; a
     // pipelined run builds in the order the runner will claim them.
@@ -773,7 +777,7 @@ pub fn main(args: &[String]) -> Result<()> {
     match o.phase.as_str() {
         "contexts" => return contexts(&suite),
         "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers)),
-        _ => suite.plan()?,
+        _ => suite.plan(o.only.as_deref())?,
     }
     let suite = suite;
     let output = o.output.clone().context("Set --output to a directory for the binaries")?;

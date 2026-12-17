@@ -26,6 +26,7 @@ final class RustSource
     }
     private array $items;
     private array $natives = [];
+    private array $models = [];
 
     // The match arms by id, and the functions after them.
     private function read(string $php, int $mode): string
@@ -97,12 +98,18 @@ final class RustSource
         $mask = self::mask($code);
         $out = '';
         $at = 0;
-        while (preg_match('~\bapp\.(call|scalar)\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
+        while (preg_match('~\bapp\.(call|scalar)\(|\b(arg|json_arg|model)!\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
             $start = $m[0][1];
             $open = strpos($mask,'(',$start);
             $end = self::close($mask,$open);
             $inner = substr($code,$open+1,$end-$open-1);
-            $new = isset($m[1]) ? $this->call($m[1][0],$inner) : $this->arrayOf($inner);
+            $new = match (true) {
+                ($m[1][1] ?? -1)>=0 => $this->call($m[1][0],$inner),
+                ($m[2][1] ?? -1)<0 => $this->arrayOf($inner),
+                $m[2][0]==='arg' => $this->value($inner),
+                $m[2][0]==='json_arg' => $this->json($inner) ?? $this->value($inner),
+                default => $this->model(substr($inner,1,-1)),
+            };
             $out .= substr($code,$at,$start-$at).($new ?? substr($code,$start,$open+1-$start).$this->transform($inner).')');
             $at = $end+1;
         }
@@ -130,6 +137,93 @@ final class RustSource
         $values = array_map($this->value(...),$values);
         if ($list) return 'list!['.implode(', ',$values).']';
         return 'array!['.implode(', ',array_map(fn($k,$v)=>$this->value($k)." => $v",$keys,$values)).']';
+    }
+
+    // The body of json!(...), or null for an array that JSON cannot write.
+    private function json(string $code): ?string
+    {
+        $body = $this->jsonBody($code);
+        return $body===null ? null : "json!($body)";
+    }
+
+    private function jsonBody(string $code): ?string
+    {
+        if (!preg_match('~\AArray\((vec!\[.*\])\)\z~s',$code,$m) || ($pairs=self::vec($m[1]))===null) return null;
+        $keys = $values = [];
+        foreach ($pairs as $pair) {
+            $pair = self::split(substr($pair,1,-1));
+            if (count($pair)!==2) return null;
+            $keys[] = $pair[0];
+            $value = $pair[1]==='Null' ? 'null' : ($this->jsonBody($pair[1]) ?? $this->value($pair[1]));
+            // A macro takes one token tree: a literal, a name, a list or an object.
+            $values[] = preg_match('~\A(?:[a-z_]\w*|\d+|"(?:\\\\.|[^"\\\\])*"|r(#*)".*?"\1|[\[{].*[\]}])\z~s',$value) ? $value
+                : (preg_match('~\A&([a-z_]\w*)\z~',$value,$name) ? $name[1] : "($value)");
+        }
+        if ($keys===array_map(static fn($i)=>"Int($i)",array_keys($keys))) return '['.implode(', ',$values).']';
+        foreach ($keys as $i=>$key) {
+            if (!str_starts_with($key,'text(')) return null;
+            $keys[$i] = $this->value($key);
+            if ($keys[$i]===$key) return null;
+        }
+        return '{ '.implode(', ',array_map(static fn($k,$v)=>"$k: $v",$keys,$values)).' }';
+    }
+
+    // The short name of a model in this file.
+    private function model(string $path): string
+    {
+        static $runtime = null;
+        $runtime ??= self::rustItems();
+        if (isset($this->models[$path])) return $this->models[$path];
+        $parts = explode('::',$path);
+        for ($name='',$i=count($parts)-1;$i>=0;--$i) {
+            $name = $parts[$i].$name;
+            if (!isset($runtime[$name]) && !in_array($name,$this->models,true)) return $this->models[$path] = $name;
+        }
+        throw new RuntimeException("No name for the model $path");
+    }
+
+    private static function rustItems(): array
+    {
+        $code = '';
+        foreach (['runtime','testing','batch'] as $file) $code .= file_get_contents(__DIR__."/unit/$file.rs");
+        preg_match_all('~\b[A-Z]\w*\b~',self::mask($code),$names);
+        return array_fill_keys([...$names[0],'Option','Some','None','Ok','Err','Vec','String','Box','Default','Iterator','Drop','Clone','Copy'],true);
+    }
+
+    // Requests and models are awaited in the test itself. A closure cannot await, so it waits.
+    private static function awaits(string $code): string
+    {
+        $mask = self::mask($code);
+        preg_match_all('~^(?:pub )?fn (\w+)\([^\n]*\{$~m',$mask,$functions,PREG_OFFSET_CAPTURE);
+        $edits = $async = [];
+        foreach ($functions[0] as $i=>[$line,$start]) {
+            $open = $start+strlen($line)-1;
+            $end = self::close($mask,$open);
+            $body = substr($mask,$open,$end-$open);
+            $case = str_starts_with($line,'pub ');
+            if ($case || str_contains($body,'.await')) {
+                $async[$functions[1][$i][0]] = $case;
+                $edits[$start+($case ? 4 : 0)] = [0,'async '];
+            }
+            preg_match_all('~\|[^|\n]*\|\s*(?:->[^{;]+)?\{~',$body,$closures,PREG_OFFSET_CAPTURE);
+            $inside = [];
+            foreach ($closures[0] as [$text,$at]) $inside[] = [$at,self::close($body,$at+strlen($text)-1)];
+            preg_match_all('~\.await\b(\??)~',$body,$waits,PREG_OFFSET_CAPTURE);
+            foreach ($waits[0] as [$text,$at]) {
+                foreach ($inside as [$from,$to]) if ($at>$from && $at<$to) $edits[$open+$at] = [strlen($text),'.wait()?'];
+            }
+            preg_match_all('~\b(setup_\w+)(\(&mut app, &\w+\))\?~',$body,$setups,PREG_OFFSET_CAPTURE|PREG_SET_ORDER);
+            foreach ($setups as $setup) {
+                $closed = array_filter($inside,static fn($range)=>$setup[0][1]>$range[0] && $setup[0][1]<$range[1]);
+                $calls[$open+$setup[0][1]] = [strlen($setup[0][0]),$setup[1][0],$closed ? 'run('.$setup[1][0].$setup[2][0].')?' : $setup[1][0].$setup[2][0].'.await?'];
+            }
+        }
+        foreach ($calls ?? [] as $at=>[$length,$name,$text]) if (isset($async[$name])) $edits[$at] = [$length,$text];
+        krsort($edits);
+        foreach ($edits as $at=>[$length,$text]) $code = substr_replace($code,$text,$at,$length);
+        // A response that only its checks read needs no name.
+        return preg_replace_callback('~let (\w+) = (app\.(?:get|post|put|patch|delete)\([^;]*\.await);\n\s*\1(\.assert_[^\n]*;)\n(?=(.*?)(?:^\}$|\z))~ms',
+            static fn($m)=>preg_match('~\b'.$m[1].'\b~',self::mask($m[3].$m[4])) ? $m[0] : $m[2].$m[3]."\n",$code);
     }
 
     // A value where the macro converts: text("a") is "a", Int(3) is 3, x.clone() is &x.
@@ -306,10 +400,18 @@ final class RustSource
         $code = preg_replace('~Application::start_isolated\("case_\w+"\)~','Application::for_isolated_case()',$code);
         $code = preg_replace('~\bfinish_checks\("case_\w+", &checks, setup_checks\)~','checks.finish(setup_checks)',$code);
         $code = preg_replace('~\breport_checks\("case_\w+", &checks\)~','checks.report()',$code);
+        $code = preg_replace('~if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("case_\w+: (\d+) checks"\); \}~','Checks::new(std::cell::Cell::new($1)).report();',$code);
         $code = preg_replace('~\bsetup_f0_~','setup_',$code);
         $code = $this->transform($code);
-        if (preg_match('~\bcase_f\d+_~',self::mask($code)) || preg_match('~"case_f\d+_~',$code)) throw new RuntimeException("A case id remains in $path");
+        if (preg_match('~^.*(?<![\w-])case_f\d+_\d.*$~m',$code,$m)) throw new RuntimeException("A case id remains: ".substr(trim($m[0]),0,200));
+        $code = self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code));
         $head = "// $path\n";
+        if ($this->models) {
+            ksort($this->models,SORT_STRING|SORT_FLAG_CASE);
+            $head .= "models! {\n";
+            foreach ($this->models as $model=>$name) $head .= "    $model".(str_ends_with("::$model","::$name") ? '' : " as $name").";\n";
+            $head .= "}\n";
+        }
         if ($this->uses) {
             ksort($this->uses,SORT_STRING|SORT_FLAG_CASE);
             $head .= "php_use! {\n".implode('',array_map(static fn($name)=>'    '.str_replace('\\','::',$name).";\n",array_keys($this->uses)))."}\n";
@@ -345,6 +447,9 @@ if (realpath($argv[0])===__FILE__) {
     }
     sort($files,SORT_STRING);
     $compiler = new UnitCompiler($helpers);
+    $compiler->testingApi = true;
+    // Laravel Rust finds the guard by the user. Only another guard than the default is written.
+    if (is_file("$root/config/auth.php") && preg_match("~'guard'\s*=>\s*(?:env\([^,]+,\s*)?'(\w+)'~",file_get_contents("$root/config/auth.php"),$guard)) $compiler->defaultGuard = $guard[1];
     $jobs = max(1,min((int)$config['jobs'],count($files)));
     // Largest first, so that the last process is busy for less time.
     $order = $files;
