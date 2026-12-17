@@ -329,7 +329,7 @@ impl Value {
         }
         let word = tokens.next().ok_or("incomplete response")?;
         if word.is_empty() || !word.is_ascii() {
-            return Err("invalid encoding".into());
+            return Err(format!("invalid encoding near {:?}", word.chars().take(40).collect::<String>()).into());
         }
         let (tag, data) = word.split_at(1);
         Ok(match tag {
@@ -365,7 +365,7 @@ impl Value {
                 }
                 Array(entries)
             }
-            _ => return Err("bad response type".into()),
+            _ => return Err(format!("bad response type {:?}", word.chars().take(40).collect::<String>()).into()),
         })
     }
 
@@ -447,7 +447,8 @@ impl Value {
 }
 
 struct ServiceException {
-    binding: usize,
+    // None for the teardown request, which has no generated binding.
+    binding: Option<usize>,
     classes: Value,
     message: Value,
     exception: Value,
@@ -463,7 +464,10 @@ impl std::fmt::Debug for ServiceException {
 
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "ServiceException at PHP binding {}", self.binding)?;
+        match self.binding {
+            Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
+            None => write!(out, "ServiceException at PHP teardown")?,
+        }
         let Array(classes) = &self.classes else {
             return Ok(());
         };
@@ -944,6 +948,11 @@ impl Application {
             v.encode(&mut input);
         }
         input.push('\n');
+        self.request(Some(id), &input)
+    }
+
+    // Serve callbacks until PHP answers the request.
+    fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
         self.input
             .as_mut()
             .ok_or("missing input pipe")?
@@ -985,7 +994,7 @@ impl Application {
                 return Err("invalid exception".into());
             }
             return Err(Box::new(ServiceException {
-                binding: id,
+                binding,
                 classes,
                 message,
                 exception,
@@ -1000,6 +1009,9 @@ impl Application {
     }
 
     pub(crate) fn finish(mut self) -> Result<()> {
+        // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
+        // be Rust closures, so run them while this side still serves callbacks.
+        self.request(None, "teardown\n")?;
         if let Some(mut child) = self.child.take() {
             self.input.take();
             if !child.wait()?.success() {

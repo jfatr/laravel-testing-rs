@@ -396,6 +396,7 @@ function base_path(string $path): string { return database_path(substr($path,9))
 function app(): object { return new class {
     public function environment(string $name): bool { return $name==='testing'; }
 }; }
+function config(string $key): mixed { return $key==='app.env' ? 'testing' : null; }
 PHP
 echo '<?php return 42;' > "$dest/operations/example.php"
 printf 'sample' > "$dest/input.txt"

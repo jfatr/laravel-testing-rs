@@ -870,10 +870,15 @@ function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilde
     return $target;
 }
 
-function asClosure(\Closure|array|\Illuminate\Database\Seeder $value): \Closure
+function asClosure(array|object $value): \Closure
 {
     if ($value instanceof \Closure) return $value;
-    if ($value instanceof \Illuminate\Database\Seeder) return \Closure::fromCallable($value);
+    // PHP invokes any object with __invoke, such as Laravel's SerializableClosure
+    // in batch callbacks or a Seeder.
+    if (is_object($value)) {
+        if (!is_callable($value)) throw new \Error('Expected an invokable object');
+        return \Closure::fromCallable($value);
+    }
     // Laravel config files commonly use [ApplicationClass::class, 'method'].
     if (!array_is_list($value) || count($value)!==2 || !is_string($value[0]) ||
         !str_starts_with($value[0],'App\\') || !is_string($value[1]) || !is_callable($value)) {
@@ -1335,7 +1340,9 @@ final class TemporaryFiles
 
 function loadOperation(string $file,bool $base): mixed
 {
-    if (!\app()->environment('testing')) throw new \LogicException('Operation fixtures require a testing application');
+    // Tests may switch app()['env'] to exercise production branches. The
+    // configuration still names the environment the application booted in.
+    if (\config('app.env')!=='testing') throw new \LogicException('Operation fixtures require a testing application');
     if (!preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$file)) throw new \LogicException('Invalid operation name');
     $path=$base ? base_path('database/'.$file) : database_path($file);
     if (!is_file($path) || is_link($path) || realpath(dirname($path))!==realpath(database_path('operations')))
@@ -1345,7 +1352,7 @@ function loadOperation(string $file,bool $base): mixed
 
 function loadMigration(string $file,bool $base=false): mixed
 {
-    if (!\app()->environment('testing')) throw new \LogicException('Migration fixtures require a testing application');
+    if (\config('app.env')!=='testing') throw new \LogicException('Migration fixtures require a testing application');
     $path = $base ? base_path('database/'.$file) : database_path($file);
     if (!preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$file) || is_link($path) ||
         realpath(dirname($path))!==realpath(database_path('migrations')).substr(dirname($file),10)) throw new \LogicException('Invalid migration path');
@@ -1451,7 +1458,24 @@ function responseOk(mixed $response): bool
     if ($response instanceof \Laravel\Mcp\Server\Testing\TestResponse) {
         return $response->assertOk() === $response;
     }
+    if ($response instanceof \Illuminate\Testing\PendingCommand) return successful($response)===true;
     return responseStatus($response) === 200;
+}
+
+// HTTP responses and pending Artisan commands both have assertSuccessful (and
+// assertOk). On failure, return the HTTP status or Laravel's command message.
+function successful(mixed $subject): bool|int|string
+{
+    if (!$subject instanceof \Illuminate\Testing\PendingCommand) {
+        $status = responseStatus($subject);
+        return $status>=200 && $status<300 ? true : $status;
+    }
+    try {
+        $subject->assertSuccessful()->run();
+    } catch (\PHPUnit\Framework\AssertionFailedError $failure) {
+        return $failure->getMessage();
+    }
+    return true;
 }
 
 function mcpList(\Laravel\Mcp\Server\Testing\TestListResponse $response): object
@@ -1774,6 +1798,28 @@ function callback(int $id): \Closure
     };
 }
 
+// Run the callbacks Laravel's tearDown runs first, while Rust still serves
+// the closures a test registered. tearDown later finds none left.
+function teardown(): void
+{
+    $context = Registry::$context;
+    if ($context instanceof \Illuminate\Foundation\Testing\TestCase) {
+        $failure = (function (): ?\Throwable {
+            if (!$this->app) return null;
+            $this->callBeforeApplicationDestroyedCallbacks();
+            $this->beforeApplicationDestroyedCallbacks = [];
+            $failure = $this->callbackException;
+            $this->callbackException = null;
+            return $failure;
+        })->call($context);
+        if ($failure) {
+            reply("! ".encode([$failure::class,...array_values(class_parents($failure)),...array_values(class_implements($failure))]).encode($failure->getMessage()).encode($failure));
+            return;
+        }
+    }
+    reply(encode(null));
+}
+
 function dispatch(string $line): void
 {
     $words = explode(' ',trim($line));
@@ -1872,8 +1918,9 @@ final class FixtureEnvironment
     {
         TemporaryFiles::check($path);
         $source = readLocalFile($path);
-        // Only a fixture printing a literal, optionally failing. No substitution or external commands.
-        if (!preg_match("~\\A#!/bin/sh\\n(?:echo|printf) '[^'\\r\\n]*'(?: >&2)?(?:; exit [01])?\\n\\z~D",$source)) {
+        // Only a fixture printing a literal or just exiting, optionally failing.
+        // No substitution or external commands.
+        if (!preg_match("~\\A#!/bin/sh\\n(?:(?:echo|printf) '[^'\\r\\n]*'(?: >&2)?(?:; exit [01])?|exit [01])\\n\\z~D",$source)) {
             throw new \LogicException('Expected a local output fixture');
         }
         self::$executables[$path] = $source;
@@ -2009,6 +2056,10 @@ function runSession(array $streams, mixed $context, bool $octane): void
     try {
         while (($line = fgets(Registry::$input)) !== false) {
             if ($octane && $line === "finish\n") break;
+            if ($line === "teardown\n") {
+                teardown();
+                continue;
+            }
             dispatch($line);
         }
         if ($octane && $line === false) throw new \Error('Incomplete Octane task');

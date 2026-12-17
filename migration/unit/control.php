@@ -637,7 +637,8 @@ trait UnitControl
             else {
                 $slot .= '[$args['.count($values).']]';
                 $key = $this->value($dim);
-                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar) {
+                // Without a later append, PHP's next index is never observed.
+                if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar && !$target->getAttribute('noAppend')) {
                     $key = $this->invoke('stringOffset($args[0])',[$key]);
                 }
                 $values[] = $key;
@@ -1644,7 +1645,8 @@ PHP;
             }
             if ($stmt instanceof T\Unset_ && count($stmt->vars)===1 &&
                 ($target=$stmt->vars[0]) instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
-                $target->dim instanceof PhpParser\Node\Scalar\String_ && ctype_digit($target->dim->value) &&
+                (($target->dim instanceof PhpParser\Node\Scalar\String_ && ctype_digit($target->dim->value)) ||
+                 ($target->dim && !$target->dim instanceof PhpParser\Node\Scalar)) &&
                 !(new PhpParser\NodeFinder)->findFirst(array_slice($body,$i+1),static fn($n)=>
                     ($n instanceof E\ArrayDimFetch && !$n->dim) || $n instanceof E\AssignRef ||
                     called($n,['array_push']))) $target->setAttribute('noAppend',true);

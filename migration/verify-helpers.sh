@@ -225,6 +225,8 @@ cat > "$dest/context.php" <<'PHP'
 function app() { return new class {
     public function environment(string $name): bool { return $name===getenv('SAMPLE_ENV'); }
 }; }
+// The environment the application booted in. A test may still change app()['env'].
+function config(string $key): mixed { return $key==='app.env' ? getenv('SAMPLE_ENV') : null; }
 function database_path(string $file): string { return __DIR__.'/'.$file; }
 return new stdClass;
 PHP

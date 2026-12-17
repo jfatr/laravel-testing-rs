@@ -565,6 +565,14 @@ final class PestCompiler
                 'assertServerError'=>'500..=599',
                 default=>null,
             };
+            if ($method==='assertSuccessful') {
+                // Also a PendingCommand method: decide on the receiver at runtime.
+                argsOf($check,0);
+                $actual = $this->invoke('successful($args[0])',[$response.'.clone()']);
+                $this->lines[] = 'assert!(matches!('.$actual.', Bool(true)), "assertSuccessful at PHP line '.$check->getStartLine().': {:?}", '.$actual.');';
+                $this->recordCheck();
+                continue;
+            }
             if ($range !== null) {
                 argsOf($check,0);
                 $actual = $this->invoke('responseStatus($args[0])',[$response.'.clone()']);
