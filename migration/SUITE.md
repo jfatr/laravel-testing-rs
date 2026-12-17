@@ -52,6 +52,7 @@ starts the longest ones first. Use it: without it, one long case can extend the 
 | `isolated` | `process` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
 | `reuse_postgres` | `false` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
+| `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
 | `unprepared` | `false` | Send queries without server-side prepared statements. |
 | `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
 

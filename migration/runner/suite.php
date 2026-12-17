@@ -26,7 +26,7 @@ final class Suite
         $path = getenv('UNIT_SUITE');
         if (!$path || !is_file($path)) throw new \RuntimeException('Run through cargo laravel-test suite');
         $config = json_decode(file_get_contents($path),true,flags:JSON_THROW_ON_ERROR);
-        foreach (['root','database','databases','workers','pools','memory','ini','reuse_postgres','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
+        foreach (['root','database','databases','workers','pools','memory','ini','reuse_postgres','parallel_prepare','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
         if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
@@ -69,7 +69,8 @@ final class Suite
     // The project's hook file returns an array of optional closures:
     //   boot(Application, array $files): once in the controller, before the worker databases are prepared;
     //     Suite::loadContexts() gives it the context classes
-    //   prepare(int $token): prepare one worker database (default: Laravel's ParallelTesting callbacks)
+    //   prepare(int $token): prepare one worker database (default: Laravel's ParallelTesting callbacks);
+    //     with parallel_prepare, in a child process per token at the same time
     //   pool(Application, array $files): once in each pool, after boot; preload what every case reads
     //   application(Application): each time a test case creates its application
     //   open(object $test, string $path): after the test case's setUp and Pest's beforeEach hooks

@@ -52,6 +52,9 @@ struct Config {
     memory: String,
     #[serde(default)]
     reuse_postgres: bool,
+    /// The prepare hook may copy the worker databases at the same time.
+    #[serde(default)]
+    parallel_prepare: bool,
     /// Send queries without server-side prepared statements.
     #[serde(default)]
     unprepared: bool,
@@ -237,9 +240,12 @@ impl Suite {
     fn stale(&self, only: &[String]) -> Result<Vec<String>> {
         let known = if self.tests.join("manifest.json").is_file() { source::read_manifest(&self.tests)? } else { BTreeMap::new() };
         let mut stale = Vec::new();
+        let translator = crate::migration::translator();
         for path in self.test_files()? {
-            let row = known.get(&path).and_then(|row| row["sha256"].as_str());
-            if source::selected(only, &path) && row != Some(digest(&self.root.join(&path))?.as_str()) {
+            let row = known.get(&path);
+            let current = row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
+            let source = row.and_then(|row| row["sha256"].as_str());
+            if source::selected(only, &path) && (!current || source != Some(digest(&self.root.join(&path))?.as_str())) {
                 stale.push(path);
             }
         }
@@ -703,6 +709,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "memory": config.memory,
         "ini": config.ini,
         "reuse_postgres": config.reuse_postgres,
+        "parallel_prepare": config.parallel_prepare,
         "unprepared": config.unprepared,
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
@@ -877,7 +884,11 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         .arg(&options)
         .status()?;
     ensure!(status.success(), "The translation failed; the previous files are unchanged");
-    let manifest = source::read_manifest(stage.path())?;
+    let mut manifest = source::read_manifest(stage.path())?;
+    let translator = crate::migration::translator();
+    for row in manifest.values_mut() {
+        row.as_object_mut().context("manifest row")?.insert("translator".into(), json!(translator));
+    }
     let mut files = Vec::new();
     for path in manifest.keys() {
         let file = source::rust_path(stage.path(), path)?;
@@ -916,9 +927,7 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         fs::create_dir_all(to.parent().context("test directory")?)?;
         fs::rename(from, to)?;
     }
-    if kept.is_empty() {
-        fs::rename(stage.path().join("manifest.json"), suite.tests.join("manifest.json"))?;
-    } else {
+    {
         kept.extend(manifest);
         // One line per test file, as source.php writes them.
         let rows = kept.iter().map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?))).collect::<Result<Vec<_>>>()?;

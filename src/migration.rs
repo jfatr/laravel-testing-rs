@@ -85,6 +85,18 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/testing.rs",
 ];
 
+/// The translator's own PHP: a test translated by another one is translated again.
+pub fn translator() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".php")) {
+        hash.update(name.as_bytes());
+        hash.update((body.len() as u64).to_le_bytes());
+        hash.update(body);
+    }
+    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub fn extract(root: &Path) -> Result<()> {
     for (name, body) in FILES {
         let path = root.join(name);

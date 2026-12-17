@@ -47,6 +47,7 @@ $note('template ready');
 $_SERVER['LARAVEL_PARALLEL_TESTING'] = 1;
 // The worker checks Laravel's parallel token before it fakes a disk.
 putenv('UNIT_OCTANE_DISKS=token');
+$parallel = Suite::hook('prepare')!==null && Suite::config()['parallel_prepare'];
 $prepare = Suite::hook('prepare') ?? static function (int $token): void {
     ParallelTesting::resolveTokenUsing(static fn()=>$token);
     ParallelTesting::callSetUpProcessCallbacks();
@@ -57,7 +58,7 @@ try {
     for ($i=0;$i<$pools;++$i) {
         // Each pool needs only its own range of databases. Prepare the next
         // range while the previous pool already runs.
-        foreach (range($i*$width+1,($i+1)*$width) as $token) $prepare($token);
+        prepareTokens($app,$prepare,range($i*$width+1,($i+1)*$width),$parallel);
         $note("databases of pool $i");
         gc_collect_cycles();
         gc_mem_caches();
@@ -84,3 +85,38 @@ try {
     }
 }
 exit($status);
+
+// With parallel_prepare, the project's own prepare hook copies each worker's databases at the same
+// time, one child process per token. Otherwise they stay in order: an application may lock its
+// database while it prepares.
+// The parent closes its connections first, so no child shares a socket that it would close on exit.
+function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepare, array $tokens, bool $parallel): void
+{
+    foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    if (!$parallel || count($tokens)===1 || !function_exists('pcntl_fork')) {
+        foreach ($tokens as $token) $prepare($token);
+        return;
+    }
+    $children = [];
+    foreach ($tokens as $token) {
+        $pid = pcntl_fork();
+        if ($pid===-1) throw new \RuntimeException('Cannot fork to prepare a database');
+        if ($pid===0) {
+            try {
+                $prepare($token);
+                $code = 0;
+            } catch (\Throwable $error) {
+                fwrite(STDERR,"Preparing worker $token: $error\n");
+                $code = 1;
+            }
+            exit($code);
+        }
+        $children[] = $pid;
+    }
+    $failed = false;
+    foreach ($children as $pid) {
+        pcntl_waitpid($pid,$status);
+        $failed = $failed || !pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0;
+    }
+    if ($failed) throw new \RuntimeException('Cannot prepare the worker databases');
+}
