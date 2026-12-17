@@ -1,0 +1,9 @@
+[testing]
+backend = "php"
+workers = 4
+parallel = true
+suite = "parity"
+
+[php]
+path = "php"
+router = "router.php"

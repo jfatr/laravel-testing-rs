@@ -1,0 +1,33 @@
+--- a/app/JsonApi/V2/Tasks/TaskActionFilter.php
++++ b/app/JsonApi/V2/Tasks/TaskActionFilter.php
+@@ -10,7 +10,7 @@
+ use App\Models\User;
+ use App\Services\Permission\ActiveBranch\ActiveBranchContextResolver;
+ use App\Services\Permission\Task\TaskParticipationResolver;
+-use Illuminate\Database\Eloquent\Builder;
++use Illuminate\Contracts\Database\Eloquent\Builder;
+ use LaravelJsonApi\Eloquent\Contracts\Filter;
+ use LaravelJsonApi\Eloquent\Filters\Concerns\DeserializesValue;
+ use LaravelJsonApi\Eloquent\Filters\Concerns\IsSingular;
+@@ -45,8 +45,8 @@
+     }
+ 
+     /**
+-     * @param  Builder<Task>  $query
+-     * @return Builder<Task>
++     * @param  Builder  $query
++     * @return Builder
+      */
+     public function apply($query, $value)
+     {
+@@ -80,8 +80,8 @@
+     /**
+      * The tasks of this entity's campaigns that the user may review, by the same rule as TaskParticipationResolver::taskIsReviewableBy().
+      *
+-     * @param  Builder<Task>  $query
+-     * @return Builder<Task>
++     * @param  Builder  $query
++     * @return Builder
+      */
+     private function onlyTasksTheUserReviews(Builder $query, User $authUser, Company|Advisor $entity): Builder
+     {

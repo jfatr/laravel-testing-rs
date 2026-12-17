@@ -1,0 +1,11 @@
+--- a/tests/Browser/Support/Hr/EmployeesPage.php
++++ b/tests/Browser/Support/Hr/EmployeesPage.php
+@@ -459,7 +459,7 @@
+ 
+         while (microtime(true) < $deadline) {
+             if ($this->isVisibleNow('tbody tr >> nth=0')
+-                || $this->isVisibleNow(self::text('Panel de empleados'))
++                || $this->isVisibleNow(self::text('Aún no hay empleados'))
+                 || $this->isVisibleNow(self::text('No hay resultados'))
+             ) {
+                 return $this;

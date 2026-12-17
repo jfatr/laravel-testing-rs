@@ -1,0 +1,13 @@
+[package]
+name="laravel-testing-macros"
+version="0.1.0"
+edition="2024"
+license = "MIT"
+description = "Test attribute for laravel-testing-rs"
+repository = "https://github.com/jfatr/laravel-testing-rs"
+include = ["src/**", "LICENSE"]
+[lib]
+proc-macro=true
+[dependencies]
+syn={version="2",features=["full"]}
+quote="1"

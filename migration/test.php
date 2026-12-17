@@ -1,0 +1,374 @@
+<?php
+declare(strict_types=1);
+function check(bool $value,string $message) { if (!$value) throw new RuntimeException($message); }
+$dir=sys_get_temp_dir().'/pest-ast-'.bin2hex(random_bytes(6));
+mkdir($dir,0700);
+try {
+    $examples=[
+        ['literal', 'it("ok",function(){visit("/")->assertSee("A")->assertDontSee("B");});',0,1],
+        ['dynamic', 'it("dynamic",function(){visit("/")->assertSee($s);});',2,0],
+        ['partial', 'it("partial",function(){visit("/")->assertSee("A")->unsupportedAction();});',2,0],
+        ['side effect', 'file_put_contents("'.$dir.'/executed","x");it("bad",function(){visit("/")->assertSee("A");});',2,0],
+        ['hooks', 'beforeEach(function(){seed();});it("bad",function(){visit("/")->assertSee("A");});',2,0],
+        ['dataset', 'it("bad",function(){visit("/")->assertSee("A");})->with("data");',2,0],
+        ['invalid', 'it("broken"',2,0],
+        ['mixed', 'test("good",function(){visit("/")->assertSee("ok");});test("bad",function(){factory();});',2,1],
+        ['foreign', 'it("bad",function(){visit("https://example.org")->assertSee("A");});',2,0],
+        ['empty','it("no assert",function(){visit("/")->press("A");});',2,0],
+    ];
+    foreach($examples as $i=>[$label,$php,$status,$count]){
+        $file="$dir/case$i.php"; $out="$dir/case$i.rs";
+        file_put_contents($file,"<?php ".$php);
+        $proc=proc_open([PHP_BINARY,__DIR__.'/migrate.php',$file,$out],[1=>['file','/dev/null','w']],$pipes);
+        check(proc_close($proc)===$status,$label);
+        check(!file_exists("$dir/executed"),'source executed');
+        $json=json_decode(file_get_contents("$out.json"),true,flags:JSON_THROW_ON_ERROR);
+        check(count($json['cases'])-$json['review']===$count,$label);
+        check(is_file($out)===($count>0),$label);
+        echo "ok $label\n";
+    }
+    require_once __DIR__.'/junit.php';
+    mkdir("$dir/tests");
+    mkdir("$dir/src");
+    $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';
+    file_put_contents("$dir/src/ATest.php", '<?php it(');
+    file_put_contents("$dir/src/BTest.php", $sample);
+    file_put_contents("$dir/src/CTest.php", $sample."\n");
+    $proc = proc_open([PHP_BINARY,__DIR__.'/batch.php','src','grouped','--combined','.'], [], $pipes, $dir);
+    check(proc_close($proc) === 2, 'invalid source must require review');
+    $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
+    check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
+    $subset = static function (array $files) use ($dir): int {
+        $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
+        return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));
+    };
+    check($subset(['src/../src/BTest.php'])!==0 && !file_exists("$dir/tests/selected.rs"),'reject paths absent from the source inventory');
+    check($subset(['src/BTest.php'])===0,'compile only the requested file');
+    $selected=json_decode(file_get_contents("$dir/tests/selected.rs.json"),true,flags:JSON_THROW_ON_ERROR);
+    check($selected['filtered'] && array_keys($selected['sources'])===['src/BTest.php'] &&
+        $selected['cases']===array_values(array_filter($manifest['cases'],fn ($r)=>$r['file']==='src/BTest.php')),
+        'filtered suites keep the same names, source hashes and line numbers');
+    $reuse = static function () use ($dir): int {
+        $cmd = [PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','grouped','--combined','.','--reuse'];
+        return proc_close(proc_open($cmd, [2=>['file',"$dir/errors",'w']], $pipes, $dir));
+    };
+    $suite = "$dir/tests/grouped.rs";
+    touch($suite, 1234567890);
+    check($reuse() === 2, 'reused suite must preserve review status');
+    clearstatcache();
+    check(filemtime($suite) === 1234567890, 'unchanged suite was rewritten');
+    $xml = "$dir/report.xml";
+    file_put_contents($xml, '<testsuite><testcase name="it same" file="src/CTest.php"/><testcase name="it same" file="src/BTest.php"/></testsuite>');
+    $results = pestResults($manifest, $xml, $dir);
+    check(count($results) === 2 && !in_array(false,$results,true), 'duplicate labels across files');
+    file_put_contents("$dir/src/CTest.php", $sample);
+    try {
+        pestResults($manifest, $xml, $dir);
+        throw new RuntimeException('accepted changed file');
+    } catch (RuntimeException $error) {
+        check(str_contains($error->getMessage(),'Unexpected source'), 'source hash mismatch');
+    }
+    check($reuse() !== 2 && str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'accepted stale manifest');
+    file_put_contents("$dir/src/CTest.php", $sample."\n");
+    file_put_contents($suite, '// local edit');
+    check($reuse() !== 2 && file_get_contents($suite) === '// local edit' &&
+        str_contains(file_get_contents("$dir/errors"), 'Suite differs'), 'overwrote a local edit');
+    echo "ok grouped migration\n";
+    require_once __DIR__.'/audit.php';
+    $scenario = <<<'SOURCE'
+<?php
+test('browser flow',function(): void {
+    $screen = visit('/start');
+    $screen->navigate('/shop?tab=1')->assertVisible('input[type="search"]');
+    $screen->assertEnabled('input[type="search"]')->fill('input[type="search"]','strawberry');
+    $screen->click('internal:role=button[name="Search"i]')->assertMissing('#pending');
+    expect($screen->text('#result'))->toContain('berry')
+        ->and($screen->url())->toEndWith('tab=1')
+        ->and($screen->text('#result'))->not->toStartWith('out');
+});
+SOURCE;
+    [$plan,$rust] = translatePest($scenario);
+    check($plan['review']===0 && $plan['cases'][0]['assertions']===6,'browser assertion count');
+    check(str_contains($rust,'page.visit("/shop?tab=1").await;') &&
+        str_contains($rust,'page.click("internal:role=button[name=\"Search\"i]")') &&
+        str_contains($rust,'browser.assert_visibility(&page, "#pending", false)') && str_contains($rust,'.text_content().await'),'browser actions');
+    // Ignore source locations and how adjacent actions batch their counters.
+    $basePage = <<<'SOURCE'
+<?php
+namespace Tests\Pages;
+use Pest\Browser\Api\PendingAwaitablePage;
+abstract class Form {
+    public function __construct(protected readonly PendingAwaitablePage $page) {}
+    protected static function role(string $label): string {
+        return 'internal:role=button[name="'.$label.'"i]';
+    }
+    protected static function selector(string $label): string {
+        return self::role($label);
+    }
+    protected function enter(string $field, string $input): static {
+        $this->page->assertVisible($field);
+        $this->page->assertEnabled($field)->fill($field,$input);
+        return $this;
+    }
+}
+SOURCE;
+    $shopPage = <<<'SOURCE'
+<?php
+namespace Tests\Pages;
+final class Shop extends Form {
+    private const FIELD = 'input[type="search"]';
+    public function open(string $tab='1'): static {
+        $this->page->navigate('/shop?tab='.$tab);
+        return $this;
+    }
+    public function search(string $input): static {
+        return $this->enter(self::FIELD,$input);
+    }
+    public function submit(): void {
+        $this->page->click(self::selector('Search'))->assertMissing('#pending');
+    }
+    private static function cycle(): string { return self::cycle(); }
+    private static function unsafeSelector(): string { seed(); return '#pending'; }
+    public function recursiveSelector(): void { $this->page->click(self::cycle()); }
+    public function impureSelector(): void { $this->page->click(self::unsafeSelector()); }
+    public function unsupported(): static {
+        $this->page->assertSee('before');
+        throw new LogicException('not translatable');
+    }
+    public function again(): static { return $this->again(); }
+}
+SOURCE;
+    $pageTest = <<<'SOURCE'
+<?php
+use Tests\Pages\Shop as Catalog;
+test('browser flow',function(): void {
+    $screen = visit('/start');
+    $shop = (new Catalog($screen))->open();
+    $shop->search('strawberry')->submit();
+    expect($screen->text('#result'))->toContain('berry')
+        ->and($screen->url())->toEndWith('tab=1')
+        ->and($screen->text('#result'))->not->toStartWith('out');
+});
+SOURCE;
+    file_put_contents("$dir/Form.php",$basePage);
+    file_put_contents("$dir/Shop.php",$shopPage);
+    putenv("LARAVEL_TEST_PAGES=$dir/Form.php".PATH_SEPARATOR."$dir/Shop.php");
+    [$compiled,$pageRust] = translatePest($pageTest);
+    // Compare the expanded operations independently of the async scopes
+    // introduced for Page Object chains in debug builds.
+    $pageRust=str_replace(["    Box::pin(async {\n","    Result::Ok(()) }).await?;\n"],'',$pageRust);
+    check($compiled['review']===0 && count($compiled['page_sources'])===2 &&
+        preg_replace('/at PHP line [0-9]+|pest_cases_[a-f0-9]+|    _checks\.set\(.*\n/','',$pageRust)===
+        preg_replace('/at PHP line [0-9]+|pest_cases_[a-f0-9]+|    _checks\.set\(.*\n/','',$rust),'page method expansion: '.json_encode($compiled));
+    foreach (['recursiveSelector()','impureSelector()','unsupported()','again()','submit()->open()','search($dynamic)','enter("a","b")'] as $invalid) {
+        [$bad,$code] = translatePest(str_replace("search('strawberry')->submit()",$invalid,$pageTest));
+        check($bad['review']===1 && $code==='','invalid page method: '.$invalid);
+    }
+    [$bad,$code] = translatePest(str_replace('new Catalog($screen)','new Catalog($unknown)',$pageTest));
+    check($bad['review']===1 && $code==='','unknown page handle');
+    file_put_contents("$dir/Shop.php",$shopPage."\n");
+    try {
+        pestResults($compiled,$xml,$dir);
+        throw new RuntimeException('accepted changed page class');
+    } catch (RuntimeException $error) {
+        check($error->getMessage()==='Page object source changed','stale page source detection');
+    }
+    file_put_contents("$dir/Form.php",str_replace(' $page) {}',' $page) { seed(); }',$basePage));
+    [$bad,$code] = translatePest($pageTest);
+    check($bad['review']===1 && $code==='','constructor side effects');
+    putenv('LARAVEL_TEST_PAGES');
+    echo "ok page objects, nested calls, inheritance and source checks\n";
+    // Compile the actual emitted body against a test double. This
+    // tests argument escaping, selectors and negation without a server.
+    if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
+        $driver = <<<'RUST'
+use std::future::Future;
+struct TestApp;
+struct Page;
+#[derive(Clone)]
+struct Driver;
+impl TestApp {
+    async fn visit(&self, url:&str) -> Page { assert_eq!(url,"/start"); Page }
+    async fn pest_desktop(&self, _: &Page) -> Result<(), &'static str> { Ok(()) }
+}
+impl Page {
+    async fn visit(&self, url:&str) { assert_eq!(url,"/shop?tab=1"); }
+    fn playwright(&self) -> &Driver { &Driver }
+    async fn fill(&self, field:&str, text:&str) {
+        assert_eq!((field,text),("input[type=\"search\"]","strawberry"));
+    }
+    async fn click(&self, target:&str) { assert_eq!(target,"internal:role=button[name=\"Search\"i]"); }
+    fn url(&self) -> String { "/shop?tab=1".into() }
+}
+mod tokio {
+    pub mod time { pub async fn sleep(_:std::time::Duration) { panic!("unexpected wait"); } }
+}
+trait Probe {
+    async fn text_content(self) -> Result<Option<String>, &'static str>;
+    fn first(self) -> Self;
+    async fn is_enabled(self) -> Result<bool,()>;
+    async fn is_visible(self) -> Result<bool,()>;
+}
+impl Probe for bool {
+    async fn text_content(self) -> Result<Option<String>, &'static str> { Ok(Some("blueberry".into())) }
+    async fn is_enabled(self) -> Result<bool,()> { Ok(self) }
+    fn first(self) -> Self { self }
+    async fn is_visible(self) -> Result<bool,()> { Ok(self) }
+}
+impl Driver {
+    async fn goto(&self, _: &str, _: Option<()>) -> Result<(),()> { panic!("unexpected navigation") }
+    fn locator(&self, selector:&str) -> bool {
+        match selector { "input[type=\"search\"]"=>true, "#pending"=>false, "#result"=>true, _=>panic!("wrong selector") }
+    }
+}
+mod laravel_browser {
+    pub(crate) use super::Page;
+    pub async fn run<F: std::future::Future + Send + 'static>(future:F) -> F::Output { future.await }
+    pub mod playwright_rs {
+        pub mod protocol { pub type GotoOptions = (); }
+        pub struct Check(bool);
+        pub fn expect(visible:bool) -> Check { Check(visible) }
+        impl Check {
+            pub fn with_timeout(self, _:std::time::Duration) -> Self { self }
+            pub fn not(self) -> Self { Check(!self.0) }
+            pub async fn to_be_enabled(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
+            pub async fn to_be_disabled(self) -> Result<(),()> { (!self.0).then_some(()).ok_or(()) }
+            pub async fn to_be_visible(self) -> Result<(),&'static str> { self.0.then_some(()).ok_or("hidden") }
+        }
+    }
+}
+fn main() {
+    let _ = TestApp::first_visible;
+    let _ = TestApp::first_enabled;
+    let _ = TestApp::poll_visibility;
+    let _ = TestApp::wait_until_gone;
+    let _ = TestApp::goto_frontend;
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::pin::pin!(pest_1_browser_flow(TestApp)).poll(&mut context).is_ready());
+}
+RUST;
+        $driver .= "\n".file_get_contents(__DIR__.'/../src/browser.rs');
+        file_put_contents("$dir/driver.rs",$driver."\n".str_replace('#[laravel_test]','',$rust));
+        $compile = proc_open(['rustc','--edition','2021','-D','warnings',"$dir/driver.rs",'-o',"$dir/driver"],[],$pipes);
+        check(proc_close($compile)===0,'compile browser output');
+        check(proc_close(proc_open(["$dir/driver"],[],$pipes))===0,'run browser output');
+    }
+    $blocked = <<<'SOURCE'
+<?php
+test('needs application context',function(){
+    $this->prepareData();
+    $screen = visit($this->entryPoint());
+    $form = new SearchForm($screen);
+    $screen->fill('#input','private-form-value')->assertVisible('#result');
+    $this->finish($screen);
+});
+SOURCE;
+    $review = auditPest($blocked);
+    $site=$review['review_sites'][0];
+    check($site['declaration_line']===$review['declarations'][0]['line'] &&
+        $site['diagnostic_line']>$site['declaration_line'] && isset($review['reasons'][$site['reason']]) &&
+        !str_contains(json_encode($site),'private-form-value'),'review item retains location without arguments');
+    $details = $review['browser'][0];
+    check($review['generated']===0 && !$details['visits'][0]['literal'] &&
+        $details['context_methods']===['prepareData','entryPoint','finish'] &&
+        $details['constructed_types']===['SearchForm'] &&
+        in_array('assertVisible',$details['page_methods'],true) &&
+        !str_contains(json_encode($details),'private-form-value'),'browser dependency report');
+    foreach (['//other.test','https://other.test','/bad\\path'] as $url) {
+        [$bad,$code] = translatePest(str_replace('/shop?tab=1',$url,$scenario));
+        check($bad['review']===1 && $code==='','invalid browser navigation');
+    }
+    foreach (['assertEnabled("ambiguous")','wait(-1)','wait($delay)','assertVisible("ambiguous")','assertMissing("@name")','navigate($url)','unknown()'] as $action) {
+        [$bad,$code] = translatePest(str_replace("assertMissing('#pending')",$action,$scenario));
+        check($bad['review']===1 && $code==='','partial browser scenario');
+    }
+    echo "ok browser navigation, selectors, text and dependencies\n";
+    require __DIR__.'/browser-test.php';
+    require_once __DIR__.'/unit.php';
+    $shared = <<<'SOURCE'
+<?php
+dataset('values', ['alpha'=>['red'],'beta'=>['blue']]);
+describe('palette', function(){
+    beforeEach(function(){ expect(true)->toBeTrue(); });
+    afterEach(function(){ expect(false)->toBeFalse(); });
+    it('matches',function(string $color, int $n){
+        expect($color)->toBe($color);
+        expect($n)->toBe($n);
+    })->with('values')->with([1,1])->group('colors');
+});
+SOURCE;
+    [$browser] = translatePest($shared);
+    [$unit] = (new UnitCompiler())->compile($shared);
+    check(count($browser['cases'])===4 && $browser['review']===0 &&
+        array_column($browser['cases'],'pest_name')===array_column($unit['cases'],'name') &&
+        array_column($browser['cases'],'assertions')===array_column($unit['cases'],'checks'),
+        'shared dataset expansion, hook checks and display labels');
+    $audit = auditPest($shared);
+    check($audit['status']==='candidate' && $audit['generated']===1 && $audit['generated_rows']===4,
+        'dataset declarations counted once');
+    foreach ([
+        str_replace("['blue']","[42]",$shared),
+        str_replace('expect(false)->toBeFalse();','cleanupUnknown();',$shared),
+        str_replace('expect(true)->toBeTrue();','setupUnknown();',$shared),
+        str_replace('expect($color)->toBe($color);','$color = "x";',$shared),
+        '<?php beforeEach(function(){expect(true)->toBeTrue();});test("empty",function(){});',
+    ] as $invalid) {
+        [$report,$rust] = translatePest($invalid);
+        check($report['review']===1 && $rust==='', 'partial dataset or unrecognized lifecycle');
+    }
+    echo "Verified shared Pest registration, datasets, hook counts and atomic rejection\n";
+    $report = auditTree("$dir/src");
+    check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
+    check($report['statuses'] === ['parse_error'=>1, 'candidate'=>2], 'audit syntax errors');
+    $nested = auditPest(<<<'SOURCE'
+<?php
+use App\Models\User;
+describe('example', function () {
+    beforeEach(function () { User::factory()->create(); });
+    it('saves', function ($value) { test()->with($value); })->with([true])->group('example');
+    test('other', fn () => expect('it("not a test")')->toBeString());
+});
+class OtherTest { #[Test] public function example() {} }
+SOURCE);
+    check(count($nested['declarations']) === 3 && $nested['generated'] === 0, 'nested declarations');
+    check($nested['calls']['User::factory'] === 1 && $nested['modifiers']['->with'] === 1, 'audit calls');
+    check($nested['top_level']['Stmt_Use'] === 1 && $nested['status'] === 'review', 'audit imports');
+    $unsafe = auditPest('<?php '.$examples[3][1]);
+    check(!file_exists("$dir/executed") && $unsafe['status'] === 'review', 'audit executed source');
+    check(auditPest('<?php '.$examples[7][1])['status'] === 'partial', 'partial migration');
+    echo "ok static inventory\n";
+} finally {
+    foreach (['src','tests'] as $folder) {
+        foreach (glob("$dir/$folder/*") as $file) unlink($file);
+        if (is_dir("$dir/$folder")) rmdir("$dir/$folder");
+    }
+    foreach(glob("$dir/*") as $file) unlink($file);
+    rmdir($dir);
+}
+
+// Public fixtures use separate Composer projects for Laravel and PHPUnit.
+if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
+    $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
+    $laravel = getenv('FIXTURE_LARAVEL') ?: __DIR__.'/../tenancy/vendor/autoload.php';
+    foreach ([
+        ['verify-plan.sh'],
+        ['verify-browser.sh'],
+        ['verify-browser-operations.sh'],
+        ['verify-snapshots.sh'],
+        ['verify-webpage.sh'],
+        ['verify-control.sh'],
+        ['verify-datasets.sh'],
+        ['verify-projections.sh'],
+        ['verify-extensions.sh'],
+        ['verify-imports.sh'],
+        ['verify-fixtures.sh'],
+        ['verify-parity.sh'],
+        ['verify-comparisons.sh',$phpunit],
+        ['verify-fakes.sh',$laravel,$phpunit],
+        ['verify-octane.sh',$laravel],
+    ] as $suite) {
+        echo "Running $suite[0]\n";
+        $proc = proc_open(['bash',...$suite],[], $pipes,__DIR__);
+        check(proc_close($proc)===0,$suite[0]);
+    }
+}

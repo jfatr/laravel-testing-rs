@@ -1,0 +1,11 @@
+--- a/tests/Browser/Support/Advisor/AdvisorContactsPage.php
++++ b/tests/Browser/Support/Advisor/AdvisorContactsPage.php
+@@ -99,6 +99,8 @@
+     {
+         $this->waitUntilVisible(self::button(self::NEW_PROVIDER_BUTTON));
+         $this->page->click(self::button(self::NEW_PROVIDER_BUTTON));
++        $this->waitUntilVisible(self::menuItemExact('Crear'));
++        $this->page->click(self::menuItemExact('Crear'));
+ 
+         return $this->waitUntilVisible(self::FORM);
+     }

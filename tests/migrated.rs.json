@@ -1,0 +1,32 @@
+{
+    "sha256": "fdffc229d06deeb6b4cc29f15b987da668bfde83ec4f2213a5fa1afade3c474f",
+    "known_lifecycle": true,
+    "review": 0,
+    "cases": [
+        {
+            "line": 23,
+            "source": "press button",
+            "pest_name": "it press button",
+            "rust": "pest_1_press_button",
+            "assertions": 2,
+            "status": "generated"
+        },
+        {
+            "line": 29,
+            "source": "click link",
+            "pest_name": "it click link",
+            "rust": "pest_2_click_link",
+            "assertions": 4,
+            "status": "generated"
+        },
+        {
+            "line": 35,
+            "source": "issue receipt",
+            "pest_name": "it issue receipt",
+            "rust": "pest_3_issue_receipt",
+            "assertions": 8,
+            "status": "generated"
+        }
+    ],
+    "generated_declarations": 3
+}

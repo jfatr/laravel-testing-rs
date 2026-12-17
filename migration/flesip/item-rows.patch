@@ -1,0 +1,45 @@
+--- a/tests/Browser/Support/DeliveryNotePage.php
++++ b/tests/Browser/Support/DeliveryNotePage.php
+@@ -366,3 +366,3 @@
+         return (int) $this->page->script(
+-            "(() => document.querySelectorAll('#newDeliveryNoteForm tbody tr').length)()",
++            "(() => document.querySelectorAll('#newDeliveryNoteForm tbody tr:has(> td + td)').length)()",
+         );
+@@ -820,3 +820,3 @@
+     {
+-        return '#newDeliveryNoteForm tbody tr:nth-child('.($index + 1).')';
++        return '#newDeliveryNoteForm tbody tr:nth-child('.($index + 1).' of tr:has(> td + td))';
+     }
+--- a/tests/Browser/Support/QuotePage.php
++++ b/tests/Browser/Support/QuotePage.php
+@@ -419,3 +419,3 @@
+         return (int) $this->page->script(
+-            "(() => document.querySelectorAll('#newEstimateForm tbody tr').length)()",
++            "(() => document.querySelectorAll('#newEstimateForm tbody tr:has(> td + td)').length)()",
+         );
+@@ -937,3 +937,3 @@
+     {
+-        return '#newEstimateForm tbody tr:nth-child('.($index + 1).')';
++        return '#newEstimateForm tbody tr:nth-child('.($index + 1).' of tr:has(> td + td))';
+     }
+--- a/tests/Browser/Support/InvoicePage.php
++++ b/tests/Browser/Support/InvoicePage.php
+@@ -1459,3 +1459,3 @@
+     {
+-        return 'tbody tr:nth-child('.($index + 1).')';
++        return 'tbody tr:nth-child('.($index + 1).' of tr:has(> td + td))';
+     }
+--- a/tests/Browser/Support/RecurringInvoicePage.php
++++ b/tests/Browser/Support/RecurringInvoicePage.php
+@@ -810,3 +810,3 @@
+     {
+-        return '#recurringInvoiceForm tbody tr:nth-child('.($index + 1).')';
++        return '#recurringInvoiceForm tbody tr:nth-child('.($index + 1).' of tr:has(> td + td))';
+     }
+--- a/tests/Browser/Support/Invoicing/InvoiceFormPage.php
++++ b/tests/Browser/Support/Invoicing/InvoiceFormPage.php
+@@ -762,3 +762,3 @@
+     {
+-        return 'tbody tr:nth-child('.($index + 1).')';
++        return 'tbody tr:nth-child('.($index + 1).' of tr:has(> td + td))';
+     }

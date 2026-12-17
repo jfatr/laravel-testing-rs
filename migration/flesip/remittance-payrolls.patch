@@ -1,0 +1,11 @@
+--- a/tests/Browser/Support/RemittanceSeeding.php
++++ b/tests/Browser/Support/RemittanceSeeding.php
+@@ -74,6 +74,8 @@
+      */
+     public static function prepareCompanyOwnerBeforeSignIn(string $email): User
+     {
++        \Tests\Browser\Support\Payrolls\PayrollsSeeding::enableModule();
++
+         // El mismo `firstOrCreate` por correo que usará `browsingAsCompanyUser()`
+         // después, así que la persona es una sola y la empresa la monta él.
+         $companyOwner = UserFabricationService::fabricateUser(

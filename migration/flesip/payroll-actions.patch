@@ -1,0 +1,65 @@
+--- a/tests/Browser/Support/Payrolls/PayrollsPage.php
++++ b/tests/Browser/Support/Payrolls/PayrollsPage.php
+@@ -167,8 +167,7 @@
+     /**
+      * Abre el menú de tres puntos de la fila que contiene `$rowText`.
+      *
+-     * Se espera a "Ver detalles", la única entrada que la tabla ofrece en TODOS los
+-     * estados del recibo: así se sabe que el menú abrió antes de pulsar nada.
++     * El detalle se abre desde la fila. El menú contiene las acciones disponibles para cada estado.
+      */
+     public function openRowActions(string $rowText): static
+     {
+@@ -177,7 +176,7 @@
+         $this->waitUntilVisible($trigger);
+         $this->page->click($trigger);
+ 
+-        return $this->waitUntilVisible(self::menuItemExact('Ver detalles'));
++        return $this->waitUntilVisible('[role="menu"]');
+     }
+ 
+     /** Closes the open row menu by pressing its own trigger again, and waits until it is gone. */
+@@ -185,7 +184,7 @@
+     {
+         $this->page->click(self::row($rowText).' >> '.self::testId('row-actions'));
+ 
+-        return $this->waitUntilGone(self::menuItemExact('Ver detalles'));
++        return $this->waitUntilGone('[role="menu"]');
+     }
+ 
+     /** Pulsa una entrada del menú de fila, por nombre EXACTO. */
+@@ -240,12 +239,22 @@
+         return (new PayslipEditPage($this->page))->waitUntilReady();
+     }
+ 
++    public function openDetailFromRow(string $rowText): static
++    {
++        $button = self::row($rowText).' >> '.self::button('Ver la nómina de');
++
++        $this->waitUntilVisible($button);
++        $this->page->click($button);
++
++        return $this;
++    }
++
+     /** Opens the row's detail and returns the document its preview received. */
+     public function viewDocument(string $rowText): string
+     {
+         BrowserBlobFiles::startRecording($this->page);
+ 
+-        $this->openRowActions($rowText)->clickMenuItem('Ver detalles');
++        $this->openDetailFromRow($rowText);
+ 
+         return BrowserBlobFiles::waitForFile($this->page, 'application/pdf');
+     }
+--- a/tests/Browser/Payrolls/CreatePayslipRemittanceTest.php
++++ b/tests/Browser/Payrolls/CreatePayslipRemittanceTest.php
+@@ -63,7 +63,7 @@
+     expect($payrolls->menuOffers('Marcar como pagada'))->toBeFalse()
+         ->and($payrolls->menuOffers('Generar remesa de pago'))->toBeFalse();
+ 
+-    $payrolls->clickMenuItem('Ver detalles')
++    $payrolls->closeRowActions('Alba Roig Pujol')->openDetailFromRow('Alba Roig Pujol')
+         ->assertTextVisible('Incluida en la remesa '.$draft->reference_number);
+ 
+     $this->parkBrowserPage($page);

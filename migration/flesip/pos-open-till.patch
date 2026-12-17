@@ -1,0 +1,28 @@
+--- a/tests/Browser/Support/Pos/PosPage.php
++++ b/tests/Browser/Support/Pos/PosPage.php
+@@ -110,7 +110,9 @@
+     {
+         $this->goTo(self::PATH);
+ 
+-        return $this->waitUntilVisible(self::testId('pos-emit-sale'), 30.0);
++        $this->waitUntilVisible(self::testId('pos-emit-sale'), 30.0);
++
++        return $this->openCashRegisterFromClosedTillNotice('50');
+     }
+ 
+     /**
+@@ -873,9 +875,11 @@
+ 
+         $form = 'form#cancelInvoice';
+ 
+-        $this->waitUntilVisible($form.' input');
+-        $this->typeInto($form.' input', 'ANULAR');
+-        $this->typeInto($form.' textarea', $notes);
++        $this->waitUntilVisible($form.' #word');
++        $this->page->fill($form.' #word', 'ANULAR');
++        $this->page->press($form.' #word', 'Tab');
++        $this->page->fill($form.' #notes', $notes);
++        $this->page->press($form.' #notes', 'Tab');
+ 
+         $confirm = self::buttonExactIn($form, 'Confirmar');
+ 

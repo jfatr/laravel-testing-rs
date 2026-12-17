@@ -1,0 +1,201 @@
+<?php
+declare(strict_types=1);
+
+use PhpParser\Node\{Expr as E, Scalar as S};
+
+// Page-level operations that don't require an element locator.
+trait BrowserPageOperations
+{
+    public const PAGE_ACTIONS = ['refresh','reload','back','forward','goto','submit','waitForEvent','withTimezone','offline','online',
+        'assertNoConsoleLogs','assertNoSmoke','assertNoJavaScriptErrors','assertNoMissingImages','assertNoBrokenImages','assertScript',
+        'assertTitle','assertTitleContains','assertSourceHas','assertSourceMissing','assertPathContains',
+        'assertPathBeginsWith','assertPathEndsWith','assertFragmentIs','assertFragmentIsNot','assertFragmentBeginsWith',
+        'assertSchemeIs','assertSchemeIsNot','assertHostIs','assertHostIsNot','assertPortIs','assertPortIsNot'];
+
+    // Pest retries URL assertions during client-side navigation. Playwright
+    // keeps the predicate active when a replacement document is committed.
+    private function awaitLocation(string $predicate): string
+    {
+        $this->usesOperations=true;
+        return $this->driver('tab.wait_for_function('.quoteRs('() => '.$predicate).
+            ', pw::WaitForFunctionOptions::default().timeout(5000.0)).await').';';
+    }
+
+    private function awaitPattern(string $property, string $pattern): string
+    {
+        $regex='^'.str_replace('\\*','.*',preg_quote($pattern)).'$';
+        return $this->awaitLocation('new RegExp('.json_encode($regex,JSON_THROW_ON_ERROR).').test('.$property.')');
+    }
+
+    private function assertLocalUrl(string $path): string
+    {
+        // Pest matches the origin and path, ignoring the query, fragment and
+        // trailing slashes of the current URL. The test server owns the port.
+        $regex='^'.str_replace('\\*','.*',preg_quote($path==='/' ? '' : $path)).'$';
+        $test='new RegExp('.json_encode($regex,JSON_THROW_ON_ERROR).').test(location.pathname.replace(/\/+$/, ""))';
+        return '{ let predicate=format!("() => location.origin === {} && {}", serde_json::to_string(browser.url())?, '.
+            quoteRs($test).'); '.$this->driver('tab.wait_for_function(&predicate, '.
+                'laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').'; }';
+    }
+
+    private function pageNavigation(E\MethodCall $call, bool $hook=false): string
+    {
+        [$raw,$options]=browserGotoArguments($call);
+        if ($options!==null) $this->usesOperations=true;
+        $url=$this->argument($raw);
+        $settings=$options===null ? 'None' : 'Some('.$options.')';
+        if ((string)$call->name==='goto' && $url instanceof S\String_ && $url->value==='about:blank') {
+            return 'let _ = '.$this->driver('tab.goto("about:blank", '.$settings.').await').';';
+        }
+        $path=frontendVisit($url,$this->pages,$this->platform);
+        if ($path!==null) {
+            $this->recordRoute($path);
+            return $this->frontendNavigation(quoteRs($path),$options);
+        }
+        $path=quoteRs(pathOf($url,$hook));
+        if ($options===null) return 'page.visit('.$path.').await;';
+        if ($this->frontend) return $this->frontendNavigation($path,$options);
+        return '{ let target=format!("{}{}", browser.url(), '.$path.'); let _ = '.
+            $this->driver('tab.goto(&target, '.$settings.').await').'; }';
+    }
+
+    private function frontendNavigation(string $path, ?string $options): string
+    {
+        if ($options===null) return 'browser.goto_frontend(&page, '.$path.').await;';
+        $this->usesOperations=true;
+        return 'browser.goto_frontend_with_options(&page, '.$path.', Some('.$options.')).await;';
+    }
+
+    private function textAssertion(string $method, E $text, callable $input): string
+    {
+        // Pest searches every visible text match, case-insensitively.
+        // A body substring check also sees hidden nodes and does not
+        // preserve the rendered text semantics of getByText().
+        if ($text instanceof S\Float_ || $text instanceof S\Int_) {
+            $text=new S\String_((string)$text->value);
+        } elseif ($text instanceof E\UnaryMinus && ($text->expr instanceof S\Float_ || $text->expr instanceof S\Int_)) {
+            $text=new S\String_((string)(-$text->expr->value));
+        }
+        $needle=$text instanceof S\String_ ? quoteRs($text->value).'.to_owned()'
+            : 'String::from_utf8('.$input($text).'.concat_bytes()?)?';
+        $negative=$method==='assertDontSee' ? '.not()' : '';
+        return 'let _needle = '.$needle.'; '.$this->driver('laravel_browser::playwright_rs::expect(tab.get_by_text(&_needle, false).visible().first())'.
+            $negative.'.to_be_visible().await').';';
+    }
+
+    // Frame actions must use the child frame throughout. Reject operations
+    // that would reach for the outer page or its navigation helpers.
+    private function frameAction(E\MethodCall $step, callable $input): string
+    {
+        $method=(string)$step->name;
+        if (in_array($method,['assertSee','assertDontSee'],true)) {
+            [$text]=argsOf($step,1);
+            return $this->textAssertion($method,$this->argument($text),$input);
+        }
+        must(in_array($method,['click','press','fill','type','typeSlowly','clear','focus','hover','doubleClick',
+            'check','uncheck','assertChecked','assertNotChecked','assertCount','assertAttribute','assertValue',
+            'assertSeeIn','assertDontSeeIn','assertVisible','assertMissing','assertEnabled','assertDisabled'],true),
+            $step,'unsupported iframe action');
+        $args=argsOf($step,count($step->args));
+        must($args,$step,'expected iframe target');
+        $selector=$this->argument($args[0]);
+        must($selector instanceof S\String_ && explicitBrowserSelector($selector->value),$step,'expected explicit iframe target');
+        $state=['assertVisible'=>'visible','assertMissing'=>'hidden','assertEnabled'=>'enabled','assertDisabled'=>'disabled'];
+        if (isset($state[$method])) {
+            argsOf($step,1);
+            return $this->driver('laravel_browser::playwright_rs::expect('.$this->target($selector).').to_be_'.$state[$method].'().await').';';
+        }
+        if ($method==='press') {
+            argsOf($step,1);
+            $step=clone $step;
+            $step->name=new PhpParser\Node\Identifier('click');
+        }
+        return $this->operation($step,'tab',$input);
+    }
+
+    private function pageOperation(E\MethodCall $call, array $args, callable $value): string
+    {
+        $method=(string)$call->name;
+        $navigation=['refresh'=>'reload','reload'=>'reload','back'=>'go_back','forward'=>'go_forward'];
+        if (isset($navigation[$method])) {
+            argsOf($call,0);
+            return 'let _ = '.$this->driver('tab.'.$navigation[$method].'(None).await').';';
+        }
+        if ($method==='submit') {
+            argsOf($call,0);
+            return $this->driver('tab.locator("[type=submit]").click(None).await').';';
+        }
+        if ($method==='goto') return $this->pageNavigation($call);
+        // Each case opens its own browser context, so the setting ends with the case.
+        if ($method==='offline' || $method==='online') {
+            argsOf($call,0);
+            return $this->driver('match tab.context() { Ok(context) => context.set_offline('.
+                ($method==='offline' ? 'true' : 'false').').await, Err(error) => Err(error) }').';';
+        }
+        if ($method==='withTimezone') {
+            argsOf($call,1);
+            return 'browser_timezone(&_pest_desktop, browser_string('.$value($args[0]).')?).await?;';
+        }
+        if ($method==='waitForEvent') {
+            argsOf($call,1);
+            $state=match(lit($args[0])) {
+                'load'=>'Load','domcontentloaded'=>'DomContentLoaded','networkidle'=>'NetworkIdle',
+                default=>throw new DomainException('unsupported browser load state'),
+            };
+            return $this->driver("tab.wait_for_load_state(Some(laravel_browser::playwright_rs::protocol::WaitUntil::$state)).await").';';
+        }
+        if (in_array($method,['assertNoConsoleLogs','assertNoJavaScriptErrors','assertNoSmoke'],true)) {
+            argsOf($call,0);
+            $logs=$method==='assertNoJavaScriptErrors' ? 'false' : 'true';
+            $errors=$method==='assertNoConsoleLogs' ? 'false' : 'true';
+            return "browser_check_document(&page, $logs, $errors).await?;";
+        }
+        if ($method==='assertNoBrokenImages' || $method==='assertNoMissingImages') {
+            argsOf($call,0);
+            return $this->driver('tab.wait_for_load_state(None).await').'; assert_eq!(browser_script(&page, "Array.from(document.images).filter(img => !img.complete || !img.naturalWidth).length".into()).await?, Int(0));';
+        }
+        if ($method==='assertScript') {
+            must(count($args)===1 || count($args)===2,$call,'invalid script assertion');
+            $expression=$value($args[0]);
+            $expected=isset($args[1]) ? $value($args[1]) : 'Bool(true)';
+            return 'assert_eq!(browser_script(&page, browser_string('.$expression.')?).await?, '.$expected.');';
+        }
+        argsOf($call,1);
+        $expected=quoteRs($args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? (string)$args[0]->value : lit($args[0]));
+        $read=match(true) {
+            str_starts_with($method,'assertTitle')=>$this->driver('tab.title().await'),
+            str_starts_with($method,'assertSource')=>$this->driver('tab.content().await'),
+            default=>null,
+        };
+        if ($read===null) {
+            $property=match(true) {
+                str_starts_with($method,'assertFragment')=>'location.hash.slice(1)',
+                str_starts_with($method,'assertScheme')=>'location.protocol.slice(0,-1)',
+                str_starts_with($method,'assertPort')=>"(location.port || '80')",
+                str_starts_with($method,'assertHost')=>'location.hostname',
+                default=>'location.pathname',
+            };
+            $word=$args[0] instanceof S\Int_ ? (string)$args[0]->value : lit($args[0]);
+            if (str_ends_with($method,'Is') && str_contains($word,'*')) {
+                return $this->awaitPattern($property,$word);
+            }
+            $literal=json_encode($word,JSON_THROW_ON_ERROR);
+            $predicate=match(true) {
+                str_ends_with($method,'BeginsWith')=>$property.'.startsWith('.$literal.')',
+                str_ends_with($method,'EndsWith')=>$property.'.endsWith('.$literal.')',
+                str_ends_with($method,'Contains')=>$property.'.includes('.$literal.')',
+                str_ends_with($method,'IsNot')=>$property.' !== '.$literal,
+                default=>$property.' === '.$literal,
+            };
+            return $this->awaitLocation($predicate);
+        }
+        $test=match(true) {
+            str_ends_with($method,'BeginsWith')=>'starts_with',
+            str_ends_with($method,'EndsWith')=>'ends_with',
+            str_ends_with($method,'Contains'),str_starts_with($method,'assertSource')=>'contains',
+            default=>null,
+        };
+        if ($test) return 'assert!('.($method==='assertSourceMissing'?'!':'').$read.'.'.$test.'('.$expected.'));';
+        return (str_ends_with($method,'IsNot')?'assert_ne!':'assert_eq!').'('.$read.', '.$expected.');';
+    }
+}

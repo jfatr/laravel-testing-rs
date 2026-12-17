@@ -1,0 +1,11 @@
+--- a/tests/Concerns/InteractsWithBrowserRoles.php
++++ b/tests/Concerns/InteractsWithBrowserRoles.php
+@@ -315,6 +315,8 @@
+     ): User {
+         $advisorOwner = $this->fabricateAdvisorOwnerWithPlugin($email, 'Browser Advisor Owner', null);
+ 
++        $contractedModules[] = SubscriptionModuleNameEnum::NOTIFICATION;
++
+         $this->contractBrowserRoleModules($this->advisorOf($advisorOwner), $contractedModules);
+ 
+         return $this->authenticateBrowserRole($advisorOwner, $page);

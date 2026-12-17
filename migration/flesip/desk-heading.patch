@@ -1,0 +1,14 @@
+--- a/tests/Browser/Support/Desk/DeskHomePage.php
++++ b/tests/Browser/Support/Desk/DeskHomePage.php
+@@ -43,9 +43,9 @@
+         return self::PATH;
+     }
+ 
+-    protected function loadedAnchorText(): string
++    protected function loadedAnchor(): string
+     {
+-        return 'Las herramientas para gobernar la plataforma';
++        return 'h1[data-testid="page-title"]:text-is("Escritorio de administración")';
+     }
+ 
+     /** La herramienta SE OFRECE a quien mira. */

@@ -1,0 +1,26 @@
+--- a/tests/Browser/Support/Entities/EntityPage.php
++++ b/tests/Browser/Support/Entities/EntityPage.php
+@@ -81,6 +81,11 @@
+         return 'tbody tr:has-text("'.$personName.'") >> nth=0';
+     }
+ 
++    public function waitForAssignedBranch(string $personName, string $branchName): static
++    {
++        return $this->waitUntilTextContains(self::personRow($personName), $branchName);
++    }
++
+     public function assertPersonListed(string $personName): static
+     {
+         return $this->waitUntilVisible(self::personRow($personName));
+--- a/tests/Browser/Entities/EntityPeopleTest.php
++++ b/tests/Browser/Entities/EntityPeopleTest.php
+@@ -48,7 +48,8 @@
+     $entity->open()
+         ->openPeople()
+         ->assertPersonListed('Ainhoa Una Sede')
+-        ->assertPersonListed('Beltrán Dos Sedes');
++        ->assertPersonListed('Beltrán Dos Sedes')
++        ->waitForAssignedBranch('Beltrán Dos Sedes', $northBranch->name);
+ 
+     $singleBranchRow = $entity->personRowText('Ainhoa Una Sede');
+     $twoBranchRow = $entity->personRowText('Beltrán Dos Sedes');
