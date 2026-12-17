@@ -32,7 +32,7 @@ PHP
 cp "$dest/ExampleTest.php" "$dest/OtherTest.php"
 php migration/unit-batch.php "$dest/out" "$dest/ExampleTest.php" "$dest/OtherTest.php"
 test "$(grep -c '^fn setup_f' "$dest/out/tests.rs")" = 2
-test "$(grep -c 'setup_f.*(&mut app, &_checks)' "$dest/out/tests.rs")" = 4
+test "$(grep -c 'setup_f.*(&mut app, &checks)' "$dest/out/tests.rs")" = 4
 rustc --edition 2021 -D warnings "$dest/out/tests.rs" -o "$dest/out/run"
 "$dest/out/run" --test-threads=2 | grep '4 passed; 0 failed'
 UNIT_REPORT_CASES=1 "$dest/out/run" --exact case_f1_0 case_f0_1 --test-threads=2 > "$dest/selected" 2>&1

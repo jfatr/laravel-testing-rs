@@ -45,7 +45,7 @@ trait UnitNative
                 (preg_match('/\bfn\s*\(|\bfunction\s*\(/',$symbol) && !preg_match('/^\(static fn\([^()$]+\$v\) => \$v\)\(\$args\[0\]\)$/D',$symbol)) ||
                 preg_match('/^\\\\?(?:array_(?:push|pop|shift|unshift|splice|multisort|walk\w*)|[a-z]*sort|shuffle|end|reset|next|prev|current|key|each|data_(?:set|fill|forget)|settype|preg_match\w*|str_i?replace|similar_text|compact|extract|unset|new class|\(\$args\[0\] )/i',$symbol))
                 return [$symbol,$args];
-            for ($at=count($this->lines)-1;$at>=0 && $this->lines[$at]==='';--$at);
+            for ($at=count($this->lines)-1;$at>=0 && ($this->lines[$at]==='' || self::isSourceMarker($this->lines[$at]));--$at);
             if ($at<$this->fuseFloor) return [$symbol,$args];
             $position=null;
             foreach ($args as $i=>$arg) if (isset($this->issued[$arg]) && $this->issued[$arg][2]===$this->lines[$at]) {

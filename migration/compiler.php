@@ -17,6 +17,7 @@ require_once __DIR__.'/unit/objects.php';
 
 require_once __DIR__.'/unit/references.php';
 require_once __DIR__.'/unit/native.php';
+require_once __DIR__.'/unit/readable.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
@@ -32,7 +33,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -274,6 +275,7 @@ final class PestCompiler
         $fresh = !isset($this->bindings[$symbol]);
         $id = $this->bindings[$symbol] ??= count($this->bindings);
         $temp = '_result_'.$this->calls++;
+        $this->rememberResult($temp,substr($symbol,1));
         if ($operation==='isset_nested' && preg_match('/^(_state_[0-9]+_[0-9]+)\.clone\(\)$/D',$args[0],$match)) {
             // Borrow loop state for read-only lookups. Keep the PHP fallback
             // for coercible offsets and objects, evaluating each key once.
@@ -4940,6 +4942,7 @@ final class PestCompiler
         must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
+        $this->rustNames = $this->resultHints = [];
         $this->usesHelperCells = false;
         $this->testingLinks = $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
@@ -5197,7 +5200,9 @@ final class PestCompiler
             if ($stmt instanceof T\Expression && $op instanceof E\Assign && ($op->var instanceof E\List_ || $op->var instanceof E\Variable)) {
                 $stmt = $this->tupleCallbacks($stmt,$body);
             }
+            if (($marker=$this->sourceMarker($stmt))!==null) $this->lines[] = $marker;
             $this->caseStatement($stmt);
+            $this->rememberNames();
             if (!$stmt instanceof T\Expression || $exception!==null) continue;
             $node = $stmt->expr;
             $verified = false;
@@ -5333,11 +5338,13 @@ final class PestCompiler
         $this->lines[] = $this->calls ? 'app.finish()' : 'Ok(())';
         $id = 'case_'.$i;
         $attribute = str_starts_with($i,'f') ? '#[cfg_attr(test, test)]' : '#[test]';
-        $code = "$attribute\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
+        $this->rememberNames();
+        $header = $this->browser ? '' : $this->caseHeader($label,$x->getStartLine())."\n";
+        $code = "$header$attribute\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,
             'octaneSandbox'=>$this->calls>0 && !$this->context && !$this->freshApplication &&
                 !$this->privateTemp && !$this->testingLinks && !$this->fakeDisk,
-            'line'=>$x->getStartLine()],$code,$this->calls ? $setupLines : []];
+            'line'=>$x->getStartLine()],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
     }
 
     public function compile(string $source, ?string $path = null, ?BrowserCompiler $browser = null, ?array $tree = null): array
@@ -5384,11 +5391,12 @@ final class PestCompiler
 
     // Share code only. Every invocation still uses the current Application,
     // registers fresh callbacks and runs inside the original cleanup boundary.
-    private static function shareSetup(array &$code, array $groups, string $prefix): void
+    private static function shareSetup(array &$code, array $groups, string $prefix, array &$readable = []): void
     {
         foreach ($groups as $setup=>$indexes) {
             if (count($indexes)<2) continue;
             $name = 'setup_'.$prefix.array_key_first($indexes);
+            $readable[count($code)] = $readable[array_key_first($indexes)] ?? [[],[]];
             $code[] = "fn $name(app: &mut Application, _checks: &std::rc::Rc<std::cell::Cell<usize>>) -> Result<()> {\n".
                 $setup."\n    Ok(())\n}";
             foreach ($indexes as $index=>$offset) {
@@ -5417,6 +5425,9 @@ final class PestCompiler
     {
         global $parser;
         $this->sourceHashes = [];
+        $this->sourceText = explode("\n",$source);
+        $this->sourcePath = $path;
+        $readable = [];
         $this->applicationRoot = $path!==null && ($at=strrpos($path,'/tests/'))!==false && is_dir(substr($path,0,$at).'/app') ?
             substr($path,0,$at) : $this->applicationRoot;
         $this->namedDoubles = [];
@@ -5609,6 +5620,7 @@ final class PestCompiler
                     foreach ($generated as $entry) {
                         [$row,$body] = $entry;
                         self::collectSetup($groups,count($code),$body,$entry[2] ?? []);
+                        $readable[count($code)] = $entry[3] ?? [[],[]];
                         $report['cases'][] = $row;
                         $code[] = $body;
                     }
@@ -5618,7 +5630,11 @@ final class PestCompiler
                     $report['review'][] = ['line'=>$case->getStartLine(),'reason'=>$error->getMessage()];
                 }
             }
-            self::shareSetup($code,$groups,$prefix);
+            self::shareSetup($code,$groups,$prefix,$readable);
+            if (!$this->browser) foreach ($code as $index=>$body) {
+                [$names,$hints] = $readable[$index] ?? [[],[]];
+                $code[$index] = $this->readableCase($body,$names,$hints);
+            }
         } catch (DomainException $error) {
             $report['review'][] = ['reason'=>$error->getMessage()];
         }

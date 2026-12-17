@@ -654,6 +654,31 @@ pub(crate) struct Application {
 }
 
 // PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
+// Counts the assertions a case executed.
+type Checks = std::rc::Rc<std::cell::Cell<usize>>;
+trait RecordChecks {
+    fn record(&self, count: usize);
+}
+impl RecordChecks for Checks {
+    fn record(&self, count: usize) {
+        self.set(self.get() + count);
+    }
+}
+#[allow(dead_code)]
+fn report_checks(case: &str, checks: &Checks) {
+    if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
+        eprintln!("{case}: {} checks", checks.get());
+    }
+}
+// A case whose body ran no assertion fails, as PHPUnit reports it risky.
+#[allow(dead_code)]
+fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
+    if checks.get() == setup {
+        without_checks()?;
+    }
+    report_checks(case, checks);
+    Ok(())
+}
 #[allow(dead_code)]
 fn without_checks() -> Result<()> {
     if std::env::var("UNIT_ALLOW_RISKY").as_deref() == Ok("1") {

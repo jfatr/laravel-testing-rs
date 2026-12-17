@@ -19,7 +19,7 @@ function writeUnitSuite(string $dest,array $report,string $code,string $bindings
     if (!mkdir($dest,0700)) throw new RuntimeException('New output directory required');
     saveNew("$dest/report.json",json_encode($report,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT));
     if ($code !== '') {
-        saveNew("$dest/tests.rs","#![forbid(unsafe_code)]\n#![allow(dead_code)]\n".file_get_contents(__DIR__.'/unit/runtime.rs')."\n".$code."\n");
+        saveNew("$dest/tests.rs","#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\n".file_get_contents(__DIR__.'/unit/runtime.rs')."\n".$code."\n");
         if ($report['service']) {
             saveNew("$dest/adapter.php",file_get_contents(__DIR__.'/unit/adapter.php'));
             if (str_contains($bindings.$strict,'BrowserPage::')) {
