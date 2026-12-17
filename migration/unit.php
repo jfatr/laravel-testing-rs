@@ -23,13 +23,13 @@ function writeUnitSuite(string $dest,array $report,string $code,string $bindings
         if ($report['service']) {
             saveNew("$dest/adapter.php",file_get_contents(__DIR__.'/unit/adapter.php'));
             if (str_contains($bindings.$strict,'BrowserPage::')) {
-                $bindings=str_replace("require __DIR__.'/strict.php';",
-                    "require_once __DIR__.'/page.php';\nrequire __DIR__.'/strict.php';",$bindings);
+                $bindings=str_replace("require __DIR__.'/adapter.php';",
+                    "require_once __DIR__.'/page.php';\nrequire __DIR__.'/adapter.php';",$bindings);
                 foreach (['page.php','page.cjs'] as $asset)
                     saveNew("$dest/$asset",file_get_contents(__DIR__.'/unit/'.$asset));
             }
             saveNew("$dest/bindings.php",$bindings);
-            saveNew("$dest/strict.php",$strict);
+            if ($strict !== '') saveNew("$dest/strict.php",$strict);
         }
     }
     echo json_encode(array_intersect_key($report,array_flip(['declared','standalone','service'])))."\n";

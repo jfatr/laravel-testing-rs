@@ -107,7 +107,7 @@ test('imported variable constructor',function () {
 PHP
 compile_suite() {
     php migration/unit.php "$dest/$1.php" "$dest/$1"
-    php -l "$dest/$1/strict.php"
+    if [[ -e "$dest/$1/strict.php" ]]; then php -l "$dest/$1/strict.php"; fi
     php -l "$dest/$1/bindings.php"
     rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
 }
