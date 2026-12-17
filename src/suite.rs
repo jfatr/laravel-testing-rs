@@ -50,17 +50,17 @@ struct Config {
     pools: usize,
     #[serde(default = "memory")]
     memory: String,
-    #[serde(default)]
+    #[serde(default = "yes")]
     reuse_postgres: bool,
     /// The prepare hook may copy the worker databases at the same time.
     #[serde(default)]
     parallel_prepare: bool,
     /// Send queries without server-side prepared statements.
-    #[serde(default)]
+    #[serde(default = "yes")]
     unprepared: bool,
     /// How a case that needs its own PHP process runs: "process" starts PHP
     /// again; "fork" forks the booted slot with a private temporary directory.
-    #[serde(default = "process")]
+    #[serde(default = "fork")]
     isolated: String,
     #[serde(default = "yes")]
     cached_boot: bool,
@@ -69,7 +69,7 @@ struct Config {
     shared: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    /// php.ini settings of the processes that run the cases, such as the JIT's.
+    /// php.ini settings of the processes that run the cases. The JIT's are on unless set here.
     #[serde(default)]
     ini: BTreeMap<String, String>,
     #[serde(default)]
@@ -125,14 +125,21 @@ fn pools() -> usize {
 fn memory() -> String {
     "512M".into()
 }
-fn process() -> String {
-    "process".into()
+fn fork() -> String {
+    "fork".into()
 }
 fn yes() -> bool {
     true
 }
 fn shared() -> Vec<String> {
-    vec!["tests/Feature/".into()]
+    vec!["tests/".into()]
+}
+
+// Tracing JIT: "function" can hang a worker. A project's [ini] replaces either value.
+fn ini(config: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut ini = BTreeMap::from([("opcache.jit".to_string(), "tracing".to_string()), ("opcache.jit_buffer_size".to_string(), "128M".to_string())]);
+    ini.extend(config.clone());
+    ini
 }
 
 struct Options {
@@ -707,7 +714,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "workers": workers,
         "pools": pools,
         "memory": config.memory,
-        "ini": config.ini,
+        "ini": ini(&config.ini),
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
         "unprepared": config.unprepared,

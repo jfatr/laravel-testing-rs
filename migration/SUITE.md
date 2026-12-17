@@ -48,23 +48,22 @@ starts the longest ones first. Use it: without it, one long case can extend the 
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
 | `workers` | CPU cores | PHP processes that run cases at the same time. |
 | `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
-| `shared` | `["tests/Feature/"]` | Folders whose cases reuse one PHP process for each batch. |
-| `isolated` | `process` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
+| `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
+| `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
-| `reuse_postgres` | `false` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
+| `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
-| `unprepared` | `false` | Send queries without server-side prepared statements. |
+| `unprepared` | `true` | Send queries without server-side prepared statements. |
 | `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
-The tracing JIT makes suites with much PHP work faster. Do not use the `function` mode, which
-can hang PHP 8.5 on ARM:
+The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
+mode, which can hang PHP 8.5 on ARM.
 
-```toml
-[ini]
-"opcache.jit" = "tracing"
-"opcache.jit_buffer_size" = "128M"
-```
+A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
+runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
+`Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
 
 Cases of one file can run at the same time. Limit the ones that share a fixed file or database:
 
