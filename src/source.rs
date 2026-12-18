@@ -302,7 +302,7 @@ fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]
 fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMap<String, String>) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
     let mut rust = String::from(
-        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\n",
+        "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\n// The suite build compiles runtime.rs, testing.rs and batch.rs once, as this crate.\nuse unit_runtime::*;\n",
     );
     let (mut active, mut ignored) = (String::new(), String::new());
     let (mut cases, mut inactive, mut isolated, mut listed) = (vec![], vec![], vec![], vec![]);
@@ -344,10 +344,12 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMa
         scopes.push(php);
     }
     let used: String = used_enums.into_iter().map(|(_, item)| item.as_str()).collect();
-    write!(rust, "mod enums {{\n{used}}}\n")?;
+    // php_enum! comes from the runtime crate, which a module only sees by importing it.
+    let import = if used.is_empty() { "" } else { "use unit_runtime::php_enum;\n" };
+    write!(rust, "mod enums {{\n{import}{used}}}\n")?;
     write!(
         rust,
-        "include!(\"../batch.rs\");\n#[cfg(not(test))]\nfn main() -> Result<()> {{\n    run_batch(&[\n{active}    ], &[\n{ignored}    ])\n}}\n"
+        "#[cfg(not(test))]\nfn main() -> Result<()> {{\n    run_batch(&[\n{active}    ], &[\n{ignored}    ])\n}}\n"
     )?;
     fs::write(dest.join("tests.rs"), rust)?;
     let strict = scopes.iter().any(|s| !s.arms[1].is_empty()) || !functions[1].is_empty() || !loaders[1].is_empty();

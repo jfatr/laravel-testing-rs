@@ -362,15 +362,31 @@ struct Build<'a> {
     cache: Option<PathBuf>,
     shared: Vec<u8>,
     ready: Option<PathBuf>,
+    // The compiled runtime that every batch links.
+    runtime: PathBuf,
 }
+
+// The runtime, its testing API and the batch runner, compiled once per build as the crate
+// that each batch imports. The macros are exported only from here (cfg unit_runtime).
+const RUNTIME_ROOT: &str = "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\ninclude!(\"runtime.rs\");\ninclude!(\"testing.rs\");\ninclude!(\"batch.rs\");\n";
+const RUNTIME_COMMAND: [&str; 8] =
+    ["rustc", "--edition=2021", "-Dwarnings", "--cfg", "unit_runtime", "--crate-type=rlib", "--crate-name", "unit_runtime"];
 
 impl Build<'_> {
     fn prepare(suite: &Suite, output: &Path) -> Result<()> {
         fs::create_dir_all(output)?;
-        // Batches include ../runtime.rs and ../batch.rs: this binary's own runtime.
+        // This binary's own runtime, the crate unit_runtime of every batch.
         fs::copy(suite.asset("unit/runtime.rs"), output.join("runtime.rs"))?;
         fs::copy(suite.asset("unit/batch.rs"), output.join("batch.rs"))?;
         fs::copy(suite.asset("unit/testing.rs"), output.join("testing.rs"))?;
+        fs::write(output.join("unit_runtime.rs"), RUNTIME_ROOT)?;
+        Ok(())
+    }
+
+    // Compile the runtime crate, or take it from the cache. Its key covers the sources and toolchain.
+    fn runtime(&self) -> Result<()> {
+        let command: Vec<String> = RUNTIME_COMMAND.into_iter().map(String::from).collect();
+        self.compile("unit_runtime", &self.output.join("unit_runtime.rs"), &self.runtime, &command, &[])?;
         Ok(())
     }
 
@@ -404,8 +420,11 @@ impl Build<'_> {
             .map(String::from)
             .chain([format!("batch_{}", name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))])
             .collect();
+        // The runtime's path stays out of the key: its sources and toolchain are in `shared`.
+        let mut runtime = std::ffi::OsString::from("unit_runtime=");
+        runtime.push(&self.runtime);
         // A typing mistake inside php!(...) fails here, like one in the Rust around it.
-        let (hit, entry) = self.compile(name, &dest.join("tests.rs"), &binary, &command)?;
+        let (hit, entry) = self.compile(name, &dest.join("tests.rs"), &binary, &command, &["--extern".into(), runtime])?;
         if !hit {
             for file in ["bindings.php", "strict.php"] {
                 if dest.join(file).is_file() {
@@ -445,7 +464,7 @@ impl Build<'_> {
     }
 
     // The cache keeps one entry per compiled source, so branches that differ share it.
-    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String]) -> Result<(bool, Option<PathBuf>)> {
+    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String], unkeyed: &[std::ffi::OsString]) -> Result<(bool, Option<PathBuf>)> {
         let key = {
             let mut h = Sha256::new();
             h.update(&self.shared);
@@ -476,7 +495,7 @@ impl Build<'_> {
             }
         }
         let _ = fs::remove_file(binary);
-        let status = Command::new(&command[0]).args(&command[1..]).arg(source).arg("-o").arg(binary).status()?;
+        let status = Command::new(&command[0]).args(&command[1..]).args(unkeyed).arg(source).arg("-o").arg(binary).status()?;
         ensure!(status.success(), "rustc failed for batch {name}");
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
@@ -512,7 +531,17 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());
     shared.extend(digest(&output.join("batch.rs"))?.bytes());
     shared.extend(digest(&output.join("testing.rs"))?.bytes());
-    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone() };
+    // A batch binary contains the runtime crate, so its key covers how that crate is built.
+    shared.extend(RUNTIME_ROOT.bytes());
+    shared.extend(serde_json::to_vec(&RUNTIME_COMMAND)?);
+    let runtime = output.join("libunit_runtime.rlib");
+    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime };
+    if let Err(error) = builder.runtime() {
+        if let Some(ready) = &ready {
+            let _ = fs::File::create(ready.join("build.failed"));
+        }
+        return Err(error.context("Cannot compile the runtime crate of the batches"));
+    }
     // The largest batches first, so the last worker is busy for less time; a
     // pipelined run builds in the order the runner will claim them.
     let order: Vec<usize> = match order {

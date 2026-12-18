@@ -1,11 +1,11 @@
 // Data-only transport for standalone Rust tests of trusted PHP application services.
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+pub use std::io::{BufRead, BufReader, Write};
+pub use std::process::{Child, Command, Stdio};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Callback(usize),
     Object(u64),
     Stream(u64),
@@ -16,15 +16,15 @@ pub(crate) enum Value {
     Text(Vec<u8>),
     Array(Vec<(Value, Value)>),
 }
-use Value::*;
+pub use Value::*;
 
-fn text(s: &str) -> Value {
+pub fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
 }
 
 // Large fixtures often consist of repeated HTML or a short binary header
 // followed by padding. A candidate is only valid if every byte matches.
-fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if !(65_536..=33_554_432).contains(&bytes.len()) {
         return None;
     }
@@ -40,7 +40,7 @@ fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-fn write_hex(bytes: &[u8], out: &mut String) {
+pub fn write_hex(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.reserve(bytes.len() * 2 + 1);
     for &byte in bytes {
@@ -49,7 +49,7 @@ fn write_hex(bytes: &[u8], out: &mut String) {
     }
 }
 
-fn read_hex(data: &str) -> Result<Vec<u8>> {
+pub fn read_hex(data: &str) -> Result<Vec<u8>> {
     if data.len() % 2 != 0 {
         return Err("invalid hex length".into());
     }
@@ -75,7 +75,7 @@ fn read_hex(data: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn expand_periodic(data: &str) -> Result<Value> {
+pub fn expand_periodic(data: &str) -> Result<Value> {
     let (size, rest) = data.split_once(':').ok_or("missing size")?;
     let (head, period) = rest.split_once(':').ok_or("missing period")?;
     let len = size.parse::<usize>()?;
@@ -100,7 +100,7 @@ fn expand_periodic(data: &str) -> Result<Value> {
 }
 
 impl Value {
-    fn numeric(&self) -> bool {
+    pub fn numeric(&self) -> bool {
         match self {
             Int(_) | Float(_) => true,
             Text(bytes) => {
@@ -118,7 +118,7 @@ impl Value {
         }
     }
 
-    fn truthy(&self) -> bool {
+    pub fn truthy(&self) -> bool {
         match self {
             Null | Bool(false) | Int(0) => false,
             Float(f) => *f != 0.0,
@@ -128,7 +128,7 @@ impl Value {
         }
     }
 
-    fn map_values(self, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Self> {
+    pub fn map_values(self, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Self> {
         let Array(entries) = self else {
             return Err("array_map needs an array".into());
         };
@@ -139,7 +139,7 @@ impl Value {
         Ok(Array(output))
     }
 
-    fn concat_bytes(self) -> Result<Vec<u8>> {
+    pub fn concat_bytes(self) -> Result<Vec<u8>> {
         match self {
             Text(bytes) => Ok(bytes),
             Int(n) => Ok(n.to_string().into_bytes()),
@@ -149,7 +149,7 @@ impl Value {
         }
     }
 
-    fn binary(self, op: &str, rhs: Value) -> Result<Value> {
+    pub fn binary(self, op: &str, rhs: Value) -> Result<Value> {
         Ok(match (op, self, rhs) {
             ("concat", left, right) => {
                 let mut a = left.concat_bytes()?;
@@ -177,12 +177,12 @@ impl Value {
 
     // Numeric strings, objects and other coercible offsets need PHP semantics.
     // PHP stores these offsets as they are. Numeric strings, floats and booleans become other keys.
-    fn plain_offset(&self) -> bool {
+    pub fn plain_offset(&self) -> bool {
         matches!(self, Int(_)) || matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
             .iter().any(|byte| !byte.is_ascii_digit()))
     }
 
-    fn plain_entry(&self, key: &Value) -> Option<&Value> {
+    pub fn plain_entry(&self, key: &Value) -> Option<&Value> {
         if let Array(items) = self {
             return items.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         }
@@ -190,7 +190,7 @@ impl Value {
     }
 
     // Read an array that stays in its Rust local. None means that PHP has to decide.
-    fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
+    pub fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
         let mut value = self;
         for key in keys {
             if !matches!(key, Int(_)) && !key.plain_offset() {
@@ -211,7 +211,7 @@ impl Value {
         }
     }
 
-    fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
+    pub fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
         if !matches!(self, Array(_)) || !inner.plain_offset() || !outer.plain_offset() {
             return None;
         }
@@ -224,7 +224,7 @@ impl Value {
 
     // Only descend into native arrays. Any unsupported intermediate value
     // falls back to the original binding without changing the arguments.
-    fn set_path(&mut self, keys: &[Value], value: &Value, coalesce: bool) -> bool {
+    pub fn set_path(&mut self, keys: &[Value], value: &Value, coalesce: bool) -> bool {
         let Array(items) = self else { return false };
         let Some((key, path)) = keys.split_first() else {
             return false;
@@ -249,11 +249,11 @@ impl Value {
         slot.set_path(path, value, coalesce)
     }
 
-    fn is_list(&self) -> bool {
+    pub fn is_list(&self) -> bool {
         matches!(self, Array(items) if items.iter().enumerate().all(|(i, (k, _))| *k == Int(i as i64)))
     }
 
-    fn push_item(&mut self, item: Value) -> Result<()> {
+    pub fn push_item(&mut self, item: Value) -> Result<()> {
         let Array(items) = self else {
             return Err("expected list for append".into());
         };
@@ -261,7 +261,7 @@ impl Value {
         Ok(())
     }
 
-    fn put(&mut self, key: Value, value: Value) -> Result<()> {
+    pub fn put(&mut self, key: Value, value: Value) -> Result<()> {
         let Array(items) = self else {
             return Err("expected array for keyed write".into());
         };
@@ -273,7 +273,7 @@ impl Value {
         Ok(())
     }
     #[track_caller]
-    fn get(&self, key: &Value) -> Result<Value> {
+    pub fn get(&self, key: &Value) -> Result<Value> {
         let line = std::panic::Location::caller().line();
         // PHP indexes strings by byte, including negative offsets from the end.
         if let (Text(bytes), Int(offset)) = (self, key) {
@@ -306,7 +306,7 @@ impl Value {
             .ok_or_else(|| format!("missing array key at generated line {line}").into())
     }
 
-    fn encode(&self, out: &mut String) {
+    pub fn encode(&self, out: &mut String) {
         match self {
             Callback(id) => out.push_str(&format!("c{id} ")),
             Stream(id) => out.push_str(&format!("r{id} ")),
@@ -355,7 +355,7 @@ impl Value {
         }
     }
 
-    fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Result<Self> {
+    pub fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Result<Self> {
         if depth > 64 {
             return Err("nested response".into());
         }
@@ -413,7 +413,7 @@ impl Value {
         })
     }
 
-    fn has_key(&self, key: &[u8]) -> bool {
+    pub fn has_key(&self, key: &[u8]) -> bool {
         fn lookup<'a>(value: &'a Value, segment: &[u8]) -> Option<&'a Value> {
             let Array(entries) = value else { return None };
             entries.iter().find_map(|(key, item)| match key {
@@ -430,7 +430,7 @@ impl Value {
                 .is_some()
     }
 
-    fn number(&self) -> Result<f64> {
+    pub fn number(&self) -> Result<f64> {
         match self {
             Float(n) => Ok(*n),
             Int(n) if n.unsigned_abs() <= (1 << 53) => Ok(*n as f64),
@@ -438,7 +438,7 @@ impl Value {
         }
     }
 
-    fn check(&self, method: &str, want: &Value) -> Result<bool> {
+    pub fn check(&self, method: &str, want: &Value) -> Result<bool> {
         Ok(match (method, self, want) {
             ("subsetEqual", Int(a), Int(b)) => a == b,
             ("subsetEqual", Float(a), Int(b)) if b.unsigned_abs() <= (1 << 53) => *a == *b as f64,
@@ -492,16 +492,16 @@ impl Value {
 
 /// What a test can assert on a response without asking PHP again.
 #[allow(dead_code)]
-struct Response {
-    status: i64,
-    headers: Vec<(Vec<u8>, Vec<u8>)>,
+pub struct Response {
+    pub status: i64,
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     // None for a streamed or binary response.
-    body: Option<Vec<u8>>,
-    json: std::cell::OnceCell<Option<Value>>,
+    pub body: Option<Vec<u8>>,
+    pub json: std::cell::OnceCell<Option<Value>>,
 }
 
 impl Response {
-    fn remember(id: u64, parts: Value) -> Result<()> {
+    pub fn remember(id: u64, parts: Value) -> Result<()> {
         let Array(parts) = parts else { return Err("invalid response".into()) };
         let mut parts = parts.into_iter().map(|(_, part)| part);
         let (Some(Int(status)), Some(Array(headers)), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
@@ -519,17 +519,17 @@ impl Response {
 }
 
 /// A PhpToken. Tests that read source code ask for these many times.
-struct SourceToken {
-    id: Value,
-    text: Value,
-    line: Value,
-    pos: Value,
-    ignorable: Value,
+pub struct SourceToken {
+    pub id: Value,
+    pub text: Value,
+    pub line: Value,
+    pub pos: Value,
+    pub ignorable: Value,
 }
 
 impl SourceToken {
     // None when PHP must answer: another object, or an argument PHP would reject.
-    fn read(op: &str, args: &[Value]) -> Option<Value> {
+    pub fn read(op: &str, args: &[Value]) -> Option<Value> {
         let Some(Object(object)) = args.first() else { return None };
         SOURCE_TOKENS.with_borrow(|all| {
             let token = all.get(object)?;
@@ -545,7 +545,7 @@ impl SourceToken {
         })
     }
 
-    fn is(&self, kind: &Value) -> Option<bool> {
+    pub fn is(&self, kind: &Value) -> Option<bool> {
         match kind {
             Int(_) => Some(self.id == *kind),
             Text(_) => Some(self.text == *kind),
@@ -565,17 +565,17 @@ impl SourceToken {
     }
 }
 
-struct ServiceException {
+pub struct ServiceException {
     // None for the teardown request, which has no generated binding.
-    binding: Option<usize>,
-    code: Option<&'static str>,
-    classes: Value,
-    message: Value,
-    exception: Value,
+    pub binding: Option<usize>,
+    pub code: Option<&'static str>,
+    pub classes: Value,
+    pub message: Value,
+    pub exception: Value,
 }
 
 // Name the PHP that threw, so that a failure reads without the generated files.
-fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
+pub fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
     if let Some(service) = error.downcast_mut::<ServiceException>() {
         if service.binding == Some(id) {
             service.code = Some(code);
@@ -589,7 +589,7 @@ fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str)
 // The id of a snippet: its file in the batch, and a hash of the code and its
 // argument names. `cargo laravel-test suite` computes the same one.
 #[allow(dead_code)]
-const fn php_id(scope: usize, strict: bool, code: &str) -> usize {
+pub const fn php_id(scope: usize, strict: bool, code: &str) -> usize {
     let bytes = code.as_bytes();
     let mut hash: u64 = if strict { 0x9ae1_6a3b_2f90_404f } else { 0xcbf2_9ce4_8422_2325 };
     let mut i = 0;
@@ -623,6 +623,7 @@ impl From<&Value> for Value {
 
 /// `php!(app, "$user->update($data)", user, data = array!["name" => "X"])`
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php {
     ($app:expr, $code:literal; $args:expr) => {{
         let id = php_id(PHP_FILE, false, $code);
@@ -634,6 +635,7 @@ macro_rules! php {
     }};
 }
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_strict {
     ($app:expr, $code:literal; $args:expr) => {{
         let id = php_id(PHP_FILE, true, $code);
@@ -646,6 +648,7 @@ macro_rules! php_strict {
 }
 /// Like php!, but Rust answers when it can do `$op` with these arguments itself.
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! scalar {
     ($app:expr, $op:literal, $code:literal; $args:expr) => {{
         let id = php_id(PHP_FILE, false, $code);
@@ -657,6 +660,7 @@ macro_rules! scalar {
     }};
 }
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! scalar_strict {
     ($app:expr, $op:literal, $code:literal; $args:expr) => {{
         let id = php_id(PHP_FILE, true, $code);
@@ -668,6 +672,7 @@ macro_rules! scalar_strict {
     }};
 }
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_arg {
     ($name:ident) => {
         $name.clone()
@@ -678,6 +683,7 @@ macro_rules! php_arg {
 }
 /// A PHP string with values in place of each {}: text!(app, "/users/{}", &id)?
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! text {
     ($app:expr, $format:literal $(, $value:expr)* $(,)?) => {{
         let values = vec![$(Value::from($value)),*];
@@ -687,6 +693,7 @@ macro_rules! text {
 /// An enum of the application, with PHP's case names:
 /// `php_enum! { pub enum Status: &'static str { ACTIVE = "active" } }`
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_enum {
     (pub enum $name:ident { $($case:ident),* $(,)? }) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
@@ -710,19 +717,23 @@ macro_rules! php_enum {
 }
 // The suite build reads these: imports and functions of the generated PHP.
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_use {
     ($($name:tt)*) => {};
 }
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_items {
     ($code:literal) => {};
 }
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_items_strict {
     ($code:literal) => {};
 }
 /// A PHP array with keys.
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! array {
     ($($key:expr => $value:expr),* $(,)?) => {
         Array(vec![$((Value::from($key), Value::from($value))),*])
@@ -730,6 +741,7 @@ macro_rules! array {
 }
 /// A PHP list.
 #[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! list {
     ($($value:expr),* $(,)?) => {
         Array([$(Value::from($value)),*].into_iter().enumerate().map(|(i, v): (usize, Value)| (Int(i as i64), v)).collect())
@@ -772,7 +784,7 @@ impl std::fmt::Display for ServiceException {
 impl std::error::Error for ServiceException {}
 
 #[derive(Debug)]
-struct Skipped(String);
+pub struct Skipped(String);
 
 impl std::fmt::Display for Skipped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -782,14 +794,14 @@ impl std::fmt::Display for Skipped {
 
 impl std::error::Error for Skipped {}
 
-fn skip_case(reason: Value) -> Result<()> {
+pub fn skip_case(reason: Value) -> Result<()> {
     let Text(bytes) = reason else {
         return Err("skip reason must be text".into());
     };
     Err(Box::new(Skipped(String::from_utf8(bytes)?)))
 }
 
-fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
+pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
         let error = error.downcast::<ServiceException>()?;
@@ -805,11 +817,11 @@ fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) 
     Ok(())
 }
 
-fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
+pub fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     checked_exception(result, class, message).map(|_| ())
 }
 
-fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
+pub fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
     let error = result
         .err()
         .ok_or("service did not throw")?
@@ -827,12 +839,12 @@ fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -
     Ok(error.exception)
 }
 
-type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
+pub type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
 
 // Closing a duplicate descriptor alone leaves the read half holding a writer.
 // PHP must observe EOF even when Rust is still draining a failed case.
 #[cfg(unix)]
-struct SocketWriter(std::os::unix::net::UnixStream);
+pub struct SocketWriter(std::os::unix::net::UnixStream);
 
 #[cfg(unix)]
 impl Write for SocketWriter {
@@ -854,21 +866,21 @@ impl Drop for SocketWriter {
 
 // Only completed, acknowledged sessions may return their transport to the pool.
 // Each libtest process serves one suite. Never cache callbacks or object handles.
-struct IdleChannel {
-    input: Box<dyn Write + Send>,
-    reader: BufReader<Box<dyn std::io::Read + Send>>,
-    lease: std::fs::File,
+pub struct IdleChannel {
+    pub input: Box<dyn Write + Send>,
+    pub reader: BufReader<Box<dyn std::io::Read + Send>>,
+    pub lease: std::fs::File,
 }
 // Storage::fake clears a disk shared by all PHP workers of this test binary.
-static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
+pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 
 // Application-created exports use PHP's own sys_get_temp_dir(). Only a
 // fresh CLI process can give it a case-local root before PHP starts.
-struct CaseDirectory(std::path::PathBuf);
+pub struct CaseDirectory(std::path::PathBuf);
 
 impl CaseDirectory {
-    fn create() -> Result<Self> {
+    pub fn create() -> Result<Self> {
         let root = std::env::temp_dir().canonicalize()?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -890,29 +902,29 @@ impl Drop for CaseDirectory {
     }
 }
 
-pub(crate) struct Application {
-    helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
+pub struct Application {
+    pub helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
     // Factories reach the application of their case without naming it, as Laravel's do.
-    shared: std::rc::Rc<std::cell::RefCell<Connection>>,
+    pub shared: std::rc::Rc<std::cell::RefCell<Connection>>,
 }
 
-struct Connection {
-    tokens: std::collections::HashMap<usize, Value>,
-    _directory: Option<CaseDirectory>,
-    callbacks: Vec<CallbackFn>,
-    depth: usize,
-    child: Option<Child>,
-    persistent: bool,
-    input: Option<Box<dyn Write + Send>>,
-    reader: BufReader<Box<dyn std::io::Read + Send>>,
+pub struct Connection {
+    pub tokens: std::collections::HashMap<usize, Value>,
+    pub _directory: Option<CaseDirectory>,
+    pub callbacks: Vec<CallbackFn>,
+    pub depth: usize,
+    pub child: Option<Child>,
+    pub persistent: bool,
+    pub input: Option<Box<dyn Write + Send>>,
+    pub reader: BufReader<Box<dyn std::io::Read + Send>>,
     // Drop the lease after closing both ends of the case's transport.
-    lease: Option<std::fs::File>,
+    pub lease: Option<std::fs::File>,
 }
 
 // PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
 // Counts the assertions a case executed.
-type Checks = std::rc::Rc<std::cell::Cell<usize>>;
-trait RecordChecks {
+pub type Checks = std::rc::Rc<std::cell::Cell<usize>>;
+pub trait RecordChecks {
     fn record(&self, count: usize);
     fn report(&self);
     fn finish(&self, setup: usize) -> Result<()>;
@@ -936,20 +948,21 @@ impl RecordChecks for Checks {
 }
 /// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
 /// itself fails, such as one that PHP rejects.
-struct Expectation {
-    value: Value,
-    negated: bool,
+pub struct Expectation {
+    pub value: Value,
+    pub negated: bool,
 }
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! expectations {
     ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),*) => {
         #[allow(dead_code)]
         impl Expectation {
             $(#[track_caller]
-            fn $name(self) -> Result<()> {
+            pub fn $name(self) -> Result<()> {
                 self.matches($php, Null)
             })*
             $(#[track_caller]
-            fn $with(self, want: impl Into<Value>) -> Result<()> {
+            pub fn $with(self, want: impl Into<Value>) -> Result<()> {
                 self.matches($php_with, want.into())
             })*
         }
@@ -965,12 +978,12 @@ expectations! {
 }
 #[allow(dead_code)]
 impl Expectation {
-    fn not(mut self) -> Self {
+    pub fn not(mut self) -> Self {
         self.negated = !self.negated;
         self
     }
     #[track_caller]
-    fn matches(self, matcher: &str, want: Value) -> Result<()> {
+    pub fn matches(self, matcher: &str, want: Value) -> Result<()> {
         if self.value.check(matcher, &want)? == self.negated {
             let short = |value: &Value| {
                 let text = match value {
@@ -987,25 +1000,25 @@ impl Expectation {
 }
 thread_local! {
     // The case this thread runs. The batch runner sets it before each one.
-    static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    pub static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     // How long the case waited for a PHP process. It is not part of its duration.
-    static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
-    static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+    pub static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    pub static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
     // The HTTP responses of the case, by object. PHP sends each one once.
-    static RESPONSES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Response>>> = Default::default();
-    static SOURCE_TOKENS: std::cell::RefCell<std::collections::HashMap<u64, SourceToken>> = Default::default();
+    pub static RESPONSES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Response>>> = Default::default();
+    pub static SOURCE_TOKENS: std::cell::RefCell<std::collections::HashMap<u64, SourceToken>> = Default::default();
     // The assertions that test responses and the database count themselves.
-    static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[allow(dead_code)]
-fn report_checks(case: &str, checks: &Checks) {
+pub fn report_checks(case: &str, checks: &Checks) {
     if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
         eprintln!("{case}: {} checks", checks.get());
     }
 }
 // A case whose body ran no assertion fails, as PHPUnit reports it risky.
 #[allow(dead_code)]
-fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
+pub fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
     if checks.get() == setup {
         without_checks()?;
     }
@@ -1013,7 +1026,7 @@ fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
     Ok(())
 }
 #[allow(dead_code)]
-fn without_checks() -> Result<()> {
+pub fn without_checks() -> Result<()> {
     if ASSERTED.get() > 0 {
         return Ok(());
     }
@@ -1026,11 +1039,11 @@ fn without_checks() -> Result<()> {
 
 impl Application {
     #[allow(dead_code)]
-    fn helper_context(&mut self) -> &mut Self {
+    pub fn helper_context(&mut self) -> &mut Self {
         self
     }
 
-    fn with(connection: Connection) -> Self {
+    pub fn with(connection: Connection) -> Self {
         let shared = std::rc::Rc::new(std::cell::RefCell::new(connection));
         CURRENT.set(std::rc::Rc::downgrade(&shared));
         Self { helper_locals: Default::default(), shared }
@@ -1038,12 +1051,12 @@ impl Application {
 
     /// The application of the case that this thread runs.
     #[allow(dead_code)]
-    fn current() -> Result<Self> {
+    pub fn current() -> Result<Self> {
         let shared = CURRENT.with_borrow(std::rc::Weak::upgrade).ok_or("no application is running")?;
         Ok(Self { helper_locals: Default::default(), shared })
     }
 
-    fn isolated() -> Result<Self> {
+    pub fn isolated() -> Result<Self> {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
             // The benchmark supervisor rotates sys_temp_dir in a fresh child.
             // Never opt into this on a persistent channel or a shared slot.
@@ -1059,21 +1072,21 @@ impl Application {
     }
 
     #[allow(dead_code)]
-    fn for_case() -> Result<Self> {
+    pub fn for_case() -> Result<Self> {
         Self::start_case(CASE.get())
     }
 
     #[allow(dead_code)]
-    fn for_isolated_case() -> Result<Self> {
+    pub fn for_isolated_case() -> Result<Self> {
         Self::start_isolated(CASE.get())
     }
 
     #[allow(dead_code)]
-    fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+    pub fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         self.scalar(op, id, args).map_err(|error| located(error, id, code))
     }
 
-    fn format_text(&mut self, format: &str, values: Vec<Value>) -> Result<Value> {
+    pub fn format_text(&mut self, format: &str, values: Vec<Value>) -> Result<Value> {
         let mut out = Vec::new();
         let mut values = values.into_iter();
         let mut chars = format.chars();
@@ -1098,7 +1111,7 @@ impl Application {
     /// A case that needs its own PHP process. A pool runs it in a private slot,
     /// which the batch report lists; elsewhere it starts PHP itself.
     #[allow(dead_code)]
-    fn start_isolated(name: &'static str) -> Result<Self> {
+    pub fn start_isolated(name: &'static str) -> Result<Self> {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some()
             && std::env::var_os("UNIT_OCTANE_CHANNELS").is_some()
         {
@@ -1107,19 +1120,19 @@ impl Application {
         Self::isolated()
     }
 
-    fn start() -> Result<Self> {
+    pub fn start() -> Result<Self> {
         Self::start_with(None)
     }
 
-    pub(crate) fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
+    pub fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
         Self::open(bindings, "")
     }
 
-    fn start_case(name: &'static str) -> Result<Self> {
+    pub fn start_case(name: &'static str) -> Result<Self> {
         Self::open(None, name)
     }
 
-    fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
+    pub fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -1218,7 +1231,7 @@ impl Application {
         Self::cli(None, bindings)
     }
 
-    fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
+    pub fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
         let bindings = match bindings {
             Some(path) => path.to_owned(),
             None => std::env::current_exe()?.with_file_name("bindings.php"),
@@ -1226,7 +1239,7 @@ impl Application {
         Self::spawn(directory, bindings, Command::new("php"))
     }
 
-    fn spawn(
+    pub fn spawn(
         directory: Option<CaseDirectory>,
         bindings: std::path::PathBuf,
         mut command: Command,
@@ -1264,7 +1277,7 @@ impl Application {
         }))
     }
 
-    fn register(
+    pub fn register(
         &mut self,
         callback: impl Fn(&mut Self, Vec<Value>) -> Result<Value> + 'static,
     ) -> Value {
@@ -1274,7 +1287,7 @@ impl Application {
         Callback(id)
     }
 
-    fn dispatch(&mut self, request: &str) -> Result<Value> {
+    pub fn dispatch(&mut self, request: &str) -> Result<Value> {
         if self.shared.borrow().depth >= 32 {
             return Err("callback recursion limit".into());
         }
@@ -1292,7 +1305,7 @@ impl Application {
     }
 
     // Keep common token-loop operations local. PHP handles coercions and overflow.
-    fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
         if op.starts_with("token_") {
             if let Some(value) = SourceToken::read(op, &args) {
                 return Ok(value);
@@ -1446,7 +1459,7 @@ impl Application {
         self.call(id, args)
     }
 
-    pub(crate) fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
@@ -1455,14 +1468,14 @@ impl Application {
         self.request(Some(id), &input)
     }
 
-    fn write(&self, frame: &str) -> Result<()> {
+    pub fn write(&self, frame: &str) -> Result<()> {
         let mut connection = self.shared.borrow_mut();
         connection.input.as_mut().ok_or("missing input pipe")?.write_all(frame.as_bytes())?;
         Ok(())
     }
 
     // Serve callbacks until PHP answers the request.
-    fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
+    pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
         self.write(input)?;
         let mut line = String::new();
         loop {
@@ -1516,7 +1529,7 @@ impl Application {
         Ok(value)
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
         // be Rust closures, so run them while this side still serves callbacks.
         self.request(None, "teardown\n")?;
@@ -1570,7 +1583,7 @@ impl Application {
 /// This thread has no more cases. Give its PHP process back and tell the pool,
 /// which starts the next binary on it.
 #[allow(dead_code)]
-fn retire_worker() {
+pub fn retire_worker() {
     #[cfg(unix)]
     if std::env::var_os("UNIT_OCTANE_SHARED").is_some() {
         if let Ok(mut pool) = std::fs::File::options().write(true).open("/dev/fd/3") {
@@ -1593,7 +1606,7 @@ impl Drop for Connection {
     }
 }
 
-fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
+pub fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
     let Array(rows) = rows else {
         return Err("invalid architecture facts".into());
     };
@@ -1635,7 +1648,7 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
     Ok(())
 }
 
-fn check_preset(groups: &Value) -> Result<()> {
+pub fn check_preset(groups: &Value) -> Result<()> {
     fn string(value: &Value) -> Result<&str> {
         let Text(bytes) = value else {
             return Err("expected architecture symbol".into());
@@ -1693,7 +1706,7 @@ fn check_preset(groups: &Value) -> Result<()> {
     Ok(())
 }
 
-fn local_store_unavailable() -> bool {
+pub fn local_store_unavailable() -> bool {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;

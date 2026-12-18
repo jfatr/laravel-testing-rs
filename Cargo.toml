@@ -72,6 +72,10 @@ rustls = {version="0.23", default-features=false,features=["ring","std"]}
 [features]
 octane-lab = []
 
+# The suite build compiles migration/unit as its own crate, which exports the macros.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)"] }
+
 [[test]]
 name = "contract"
 required-features = ["octane-lab"]

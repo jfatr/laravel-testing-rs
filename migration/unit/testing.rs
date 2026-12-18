@@ -2,7 +2,7 @@
 // A test that only uses this API can later run against the application in Rust.
 
 /// Run a future whose steps finish at once, as those of this bridge do.
-fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+pub fn run<T>(future: impl std::future::Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     match future.as_mut().poll(&mut context) {
@@ -12,7 +12,7 @@ fn run<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 /// Finish at once a request, a model or a database check, as a test that could await it would.
-trait Now {
+pub trait Now {
     type Output;
     fn now(self) -> Self::Output;
 }
@@ -24,15 +24,15 @@ impl<F: std::future::IntoFuture> Now for F {
     }
 }
 
-const STEP: usize = 1 << 62;
+pub const STEP: usize = 1 << 62;
 
 impl Application {
-    fn step(&mut self, step: usize, name: &'static str, args: Vec<Value>) -> Result<Value> {
+    pub fn step(&mut self, step: usize, name: &'static str, args: Vec<Value>) -> Result<Value> {
         self.php(STEP + step, name, args)
     }
 }
 
-fn null(value: Option<Value>) -> Value {
+pub fn null(value: Option<Value>) -> Value {
     value.unwrap_or(Null)
 }
 
@@ -50,6 +50,7 @@ impl From<String> for Value {
 }
 
 /// `json!({ "title": "X", "tags": ["a", "b"], "owner": null })`
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! json {
     (null) => { Null };
     ([ $($item:tt),* $(,)? ]) => { list![$(json!($item)),*] };
@@ -62,53 +63,53 @@ macro_rules! json {
 // --- Requests --------------------------------------------------------------
 
 impl Application {
-    fn get(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
+    pub fn get(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
         TestRequest::new(self, "GET", uri.into())
     }
-    fn post(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
+    pub fn post(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
         TestRequest::new(self, "POST", uri.into())
     }
-    fn put(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
+    pub fn put(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
         TestRequest::new(self, "PUT", uri.into())
     }
-    fn patch(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
+    pub fn patch(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
         TestRequest::new(self, "PATCH", uri.into())
     }
-    fn delete(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
+    pub fn delete(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
         TestRequest::new(self, "DELETE", uri.into())
     }
 }
 
-struct TestRequest<'a> {
-    app: &'a mut Application,
-    method: &'static str,
-    uri: Value,
-    json: bool,
-    body: Value,
-    headers: Value,
-    user: Value,
-    guard: Value,
+pub struct TestRequest<'a> {
+    pub app: &'a mut Application,
+    pub method: &'static str,
+    pub uri: Value,
+    pub json: bool,
+    pub body: Value,
+    pub headers: Value,
+    pub user: Value,
+    pub guard: Value,
 }
 
 impl<'a> TestRequest<'a> {
-    fn new(app: &'a mut Application, method: &'static str, uri: Value) -> Self {
+    pub fn new(app: &'a mut Application, method: &'static str, uri: Value) -> Self {
         let empty = || Array(Vec::new());
         Self { app, method, uri, json: false, body: empty(), headers: empty(), user: Null, guard: Null }
     }
 
     /// Send a JSON body, and ask for a JSON response.
-    fn json(mut self, body: impl Into<Value>) -> Self {
+    pub fn json(mut self, body: impl Into<Value>) -> Self {
         self.json = true;
         self.body = body.into();
         self
     }
 
-    fn form(mut self, body: impl Into<Value>) -> Self {
+    pub fn form(mut self, body: impl Into<Value>) -> Self {
         self.body = body.into();
         self
     }
 
-    fn header(mut self, name: &str, value: impl Into<Value>) -> Self {
+    pub fn header(mut self, name: &str, value: impl Into<Value>) -> Self {
         // Laravel's getJson() is a request that accepts JSON.
         if name == "accept" && self.method == "GET" {
             self.json = true;
@@ -119,19 +120,19 @@ impl<'a> TestRequest<'a> {
     }
 
     /// Send the request as this user. PHP's tests stay logged in for the requests after it.
-    fn acting_as(mut self, user: &Value) -> Self {
+    pub fn acting_as(mut self, user: &Value) -> Self {
         self.user = user.clone();
         self
     }
 
     /// The guard of [`acting_as`](Self::acting_as), when the test names one.
-    fn guard(mut self, name: impl Into<Value>) -> Self {
+    pub fn guard(mut self, name: impl Into<Value>) -> Self {
         self.guard = name.into();
         self
     }
 
     /// Send the request where a test can't await it, such as in a callback.
-    fn wait(self) -> Result<Value> {
+    pub fn wait(self) -> Result<Value> {
         let kind = text(if self.json { "json" } else { "" });
         let args = vec![text(self.method), self.uri, kind, self.body, self.headers, self.user, self.guard];
         self.app.step(0, "the request", args)
@@ -152,6 +153,7 @@ impl<'a> std::future::IntoFuture for TestRequest<'a> {
 // --- Models ----------------------------------------------------------------
 
 /// `models! { App::Models::Issue; App::Models::User; }`
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! models {
     ($($($part:ident)::+ $(as $alias:ident)?;)*) => { $(models!(@ [$($alias)?] [stringify!($($part)::+)] $($part)::+);)* };
     (@ [] [$name:expr] $model:ident) => { models!(@struct $model $name); };
@@ -165,41 +167,42 @@ macro_rules! models {
     };
 }
 
-struct Factory {
-    model: &'static str,
-    count: Value,
+pub struct Factory {
+    pub model: &'static str,
+    pub count: Value,
 }
 
 impl Factory {
-    fn count(mut self, count: impl Into<Value>) -> Self {
+    pub fn count(mut self, count: impl Into<Value>) -> Self {
         self.count = count.into();
         self
     }
 
-    fn create(self) -> Create {
+    pub fn create(self) -> Create {
         Create { factory: self, attributes: Vec::new() }
     }
 }
 
 /// `create!(Issue::factory() { title: "X" }).await?`
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! create {
     ($model:ident :: factory() { $($column:ident : $value:expr),* $(,)? }) => {
         $model::factory().create()$(.set(stringify!($column), $value))*
     };
 }
 
-struct Create {
-    factory: Factory,
-    attributes: Vec<(Value, Value)>,
+pub struct Create {
+    pub factory: Factory,
+    pub attributes: Vec<(Value, Value)>,
 }
 
 impl Create {
-    fn set(mut self, column: &str, value: impl Into<Value>) -> Self {
+    pub fn set(mut self, column: &str, value: impl Into<Value>) -> Self {
         self.attributes.push((text(column.strip_prefix("r#").unwrap_or(column)), value.into()));
         self
     }
 
-    fn wait(self) -> Result<Value> {
+    pub fn wait(self) -> Result<Value> {
         let class: String = self.factory.model.split("::").map(str::trim).collect::<Vec<_>>().join("\\");
         Application::current()?.step(1, "the factory", vec![class.into(), self.factory.count, Array(self.attributes)])
     }
@@ -217,43 +220,43 @@ impl std::future::IntoFuture for Create {
 // --- Database --------------------------------------------------------------
 
 impl Application {
-    fn assert_database_has(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
+    pub fn assert_database_has(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
         DatabaseAssertion { app: self, step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(true), connection: Null }
     }
-    fn assert_database_missing(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
+    pub fn assert_database_missing(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
         DatabaseAssertion { app: self, step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(false), connection: Null }
     }
-    fn assert_database_count(&mut self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion<'_> {
+    pub fn assert_database_count(&mut self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion<'_> {
         DatabaseAssertion { app: self, step: 3, table: table.into(), columns: None, expected: count.into(), connection: Null }
     }
-    fn assert_database_empty(&mut self, table: impl Into<Value>) -> DatabaseAssertion<'_> {
+    pub fn assert_database_empty(&mut self, table: impl Into<Value>) -> DatabaseAssertion<'_> {
         self.assert_database_count(table, 0)
     }
-    fn assert_model_exists(&mut self, model: &Value) -> DatabaseAssertion<'_> {
+    pub fn assert_model_exists(&mut self, model: &Value) -> DatabaseAssertion<'_> {
         DatabaseAssertion { app: self, step: 4, table: model.clone(), columns: None, expected: Bool(true), connection: Null }
     }
-    fn assert_model_missing(&mut self, model: &Value) -> DatabaseAssertion<'_> {
+    pub fn assert_model_missing(&mut self, model: &Value) -> DatabaseAssertion<'_> {
         DatabaseAssertion { app: self, step: 4, table: model.clone(), columns: None, expected: Bool(false), connection: Null }
     }
 }
 
-struct DatabaseAssertion<'a> {
-    app: &'a mut Application,
-    step: usize,
-    table: Value,
-    columns: Option<Value>,
-    expected: Value,
-    connection: Value,
+pub struct DatabaseAssertion<'a> {
+    pub app: &'a mut Application,
+    pub step: usize,
+    pub table: Value,
+    pub columns: Option<Value>,
+    pub expected: Value,
+    pub connection: Value,
 }
 
 impl DatabaseAssertion<'_> {
-    fn connection(mut self, name: impl Into<Value>) -> Self {
+    pub fn connection(mut self, name: impl Into<Value>) -> Self {
         self.connection = name.into();
         self
     }
 
     #[track_caller]
-    fn check(self) -> Result<()> {
+    pub fn check(self) -> Result<()> {
         asserted();
         let table = shown(&self.table);
         let columns = self.columns.as_ref().map(shown).unwrap_or_default();
@@ -266,7 +269,7 @@ impl DatabaseAssertion<'_> {
     }
 
     #[track_caller]
-    fn wait(self) -> Result<()> {
+    pub fn wait(self) -> Result<()> {
         self.check()
     }
 }
@@ -283,12 +286,12 @@ impl std::future::IntoFuture for DatabaseAssertion<'_> {
 
 // --- Responses -------------------------------------------------------------
 
-fn asserted() {
+pub fn asserted() {
     ASSERTED.set(ASSERTED.get() + 1);
 }
 
 // A value in a failure message, as JSON.
-fn shown(value: &Value) -> String {
+pub fn shown(value: &Value) -> String {
     let mut out = String::new();
     show(value, &mut out);
     if out.chars().count() > 2000 {
@@ -297,7 +300,7 @@ fn shown(value: &Value) -> String {
     out
 }
 
-fn show(value: &Value, out: &mut String) {
+pub fn show(value: &Value, out: &mut String) {
     match value {
         Null => out.push_str("null"),
         Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -324,30 +327,31 @@ fn show(value: &Value, out: &mut String) {
 }
 
 impl Response {
-    fn excerpt(&self) -> String {
+    pub fn excerpt(&self) -> String {
         let body = self.body.as_deref().map(String::from_utf8_lossy).unwrap_or_else(|| "a streamed body".into());
         format!("The response was {} with the body:\n{}", self.status, body.chars().take(2000).collect::<String>())
     }
 
-    fn header(&self, name: &str) -> Option<String> {
+    pub fn header(&self, name: &str) -> Option<String> {
         self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes())).map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     }
 
     #[track_caller]
-    fn text(&self) -> std::borrow::Cow<'_, str> {
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(self.body.as_deref().expect("the response is streamed, so it has no text"))
     }
 
     #[track_caller]
-    fn json(&self) -> &Value {
+    pub fn json(&self) -> &Value {
         self.body_json().unwrap_or_else(|| panic!("expected a JSON response\n\n{}", self.excerpt()))
     }
 }
 
+#[cfg_attr(unit_runtime, macro_export)]
 macro_rules! assert_statuses {
     ($($name:ident => $status:literal,)*) => {
         $(#[track_caller]
-        fn $name(&self) -> &Self {
+        pub fn $name(&self) -> &Self {
             self.assert_status($status)
         })*
     };
@@ -355,7 +359,7 @@ macro_rules! assert_statuses {
 
 impl Application {
     /// Run the PHP of one step. The suite build wrote it to a file under this id.
-    fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+    pub fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         if code == "$this" {
             // The test's own object, the same one for the whole case.
             if let Some(test) = self.shared.borrow().tokens.get(&usize::MAX) {
@@ -376,7 +380,7 @@ impl Application {
 
 impl Response {
     // What these steps read of a response. PHP answers the others, and reports an invalid body.
-    fn answer(&self, code: &str) -> Option<Value> {
+    pub fn answer(&self, code: &str) -> Option<Value> {
         let code = code.replace("(static fn(TestResponse $v) => $v)", "");
         let read = |before: &str, after: &str| {
             let name = code.strip_prefix(before)?.strip_suffix(after)?.trim_start_matches('(').trim_end_matches(')');
@@ -400,7 +404,7 @@ impl Response {
         plain.then(|| self.body_json().map(|json| descend(json, path)))?
     }
 
-    fn body_json(&self) -> Option<&Value> {
+    pub fn body_json(&self) -> Option<&Value> {
         self.json.get_or_init(|| parse_json(self.body.as_deref()?).filter(|json| !matches!(json, Null | Bool(false)))).as_ref()
     }
 }
@@ -408,14 +412,14 @@ impl Response {
 // A translated test keeps every PHP value in a Value, also its responses.
 impl Value {
     #[track_caller]
-    fn response(&self) -> std::rc::Rc<Response> {
+    pub fn response(&self) -> std::rc::Rc<Response> {
         asserted();
         let Object(id) = self else { panic!("expected an HTTP response, got {}", shown(self)) };
         RESPONSES.with_borrow(|all| all.get(id).cloned()).expect("expected an HTTP response, got another PHP object")
     }
 
     #[track_caller]
-    fn assert_status(&self, expected: impl Into<Value>) -> &Self {
+    pub fn assert_status(&self, expected: impl Into<Value>) -> &Self {
         let (response, expected) = (self.response(), expected.into());
         assert!(Int(response.status) == expected, "expected the status {}\n\n{}", shown(&expected), response.excerpt());
         self
@@ -433,29 +437,29 @@ impl Value {
     }
 
     #[track_caller]
-    fn assert_status_class(&self, class: i64, name: &str) -> &Self {
+    pub fn assert_status_class(&self, class: i64, name: &str) -> &Self {
         let response = self.response();
         assert!(response.status / 100 == class, "expected a {name} status\n\n{}", response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_successful(&self) -> &Self {
+    pub fn assert_successful(&self) -> &Self {
         self.assert_status_class(2, "successful")
     }
 
     #[track_caller]
-    fn assert_client_error(&self) -> &Self {
+    pub fn assert_client_error(&self) -> &Self {
         self.assert_status_class(4, "client error")
     }
 
     #[track_caller]
-    fn assert_server_error(&self) -> &Self {
+    pub fn assert_server_error(&self) -> &Self {
         self.assert_status_class(5, "server error")
     }
 
     #[track_caller]
-    fn assert_no_content(&self) -> &Self {
+    pub fn assert_no_content(&self) -> &Self {
         self.assert_status(204);
         let response = self.response();
         assert!(response.body.as_ref().is_some_and(Vec::is_empty), "expected an empty body\n\n{}", response.excerpt());
@@ -463,7 +467,7 @@ impl Value {
     }
 
     #[track_caller]
-    fn assert_header(&self, name: &str, expected: impl Into<Value>) -> &Self {
+    pub fn assert_header(&self, name: &str, expected: impl Into<Value>) -> &Self {
         let (response, expected) = (self.response(), String::from_utf8_lossy(&expected.into().concat_bytes().expect("a header is text")).into_owned());
         let actual = response.header(name);
         assert!(actual.as_ref().is_some_and(|actual| actual.to_lowercase() == expected.to_lowercase()), "expected the header {name} to be {expected:?}, but it's {actual:?}");
@@ -471,34 +475,34 @@ impl Value {
     }
 
     #[track_caller]
-    fn assert_header_present(&self, name: &str) -> &Self {
+    pub fn assert_header_present(&self, name: &str) -> &Self {
         assert!(self.response().header(name).is_some(), "expected the header {name}");
         self
     }
 
     #[track_caller]
-    fn assert_header_missing(&self, name: &str) -> &Self {
+    pub fn assert_header_missing(&self, name: &str) -> &Self {
         assert!(self.response().header(name).is_none(), "unexpected header {name}");
         self
     }
 
     /// Assert that the body has the text, escaped for HTML.
     #[track_caller]
-    fn assert_see(&self, text: impl Into<Value>) -> &Self {
+    pub fn assert_see(&self, text: impl Into<Value>) -> &Self {
         let (response, wanted) = (self.response(), escaped(text.into()));
         assert!(response.text().contains(&wanted), "expected the response to contain {wanted:?}\n\n{}", response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_dont_see(&self, text: impl Into<Value>) -> &Self {
+    pub fn assert_dont_see(&self, text: impl Into<Value>) -> &Self {
         let (response, unwanted) = (self.response(), escaped(text.into()));
         assert!(!response.text().contains(&unwanted), "expected the response not to contain {unwanted:?}\n\n{}", response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_json_path(&self, path: impl Into<Value>, expected: impl Into<Value>) -> &Self {
+    pub fn assert_json_path(&self, path: impl Into<Value>, expected: impl Into<Value>) -> &Self {
         let (response, path, expected) = (self.response(), path_of(path.into()), expected.into());
         let actual = descend(response.json(), &path);
         assert!(!holds_object(&expected), "{path} is compared with a PHP object: assert it in php!(...)");
@@ -508,26 +512,26 @@ impl Value {
 
     /// The value at a path of the JSON body, or null.
     #[track_caller]
-    fn json_path(&self, path: &str) -> Value {
+    pub fn json_path(&self, path: &str) -> Value {
         descend(self.response().json(), path)
     }
 
     #[track_caller]
-    fn assert_json_missing_path(&self, path: impl Into<Value>) -> &Self {
+    pub fn assert_json_missing_path(&self, path: impl Into<Value>) -> &Self {
         let (response, path) = (self.response(), path_of(path.into()));
         assert!(entry(response.json(), &path).is_none(), "unexpected {path} in the JSON response\n\n{}", response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_json_count(&self, count: impl Into<Value>) -> &Self {
+    pub fn assert_json_count(&self, count: impl Into<Value>) -> &Self {
         let response = self.response();
         assert_count(response.json(), count.into(), "the JSON response", &response);
         self
     }
 
     #[track_caller]
-    fn assert_json_count_at(&self, path: impl Into<Value>, count: impl Into<Value>) -> &Self {
+    pub fn assert_json_count_at(&self, path: impl Into<Value>, count: impl Into<Value>) -> &Self {
         let (response, path) = (self.response(), path_of(path.into()));
         assert_count(&descend(response.json(), &path), count.into(), &path, &response);
         self
@@ -535,21 +539,21 @@ impl Value {
 
     /// Assert that the JSON body contains these keys and values, among others.
     #[track_caller]
-    fn assert_json(&self, expected: impl Into<Value>) -> &Self {
+    pub fn assert_json(&self, expected: impl Into<Value>) -> &Self {
         let (response, expected) = (self.response(), expected.into());
         assert!(contains(response.json(), &expected), "expected the JSON response to contain {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_exact_json(&self, expected: impl Into<Value>) -> &Self {
+    pub fn assert_exact_json(&self, expected: impl Into<Value>) -> &Self {
         let (response, expected) = (self.response(), expected.into());
         assert!(same_json(response.json(), &expected), "expected the JSON response to be exactly {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
 
     #[track_caller]
-    fn assert_json_structure(&self, structure: impl Into<Value>) -> &Self {
+    pub fn assert_json_structure(&self, structure: impl Into<Value>) -> &Self {
         let (response, structure) = (self.response(), structure.into());
         if let Some(missing) = missing_key(response.json(), &structure) {
             panic!("expected {missing} in the JSON response\n\n{}", response.excerpt());
@@ -559,7 +563,7 @@ impl Value {
 
     /// Assert that each field has a validation error.
     #[track_caller]
-    fn assert_invalid(&self, fields: &[&str]) -> &Self {
+    pub fn assert_invalid(&self, fields: &[&str]) -> &Self {
         let response = self.response();
         let errors = descend(response.json(), "errors");
         for field in fields {
@@ -569,11 +573,11 @@ impl Value {
     }
 }
 
-fn path_of(path: Value) -> String {
+pub fn path_of(path: Value) -> String {
     String::from_utf8_lossy(&path.concat_bytes().expect("a JSON path is text")).into_owned()
 }
 
-fn holds_object(value: &Value) -> bool {
+pub fn holds_object(value: &Value) -> bool {
     match value {
         Object(_) | Callback(_) | Stream(_) => true,
         Array(items) => items.iter().any(|(_, item)| holds_object(item)),
@@ -582,20 +586,20 @@ fn holds_object(value: &Value) -> bool {
 }
 
 #[track_caller]
-fn assert_count(value: &Value, count: Value, name: &str, response: &Response) {
+pub fn assert_count(value: &Value, count: Value, name: &str, response: &Response) {
     let actual = if let Array(items) = value { Int(items.len() as i64) } else { Null };
     assert!(actual == count, "expected {name} to have {} items, not {}\n\n{}", shown(&count), shown(&actual), response.excerpt());
 }
 
 // PHP turns the numeric keys of an object into integers.
-fn key_of(segment: &str) -> Value {
+pub fn key_of(segment: &str) -> Value {
     match segment.parse::<i64>() {
         Ok(number) if number.to_string() == segment => Int(number),
         _ => text(segment),
     }
 }
 
-fn entry<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+pub fn entry<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     if let Some(found) = value.plain_entry(&key_of(path)) {
         return Some(found);
     }
@@ -603,12 +607,12 @@ fn entry<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 // Laravel's data_get: a missing path is null, and * reads every item.
-fn descend(value: &Value, path: &str) -> Value {
+pub fn descend(value: &Value, path: &str) -> Value {
     let segments: Vec<&str> = path.split('.').collect();
     get_path(value, &segments)
 }
 
-fn get_path(value: &Value, segments: &[&str]) -> Value {
+pub fn get_path(value: &Value, segments: &[&str]) -> Value {
     let Some((segment, rest)) = segments.split_first() else { return value.clone() };
     if *segment == "*" {
         let Array(items) = value else { return Null };
@@ -629,7 +633,7 @@ fn get_path(value: &Value, segments: &[&str]) -> Value {
 }
 
 // PHP's == for the values that JSON has.
-fn loosely(actual: &Value, expected: &Value) -> bool {
+pub fn loosely(actual: &Value, expected: &Value) -> bool {
     actual == expected
         || match (actual, expected) {
             (Null | Bool(_), _) | (_, Null | Bool(_)) => actual.truthy() == expected.truthy(),
@@ -641,14 +645,14 @@ fn loosely(actual: &Value, expected: &Value) -> bool {
         }
 }
 
-fn contains(actual: &Value, expected: &Value) -> bool {
+pub fn contains(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Array(_), Array(items)) => items.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| contains(found, item))),
         _ => loosely(actual, expected),
     }
 }
 
-fn same_json(actual: &Value, expected: &Value) -> bool {
+pub fn same_json(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Array(a), Array(b)) => a.len() == b.len() && actual.is_list() == expected.is_list() && b.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| same_json(found, item))),
         // PHP writes the float 1000.0 as the JSON number 1000.
@@ -657,7 +661,7 @@ fn same_json(actual: &Value, expected: &Value) -> bool {
     }
 }
 
-fn missing_key(actual: &Value, structure: &Value) -> Option<String> {
+pub fn missing_key(actual: &Value, structure: &Value) -> Option<String> {
     let Array(keys) = structure else { return Some("a list of keys".into()) };
     for (key, item) in keys {
         match item {
@@ -686,38 +690,38 @@ fn missing_key(actual: &Value, structure: &Value) -> Option<String> {
 }
 
 // Laravel's e().
-fn escaped(value: Value) -> String {
+pub fn escaped(value: Value) -> String {
     let bytes = value.concat_bytes().expect("the text of a page");
     String::from_utf8_lossy(&bytes).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#039;")
 }
 
 // json_decode($body, true). None when PHP would answer null for invalid JSON.
-fn parse_json(body: &[u8]) -> Option<Value> {
+pub fn parse_json(body: &[u8]) -> Option<Value> {
     let mut parser = Json { body, at: 0 };
     let value = parser.value(0)?;
     parser.space();
     (parser.at == body.len()).then_some(value)
 }
 
-struct Json<'a> {
-    body: &'a [u8],
-    at: usize,
+pub struct Json<'a> {
+    pub body: &'a [u8],
+    pub at: usize,
 }
 
 impl Json<'_> {
-    fn space(&mut self) {
+    pub fn space(&mut self) {
         while matches!(self.body.get(self.at), Some(b' ' | b'\n' | b'\r' | b'\t')) {
             self.at += 1;
         }
     }
 
-    fn take(&mut self, word: &[u8]) -> bool {
+    pub fn take(&mut self, word: &[u8]) -> bool {
         let found = self.body[self.at..].starts_with(word);
         self.at += if found { word.len() } else { 0 };
         found
     }
 
-    fn value(&mut self, depth: usize) -> Option<Value> {
+    pub fn value(&mut self, depth: usize) -> Option<Value> {
         self.space();
         if depth > 512 {
             return None;
@@ -739,7 +743,7 @@ impl Json<'_> {
         }
     }
 
-    fn items(&mut self, depth: usize) -> Option<Value> {
+    pub fn items(&mut self, depth: usize) -> Option<Value> {
         let object = self.body[self.at] == b'{';
         let close: &[u8] = if object { b"}" } else { b"]" };
         self.at += 1;
@@ -776,7 +780,7 @@ impl Json<'_> {
         }
     }
 
-    fn string(&mut self) -> Option<Vec<u8>> {
+    pub fn string(&mut self) -> Option<Vec<u8>> {
         if !self.take(b"\"") {
             return None;
         }
@@ -811,7 +815,7 @@ impl Json<'_> {
         }
     }
 
-    fn hex(&mut self) -> Option<u32> {
+    pub fn hex(&mut self) -> Option<u32> {
         let digits = self.body.get(self.at..self.at + 4)?;
         self.at += 4;
         u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()

@@ -1,7 +1,7 @@
 // A fixed number of threads consume independent cases. Each case constructs
 // its own Application; only acknowledged Octane channels survive a case.
 #[cfg(not(test))]
-fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
+pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut threads = 1;
     let mut list = false;
