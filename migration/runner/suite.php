@@ -110,7 +110,8 @@ final class Suite
             $names = is_dir($root) ? array_map('strval',array_values(iterator_to_array(
                 new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root,\FilesystemIterator::SKIP_DOTS))))) : (is_file($root) ? [$root] : []);
             sort($names);
-            foreach ($names as $file) hash_update($hash,"$file\0".hash_file('sha256',$file)."\0");
+            // Relative names: each runner of a machine checks the project out in a folder of its own.
+            foreach ($names as $file) hash_update($hash,substr($file,strlen(self::root()))."\0".hash_file('sha256',$file)."\0");
         }
         $mark = 'laravel-testing '.hash_final($hash);
         $quoted = '"'.str_replace('"','""',$database).'"';
