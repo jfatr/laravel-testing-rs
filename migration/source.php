@@ -480,7 +480,7 @@ final class RustSource
         $code = preg_replace('~\breport_checks\("case_\w+", &checks\)~','checks.report()',$code);
         $code = preg_replace('~if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("case_\w+: (\d+) checks"\); \}~','Checks::new(std::cell::Cell::new($1)).report();',$code);
         $code = preg_replace('~\bsetup_f0_~','setup_',$code);
-        $code = RustTidy::apply($this->transform($code));
+        $code = RustTidy::apply($this->transform($code),$this->alias(...));
         if (preg_match('~^.*(?<![\w-])case_f\d+_\d.*$~m',$code,$m)) throw new RuntimeException("A case id remains: ".substr(trim($m[0]),0,200));
         $code = $this->datasets(self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code)));
         $head = "// $path\n";

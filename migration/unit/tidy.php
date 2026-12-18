@@ -24,8 +24,12 @@ final class RustTidy
     // Per open block: which variables hold the response of a request made in Rust.
     private array $responses = [[]];
 
-    public static function apply(string $code): string
+    // The short name of a class that the file imports, or null to keep the whole name.
+    private static ?Closure $alias = null;
+
+    public static function apply(string $code, ?Closure $alias = null): string
     {
+        self::$alias = $alias;
         $mask = RustSource::mask($code);
         preg_match_all('~^(?:pub )?fn \w+\([^\n]*\{$~m',$mask,$functions,PREG_OFFSET_CAPTURE);
         $out = '';
@@ -46,12 +50,29 @@ final class RustTidy
         }
         for ($i=count($this->items)-1;$i>=0;--$i) $this->fold($i);
         $this->uris();
+        $this->aliases();
         $code = '';
         foreach ($this->items as $item) {
             $code .= is_array($item) ? $this->write($item) : $item;
             $this->scope($item);
         }
         return self::checks($code);
+    }
+
+    // `let x = php!(...)?; let actual = x;` names the step once, when nothing else reads x.
+    private function aliases(): void
+    {
+        foreach ($this->items as $i=>$item) {
+            $next = $this->items[$i+1] ?? null;
+            if (!is_array($item) || $item['let']==='' || !is_string($next) ||
+                !preg_match('~\A\s*\blet (\w+) = '.$item['let'].';[ \t]*(?=\n|\z)~',$next,$m)) continue;
+            $this->items[$i+1] = substr($next,strlen($m[0]));
+            if ($this->reads($i+1,$item['let'])) {
+                $this->items[$i+1] = $next;
+                continue;
+            }
+            $this->items[$i]['let'] = $m[1];
+        }
     }
 
     // The text that only a request reads is its address.
@@ -168,6 +189,10 @@ final class RustTidy
     {
         if (preg_match('~\A-?\d+\z|\A(?:true|false)\z~',$code)) return $code;
         if ($code==='Null') return 'null';
+        if (preg_match('~\Aclass_name\("((?:\w+\\\\\\\\)*\w+)"\)\z~',$code,$m)) {
+            $name = str_replace('\\\\','\\',$m[1]);
+            return ((self::$alias ? (self::$alias)($name) : null) ?? '\\'.$name).'::class';
+        }
         if (preg_match('~\AFloat\(f64::from_bits\(0x([0-9a-f]{16})\)\)\z~',$code,$m)) {
             $float = unpack('E',hex2bin($m[1]))[1];
             return is_finite($float) && !($float===0.0 && $m[1][0]==='8') ? var_export($float,true) : null;
@@ -323,7 +348,7 @@ final class RustTidy
         if (!is_array($outer) || $outer['whole'] || $outer['strict']!==$inner['strict'] || !array_key_exists($name,$outer['args']) || $outer['args'][$name]!==null) return;
         foreach ($outer['args'] as $other=>$code) if ($code!==null && preg_match('~\b'.$name.'\b~',$code)) return;
         // The steps before this one are still to come, so their values are plain names here.
-        if (isset($outer['parts']) && $inner['op']!=='string') {
+        if (isset($outer['parts']) && !in_array($inner['op'],['string','cast_string'],true)) {
             if ($inner['op']!==null && !isset($inner['parts']) || strlen($inner['php'])>self::WIDTH || $outer['let']!==$name && $this->reads($j+1,$name)) return;
             // The values before this one are evaluated first, so they must be plain.
             foreach ($outer['parts'] as $part) {

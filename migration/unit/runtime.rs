@@ -22,6 +22,12 @@ pub fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
 }
 
+/// `Foo::class`: PHP resolves the name without loading the class.
+#[allow(dead_code)]
+fn class_name(name: &str) -> Value {
+    text(name)
+}
+
 // Large fixtures often consist of repeated HTML or a short binary header
 // followed by padding. A candidate is only valid if every byte matches.
 pub fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -247,6 +253,72 @@ impl Value {
             *slot = Array(Vec::new());
         }
         slot.set_path(path, value, coalesce)
+    }
+
+    // Keys as PHP stores them: integers and non-numeric strings, each once.
+    fn plain_keys(&self) -> bool {
+        let Array(items) = self else { return false };
+        let mut seen = std::collections::HashSet::new();
+        items.iter().all(|(key, _)| {
+            key.plain_offset()
+                && seen.insert(match key {
+                    Int(i) => (true, i.to_le_bytes().to_vec()),
+                    Text(bytes) => (false, bytes.clone()),
+                    _ => return false,
+                })
+        })
+    }
+
+    // PHP 8's == for the pairs whose answer does not depend on numeric strings or floats.
+    fn loose_equals(&self, other: &Value) -> Option<bool> {
+        // Bytes that a numeric string can hold: a string with any other byte is not numeric.
+        let words = |bytes: &[u8]| bytes.iter().any(|b| !matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E' | b' ' | b'\t'..=b'\r'));
+        match (self, other) {
+            (Bool(b), other @ (Null | Bool(_) | Int(_) | Text(_) | Array(_))) | (other @ (Null | Int(_) | Text(_) | Array(_)), Bool(b)) => {
+                Some(*b == other.truthy())
+            }
+            (Text(a), Text(b)) if words(a) || words(b) => Some(a == b),
+            (Int(a), Int(b)) => Some(a == b),
+            (Int(_), Text(text)) | (Text(text), Int(_)) if words(text) => Some(false),
+            (Null, Null) => Some(true),
+            (Null, Text(text)) | (Text(text), Null) => Some(text.is_empty()),
+            (Null, Int(n)) | (Int(n), Null) => Some(*n == 0),
+            (Null, Array(items)) | (Array(items), Null) => Some(items.is_empty()),
+            (Array(_), Int(_) | Text(_)) | (Int(_) | Text(_), Array(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    // [...$a, $b]: s spreads its operand, v appends it.
+    fn spread(kinds: &str, args: &[Value]) -> Option<Value> {
+        if kinds.len() != args.len() {
+            return None;
+        }
+        let mut out: Vec<(Value, Value)> = Vec::new();
+        let mut next = 0;
+        for (kind, arg) in kinds.bytes().zip(args) {
+            if kind == b'v' {
+                out.push((Int(next), arg.clone()));
+                next += 1;
+                continue;
+            }
+            // A Traversable or a coercible key goes to PHP.
+            if !arg.plain_keys() {
+                return None;
+            }
+            let Array(items) = arg else { return None };
+            for (key, item) in items {
+                if let Int(_) = key {
+                    out.push((Int(next), item.clone()));
+                    next += 1;
+                } else if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
+                    slot.1 = item.clone();
+                } else {
+                    out.push((key.clone(), item.clone()));
+                }
+            }
+        }
+        Some(Array(out))
     }
 
     pub fn is_list(&self) -> bool {
@@ -572,6 +644,27 @@ pub struct ServiceException {
     pub classes: Value,
     pub message: Value,
     pub exception: Value,
+}
+
+// The part of a string that trim(), ltrim() or rtrim() keeps.
+fn trim_bytes<'a>(op: &str, value: &'a [u8], set: &[u8]) -> &'a [u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    if op != "rtrim" {
+        while start < end && set.contains(&value[start]) {
+            start += 1;
+        }
+    }
+    if op != "ltrim" {
+        while end > start && set.contains(&value[end - 1]) {
+            end -= 1;
+        }
+    }
+    &value[start..end]
+}
+
+fn list_pair(first: Value, second: Value) -> Value {
+    Array(vec![(Int(0), first), (Int(1), second)])
 }
 
 // Name the PHP that threw, so that a failure reads without the generated files.
@@ -1086,6 +1179,119 @@ impl Application {
         self.scalar(op, id, args).map_err(|error| located(error, id, code))
     }
 
+    // PHP functions that Rust answers exactly for these operands. None leaves them to PHP.
+    pub(crate) fn native(op: &str, args: &[Value]) -> Option<Value> {
+        if let Some(kinds) = op.strip_prefix("spread:") {
+            return Value::spread(kinds, args);
+        }
+        Some(match (op, args) {
+            // === compares scalars as Rust does: NaN differs from itself and 0.0 equals -0.0.
+            ("contains", [needle @ (Null | Bool(_) | Int(_) | Float(_) | Text(_)), Array(items), Bool(true)]) => {
+                Bool(items.iter().any(|(_, item)| item == needle))
+            }
+            ("contains", [needle, Array(items)] | [needle, Array(items), Bool(false)]) => {
+                let mut found = false;
+                for (_, item) in items {
+                    found |= needle.loose_equals(item)?;
+                }
+                Bool(found)
+            }
+            ("ltrim" | "rtrim" | "trim", [Text(value)]) => Text(trim_bytes(op, value, b" \n\r\t\x0b\0").to_vec()),
+            ("ltrim" | "rtrim" | "trim", [Text(value), Text(set)]) if !set.windows(2).any(|pair| pair == b"..") => {
+                Text(trim_bytes(op, value, set).to_vec())
+            }
+            ("implode", [Text(separator), Array(items)]) => {
+                let mut joined = Vec::new();
+                for (i, (_, item)) in items.iter().enumerate() {
+                    if i > 0 {
+                        joined.extend_from_slice(separator);
+                    }
+                    match item {
+                        Text(_) | Int(_) | Bool(_) | Null => joined.extend(item.clone().concat_bytes().ok()?),
+                        _ => return None,
+                    }
+                }
+                Text(joined)
+            }
+            ("str_replace", [Text(search), Text(replace), Text(subject)]) if !search.is_empty() => {
+                let mut out = Vec::with_capacity(subject.len());
+                let mut rest = subject.as_slice();
+                while let Some(at) = rest.windows(search.len()).position(|part| part == search.as_slice()) {
+                    out.extend_from_slice(&rest[..at]);
+                    out.extend_from_slice(replace);
+                    rest = &rest[at + search.len()..];
+                }
+                out.extend_from_slice(rest);
+                Text(out)
+            }
+            ("key_exists", [key @ (Int(_) | Text(_)), array @ Array(items)]) if key.plain_offset() && array.plain_keys() => {
+                Bool(items.iter().any(|(k, _)| k == key))
+            }
+            ("unique", [array @ Array(items)]) if array.plain_keys() => {
+                // SORT_STRING: the first of the values with the same text stays, with its key.
+                let mut seen = std::collections::HashSet::new();
+                let mut kept = Vec::with_capacity(items.len());
+                for (key, item) in items {
+                    if !matches!(item, Text(_) | Int(_) | Bool(_) | Null) {
+                        return None;
+                    }
+                    if seen.insert(item.clone().concat_bytes().ok()?) {
+                        kept.push((key.clone(), item.clone()));
+                    }
+                }
+                Array(kept)
+            }
+            ("pop_pair", [array @ Array(items)]) if array.plain_keys() => {
+                let mut items = items.clone();
+                let last = items.pop().map_or(Null, |(_, item)| item);
+                list_pair(last, Array(items))
+            }
+            ("shift_pair", [array @ Array(items)]) if array.plain_keys() => {
+                let mut items = items.clone();
+                let first = if items.is_empty() { Null } else { items.remove(0).1 };
+                // The integer keys start again from 0.
+                let mut next = 0;
+                for (key, _) in &mut items {
+                    if let Int(_) = key {
+                        *key = Int(next);
+                        next += 1;
+                    }
+                }
+                list_pair(first, Array(items))
+            }
+            ("push_pair", [array @ Array(_), values @ ..]) if array.is_list() => {
+                let mut array = array.clone();
+                for value in values {
+                    array.push_item(value.clone()).ok()?;
+                }
+                let Array(items) = &array else { return None };
+                list_pair(Int(items.len() as i64), array)
+            }
+            // Like the loop accumulators: a list takes the next index, which PHP would also give it.
+            ("append", [array @ Array(_), item]) if array.is_list() => {
+                let mut array = array.clone();
+                array.push_item(item.clone()).ok()?;
+                array
+            }
+            ("append_nested", [array @ Array(_), key, item]) if key.plain_offset() && array.plain_keys() => {
+                let inner = match array.plain_entry(key) {
+                    None | Some(Null) => Array(vec![(Int(0), item.clone())]),
+                    Some(inner) if inner.is_list() => {
+                        let mut inner = inner.clone();
+                        inner.push_item(item.clone()).ok()?;
+                        inner
+                    }
+                    Some(_) => return None,
+                };
+                let mut array = array.clone();
+                array.put(key.clone(), inner).ok()?;
+                array
+            }
+            ("cast_string", [Text(_) | Int(_) | Bool(_) | Null]) => Text(args[0].clone().concat_bytes().ok()?),
+            _ => return None,
+        })
+    }
+
     pub fn format_text(&mut self, format: &str, values: Vec<Value>) -> Result<Value> {
         let mut out = Vec::new();
         let mut values = values.into_iter();
@@ -1339,6 +1545,9 @@ impl Application {
             }
             return self.call(id, args);
         }
+        if let Some(value) = Self::native(op, &args) {
+            return Ok(value);
+        }
         let local = match (op, args.as_slice()) {
             ("lookup", [root, keys @ ..]) if keys.iter().all(Value::plain_offset) => {
                 let mut value = root;
@@ -1366,9 +1575,6 @@ impl Application {
                 return Ok(value);
             }
             ("array", [v]) => Some(Bool(matches!(v, Array(_)))),
-            ("contains", [v @ (Int(_) | Text(_)), Array(items), Bool(true)]) => {
-                Some(Bool(items.iter().any(|(_, item)| item == v)))
-            }
             ("concat", [Text(_) | Int(_), Text(_) | Int(_)]) => {
                 let mut operands = args.into_iter();
                 let left = operands.next().ok_or("missing left operand")?;

@@ -302,8 +302,20 @@ final class PestCompiler
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]] = $args[3]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]][$args[3]] = $args[4]; return $items; })($args[0],$args)' => 'put_nested',
+            '(static function(array|\\ArrayAccess|null $items,array $args) { $items[] = $args[1]; return $items; })($args[0],$args)' => 'append',
+            '(static function(array|\\ArrayAccess|null $items,array $args) { $items[$args[1]][] = $args[2]; return $items; })($args[0],$args)' => 'append_nested',
             '\\is_array($args[0])' => 'array',
-            '\\in_array($args[0], $args[1], $args[2])' => 'contains',
+            '\\in_array($args[0], $args[1], $args[2])', '\\in_array($args[0], $args[1])' => 'contains',
+            '\\ltrim($args[0])', '\\ltrim($args[0], $args[1])' => 'ltrim',
+            '\\rtrim($args[0])', '\\rtrim($args[0], $args[1])' => 'rtrim',
+            '\\trim($args[0])', '\\trim($args[0], $args[1])' => 'trim',
+            '\\implode($args[0], $args[1])' => 'implode',
+            '\\str_replace($args[0], $args[1], $args[2])' => 'str_replace',
+            '\\array_key_exists($args[0], $args[1])' => 'key_exists',
+            '\\array_unique($args[0])' => 'unique',
+            '(static function($a,...$values) { $result = \\array_pop($a,...$values); return [$result,$a]; })(...$args)' => 'pop_pair',
+            '(static function($a,...$values) { $result = \\array_shift($a,...$values); return [$result,$a]; })(...$args)' => 'shift_pair',
+            '(static function($a,...$values) { $result = \\array_push($a,...$values); return [$result,$a]; })(...$args)' => 'push_pair',
             '($args[0] . $args[1])', 'implode("",$args)' => 'concat',
             '(is_object($args[0]) ? $args[0] : array_key_first([$args[0] => true]))' => 'key',
             '(++$args[0])' => 'inc',
@@ -313,7 +325,7 @@ final class PestCompiler
             '($args[0] & $args[1])' => 'bit_and',
             '($args[0] > $args[1])' => 'gt',
             '($args[0] <= $args[1])' => 'le',
-            '(string)$args[0]' => 'string',
+            '(string)$args[0]' => 'cast_string',
             '\\strlen($args[0])' => 'strlen',
             '\\str_starts_with($args[0], $args[1])' => 'starts',
             '\\str_ends_with($args[0], $args[1])' => 'ends',
@@ -326,9 +338,20 @@ final class PestCompiler
             '\\array_values($args[0])' => 'values',
             '\\count($args[0])' => 'count',
             '($args[0] < $args[1])' => 'lt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a > $b)($args[0],$args[1])' => 'gt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a < $b)($args[0],$args[1])' => 'lt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a >= $b)($args[0],$args[1])' => 'ge',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a <= $b)($args[0],$args[1])' => 'le',
             '($args[0] >= $args[1])' => 'ge',
             default => preg_match('/^\\\\T_[A-Z_]+$/D',$symbol) && !$args ? 'token' : null,
         };
+        // A literal already has the declared type of the parameter that receives it.
+        if (in_array($operation,['string','int','bool','typed_array'],true) && count($args)===1 && self::literalOf($operation,$args[0])) return $args[0];
+        // [...$a, $b, ...$c]: the op names which operands are spread.
+        if ($operation===null && str_contains($symbol,'...') && preg_match_all('/(\.\.\.)?\$args\[(\d+)\]/',$symbol,$items,PREG_SET_ORDER) &&
+            $symbol==='['.implode(',',array_map(static fn($m)=>$m[0],$items)).']' &&
+            array_map(static fn($m)=>(int)$m[2],$items)===array_keys($args))
+            $operation='spread:'.implode('',array_map(static fn($m)=>$m[1]==='' ? 'v' : 's',$items));
         // PHP sends the contents of a PhpToken once. Any other object goes back to PHP.
         if ($this->readsTokens) $operation ??= match ($symbol) {
             '$args[0]->id' => 'token_id',
@@ -371,6 +394,24 @@ final class PestCompiler
         $this->lines[] = $line = 'let '.$temp.' = '.$invoke.$id.', vec!['.implode(', ',$args).'])?;';
         if ($operation===null) $this->issued = [$temp=>[$symbol,$args,$line,$fresh]]+array_slice($this->issued,0,12,true);
         return $temp;
+    }
+
+    // Whether $code is one Rust literal of this parameter type.
+    private static function literalOf(string $type, string $code): bool
+    {
+        if ($type==='string') return preg_match('/^(?:text|class_name)\("(?:[^"\\\\]|\\\\.)*"\)$/D',$code)===1;
+        if ($type==='int') return preg_match('/^Int\(-?\d+\)$/D',$code)===1;
+        if ($type==='bool') return preg_match('/^Bool\((?:true|false)\)$/D',$code)===1;
+        if (!str_starts_with($code,'Array(vec![')) return false;
+        // The parenthesis that opens the array closes at the end.
+        for ($i=0,$depth=0,$n=strlen($code);$i<$n;++$i) {
+            $c = $code[$i];
+            if ($c==='"') {
+                for (++$i;$i<$n && $code[$i]!=='"';++$i) if ($code[$i]==='\\') ++$i;
+            } elseif ($c==='(' || $c==='[') ++$depth;
+            elseif (($c===')' || $c===']') && --$depth===0) return $i===$n-1;
+        }
+        return false;
     }
 
     private function call(string $target, $x, array $values = []): string
@@ -1010,7 +1051,7 @@ final class PestCompiler
             must($count instanceof E\Variable && is_string($count->name),$x,'replacement count');
             $pair=$this->invoke('(static function($a,$b,$c){$s=\\'.$x->name.'($a,$b,$c,$n);return [$s,$n];})(...$args)',
                 [$this->value($from),$this->value($to),$this->value($subject)]);
-            $this->assignLocal($count->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($count->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['print_r']) && count($x->args)===2 &&
@@ -1359,7 +1400,7 @@ final class PestCompiler
                 count($fn->params)<=2 && !($fn->params[1]->byRef ?? false),$x,'recursive walk inputs');
             $pair=$this->invoke('(static function($a,$visitor){$ok=\array_walk_recursive($a,$visitor);return [$ok,$a];})(...$args)',
                 [$this->value($target),$this->callback($fn,outputParameters:true)]);
-            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['array_unshift']) && count($x->args)===2 && ($target=$x->args[0]->value ?? null) instanceof E\ArrayDimFetch &&
@@ -1367,7 +1408,7 @@ final class PestCompiler
             [, $item]=argsOf($x,2);
             $pair=$this->invoke('(static function($a,$k,$v){$n=\array_unshift($a[$k],$v);return [$n,$a];})(...$args)',
                 [$this->value($target->var),$this->value($target->dim),$this->value($item)]);
-            $this->assignLocal($target->var->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->var->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
@@ -1378,7 +1419,7 @@ final class PestCompiler
             array_unshift($values,$this->value($target));
             $pair = $this->invoke('(static function($a,...$values) { $result = \\'.$x->name.
                 '($a,...$values); return [$result,$a]; })(...$args)',$values);
-            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if ($x instanceof E\FuncCall && $x->name instanceof E\PropertyFetch &&
@@ -2390,6 +2431,8 @@ final class PestCompiler
             } elseif ($x->left instanceof E\PropertyFetch && $x->left->name instanceof Identifier) {
                 $lhs = $this->invoke('($args[0]->'.$x->left->name.' ?? null)',[$this->value($x->left->var)]);
             } else $lhs = $this->value($x->left);
+            // `?? null` adds nothing to a value that is already null when missing.
+            if ($x->right instanceof E\ConstFetch && strtolower((string)$x->right->name)==='null') return $lhs;
             $temp = '_coalesce_'.count($this->lines);
             $this->lines[] = "let $temp = match $lhs { Null => {";
             $rhs = $this->value($x->right);
@@ -2578,7 +2621,8 @@ final class PestCompiler
             }
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
-                return $this->invoke($this->name($x->class,true).'::class',[]);
+                // PHP resolves the name without loading the class.
+                return 'class_name('.quoteRs(ltrim($this->name($x->class,true),'\\')).')';
             }
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;

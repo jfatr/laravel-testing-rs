@@ -39,7 +39,7 @@ php!(app, "change($box->value)", box)?;',
         null ],
     'text joins text' => [
         'let id = php!(app, "$user->id", user)?;
-let id = scalar!(app, "string", "(string)$id", id)?;
+let id = scalar!(app, "cast_string", "(string)$id", id)?;
 let path = scalar!(app, "concat", "($arg1 . $id)", arg1 = "/users/", id)?;
 let path = scalar!(app, "concat", "($path . $arg2)", path, arg2 = "/{x}")?;
 let response = app.get(path).await;',
