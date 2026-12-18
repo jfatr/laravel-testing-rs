@@ -48,6 +48,11 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         CurrentApplication::set($app);
         $event = new TaskReceived($app,$app,static fn()=>null);
         foreach (Octane::prepareApplicationForNextOperation() as $listener) $app->make($listener)->handle($event);
+        // Octane clones the URL generator and gives it its request again only for a request, not for a
+        // task. Without the request the clone keeps the route generator of the original, which reads
+        // the original's root: route() would not see a root the case forces.
+        $url = $app['url'];
+        if ($url instanceof \Illuminate\Routing\UrlGenerator) $url->setRequest($url->getRequest());
         PaginationState::resolveUsing($app);
     }
     // Collect unreachable applications before the next case builds routes and fixtures.
