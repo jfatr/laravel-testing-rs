@@ -102,7 +102,8 @@ final class Suite
             return true;
         }
         $hash = hash_init('sha256');
-        hash_update($hash,PHP_VERSION.' '.$database.' '.$key);
+        // Not the database's name: a copy of the database under another name, such as a CI run's, keeps its mark.
+        hash_update($hash,PHP_VERSION.' '.$key);
         foreach ($paths as $path) {
             $root = self::root().'/'.$path;
             $names = is_dir($root) ? array_map('strval',array_values(iterator_to_array(
