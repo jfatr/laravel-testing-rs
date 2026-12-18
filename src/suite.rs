@@ -405,14 +405,14 @@ impl Build<'_> {
             .chain([format!("batch_{}", name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))])
             .collect();
         // A typing mistake inside php!(...) fails here, like one in the Rust around it.
-        let hit = self.compile(name, &dest.join("tests.rs"), &binary, &command)?;
+        let (hit, entry) = self.compile(name, &dest.join("tests.rs"), &binary, &command)?;
         if !hit {
             for file in ["bindings.php", "strict.php"] {
                 if dest.join(file).is_file() {
                     let check = Command::new("php").arg("-l").arg(dest.join(file)).output()?;
                     if !check.status.success() {
-                        if let Some(cache) = &self.cache {
-                            let _ = fs::remove_file(cache.join(name).join("stamp"));
+                        if let Some(entry) = &entry {
+                            let _ = fs::remove_file(entry.join("stamp"));
                         }
                         bail!("Invalid PHP in {name}: {}", String::from_utf8_lossy(&check.stdout).trim());
                     }
@@ -444,7 +444,8 @@ impl Build<'_> {
         Ok((cases.len(), hit))
     }
 
-    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String]) -> Result<bool> {
+    // The cache keeps one entry per compiled source, so branches that differ share it.
+    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String]) -> Result<(bool, Option<PathBuf>)> {
         let key = {
             let mut h = Sha256::new();
             h.update(&self.shared);
@@ -452,8 +453,8 @@ impl Build<'_> {
             h.update(digest(source)?.as_bytes());
             hex(&h.finalize())
         };
-        if let Some(cache) = &self.cache {
-            let entry = cache.join(name);
+        let entry = self.cache.as_ref().map(|cache| cache.join(&key[..32]));
+        if let Some(entry) = &entry {
             let artifact = entry.join("run");
             if let Ok(stamp) = fs::read_to_string(entry.join("stamp")) {
                 let saved: Vec<&str> = stamp.split_whitespace().collect();
@@ -468,16 +469,17 @@ impl Build<'_> {
                     if fs::hard_link(&artifact, binary).is_err() {
                         fs::copy(&artifact, binary)?;
                     }
-                    return Ok(true);
+                    // A used entry stays: prune_cache removes the ones no run has used for a while.
+                    let _ = fs::File::options().append(true).open(entry.join("stamp")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                    return Ok((true, Some(entry.clone())));
                 }
             }
         }
         let _ = fs::remove_file(binary);
         let status = Command::new(&command[0]).args(&command[1..]).arg(source).arg("-o").arg(binary).status()?;
         ensure!(status.success(), "rustc failed for batch {name}");
-        if let Some(cache) = &self.cache {
-            let entry = cache.join(name);
-            fs::create_dir_all(&entry)?;
+        if let Some(entry) = &entry {
+            fs::create_dir_all(entry)?;
             let stage = entry.join(format!("stage-{}", std::process::id()));
             let _ = fs::remove_file(&stage);
             if fs::hard_link(binary, &stage).is_err() {
@@ -486,7 +488,7 @@ impl Build<'_> {
             fs::rename(&stage, entry.join("run"))?;
             fs::write(entry.join("stamp"), format!("{key} {}\n", digest(binary)?))?;
         }
-        Ok(false)
+        Ok((false, entry))
     }
 }
 
@@ -557,6 +559,9 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
         let _ = fs::File::create(ready.join("build.failed"));
     }
     outcome?;
+    if let Some(cache) = &builder.cache {
+        prune_cache(cache);
+    }
     let results = results.into_inner().unwrap();
     let total: usize = results.iter().map(|(n, _)| n).sum();
     let hits = results.iter().filter(|(_, hit)| *hit).count();
@@ -568,6 +573,24 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
         started.elapsed().as_secs_f64()
     ));
     Ok(())
+}
+
+// Remove the entries no run has used for two weeks, and those of the cache by batch name.
+fn prune_cache(cache: &Path) {
+    let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let keyed = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        let stale = fs::metadata(entry.path().join("stamp"))
+            .and_then(|m| m.modified())
+            .map_or(true, |at| at.elapsed().is_ok_and(|age| age > limit));
+        // A run that is still writing its entry has no stamp yet.
+        let writing = keyed && !entry.path().join("stamp").exists();
+        if entry.path().is_dir() && (!keyed || stale) && !writing {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 // --- run -------------------------------------------------------------------
