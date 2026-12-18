@@ -24,7 +24,7 @@ pub fn text(s: &str) -> Value {
 
 /// `Foo::class`: PHP resolves the name without loading the class.
 #[allow(dead_code)]
-fn class_name(name: &str) -> Value {
+pub fn class_name(name: &str) -> Value {
     text(name)
 }
 
