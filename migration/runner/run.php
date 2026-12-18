@@ -54,35 +54,41 @@ $prepare = Suite::hook('prepare') ?? static function (int $token): void {
 };
 $children = [];
 $status = 0;
+// The pools boot while the databases are prepared. Each slot starts once its own
+// database is ready: run.php writes token-N, with what the prepare hook changed
+// in the environment, and pool.php hands that slot out from then on.
+$environment = getenv();
 try {
-    for ($i=0;$i<$pools;++$i) {
-        // Each pool needs only its own range of databases. Prepare the next
-        // range while the previous pool already runs.
-        prepareTokens($app,$prepare,range($i*$width+1,($i+1)*$width),$parallel);
-        $note("databases of pool $i");
-        gc_collect_cycles();
-        gc_mem_caches();
-        // Keep each pool's output contiguous for the result reader.
-        $log = $pools===1 ? null : tmpfile();
-        if ($log===false) throw new \RuntimeException('Cannot buffer pool output');
-        $process = proc_open([
-            PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
-            '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
-            ...$ini,
-            __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
-        ],$log ? [1=>$log,2=>$log] : [],$pipes);
-        if (!$process) throw new \RuntimeException('Cannot start a worker pool');
-        $children[] = [$process,$log];
+    try {
+        for ($i=0;$i<$pools;++$i) {
+            $process = proc_open([
+                PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
+                '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
+                ...$ini,
+                __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
+            ],[],$pipes);
+            if (!$process) throw new \RuntimeException('Cannot start a worker pool');
+            $children[] = $process;
+        }
+        for ($i=0;$i<$pools;++$i) {
+            prepareTokens($app,$prepare,range($i*$width+1,($i+1)*$width),$parallel,static function (int $token) use ($queue,$environment): void {
+                $changed = array_diff_assoc(getenv(),$environment)+array_fill_keys(array_keys(array_diff_key($environment,getenv())),null);
+                file_put_contents("$queue/token-$token.tmp",json_encode($changed,JSON_THROW_ON_ERROR));
+                if (!rename("$queue/token-$token.tmp","$queue/token-$token")) throw new \RuntimeException('Cannot publish a worker database');
+            });
+            $note("databases of pool $i");
+        }
+    } catch (\Throwable $error) {
+        // The pools stop waiting for their databases.
+        touch("$queue/prepare.failed");
+        throw $error;
     }
+    gc_collect_cycles();
+    gc_mem_caches();
     Suite::dropOldDatabases($app);
 } finally {
-    foreach ($children as [$process,$log]) {
+    foreach ($children as $process) {
         if (proc_close($process)!==0) $status = 1;
-        if ($log) {
-            rewind($log);
-            stream_copy_to_stream($log,STDERR);
-            fclose($log);
-        }
     }
 }
 exit($status);
@@ -91,11 +97,14 @@ exit($status);
 // time, one child process per token. Otherwise they stay in order: an application may lock its
 // database while it prepares.
 // The parent closes its connections first, so no child shares a socket that it would close on exit.
-function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepare, array $tokens, bool $parallel): void
+function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepare, array $tokens, bool $parallel, \Closure $ready): void
 {
     foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
     if (!$parallel || count($tokens)===1 || !function_exists('pcntl_fork')) {
-        foreach ($tokens as $token) $prepare($token);
+        foreach ($tokens as $token) {
+            $prepare($token);
+            $ready($token);
+        }
         return;
     }
     $children = [];
@@ -120,4 +129,5 @@ function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepar
         $failed = $failed || !pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0;
     }
     if ($failed) throw new \RuntimeException('Cannot prepare the worker databases');
+    foreach ($tokens as $token) $ready($token);
 }

@@ -625,46 +625,46 @@ impl From<&Value> for Value {
 #[allow(unused_macros)]
 macro_rules! php {
     ($app:expr, $code:literal; $args:expr) => {{
-        const ID: usize = php_id(PHP_FILE, false, $code);
-        $app.php(ID, $code, $args)
+        let id = php_id(PHP_FILE, false, $code);
+        $app.php(id, $code, $args)
     }};
     ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        const ID: usize = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
-        $app.php(ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+        let id = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
+        $app.php(id, $code, vec![$(php_arg!($name $(= $value)?)),*])
     }};
 }
 #[allow(unused_macros)]
 macro_rules! php_strict {
     ($app:expr, $code:literal; $args:expr) => {{
-        const ID: usize = php_id(PHP_FILE, true, $code);
-        $app.php(ID, $code, $args)
+        let id = php_id(PHP_FILE, true, $code);
+        $app.php(id, $code, $args)
     }};
     ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        const ID: usize = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
-        $app.php(ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+        let id = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
+        $app.php(id, $code, vec![$(php_arg!($name $(= $value)?)),*])
     }};
 }
 /// Like php!, but Rust answers when it can do `$op` with these arguments itself.
 #[allow(unused_macros)]
 macro_rules! scalar {
     ($app:expr, $op:literal, $code:literal; $args:expr) => {{
-        const ID: usize = php_id(PHP_FILE, false, $code);
-        $app.php_scalar($op, ID, $code, $args)
+        let id = php_id(PHP_FILE, false, $code);
+        $app.php_scalar($op, id, $code, $args)
     }};
     ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        const ID: usize = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
-        $app.php_scalar($op, ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+        let id = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
+        $app.php_scalar($op, id, $code, vec![$(php_arg!($name $(= $value)?)),*])
     }};
 }
 #[allow(unused_macros)]
 macro_rules! scalar_strict {
     ($app:expr, $op:literal, $code:literal; $args:expr) => {{
-        const ID: usize = php_id(PHP_FILE, true, $code);
-        $app.php_scalar($op, ID, $code, $args)
+        let id = php_id(PHP_FILE, true, $code);
+        $app.php_scalar($op, id, $code, $args)
     }};
     ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        const ID: usize = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
-        $app.php_scalar($op, ID, $code, vec![$(php_arg!($name $(= $value)?)),*])
+        let id = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
+        $app.php_scalar($op, id, $code, vec![$(php_arg!($name $(= $value)?)),*])
     }};
 }
 #[allow(unused_macros)]

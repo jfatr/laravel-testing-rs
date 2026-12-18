@@ -38,6 +38,9 @@ and takes the same files and folders.
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run.
 
+The run shows each batch's results as it ends. The tests of small folders share a binary when
+they run the same way, so the build compiles and starts fewer of them.
+
 ## Configuration
 
 | Key | Default | Meaning |
@@ -84,6 +87,10 @@ file = "tests/Feature/ConstantsTest.php"
 ```
 
 ## Slots
+
+The pools boot while the `prepare` hook copies the worker databases, and each slot starts once its
+own database is ready. The environment variables that the hook sets reach the cases, but not the
+pools' own boot.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.

@@ -43,9 +43,34 @@ $dir = Suite::temporaryDirectory().'/u'.bin2hex(random_bytes(4));
 if (!mkdir($dir,0700)) throw new \RuntimeException('Cannot create private pipe directory');
 $exit = 0;
 try {
+    // A slot stays locked until run.php has prepared its database, so no case takes it.
+    $pending = [];
     for ($i=0;$i<$slots;++$i) {
         if (!touch("$dir/$i.lock")) throw new \RuntimeException('Cannot create slot lock');
+        $lock = fopen("$dir/$i.lock",'r');
+        if (!$lock || !flock($lock,LOCK_EX)) throw new \RuntimeException('Cannot hold slot lock');
+        $pending[$offset+$i+1] = $lock;
     }
+    $poll = static function () use (&$pending,$queue): bool {
+        if (is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
+        foreach ($pending as $token=>$lock) {
+            if (!is_file("$queue/token-$token")) continue;
+            // What the prepare hook changed in its environment reaches the cases, as when the pools started after it.
+            foreach (json_decode(file_get_contents("$queue/token-$token"),true,flags:JSON_THROW_ON_ERROR) as $name=>$value) {
+                if ($value===null) {
+                    putenv((string)$name);
+                    unset($_ENV[$name],$_SERVER[$name]);
+                } else {
+                    putenv("$name=$value");
+                    $_ENV[$name] = $_SERVER[$name] = $value;
+                }
+            }
+            flock($lock,LOCK_UN);
+            fclose($lock);
+            unset($pending[$token]);
+        }
+        return $pending!==[];
+    };
     putenv('UNIT_OCTANE_SOCKETS=1');
     putenv('UNIT_OCTANE_NAMED=1');
     putenv("UNIT_OCTANE_WORKERS=$slots");
@@ -82,7 +107,7 @@ try {
         return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'record'=>"$queue/$index.time",
             'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null];
     };
-    if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset)) $exit = 1;
+    if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll)) $exit = 1;
 } finally {
     $shared->terminate();
     foreach (glob("$dir/*") as $path) unlink($path);

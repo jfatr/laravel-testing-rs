@@ -319,7 +319,7 @@ impl Suite {
             _ => BTreeMap::new(),
         };
         let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
-        self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh)?;
+        self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh, &self.config.shared)?;
         Ok(())
     }
 
@@ -663,6 +663,34 @@ fn failed_tests(suite: &Suite, failed: &[(usize, String)]) -> Result<Vec<String>
     Ok(names)
 }
 
+// Print each complete line of the run's log as it arrives, until the run ends.
+fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let mut log = fs::File::open(path)?;
+    let mut pending = Vec::new();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let done = finished.load(Ordering::SeqCst);
+        loop {
+            let read = std::io::Read::read(&mut log, &mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&chunk[..read]);
+        }
+        let complete = if done { pending.len() } else { pending.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) };
+        if complete > 0 {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&pending[..complete])?;
+            out.flush()?;
+            pending.drain(..complete);
+        }
+        if done {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
     // <php><env name="..." value="..."/> from phpunit.xml, as Pest applies them.
     let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
@@ -773,10 +801,14 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
     let log_path = queue.path().join("cases.log");
-    let log = fs::File::create(&log_path)?;
+    // Appending: the pools write to the log at the same time.
+    let log = fs::File::options().create_new(true).append(true).open(&log_path)?;
     command.stdout(log.try_clone()?).stderr(log);
     let started = Instant::now();
+    let finished = std::sync::atomic::AtomicBool::new(false);
     let status = std::thread::scope(|scope| -> Result<std::process::ExitStatus> {
+        // Show the log as the batches finish, not only at the end of the run.
+        let follower = scope.spawn(|| follow(&log_path, &finished));
         let builder = pipeline.then(|| {
             // Leave CPU for PHP and the database while rustc runs.
             let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
@@ -784,14 +816,16 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             let ready = queue.path().to_path_buf();
             scope.spawn(move || build(suite, output, jobs, o.cache.clone(), Some(ready), Some(order)))
         });
-        let status = command.status().context("Cannot start php")?;
+        let status = command.status().context("Cannot start php");
+        finished.store(true, Ordering::SeqCst);
+        follower.join().map_err(|_| anyhow::anyhow!("The log thread panicked"))??;
+        let status = status?;
         if let Some(builder) = builder {
             builder.join().map_err(|_| anyhow::anyhow!("The build thread panicked"))??;
         }
         Ok(status)
     })?;
     let elapsed = started.elapsed().as_secs_f64();
-    std::io::stdout().write_all(&fs::read(&log_path)?)?;
     let outcome = read_results(&log_path)?;
     let completed = (0..suite.batches.len()).filter(|i| queue.path().join(format!("{i}.time")).is_file()).count();
     let expected: usize = suite

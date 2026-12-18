@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// Source bytes per binary: more binaries compile in parallel, fewer start faster.
 const BATCH_BYTES: u64 = 320_000;
+/// Batches smaller than this share a binary with others.
+const SMALL_BATCH_BYTES: u64 = BATCH_BYTES / 4;
 
 struct TestFile {
     path: String,
@@ -43,6 +45,7 @@ pub fn generate(
     only: &[String],
     excluded: &BTreeMap<String, Vec<String>>,
     fresh: &[&str],
+    shared_boot: &[String],
 ) -> Result<Vec<PathBuf>> {
     // A folder's tests share binaries. Cases that need their own PHP process keep
     // a binary from sharing the pool's boot, so their files go apart.
@@ -74,7 +77,9 @@ pub fn generate(
     }
     let shared = read_shared(dir)?;
     let enums = read_enums(&dir.join(ENUMS))?;
-    let mut batches = Vec::new();
+    // Each binary costs a compilation of the runtime and a process start, so the
+    // small batches of different folders go together, when they run the same way.
+    let mut chunks: Vec<(String, (bool, bool), Vec<TestFile>, u64)> = Vec::new();
     for ((group, isolated), files) in groups {
         // A partial run keeps its binaries apart from those of the whole suite.
         let group = if !only.is_empty() { format!("only-{group}") } else { group };
@@ -93,15 +98,38 @@ pub fn generate(
                 None => 0,
             };
             if !batch.is_empty() && size + bytes > BATCH_BYTES {
-                batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared, &enums)?);
-                batch.clear();
+                chunks.push((format!("{group}-{number}"), (isolated, true), std::mem::take(&mut batch), size));
                 size = 0;
                 number += 1;
             }
             size += bytes;
             batch.push(file);
         }
-        batches.push(write_batch(&target.join(format!("{group}-{number}")), &batch, &shared, &enums)?);
+        chunks.push((format!("{group}-{number}"), (isolated, true), batch, size));
+    }
+    // Only files that all share the pool's boot, or all do not, share a binary.
+    for (_, (_, boot), files, _) in &mut chunks {
+        *boot = files.iter().all(|file| shared_boot.iter().any(|prefix| file.path.starts_with(prefix.as_str())));
+    }
+    let mut batches = Vec::new();
+    let mut open: BTreeMap<(bool, bool), (String, Vec<TestFile>, u64)> = BTreeMap::new();
+    for (name, kind, files, size) in chunks {
+        if size >= SMALL_BATCH_BYTES {
+            batches.push(write_batch(&target.join(&name), &files, &shared, &enums)?);
+            continue;
+        }
+        if let Some((_, _, packed)) = open.get(&kind)
+            && packed + size > BATCH_BYTES / 2
+        {
+            let (first, files, _) = open.remove(&kind).unwrap();
+            batches.push(write_batch(&target.join(first), &files, &shared, &enums)?);
+        }
+        let entry = open.entry(kind).or_insert_with(|| (name, Vec::new(), 0));
+        entry.1.extend(files);
+        entry.2 += size;
+    }
+    for (name, files, _) in open.into_values() {
+        batches.push(write_batch(&target.join(name), &files, &shared, &enums)?);
     }
     ensure!(!batches.is_empty(), "No test matches {}", if only.is_empty() { "the suite".into() } else { only.join(", ") });
     Ok(batches)

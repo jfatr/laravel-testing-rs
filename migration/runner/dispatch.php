@@ -9,14 +9,16 @@ namespace PestRustUnit;
 // A slot never waits for the longest case of a batch. When a binary has no more
 // cases to begin it says so on its descriptor 3 and gives its slots back, and the
 // next binary starts on them. $next returns the next batch, null while the
-// builder still compiles it, or false at the end.
-function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstrap, int $offset=0): bool
+// builder still compiles it, or false at the end. $poll, while it returns true,
+// runs every few milliseconds: some slots still wait for their database.
+function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstrap, int $offset=0, ?\Closure $poll=null): bool
 {
     $batches = $children = [];
     $success = $more = true;
     try {
         while (true) {
-            $waiting = false;
+            $waiting = $poll && $poll();
+            if (!$waiting) $poll = null;
             if ($more && count($children)<$slots && array_all($batches,static fn($batch)=>$batch['drained'])) {
                 $batch = $next();
                 if ($batch) $batches[$batch['index']] = startBatch($dir,$slots,$batch);
@@ -35,7 +37,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
             }
             $write = $except = null;
-            if (stream_select($read,$write,$except,$waiting ? 0 : null,$waiting ? 10000 : null)===false) {
+            if (stream_select($read,$write,$except,$waiting ? 0 : null,$waiting ? ($poll ? 2000 : 10000) : null)===false) {
                 throw new \RuntimeException('Cannot monitor workers');
             }
             foreach ($read as $key=>$stream) {
@@ -120,8 +122,15 @@ function finishBatch(array $batch): bool
     foreach (glob($batch['directory'].'/*') as $path) unlink($path);
     rmdir($batch['directory']);
     rewind($batch['log']);
-    if (getenv('UNIT_REPORT_CASES')) fwrite(STDERR,"BATCH {$batch['index']}\n");
-    stream_copy_to_stream($batch['log'],STDERR);
+    $output = (string)stream_get_contents($batch['log']);
+    if (getenv('UNIT_REPORT_CASES')) $output = "BATCH {$batch['index']}\n".$output;
+    // The pools share the run's log, which `cargo laravel-test` shows as it grows.
+    // Each batch's output stays in one piece for the result reader.
+    $queue = getenv('UNIT_SUITE_QUEUE');
+    $lock = $queue ? fopen("$queue/output.lock",'c') : null;
+    if ($lock) flock($lock,LOCK_EX);
+    fwrite(STDERR,$output);
+    if ($lock) fclose($lock);
     fclose($batch['log']);
     if (isset($batch['record'])) file_put_contents($batch['record'],(string)((hrtime(true)-$batch['start'])/1e9));
     return $success;
