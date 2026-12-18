@@ -54,6 +54,7 @@ they run the same way, so the build compiles and starts fewer of them.
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
+| `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing or fails, the batches compile with the `rustc` on PATH, as with `"llvm"`. `LARAVEL_TESTING_CODEGEN` overrides it. |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
 | `unprepared` | `true` | Send queries without server-side prepared statements. |

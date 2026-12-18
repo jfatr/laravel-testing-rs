@@ -1,7 +1,7 @@
 // `cargo laravel-test suite`: build and run a translated suite against the
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
-use crate::{migration, source};
+use crate::{codegen, migration, source};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +64,9 @@ struct Config {
     isolated: String,
     #[serde(default = "yes")]
     cached_boot: bool,
+    /// The code generator of the compiled tests: "forge", where a release of it is known, or "llvm".
+    #[serde(default = "forge")]
+    codegen: String,
     /// Directories whose batches share the pool's boot.
     #[serde(default = "shared")]
     shared: Vec<String>,
@@ -110,6 +113,9 @@ struct Limit {
     tests: Vec<String>,
 }
 
+fn forge() -> String {
+    "forge".into()
+}
 fn here() -> PathBuf {
     PathBuf::from(".")
 }
@@ -364,6 +370,7 @@ struct Build<'a> {
     ready: Option<PathBuf>,
     // The compiled runtime that every batch links.
     runtime: PathBuf,
+    rustc: codegen::Rustc,
 }
 
 // The runtime, its testing API and the batch runner, compiled once per build as the crate
@@ -495,7 +502,8 @@ impl Build<'_> {
             }
         }
         let _ = fs::remove_file(binary);
-        let status = Command::new(&command[0]).args(&command[1..]).args(unkeyed).arg(source).arg("-o").arg(binary).status()?;
+        // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
+        let status = self.rustc.command().args(&command[1..]).args(unkeyed).arg(source).arg("-o").arg(binary).status()?;
         ensure!(status.success(), "rustc failed for batch {name}");
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
@@ -511,12 +519,6 @@ impl Build<'_> {
     }
 }
 
-fn toolchain() -> Result<Vec<u8>> {
-    let out = Command::new("rustc").arg("-vV").output()?;
-    ensure!(out.status.success(), "rustc -vV failed");
-    Ok(out.stdout)
-}
-
 fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, ready: Option<PathBuf>, order: Option<Vec<usize>>) -> Result<()> {
     let manifests: Vec<Value> = suite.batches.iter().map(|b| read_json(&b.join("report.json"))).collect::<Result<_>>()?;
     let mut files: Vec<&str> = manifests.iter().flat_map(|m| m["files"].as_array().into_iter().flatten()).filter_map(|f| f["path"].as_str()).collect();
@@ -527,7 +529,9 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     let cases: usize = manifests.iter().map(|m| m["cases"].as_array().map_or(0, Vec::len)).sum();
     report_line(&format!("Inventory: {} test files, {cases} active cases in {} batches.", files.len(), suite.batches.len()));
     Build::prepare(suite, output)?;
-    let mut shared = toolchain()?;
+    let rustc = codegen::Rustc::select(&suite.config.codegen)?;
+    report_line(&format!("Compiling with {}.", rustc.name()));
+    let mut shared = rustc.describe.clone();
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());
     shared.extend(digest(&output.join("batch.rs"))?.bytes());
     shared.extend(digest(&output.join("testing.rs"))?.bytes());
@@ -535,7 +539,7 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     shared.extend(RUNTIME_ROOT.bytes());
     shared.extend(serde_json::to_vec(&RUNTIME_COMMAND)?);
     let runtime = output.join("libunit_runtime.rlib");
-    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime };
+    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime, rustc };
     if let Err(error) = builder.runtime() {
         if let Some(ready) = &ready {
             let _ = fs::File::create(ready.join("build.failed"));

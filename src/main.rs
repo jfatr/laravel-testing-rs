@@ -1,3 +1,4 @@
+mod codegen;
 mod migration;
 mod plan;
 mod source;
