@@ -81,7 +81,7 @@ final class RustTidy
             if ($item['let']!=='') $this->responses[array_key_last($this->responses)][$item['let']] = false;
             return;
         }
-        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete)\([^;]*\.await;)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
+        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete)\([^;]*\.(?:await|now\(\));)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
         foreach ($found as $m) {
             if ($m[0]==='{') $this->responses[] = [];
             elseif ($m[0]==='}') array_pop($this->responses);

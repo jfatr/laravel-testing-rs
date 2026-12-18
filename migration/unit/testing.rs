@@ -11,6 +11,19 @@ fn run<T>(future: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+/// Finish at once a request, a model or a database check, as a test that could await it would.
+trait Now {
+    type Output;
+    fn now(self) -> Self::Output;
+}
+
+impl<F: std::future::IntoFuture> Now for F {
+    type Output = F::Output;
+    fn now(self) -> F::Output {
+        run(self.into_future())
+    }
+}
+
 const STEP: usize = 1 << 62;
 
 impl Application {

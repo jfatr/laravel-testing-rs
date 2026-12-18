@@ -193,41 +193,31 @@ final class RustSource
         return array_fill_keys([...$names[0],'Option','Some','None','Ok','Err','Vec','String','Box','Default','Iterator','Drop','Clone','Copy'],true);
     }
 
-    // Requests and models are awaited in the test itself. A closure cannot await, so it waits.
+    // A test finishes the steps of a request or a model at once with now(); a closure waits for them,
+    // so an error reaches its caller. Neither is asynchronous: an async function costs rustc far more.
     private static function awaits(string $code): string
     {
         $mask = self::mask($code);
         preg_match_all('~^(?:pub )?fn (\w+)\([^\n]*\{$~m',$mask,$functions,PREG_OFFSET_CAPTURE);
-        $edits = $async = [];
+        $edits = [];
         foreach ($functions[0] as $i=>[$line,$start]) {
             $open = $start+strlen($line)-1;
             $end = self::close($mask,$open);
             $body = substr($mask,$open,$end-$open);
-            $case = str_starts_with($line,'pub ');
-            // A helper can call itself, which an async function cannot do without a box, so it waits.
-            $setup = str_starts_with($functions[1][$i][0],'setup_');
-            if ($case || $setup && str_contains($body,'.await')) {
-                $async[$functions[1][$i][0]] = $case;
-                $edits[$start+($case ? 4 : 0)] = [0,'async '];
-            }
+            $direct = str_starts_with($line,'pub ') || str_starts_with($functions[1][$i][0],'setup_');
             preg_match_all('~\|[^|\n]*\|\s*(?:->[^{;]+)?\{~',$body,$closures,PREG_OFFSET_CAPTURE);
-            $inside = $case || $setup ? [] : [[-1,strlen($body)]];
+            $inside = $direct ? [] : [[-1,strlen($body)]];
             foreach ($closures[0] as [$text,$at]) $inside[] = [$at,self::close($body,$at+strlen($text)-1)];
             preg_match_all('~\.await\b(\??)~',$body,$waits,PREG_OFFSET_CAPTURE);
-            foreach ($waits[0] as [$text,$at]) {
-                foreach ($inside as [$from,$to]) if ($at>$from && $at<$to) $edits[$open+$at] = [strlen($text),'.wait()?'];
-            }
-            preg_match_all('~\b(setup_\w+)(\(&mut app, &\w+\))\?~',$body,$setups,PREG_OFFSET_CAPTURE|PREG_SET_ORDER);
-            foreach ($setups as $setup) {
-                $closed = array_filter($inside,static fn($range)=>$setup[0][1]>$range[0] && $setup[0][1]<$range[1]);
-                $calls[$open+$setup[0][1]] = [strlen($setup[0][0]),$setup[1][0],$closed ? 'run('.$setup[1][0].$setup[2][0].')?' : $setup[1][0].$setup[2][0].'.await?'];
+            foreach ($waits[0] as $n=>[$text,$at]) {
+                $closed = array_filter($inside,static fn($range)=>$at>$range[0] && $at<$range[1]);
+                $edits[$open+$at] = [strlen($text),$closed ? '.wait()?' : '.now()'.$waits[1][$n][0]];
             }
         }
-        foreach ($calls ?? [] as $at=>[$length,$name,$text]) if (isset($async[$name])) $edits[$at] = [$length,$text];
         krsort($edits);
         foreach ($edits as $at=>[$length,$text]) $code = substr_replace($code,$text,$at,$length);
         // A response that only its checks read needs no name.
-        return preg_replace_callback('~let (\w+) = (app\.(?:get|post|put|patch|delete)\([^;]*\.await);\n\s*\1(\.assert_[^\n]*;)\n(?=(.*?)(?:^\}$|\z))~ms',
+        return preg_replace_callback('~let (\w+) = (app\.(?:get|post|put|patch|delete)\([^;]*\.now\(\));\n\s*\1(\.assert_[^\n]*;)\n(?=(.*?)(?:^\}$|\z))~ms',
             static fn($m)=>preg_match('~\b'.$m[1].'\b~',self::mask($m[3].$m[4])) ? $m[0] : $m[2].$m[3]."\n",$code);
     }
 
@@ -258,7 +248,7 @@ final class RustSource
     // The rows of a dataset run the same test: write it once, with the row's values as parameters.
     private function datasets(string $code): string
     {
-        if (!preg_match_all('~^// ([^\n]*?) with data set ("[^\n]*) (\([\w.-]+:\d+\))\n((?:#[^\n]*\n)*)pub async fn (\w+)\(\) -> Result<\(\)> \{\n~m',$code,$tests,PREG_SET_ORDER|PREG_OFFSET_CAPTURE)) return $code;
+        if (!preg_match_all('~^// ([^\n]*?) with data set ("[^\n]*) (\([\w.-]+:\d+\))\n((?:#[^\n]*\n)*)pub fn (\w+)\(\) -> Result<\(\)> \{\n~m',$code,$tests,PREG_SET_ORDER|PREG_OFFSET_CAPTURE)) return $code;
         $groups = [];
         $mask = self::mask($code);
         foreach ($tests as $test) {
@@ -304,11 +294,11 @@ final class RustSource
                     $list[] = "row_$variable: Value";
                 } else $list[] = "$mut$variable: Value";
             }
-            $text = "// $label $line\nasync fn $function(".implode(', ',$list).
+            $text = "// $label $line\nfn $function(".implode(', ',$list).
                 ") -> Result<()> {\n$start$lets$body";
             foreach ($rows as $i=>[$whole,$at,,$row,,,$case,,$values]) {
-                $text .= "// with data set $row\npub async fn $case() -> Result<()> {\n    $function(".
-                    implode(', ',array_map(static fn($variable)=>$values[$variable][1],array_keys($parameters))).").await\n}\n";
+                $text .= "// with data set $row\npub fn $case() -> Result<()> {\n    $function(".
+                    implode(', ',array_map(static fn($variable)=>$values[$variable][1],array_keys($parameters))).")\n}\n";
                 $edits[$at] = [strlen($whole),$i ? '' : null];
             }
             $edits[$rows[0][1]][1] = $text;

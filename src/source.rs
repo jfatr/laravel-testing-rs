@@ -313,10 +313,16 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMa
     let mut scopes = Vec::new();
     for (index, file) in files.iter().enumerate() {
         listed.push(json!({"path": file.path, "sha256": file.row["sha256"]}));
+        let code = file.source.as_ref().map(fs::read_to_string).transpose()?;
         for (n, case) in file.row["cases"].as_array().into_iter().flatten().enumerate() {
             let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {}", file.path) };
             let id = format!("case_f{index}_{n}");
-            writeln!(active, "        (\"{id}\", || run(f{index}::{function}())),")?;
+            // A test waits for its steps itself, unless a step of it needs to be awaited.
+            if code.as_ref().is_some_and(|code| code.contains(&format!("pub async fn {function}("))) {
+                writeln!(active, "        (\"{id}\", || run(f{index}::{function}())),")?;
+            } else {
+                writeln!(active, "        (\"{id}\", || f{index}::{function}()),")?;
+            }
             if case[2].as_str() == Some("isolated") {
                 isolated.push(id.clone());
             }
@@ -328,8 +334,7 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMa
             inactive.push(json!({"file": index, "name": name, "rust": id}));
         }
         let mut php = Php::default();
-        if let Some(source) = &file.source {
-            let code = fs::read_to_string(source)?;
+        if let (Some(source), Some(code)) = (&file.source, code) {
             collect(&code, index as u64, &mut php, &mut functions, &mut loaders)
                 .with_context(|| format!("Cannot read the PHP of {}", source.display()))?;
             add_shared(&code, shared, &mut functions);
