@@ -311,6 +311,11 @@ impl Suite {
         let excluded: BTreeMap<String, Vec<String>> = match excluded {
             Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
                 .with_context(|| format!("Invalid {}", path.display()))?,
+            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+            Some(path) if excludes_groups(&self.root) => bail!(
+                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+                path.display()
+            ),
             _ => BTreeMap::new(),
         };
         let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
@@ -674,6 +679,18 @@ fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(env)
 }
 
+// Whether phpunit.xml has <groups><exclude><group>, outside comments.
+fn excludes_groups(root: &Path) -> bool {
+    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
+    let mut plain = String::new();
+    for (i, part) in text.split("<!--").enumerate() {
+        plain.push_str(if i == 0 { part } else { part.split_once("-->").map_or("", |(_, rest)| rest) });
+    }
+    plain.split("<groups>").skip(1).filter_map(|groups| groups.split("</groups>").next()).any(|groups| {
+        groups.split("<exclude>").skip(1).any(|exclude| exclude.split("</exclude>").next().is_some_and(|e| e.contains("<group>")))
+    })
+}
+
 fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
     let config = &suite.config;
     // A small selection needs no more processes, each with its databases, than it has cases.
@@ -990,4 +1007,23 @@ pub fn main(args: &[String]) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excludes_groups;
+
+    fn with(xml: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("phpunit.xml"), xml).unwrap();
+        excludes_groups(dir.path())
+    }
+
+    #[test]
+    fn reads_the_excluded_groups_of_phpunit_xml() {
+        assert!(with("<phpunit><groups><exclude><group>perf</group></exclude></groups></phpunit>"));
+        assert!(!with("<phpunit><groups><include><group>perf</group></include></groups></phpunit>"));
+        assert!(!with("<phpunit><!-- <groups><exclude><group>perf</group></exclude></groups> --></phpunit>"));
+        assert!(!with("<phpunit></phpunit>"));
+    }
 }
