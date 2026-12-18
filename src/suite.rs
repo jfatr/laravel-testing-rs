@@ -1112,4 +1112,48 @@ mod tests {
         assert!(!with("<phpunit><!-- <groups><exclude><group>perf</group></exclude></groups> --></phpunit>"));
         assert!(!with("<phpunit></phpunit>"));
     }
+
+    // The configuration a cached boot serves already lists bootstrap/providers.php. An application
+    // that marks its configuration as not cached must not merge them into it again: the provider
+    // manifest would never match, and each case's boot would write it again.
+    #[test]
+    fn a_cached_boot_does_not_merge_the_providers_again() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("app");
+        std::fs::create_dir_all(base.join("bootstrap/cache")).unwrap();
+        std::fs::create_dir(dir.path().join("temporary")).unwrap();
+        let settings = serde_json::json!({"root": base, "database": "app_test", "databases": ["app_test"], "workers": 1,
+            "pools": 1, "memory": "512M", "ini": {}, "reuse_postgres": false, "parallel_prepare": false, "cached_boot": true,
+            "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork"});
+        std::fs::write(dir.path().join("suite.json"), settings.to_string()).unwrap();
+        let script = r#"<?php
+use Illuminate\Events\EventServiceProvider;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\LoadConfiguration;
+use Illuminate\Foundation\Bootstrap\RegisterProviders;
+use Illuminate\Foundation\Testing\CachedState;
+require $argv[1];
+require $argv[2];
+CachedState::$cachedConfig = ['app'=>['providers'=>[EventServiceProvider::class]]];
+RegisterProviders::merge([EventServiceProvider::class]);
+PestRustUnit\Suite::useCachedBoot();
+$app = new Application($argv[3]);
+$app->afterBootstrapping(LoadConfiguration::class,static fn(Application $app)=>$app->instance('config_loaded_from_cache',false));
+$app->bootstrapWith([LoadConfiguration::class,RegisterProviders::class]);
+echo json_encode($app['config']['app.providers']);
+"#;
+        std::fs::write(dir.path().join("check.php"), script).unwrap();
+        let output = std::process::Command::new("php")
+            .arg(dir.path().join("check.php"))
+            .arg(root.join("php/vendor/autoload.php"))
+            .arg(root.join("migration/runner/suite.php"))
+            .arg(&base)
+            .env("UNIT_SUITE", dir.path().join("suite.json"))
+            .env("UNIT_SUITE_TEMP", dir.path().join("temporary"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), r#"["Illuminate\\Events\\EventServiceProvider"]"#);
+    }
 }

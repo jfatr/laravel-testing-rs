@@ -6,6 +6,7 @@ namespace PestRustUnit;
 use Illuminate\Database\Connectors\PostgresConnector;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
+use Illuminate\Foundation\Bootstrap\RegisterProviders;
 use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
 use Illuminate\Foundation\Testing\CachedState;
 
@@ -209,6 +210,11 @@ final class Suite
         LoadConfiguration::alwaysUse(static function (Application $app): array {
             self::useConnector($app);
             BootScans::reuse($app);
+            // The pool's configuration already holds what RegisterProviders and mergeConfigFrom() merge
+            // into it. An application that marks its configuration as not cached would merge them again:
+            // app.providers would list bootstrap/providers.php twice, so the provider manifest never
+            // matches and every boot writes it again.
+            $app->beforeBootstrapping(RegisterProviders::class,static fn(Application $app)=>$app->instance('config_loaded_from_cache',true));
             if (CachedState::$cachedRoutes!==null) $app->booting(static function () use ($app): void {
                 $app->instance('routes.cached',true);
                 RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
