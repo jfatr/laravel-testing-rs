@@ -240,11 +240,43 @@ final class Suite
         $routes->refreshNameLookups();
         $routes->refreshActionLookups();
         try {
-            CachedState::$cachedRoutes = $routes->compile();
+            CachedState::$cachedRoutes = self::compileRoutes($routes);
         } catch (\LogicException $error) {
             // Two routes with one name cannot be cached, as in route:cache. Cases register their routes.
             fwrite(STDERR,'Routes are not cached: '.$error->getMessage()."\n");
         }
+    }
+
+    // Compile the routes as route:cache does, also when several share a name, as an application's
+    // routes do once per domain. Each repeated route but the first is compiled under a key of its own
+    // and keeps its name, so a request still matches it under that name, and the name still finds the
+    // first route registered with it, as without the cache.
+    private static function compileRoutes(\Illuminate\Routing\RouteCollection $routes): array
+    {
+        $named = [];
+        foreach ($routes->getRoutes() as $route) {
+            $name = $route->getName();
+            // route:cache names these itself.
+            if ($name!==null && $name!=='' && !str_ends_with($name,'.')) $named[$name][] = $route;
+        }
+        $keys = [];
+        foreach ($named as $name=>$list) {
+            foreach (array_slice($list,1) as $index=>$route) {
+                $key = "laravel-testing::$index::$name";
+                $keys[$key] = $name;
+                $route->setAction(['as'=>$key]+$route->getAction());
+            }
+        }
+        try {
+            $compiled = $routes->compile();
+        } finally {
+            foreach ($routes->getRoutes() as $route) {
+                if (isset($keys[$route->getName()])) $route->setAction(['as'=>$keys[$route->getName()]]+$route->getAction());
+            }
+            $routes->refreshNameLookups();
+        }
+        foreach ($keys as $key=>$name) $compiled['attributes'][$key]['action']['as'] = $name;
+        return $compiled;
     }
 
     // On each make(), the container asks whether the service name, such as "config" or "db",

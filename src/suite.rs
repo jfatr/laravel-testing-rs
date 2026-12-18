@@ -1156,4 +1156,46 @@ echo json_encode($app['config']['app.providers']);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8_lossy(&output.stdout), r#"["Illuminate\\Events\\EventServiceProvider"]"#);
     }
+
+    // Routes that share a name, as an application's routes do once per domain, still compile; a
+    // request matches the same route and the name finds the first, as without the cache.
+    #[test]
+    fn routes_that_share_a_name_compile_as_they_match() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"<?php
+use Illuminate\Container\Container;
+use Illuminate\Events\Dispatcher;
+use Illuminate\Http\Request;
+use Illuminate\Routing\CompiledRouteCollection;
+use Illuminate\Routing\Router;
+require $argv[1];
+require $argv[2];
+$container = new Container;
+$router = new Router(new Dispatcher($container),$container);
+foreach (['one.test','two.test'] as $domain) $router->domain($domain)->get('/home',fn()=>$domain)->name('home');
+$router->get('/other',fn()=>'other')->name('solo');
+$compile = new ReflectionMethod(PestRustUnit\Suite::class,'compileRoutes');
+$compiled = $compile->invoke(null,$router->getRoutes());
+$cached = (new CompiledRouteCollection($compiled['compiled'],$compiled['attributes']))->setRouter($router)->setContainer($container);
+$out = [];
+foreach (['one.test','two.test'] as $domain) {
+    $route = $cached->match(Request::create("http://$domain/home"));
+    $out[] = $route->getName().'@'.$route->getDomain();
+}
+$out[] = $cached->getByName('home')->getDomain();
+$out[] = $router->getRoutes()->getByName('home')->getDomain();
+$out[] = $cached->match(Request::create('http://x.test/other'))->getName();
+echo implode(' ',$out);
+"#;
+        std::fs::write(dir.path().join("check.php"), script).unwrap();
+        let output = std::process::Command::new("php")
+            .arg(dir.path().join("check.php"))
+            .arg(root.join("php/vendor/autoload.php"))
+            .arg(root.join("migration/runner/suite.php"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "home@one.test home@two.test one.test one.test solo");
+    }
 }
