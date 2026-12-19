@@ -12,18 +12,43 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ext_php_rs::ffi;
 use ext_php_rs::prelude::*;
 
 type Key = (usize, usize, u32, u32);
 
+/// Function addresses are already spread: one multiplication hashes them, where SipHash costs a call's worth.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
 /// Ids are given per process: the first report of each in a process carries its description.
 struct Seen {
     last: usize,
     generation: u32,
     pid: u32,
-    ids: HashMap<Key, u32>,
+    ids: HashMap<Key, u32, BuildHasherDefault<AddressHasher>>,
     described: Vec<Option<String>>,
     stamp: Vec<u32>,
     reported: Vec<bool>,
@@ -35,7 +60,7 @@ thread_local! {
         last: 0,
         generation: 1,
         pid: 0,
-        ids: HashMap::with_capacity(65536),
+        ids: HashMap::with_capacity_and_hasher(65536, BuildHasherDefault::default()),
         described: Vec::new(),
         stamp: Vec::new(),
         reported: Vec::new(),
