@@ -246,6 +246,8 @@ pub mod rust_backend {
         pub requested: bool,
         /// The last request and its status, said with a failure: `GET /api/users -> 404`.
         pub last_request: String,
+        /// The arrow functions the case made values, by the id of their `Callback`.
+        pub closures: Vec<Closure>,
     }
 
     /// A row that a factory, a helper or `Model::create` made, as PHP's model holds it.
@@ -470,6 +472,10 @@ pub mod rust_backend {
         Php(&'static str),
     }
 
+    fn shorter(php: &str) -> String {
+        if php.chars().count() > 140 { format!("{}...", php.chars().take(137).collect::<String>()) } else { php.to_owned() }
+    }
+
     pub fn info(class: &str) -> Result<&'static ModelInfo> {
         let class = class.trim_start_matches('\\');
         let models = crate::factories::MODELS;
@@ -512,6 +518,8 @@ pub mod rust_backend {
             let (_, state) = info.states.iter().find(|(name, _)| name == state).ok_or_else(|| format!("no state {state} in the factory of {class}"))?;
             definition.extend(state(&mut faker)?);
         }
+        // A closure of the definition gets the other attributes, after the given ones: Laravel's order.
+        let mut closures = Vec::new();
         for (column, attr) in definition {
             if given.iter().any(|(name, _)| name == column) {
                 continue;
@@ -519,13 +527,24 @@ pub mod rust_backend {
             let value = match attr {
                 Attr::Value(value) => value,
                 Attr::Parent(parent) => key(&create(parent, &[], Vec::new())?)?,
-                Attr::Php(php) => return Err(format!("the factory of {class} sets {column} with PHP that has no Rust form: {php}").into()),
+                Attr::Php(php) if php.trim_start().starts_with("fn") => {
+                    closures.push((column, php));
+                    continue;
+                }
+                Attr::Php(php) => return Err(format!("the factory of {class} sets {column} with PHP that has no Rust form: {}", shorter(php)).into()),
             };
             set(&mut row, column, value);
         }
         for (column, value) in given {
             let value = if model(&value).is_some() { key(&value)? } else { value };
             set(&mut row, &column, value);
+        }
+        for (column, php) in closures {
+            let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
+            let value = super::rust_backend::php(php, Vec::new())
+                .and_then(|function| invoke(&function, vec![attributes]))
+                .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?;
+            set(&mut row, column, value);
         }
         if !row.iter().any(|(name, _)| name == info.key) {
             match info.key_type {
@@ -723,6 +742,240 @@ pub mod rust_backend {
         Ok(values)
     }
 
+    // --- Queries: Model::query()->where(...)->count(), DB::table('t')->value('c') ----------
+
+    const QUERY_METHODS: &[&str] = &[
+        "where", "whereKey", "whereNull", "whereNotNull", "whereIn", "whereNotIn", "orderBy", "orderByDesc", "latest", "oldest",
+        "count", "exists", "doesntExist", "max", "min", "sum", "avg", "first", "firstOrFail", "sole", "get", "all", "pluck", "value",
+        "find", "findOrFail", "limit", "take", "toBase", "update", "delete", "create",
+    ];
+
+    /// A query, as a value: `["__query" => [class, table, conditions, orders, limit]]`. A class of
+    /// Null reads plain rows (`DB::table`); a class reads its models.
+    fn query_new(class: Value, table: &str) -> Value {
+        array!["__query" => list![class, table, list![], list![], Null]]
+    }
+
+    fn query_parts(query: &Value) -> Result<(Value, String, Vec<Value>, Vec<Value>, Value)> {
+        let Some(Array(parts)) = query.plain_entry(&text("__query")) else { return Err("expected a query".into()) };
+        let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
+        let [class, table, conditions, orders, limit] = parts.as_slice() else { return Err("expected a query".into()) };
+        let values = |value: &Value| array_items(value.clone()).into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+        Ok((class.clone(), string(table)?, values(conditions), values(orders), limit.clone()))
+    }
+
+    fn query_with(class: Value, table: &str, conditions: Vec<Value>, orders: Vec<Value>, limit: Value) -> Value {
+        let list = |items: Vec<Value>| Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect());
+        array!["__query" => list![class, table, list(conditions), list(orders), limit]]
+    }
+
+    /// The value a condition compares, as PostgreSQL's text of it: a model is its key.
+    fn query_bind(value: &Value) -> Result<String> {
+        let value = if model(value).is_some() { key(value)? } else { value.clone() };
+        let mut json = String::new();
+        encode_json(&json_value(&value), &mut json)?;
+        Ok(json)
+    }
+
+    fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
+        let (class, table, mut conditions, mut orders, mut limit) = query_parts(query)?;
+        let key_column = match &class {
+            Null => "id".to_owned(),
+            class => info(&string(class)?)?.key.to_owned(),
+        };
+        let condition = |column: &Value, op: &str, value: Value| list![column.clone(), op, value];
+        match (name, args) {
+            ("where", [Array(pairs)]) if !pairs.is_empty() => {
+                for (column, value) in pairs {
+                    conditions.push(condition(column, "=", value.clone()));
+                }
+            }
+            ("where", [column, value]) => conditions.push(condition(column, "=", value.clone())),
+            ("where", [column, op, value]) => conditions.push(condition(column, &string(op)?, value.clone())),
+            ("whereKey", [value]) => conditions.push(condition(&text(&key_column), if matches!(value, Array(_)) { "in" } else { "=" }, value.clone())),
+            ("whereNull", [column]) => conditions.push(condition(column, "=", Null)),
+            ("whereNotNull", [column]) => conditions.push(condition(column, "!=", Null)),
+            ("whereIn", [column, values]) => conditions.push(condition(column, "in", values.clone())),
+            ("whereNotIn", [column, values]) => conditions.push(condition(column, "not in", values.clone())),
+            ("orderBy", [column]) => orders.push(list![column.clone(), "asc"]),
+            ("orderBy", [column, direction]) => orders.push(list![column.clone(), string(direction)?.to_ascii_lowercase()]),
+            ("orderByDesc", [column]) => orders.push(list![column.clone(), "desc"]),
+            ("latest" | "oldest", _) => {
+                let column = args.first().cloned().unwrap_or_else(|| text("created_at"));
+                orders.push(list![column, if name == "latest" { "desc" } else { "asc" }]);
+            }
+            ("limit" | "take", [count]) => limit = Int(int_of(count)?),
+            // The rows without their models: an update sets only the columns it names.
+            ("toBase", []) => return Ok(query_with(Null, &table, conditions, orders, limit)),
+            // Model::query()->create([...]): its equal conditions are attributes too.
+            ("create", [Array(attributes)]) if class != Null => {
+                let mut row = Vec::new();
+                for condition in &conditions {
+                    let parts: Vec<Value> = array_items(condition.clone()).into_iter().map(|(_, part)| part).collect();
+                    if let [column, op, value] = parts.as_slice() {
+                        if *op == text("=") {
+                            row.push((column.clone(), value.clone()));
+                        }
+                    }
+                }
+                row.extend(attributes.iter().cloned());
+                return create(&string(&class)?, &[], row);
+            }
+            ("update", [Array(changes)]) => {
+                let mut changes = changes.clone();
+                if let Null = class {
+                } else if let Some(updated) = info(&string(&class)?)?.updated_at {
+                    if !changes.iter().any(|(column, _)| *column == text(updated)) {
+                        changes.push((text(updated), text(&now())));
+                    }
+                }
+                let columns: Vec<String> = changes.iter().map(|(column, _)| quote(&string(column)?)).collect::<Result<_>>()?;
+                let mut json = String::new();
+                encode_json(&Array(changes.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()), &mut json)?;
+                let list = columns.join(", ");
+                let quoted = quote(&table)?;
+                let head = format!(
+                    "WITH changed AS (UPDATE {quoted} AS u SET ({list}) = (SELECT {list} FROM json_populate_record(NULL::{quoted}, $1::json)) WHERE u.ctid IN (SELECT t.ctid FROM {quoted} AS t"
+                );
+                let (sql, mut binds) = query_sql(&head, &conditions, &orders, &limit)?;
+                // query_sql numbers its binds from $1: the changes take $1, its binds move by one.
+                let sql = format!("{head}{}", renumber(&sql[head.len()..], 1));
+                binds.insert(0, json);
+                return Ok(query_json(&format!("{sql}) RETURNING 1) SELECT to_json(count(*))::text FROM changed"), binds)?.into_iter().next().unwrap_or(Int(0)));
+            }
+            ("delete", []) => {
+                let quoted = quote(&table)?;
+                let head = format!("WITH gone AS (DELETE FROM {quoted} AS d WHERE d.ctid IN (SELECT t.ctid FROM {quoted} AS t");
+                let (sql, binds) = query_sql(&head, &conditions, &orders, &limit)?;
+                return Ok(query_json(&format!("{sql}) RETURNING 1) SELECT to_json(count(*))::text FROM gone"), binds)?.into_iter().next().unwrap_or(Int(0)));
+            }
+            ("find" | "findOrFail", [id]) => {
+                conditions.push(condition(&text(&key_column), "=", id.clone()));
+                let found = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
+                if found == Null && name == "findOrFail" {
+                    return Err(format!("no {} with the key {}", shown(&class), shown(id)).into());
+                }
+                return Ok(found);
+            }
+            ("count" | "exists" | "doesntExist" | "max" | "min" | "sum" | "avg" | "value" | "pluck", _) => {
+                let column = match args.first() {
+                    Some(column) => quote(&string(column)?)?,
+                    None => "*".to_owned(),
+                };
+                let select = match name {
+                    "count" => "to_json(count(*))".to_owned(),
+                    "exists" => "to_json(count(*) > 0)".to_owned(),
+                    "doesntExist" => "to_json(count(*) = 0)".to_owned(),
+                    "max" | "min" | "sum" | "avg" => format!("to_json({name}(t.{column}))"),
+                    "value" => format!("(array_agg(to_json(t.{column})))[1]"),
+                    _ => format!("coalesce(json_agg(t.{column}), '[]'::json)"),
+                };
+                let (sql, binds) = query_sql(&format!("SELECT {select}::text FROM (SELECT * FROM {} AS t", quote(&table)?), &conditions, &orders, &limit)?;
+                let value = query_json(&format!("{sql}) AS t"), binds)?.into_iter().next().unwrap_or(Null);
+                return Ok(match (name, value) {
+                    ("sum", Null) => Int(0),
+                    ("pluck", Array(items)) => Array(items),
+                    (_, value) => value,
+                });
+            }
+            ("first" | "firstOrFail" | "sole", []) => {
+                let found = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
+                if found == Null && name != "first" {
+                    return Err(format!("no row of {table} matches").into());
+                }
+                return Ok(found);
+            }
+            ("get" | "all", []) => {
+                let rows = query_rows(&class, &table, &conditions, &orders, &limit)?;
+                return Ok(Array(rows.into_iter().enumerate().map(|(index, row)| (Int(index as i64), row)).collect()));
+            }
+            _ => return Err(format!("->{name}() of a query").into()),
+        }
+        Ok(query_with(class, &table, conditions, orders, limit))
+    }
+
+    /// `$1` becomes `$2`...: the binds of a query after `by` others.
+    fn renumber(sql: &str, by: usize) -> String {
+        let mut out = String::new();
+        let mut chars = sql.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '$' && chars.peek().is_some_and(char::is_ascii_digit) {
+                let mut number = String::new();
+                while let Some(digit) = chars.peek().filter(|c| c.is_ascii_digit()) {
+                    number.push(*digit);
+                    chars.next();
+                }
+                out.push_str(&format!("${}", number.parse::<usize>().unwrap_or(0) + by));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn query_sql(head: &str, conditions: &[Value], orders: &[Value], limit: &Value) -> Result<(String, Vec<String>)> {
+        let mut sql = head.to_owned();
+        let mut binds = Vec::new();
+        for (index, condition) in conditions.iter().enumerate() {
+            let parts: Vec<Value> = array_items(condition.clone()).into_iter().map(|(_, part)| part).collect();
+            let [column, op, value] = parts.as_slice() else { return Err("a condition".into()) };
+            let column = format!("t.{}", quote(&string(column)?)?);
+            let op = string(op)?;
+            sql.push_str(if index == 0 { " WHERE " } else { " AND " });
+            match (op.as_str(), value) {
+                ("=", Null) => sql.push_str(&format!("{column} IS NULL")),
+                ("!=" | "<>", Null) => sql.push_str(&format!("{column} IS NOT NULL")),
+                ("in" | "not in", values) => {
+                    let mut list = Vec::new();
+                    for (_, item) in array_items(values.clone()) {
+                        binds.push(query_bind(&item)?);
+                        list.push(format!("(${}::json #>> '{{}}')", binds.len()));
+                    }
+                    let not = if op == "in" { "" } else { "NOT " };
+                    if list.is_empty() {
+                        sql.push_str(if op == "in" { "false" } else { "true" });
+                    } else {
+                        sql.push_str(&format!("{column}::text {not}IN ({})", list.join(", ")));
+                    }
+                }
+                ("=" | "!=" | "<>", value) => {
+                    binds.push(query_bind(value)?);
+                    let op = if op == "=" { "=" } else { "IS DISTINCT FROM" };
+                    sql.push_str(&format!("{column}::text {op} (${}::json #>> '{{}}')", binds.len()));
+                }
+                (other, _) => return Err(format!("->where() with {other}").into()),
+            }
+        }
+        for (index, order) in orders.iter().enumerate() {
+            let parts: Vec<Value> = array_items(order.clone()).into_iter().map(|(_, part)| part).collect();
+            let [column, direction] = parts.as_slice() else { return Err("an order".into()) };
+            let direction = if string(direction)? == "desc" { "DESC" } else { "ASC" };
+            sql.push_str(if index == 0 { " ORDER BY " } else { ", " });
+            sql.push_str(&format!("t.{} {direction}", quote(&string(column)?)?));
+        }
+        if let Int(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        Ok((sql, binds))
+    }
+
+    /// The rows of a query: models of its class, or plain arrays of `DB::table`.
+    fn query_rows(class: &Value, table: &str, conditions: &[Value], orders: &[Value], limit: &Value) -> Result<Vec<Value>> {
+        let (sql, binds) = query_sql(&format!("SELECT row_to_json(t)::text FROM {} AS t", quote(table)?), conditions, orders, limit)?;
+        let mut out = Vec::new();
+        for row in query_json(&sql, binds)? {
+            let Array(attributes) = row else { continue };
+            out.push(match class {
+                Null => Array(attributes),
+                class => {
+                    let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                    remember(Model { class: string(class)?, attributes })
+                }
+            });
+        }
+        Ok(out)
+    }
+
     fn quote(name: &str) -> Result<String> {
         if name.is_empty() || !name.bytes().all(|b| b == b'_' || b == b'.' || b.is_ascii_alphanumeric()) {
             return Err(format!("unexpected column or table name {name:?}").into());
@@ -862,6 +1115,26 @@ pub mod rust_backend {
             state.seed = x;
             x.wrapping_mul(0x2545_f491_4f6c_dd1d)
         })
+    }
+
+    fn bytes_of(value: &Value) -> Result<Vec<u8>> {
+        Ok(match value {
+            Text(bytes) => bytes.clone(),
+            other => string(other)?.into_bytes(),
+        })
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2).filter_map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok()).collect()
+    }
+
+    /// HMAC-SHA256, as PHP's `hash_hmac('sha256', $data, $key)` writes it.
+    pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+        let mut block = if key.len() > 64 { unhex(&sha256_hex(key)) } else { key.to_vec() };
+        block.resize(64, 0);
+        let inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).chain(data.iter().copied()).collect();
+        let outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).chain(unhex(&sha256_hex(&inner))).collect();
+        sha256_hex(&outer)
     }
 
     pub fn sha256_hex(data: &[u8]) -> String {
@@ -1046,7 +1319,7 @@ pub mod rust_backend {
         let mut parts = code.split('\0');
         let code = parts.next().unwrap_or_default();
         let given: Vec<&str> = parts.collect();
-        let mut parser = Parser { tokens: tokens(code)?, at: 0 };
+        let mut parser = Parser { tokens: tokens(code).map_err(|error| needs_php(code, &error.to_string()))?, at: 0 };
         let expression = parser.statement().map_err(|error| needs_php(code, &error))?;
         if parser.at != parser.tokens.len() {
             return Err(needs_php(code, "a statement this evaluator doesn't read").into());
@@ -1058,7 +1331,12 @@ pub mod rust_backend {
         } else {
             collect_variables(&expression, &mut names);
         }
-        let locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
+        let all = Array(args.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
+        let mut locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
+        // The adapter runs a step's PHP with `$args`, the values the step gives.
+        if !locals.iter().any(|(name, _)| name == "args") {
+            locals.push(("args".to_owned(), all));
+        }
         let mut scope = Scope { locals };
         scope.eval(&expression).map_err(|error| -> Box<dyn std::error::Error> {
             if error.is::<Restart>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
@@ -1081,7 +1359,10 @@ pub mod rust_backend {
     }
 
     fn tokens(code: &str) -> Result<Vec<Token>> {
-        const SYMBOLS: &[&str] = &["?->", "...", "=>", "->", "::", "??", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "[", "]", ",", ".", "=", "+", "-", "*", "/", "!", "<", ">", "?", ":", "%", "|", "&"];
+        const SYMBOLS: &[&str] = &[
+            "?->", "...", "??=", "=>", "->", "::", "??", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", ".=", "(", ")", "[", "]", "{",
+            "}", ";", ",", ".", "=", "+", "-", "*", "/", "!", "<", ">", "?", ":", "%", "|", "&",
+        ];
         let chars: Vec<char> = code.chars().collect();
         let mut out = Vec::new();
         let mut i = 0;
@@ -1119,6 +1400,7 @@ pub mod rust_backend {
             }
             if c == '\'' || c == '"' {
                 let mut value = String::new();
+                let mut parts: Vec<(String, Option<String>)> = Vec::new();
                 i += 1;
                 while i < chars.len() && chars[i] != c {
                     if chars[i] == '\\' && i + 1 < chars.len() {
@@ -1136,14 +1418,77 @@ pub mod rust_backend {
                         i += 2;
                         continue;
                     }
-                    if c == '"' && chars[i] == '$' {
-                        return Err("a string with variables".into());
+                    // "PR {$n}", "$name->id": the string is the concatenation of its parts.
+                    let braced = chars[i] == '{' && chars.get(i + 1) == Some(&'$');
+                    if c == '"' && (braced || (chars[i] == '$' && chars.get(i + 1).is_some_and(|next| next.is_alphabetic() || *next == '_'))) {
+                        let code: String = if braced {
+                            let mut depth = 0;
+                            let start = i + 1;
+                            loop {
+                                match chars.get(i) {
+                                    Some('{') => depth += 1,
+                                    Some('}') => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    None => return Err("an unclosed {$ in a string".into()),
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                            i += 1;
+                            chars[start..i - 1].iter().collect()
+                        } else {
+                            let start = i;
+                            i += 1;
+                            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                                i += 1;
+                            }
+                            // "$task->id" and "$row[0]": one property or one key, as PHP reads them.
+                            if chars.get(i) == Some(&'-') && chars.get(i + 1) == Some(&'>') && chars.get(i + 2).is_some_and(|next| next.is_alphabetic() || *next == '_') {
+                                i += 2;
+                                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                                    i += 1;
+                                }
+                            } else if chars.get(i) == Some(&'[') {
+                                if let Some(end) = chars[i..].iter().position(|c| *c == ']') {
+                                    let key: String = chars[i + 1..i + end].iter().collect();
+                                    let quoted = if key.chars().all(|c| c.is_ascii_digit() || c == '-') || key.starts_with('$') { key } else { format!("'{key}'") };
+                                    let code: String = chars[start..i].iter().collect();
+                                    i += end + 1;
+                                    parts.push((std::mem::take(&mut value), Some(format!("{code}[{quoted}]"))));
+                                    continue;
+                                }
+                            }
+                            chars[start..i].iter().collect()
+                        };
+                        parts.push((std::mem::take(&mut value), Some(code)));
+                        continue;
                     }
                     value.push(chars[i]);
                     i += 1;
                 }
                 i += 1;
-                out.push(Token::Text(value));
+                if parts.is_empty() {
+                    out.push(Token::Text(value));
+                } else {
+                    parts.push((value, None));
+                    out.push(Token::Symbol("("));
+                    out.push(Token::Text(String::new()));
+                    for (literal, code) in parts {
+                        out.push(Token::Symbol("."));
+                        out.push(Token::Text(literal));
+                        if let Some(code) = code {
+                            out.push(Token::Symbol("."));
+                            out.push(Token::Symbol("("));
+                            out.extend(tokens(&code)?);
+                            out.push(Token::Symbol(")"));
+                        }
+                    }
+                    out.push(Token::Symbol(")"));
+                }
                 continue;
             }
             let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
@@ -1169,9 +1514,44 @@ pub mod rust_backend {
         Not(Box<Expr>),
         Negate(Box<Expr>),
         /// An arrow function: its parameters and its body.
-        Lambda(Vec<String>, Box<Expr>),
+        Lambda(Vec<Param>, Box<Expr>),
         /// A call of an expression: `(fn($v) => $v)($actual)`.
         Invoke(Box<Expr>, Vec<Expr>),
+        /// An element of an array: `$pair[0]`.
+        Index(Box<Expr>, Box<Expr>),
+        /// `$a ? $b : $c`, and `$a ?: $c` without the middle.
+        Ternary(Box<Expr>, Option<Box<Expr>>, Box<Expr>),
+        /// `$list[]`, the target of an assignment that appends.
+        Append(Box<Expr>),
+        /// `$n++` and `$n--`: the value before, and the variable changed by one.
+        Increment(Box<Expr>, i64),
+        /// The statements of `function () { ... }`: the value of its `return`, or null.
+        Block(Vec<Stmt>),
+    }
+
+    #[derive(Clone, Debug)]
+    enum Stmt {
+        Expr(Expr),
+        Return(Option<Expr>),
+        /// foreach ($items as $key => $value): the key's name, the value's target, the body.
+        Foreach(Expr, Option<String>, Expr, Vec<Stmt>),
+        If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
+    }
+
+    /// A parameter of an arrow function: `array $overrides = []`, `int ...$path`.
+    #[derive(Clone, Debug)]
+    struct Param {
+        name: String,
+        default: Option<Expr>,
+        variadic: bool,
+    }
+
+    /// An arrow function made a value: its code and the variables it closed over.
+    #[derive(Clone)]
+    pub struct Closure {
+        params: Vec<Param>,
+        body: Expr,
+        captured: Vec<(String, Value)>,
     }
 
     struct Parser {
@@ -1197,12 +1577,158 @@ pub mod rust_backend {
         }
 
         fn statement(&mut self) -> std::result::Result<Expr, String> {
-            let target = self.expression(0)?;
-            if self.eat("=") {
-                let value = self.expression(0)?;
-                return Ok(Expr::Assign(Box::new(target), Box::new(value)));
+            self.assignment()
+        }
+
+        /// An expression, or an assignment to a variable, a property or an element: `=`, `+=`,
+        /// `-=`, `.=`, `??=`.
+        fn assignment(&mut self) -> std::result::Result<Expr, String> {
+            let target = self.ternary()?;
+            let op = match self.peek() {
+                Some(Token::Symbol(op @ ("=" | "+=" | "-=" | ".=" | "??="))) => *op,
+                _ => return Ok(target),
+            };
+            self.at += 1;
+            let value = self.assignment()?;
+            let value = match op {
+                "=" => value,
+                "+=" => Expr::Binary("+", Box::new(target.clone()), Box::new(value)),
+                "-=" => Expr::Binary("-", Box::new(target.clone()), Box::new(value)),
+                ".=" => Expr::Binary(".", Box::new(target.clone()), Box::new(value)),
+                _ => Expr::Binary("??", Box::new(target.clone()), Box::new(value)),
+            };
+            Ok(Expr::Assign(Box::new(target), Box::new(value)))
+        }
+
+        fn ternary(&mut self) -> std::result::Result<Expr, String> {
+            let condition = self.expression(0)?;
+            if !self.eat("?") {
+                return Ok(condition);
             }
-            Ok(target)
+            let then = if self.eat(":") {
+                None
+            } else {
+                let then = self.ternary()?;
+                self.expect(":")?;
+                Some(Box::new(then))
+            };
+            let otherwise = self.ternary()?;
+            Ok(Expr::Ternary(Box::new(condition), then, Box::new(otherwise)))
+        }
+
+        /// `{ statements }`, or one statement.
+        fn block(&mut self) -> std::result::Result<Vec<Stmt>, String> {
+            if !self.eat("{") {
+                return Ok(vec![self.statement_of_block()?]);
+            }
+            let mut statements = Vec::new();
+            while !self.eat("}") {
+                if self.peek().is_none() {
+                    return Err("an unclosed {".into());
+                }
+                if self.eat(";") {
+                    continue;
+                }
+                statements.push(self.statement_of_block()?);
+            }
+            Ok(statements)
+        }
+
+        fn statement_of_block(&mut self) -> std::result::Result<Stmt, String> {
+            let keyword = match self.peek() {
+                Some(Token::Name(name)) => name.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            match keyword.as_str() {
+                "return" => {
+                    self.at += 1;
+                    if self.eat(";") {
+                        return Ok(Stmt::Return(None));
+                    }
+                    let value = self.assignment()?;
+                    self.eat(";");
+                    Ok(Stmt::Return(Some(value)))
+                }
+                "foreach" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let items = self.expression(0)?;
+                    match self.peek() {
+                        Some(Token::Name(word)) if word.eq_ignore_ascii_case("as") => self.at += 1,
+                        _ => return Err("expected as".into()),
+                    }
+                    let mut target = self.unary()?;
+                    let mut key = None;
+                    if self.eat("=>") {
+                        let Expr::Variable(name) = target else { return Err("a foreach key that is not a variable".into()) };
+                        key = Some(name);
+                        target = self.unary()?;
+                    }
+                    self.expect(")")?;
+                    Ok(Stmt::Foreach(items, key, target, self.block()?))
+                }
+                "if" => {
+                    let mut branches = Vec::new();
+                    let mut otherwise = Vec::new();
+                    self.at += 1;
+                    loop {
+                        self.expect("(")?;
+                        let condition = self.assignment()?;
+                        self.expect(")")?;
+                        branches.push((condition, self.block()?));
+                        let next = match self.peek() {
+                            Some(Token::Name(name)) => name.to_ascii_lowercase(),
+                            _ => break,
+                        };
+                        if next == "elseif" {
+                            self.at += 1;
+                            continue;
+                        }
+                        if next != "else" {
+                            break;
+                        }
+                        self.at += 1;
+                        if matches!(self.peek(), Some(Token::Name(name)) if name.eq_ignore_ascii_case("if")) {
+                            self.at += 1;
+                            continue;
+                        }
+                        otherwise = self.block()?;
+                        break;
+                    }
+                    Ok(Stmt::If(branches, otherwise))
+                }
+                "for" | "while" | "do" | "switch" | "try" | "throw" | "unset" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
+                _ => {
+                    let expression = self.assignment()?;
+                    if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {
+                        return Err("expected ;".into());
+                    }
+                    Ok(Stmt::Expr(expression))
+                }
+            }
+        }
+
+        // function (Type $a) use ($b): Type { statements }, after `function`.
+        fn function(&mut self) -> std::result::Result<Expr, String> {
+            let Expr::Lambda(params, _) = self.lambda_head()? else { unreachable!() };
+            if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("use")) {
+                // Captured variables: every variable of the step is in reach already.
+                self.at += 1;
+                self.expect("(")?;
+                while !self.eat(")") {
+                    self.at += 1;
+                    if self.peek().is_none() {
+                        return Err("an unclosed use (".into());
+                    }
+                }
+            }
+            while !matches!(self.peek(), Some(Token::Symbol("{"))) {
+                match self.peek() {
+                    Some(Token::Name(_)) | Some(Token::Symbol(":" | "?" | "|")) => self.at += 1,
+                    _ => return Err("a function without a body".into()),
+                }
+            }
+            Ok(Expr::Lambda(params, Box::new(Expr::Block(self.block()?))))
         }
 
         fn expression(&mut self, level: u8) -> std::result::Result<Expr, String> {
@@ -1247,7 +1773,27 @@ pub mod rust_backend {
                     }
                     continue;
                 }
-                if matches!(expression, Expr::Lambda(..)) && self.eat("(") {
+                if self.eat("[") {
+                    if self.eat("]") {
+                        expression = Expr::Append(Box::new(expression));
+                        continue;
+                    }
+                    let index = self.expression(0)?;
+                    self.expect("]")?;
+                    expression = Expr::Index(Box::new(expression), Box::new(index));
+                    continue;
+                }
+                if matches!(expression, Expr::Variable(..) | Expr::Property(..) | Expr::Index(..)) {
+                    if self.eat("++") {
+                        expression = Expr::Increment(Box::new(expression), 1);
+                        continue;
+                    }
+                    if self.eat("--") {
+                        expression = Expr::Increment(Box::new(expression), -1);
+                        continue;
+                    }
+                }
+                if matches!(expression, Expr::Lambda(..) | Expr::Call(..) | Expr::Invoke(..) | Expr::Variable(..) | Expr::Property(..)) && self.eat("(") {
                     expression = Expr::Invoke(Box::new(expression), self.arguments()?);
                     continue;
                 }
@@ -1257,27 +1803,41 @@ pub mod rust_backend {
 
         // fn(Type $a, $b): Type => body, after `fn`.
         fn lambda(&mut self) -> std::result::Result<Expr, String> {
-            self.expect("(")?;
-            let mut params = Vec::new();
-            loop {
-                match self.peek().cloned() {
-                    Some(Token::Symbol(")")) => {
-                        self.at += 1;
-                        break;
-                    }
-                    Some(Token::Variable(name)) => params.push(name),
-                    Some(Token::Name(_)) | Some(Token::Symbol("?" | "," | "|")) => {}
-                    _ => return Err("an arrow function's parameters".into()),
-                }
-                self.at += 1;
-            }
+            let Expr::Lambda(params, _) = self.lambda_head()? else { unreachable!() };
             while !self.eat("=>") {
                 match self.peek() {
                     Some(Token::Name(_)) | Some(Token::Symbol(":" | "?" | "|")) => self.at += 1,
                     _ => return Err("an arrow function without =>".into()),
                 }
             }
-            Ok(Expr::Lambda(params, Box::new(self.expression(0)?)))
+            Ok(Expr::Lambda(params, Box::new(self.assignment()?)))
+        }
+
+        // The parameters of a closure, `(Type $a = 1, int ...$rest)`.
+        fn lambda_head(&mut self) -> std::result::Result<Expr, String> {
+            self.expect("(")?;
+            let mut params = Vec::new();
+            let mut variadic = false;
+            loop {
+                match self.peek().cloned() {
+                    Some(Token::Symbol(")")) => {
+                        self.at += 1;
+                        break;
+                    }
+                    Some(Token::Variable(name)) => {
+                        self.at += 1;
+                        let default = if self.eat("=") { Some(self.expression(0)?) } else { None };
+                        params.push(Param { name, default, variadic });
+                        variadic = false;
+                        continue;
+                    }
+                    Some(Token::Symbol("...")) => variadic = true,
+                    Some(Token::Name(_)) | Some(Token::Symbol("?" | "," | "|" | "&")) => {}
+                    _ => return Err("an arrow function's parameters".into()),
+                }
+                self.at += 1;
+            }
+            Ok(Expr::Lambda(params, Box::new(Expr::Literal(Null))))
         }
 
         fn arguments(&mut self) -> std::result::Result<Vec<Expr>, String> {
@@ -1286,7 +1846,9 @@ pub mod rust_backend {
                 if let (Some(Token::Name(_)), Some(Token::Symbol(":"))) = (self.tokens.get(self.at), self.tokens.get(self.at + 1)) {
                     return Err("a named argument".into());
                 }
-                args.push(self.expression(0)?);
+                let spread = self.eat("...");
+                let arg = self.ternary()?;
+                args.push(if spread { Expr::Call("...".into(), vec![arg]) } else { arg });
                 if !self.eat(",") {
                     self.expect(")")?;
                     break;
@@ -1312,7 +1874,8 @@ pub mod rust_backend {
                             return Ok(Expr::Call(format!("({kind})"), vec![self.unary()?]));
                         }
                     }
-                    let inner = self.expression(0)?;
+                    // ($this->make = fn() => ...): an assignment is a value.
+                    let inner = self.assignment()?;
                     self.expect(")")?;
                     inner
                 }
@@ -1320,9 +1883,9 @@ pub mod rust_backend {
                     let mut items = Vec::new();
                     while !self.eat("]") {
                         let spread = self.eat("...");
-                        let first = self.expression(0)?;
+                        let first = self.ternary()?;
                         if !spread && self.eat("=>") {
-                            items.push((Some(first), self.expression(0)?, false));
+                            items.push((Some(first), self.ternary()?, false));
                         } else {
                             items.push((None, first, spread));
                         }
@@ -1341,7 +1904,12 @@ pub mod rust_backend {
                         self.at += 1;
                         self.lambda()?
                     }
+                    "static" if matches!(self.peek(), Some(Token::Name(next)) if next == "function") => {
+                        self.at += 1;
+                        self.function()?
+                    }
                     "fn" => self.lambda()?,
+                    "function" if matches!(self.peek(), Some(Token::Symbol("("))) => self.function()?,
                     "function" | "new" | "static" | "match" | "clone" => return Err(format!("{name}")),
                     _ if self.eat("::") => {
                         let member = match self.peek().cloned() {
@@ -1392,16 +1960,45 @@ pub mod rust_backend {
                 args.iter().for_each(|arg| collect_variables(arg, names));
             }
             Expr::Static(_, _, args) | Expr::Call(_, args) => args.iter().for_each(|arg| collect_variables(arg, names)),
-            Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+            Expr::Assign(a, b) | Expr::Binary(_, a, b) | Expr::Index(a, b) => {
                 collect_variables(a, names);
                 collect_variables(b, names);
             }
-            Expr::Not(a) | Expr::Negate(a) => collect_variables(a, names),
+            Expr::Not(a) | Expr::Negate(a) | Expr::Append(a) | Expr::Increment(a, _) => collect_variables(a, names),
+            Expr::Ternary(a, b, c) => {
+                collect_variables(a, names);
+                if let Some(b) = b {
+                    collect_variables(b, names);
+                }
+                collect_variables(c, names);
+            }
+            Expr::Block(statements) => {
+                for statement in statements {
+                    match statement {
+                        Stmt::Expr(expression) | Stmt::Return(Some(expression)) => collect_variables(expression, names),
+                        Stmt::Return(None) => {}
+                        Stmt::Foreach(items, _, _, body) => {
+                            collect_variables(items, names);
+                            collect_variables(&Expr::Block(body.clone()), names);
+                        }
+                        Stmt::If(branches, otherwise) => {
+                            for (condition, body) in branches {
+                                collect_variables(condition, names);
+                                collect_variables(&Expr::Block(body.clone()), names);
+                            }
+                            collect_variables(&Expr::Block(otherwise.clone()), names);
+                        }
+                    }
+                }
+            }
             Expr::Lambda(params, body) => {
                 let mut inner = Vec::new();
                 collect_variables(body, &mut inner);
+                // The variables a closure's statements assign are its own.
+                let mut own = Vec::new();
+                assigned_variables(body, &mut own);
                 for name in inner {
-                    if !params.contains(&name) {
+                    if !params.iter().any(|param| param.name == name) && !own.contains(&name) {
                         add(&name);
                     }
                 }
@@ -1409,6 +2006,32 @@ pub mod rust_backend {
             Expr::Invoke(function, args) => {
                 collect_variables(function, names);
                 args.iter().for_each(|arg| collect_variables(arg, names));
+            }
+        }
+    }
+
+    fn assigned_variables(expression: &Expr, names: &mut Vec<String>) {
+        let Expr::Block(statements) = expression else { return };
+        let mut target = |target: &Expr, names: &mut Vec<String>| {
+            let mut found = Vec::new();
+            collect_variables(target, &mut found);
+            names.extend(found);
+        };
+        for statement in statements {
+            match statement {
+                Stmt::Expr(Expr::Assign(to, _)) if matches!(&**to, Expr::Variable(_)) => target(to, names),
+                Stmt::Foreach(_, key, value, body) => {
+                    names.extend(key.iter().cloned());
+                    target(value, names);
+                    assigned_variables(&Expr::Block(body.clone()), names);
+                }
+                Stmt::If(branches, otherwise) => {
+                    for (_, body) in branches {
+                        assigned_variables(&Expr::Block(body.clone()), names);
+                    }
+                    assigned_variables(&Expr::Block(otherwise.clone()), names);
+                }
+                _ => {}
             }
         }
     }
@@ -1430,6 +2053,116 @@ pub mod rust_backend {
     }
 
     impl Scope {
+        /// The arguments of a call, `...$list` spread into them.
+        fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
+            let mut values = Vec::new();
+            for arg in args {
+                match arg {
+                    Expr::Call(name, inner) if name == "..." => {
+                        for (_, item) in array_items(self.eval(&inner[0])?) {
+                            values.push(item);
+                        }
+                    }
+                    arg => values.push(self.eval(arg)?),
+                }
+            }
+            Ok(values)
+        }
+
+        /// Runs statements: the value of the `return` that ends them.
+        fn run(&mut self, statements: &[Stmt]) -> Result<Option<Value>> {
+            for statement in statements {
+                match statement {
+                    Stmt::Expr(expression) => {
+                        self.eval(expression)?;
+                    }
+                    Stmt::Return(value) => return Ok(Some(value.as_ref().map(|value| self.eval(value)).transpose()?.unwrap_or(Null))),
+                    Stmt::Foreach(items, key, target, body) => {
+                        let items = self.eval(items)?;
+                        let Array(items) = items else { return Err(format!("foreach over {}", shown(&items)).into()) };
+                        for (index, item) in items {
+                            if let Some(key) = key {
+                                self.assign(&Expr::Variable(key.clone()), index)?;
+                            }
+                            match target {
+                                // foreach (... as [$a, $b]): each variable takes its element.
+                                Expr::Array(parts) => {
+                                    for (position, (part_key, part, _)) in parts.iter().enumerate() {
+                                        let part_key = match part_key {
+                                            Some(part_key) => self.eval(part_key)?,
+                                            None => Int(position as i64),
+                                        };
+                                        let value = item.plain_entry(&part_key).cloned().unwrap_or(Null);
+                                        self.assign(part, value)?;
+                                    }
+                                }
+                                target => self.assign(target, item)?,
+                            }
+                            if let Some(value) = self.run(body)? {
+                                return Ok(Some(value));
+                            }
+                        }
+                    }
+                    Stmt::If(branches, otherwise) => {
+                        let mut taken = false;
+                        for (condition, body) in branches {
+                            if self.eval(condition)?.truthy() {
+                                taken = true;
+                                if let Some(value) = self.run(body)? {
+                                    return Ok(Some(value));
+                                }
+                                break;
+                            }
+                        }
+                        if !taken {
+                            if let Some(value) = self.run(otherwise)? {
+                                return Ok(Some(value));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        /// `$name = ...`, `$this->name = ...`, `$list[] = ...`, `$array['key'] = ...`.
+        fn assign(&mut self, target: &Expr, value: Value) -> Result<()> {
+            match target {
+                Expr::Variable(name) if name != "this" => {
+                    match self.locals.iter_mut().find(|(local, _)| local == name) {
+                        Some(entry) => entry.1 = value,
+                        None => self.locals.insert(0, (name.clone(), value)),
+                    }
+                    Ok(())
+                }
+                Expr::Property(object, name, _) if matches!(&**object, Expr::Variable(this) if this == "this") || self.eval(object)? == Object(u64::MAX) => {
+                    STATE.with_borrow_mut(|state| match state.this.iter_mut().find(|(key, _)| key == name) {
+                        Some(entry) => entry.1 = value,
+                        None => state.this.push((name.clone(), value)),
+                    });
+                    Ok(())
+                }
+                Expr::Append(array) => {
+                    let mut current = match self.eval(array) {
+                        Ok(Null) | Err(_) => Array(Vec::new()),
+                        Ok(current) => current,
+                    };
+                    current.push_item(value)?;
+                    self.assign(array, current)
+                }
+                Expr::Index(array, index) => {
+                    let index = self.eval(index)?;
+                    let mut current = match self.eval(array) {
+                        Ok(Null) | Err(_) => Array(Vec::new()),
+                        Ok(current) => current,
+                    };
+                    current.put(index, value)?;
+                    self.assign(array, current)
+                }
+                _ => Err("an assignment to something other than a variable, $this->property or an element".into()),
+            }
+        }
+
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
             Ok(match expression {
                 Expr::Literal(value) => value.clone(),
@@ -1455,17 +2188,24 @@ pub mod rust_backend {
                 }
                 Expr::Assign(target, value) => {
                     let value = self.eval(value)?;
-                    match &**target {
-                        Expr::Property(object, name, _) if matches!(&**object, Expr::Variable(this) if this == "this") || self.eval(object)? == Object(u64::MAX) => {
-                            STATE.with_borrow_mut(|state| match state.this.iter_mut().find(|(key, _)| key == name) {
-                                Some(entry) => entry.1 = value.clone(),
-                                None => state.this.push((name.clone(), value.clone())),
-                            });
-                        }
-                        _ => return Err("an assignment to something other than $this->property".into()),
-                    }
+                    self.assign(target, value.clone())?;
                     value
                 }
+                Expr::Increment(target, delta) => {
+                    let before = self.eval(target)?;
+                    self.assign(target, before.clone().binary("plus", Int(*delta))?)?;
+                    before
+                }
+                Expr::Append(_) => return Err("[] outside an assignment".into()),
+                Expr::Ternary(condition, then, otherwise) => {
+                    let condition = self.eval(condition)?;
+                    match (condition.truthy(), then) {
+                        (true, Some(then)) => self.eval(then)?,
+                        (true, None) => condition,
+                        (false, _) => self.eval(otherwise)?,
+                    }
+                }
+                Expr::Block(statements) => self.run(statements)?.unwrap_or(Null),
                 Expr::Property(object, name, nullsafe) => {
                     // An enum case is its value already: Status::Done->value, Status::Done->name.
                     if let Expr::Constant(class, case) = &**object {
@@ -1514,25 +2254,19 @@ pub mod rust_backend {
                         if inner.is_empty() && ["attach", "detach", "sync", "syncWithoutDetaching"].contains(&name.as_str()) {
                             let parent = self.eval(parent)?;
                             if model(&parent).is_some() {
-                                let args: Vec<Value> = args.iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
+                                let args: Vec<Value> = self.eval_args(args)?;
                                 return pivot(&parent, relation, name, &args);
                             }
                         }
                     }
-                    if let [Expr::Lambda(params, body)] = args.as_slice() {
+                    if let [Expr::Lambda(..)] = args.as_slice() {
                         let target = self.eval(object)?;
+                        let function = self.eval(&args[0])?;
                         if let Array(items) = &target {
                             let items = items.clone();
                             let mut out = Vec::new();
                             for (key, item) in items {
-                                let depth = self.locals.len();
-                                let given = [item.clone(), key.clone()];
-                                for (param, value) in params.iter().zip(given) {
-                                    self.locals.insert(0, (param.clone(), value));
-                                }
-                                let result = self.eval(body);
-                                self.locals.drain(..self.locals.len() - depth);
-                                let result = result?;
+                                let result = invoke(&function, vec![item.clone(), key.clone()])?;
                                 match name.as_str() {
                                     "map" => out.push((key, result)),
                                     "filter" | "where" if result.truthy() => out.push((key, item)),
@@ -1550,22 +2284,16 @@ pub mod rust_backend {
                     if target == Null && *nullsafe {
                         return Ok(Null);
                     }
-                    let args: Vec<Value> = args.iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
+                    let args: Vec<Value> = self.eval_args(args)?;
                     method(&target, object, name, args)?
                 }
                 Expr::Constant(class, name) => constant(class, name)?,
                 Expr::Static(class, name, args) if short(class) == "Http" && matches!(args.as_slice(), [Expr::Lambda(..)]) => {
-                    let [Expr::Lambda(params, body)] = args.as_slice() else { unreachable!() };
+                    let function = self.eval(&args[0])?;
                     let mut matched = 0;
                     let mut recorded = Vec::new();
                     for request in http_sent()? {
-                        let depth = self.locals.len();
-                        if let Some(param) = params.first() {
-                            self.locals.insert(0, (param.clone(), request.clone()));
-                        }
-                        let result = self.eval(body);
-                        self.locals.drain(..self.locals.len() - depth);
-                        if result?.truthy() {
+                        if invoke(&function, vec![request.clone()])?.truthy() {
                             matched += 1;
                             recorded.push((Int(recorded.len() as i64), request));
                         }
@@ -1579,11 +2307,11 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Static(class, name, args) => {
-                    let args: Vec<Value> = args.iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
+                    let args: Vec<Value> = self.eval_args(args)?;
                     static_call(class, name, args)?
                 }
                 Expr::Call(name, args) => {
-                    let args: Vec<Value> = args.iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
+                    let args: Vec<Value> = self.eval_args(args)?;
                     function(name, args)?
                 }
                 Expr::Binary(op, left, right) => {
@@ -1630,24 +2358,58 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Not(value) => Bool(!self.eval(value)?.truthy()),
-                Expr::Lambda(..) => return Err("an arrow function as a value".into()),
+                Expr::Lambda(params, body) => {
+                    let closure = Closure { params: params.clone(), body: (**body).clone(), captured: self.locals.clone() };
+                    STATE.with_borrow_mut(|state| {
+                        state.closures.push(closure);
+                        Callback(CLOSURES + state.closures.len() - 1)
+                    })
+                }
                 Expr::Invoke(function, args) => {
-                    let Expr::Lambda(params, body) = &**function else { return Err("a call of a value".into()) };
-                    let mut values = Vec::new();
-                    for arg in args {
-                        values.push(self.eval(arg)?);
-                    }
-                    let depth = self.locals.len();
-                    for (param, value) in params.iter().zip(values) {
-                        self.locals.insert(0, (param.clone(), value));
-                    }
-                    let result = self.eval(body);
-                    self.locals.drain(..self.locals.len() - depth);
-                    result?
+                    let function = self.eval(function)?;
+                    let values = self.eval_args(args)?;
+                    invoke(&function, values)?
                 }
                 Expr::Negate(value) => Int(0).binary("minus", self.eval(value)?)?,
+                Expr::Index(array, index) => {
+                    let (array, index) = (self.eval(array)?, self.eval(index)?);
+                    let Array(_) = array else { return Err(format!("[] of {}", shown(&array)).into()) };
+                    // PHP warns and reads null.
+                    array.plain_entry(&index).cloned().unwrap_or(Null)
+                }
             })
         }
+    }
+
+    /// The ids of the arrow functions the steps make values, apart from the callbacks of the case's Rust.
+    const CLOSURES: usize = 1 << 40;
+
+    /// Calls an arrow function that a step made a value: `($this->make)(['name' => 'Ada'])`.
+    pub fn invoke(function: &Value, args: Vec<Value>) -> Result<Value> {
+        let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
+        // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
+        let Some(index) = id.checked_sub(CLOSURES) else {
+            let mut app = Application::current()?;
+            let callback = app.shared.borrow().callbacks.get(*id).cloned().ok_or("a callback of another case")?;
+            return callback(&mut app, args);
+        };
+        let Some(closure) = STATE.with_borrow(|state| state.closures.get(index).cloned()) else { return Err("a closure of another case".into()) };
+        let mut locals = Vec::new();
+        let mut args = args.into_iter();
+        for param in &closure.params {
+            let value = if param.variadic {
+                Array(args.by_ref().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
+            } else {
+                match (args.next(), &param.default) {
+                    (Some(value), _) => value,
+                    (None, Some(default)) => Scope { locals: closure.captured.clone() }.eval(default)?,
+                    (None, None) => return Err(format!("${} is not given to the arrow function", param.name).into()),
+                }
+            };
+            locals.push((param.name.clone(), value));
+        }
+        locals.extend(closure.captured.iter().cloned());
+        Scope { locals }.eval(&closure.body)
     }
 
     fn response_of(value: &Value) -> Option<std::rc::Rc<Response>> {
@@ -1677,6 +2439,19 @@ pub mod rust_backend {
         }
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
+            ("time", []) => Int(laravel::now().timestamp().as_second()),
+            // A double of the test declares PHP classes; declaring them changes nothing in the
+            // application in Rust. A step that uses one needs PHP there.
+            (double, []) if double.starts_with("pestRustDouble_") => Null,
+            ("resolve" | "app", [Text(class)]) => {
+                return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
+            }
+            // The adapter's wrappers of a closure: the closure itself here.
+            ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
+            ("tap", [value, function @ Callback(_)]) => {
+                invoke(function, vec![value.clone()])?;
+                value.clone()
+            }
             ("config", [Array(values)]) => {
                 let mut values: Vec<(String, Value)> = values.iter().map(|(key, value)| Ok((string(key)?, value.clone()))).collect::<Result<_>>()?;
                 config(&mut values)?;
@@ -1706,6 +2481,107 @@ pub mod rust_backend {
             }
             ("json_decode", [value, ..]) => parse_json(&value.clone().concat_bytes()?).unwrap_or(Null),
             ("count", [Array(items)]) => Int(items.len() as i64),
+            ("is_int", [value]) => Bool(matches!(value, Int(_))),
+            ("is_float", [value]) => Bool(matches!(value, Float(_))),
+            ("is_string", [value]) => Bool(matches!(value, Text(_))),
+            ("is_bool", [value]) => Bool(matches!(value, Bool(_))),
+            ("is_array", [value]) => Bool(matches!(value, Array(_))),
+            ("is_numeric", [value]) => Bool(match value {
+                Int(_) | Float(_) => true,
+                Text(_) => string(value)?.trim().parse::<f64>().is_ok(),
+                _ => false,
+            }),
+            ("intval", [value]) => function("(int)", vec![value.clone()])?,
+            ("strval", [value]) => text(&string(value)?),
+            ("abs", [Int(number)]) => Int(number.abs()),
+            ("abs", [value]) => Float(value.number()?.abs()),
+            ("max" | "min", [Array(items)]) => function(name, items.iter().map(|(_, item)| item.clone()).collect())?,
+            ("max" | "min", [first, rest @ ..]) => {
+                let mut best = first.clone();
+                for value in rest {
+                    let ordering = value.number()?.partial_cmp(&best.number()?).ok_or("a comparison with NAN")?;
+                    if (name == "max" && ordering.is_gt()) || (name == "min" && ordering.is_lt()) {
+                        best = value.clone();
+                    }
+                }
+                best
+            }
+            ("array_sum", [Array(items)]) => {
+                let mut sum = Int(0);
+                for (_, item) in items {
+                    sum = sum.binary("plus", item.clone())?;
+                }
+                sum
+            }
+            ("array_map", [function @ Callback(_), Array(items)]) => {
+                let keep_keys = items.iter().any(|(key, _)| matches!(key, Text(_)));
+                let mut out = Vec::new();
+                for (index, (key, item)) in items.iter().enumerate() {
+                    let key = if keep_keys { key.clone() } else { Int(index as i64) };
+                    out.push((key, invoke(function, vec![item.clone()])?));
+                }
+                Array(out)
+            }
+            ("array_filter", [Array(items)]) => Array(items.iter().filter(|(_, item)| item.truthy()).cloned().collect()),
+            ("array_filter", [Array(items), function @ Callback(_)]) => {
+                let mut out = Vec::new();
+                for (key, item) in items {
+                    if invoke(function, vec![item.clone()])?.truthy() {
+                        out.push((key.clone(), item.clone()));
+                    }
+                }
+                Array(out)
+            }
+            ("array_key_exists", [key, Array(_)]) => Bool(args[1].plain_entry(key).is_some()),
+            ("array_column", [Array(rows), column]) => Array(
+                rows.iter()
+                    .filter_map(|(_, row)| row.plain_entry(column).cloned())
+                    .enumerate()
+                    .map(|(index, value)| (Int(index as i64), value))
+                    .collect(),
+            ),
+            ("range", [from, to]) => Array((int_of(from)?..=int_of(to)?).enumerate().map(|(index, value)| (Int(index as i64), Int(value))).collect()),
+            ("implode", [glue, Array(items)]) => {
+                let parts: Vec<String> = items.iter().map(|(_, item)| string(item)).collect::<Result<_>>()?;
+                text(&parts.join(&string(glue)?))
+            }
+            ("explode", [separator, value]) => {
+                let (separator, value) = (string(separator)?, string(value)?);
+                Array(value.split(separator.as_str()).enumerate().map(|(index, part)| (Int(index as i64), text(part))).collect())
+            }
+            ("sprintf", [format, values @ ..]) => {
+                let format = string(format)?;
+                let mut out = String::new();
+                let mut values = values.iter();
+                let mut chars = format.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('%') => out.push('%'),
+                        Some('s') => out.push_str(&string(values.next().ok_or("sprintf() needs more values")?)?),
+                        Some('d') => out.push_str(&function("(int)", vec![values.next().ok_or("sprintf() needs more values")?.clone()]).and_then(|value| string(&value))?),
+                        other => return Err(format!("sprintf() with %{}", other.unwrap_or(' ')).into()),
+                    }
+                }
+                text(&out)
+            }
+            ("str_contains", [haystack, needle]) => Bool(string(haystack)?.contains(&string(needle)?)),
+            ("str_starts_with", [haystack, needle]) => Bool(string(haystack)?.starts_with(&string(needle)?)),
+            ("str_ends_with", [haystack, needle]) => Bool(string(haystack)?.ends_with(&string(needle)?)),
+            ("strlen", [value]) => Int(string(value)?.len() as i64),
+            // uniqid(): unique in the case, as the tests use it.
+            ("uniqid", _) => {
+                let prefix = match args.first() {
+                    Some(prefix) => string(prefix)?,
+                    None => String::new(),
+                };
+                text(&format!("{prefix}{:013x}", next_random() >> 12))
+            }
+            ("hash", [algorithm, data]) if string(algorithm)? == "sha256" => text(&sha256_hex(&bytes_of(data)?)),
+            ("hash_hmac", [algorithm, data, key]) if string(algorithm)? == "sha256" => text(&hmac_sha256_hex(&bytes_of(key)?, &bytes_of(data)?)),
             ("strtoupper", [value]) => text(&string(value)?.to_uppercase()),
             ("strtolower", [value]) => text(&string(value)?.to_lowercase()),
             ("ucfirst", [value]) => {
@@ -1790,6 +2666,30 @@ pub mod rust_backend {
         Ok(match (short(class), name, args.as_slice()) {
             // Memoized values live in PHP; the Rust application keeps none between steps.
             ("Once", "flush", []) => Null,
+            // Sleep::fake() makes PHP's sleeps instant; the application in Rust sleeps nowhere a
+            // test waits on. What it slept needs PHP.
+            ("Sleep", "fake", _) => Null,
+            ("Sleep", _, _) => return Err(format!("needs PHP (Sleep::{name}(): laravel-rust records no sleeps)").into()),
+            ("Carbon" | "CarbonImmutable", "setTestNow", [Null]) | ("Carbon" | "CarbonImmutable", "setTestNow", []) => {
+                app()?.travel_back();
+                Null
+            }
+            ("Carbon" | "CarbonImmutable", "setTestNow", [time]) => {
+                app()?.travel_to(parse_time(&string(time)?)?);
+                Null
+            }
+            // Storage::fake('s3'): the disk of that name, faked in the application in Rust.
+            ("Storage", "fake", args) => {
+                let disk = match args {
+                    [] => "local".to_owned(),
+                    [disk, ..] => string(disk)?,
+                };
+                laravel::storage::fake(&disk).map_err(|error| format!("needs PHP (Storage::fake('{disk}'): {error})"))?;
+                Null
+            }
+            ("SupportServer", "actingAs", _) => {
+                return Err(format!("needs PHP ({}::{name}(): the application in Rust serves no MCP server)", short(class)).into());
+            }
             ("Http", "fake", []) => {
                 http_fake(|fake| fake)?;
                 Null
@@ -1841,6 +2741,13 @@ pub mod rust_backend {
                 user.clone()
             }
             (_, "create", [Array(attributes)]) if info(class).is_ok() => create(class, &[], attributes.clone())?,
+            // Model::query(), Model::where(...), DB::table('t'): a query of the database.
+            ("DB", "table", [table]) => query_new(Null, &string(table)?),
+            (_, "query", []) if info(class).is_ok() => query_new(text(info(class)?.class), info(class)?.table),
+            (_, method, _) if QUERY_METHODS.contains(&method) && info(class).is_ok() => {
+                let query = query_new(text(info(class)?.class), info(class)?.table);
+                query_method(&query, name, &args)?
+            }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => text(&format_time(parse_time(&string(value)?)?)),
             ("Date" | "Carbon" | "CarbonImmutable", "now", []) => text(&now()),
             ("Date" | "Carbon" | "CarbonImmutable" | "Sleep", "setTestNow", []) => {
@@ -1908,6 +2815,17 @@ pub mod rust_backend {
                     app()?.travel_back();
                     Null
                 }
+                // freezeTime() and freezeSecond() stop the application's clock, as Carbon's test now.
+                ("freezeTime", []) => {
+                    app()?.freeze_time();
+                    Null
+                }
+                ("freezeSecond", []) => {
+                    app()?.freeze_second();
+                    Null
+                }
+                // $this->travel(5)->minutes(): the amount waits for its unit.
+                ("travel", [amount]) => array!["__travel" => Int(int_of(amount)?)],
                 // $this->getJson($uri), $this->postJson($uri, $data, $headers), $this->get($uri, $headers)...
                 (
                     "get" | "post" | "put" | "patch" | "delete" | "getJson" | "postJson" | "putJson" | "patchJson" | "deleteJson",
@@ -1976,6 +2894,29 @@ pub mod rust_backend {
                 if *key == text("__http_request") {
                     let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
                     return http_request_method(&parts, name, &args);
+                }
+            }
+            if let [(key, _)] = items.as_slice() {
+                if *key == text("__query") {
+                    return query_method(target, name, &args);
+                }
+            }
+            if let [(key, Int(amount))] = items.as_slice() {
+                if *key == text("__travel") && args.is_empty() {
+                    use laravel::time::ToSpan;
+                    let amount = *amount;
+                    let span = match name.trim_end_matches('s') {
+                        "second" => amount.seconds(),
+                        "minute" => amount.minutes(),
+                        "hour" => amount.hours(),
+                        "day" => amount.days(),
+                        "week" => amount.weeks(),
+                        "month" => amount.months(),
+                        "year" => amount.years(),
+                        _ => return Err(format!("$this->travel()->{name}()").into()),
+                    };
+                    app()?.travel(span);
+                    return Ok(Null);
                 }
             }
         }

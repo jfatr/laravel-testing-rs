@@ -89,7 +89,8 @@ final class FactoryTranslator
     {
         if ($parent = $this->parentFactory($expr)) return 'Attr::Parent('.rustString($parent).')';
         $value = $this->value($expr);
-        return $value === null ? 'Attr::Php('.rustString(phpComment($expr)).')' : "Attr::Value($value)";
+        // The whole PHP: the evaluator of `suite rust` runs an arrow function's.
+        return $value === null ? 'Attr::Php('.rustString((new Standard)->prettyPrintExpr($expr)).')' : "Attr::Value($value)";
     }
 
     private function parentFactory(E $expr): ?string

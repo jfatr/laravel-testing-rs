@@ -160,6 +160,10 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         .args(&backend.cases)
         // Share the application's build of its dependencies.
         .env("CARGO_TARGET_DIR", krate.join("target"));
+    // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        command.env("RUST_MIN_STACK", (16 << 20).to_string());
+    }
     Ok(command.status().context("Cannot start cargo")?.success())
 }
 

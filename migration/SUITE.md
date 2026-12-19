@@ -191,13 +191,31 @@ test application (`laravel::Application::scope`): a request step goes through
   models with Eloquent (table, key, UUID or ULID keys, timestamps, `$attributes`, `belongsToMany`
   and `hasMany` relations, Sanctum's token model) and writes `factories.rs`. Each column keeps its
   PHP above it. Faker calls, constants, enums, `X::factory()` parents, `Str::`, `Hash::make` and
-  `state()` translate; a column that needs PHP (a closure that reads `$attributes`, for example)
+  `state()` translate. A closure of the definition (`fn (array $attributes) => ...`) runs in the
+  evaluator below, after the given columns, as Laravel runs it; another column that needs PHP
   fails the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
   database's types without a Rust model.
 - **Steps.** `create!`, `models!`, `assert_database_*`, `actingAs` (a Sanctum token row) and the
   short PHP snippets of a step (`$this->x = …`, model attributes, `update`, `refresh`,
   `->relation()->attach()`, `->relation()->create()`, `Model::create`, dates, `json()`/`collect()`
-  of a response, collection methods, arrow functions, casts) are evaluated in Rust.
+  of a response, collection methods, casts) are evaluated in Rust.
+- **Closures.** Arrow functions and `function () { ... }` closures are values: a step may keep one
+  in `$this->make` and call it later, `($this->make)(...)`, or give it to `array_map`, `tap`,
+  `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
+  `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, use `? :` and strings with `{$variables}`. A
+  closure that the case's Rust registers (`app.register`) is called the same way.
+- **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
+  database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
+  `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
+  `get`, `update`, `delete`, `create`; `toBase()` updates without `updated_at`.
+- **Time.** `freezeTime()`, `freezeSecond()`, `travelTo()`, `travel(5)->minutes()`, `travelBack()`
+  and `Carbon::setTestNow()` move the application's clock (laravel-rust's `travel_to`,
+  `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
+  application in Rust; asserting what slept needs PHP. `Storage::fake('disk')` fakes that disk of
+  the application in Rust, which must define it.
+- **Doubles.** The test doubles of a file (classes it declares) exist only in PHP: declaring them
+  changes nothing here, and a step that uses one needs PHP. So do `resolve(Service::class)` of a
+  PHP service and an MCP server (`Server::actingAs()`), which the application in Rust may not have.
 - **Configuration.** The application in Rust reads its configuration once, when it is created.
   When a case's `config([...])` sets values that its application was not created with, the case
   runs again, from the start, in an application created with them (`with_config`); its rows roll
@@ -221,8 +239,10 @@ test application (`laravel::Application::scope`): a request step goes through
   `pivot`, `query_json` and `php` (to evaluate PHP) for them.
 
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
-the Rust application does not serve answers 404, as it would in production. Use `cases` to run
-the cases that pass.
+the Rust application does not serve answers 404, as it would in production: a case that asserts
+that 404 passes without testing anything, so leave it out of `cases` until the route exists. Use
+`cases` to run the cases that pass. The PHP of a step is evaluated recursively in a debug build,
+so tests run with a 16 MiB stack (`RUST_MIN_STACK`) unless the environment sets one.
 
 ```toml
 [rust]
