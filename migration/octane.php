@@ -178,7 +178,7 @@ foreach ($runs as $run) {
         throw new RuntimeException('Regenerate the suite for channel reuse');
     }
     $files[] = $dir.'/bindings.php';
-    if (!is_file($dir.'/bindings.php') || !is_file($dir.'/strict.php') ||
+    if (!is_file($dir.'/bindings.php') ||
         !is_file($dir.'/report.json') || !is_file($dir.'/adapter.php') ||
         !str_contains(file_get_contents($dir.'/adapter.php'),'$octaneStream')) {
         throw new RuntimeException("Regenerate the service suite in $dir with unit.php");
