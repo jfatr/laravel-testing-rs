@@ -477,7 +477,7 @@ impl Suite {
         ensure!(php.status.success(), "Cannot run php");
         let mut hash = Sha256::new();
         hash.update(&php.stdout);
-        for name in ["tia/Cargo.lock", "tia/Cargo.toml", "tia/src/lib.rs"] {
+        for name in ["tia/extension.lock", "tia/extension.toml", "tia/src/lib.rs"] {
             hash.update(fs::read(self.asset(name))?);
         }
         let dir = cache.join("tia").join(&hex(&hash.finalize())[..16]);
@@ -487,8 +487,9 @@ impl Suite {
         }
         let source = dir.join("source");
         fs::create_dir_all(source.join("src"))?;
-        for name in ["Cargo.lock", "Cargo.toml", "src/lib.rs"] {
-            fs::copy(self.asset(&format!("tia/{name}")), source.join(name))?;
+        // The manifest is kept under another name so that cargo packages it inside this crate.
+        for (asset, name) in [("extension.lock", "Cargo.lock"), ("extension.toml", "Cargo.toml"), ("src/lib.rs", "src/lib.rs")] {
+            fs::copy(self.asset(&format!("tia/{asset}")), source.join(name))?;
         }
         let mut command = Command::new("cargo");
         command.current_dir(&source).args(["build", "--release", "--locked", "--quiet"]).env("CARGO_TARGET_DIR", dir.join("target"));

@@ -1,6 +1,6 @@
 [package]
 name = "laravel-testing-rs"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
@@ -41,6 +41,11 @@ include = [
     "migration/unit-audit.php",
     "migration/unit-build.php",
     "migration/octane.php",
+    "migration/source.php",
+    "migration/runner/*.php",
+    "migration/tia/extension.toml",
+    "migration/tia/extension.lock",
+    "migration/tia/src/**",
 ]
 
 
