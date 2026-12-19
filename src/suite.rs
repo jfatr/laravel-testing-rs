@@ -1,7 +1,7 @@
 // `cargo laravel-test suite`: build and run a translated suite against the
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
-use crate::{codegen, impact, migration, source};
+use crate::{codegen, impact, migration, source, tia};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -347,27 +347,28 @@ impl Suite {
     }
 
     // The test files a change can affect, among the selected ones; None: all of them.
-    fn impact(&self, only: &[String], changed: Option<Vec<String>>, map: Option<&Path>) -> Result<Option<Vec<String>>> {
+    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
-        let map = map.and_then(impact::Map::read);
+        // A map another version wrote, or of another kind, is no map.
+        let map = map.and_then(|path| tia::Map::load(path).ok()).filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php"));
         if map.is_none() {
             println!("TIA: no recorded map; the source graph decides");
         }
-        let changed = match changed {
+        let changes = match changed {
             Some(changed) => Ok(changed),
-            None => self.changed_files(map.as_ref().map(|map| map.commit.as_str())),
+            None => self.changes(map.as_ref().map(|map| map.commit.as_str())),
         };
-        let selection = match changed {
+        let selection = match changes {
             Err(reason) => impact::Selection::Full(reason.to_string()),
-            Ok(changed) => {
+            Ok(changes) => {
                 let routes = self.routes();
                 if routes.is_none() {
                     println!("TIA: cannot list the routes; a change only routes reach runs everything");
                 }
                 let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
                 match &map {
-                    Some(map) => map.select(&graph, &changed),
-                    None => graph.select(&changed),
+                    Some(map) => impact::select(map, &graph, &changes),
+                    None => graph.select(&changes.into_iter().map(|change| change.path).collect::<Vec<_>>()),
                 }
             }
         };
@@ -392,10 +393,11 @@ impl Suite {
         })
     }
 
-    // The application's files that changed since the branch left its base, relative to the root, with
-    // the uncommitted and untracked ones; a Rust test stands for its PHP test file. The base: TIA_BASE,
-    // else origin/$GITHUB_BASE_REF, else the remote's default branch.
-    fn changed_files(&self, recorded: Option<&str>) -> Result<Vec<String>> {
+    // What changed in the application since the branch left its base, with its lines, relative to the
+    // root, uncommitted and untracked files included; a Rust test stands for its PHP test file. The base:
+    // the map's commit when this branch has it, else where the branch left TIA_BASE, else
+    // origin/$GITHUB_BASE_REF, else the remote's default branch.
+    fn changes(&self, recorded: Option<&str>) -> Result<Vec<tia::FileChange>> {
         let git = |dir: &Path, args: &[&str]| -> Result<String> {
             let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().context("Cannot start git")?;
             ensure!(out.status.success(), "git {} failed", args.join(" "));
@@ -406,30 +408,31 @@ impl Suite {
             (_, Ok(branch)) if !branch.is_empty() => format!("origin/{branch}"),
             _ => git(&self.root, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).map(|name| name.trim().to_string()).unwrap_or_else(|_| "origin/main".into()),
         };
-        // From the commit the map was recorded on when this branch has it, else from where it left its base.
         let fork = match recorded {
             Some(commit) if !commit.is_empty() && git(&self.root, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok() => commit.to_string(),
             _ => git(&self.root, &["merge-base", &base, "HEAD"]).map_err(|_| anyhow::anyhow!("no common history with {base}"))?.trim().to_string(),
         };
-        let fork = fork.as_str();
-        let changed = |dir: &Path| -> Result<Vec<String>> {
-            let mut files: Vec<String> = git(dir, &["diff", "--name-only", "--no-renames", "--relative", fork])?.lines().map(String::from).collect();
-            files.extend(git(dir, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
-            Ok(files)
-        };
-        let mut files = changed(&self.root)?;
+        let top = PathBuf::from(git(&self.root, &["rev-parse", "--show-toplevel"])?.trim());
+        let prefix = git(&self.root, &["rev-parse", "--show-prefix"])?.trim().to_string();
+        let mut changes: Vec<tia::FileChange> = tia::git::changes_since(&top, &fork)?
+            .into_iter()
+            .filter_map(|mut change| {
+                change.path = change.path.strip_prefix(&prefix)?.to_string();
+                Some(change)
+            })
+            .collect();
         if !self.tests.starts_with(&self.root) {
-            for file in changed(&self.tests)? {
+            let mut files: Vec<String> = git(&self.tests, &["diff", "--name-only", "--no-renames", "--relative", &fork])?.lines().map(String::from).collect();
+            files.extend(git(&self.tests, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
+            for file in files {
                 if let Some(test) = file.strip_suffix(".rs") {
-                    files.push(format!("tests/{test}.php"));
+                    changes.push(tia::FileChange { path: format!("tests/{test}.php"), kind: tia::ChangeKind::Modified, hunks: Vec::new() });
                 } else if file != "manifest.json" && file != source::ENUMS {
                     bail!("the Rust tests' {file} changed");
                 }
             }
         }
-        files.sort();
-        files.dedup();
-        Ok(files)
+        Ok(changes)
     }
 
     // `php artisan route:list --json`, booted as the suite boots.
@@ -1220,14 +1223,16 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         env!("CARGO_PKG_VERSION")
     ));
     if recording && let Some(path) = &o.tia_map {
-        let mut map = impact::Map::read(path).unwrap_or_default();
+        // A map of another kind or version is started over.
+        let mut map = tia::Map::load(path).ok().filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php")).unwrap_or_else(|| tia::Map {
+            format: tia::FORMAT, commit: String::new(), created_at: 0, rustc: String::new(), cargo_args: Vec::new(),
+            files: Vec::new(), functions: Vec::new(), binaries: Vec::new(), units: Vec::new(), tests: Vec::new(), ignored: Vec::new(),
+        });
         let commit = Command::new("git").current_dir(&suite.root).args(["rev-parse", "HEAD"]).output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
-        let recorded = map.merge(&tia_dir, &suite.root, &commit);
-        // Another run may be reading the map: replace it whole.
-        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&stage, serde_json::to_vec(&map)?)?;
-        fs::rename(&stage, path)?;
-        report_line(&format!("TIA: recorded the files of {recorded} test files ({} known, {} application files) in {}", map.tests.len(), map.files.len(), path.display()));
+        let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit);
+        // Another run may be reading the map: Map::save replaces it whole.
+        map.save(path)?;
+        report_line(&format!("TIA: recorded the functions of {recorded} test files ({} known, {} functions in {} application files) in {}", map.tests.len(), map.functions.len(), map.files.len(), path.display()));
     }
     let failed = failed_tests(suite, &outcome.failed)?;
     for name in failed.iter().take(200) {
@@ -1384,7 +1389,15 @@ pub fn main(args: &[String]) -> Result<()> {
     ensure!(!o.tia_record || o.tia_map.is_some(), "--tia-record needs --tia-map FILE");
     if (o.tia || o.phase == "impact") && o.phase != "contexts" {
         let changed = match &o.changed {
-            Some(list) => Some(fs::read_to_string(list).with_context(|| format!("Cannot read {}", list.display()))?.lines().filter(|line| !line.is_empty()).map(String::from).collect()),
+            Some(list) => {
+                let text = fs::read_to_string(list).with_context(|| format!("Cannot read {}", list.display()))?;
+                // A unified diff (git diff -U0) gives the changed lines; a list of paths, whole files.
+                Some(if text.starts_with("diff --git ") {
+                    tia::git::parse_diff(&text)
+                } else {
+                    text.lines().filter(|line| !line.is_empty()).map(|path| tia::FileChange { path: path.to_string(), kind: tia::ChangeKind::Modified, hunks: Vec::new() }).collect()
+                })
+            }
             None => None,
         };
         let selected = suite.impact(&o.only, changed, o.tia_map.as_deref())?;

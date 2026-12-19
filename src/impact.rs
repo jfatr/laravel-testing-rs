@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::tia;
+
 #[derive(Debug, PartialEq)]
 pub enum Selection {
     Full(String),
@@ -220,7 +222,7 @@ fn parse(source: &str) -> Parsed {
                 let mut prefix = String::new();
                 let mut current: Option<String> = None;
                 let mut alias: Option<String> = None;
-                let mut add = |prefix: &str, current: &Option<String>, alias: &Option<String>, imports: &mut HashMap<String, String>, classes: &mut Vec<String>| {
+                let add = |prefix: &str, current: &Option<String>, alias: &Option<String>, imports: &mut HashMap<String, String>, classes: &mut Vec<String>| {
                     if let Some(name) = current {
                         let full = format!("{prefix}{}", name.trim_start_matches('\\'));
                         let short = alias.clone().unwrap_or_else(|| full.rsplit('\\').next().unwrap_or(&full).to_string());
@@ -997,97 +999,129 @@ final class Billing extends Base implements \App\Contracts\Bills
     }
 }
 
-/// What `--tia-record` learned: the application files each test file ran, and the commit it ran on.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct Map {
-    pub version: u32,
-    pub commit: String,
-    /// Every recorded file, relative to the root; the tests list indexes into it.
-    pub files: Vec<String>,
-    pub tests: BTreeMap<String, Vec<u32>>,
+/// Folds the lines the laravel_tia extension wrote to `dir` ({"test": ..., "functions": ["file\tstart\tend\tname"]})
+/// into `map`, in the TIA engine's format: one `php` binary whose tests are the test files. The tests that
+/// ran replace what the map knew of them. Files outside the root, and vendor/, are left out. Returns how
+/// many tests ran.
+pub fn record(map: &mut tia::Map, dir: &Path, root: &Path, commit: &str) -> usize {
+    let prefix = format!("{}/", root.display());
+    let mut ran: BTreeMap<String, BTreeSet<(String, u32, u32, String)>> = BTreeMap::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        for line in text.lines() {
+            let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+            let Some(test) = row["test"].as_str() else { continue };
+            let functions = ran.entry(test.to_string()).or_default();
+            for function in row["functions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let mut parts = function.splitn(4, '\t');
+                let (Some(file), Some(start), Some(end), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
+                let (Ok(start), Ok(end)) = (start.parse(), end.parse()) else { continue };
+                if let Some(relative) = file.strip_prefix(&prefix)
+                    && !relative.starts_with("vendor/")
+                {
+                    functions.insert((relative.to_string(), start, end, name.to_string()));
+                }
+            }
+        }
+    }
+    let count = ran.len();
+    let mut known: BTreeMap<String, BTreeSet<(String, u32, u32, String)>> = BTreeMap::new();
+    for test in &map.tests {
+        let functions = known.entry(test.name.clone()).or_default();
+        for &function in &test.functions {
+            let function = &map.functions[function as usize];
+            for span in &function.spans {
+                functions.insert((map.files[span.file as usize].clone(), span.start, span.end, function.name.clone()));
+            }
+        }
+    }
+    known.extend(ran);
+    let files: BTreeSet<&str> = known.values().flatten().map(|(file, ..)| file.as_str()).collect();
+    let file_ids: HashMap<&str, u32> = files.iter().enumerate().map(|(at, file)| (*file, at as u32)).collect();
+    let mut function_ids: BTreeMap<(&str, u32, u32, &str), u32> = BTreeMap::new();
+    let mut functions = Vec::new();
+    let mut tests = Vec::new();
+    for (test, ran) in &known {
+        let mut ids: Vec<u32> = ran
+            .iter()
+            .map(|(file, start, end, name)| {
+                *function_ids.entry((file.as_str(), *start, *end, name.as_str())).or_insert_with(|| {
+                    functions.push(tia::Function {
+                        name: if name.is_empty() { file.clone() } else { name.clone() },
+                        spans: vec![tia::Span { file: file_ids[file.as_str()], start: *start, end: *end }],
+                    });
+                    functions.len() as u32 - 1
+                })
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        tests.push(tia::Test { binary: 0, name: test.clone(), functions: ids, passed: true, millis: 0, js_gaps: Vec::new() });
+    }
+    *map = tia::Map {
+        format: tia::FORMAT,
+        commit: commit.to_string(),
+        created_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|at| at.as_secs()).unwrap_or_default(),
+        rustc: String::new(),
+        cargo_args: Vec::new(),
+        files: files.into_iter().map(String::from).collect(),
+        functions,
+        binaries: vec![tia::Binary { id: "php".into(), package: "php".into(), kind: "php".into(), packages: Vec::new(), opaque: false }],
+        units: Vec::new(),
+        tests,
+        ignored: Vec::new(),
+    };
+    count
 }
 
-impl Map {
-    pub fn read(path: &Path) -> Option<Map> {
-        let map: Map = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        (map.version == 1).then_some(map)
+/// The tests `changes` affect. In a file the map knows, a changed line inside a function selects the
+/// tests that ran that function (the innermost one, as the TIA engine decides), and a line outside every
+/// function (a constant, a property, an import) the tests that ran any code of the file; the tests that
+/// name the file's class themselves also run, since reading a constant runs no code of its file. A file no
+/// test ran (an interface, an enum, a view) is placed by the source graph. Test files the map does not
+/// know always run.
+pub fn select(map: &tia::Map, graph: &Graph, changes: &[tia::FileChange]) -> Selection {
+    let index = map.index();
+    let recorded: HashSet<&str> = map.tests.iter().map(|test| test.name.as_str()).collect();
+    let mut selected: BTreeSet<String> = graph.tests.iter().filter(|test| !recorded.contains(test.as_str())).cloned().collect();
+    let mut unplaced = Vec::new();
+    for change in changes {
+        let file = change.path.as_str();
+        if let Some(reason) = is_global(file) {
+            return Selection::Full(format!("{reason} ({file})"));
+        }
+        if graph.tests.contains(file) {
+            selected.insert(file.to_string());
+            continue;
+        }
+        let Some(&id) = index.file_ids.get(file) else {
+            unplaced.push(file.to_string());
+            continue;
+        };
+        let mut tests: BTreeSet<u32> = BTreeSet::new();
+        let whole = || index.tests_by_file[id as usize].iter().copied();
+        if change.hunks.is_empty() {
+            tests.extend(whole());
+        }
+        for hunk in change.hunks.iter().filter(|hunk| !hunk.is_comment_only()) {
+            let (_, functions, outside) = tia::affected(&index.spans_by_file[id as usize], hunk);
+            for function in functions {
+                tests.extend(index.tests_by_function[function as usize].iter().copied());
+            }
+            if outside {
+                tests.extend(whole());
+            }
+        }
+        selected.extend(tests.into_iter().map(|test| map.tests[test as usize].name.clone()));
+        selected.extend(graph.tests.iter().filter(|test| graph.edges.get(*test).is_some_and(|targets| targets.contains(file))).cloned());
     }
-
-    /// Fold in the lines the extension wrote to `dir` ({"test": ..., "files": [absolute paths]}): the
-    /// tests that ran replace what the map knew of them. Files outside the root, and vendor/, are left out.
-    pub fn merge(&mut self, dir: &Path, root: &Path, commit: &str) -> usize {
-        let mut ran: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let prefix = format!("{}/", root.display());
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let Ok(text) = fs::read_to_string(entry.path()) else { continue };
-            for line in text.lines() {
-                let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
-                let Some(test) = row["test"].as_str() else { continue };
-                let files = ran.entry(test.to_string()).or_default();
-                for file in row["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if let Some(relative) = file.strip_prefix(&prefix)
-                        && !relative.starts_with("vendor/")
-                    {
-                        files.insert(relative.to_string());
-                    }
-                }
-            }
+    if !unplaced.is_empty() {
+        match graph.select(&unplaced) {
+            Selection::Full(reason) => return Selection::Full(reason),
+            Selection::Files(files) => selected.extend(files),
         }
-        let mut names: BTreeSet<String> = self.tests.values().flatten().map(|index| self.files[*index as usize].clone()).collect();
-        let mut known: BTreeMap<String, BTreeSet<String>> = std::mem::take(&mut self.tests)
-            .into_iter()
-            .map(|(test, indexes)| (test, indexes.into_iter().map(|index| self.files[index as usize].clone()).collect()))
-            .collect();
-        let count = ran.len();
-        for (test, files) in ran {
-            names.extend(files.iter().cloned());
-            known.insert(test, files);
-        }
-        self.files = names.into_iter().collect();
-        let index: HashMap<&str, u32> = self.files.iter().enumerate().map(|(at, file)| (file.as_str(), at as u32)).collect();
-        self.tests = known.into_iter().map(|(test, files)| (test, files.iter().map(|file| index[file.as_str()]).collect())).collect();
-        self.version = 1;
-        self.commit = commit.to_string();
-        count
     }
-
-    /// The tests `changed` affects: the tests whose cases ran a changed file, the tests that name a
-    /// changed class themselves, and for a file no case ran (an interface, an enum, a class only its
-    /// constants are read from, a view) what the source graph says. Test files the map does not know run.
-    pub fn select(&self, graph: &Graph, changed: &[String]) -> Selection {
-        let mut by_file: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (test, indexes) in &self.tests {
-            for index in indexes {
-                by_file.entry(self.files[*index as usize].as_str()).or_default().push(test.as_str());
-            }
-        }
-        let mut selected: BTreeSet<String> = graph.tests.iter().filter(|test| !self.tests.contains_key(*test)).cloned().collect();
-        let mut unplaced = Vec::new();
-        for file in changed {
-            if let Some(reason) = is_global(file) {
-                return Selection::Full(format!("{reason} ({file})"));
-            }
-            if graph.tests.contains(file) {
-                selected.insert(file.clone());
-                continue;
-            }
-            match by_file.get(file.as_str()) {
-                Some(tests) => {
-                    selected.extend(tests.iter().map(|test| test.to_string()));
-                    // A test that names the class reads it even where no method of it runs.
-                    selected.extend(graph.tests.iter().filter(|test| graph.edges.get(*test).is_some_and(|targets| targets.contains(file))).cloned());
-                }
-                None => unplaced.push(file.clone()),
-            }
-        }
-        if !unplaced.is_empty() {
-            match graph.select(&unplaced) {
-                Selection::Full(reason) => return Selection::Full(reason),
-                Selection::Files(files) => selected.extend(files),
-            }
-        }
-        Selection::Files(selected.into_iter().collect())
-    }
+    Selection::Files(selected.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -1095,17 +1129,22 @@ mod map_tests {
     use super::*;
     use serde_json::json;
 
+    fn hunk(old_start: u32, old_count: u32) -> tia::git::Hunk {
+        tia::git::Hunk { old_start, old_count, new_start: old_start, removed: vec!["x".into()], added: vec!["y".into()], in_string: true }
+    }
+
     #[test]
-    fn a_recorded_run_selects_the_tests_that_ran_the_change() {
+    fn a_recorded_run_selects_the_tests_that_ran_the_changed_function() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
         for (path, source) in [
             ("composer.json", r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#),
-            ("app/Models/Policy.php", "<?php namespace App\\Models; class Policy { function renew() {} }"),
+            ("app/Models/Policy.php", "<?php namespace App\\Models;\nclass Policy {\n    const KIND = 'p';\n    function renew() {\n        return 1;\n    }\n    function cancel() {\n        return 2;\n    }\n}\n"),
             ("app/Enums/Status.php", "<?php namespace App\\Enums; enum Status { case Active; }"),
             ("app/Services/Renewal.php", "<?php namespace App\\Services; use App\\Enums\\Status; class Renewal { function run() { return Status::Active; } }"),
             ("tests/Feature/RenewalTest.php", "<?php use App\\Services\\Renewal; it('renews', fn () => (new Renewal)->run());"),
-            ("tests/Feature/PolicyTest.php", "<?php use App\\Models\\Policy; it('reads', fn () => Policy::class);"),
+            ("tests/Feature/CancelTest.php", "<?php it('cancels', fn () => true);"),
+            ("tests/Feature/PolicyTest.php", "<?php use App\\Models\\Policy; it('reads', fn () => Policy::KIND);"),
             ("tests/Feature/NewTest.php", "<?php it('is new', fn () => true);"),
         ] {
             let path = root.join(path);
@@ -1114,25 +1153,45 @@ mod map_tests {
         }
         let lines = dir.path().join("tia");
         fs::create_dir(&lines).unwrap();
-        let at = |file: &str| format!("{}/{file}", root.display());
+        let at = |function: &str| format!("{}/{function}", root.display());
         let rows = [
-            json!({"test": "tests/Feature/RenewalTest.php", "files": [at("app/Services/Renewal.php"), at("app/Models/Policy.php"), at("vendor/x.php")]}),
-            json!({"test": "tests/Feature/PolicyTest.php", "files": []}),
+            json!({"test": "tests/Feature/RenewalTest.php", "functions": [
+                at("app/Services/Renewal.php\t1\t1\tApp\\Services\\Renewal::run"),
+                at("app/Models/Policy.php\t4\t6\tApp\\Models\\Policy::renew"),
+                at("app/Models/Policy.php\t0\t0\t"),
+                at("vendor/x.php\t1\t2\tx"),
+            ]}),
+            json!({"test": "tests/Feature/CancelTest.php", "functions": [at("app/Models/Policy.php\t7\t9\tApp\\Models\\Policy::cancel")]}),
+            json!({"test": "tests/Feature/PolicyTest.php", "functions": []}),
         ];
         fs::write(lines.join("1.jsonl"), rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
-        let mut map = Map::default();
-        assert_eq!(map.merge(&lines, &root, "abc"), 2);
+        let mut map = tia::Map {
+            format: tia::FORMAT, commit: String::new(), created_at: 0, rustc: String::new(), cargo_args: Vec::new(),
+            files: Vec::new(), functions: Vec::new(), binaries: Vec::new(), units: Vec::new(), tests: Vec::new(), ignored: Vec::new(),
+        };
+        assert_eq!(record(&mut map, &lines, &root, "abc"), 3);
         assert_eq!(map.files, ["app/Models/Policy.php", "app/Services/Renewal.php"]);
-        let tests: Vec<String> = ["tests/Feature/NewTest.php", "tests/Feature/PolicyTest.php", "tests/Feature/RenewalTest.php"].map(String::from).to_vec();
+        // A second run of one test replaces only what the map knew of it.
+        fs::write(lines.join("1.jsonl"), format!("{}\n", json!({"test": "tests/Feature/CancelTest.php", "functions": [at("app/Models/Policy.php\t7\t9\tApp\\Models\\Policy::cancel")]}))).unwrap();
+        assert_eq!(record(&mut map, &lines, &root, "def"), 1);
+        assert_eq!((map.tests.len(), map.functions.len(), map.commit.as_str()), (3, 4, "def"));
+
+        let tests: Vec<String> = ["tests/Feature/CancelTest.php", "tests/Feature/NewTest.php", "tests/Feature/PolicyTest.php", "tests/Feature/RenewalTest.php"].map(String::from).to_vec();
         let graph = Graph::build(&root, &tests, None);
-        let pick = |changed: &[&str]| map.select(&graph, &changed.iter().map(|file| file.to_string()).collect::<Vec<_>>());
-        // Ran by RenewalTest, named by PolicyTest; NewTest is not in the map yet.
-        assert_eq!(
-            pick(&["app/Models/Policy.php"]),
-            Selection::Files(["tests/Feature/NewTest.php", "tests/Feature/PolicyTest.php", "tests/Feature/RenewalTest.php"].map(String::from).to_vec())
-        );
-        // No case ran the enum: the source graph places it.
-        assert_eq!(pick(&["app/Enums/Status.php"]), Selection::Files(["tests/Feature/NewTest.php", "tests/Feature/RenewalTest.php"].map(String::from).to_vec()));
-        assert!(matches!(pick(&["config/app.php"]), Selection::Full(_)));
+        let pick = |path: &str, hunks: Vec<tia::git::Hunk>| {
+            match select(&map, &graph, &[tia::FileChange { path: path.into(), kind: tia::ChangeKind::Modified, hunks }]) {
+                Selection::Files(files) => files.into_iter().map(|file| file.trim_start_matches("tests/Feature/").to_string()).collect::<Vec<_>>(),
+                Selection::Full(reason) => vec![format!("full: {reason}")],
+            }
+        };
+        // Inside cancel(): its test, the test that names the class, and the new one.
+        assert_eq!(pick("app/Models/Policy.php", vec![hunk(8, 1)]), ["CancelTest.php", "NewTest.php", "PolicyTest.php"]);
+        // The constant, outside every function: every test that ran code of the file.
+        assert_eq!(pick("app/Models/Policy.php", vec![hunk(3, 1)]), ["CancelTest.php", "NewTest.php", "PolicyTest.php", "RenewalTest.php"]);
+        // A list of paths, without lines: the whole file.
+        assert_eq!(pick("app/Models/Policy.php", Vec::new()), ["CancelTest.php", "NewTest.php", "PolicyTest.php", "RenewalTest.php"]);
+        // No test ran the enum: the source graph places it.
+        assert_eq!(pick("app/Enums/Status.php", vec![hunk(1, 1)]), ["NewTest.php", "RenewalTest.php"]);
+        assert!(pick("config/app.php", Vec::new())[0].starts_with("full: "));
     }
 }

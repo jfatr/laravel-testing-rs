@@ -9,6 +9,10 @@ pub mod record;
 pub mod run;
 pub mod select;
 
+pub use git::{ChangeKind, FileChange};
+pub use map::{Binary, FORMAT, Function, Map, Span, Test};
+pub use select::affected;
+
 use std::path::PathBuf;
 use std::time::Duration;
 

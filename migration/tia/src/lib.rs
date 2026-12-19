@@ -1,10 +1,14 @@
-//! laravel_tia: the PHP files each test case runs, for the runner's Test Impact Analysis.
+//! laravel_tia: the PHP functions each test case runs, for the runner's Test Impact Analysis.
 //!
 //! The Zend Observer API calls `begin` on every call of a user function, method, closure or included
-//! file. The first call of each file since the last `laravel_tia_take()` copies its name; the others
-//! cost one comparison with the last file seen and one probe of a map. PHP frees the names of code it
-//! compiled for a while (eval, generated files), so the map keeps copies, keyed by the name's address
-//! and length: a name freed and another allocated at its address is a new key unless both lengths match.
+//! file. The first call of each function since the last `laravel_tia_take()` copies its file, lines and
+//! name; the others cost one comparison with the last function seen and one probe of a map. PHP frees
+//! code it compiled for a while (eval, generated files), so the map keeps copies, keyed by the function's
+//! address with its file name's address and its lines: code compiled later at the same address is a new
+//! key unless all of them match.
+//!
+//! A file's own code (what `include` runs) is reported with lines 0-0: a class file runs it once per
+//! process, when it is autoloaded, so its lines say nothing about the test that happened to load it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,36 +16,55 @@ use std::collections::HashMap;
 use ext_php_rs::ffi;
 use ext_php_rs::prelude::*;
 
+type Key = (usize, usize, u32, u32);
+
 struct Seen {
     last: usize,
-    files: HashMap<(usize, usize), String>,
+    functions: HashMap<Key, String>,
 }
 
 thread_local! {
-    static SEEN: RefCell<Seen> = RefCell::new(Seen { last: 0, files: HashMap::with_capacity(4096) });
+    static SEEN: RefCell<Seen> = RefCell::new(Seen { last: 0, functions: HashMap::with_capacity(16384) });
+}
+
+unsafe fn text(name: *const ffi::zend_string) -> Option<String> {
+    let name = unsafe { name.as_ref() }?;
+    let bytes = unsafe { std::slice::from_raw_parts(name.val.as_ptr().cast::<u8>(), name.len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `file\tstart\tend\tname`: the name is `Class::method`, `function` or `{closure}`, empty for a file's own code.
+unsafe fn describe(op_array: &ffi::zend_op_array) -> Option<String> {
+    let file = unsafe { text(op_array.filename) }?;
+    let Some(function) = (unsafe { text(op_array.function_name) }) else {
+        return Some(format!("{file}\t0\t0\t"));
+    };
+    let name = match unsafe { op_array.scope.as_ref() }.and_then(|scope| unsafe { text(scope.name) }) {
+        Some(class) => format!("{class}::{function}"),
+        None => function,
+    };
+    Some(format!("{file}\t{}\t{}\t{name}", op_array.line_start, op_array.line_end))
 }
 
 unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
     let Some(ex) = (unsafe { execute_data.as_ref() }) else { return };
-    if ex.func.is_null() {
+    let address = ex.func as usize;
+    if address == 0 {
         return;
     }
-    let name = unsafe { (*ex.func).op_array.filename };
-    if name.is_null() {
-        return;
-    }
-    let address = name as usize;
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         if seen.last == address {
             return;
         }
         seen.last = address;
-        let len = unsafe { (*name).len };
-        seen.files.entry((address, len)).or_insert_with(|| {
-            let bytes = unsafe { std::slice::from_raw_parts((*name).val.as_ptr().cast::<u8>(), len) };
-            String::from_utf8_lossy(bytes).into_owned()
-        });
+        let op_array = unsafe { &(*ex.func).op_array };
+        let key = (address, op_array.filename as usize, op_array.line_start, op_array.line_end);
+        if !seen.functions.contains_key(&key)
+            && let Some(described) = unsafe { describe(op_array) }
+        {
+            seen.functions.insert(key, described);
+        }
     });
 }
 
@@ -61,16 +84,16 @@ extern "C" fn startup(_ty: i32, _module: i32) -> i32 {
     0
 }
 
-/// The files run since the last call; the next call starts from none.
+/// The functions run since the last call, as `file\tstart\tend\tname`; the next call starts from none.
 #[php_function]
 pub fn laravel_tia_take() -> Vec<String> {
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         seen.last = 0;
-        let mut files: Vec<String> = seen.files.drain().map(|(_, name)| name).collect();
-        files.sort_unstable();
-        files.dedup();
-        files
+        let mut functions: Vec<String> = seen.functions.drain().map(|(_, function)| function).collect();
+        functions.sort_unstable();
+        functions.dedup();
+        functions
     })
 }
 

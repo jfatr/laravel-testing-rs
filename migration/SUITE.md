@@ -43,16 +43,22 @@ anything is translated, compiled or run. It needs no coverage driver.
 ### The recorded map
 
 `--tia-record --tia-map FILE` loads the runner's own PHP extension, `laravel_tia`, into the
-processes that run the cases, and writes to `FILE` the application files each test file ran. The
-extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of a user function
-through the Zend Observer API and copies the name of each file the first time a case runs it, so a
-case costs a few nanoseconds per call. The runner builds it for the PHP it runs the first time
-(cargo, `php-config` and libclang, about 20 s) and keeps it in the cache. A run with
-`--tia-record` replaces what the map knew of the test files it ran and keeps the others; the map
-records the commit it ran on.
+processes that run the cases, and writes to `FILE` the application functions each test file ran,
+with their lines. The extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of
+a user function through the Zend Observer API and copies the file, lines and name of each function
+the first time a case runs it, so a case costs a few nanoseconds per call. The runner builds it for
+the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
+cache; when it cannot, the run goes on and records nothing. A run with `--tia-record` replaces what
+the map knew of the test files it ran and keeps the others; the map records the commit it ran on.
+The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
+whose tests are the test files.
 
-`--tia --tia-map FILE` selects with the map: a changed file selects the test files whose cases ran
-it and the test files that name its class themselves. A test file the map does not know runs.
+`--tia --tia-map FILE` selects with the map, by line as `cargo laravel-test tia` does: a changed
+line inside a function selects the test files that ran that function (the innermost one: a closure
+inside a method only selects the tests that ran the closure); a line outside every function (a
+constant, a property, an import) selects the test files that ran any code of the file. The test
+files that name the file's class themselves run as well, since reading a constant runs no code of
+its file. A test file the map does not know runs.
 
 ### The source graph
 
@@ -78,7 +84,9 @@ the fallback, not as the selection.
 `git diff` from the commit the map was recorded on, when the branch contains it, else from where
 the branch left its base (`TIA_BASE`, else `origin/$GITHUB_BASE_REF`, else the remote's default
 branch), with the uncommitted and untracked files. A changed Rust test stands for its PHP test file.
-Paths given as well narrow the selection.
+Paths given as well narrow the selection. `--changed FILE` gives the changes instead, relative to
+the application: a unified diff (`git diff -U0 --relative`) with its lines, or one path per line,
+each changed on every line.
 
 ```text
 TIA: 37 of 4027 test files to run (1.9 s)
@@ -90,8 +98,7 @@ The whole suite runs when nothing can place the change: configuration, providers
 routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
 translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
 file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
-prints the selection and stops; `--changed FILE` gives the changed files (one per line, relative to
-the application) instead of git's.
+prints the selection and stops.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run.

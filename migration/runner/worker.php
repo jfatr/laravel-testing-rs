@@ -41,12 +41,12 @@ if (!Suite::$worker && getenv('UNIT_CASE_TEMP')) {
 }
 
 $shared = Suite::$sharedBatch;
-// --tia-record: the laravel_tia extension records the PHP files each case runs, from its context's
+// --tia-record: the laravel_tia extension records the PHP functions each case runs, from its context's
 // open to its close. One line per case, in this process's file of the run's directory.
 $tia = getenv('UNIT_TIA_DIR') ?: null;
 if ($tia!==null && !function_exists('laravel_tia_take')) $tia = null;
 $record = static function (string $path) use ($tia): void {
-    $line = json_encode(['test'=>$path,'files'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
+    $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
 };
 $context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
