@@ -1004,12 +1004,32 @@ final class Billing extends Base implements \App\Contracts\Bills
 /// ran replace what the map knew of them. Files outside the root, and vendor/, are left out. Returns how
 /// many tests ran.
 pub fn record(map: &mut tia::Map, dir: &Path, root: &Path, commit: &str) -> usize {
+    type Function = (String, u32, u32, String);
     let prefix = format!("{}/", root.display());
-    let mut ran: BTreeMap<String, BTreeSet<(String, u32, u32, String)>> = BTreeMap::new();
+    // Every function once, and each test as the indexes of the functions it ran.
+    let mut functions: Vec<Function> = Vec::new();
+    let mut function_ids: HashMap<Function, u32> = HashMap::new();
+    let mut intern = |function: Function| -> u32 {
+        *function_ids.entry(function).or_insert_with_key(|function| {
+            functions.push(function.clone());
+            functions.len() as u32 - 1
+        })
+    };
+    let mut known: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for test in &map.tests {
+        let ran = known.entry(test.name.clone()).or_default();
+        for &function in &test.functions {
+            let function = &map.functions[function as usize];
+            for span in &function.spans {
+                ran.insert(intern((map.files[span.file as usize].clone(), span.start, span.end, function.name.clone())));
+            }
+        }
+    }
     // One file per process, in the order it ran: a function's first report carries what it is.
+    let mut ran: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
-        let mut described: HashMap<u32, Option<(String, u32, u32, String)>> = HashMap::new();
+        let mut described: HashMap<u32, Option<u32>> = HashMap::new();
         for line in text.lines() {
             let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
             let Some(test) = row["test"].as_str() else { continue };
@@ -1019,59 +1039,49 @@ pub fn record(map: &mut tia::Map, dir: &Path, root: &Path, commit: &str) -> usiz
                 let Some(Ok(id)) = parts.next().map(str::parse::<u32>) else { continue };
                 if let (Some(file), Some(start), Some(end), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) {
                     let function = match (start.parse(), end.parse(), file.strip_prefix(&prefix)) {
-                        (Ok(start), Ok(end), Some(relative)) if !relative.starts_with("vendor/") => Some((relative.to_string(), start, end, name.to_string())),
+                        (Ok(start), Ok(end), Some(relative)) if !relative.starts_with("vendor/") => Some(intern((relative.to_string(), start, end, name.to_string()))),
                         _ => None,
                     };
                     described.insert(id, function);
                 }
                 if let Some(Some(function)) = described.get(&id) {
-                    functions.insert(function.clone());
+                    functions.insert(*function);
                 }
             }
         }
     }
     let count = ran.len();
-    let mut known: BTreeMap<String, BTreeSet<(String, u32, u32, String)>> = BTreeMap::new();
-    for test in &map.tests {
-        let functions = known.entry(test.name.clone()).or_default();
-        for &function in &test.functions {
-            let function = &map.functions[function as usize];
-            for span in &function.spans {
-                functions.insert((map.files[span.file as usize].clone(), span.start, span.end, function.name.clone()));
-            }
-        }
-    }
     known.extend(ran);
-    let files: BTreeSet<&str> = known.values().flatten().map(|(file, ..)| file.as_str()).collect();
-    let file_ids: HashMap<&str, u32> = files.iter().enumerate().map(|(at, file)| (*file, at as u32)).collect();
-    let mut function_ids: BTreeMap<(&str, u32, u32, &str), u32> = BTreeMap::new();
-    let mut functions = Vec::new();
-    let mut tests = Vec::new();
-    for (test, ran) in &known {
-        let mut ids: Vec<u32> = ran
-            .iter()
-            .map(|(file, start, end, name)| {
-                *function_ids.entry((file.as_str(), *start, *end, name.as_str())).or_insert_with(|| {
-                    functions.push(tia::Function {
-                        name: if name.is_empty() { file.clone() } else { name.clone() },
-                        spans: vec![tia::Span { file: file_ids[file.as_str()], start: *start, end: *end }],
-                    });
-                    functions.len() as u32 - 1
-                })
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        tests.push(tia::Test { binary: 0, name: test.clone(), functions: ids, passed: true, millis: 0, js_gaps: Vec::new() });
-    }
+    // The map keeps the files and functions some test still runs, in order.
+    let used: BTreeSet<u32> = known.values().flatten().copied().collect();
+    let mut order: Vec<u32> = used.into_iter().collect();
+    order.sort_by(|a, b| functions[*a as usize].cmp(&functions[*b as usize]));
+    let files: Vec<String> = order.iter().map(|id| functions[*id as usize].0.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let file_ids: HashMap<&str, u32> = files.iter().enumerate().map(|(at, file)| (file.as_str(), at as u32)).collect();
+    let renumber: HashMap<u32, u32> = order.iter().enumerate().map(|(at, id)| (*id, at as u32)).collect();
+    let map_functions = order
+        .iter()
+        .map(|id| {
+            let (file, start, end, name) = &functions[*id as usize];
+            tia::Function { name: if name.is_empty() { file.clone() } else { name.clone() }, spans: vec![tia::Span { file: file_ids[file.as_str()], start: *start, end: *end }] }
+        })
+        .collect();
+    let tests = known
+        .into_iter()
+        .map(|(name, ran)| {
+            let mut ids: Vec<u32> = ran.iter().map(|id| renumber[id]).collect();
+            ids.sort_unstable();
+            tia::Test { binary: 0, name, functions: ids, passed: true, millis: 0, js_gaps: Vec::new() }
+        })
+        .collect();
     *map = tia::Map {
         format: tia::FORMAT,
         commit: commit.to_string(),
         created_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|at| at.as_secs()).unwrap_or_default(),
         rustc: String::new(),
         cargo_args: Vec::new(),
-        files: files.into_iter().map(String::from).collect(),
-        functions,
+        files,
+        functions: map_functions,
         binaries: vec![tia::Binary { id: "php".into(), package: "php".into(), kind: "php".into(), packages: Vec::new(), opaque: false }],
         units: Vec::new(),
         tests,
