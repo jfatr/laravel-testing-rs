@@ -24,12 +24,19 @@ jobs:
           php-version: '8.4'
           extensions: sockets, mbstring, simplexml, dom, sqlite3
           coverage: none
-      # The integration tests start the PHP routers, which need these vendors.
-      - name: Install PHP dependencies
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # The integration tests start the PHP routers, which need these vendors, and the browser
+      # tests drive Chromium, as the verification workflow does.
+      - name: Install PHP dependencies and Chromium
         run: |
           for dir in php tenancy baseline; do
             composer install --working-dir="$dir" --no-interaction --prefer-dist
           done
+          cd baseline
+          npm ci
+          npx playwright install --with-deps chromium
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --no-fail-fast
