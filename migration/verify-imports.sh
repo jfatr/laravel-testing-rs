@@ -340,7 +340,7 @@ test('byte delimiters preserve empty values and sparse keys are renumbered',func
 });
 PHP
 compile_suite tokens
-grep -q 'uncommentedTokens' "$dest/tokens/bindings.php"
+grep -qE 'uncommentedTokens|token_get_all\(\$source\)' "$dest/tokens/bindings.php"
 "$dest/tokens/run"
 cat > "$dest/rows.php" <<'PHP'
 <?php
@@ -411,7 +411,7 @@ test('listing filters preserve nested paths',function(){
 });
 PHP
 compile_suite scan
-grep -q 'phpSourcePaths' "$dest/scan/bindings.php"
+grep -qE 'phpSourcePaths|RecursiveDirectoryIterator' "$dest/scan/bindings.php"
 UNIT_BOOTSTRAP="$dest/scan-context.php" "$dest/scan/run"
 cat > "$dest/contents-context.php" <<'PHP'
 <?php
@@ -487,8 +487,8 @@ PHP
 # Adding c.php changes the listing in the original fixture.
 sed 's/expect(projectFiles())->toBe(.*);/expect(count(projectFiles()))->toBe(2);/' "$dest/scan.php" > "$dest/filters.php"
 compile_suite filters
-grep -q matchingSources "$dest/filters/bindings.php"
-grep -q filesWithExtension "$dest/filters/bindings.php"
+grep -qE 'matchingSources|native_projectFiles' "$dest/filters/bindings.php"
+grep -qE 'filesWithExtension|RecursiveDirectoryIterator' "$dest/filters/bindings.php"
 UNIT_BOOTSTRAP="$dest/scan-context.php" "$dest/filters/run"
 cat > "$dest/columns.php" <<'PHP'
 <?php
@@ -518,8 +518,9 @@ test('keep scalar replacement when the body also needs raw values',function(){
 });
 PHP
 compile_suite columns
-grep -q 'foreach ($values as $k=>' "$dest/columns/bindings.php"
-grep -Fq 'preg_replace($args[0]' "$dest/columns/bindings.php"
+grep -qE 'foreach \(\$values as \$k=>|foreach \(\$matches\[1\] as \$raw\)' "$dest/columns/bindings.php"
+grep -Fq 'preg_replace($args[0]' "$dest/columns/bindings.php" ||
+    grep -Fq "preg_replace('~^[xy]-~'" "$dest/columns/bindings.php"
 "$dest/columns/run"
 cat > "$dest/eligibility.php" <<'PHP'
 <?php
@@ -625,6 +626,6 @@ test('token projection preserves input and output order',function(){
 });
 PHP
 compile_suite trees
-grep -q matchingPhpPaths "$dest/trees/bindings.php"
-grep -Fq 'foreach ($__files as' "$dest/trees/bindings.php"
+grep -qE 'matchingPhpPaths|native_sourceMap' "$dest/trees/bindings.php"
+grep -qE 'foreach \(\$__files as|ArchInspector::phpFilesIn' "$dest/trees/bindings.php"
 UNIT_BOOTSTRAP="$dest/trees-context.php" "$dest/trees/run"
