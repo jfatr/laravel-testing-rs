@@ -56,6 +56,8 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
     fs::create_dir_all(home.join("tests"))?;
+    // The suite's own build (see below) stays out of the application's repository.
+    write_if_changed(&home.join(".gitignore"), b"/target\n")?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
     for name in ["runtime.rs", "testing.rs", "backend.rs"] {
@@ -85,7 +87,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
 
     let (package, laravel) = app_package(&krate)?;
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\"] }}\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n[workspace]\n",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\"] }}\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
         krate.display().to_string()
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
@@ -161,8 +163,8 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         .arg(format!("--test-threads={}", suite.config.workers.min(workers())))
         .args(cargo_args)
         .args(&backend.cases)
-        // Share the application's build of its dependencies.
-        .env("CARGO_TARGET_DIR", krate.join("target"));
+        // Its own build: the application's own target builds the dependencies unoptimized.
+        .env("CARGO_TARGET_DIR", home.join("target"));
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());

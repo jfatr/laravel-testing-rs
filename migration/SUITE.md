@@ -314,4 +314,7 @@ route when the application in Rust does not serve it.
 
 `[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
 of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
-`Cargo.lock` and target folder. Only PostgreSQL is supported.
+`Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
+dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
+unoptimized, and a case runs several times faster than in a debug build. Only PostgreSQL is
+supported.
