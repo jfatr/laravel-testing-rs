@@ -1,7 +1,7 @@
 // `cargo laravel-test suite`: build and run a translated suite against the
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
-use crate::{codegen, migration, source};
+use crate::{codegen, impact, migration, source};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia]";
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,15 +159,20 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
-    /// Only the test files that Pest's Test Impact Analysis would execute.
+    /// Only the test files the change can affect.
     tia: bool,
+    /// The changed files, one per line relative to the root, instead of git's.
+    changed: Option<PathBuf>,
+    /// The map of the files each test runs: --tia selects with it, --tia-record writes it.
+    tia_map: Option<PathBuf>,
+    tia_record: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
-    ensure!(["test", "translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
-    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false };
+    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact"].contains(&phase.as_str()), USAGE);
+    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
             o.only.push(flag.clone());
@@ -175,6 +180,10 @@ fn options(args: &[String]) -> Result<Options> {
         }
         if flag == "--tia" {
             o.tia = true;
+            continue;
+        }
+        if flag == "--tia-record" {
+            o.tia_record = true;
             continue;
         }
         let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
@@ -187,6 +196,8 @@ fn options(args: &[String]) -> Result<Options> {
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
             "--only" => o.only.push(value.clone()),
+            "--changed" => o.changed = Some(value.into()),
+            "--tia-map" => o.tia_map = Some(value.into()),
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
@@ -335,39 +346,146 @@ impl Suite {
         Ok(())
     }
 
-    // The test files `vendor/bin/pest --tia` would execute, among the selected ones; None: all of them.
-    fn impact(&self, only: &[String]) -> Result<Option<Vec<String>>> {
+    // The test files a change can affect, among the selected ones; None: all of them.
+    fn impact(&self, only: &[String], changed: Option<Vec<String>>, map: Option<&Path>) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
-        let answer = self.generated.path().join("tia.json");
-        // The run it answers for records as it goes, like a CI run of `pest --tia` with
-        // XDEBUG_MODE=coverage: without a coverage driver, Pest runs everything once PHP changes.
-        let status = Command::new("php")
-            .current_dir(&self.root)
-            .env("XDEBUG_MODE", "coverage")
-            .arg("-d")
-            .arg("memory_limit=2G")
-            .arg(self.asset("runner/tia.php"))
-            .arg(&answer)
-            .status()
-            .context("Cannot start php")?;
-        let answer = if status.success() { fs::read(&answer).ok().and_then(|text| serde_json::from_slice(&text).ok()) } else { None };
-        let impact = impact(answer.as_ref(), &self.test_files()?, only);
-        match &impact {
-            Impact::Full(reason) => println!("TIA: full suite — {reason} ({:.1} s)", started.elapsed().as_secs_f64()),
-            Impact::Files { files, of, why } => {
-                println!("TIA: {} of {of} test files to run ({why}; {:.1} s)", files.len(), started.elapsed().as_secs_f64());
+        let map = map.and_then(impact::Map::read);
+        if map.is_none() {
+            println!("TIA: no recorded map; the source graph decides");
+        }
+        let changed = match changed {
+            Some(changed) => Ok(changed),
+            None => self.changed_files(map.as_ref().map(|map| map.commit.as_str())),
+        };
+        let selection = match changed {
+            Err(reason) => impact::Selection::Full(reason.to_string()),
+            Ok(changed) => {
+                let routes = self.routes();
+                if routes.is_none() {
+                    println!("TIA: cannot list the routes; a change only routes reach runs everything");
+                }
+                let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
+                match &map {
+                    Some(map) => map.select(&graph, &changed),
+                    None => graph.select(&changed),
+                }
+            }
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        Ok(match selection {
+            impact::Selection::Full(reason) => {
+                println!("TIA: full suite — {reason} ({elapsed:.1} s)");
+                None
+            }
+            impact::Selection::Files(files) => {
+                let of = self.test_files()?.iter().filter(|file| source::selected(only, file)).count();
+                let files: Vec<String> = files.into_iter().filter(|file| source::selected(only, file)).collect();
+                println!("TIA: {} of {of} test files to run ({elapsed:.1} s)", files.len());
                 for file in files.iter().take(50) {
                     println!("  {file}");
                 }
                 if files.len() > 50 {
                     println!("  … +{} more", files.len() - 50);
                 }
+                Some(files)
+            }
+        })
+    }
+
+    // The application's files that changed since the branch left its base, relative to the root, with
+    // the uncommitted and untracked ones; a Rust test stands for its PHP test file. The base: TIA_BASE,
+    // else origin/$GITHUB_BASE_REF, else the remote's default branch.
+    fn changed_files(&self, recorded: Option<&str>) -> Result<Vec<String>> {
+        let git = |dir: &Path, args: &[&str]| -> Result<String> {
+            let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().context("Cannot start git")?;
+            ensure!(out.status.success(), "git {} failed", args.join(" "));
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let base = match (std::env::var("TIA_BASE"), std::env::var("GITHUB_BASE_REF")) {
+            (Ok(base), _) if !base.is_empty() => base,
+            (_, Ok(branch)) if !branch.is_empty() => format!("origin/{branch}"),
+            _ => git(&self.root, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).map(|name| name.trim().to_string()).unwrap_or_else(|_| "origin/main".into()),
+        };
+        // From the commit the map was recorded on when this branch has it, else from where it left its base.
+        let fork = match recorded {
+            Some(commit) if !commit.is_empty() && git(&self.root, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok() => commit.to_string(),
+            _ => git(&self.root, &["merge-base", &base, "HEAD"]).map_err(|_| anyhow::anyhow!("no common history with {base}"))?.trim().to_string(),
+        };
+        let fork = fork.as_str();
+        let changed = |dir: &Path| -> Result<Vec<String>> {
+            let mut files: Vec<String> = git(dir, &["diff", "--name-only", "--no-renames", "--relative", fork])?.lines().map(String::from).collect();
+            files.extend(git(dir, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
+            Ok(files)
+        };
+        let mut files = changed(&self.root)?;
+        if !self.tests.starts_with(&self.root) {
+            for file in changed(&self.tests)? {
+                if let Some(test) = file.strip_suffix(".rs") {
+                    files.push(format!("tests/{test}.php"));
+                } else if file != "manifest.json" && file != source::ENUMS {
+                    bail!("the Rust tests' {file} changed");
+                }
             }
         }
-        Ok(match impact {
-            Impact::Full(_) => None,
-            Impact::Files { files, .. } => Some(files),
-        })
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    // `php artisan route:list --json`, booted as the suite boots.
+    fn routes(&self) -> Option<Value> {
+        let mut command = Command::new("php");
+        for (name, value) in phpunit_env(&self.root).ok()? {
+            if std::env::var_os(&name).is_none() {
+                command.env(name, value);
+            }
+        }
+        let out = command
+            .current_dir(&self.root)
+            .envs(&self.config.env)
+            .env("APP_ENV", "testing")
+            .env("PULSE_ENABLED", "false")
+            .args(["-d", "memory_limit=2G", "artisan", "route:list", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(&text[text.find('[')?..]).ok()
+    }
+
+    // The laravel_tia extension for the PHP the suite runs, built once per PHP build and kept in the cache.
+    fn tia_extension(&self, cache: &Path) -> Result<PathBuf> {
+        let php = Command::new("php").args(["-r", "echo PHP_VERSION, '-', PHP_ZTS, PHP_DEBUG, '-', PHP_OS_FAMILY, '-', php_uname('m');"]).output()?;
+        ensure!(php.status.success(), "Cannot run php");
+        let mut hash = Sha256::new();
+        hash.update(&php.stdout);
+        for name in ["tia/Cargo.lock", "tia/Cargo.toml", "tia/src/lib.rs"] {
+            hash.update(fs::read(self.asset(name))?);
+        }
+        let dir = cache.join("tia").join(&hex(&hash.finalize())[..16]);
+        let library = dir.join("target/release").join(if cfg!(target_os = "macos") { "liblaravel_tia.dylib" } else { "liblaravel_tia.so" });
+        if library.is_file() {
+            return Ok(library);
+        }
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("src"))?;
+        for name in ["Cargo.lock", "Cargo.toml", "src/lib.rs"] {
+            fs::copy(self.asset(&format!("tia/{name}")), source.join(name))?;
+        }
+        let mut command = Command::new("cargo");
+        command.current_dir(&source).args(["build", "--release", "--locked", "--quiet"]).env("CARGO_TARGET_DIR", dir.join("target"));
+        if cfg!(target_os = "macos") {
+            // PHP resolves the engine's symbols when it loads the extension.
+            command.env("RUSTFLAGS", "-C link-arg=-undefined -C link-arg=dynamic_lookup");
+        }
+        let started = Instant::now();
+        ensure!(command.status().context("Cannot start cargo")?.success(), "Cannot build the laravel_tia extension (it needs php-config and libclang)");
+        println!("TIA: built the laravel_tia extension in {:.1} s", started.elapsed().as_secs_f64());
+        Ok(library)
     }
 
     fn asset(&self, name: &str) -> PathBuf {
@@ -377,35 +495,6 @@ impl Suite {
     fn resolve(&self, path: &Path) -> PathBuf {
         self.base.join(path)
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum Impact {
-    Full(String),
-    /// `of`: the test files the selection chose from.
-    Files { files: Vec<String>, of: usize, why: String },
-}
-
-// What runner/tia.php answered, applied to the suite's test files (`all`) and the paths given (`only`).
-// Anything but a clear selection runs everything.
-fn impact(answer: Option<&Value>, all: &[String], only: &[String]) -> Impact {
-    let Some(answer) = answer else { return Impact::Full("Pest's analysis did not answer".into()) };
-    if answer["full"].as_bool() != Some(false) {
-        return Impact::Full(answer["reason"].as_str().unwrap_or("Pest runs every test").to_string());
-    }
-    let list = |key: &str| -> Option<Vec<&str>> { answer[key].as_array()?.iter().map(Value::as_str).collect() };
-    let Some(chosen) = list("files") else { return Impact::Full("Pest's analysis answered no files".into()) };
-    let candidates: Vec<&String> = all.iter().filter(|file| source::selected(only, file)).collect();
-    let files: Vec<String> = candidates.iter().filter(|file| chosen.contains(&file.as_str())).map(|file| file.to_string()).collect();
-    let count = |key: &str| list(key).map_or(0, |items| items.iter().filter(|item| files.iter().any(|file| file == *item)).count());
-    let mut why = vec![format!("{} affected by the change", count("affected"))];
-    for (key, what) in [("rerun", "failed in the baseline"), ("unknown", "new to the baseline"), ("unreplayed", "without results in the baseline")] {
-        let n = count(key);
-        if n > 0 {
-            why.push(format!("{n} {what}"));
-        }
-    }
-    Impact::Files { files, of: candidates.len(), why: why.join(", ") }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -815,6 +904,10 @@ fn prune_cache(cache: &Path) {
     let Ok(entries) = fs::read_dir(cache) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
+        // The laravel_tia extension's builds, one per PHP build.
+        if name == "tia" {
+            continue;
+        }
         let keyed = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
         let stale = fs::metadata(entry.path().join("stamp"))
             .and_then(|m| m.modified())
@@ -1009,6 +1102,14 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         }
     }
     fs::write(queue.path().join("files"), serde_json::to_vec(&files)?)?;
+    // --tia-record: each case writes the files it ran to this directory.
+    let tia_dir = queue.path().join("tia");
+    let mut ini_with = ini(&config.ini);
+    if o.tia_record {
+        let cache = o.cache.clone().unwrap_or_else(|| suite.base.join(".laravel-test/cache"));
+        ini_with.insert("extension".into(), suite.tia_extension(&cache)?.display().to_string());
+        fs::create_dir(&tia_dir)?;
+    }
     let settings = json!({
         "root": suite.root,
         "database": config.database,
@@ -1016,7 +1117,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "workers": workers,
         "pools": pools,
         "memory": config.memory,
-        "ini": ini(&config.ini),
+        "ini": ini_with,
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
         "unprepared": config.unprepared,
@@ -1048,6 +1149,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .env("UNIT_SUITE", &settings_path)
         .env("DB_DATABASE", &config.database)
         .env_remove("UNIT_OCTANE_CONTEXT")
+        .env_remove("UNIT_TIA_DIR")
         .current_dir(&suite.root)
         .arg("-d")
         .arg(format!("memory_limit={}", config.memory))
@@ -1056,6 +1158,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .args(&binaries);
     if pipeline {
         command.env("UNIT_BUILD_QUEUE", queue.path());
+    }
+    if o.tia_record {
+        command.env("UNIT_TIA_DIR", &tia_dir);
     }
     let log_path = queue.path().join("cases.log");
     // Appending: the pools write to the log at the same time.
@@ -1104,6 +1209,13 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         pools,
         env!("CARGO_PKG_VERSION")
     ));
+    if o.tia_record && let Some(path) = &o.tia_map {
+        let mut map = impact::Map::read(path).unwrap_or_default();
+        let commit = Command::new("git").current_dir(&suite.root).args(["rev-parse", "HEAD"]).output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
+        let recorded = map.merge(&tia_dir, &suite.root, &commit);
+        fs::write(path, serde_json::to_vec(&map)?)?;
+        report_line(&format!("TIA: recorded the files of {recorded} test files ({} known, {} application files) in {}", map.tests.len(), map.files.len(), path.display()));
+    }
     let failed = failed_tests(suite, &outcome.failed)?;
     for name in failed.iter().take(200) {
         println!("Failed: {name}");
@@ -1256,8 +1368,17 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut o = options(args)?;
     let mut suite = Suite::load(&o.config_path)?;
     o.only = suite.select(&o.only)?;
-    if o.tia && o.phase != "contexts" {
-        if let Some(files) = suite.impact(&o.only)? {
+    ensure!(!o.tia_record || o.tia_map.is_some(), "--tia-record needs --tia-map FILE");
+    if (o.tia || o.phase == "impact") && o.phase != "contexts" {
+        let changed = match &o.changed {
+            Some(list) => Some(fs::read_to_string(list).with_context(|| format!("Cannot read {}", list.display()))?.lines().filter(|line| !line.is_empty()).map(String::from).collect()),
+            None => None,
+        };
+        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref())?;
+        if o.phase == "impact" {
+            return Ok(());
+        }
+        if let Some(files) = selected {
             if files.is_empty() {
                 println!("TIA: the change affects no test; nothing to run");
                 return Ok(());
@@ -1311,7 +1432,7 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Impact, excludes_groups, impact, options};
+    use super::{excludes_groups, options};
     use serde_json::json;
 
     #[test]
@@ -1321,37 +1442,6 @@ mod tests {
         assert!(o.tia);
         assert_eq!((o.only, o.workers), (vec!["tests/Unit".to_string()], Some(4)));
         assert!(!options(&["run".to_string()]).unwrap().tia);
-    }
-
-    #[test]
-    fn tia_runs_only_what_pest_would_execute_and_everything_when_unsure() {
-        let all: Vec<String> = ["tests/Feature/A/OneTest.php", "tests/Feature/A/TwoTest.php", "tests/Unit/ThreeTest.php"]
-            .map(String::from)
-            .to_vec();
-        let answer = json!({"full": false, "files": ["tests/Browser/LoginTest.php", "tests/Feature/A/TwoTest.php", "tests/Unit/ThreeTest.php"],
-            "affected": ["tests/Feature/A/TwoTest.php"], "rerun": ["tests/Unit/ThreeTest.php"], "unknown": ["tests/Browser/LoginTest.php"], "unreplayed": []});
-        assert_eq!(
-            impact(Some(&answer), &all, &[]),
-            Impact::Files {
-                files: vec!["tests/Feature/A/TwoTest.php".into(), "tests/Unit/ThreeTest.php".into()],
-                of: 3,
-                why: "1 affected by the change, 1 failed in the baseline".into()
-            }
-        );
-        // Paths given on the command line narrow the selection.
-        let Impact::Files { files, of, .. } = impact(Some(&answer), &all, &["tests/Feature".into()]) else { panic!() };
-        assert_eq!((files, of), (vec!["tests/Feature/A/TwoTest.php".to_string()], 2));
-        // Nothing affected: an empty selection, not the whole suite.
-        let none = json!({"full": false, "files": [], "affected": [], "rerun": [], "unknown": [], "unreplayed": []});
-        assert!(matches!(impact(Some(&none), &all, &[]), Impact::Files { files, .. } if files.is_empty()));
-        assert_eq!(
-            impact(Some(&json!({"full": true, "reason": "composer_lock changed since the baseline"})), &all, &[]),
-            Impact::Full("composer_lock changed since the baseline".into())
-        );
-        assert!(matches!(impact(None, &all, &[]), Impact::Full(_)));
-        assert!(matches!(impact(Some(&json!({"full": false})), &all, &[]), Impact::Full(_)));
-        assert!(matches!(impact(Some(&json!({"full": false, "files": [1]})), &all, &[]), Impact::Full(_)));
-        assert!(matches!(impact(Some(&json!({})), &all, &[]), Impact::Full(_)));
     }
 
     fn with(xml: &str) -> bool {

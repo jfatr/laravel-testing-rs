@@ -41,7 +41,15 @@ if (!Suite::$worker && getenv('UNIT_CASE_TEMP')) {
 }
 
 $shared = Suite::$sharedBatch;
-$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared): object {
+// --tia-record: the laravel_tia extension records the PHP files each case runs, from its context's
+// open to its close. One line per case, in this process's file of the run's directory.
+$tia = getenv('UNIT_TIA_DIR') ?: null;
+if ($tia!==null && !function_exists('laravel_tia_take')) $tia = null;
+$record = static function (string $path) use ($tia): void {
+    $line = json_encode(['test'=>$path,'files'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
+    file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
+};
+$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();
@@ -62,8 +70,9 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         gc_mem_caches();
     }
     $path = Suite::source($case,$directory);
+    if ($tia!==null) laravel_tia_take();
     $class = Suite::contextFor($path);
-    if ($class===null) return new \stdClass;
+    if ($class===null) return $tia===null ? new \stdClass : new OctaneCase(new \stdClass,static fn () => $record($path));
     static $limits = null;
     $limits ??= json_decode(getenv('UNIT_CASE_LIMITS') ?: '[]',true,flags:JSON_THROW_ON_ERROR);
     $permit = isset($limits[$case]) ? permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]) : null;
@@ -74,11 +83,12 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         if ($permit) fclose($permit);
         throw $error;
     }
-    return new OctaneCase($test,static function () use ($test,$permit): void {
+    return new OctaneCase($test,static function () use ($test,$permit,$tia,$record,$path): void {
         try {
             $test->close();
         } finally {
             if ($permit) fclose($permit);
+            if ($tia!==null) $record($path);
         }
     });
 };

@@ -37,26 +37,61 @@ and takes the same files and folders.
 
 ## Only the tests a change affects
 
-`--tia`, with any phase, keeps the test files that `vendor/bin/pest --tia` would execute and
-drops the rest before anything is translated, compiled or run. Pest's own Test Impact Analysis
-decides, as `tests/Pest.php` configures it (`pest()->tia()`), from its recorded graph: the
-directory in `PEST_TIA_DIRECTORY` or the one `Pest.php` sets. It boots Pest as `pest --tia`
-does, reads what changed since the baseline commit and asks the graph, without running a test
-and without writing to the graph. The selection keeps the affected files, the files of tests
-that failed in the baseline, and the test files the baseline does not know. Paths given as well
-narrow it.
+`--tia`, with any phase, keeps the test files the change can affect and drops the rest before
+anything is translated, compiled or run. It needs no coverage driver.
+
+### The recorded map
+
+`--tia-record --tia-map FILE` loads the runner's own PHP extension, `laravel_tia`, into the
+processes that run the cases, and writes to `FILE` the application files each test file ran. The
+extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of a user function
+through the Zend Observer API and copies the name of each file the first time a case runs it, so a
+case costs a few nanoseconds per call. The runner builds it for the PHP it runs the first time
+(cargo, `php-config` and libclang, about 20 s) and keeps it in the cache. A run with
+`--tia-record` replaces what the map knew of the test files it ran and keeps the others; the map
+records the commit it ran on.
+
+`--tia --tia-map FILE` selects with the map: a changed file selects the test files whose cases ran
+it and the test files that name its class themselves. A test file the map does not know runs.
+
+### The source graph
+
+A changed file no case ran (an interface, an enum, a class only its constants are read from, a
+view, a fixture), and any change when there is no map, is placed by a graph of the application's
+source, read in Rust:
+
+- A PHP file points at the files of the classes it names (imports, `new`, `::class`, attributes,
+  type hints, class strings), at the views and translation files its strings name, and at what
+  Laravel resolves by convention: a model's factory, policy and observer, an event's listeners.
+- Providers and configuration link the classes they pair, such as an event and its listeners or an
+  interface and its binding.
+- `php artisan route:list --json` links a test to the controllers, middleware and JSON:API schemas
+  of the URIs and route names its strings name (`"api/v1/policies/{$id}"`, `route('claims.index')`).
+- A test that calls `artisan('records:purge')` reaches that command; a file under `tests/` or
+  `resources/` that is not PHP reaches the files whose strings name it.
+
+The graph never misses a test it should run, but it reaches far more than the map does: use it as
+the fallback, not as the selection.
+
+### What changed
+
+`git diff` from the commit the map was recorded on, when the branch contains it, else from where
+the branch left its base (`TIA_BASE`, else `origin/$GITHUB_BASE_REF`, else the remote's default
+branch), with the uncommitted and untracked files. A changed Rust test stands for its PHP test file.
+Paths given as well narrow the selection.
 
 ```text
-TIA: 7 of 650 test files to run (5 affected by the change, 2 new to the baseline; 0.6 s)
-TIA: full suite — composer.lock changed since the baseline (0.4 s)
+TIA: 37 of 4027 test files to run (1.9 s)
+TIA: full suite — the change touches the application's wiring (config/queue.php) (0.1 s)
 TIA: the change affects no test; nothing to run
 ```
 
-The whole suite runs whenever Pest would run it: no baseline graph, a baseline commit outside
-the history, a fingerprint drift (composer.lock, phpunit.xml, the JavaScript lockfiles), a watch
-pattern hit (config, routes, …), PHP changes outside the project, or PHP changes without a
-coverage driver (pcov, or Xdebug: the analysis runs with `XDEBUG_MODE=coverage`). Pest's own
-message says why, before the `TIA:` line. Any failure of the analysis runs everything too.
+The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
+routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
+translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
+file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
+prints the selection and stops; `--changed FILE` gives the changed files (one per line, relative to
+the application) instead of git's.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run.
