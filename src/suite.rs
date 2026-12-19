@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,16 +159,22 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
+    /// Only the test files that Pest's Test Impact Analysis would execute.
+    tia: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
     ensure!(["test", "translate", "build", "run", "pipeline", "contexts"].contains(&phase.as_str()), USAGE);
-    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new() };
+    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
             o.only.push(flag.clone());
+            continue;
+        }
+        if flag == "--tia" {
+            o.tia = true;
             continue;
         }
         let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
@@ -329,6 +335,41 @@ impl Suite {
         Ok(())
     }
 
+    // The test files `vendor/bin/pest --tia` would execute, among the selected ones; None: all of them.
+    fn impact(&self, only: &[String]) -> Result<Option<Vec<String>>> {
+        let started = Instant::now();
+        let answer = self.generated.path().join("tia.json");
+        // The run it answers for records as it goes, like a CI run of `pest --tia` with
+        // XDEBUG_MODE=coverage: without a coverage driver, Pest runs everything once PHP changes.
+        let status = Command::new("php")
+            .current_dir(&self.root)
+            .env("XDEBUG_MODE", "coverage")
+            .arg("-d")
+            .arg("memory_limit=2G")
+            .arg(self.asset("runner/tia.php"))
+            .arg(&answer)
+            .status()
+            .context("Cannot start php")?;
+        let answer = if status.success() { fs::read(&answer).ok().and_then(|text| serde_json::from_slice(&text).ok()) } else { None };
+        let impact = impact(answer.as_ref(), &self.test_files()?, only);
+        match &impact {
+            Impact::Full(reason) => println!("TIA: full suite — {reason} ({:.1} s)", started.elapsed().as_secs_f64()),
+            Impact::Files { files, of, why } => {
+                println!("TIA: {} of {of} test files to run ({why}; {:.1} s)", files.len(), started.elapsed().as_secs_f64());
+                for file in files.iter().take(50) {
+                    println!("  {file}");
+                }
+                if files.len() > 50 {
+                    println!("  … +{} more", files.len() - 50);
+                }
+            }
+        }
+        Ok(match impact {
+            Impact::Full(_) => None,
+            Impact::Files { files, .. } => Some(files),
+        })
+    }
+
     fn asset(&self, name: &str) -> PathBuf {
         self.assets.path().join(name)
     }
@@ -336,6 +377,35 @@ impl Suite {
     fn resolve(&self, path: &Path) -> PathBuf {
         self.base.join(path)
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Impact {
+    Full(String),
+    /// `of`: the test files the selection chose from.
+    Files { files: Vec<String>, of: usize, why: String },
+}
+
+// What runner/tia.php answered, applied to the suite's test files (`all`) and the paths given (`only`).
+// Anything but a clear selection runs everything.
+fn impact(answer: Option<&Value>, all: &[String], only: &[String]) -> Impact {
+    let Some(answer) = answer else { return Impact::Full("Pest's analysis did not answer".into()) };
+    if answer["full"].as_bool() != Some(false) {
+        return Impact::Full(answer["reason"].as_str().unwrap_or("Pest runs every test").to_string());
+    }
+    let list = |key: &str| -> Option<Vec<&str>> { answer[key].as_array()?.iter().map(Value::as_str).collect() };
+    let Some(chosen) = list("files") else { return Impact::Full("Pest's analysis answered no files".into()) };
+    let candidates: Vec<&String> = all.iter().filter(|file| source::selected(only, file)).collect();
+    let files: Vec<String> = candidates.iter().filter(|file| chosen.contains(&file.as_str())).map(|file| file.to_string()).collect();
+    let count = |key: &str| list(key).map_or(0, |items| items.iter().filter(|item| files.iter().any(|file| file == *item)).count());
+    let mut why = vec![format!("{} affected by the change", count("affected"))];
+    for (key, what) in [("rerun", "failed in the baseline"), ("unknown", "new to the baseline"), ("unreplayed", "without results in the baseline")] {
+        let n = count(key);
+        if n > 0 {
+            why.push(format!("{n} {what}"));
+        }
+    }
+    Impact::Files { files, of: candidates.len(), why: why.join(", ") }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1186,6 +1256,15 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut o = options(args)?;
     let mut suite = Suite::load(&o.config_path)?;
     o.only = suite.select(&o.only)?;
+    if o.tia && o.phase != "contexts" {
+        if let Some(files) = suite.impact(&o.only)? {
+            if files.is_empty() {
+                println!("TIA: the change affects no test; nothing to run");
+                return Ok(());
+            }
+            o.only = files;
+        }
+    }
     match o.phase.as_str() {
         "contexts" => return contexts(&suite),
         "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
@@ -1232,7 +1311,48 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::excludes_groups;
+    use super::{Impact, excludes_groups, impact, options};
+    use serde_json::json;
+
+    #[test]
+    fn tia_is_a_flag_among_the_paths() {
+        let args: Vec<String> = ["test", "--tia", "tests/Unit", "--workers", "4"].map(String::from).to_vec();
+        let o = options(&args).unwrap();
+        assert!(o.tia);
+        assert_eq!((o.only, o.workers), (vec!["tests/Unit".to_string()], Some(4)));
+        assert!(!options(&["run".to_string()]).unwrap().tia);
+    }
+
+    #[test]
+    fn tia_runs_only_what_pest_would_execute_and_everything_when_unsure() {
+        let all: Vec<String> = ["tests/Feature/A/OneTest.php", "tests/Feature/A/TwoTest.php", "tests/Unit/ThreeTest.php"]
+            .map(String::from)
+            .to_vec();
+        let answer = json!({"full": false, "files": ["tests/Browser/LoginTest.php", "tests/Feature/A/TwoTest.php", "tests/Unit/ThreeTest.php"],
+            "affected": ["tests/Feature/A/TwoTest.php"], "rerun": ["tests/Unit/ThreeTest.php"], "unknown": ["tests/Browser/LoginTest.php"], "unreplayed": []});
+        assert_eq!(
+            impact(Some(&answer), &all, &[]),
+            Impact::Files {
+                files: vec!["tests/Feature/A/TwoTest.php".into(), "tests/Unit/ThreeTest.php".into()],
+                of: 3,
+                why: "1 affected by the change, 1 failed in the baseline".into()
+            }
+        );
+        // Paths given on the command line narrow the selection.
+        let Impact::Files { files, of, .. } = impact(Some(&answer), &all, &["tests/Feature".into()]) else { panic!() };
+        assert_eq!((files, of), (vec!["tests/Feature/A/TwoTest.php".to_string()], 2));
+        // Nothing affected: an empty selection, not the whole suite.
+        let none = json!({"full": false, "files": [], "affected": [], "rerun": [], "unknown": [], "unreplayed": []});
+        assert!(matches!(impact(Some(&none), &all, &[]), Impact::Files { files, .. } if files.is_empty()));
+        assert_eq!(
+            impact(Some(&json!({"full": true, "reason": "composer_lock changed since the baseline"})), &all, &[]),
+            Impact::Full("composer_lock changed since the baseline".into())
+        );
+        assert!(matches!(impact(None, &all, &[]), Impact::Full(_)));
+        assert!(matches!(impact(Some(&json!({"full": false})), &all, &[]), Impact::Full(_)));
+        assert!(matches!(impact(Some(&json!({"full": false, "files": [1]})), &all, &[]), Impact::Full(_)));
+        assert!(matches!(impact(Some(&json!({})), &all, &[]), Impact::Full(_)));
+    }
 
     fn with(xml: &str) -> bool {
         let dir = tempfile::tempdir().unwrap();

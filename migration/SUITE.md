@@ -35,6 +35,29 @@ and takes the same files and folders.
 | `run` | Runs the compiled tests. |
 | `pipeline` | Compiles and runs at the same time. |
 
+## Only the tests a change affects
+
+`--tia`, with any phase, keeps the test files that `vendor/bin/pest --tia` would execute and
+drops the rest before anything is translated, compiled or run. Pest's own Test Impact Analysis
+decides, as `tests/Pest.php` configures it (`pest()->tia()`), from its recorded graph: the
+directory in `PEST_TIA_DIRECTORY` or the one `Pest.php` sets. It boots Pest as `pest --tia`
+does, reads what changed since the baseline commit and asks the graph, without running a test
+and without writing to the graph. The selection keeps the affected files, the files of tests
+that failed in the baseline, and the test files the baseline does not know. Paths given as well
+narrow it.
+
+```text
+TIA: 7 of 650 test files to run (5 affected by the change, 2 new to the baseline; 0.6 s)
+TIA: full suite — composer.lock changed since the baseline (0.4 s)
+TIA: the change affects no test; nothing to run
+```
+
+The whole suite runs whenever Pest would run it: no baseline graph, a baseline commit outside
+the history, a fingerprint drift (composer.lock, phpunit.xml, the JavaScript lockfiles), a watch
+pattern hit (config, routes, …), PHP changes outside the project, or PHP changes without a
+coverage driver (pcov, or Xdebug: the analysis runs with `XDEBUG_MODE=coverage`). Pest's own
+message says why, before the `TIA:` line. Any failure of the analysis runs everything too.
+
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run.
 
