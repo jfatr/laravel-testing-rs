@@ -598,7 +598,7 @@ fn top_level(text: &str, keyword: &str) -> Vec<String> {
 /// A closure called in place whose result the code inspects (a PHP try, an exception
 /// expectation) runs in `catching`, which turns the unwind back into that result.
 /// Lines keep their numbers, which errors cite.
-fn raising(code: &str) -> Result<String> {
+pub fn raising(code: &str) -> Result<String> {
     let bytes = code.as_bytes();
     // Where each parenthesis that opens a closure called in place closes.
     let mut closes = BTreeMap::new();

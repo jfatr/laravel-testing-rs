@@ -34,6 +34,7 @@ and takes the same files and folders.
 | `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. |
 | `run` | Runs the compiled tests. |
 | `pipeline` | Compiles and runs at the same time. |
+| `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |
 
 ## Only the tests a change affects
 
@@ -170,3 +171,65 @@ pools' own boot.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
+
+## Against the application in Rust
+
+When part of the application moves to Rust (laravel-rust),
+the same translated files run against it:
+
+```bash
+cargo laravel-test suite rust
+```
+
+Nothing in a translated file says which backend it runs on. The suite build compiles it against
+PHP; `rust` compiles it again, with `cfg(rust_backend)`, into a cargo crate in
+`.laravel-test/rust/` that depends on the application's crate. Each case runs inside the Rust
+test application (`laravel::Application::scope`): a request step goes through
+`MakesHttpRequests`, and the steps that PHP answered are answered in Rust:
+
+- **Factories.** `runner/factories.php` reads the application's factories with PHP-Parser and its
+  models with Eloquent (table, key, UUID or ULID keys, timestamps, `$attributes`, `belongsToMany`
+  and `hasMany` relations, Sanctum's token model) and writes `factories.rs`. Each column keeps its
+  PHP above it. Faker calls, constants, enums, `X::factory()` parents, `Str::`, `Hash::make` and
+  `state()` translate; a column that needs PHP (a closure that reads `$attributes`, for example)
+  fails the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
+  database's types without a Rust model.
+- **Steps.** `create!`, `models!`, `assert_database_*`, `actingAs` (a Sanctum token row) and the
+  short PHP snippets of a step (`$this->x = …`, model attributes, `update`, `refresh`,
+  `->relation()->attach()`, `->relation()->create()`, `Model::create`, dates, `json()`/`collect()`
+  of a response, collection methods, arrow functions, casts) are evaluated in Rust.
+- **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
+  `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
+  A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
+  method of the test case (`TestCase::signIn`), as a model method (`Invoice->number`), or as
+  `config` for `config([...])`. `rust_backend` exports `create`, `update`, `refresh`, `attribute`,
+  `pivot`, `query_json` and `php` (to evaluate PHP) for them.
+
+A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
+the Rust application does not serve answers 404, as it would in production. Use `cases` to run
+the cases that pass.
+
+```toml
+[rust]
+crate = "../api-rust"
+helpers = "rust/helpers.rs"
+tests = ["tests/Feature/Invoices"]
+cases = ["InvoiceSearchTest__it_finds_"]
+
+[rust.env]
+APP_KEY = "base64:..."
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `crate` | required | The application's crate, relative to the configuration. Its library is `app`. |
+| `application` | `app::testing::configure` | The function that returns its test `ApplicationBuilder`. |
+| `helpers` | none | The Rust helpers file. |
+| `tests` | required | The test files and folders that run against it. |
+| `cases` | all | Only the cases whose Rust test name contains one of these. |
+| `schema` | `pg_dump --schema-only` of `database` | SQL that creates the tables of its test database. |
+
+`[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
+of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
+`Cargo.lock` and target folder. Only PostgreSQL is supported, and `config([...])` needs a `config`
+helper, since the Rust application reads its configuration once.

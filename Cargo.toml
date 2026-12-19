@@ -82,7 +82,7 @@ octane-lab = []
 
 # The suite build compiles migration/unit as its own crate, which exports the macros.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)"] }
 
 [[test]]
 name = "contract"

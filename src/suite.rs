@@ -2,6 +2,8 @@
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
+
+mod rust;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -83,6 +85,8 @@ struct Config {
     /// changed functions; "file", the tests that ran any code of the file, as Pest does.
     #[serde(default = "function")]
     tia_granularity: String,
+    /// The application in Rust that the tests of `tests` also run against (`suite rust`).
+    rust: Option<rust::Backend>,
 }
 
 /// What the translator reads besides the test files, relative to the application.
@@ -181,7 +185,7 @@ struct Options {
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
-    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact"].contains(&phase.as_str()), USAGE);
+    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact", "rust"].contains(&phase.as_str()), USAGE);
     let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false, tia_granularity: None };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -1433,6 +1437,16 @@ pub fn main(args: &[String]) -> Result<()> {
     match o.phase.as_str() {
         "contexts" => return contexts(&suite),
         "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
+        "rust" => {
+            // The tests of [rust] tests that changed are translated again, as `test` does.
+            let targets = suite.select(&suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?.tests)?;
+            let stale: Vec<String> = suite.stale(&o.only)?.into_iter().filter(|path| source::selected(&targets, path)).collect();
+            if !stale.is_empty() {
+                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
+            }
+            ensure!(rust::run(&suite, &o.only, &[])?, "Tests failed against the application in Rust");
+            return Ok(());
+        }
         "test" => {
             // Translate what changed, and keep binaries and durations beside the configuration.
             let stale = suite.stale(&o.only)?;

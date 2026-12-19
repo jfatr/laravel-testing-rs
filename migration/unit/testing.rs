@@ -28,6 +28,9 @@ pub const STEP: usize = 1 << 62;
 
 impl Application {
     pub fn step(&mut self, step: usize, name: &'static str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_backend)]
+        return rust_backend::step(step, args);
+        #[cfg(not(rust_backend))]
         self.php(STEP + step, name, args)
     }
 }
@@ -366,6 +369,10 @@ impl Application {
 
     /// Run the PHP of one step. The suite build wrote it to a file under this id.
     pub fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_backend)]
+        return rust_backend::php(code, args);
+        // The step's code, without the names of its Rust arguments after a NUL.
+        let code = code.split('\0').next().unwrap_or(code);
         if code == "$this" {
             // The test's own object, the same one for the whole case.
             if let test @ Object(_) = self.test_object()? {
