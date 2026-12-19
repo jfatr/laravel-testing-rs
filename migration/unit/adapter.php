@@ -2328,6 +2328,8 @@ function runSession(array $streams, mixed $context, bool $octane): void
     [Registry::$input, Registry::$output] = $streams;
     Registry::$context = $context;
     try {
+        // Rust reads the handle of the context before the first answer, so $this costs it no call.
+        reply('@ '.(is_object($context) ? encode($context) : 'n '));
         while (($line = fgets(Registry::$input)) !== false) {
             if ($octane && $line === "finish\n") break;
             if ($line === "teardown\n") {

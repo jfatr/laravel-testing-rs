@@ -2369,6 +2369,9 @@ final class PestCompiler
                     (called($callback,self::ARRAY_CALLBACKS) && $callback->isFirstClassCallable()),$x,'unsupported array callback');
                 return $this->call('\\'.$x->name,$x);
             }
+            // A body that calls PHP would cross the bridge for each item. Map in PHP when it can.
+            if ($this->callsPhp([$callback->expr]) && ($native=$this->nativeClosure($callback))!==null)
+                return $this->invoke('\\array_map($args[0], $args[1])',[$native,$this->value($args[1])]);
             $array = $args[1];
             must(!$callback->attrGroups && !$callback->byRef,$x,'unsupported array_map callback');
             $param = $callback->params[0];

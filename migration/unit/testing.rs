@@ -368,12 +368,39 @@ impl Application {
     pub fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         if code == "$this" {
             // The test's own object, the same one for the whole case.
-            if let Some(test) = self.shared.borrow().tokens.get(&usize::MAX) {
-                return Ok(test.clone());
+            if let test @ Object(_) = self.test_object()? {
+                return Ok(test);
             }
             let test = self.call(id, args).map_err(|error| located(error, id, code))?;
             self.shared.borrow_mut().tokens.insert(usize::MAX, test.clone());
             return Ok(test);
+        }
+        if let Some((ty, argument)) = typed_parameter(code) {
+            // A literal null or one local: Rust knows its type.
+            let value = match (argument, args.as_slice()) {
+                ("null", []) => Some(&Null),
+                (name, [value]) if name.starts_with('$') && !name[1..].contains(|c: char| c != '_' && !c.is_ascii_alphanumeric()) => Some(value),
+                _ => None,
+            };
+            if let Some(value) = value.and_then(|value| typed_value(ty, value)) {
+                return Ok(value);
+            }
+        }
+        if args.is_empty() && class_constant(code) {
+            if let Some(value) = CONSTANTS.lock().ok().and_then(|all| all.get(&id).cloned()) {
+                return Ok(value);
+            }
+            if let Some(value) = self.shared.borrow().tokens.get(&id) {
+                return Ok(value.clone());
+            }
+            let value = self.call(id, args).map_err(|error| located(error, id, code))?;
+            if value.has_handles() {
+                // An enum case: its handle holds for this case only.
+                self.shared.borrow_mut().tokens.insert(id, value.clone());
+            } else if let Ok(mut all) = CONSTANTS.lock() {
+                all.insert(id, value.clone());
+            }
+            return Ok(value);
         }
         if let [Object(object)] = args.as_slice() {
             if let Some(value) = RESPONSES.with_borrow(|all| all.get(object)?.answer(code)) {

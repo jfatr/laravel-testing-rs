@@ -235,11 +235,12 @@ trait UnitNative
         $finder=new PhpParser\NodeFinder;
         [$loop,$checked]=$this->nativeChecks($loop);
         if ($checked && $finder->findFirst([$loop],static fn($n)=>$n instanceof T\TryCatch)) return false;
-        // A loop with one or two calls already has its own single-call forms.
-        // One that returns cannot leave a closure.
+        // A loop whose calls Rust answers by itself stays in Rust. One that calls PHP crosses the
+        // bridge on each step, so it runs whole in PHP. One that returns cannot leave a closure,
+        // and a reference that foreach leaves behind cannot leave it either.
         if ((!$loop instanceof T\Block && count($finder->find([$loop],static fn($n)=>$n instanceof E\FuncCall || $n instanceof E\MethodCall ||
-                $n instanceof E\StaticCall || $n instanceof E\New_))<3) ||
-            $finder->findFirst([$loop],static fn($n)=>$n instanceof T\Return_ || $n instanceof T\Static_ ||
+                $n instanceof E\StaticCall || $n instanceof E\New_))<3 && !$this->callsPhp([$loop])) ||
+            $finder->findFirst([$loop],static fn($n)=>$n instanceof T\Return_ || $n instanceof T\Static_ || ($n instanceof T\Foreach_ && $n->byRef) ||
                 ($n instanceof E\Closure && array_filter($n->uses,static fn($use)=>$use->byRef)))) return false;
         $inner=[];
         foreach ($finder->find([$loop],static fn($n)=>$n instanceof E\Closure || $n instanceof E\ArrowFunction) as $fn)
@@ -312,6 +313,33 @@ trait UnitNative
             unset($this->callbackOutputs['$'.$name],$this->fixtureReceivers['$'.$name],$this->fixtureReceivers['call:$'.$name]);
         }
         return true;
+    }
+
+    // The functions that Rust answers for plain operands (see invoke()), and expect() with its matchers.
+    private const RUST_FUNCTIONS = ['strrchr','is_array','in_array','ltrim','rtrim','trim','implode','str_replace',
+        'array_key_exists','array_unique','array_pop','array_shift','array_push','strlen','str_starts_with',
+        'str_ends_with','is_string','strpos','substr','explode','array_values','count','expect'];
+
+    // Whether these nodes call PHP: a function that Rust does not answer, a method or property
+    // other than an expectation's, a static method or property, or a new object.
+    private function callsPhp(array $nodes): bool
+    {
+        return (new PhpParser\NodeFinder)->findFirst($nodes,static function ($n): bool {
+            if ($n instanceof E\FuncCall) {
+                // An expectation that nativeChecks() rewrote is still a check that Rust makes.
+                return !$n->getAttribute('nativeCheck') &&
+                    (!$n->name instanceof Name || !in_array(strtolower($n->name->toString()),self::RUST_FUNCTIONS,true));
+            }
+            if ($n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall || $n instanceof E\PropertyFetch || $n instanceof E\NullsafePropertyFetch) {
+                $root=$n;
+                while ($root instanceof E\MethodCall || $root instanceof E\NullsafeMethodCall || $root instanceof E\PropertyFetch ||
+                    $root instanceof E\NullsafePropertyFetch) $root=$root->var;
+                // $this->value of an expectation extension is Rust's own. Methods of $this never run natively.
+                if ($root instanceof E\Variable && $root->name==='this') return $n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall;
+                return !($root instanceof E\FuncCall && $root->name instanceof Name && strtolower($root->name->toString())==='expect');
+            }
+            return $n instanceof E\StaticCall || $n instanceof E\StaticPropertyFetch || $n instanceof E\New_;
+        })!==null;
     }
 
     // The name of the PHP copy of a pure helper, or null when Rust has to run it.

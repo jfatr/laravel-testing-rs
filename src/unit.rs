@@ -152,6 +152,43 @@ mod tests {
     }
 
     #[test]
+    fn parameter_types_that_rust_checks_alone() {
+        use super::runtime::{class_constant, typed_parameter, typed_value};
+        assert_eq!(typed_parameter("(static fn(?string $v) => $v)(null)"), Some(("?string", "null")));
+        assert_eq!(typed_parameter("(static fn(User $v) => $v)($author)"), Some(("User", "$author")));
+        assert_eq!(typed_parameter("responseOk((static fn(TestResponse $v) => $v)($r))"), None);
+        assert_eq!(typed_value("?array", &Null), Some(Null));
+        assert_eq!(typed_value("string|null", &Null), Some(Null));
+        assert_eq!(typed_value("mixed", &Null), Some(Null));
+        assert_eq!(typed_value("string", &Null), None);
+        assert_eq!(typed_value("?string", &text("a")), Some(text("a")));
+        assert_eq!(typed_value("int|string", &text("5")), Some(text("5")));
+        assert_eq!(typed_value("float", &Int(2)), Some(Float(2.0)));
+        assert_eq!(typed_value("float", &Int(1 << 60)), None);
+        assert_eq!(typed_value("int|float", &Int(2)), Some(Int(2)));
+        // Coercions and class checks stay with PHP.
+        assert_eq!(typed_value("string", &Int(2)), None);
+        assert_eq!(typed_value("int", &text("2")), None);
+        assert_eq!(typed_value("bool", &Int(1)), None);
+        assert_eq!(typed_value("false", &Bool(false)), Some(Bool(false)));
+        assert_eq!(typed_value("false", &Bool(true)), None);
+        assert_eq!(typed_value("iterable", &list(vec![])), Some(list(vec![])));
+        assert_eq!(typed_value("object", &Object(3)), Some(Object(3)));
+        assert_eq!(typed_value("User", &Object(3)), None);
+        assert_eq!(typed_value("Folder&MockInterface", &Object(3)), None);
+        assert_eq!(typed_value("mixed", &Callback(0)), None);
+        assert!(class_constant("ReceiptStatusEnum::COLLECTED"));
+        assert!(class_constant("\\App\\Enums\\Role::Admin"));
+        assert!(!class_constant("Role::class"));
+        assert!(!class_constant("static::NAME"));
+        assert!(!class_constant("Role::$name"));
+        assert!(!class_constant("Role::from('a')"));
+        assert!(!class_constant("Role::A->value"));
+        assert!(Array(vec![(Int(0), Object(1))]).has_handles());
+        assert!(!list(vec![text("a")]).has_handles());
+    }
+
+    #[test]
     fn array_functions_match_php() {
         let keyed = Array(vec![(text("a"), Int(1)), (Int(5), Int(2))]);
         assert_eq!(native("key_exists", vec![Int(5), keyed.clone()]), Some(Bool(true)));

@@ -28,6 +28,62 @@ pub fn class_name(name: &str) -> Value {
     text(name)
 }
 
+/// `(static fn(TYPE $v) => $v)(ARGUMENT)`: how a translation checks a parameter's type.
+/// The type and the code of the argument.
+pub fn typed_parameter(code: &str) -> Option<(&str, &str)> {
+    let (ty, rest) = code.strip_prefix("(static fn(")?.split_once(" $v) => $v)(")?;
+    Some((ty, rest.strip_suffix(')')?))
+}
+
+/// What a parameter of this type receives for a value whose own type the declaration names,
+/// with no class to check and nothing to coerce: the same value. An integer for a float
+/// widens, as in strict mode. None leaves the check to PHP.
+pub fn typed_value(ty: &str, value: &Value) -> Option<Value> {
+    let (nullable, ty) = match ty.strip_prefix('?') {
+        Some(rest) => (true, rest),
+        None => (false, ty),
+    };
+    if ty.is_empty() || !ty.bytes().all(|b| b == b'|' || b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let has = |name: &str| ty.split('|').any(|part| part.eq_ignore_ascii_case(name));
+    let fits = match value {
+        Null => nullable || has("null") || has("mixed"),
+        Bool(b) => has("bool") || has("mixed") || has(if *b { "true" } else { "false" }),
+        Int(_) => has("int") || has("mixed"),
+        Float(_) => has("float") || has("mixed"),
+        Text(_) => has("string") || has("mixed"),
+        Array(_) => has("array") || has("iterable") || has("mixed"),
+        Object(_) => has("object") || has("mixed"),
+        Callback(_) | Stream(_) => false,
+    };
+    if fits {
+        return Some(value.clone());
+    }
+    match value {
+        // Exact up to 2^53, where PHP and Rust round alike anyway.
+        Int(i) if has("float") && i.unsigned_abs() <= 1 << 53 => Some(Float(*i as f64)),
+        _ => None,
+    }
+}
+
+/// `Name::CONSTANT` or an enum case: the same value for the whole process.
+pub fn class_constant(code: &str) -> bool {
+    let identifier = |s: &str| {
+        let mut bytes = s.bytes();
+        bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic() || b >= 0x80)
+            && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80)
+    };
+    let Some((class, name)) = code.split_once("::") else {
+        return false;
+    };
+    let class = class.strip_prefix('\\').unwrap_or(class);
+    class.split('\\').all(identifier)
+        && identifier(name)
+        && !name.eq_ignore_ascii_case("class")
+        && !["self", "static", "parent"].iter().any(|special| class.eq_ignore_ascii_case(special))
+}
+
 // Large fixtures often consist of repeated HTML or a short binary header
 // followed by padding. A candidate is only valid if every byte matches.
 pub fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -120,6 +176,16 @@ impl Value {
                     .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'))
                     && s.parse::<f64>().is_ok()
             }
+            _ => false,
+        }
+    }
+
+    /// Whether a PHP object, stream or Rust callback is part of the value. Their handles
+    /// only hold for one case.
+    pub fn has_handles(&self) -> bool {
+        match self {
+            Callback(_) | Object(_) | Stream(_) => true,
+            Array(entries) => entries.iter().any(|(key, value)| key.has_handles() || value.has_handles()),
             _ => false,
         }
     }
@@ -1042,6 +1108,8 @@ pub struct IdleChannel {
 // Storage::fake clears a disk shared by all PHP workers of this test binary.
 pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
+// Class constants without handles, by step: the same in every PHP process of the suite.
+pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // Application-created exports use PHP's own sys_get_temp_dir(). Only a
 // fresh CLI process can give it a case-local root before PHP starts.
@@ -1763,6 +1831,27 @@ impl Application {
         Ok(())
     }
 
+    // PHP starts a case with the handle of its test object, which a step reads as $this.
+    fn remember_test(&mut self, line: &str) -> Result<()> {
+        let mut tokens = line.trim_end().split(' ');
+        let test = Value::decode(&mut tokens, 0)?;
+        self.shared.borrow_mut().tokens.insert(usize::MAX, test);
+        Ok(())
+    }
+
+    /// The test object of the case, without a call: the first frame of PHP carries it.
+    /// Null when the bootstrap returned none.
+    pub fn test_object(&mut self) -> Result<Value> {
+        if !self.shared.borrow().tokens.contains_key(&usize::MAX) {
+            let mut line = String::new();
+            if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
+                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+            }
+            self.remember_test(line.strip_prefix("@ ").ok_or("expected the test object of the case")?)?;
+        }
+        Ok(self.shared.borrow().tokens.get(&usize::MAX).cloned().unwrap_or(Null))
+    }
+
     // Serve callbacks until PHP answers the request.
     pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
         self.write(input)?;
@@ -1772,6 +1861,10 @@ impl Application {
             if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
                 // PHP wrote why to its error output, just before this case's result.
                 return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+            }
+            if let Some(test) = line.strip_prefix("@ ") {
+                self.remember_test(test)?;
+                continue;
             }
             let Some(request) = line.strip_prefix("? ") else {
                 break;
