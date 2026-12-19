@@ -10,25 +10,27 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitNative
 {
     private const NATIVE_FUNCTIONS = '/^(?:array_\w+|str_\w+|mb_(?:str\w*|substr\w*|convert_case|chr|ord)|is_\w+|ctype_\w+|json_(?:encode|decode|last_error|last_error_msg|validate)|preg_\w+|'.
-        'str(?:len|pos|rpos|ipos|str|rev|tolower|toupper|tr|cmp|casecmp|natcmp|ncmp|rchr|totime|val)|substr\w*|[a-z]?sort|u[ak]?sort|[ak]r?sort|rsort|natsort|natcasesort|[lr]?trim|chop|'.
+        'str(?:len|tok|pos|rpos|ipos|str|rev|tolower|toupper|tr|cmp|casecmp|natcmp|ncmp|rchr|totime|val)|substr\w*|[a-z]?sort|u[ak]?sort|[ak]r?sort|rsort|natsort|natcasesort|[lr]?trim|chop|'.
         'implode|explode|join|sprintf|vsprintf|number_format|ucfirst|lcfirst|ucwords|nl2br|wordwrap|chunk_split|chr|ord|addslashes|htmlspecialchars|html_entity_decode|htmlentities|strip_tags|'.
         'count|sizeof|in_array|range|compact|current|key|next|prev|reset|end|iterator_\w+|shuffle|min|max|abs|round|floor|ceil|intdiv|fmod|pow|sqrt|log|exp|pi|'.
         'mt_srand|mt_rand|mt_getrandmax|srand|rand|random_int|random_bytes|uniqid|intval|floatval|boolval|settype|gettype|get_debug_type|get_class|get_parent_class|'.
-        'method_exists|property_exists|class_exists|interface_exists|enum_exists|is_a|is_subclass_of|spl_object_id|spl_object_hash|call_user_func|call_user_func_array|'.
+        'method_exists|property_exists|class_exists|interface_exists|enum_exists|trait_exists|get_declared_classes|scandir|is_a|is_subclass_of|spl_object_id|spl_object_hash|call_user_func|call_user_func_array|'.
         'base64_encode|base64_decode|bin2hex|hex2bin|md5|sha1|hash|hash_hmac|crc32|serialize|unserialize|http_build_query|parse_str|parse_url|rawurlencode|rawurldecode|urlencode|urldecode|'.
         'pack|unpack|gz(?:compress|uncompress|encode|decode|deflate|inflate)|date|mktime|gmdate|checkdate|basename|dirname|pathinfo|version_compare|similar_text|levenshtein|'.
         'app|resolve|config|route|url|request|tenancy|collect|now|today|data_get|data_set|data_fill|data_forget|head|last|tenant|fake|optional|value|tap|with|transform|blank|filled|e|__|trans|trans_choice|'.
         'class_basename|class_uses_recursive|image\w+|getimagesize\w*|mime_content_type|simplexml_load_string|libxml_\w+|iconv|utf8_\w+|filesize|filemtime|file|file_exists|file_get_contents|glob|realpath|'.
-        'hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
+        'token_get_all|token_name|hash_file|md5_file|sha1_file|fclose|fread|fgets|fgetcsv|fputcsv|feof|rewind|ftell|fseek|stream_get_contents|microtime|hrtime|time|usleep|memory_get_usage|'.
         'base_path|app_path|database_path|resource_path|lang_path|config_path|throw_if|throw_unless|once|literal|fluent|logger|str)$/D';
     private const NATIVE_CLASSES = '/^\\\\(?:App\\\\|Database\\\\|Carbon\\\\|Ramsey\\\\Uuid\\\\|PhpOffice\\\\|Spatie\\\\Permission\\\\|Laravel\\\\Pennant\\\\Feature$|Symfony\\\\Component\\\\ExpressionLanguage\\\\|LaravelJsonApi\\\\|GuzzleHttp\\\\|Psr\\\\|Symfony\\\\Component\\\\HttpFoundation\\\\|'.
-        'Faker\\\\|Tests\\\\RequestFactories\\\\|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
-        'Illuminate\\\\Support\\\\(?:Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
-        'Illuminate\\\\Support\\\\Facades\\\\(?:DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema)$|'.
-        '(?:DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
+        'Faker\\\\|Tests\\\\(?!(?:\\w+\\\\)*\\w*TestCase$)|Laravel\\\\Sanctum\\\\Sanctum$|Illuminate\\\\Testing\\\\TestResponse$|Worksome\\\\RequestFactories\\\\|Illuminate\\\\(?:Database|Contracts|Validation)\\\\|Illuminate\\\\Http\\\\(?:UploadedFile|Request|Client\\\\(?:Request|Response|\\w+Exception))$|'.
+        'Illuminate\\\\Support\\\\(?:Once|Str|Arr|Collection|LazyCollection|Carbon|Number|Fluent|Stringable|HtmlString|MessageBag)$|'.
+        'Illuminate\\\\Support\\\\Facades\\\\(?:Http|Config|URL|DB|Storage|Validator|Hash|Crypt|Lang|Date|Schema|Route)$|'.
+        '(?:PhpToken|Symfony\\\\Component\\\\Finder\\\\(?:Finder|SplFileInfo)|SplFileInfo|FilesystemIterator|Recursive\w+|DateTime\w*|DateInterval|DatePeriod|Array(?:Object|Iterator)|stdClass|Closure|Generator|WeakMap|SplObjectStorage|Stringable|JsonSerializable|Traversable|Iterator\w*|Countable|'.
         'Reflection\w+|\w*Exception|\w*Error|Throwable|UnitEnum|BackedEnum|DOM\w+|SimpleXMLElement|Imagick\w*|ZipArchive|finfo|NumberFormatter|IntlDateFormatter|Normalizer)$)/D';
     // Writers only run through a guard that keeps them in the temporary or storage roots.
     private const NATIVE_WRITERS = ['file_put_contents','unlink','mkdir','rmdir','touch','rename','copy','fopen'];
+    private const FILE_READERS = ['allFiles','files','directories','get','exists','missing','isFile','isDirectory','isReadable',
+        'glob','lines','json','hash','size','lastModified','extension','name','basename','dirname','mimeType','type'];
 
     private int $fuseFloor = 0;
     private array $issued = [];
@@ -45,7 +47,7 @@ trait UnitNative
                 (preg_match('/\bfn\s*\(|\bfunction\s*\(/',$symbol) && !preg_match('/^\(static fn\([^()$]+\$v\) => \$v\)\(\$args\[0\]\)$/D',$symbol)) ||
                 preg_match('/^\\\\?(?:array_(?:push|pop|shift|unshift|splice|multisort|walk\w*)|[a-z]*sort|shuffle|end|reset|next|prev|current|key|each|data_(?:set|fill|forget)|settype|preg_match\w*|str_i?replace|similar_text|compact|extract|unset|new class|\(\$args\[0\] )/i',$symbol))
                 return [$symbol,$args];
-            for ($at=count($this->lines)-1;$at>=0 && $this->lines[$at]==='';--$at);
+            for ($at=count($this->lines)-1;$at>=0 && ($this->lines[$at]==='' || self::isSourceMarker($this->lines[$at]));--$at);
             if ($at<$this->fuseFloor) return [$symbol,$args];
             $position=null;
             foreach ($args as $i=>$arg) if (isset($this->issued[$arg]) && $this->issued[$arg][2]===$this->lines[$at]) {
@@ -233,11 +235,12 @@ trait UnitNative
         $finder=new PhpParser\NodeFinder;
         [$loop,$checked]=$this->nativeChecks($loop);
         if ($checked && $finder->findFirst([$loop],static fn($n)=>$n instanceof T\TryCatch)) return false;
-        // A loop with one or two calls already has its own single-call forms.
-        // One that returns cannot leave a closure.
+        // A loop whose calls Rust answers by itself stays in Rust. One that calls PHP crosses the
+        // bridge on each step, so it runs whole in PHP. One that returns cannot leave a closure,
+        // and a reference that foreach leaves behind cannot leave it either.
         if ((!$loop instanceof T\Block && count($finder->find([$loop],static fn($n)=>$n instanceof E\FuncCall || $n instanceof E\MethodCall ||
-                $n instanceof E\StaticCall || $n instanceof E\New_))<3) ||
-            $finder->findFirst([$loop],static fn($n)=>$n instanceof T\Return_ || $n instanceof T\Static_ ||
+                $n instanceof E\StaticCall || $n instanceof E\New_))<3 && !$this->callsPhp([$loop])) ||
+            $finder->findFirst([$loop],static fn($n)=>$n instanceof T\Return_ || $n instanceof T\Static_ || ($n instanceof T\Foreach_ && $n->byRef) ||
                 ($n instanceof E\Closure && array_filter($n->uses,static fn($use)=>$use->byRef)))) return false;
         $inner=[];
         foreach ($finder->find([$loop],static fn($n)=>$n instanceof E\Closure || $n instanceof E\ArrowFunction) as $fn)
@@ -312,6 +315,33 @@ trait UnitNative
         return true;
     }
 
+    // The functions that Rust answers for plain operands (see invoke()), and expect() with its matchers.
+    private const RUST_FUNCTIONS = ['strrchr','is_array','in_array','ltrim','rtrim','trim','implode','str_replace',
+        'array_key_exists','array_unique','array_pop','array_shift','array_push','strlen','str_starts_with',
+        'str_ends_with','is_string','strpos','substr','explode','array_values','count','expect'];
+
+    // Whether these nodes call PHP: a function that Rust does not answer, a method or property
+    // other than an expectation's, a static method or property, or a new object.
+    private function callsPhp(array $nodes): bool
+    {
+        return (new PhpParser\NodeFinder)->findFirst($nodes,static function ($n): bool {
+            if ($n instanceof E\FuncCall) {
+                // An expectation that nativeChecks() rewrote is still a check that Rust makes.
+                return !$n->getAttribute('nativeCheck') &&
+                    (!$n->name instanceof Name || !in_array(strtolower($n->name->toString()),self::RUST_FUNCTIONS,true));
+            }
+            if ($n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall || $n instanceof E\PropertyFetch || $n instanceof E\NullsafePropertyFetch) {
+                $root=$n;
+                while ($root instanceof E\MethodCall || $root instanceof E\NullsafeMethodCall || $root instanceof E\PropertyFetch ||
+                    $root instanceof E\NullsafePropertyFetch) $root=$root->var;
+                // $this->value of an expectation extension is Rust's own. Methods of $this never run natively.
+                if ($root instanceof E\Variable && $root->name==='this') return $n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall;
+                return !($root instanceof E\FuncCall && $root->name instanceof Name && strtolower($root->name->toString())==='expect');
+            }
+            return $n instanceof E\StaticCall || $n instanceof E\StaticPropertyFetch || $n instanceof E\New_;
+        })!==null;
+    }
+
     // The name of the PHP copy of a pure helper, or null when Rust has to run it.
     private function nativeHelper(string $name): ?string
     {
@@ -368,6 +398,27 @@ trait UnitNative
         return $target;
     }
 
+    // A constant that PHP computes the same way wherever it is written: literals, class names and their joins.
+    private function constantValue($x): bool
+    {
+        if ($x instanceof E\BinaryOp\Concat) return $this->constantValue($x->left) && $this->constantValue($x->right);
+        if (!$x instanceof E\Array_) return $this->literalValue($x,true);
+        foreach ($x->items as $item) {
+            if (!$item || $item->byRef || $item->unpack || ($item->key && !$this->constantValue($item->key)) ||
+                !$this->constantValue($item->value)) return false;
+        }
+        return true;
+    }
+
+    // $case->$method() and $enum::$method() without arguments: the translation calls them through
+    // enumCaseMethod() and invokeEnumMethod(), which check that they are methods of an enum.
+    private static function enumMethod(PhpParser\Node $n): bool
+    {
+        if ($n instanceof E\MethodCall) return $n->var instanceof E\Variable && $n->var->name!=='this' &&
+            $n->name instanceof E\Variable && !$n->args;
+        return $n instanceof E\StaticCall && $n->class instanceof E\Variable && $n->name instanceof E\Variable && !$n->args;
+    }
+
     private function nativeCode(E\Closure|E\ArrowFunction|T\Function_ $fn, ?bool &$self): ?string
     {
         $self=false;
@@ -399,6 +450,8 @@ trait UnitNative
                     if (!called($n->args[0]->value ?? null,['sys_get_temp_dir'])) return null;
                 } elseif (!preg_match(self::NATIVE_FUNCTIONS,strtolower($called))) return null;
             } elseif ($n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall) {
+                // $case->$method() runs through the guard of the regular translation.
+                if (self::enumMethod($n)) continue;
                 if (!$n->name instanceof Identifier) return null;
                 if ($n->var instanceof E\Variable && $n->var->name==='this') return null;
                 if (preg_match('/^(?:assert|expect|should|mock|spy|partialMock|artisan|fake$|persistentFake|dispatch|call$|bindTo|newInstanceWithoutConstructor)/i',(string)$n->name)) return null;
@@ -408,30 +461,41 @@ trait UnitNative
                     if ($n instanceof E\ClassConstFetch || $n instanceof E\Instanceof_) continue;
                     // $enum::from($value) keeps the guard of the regular translation.
                     if ($n instanceof E\StaticCall && $n->class instanceof E\Variable && $n->name instanceof Identifier &&
-                        in_array((string)$n->name,['from','tryFrom','cases'],true)) continue;
+                        in_array((string)$n->name,['from','tryFrom','cases','values','default'],true)) continue;
+                    if (self::enumMethod($n)) continue;
                     return null;
                 }
                 if ($n->class->isSpecialClassName()) return null;
                 if ($n instanceof E\ClassConstFetch || $n instanceof E\Instanceof_) continue;
                 try { $class=$this->name($n->class); } catch (DomainException) { return null; }
+                // File reads, never its writes, which only the guarded functions may do.
+                if ($class==='\Illuminate\Support\Facades\File' && $n instanceof E\StaticCall && $n->name instanceof Identifier &&
+                    in_array((string)$n->name,self::FILE_READERS,true)) continue;
                 if (!preg_match(self::NATIVE_CLASSES,$class)) return null;
+                // Http::fake() only registers responses. Its recorder answers for PHP and for Rust.
+                if ($class==='\Illuminate\Support\Facades\Http' && $n instanceof E\StaticCall && $n->name instanceof Identifier && (string)$n->name==='fake') continue;
                 if ($n instanceof E\StaticCall && (!$n->name instanceof Identifier ||
                     preg_match('/^(?:assert|expect|should|mock|spy|partialMock|fake$|swap|dispatch|setTestNow|bind$)/i',(string)$n->name))) return null;
             } elseif ($n instanceof E\ConstFetch) {
                 $constant=(string)$n->name;
                 if (isset($this->constants[$constant])) {
-                    if (!$this->literalValue($this->constants[$constant])) return null;
+                    if (!$this->constantValue($this->constants[$constant])) return null;
                 } elseif (!in_array(strtolower($constant),['true','false','null'],true) && !defined($constant)) return null;
-            } elseif ($n instanceof E\Yield_ || $n instanceof E\YieldFrom || $n instanceof E\Exit_ || $n instanceof E\Eval_ ||
+            } elseif (($n instanceof E\Yield_ || $n instanceof E\YieldFrom) && !$fn instanceof T\Function_ || $n instanceof E\Exit_ || $n instanceof E\Eval_ ||
                 $n instanceof E\Include_ || $n instanceof E\ShellExec || $n instanceof E\Print_ || $n instanceof T\Echo_ ||
                 $n instanceof T\Global_ || $n instanceof T\ClassLike || $n instanceof S\MagicConst ||
                 $n instanceof E\AssignRef || $n instanceof T\InlineHTML || $n instanceof T\Function_ && $n!==$fn ||
                 $n instanceof PhpParser\Node\AttributeGroup) return null;
         }
         $resolve=fn(Name $class): string=>$this->name($class,true);
-        $visitor=new class($resolve,$names,$this->constants,$this->applicationRoot) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private Closure $resolve,private array $names,private array $constants,private ?string $root) {}
+        $visitor=new class($resolve,$names,$this->constants,$this->applicationRoot,self::enumMethod(...)) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private Closure $resolve,private array $names,private array $constants,private ?string $root,private Closure $enumMethod) {}
             public function enterNode(PhpParser\Node $node) {
+                if (($this->enumMethod)($node)) {
+                    $guard = $node instanceof E\StaticCall ? [$node->class,'invokeEnumMethod'] : [$node->var,'enumCaseMethod'];
+                    return new E\FuncCall(new Name\FullyQualified('PestRustUnit\\'.$guard[1]),
+                        [new PhpParser\Node\Arg($guard[0]),new PhpParser\Node\Arg($node->name)]);
+                }
                 // __DIR__ was resolved when the source was read. Keep the output portable.
                 if ($node instanceof S\String_ && $this->root!==null && str_starts_with($node->value.'/',$this->root.'/'))
                     return new E\BinaryOp\Concat(new E\FuncCall(new Name\FullyQualified('getcwd')),
@@ -452,7 +516,11 @@ trait UnitNative
                         $node,new E\Throw_(new E\New_(new Name\FullyQualified('Error'),[new PhpParser\Node\Arg(new S\String_('Expected enum class'))])));
                 }
                 if ($node instanceof E\ConstFetch) {
-                    if (isset($this->constants[(string)$node->name])) return $this->constants[(string)$node->name];
+                    if (isset($this->constants[(string)$node->name])) {
+                        // The traversal goes on inside the value. The original one belongs to every reader.
+                        $value=$this->constants[(string)$node->name];
+                        return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$value])[0];
+                    }
                     $node->name=new Name\FullyQualified((string)$node->name);
                     return null;
                 }

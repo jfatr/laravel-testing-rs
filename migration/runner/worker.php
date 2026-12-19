@@ -1,0 +1,102 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Pagination\PaginationState;
+use Laravel\Octane\CurrentApplication;
+use Laravel\Octane\Events\TaskReceived;
+use Laravel\Octane\Octane;
+
+// The bootstrap of each case slot, forked from a pool, or of a case that
+// needs a new PHP process. It returns [worker, context factory, spawn rule].
+require_once __DIR__.'/functions.php';
+require_once __DIR__.'/suite.php';
+require_once __DIR__.'/permits.php';
+$slot = getenv('UNIT_OCTANE_SLOT');
+if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
+Suite::useWorkerDatabases($slot);
+if (Suite::$worker) {
+    $worker = Suite::$worker;
+} else {
+    [$worker] = require dirname(__DIR__).'/unit/octane-bootstrap.php';
+    $worker->application()->make(Kernel::class)->bootstrap();
+    Suite::initialize($worker->application(),[]);
+}
+Suite::pointConnections($worker->application(),$slot);
+Suite::useConnector($worker->application());
+Suite::hook('application')?->__invoke($worker->application());
+// Cases of a shared batch boot from this slot's configuration, with its own databases.
+if (Suite::$sharedBatch && Suite::config()['cached_boot']) {
+    \Illuminate\Foundation\Testing\CachedState::$cachedConfig = $worker->application()['config']->all();
+}
+if (!Suite::$worker && getenv('UNIT_CASE_TEMP')) {
+    $private = getenv('UNIT_CASE_TEMP');
+    if ($private!==sys_get_temp_dir() || realpath($private)!==$private || is_link($private) ||
+        !preg_match('/^unit-[a-f0-9]{24}$/D',basename($private))) {
+        throw new \LogicException('Expected private case directory');
+    }
+    define('UNIT_PRIVATE_TEMP',$private);
+}
+
+$shared = Suite::$sharedBatch;
+// --tia-record: the laravel_tia extension records the PHP functions each case runs, from its context's
+// open to its close. One line per case, in this process's file of the run's directory.
+$tia = getenv('UNIT_TIA_DIR') ?: null;
+if ($tia!==null && !function_exists('laravel_tia_reset')) $tia = null;
+$record = static function (string $path) use ($tia): void {
+    $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
+    file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
+};
+$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
+    if (!$shared) {
+        // A child that owns the slot's booted application prepares it like an Octane request.
+        $app = $worker->application();
+        CurrentApplication::set($app);
+        $event = new TaskReceived($app,$app,static fn()=>null);
+        foreach (Octane::prepareApplicationForNextOperation() as $listener) $app->make($listener)->handle($event);
+        // Octane clones the URL generator and gives it its request again only for a request, not for a
+        // task. Without the request the clone keeps the route generator of the original, which reads
+        // the original's root: route() would not see a root the case forces.
+        $url = $app['url'];
+        if ($url instanceof \Illuminate\Routing\UrlGenerator) $url->setRequest($url->getRequest());
+        PaginationState::resolveUsing($app);
+    }
+    // Collect unreachable applications before the next case builds routes and fixtures.
+    static $cases = 0;
+    if ($shared && ++$cases % (Suite::config()['reuse_postgres'] ? 8 : 4) === 0) {
+        gc_collect_cycles();
+        gc_mem_caches();
+    }
+    $path = Suite::source($case,$directory);
+    if ($tia!==null) laravel_tia_reset();
+    $class = Suite::contextFor($path);
+    if ($class===null) return $tia===null ? new \stdClass : new OctaneCase(new \stdClass,static fn () => $record($path));
+    static $limits = null;
+    $limits ??= json_decode(getenv('UNIT_CASE_LIMITS') ?: '[]',true,flags:JSON_THROW_ON_ERROR);
+    $permit = isset($limits[$case]) ? permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]) : null;
+    $test = new $class('scenario');
+    try {
+        $test->open($path,$shared ? null : $worker->application());
+    } catch (\Throwable $error) {
+        if ($permit) fclose($permit);
+        throw $error;
+    }
+    return new OctaneCase($test,static function () use ($test,$permit,$tia,$record,$path): void {
+        try {
+            $test->close();
+        } finally {
+            if ($permit) fclose($permit);
+            if ($tia!==null) $record($path);
+        }
+    });
+};
+
+// Cases the report marks isolated, and the suite's [[fresh]] files, run in a new PHP process.
+$spawn = static function (string $case, string $directory): bool {
+    $report = json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR);
+    if (in_array($case,$report['isolated'] ?? [],true)) return true;
+    return Suite::fresh($case,$directory);
+};
+return [$worker,$context,$spawn];

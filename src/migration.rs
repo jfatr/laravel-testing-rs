@@ -35,6 +35,10 @@ const FILES: &[(&str, &[u8])] = assets![
     "page-select.php",
     "pages.php",
     "pest.php",
+    "source.php",
+    "tia/Cargo.lock",
+    "tia/Cargo.toml",
+    "tia/src/lib.rs",
     "unit-audit.php",
     "unit-batch.php",
     "unit-bench.php",
@@ -42,6 +46,20 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit-check.php",
     "unit.php",
     "flesip/browser_roles.rs",
+    "runner/connection.php",
+    "runner/contexts.php",
+    "runner/dispatch.php",
+    "runner/functions.php",
+    "runner/lifecycle.php",
+    "runner/permits.php",
+    "runner/pool.php",
+    "runner/ready.php",
+    "runner/run.php",
+    "runner/scanned-commands.php",
+    "runner/scans.php",
+    "runner/suite.php",
+    "runner/temporary.php",
+    "runner/worker.php",
     "unit/adapter.php",
     "unit/architecture-context.php",
     "unit/architecture.php",
@@ -60,11 +78,28 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/page.cjs",
     "unit/native.php",
     "unit/page.php",
+    "unit/readable.php",
     "unit/references.php",
     "unit/runtime.rs",
     "unit/sources.php",
     "unit/test-context.php",
+    "unit/testing-api.php",
+    "unit/tidy.php",
+    "unit/testing.rs",
 ];
+
+/// The translator's own PHP: a test translated by another one is translated again. The runner's
+/// PHP only runs the binaries and never reaches the translation, so a change to it keeps them.
+pub fn translator() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".php") && !name.starts_with("runner/")) {
+        hash.update(name.as_bytes());
+        hash.update((body.len() as u64).to_le_bytes());
+        hash.update(body);
+    }
+    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 pub fn extract(root: &Path) -> Result<()> {
     for (name, body) in FILES {

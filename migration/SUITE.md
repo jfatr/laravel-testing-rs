@@ -1,0 +1,172 @@
+# Run a translated suite
+
+`cargo laravel-test suite` translates a project's Pest tests to Rust, builds them and runs them
+against the Laravel application with Octane. The binary carries the runner. The project keeps
+`laravel-testing.toml`, an optional hook file and the translated tests.
+
+While you work, run one file or folder. Add as many as you need:
+
+```bash
+cargo laravel-test suite test tests/Feature/Invoices
+cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
+```
+
+`test` translates the selected tests that changed, compiles them and runs them. The paths can
+leave out `tests/` and `.php`, or name the Rust file. It keeps binaries and durations in
+`.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+
+For the whole suite:
+
+```bash
+cargo laravel-test suite translate
+cargo laravel-test suite contexts
+cargo laravel-test suite pipeline --output out --timings timings.json
+```
+
+Every command reads `laravel-testing.toml` in the current folder, or the file in `--config`,
+and takes the same files and folders.
+
+| Phase | What it does |
+| --- | --- |
+| `test` | Translates what changed, compiles and runs. |
+| `translate` | Writes one Rust file for each test file, and `enums.rs` with the application's enums that they use. |
+| `contexts` | Writes the PHP class that each test file runs in. |
+| `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. |
+| `run` | Runs the compiled tests. |
+| `pipeline` | Compiles and runs at the same time. |
+
+## Only the tests a change affects
+
+`--tia`, with any phase, keeps the test files the change can affect and drops the rest before
+anything is translated, compiled or run. It needs no coverage driver.
+
+### The recorded map
+
+`--tia-record --tia-map FILE` loads the runner's own PHP extension, `laravel_tia`, into the
+processes that run the cases, and writes to `FILE` the application functions each test file ran,
+with their lines. The extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of
+a user function through the Zend Observer API, gives each function an id the first time the
+process runs it, and reports the ids each case ran, with the file, lines and name the first time,
+so a call costs a few nanoseconds. The runner builds it for
+the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
+cache; when it cannot, the run goes on and records nothing. A run with `--tia-record` replaces what
+the map knew of the test files it ran and keeps the others; the map records the commit it ran on.
+The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
+whose tests are the test files.
+
+`--tia --tia-map FILE` selects with the map, by line as `cargo laravel-test tia` does: a changed
+line inside a function selects the test files that ran that function (the innermost one: a closure
+inside a method only selects the tests that ran the closure); a line outside every function (a
+constant, a property, an import) selects the test files that ran any code of the file. The test
+files that name the file's class themselves run as well, since reading a constant runs no code of
+its file. Lines that are blank, comments or namespace imports (`use` at the start of the line; a
+trait's indented `use` counts) change nothing: the code that starts using an import changes too. A
+test file the map does not know runs.
+
+`tia_granularity = "file"` in `laravel-testing.toml`, or `--tia-granularity file`, selects by file
+instead, as Pest does: any change to a file the map knows selects every test file that ran code of
+it (imports and comments still select nothing). The default is `"function"`.
+
+### The source graph
+
+A changed file no case ran (an interface, an enum, a class only its constants are read from, a
+view, a fixture), and any change when there is no map, is placed by a graph of the application's
+source, read in Rust:
+
+- A PHP file points at the files of the classes it names (imports, `new`, `::class`, attributes,
+  type hints, class strings), at the views and translation files its strings name, and at what
+  Laravel resolves by convention: a model's factory, policy and observer, an event's listeners.
+- Providers and configuration link the classes they pair, such as an event and its listeners or an
+  interface and its binding.
+- `php artisan route:list --json` links a test to the controllers, middleware and JSON:API schemas
+  of the URIs and route names its strings name (`"api/v1/policies/{$id}"`, `route('claims.index')`).
+- A test that calls `artisan('records:purge')` reaches that command; a file under `tests/` or
+  `resources/` that is not PHP reaches the files whose strings name it.
+
+The graph never misses a test it should run, but it reaches far more than the map does: use it as
+the fallback, not as the selection.
+
+### What changed
+
+`git diff` from the commit the map was recorded on, when the branch contains it, else from where
+the branch left its base (`TIA_BASE`, else `origin/$GITHUB_BASE_REF`, else the remote's default
+branch), with the uncommitted and untracked files. A changed Rust test stands for its PHP test file.
+Paths given as well narrow the selection. `--changed FILE` gives the changes instead, relative to
+the application: a unified diff (`git diff -U0 --relative`) with its lines, or one path per line,
+each changed on every line.
+
+```text
+TIA: 37 of 4027 test files to run (1.9 s)
+TIA: full suite — the change touches the application's wiring (config/queue.php) (0.1 s)
+TIA: the change affects no test; nothing to run
+```
+
+The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
+routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
+translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
+file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
+prints the selection and stops.
+
+`--timings` keeps each case's duration, so the next run
+starts the longest ones first. Use it: without it, one long case can extend the run.
+
+The run shows each batch's results as it ends. The tests of small folders share a batch when
+they run the same way, so the build compiles and starts fewer of them. Each batch compiles as a
+library, and one binary links about 16 of them: macOS checks every new executable the first time
+it runs, one at a time for the whole machine, which made a binary per batch slow to build. Each
+batch's `run` is a hard link to its binary, which runs the batch named by its folder.
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `root` | required | The Laravel application. |
+| `tests` | `.` | The folder of the Rust tests. |
+| `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
+| `databases` | `[database]` | The databases that each worker gets a copy of. |
+| `workers` | CPU cores | PHP processes that run cases at the same time. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
+| `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
+| `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
+| `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
+| `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing or fails, the batches compile with the `rustc` on PATH, as with `"llvm"`. `LARAVEL_TESTING_CODEGEN` overrides it. |
+| `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
+| `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
+| `unprepared` | `true` | Send queries without server-side prepared statements. |
+| `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
+
+`[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
+The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
+mode, which can hang PHP 8.5 on ARM.
+
+A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
+runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
+`Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
+
+Cases of one file can run at the same time. Limit the ones that share a fixed file or database:
+
+```toml
+[[limits]]
+file = "tests/Feature/ExportTest.php"
+group = "export-file"
+max = 1
+```
+
+Files with the same `group` share the limit. `tests` restricts it to the named tests.
+
+A file that changes constants or other state of the whole process needs a new one:
+
+```toml
+[[fresh]]
+file = "tests/Feature/ConstantsTest.php"
+```
+
+## Slots
+
+The pools boot while the `prepare` hook copies the worker databases, and each slot starts once its
+own database is ready. The environment variables that the hook sets reach the cases, but not the
+pools' own boot.
+
+When a binary has no more cases to start, it gives its PHP processes back and the next binary
+starts on them. A case's duration does not include the time that it waits for a process.

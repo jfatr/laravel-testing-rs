@@ -1,7 +1,7 @@
 // A fixed number of threads consume independent cases. Each case constructs
 // its own Application; only acknowledged Octane channels survive a case.
 #[cfg(not(test))]
-fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
+pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut threads = 1;
     let mut list = false;
@@ -78,8 +78,14 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
             scope.spawn(|| {
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (name, test) = cases[index];
+                    CASE.set(name);
+                    ASSERTED.set(0);
+                    RESPONSES.with_borrow_mut(std::collections::HashMap::clear);
+                    SOURCE_TOKENS.with_borrow_mut(std::collections::HashMap::clear);
+                    WAITED.set(std::time::Duration::ZERO);
                     let start = std::time::Instant::now();
-                    let outcome = std::panic::catch_unwind(test);
+                    // A raised step error is the case's error, as a returned one.
+                    let outcome = std::panic::catch_unwind(test).or_else(|payload| raised(payload).map(Err));
                     if report {
                         let status = match &outcome {
                             Ok(Ok(())) => "PASS",
@@ -88,7 +94,7 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
                         };
                         // PHP workers also write profiles to stderr. Emit one complete line.
                         let line =
-                            format!("{status} {name} {:.6}\n", start.elapsed().as_secs_f64());
+                            format!("{status} {name} {:.6}\n", start.elapsed().saturating_sub(WAITED.get()).as_secs_f64());
                         eprint!("{line}");
                     }
                     match outcome {
@@ -103,6 +109,7 @@ fn run_batch(cases: &[(&str, fn() -> Result<()>)], inactive: &[&str]) -> Result<
                     }
                     failures.fetch_add(1, Ordering::Relaxed);
                 }
+                retire_worker();
             });
         }
     });

@@ -1,0 +1,1589 @@
+// `cargo laravel-test suite`: build and run a translated suite against the
+// application, with the runner that this binary carries. Applications keep only
+// their configuration (laravel-testing.toml) and a hook file.
+use crate::{codegen, impact, migration, source, tia};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BinaryHeap};
+use std::cmp::Reverse;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// The Laravel application, relative to the configuration file.
+    root: PathBuf,
+    /// The directory of the Rust tests, laid out like the application's tests directory.
+    #[serde(default = "here")]
+    tests: PathBuf,
+    #[serde(default)]
+    translate: Translate,
+    /// The contexts map, written by `suite contexts`.
+    contexts: Option<PathBuf>,
+    /// Class name prefix of the contexts map.
+    #[serde(default = "prefix")]
+    prefix: String,
+    /// The project's hook file.
+    hooks: Option<PathBuf>,
+    /// A trait of the hook file that every context class uses.
+    #[serde(rename = "trait")]
+    project_trait: Option<String>,
+    /// DB_DATABASE of the run. It must end with _testing or _test.
+    database: String,
+    /// Every database each worker gets its own copy of. Default: [database].
+    #[serde(default)]
+    databases: Vec<String>,
+    #[serde(default = "workers")]
+    workers: usize,
+    #[serde(default = "pools")]
+    pools: usize,
+    #[serde(default = "memory")]
+    memory: String,
+    #[serde(default = "yes")]
+    reuse_postgres: bool,
+    /// The prepare hook may copy the worker databases at the same time.
+    #[serde(default)]
+    parallel_prepare: bool,
+    /// Send queries without server-side prepared statements.
+    #[serde(default = "yes")]
+    unprepared: bool,
+    /// How a case that needs its own PHP process runs: "process" starts PHP
+    /// again; "fork" forks the booted slot with a private temporary directory.
+    #[serde(default = "fork")]
+    isolated: String,
+    #[serde(default = "yes")]
+    cached_boot: bool,
+    /// The code generator of the compiled tests: "forge", where a release of it is known, or "llvm".
+    #[serde(default = "forge")]
+    codegen: String,
+    /// Directories whose batches share the pool's boot.
+    #[serde(default = "shared")]
+    shared: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    /// php.ini settings of the processes that run the cases. The JIT's are on unless set here.
+    #[serde(default)]
+    ini: BTreeMap<String, String>,
+    #[serde(default)]
+    fresh: Vec<Fresh>,
+    #[serde(default)]
+    limits: Vec<Limit>,
+    /// How --tia reads a changed file the map knows: "function" selects the tests that ran the
+    /// changed functions; "file", the tests that ran any code of the file, as Pest does.
+    #[serde(default = "function")]
+    tia_granularity: String,
+}
+
+/// What the translator reads besides the test files, relative to the application.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Translate {
+    /// Files with Pest's configuration, datasets and test functions. Globs are allowed.
+    #[serde(default)]
+    helpers: Vec<String>,
+    /// Code whose constants, enums and traits the tests use.
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    preserve_inactive: bool,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Fresh {
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<String>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Limit {
+    file: String,
+    group: String,
+    max: usize,
+    #[serde(default)]
+    tests: Vec<String>,
+}
+
+fn function() -> String {
+    "function".into()
+}
+
+fn forge() -> String {
+    "forge".into()
+}
+fn here() -> PathBuf {
+    PathBuf::from(".")
+}
+fn prefix() -> String {
+    "Context".into()
+}
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+fn pools() -> usize {
+    1
+}
+fn memory() -> String {
+    "512M".into()
+}
+fn fork() -> String {
+    "fork".into()
+}
+fn yes() -> bool {
+    true
+}
+fn shared() -> Vec<String> {
+    vec!["tests/".into()]
+}
+
+// Tracing JIT: "function" can hang a worker. A project's [ini] replaces either value.
+fn ini(config: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut ini = BTreeMap::from([("opcache.jit".to_string(), "tracing".to_string()), ("opcache.jit_buffer_size".to_string(), "128M".to_string())]);
+    ini.extend(config.clone());
+    ini
+}
+
+struct Options {
+    phase: String,
+    config_path: PathBuf,
+    output: Option<PathBuf>,
+    workers: Option<usize>,
+    jobs: Option<usize>,
+    cache: Option<PathBuf>,
+    timings: Option<PathBuf>,
+    report: Option<PathBuf>,
+    /// Test files and folders. Empty: the whole suite.
+    only: Vec<String>,
+    /// Only the test files the change can affect.
+    tia: bool,
+    /// The changed files, one per line relative to the root, instead of git's.
+    changed: Option<PathBuf>,
+    /// The map of the files each test runs: --tia selects with it, --tia-record writes it.
+    tia_map: Option<PathBuf>,
+    tia_record: bool,
+    /// Overrides the configuration's tia_granularity.
+    tia_granularity: Option<String>,
+}
+
+fn options(args: &[String]) -> Result<Options> {
+    let mut it = args.iter();
+    let phase = it.next().context(USAGE)?.clone();
+    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact"].contains(&phase.as_str()), USAGE);
+    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false, tia_granularity: None };
+    while let Some(flag) = it.next() {
+        if !flag.starts_with('-') {
+            o.only.push(flag.clone());
+            continue;
+        }
+        if flag == "--tia" {
+            o.tia = true;
+            continue;
+        }
+        if flag == "--tia-record" {
+            o.tia_record = true;
+            continue;
+        }
+        let value = it.next().with_context(|| format!("{flag} needs a value. {USAGE}"))?;
+        match flag.as_str() {
+            "--config" => o.config_path = value.into(),
+            "--output" => o.output = Some(value.into()),
+            "--workers" => o.workers = Some(value.parse()?),
+            "--jobs" => o.jobs = Some(value.parse()?),
+            "--cache" => o.cache = Some(value.into()),
+            "--timings" => o.timings = Some(value.into()),
+            "--report" => o.report = Some(value.into()),
+            "--only" => o.only.push(value.clone()),
+            "--changed" => o.changed = Some(value.into()),
+            "--tia-map" => o.tia_map = Some(value.into()),
+            "--tia-granularity" => o.tia_granularity = Some(value.clone()),
+            _ => bail!("Unknown option {flag}. {USAGE}"),
+        }
+    }
+    Ok(o)
+}
+
+struct Suite {
+    config: Config,
+    base: PathBuf,
+    root: PathBuf,
+    tests: PathBuf,
+    batches: Vec<PathBuf>,
+    generated: tempfile::TempDir,
+    assets: tempfile::TempDir,
+}
+
+impl Suite {
+    fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let mut config: Config = toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))?;
+        let base = path.canonicalize()?.parent().context("configuration directory")?.to_path_buf();
+        let root = base.join(&config.root).canonicalize().context("The application root does not exist")?;
+        ensure!(root.join("bootstrap/app.php").is_file(), "{} is not a Laravel application", root.display());
+        ensure!(
+            config.database.ends_with("_testing") || config.database.ends_with("_test"),
+            "The suite database name must end with _testing or _test"
+        );
+        if config.databases.is_empty() {
+            config.databases.push(config.database.clone());
+        }
+        ensure!(config.databases.contains(&config.database), "databases must include database");
+        let tests = base.join(&config.tests).canonicalize().context("The Rust tests directory does not exist")?;
+        let assets = tempfile::tempdir()?;
+        migration::extract(assets.path())?;
+        Ok(Suite { config, base, root, tests, batches: Vec::new(), generated: tempfile::tempdir()?, assets })
+    }
+
+    // Group the Rust tests into batches, after checking that they match the application's tests.
+    // tests/Feature/UserTest.php, from any way to write it: without .php, absolute, or the Rust file.
+    fn select(&self, paths: &[String]) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for given in paths {
+            let mut path = PathBuf::from(given);
+            if path.is_relative() && !self.root.join(&path).exists() && !self.root.join(format!("{given}.php")).exists() && path.exists() {
+                path = path.canonicalize()?;
+            }
+            let relative = match (path.strip_prefix(&self.tests), path.strip_prefix(&self.root)) {
+                (Ok(rest), _) => Path::new("tests").join(rest),
+                (_, Ok(rest)) => rest.to_path_buf(),
+                _ => path.clone(),
+            };
+            let relative = relative.to_str().context("test path")?.trim_start_matches("./").trim_end_matches('/').to_string();
+            let relative = relative.strip_suffix(".rs").map_or(relative.clone(), |name| format!("{name}.php"));
+            let name = ["", "tests/"]
+                .iter()
+                .flat_map(|folder| [format!("{folder}{relative}"), format!("{folder}{relative}.php")])
+                .find(|name| self.root.join(name).exists())
+                .unwrap_or(relative);
+            ensure!(
+                name == "tests" || name.starts_with("tests/") && self.root.join(&name).exists(),
+                "{given} is not a test file or folder of {}",
+                self.root.display()
+            );
+            found.push(name);
+        }
+        Ok(found)
+    }
+
+    // The selected tests that have no translation or that changed after it.
+    fn stale(&self, only: &[String]) -> Result<Vec<String>> {
+        let known = if self.tests.join("manifest.json").is_file() { source::read_manifest(&self.tests)? } else { BTreeMap::new() };
+        let mut stale = Vec::new();
+        let translator = crate::migration::translator();
+        for path in self.test_files()? {
+            let row = known.get(&path);
+            let current = row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
+            let source = row.and_then(|row| row["sha256"].as_str());
+            if source::selected(only, &path) && (!current || source != Some(digest(&self.root.join(&path))?.as_str())) {
+                stale.push(path);
+            }
+        }
+        Ok(stale)
+    }
+
+    fn test_files(&self) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        let mut folders = vec![self.root.join("tests")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder)? {
+                let path = entry?.path();
+                let relative = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
+                if path.is_dir() && relative != "tests/Browser" {
+                    folders.push(path);
+                } else if relative.ends_with("Test.php") {
+                    files.push(relative);
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    // PHP enums that changed after their translation.
+    fn stale_enums(&self) -> Result<Vec<String>> {
+        let mut stale = Vec::new();
+        for item in source::read_enums(&self.tests.join(source::ENUMS))?.values() {
+            let mut words = item.split_whitespace().skip(2);
+            let (Some(class), Some(hash)) = (words.next(), words.next()) else { bail!("Invalid {}", source::ENUMS) };
+            let file = self.root.join(class.replacen("App\\", "app\\", 1).replacen("Tests\\", "tests\\", 1).replace('\\', "/")).with_extension("php");
+            if file.is_file() && digest(&file)? != hash {
+                stale.push(class.to_string());
+            }
+        }
+        Ok(stale)
+    }
+
+    fn plan(&mut self, only: &[String]) -> Result<()> {
+        let known = source::read_manifest(&self.tests)?;
+        let missing: Vec<String> =
+            self.test_files()?.into_iter().filter(|path| source::selected(only, path) && !known.contains_key(path)).collect();
+        ensure!(
+            missing.is_empty(),
+            "Not translated: {}. Run suite translate",
+            missing.join(", ")
+        );
+        let stale = self.stale_enums()?;
+        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
+        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
+        let excluded = self
+            .config
+            .contexts
+            .as_ref()
+            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
+        let excluded: BTreeMap<String, Vec<String>> = match excluded {
+            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()))?,
+            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+            Some(path) if excludes_groups(&self.root) => bail!(
+                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+                path.display()
+            ),
+            _ => BTreeMap::new(),
+        };
+        let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
+        self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh, &self.config.shared)?;
+        Ok(())
+    }
+
+    // The test files a change can affect, among the selected ones; None: all of them.
+    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity) -> Result<Option<Vec<String>>> {
+        let started = Instant::now();
+        // A map another version wrote, or of another kind, is no map.
+        let map = map.and_then(|path| tia::Map::load(path).ok()).filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php"));
+        if map.is_none() {
+            println!("TIA: no recorded map; the source graph decides");
+        }
+        let changes = match changed {
+            Some(changed) => Ok(changed),
+            None => self.changes(map.as_ref().map(|map| map.commit.as_str())),
+        };
+        let selection = match changes {
+            Err(reason) => impact::Selection::Full(reason.to_string()),
+            Ok(changes) => {
+                let routes = self.routes();
+                if routes.is_none() {
+                    println!("TIA: cannot list the routes; a change only routes reach runs everything");
+                }
+                let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
+                match &map {
+                    Some(map) => impact::select(map, &graph, &changes, granularity),
+                    None => graph.select(&changes.into_iter().map(|change| change.path).collect::<Vec<_>>()),
+                }
+            }
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        Ok(match selection {
+            impact::Selection::Full(reason) => {
+                println!("TIA: full suite — {reason} ({elapsed:.1} s)");
+                None
+            }
+            impact::Selection::Files(files) => {
+                let of = self.test_files()?.iter().filter(|file| source::selected(only, file)).count();
+                let files: Vec<String> = files.into_iter().filter(|file| source::selected(only, file)).collect();
+                println!("TIA: {} of {of} test files to run ({elapsed:.1} s)", files.len());
+                for file in files.iter().take(50) {
+                    println!("  {file}");
+                }
+                if files.len() > 50 {
+                    println!("  … +{} more", files.len() - 50);
+                }
+                Some(files)
+            }
+        })
+    }
+
+    // What changed in the application since the branch left its base, with its lines, relative to the
+    // root, uncommitted and untracked files included; a Rust test stands for its PHP test file. The base:
+    // the map's commit when this branch has it, else where the branch left TIA_BASE, else
+    // origin/$GITHUB_BASE_REF, else the remote's default branch.
+    fn changes(&self, recorded: Option<&str>) -> Result<Vec<tia::FileChange>> {
+        let git = |dir: &Path, args: &[&str]| -> Result<String> {
+            let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().context("Cannot start git")?;
+            ensure!(out.status.success(), "git {} failed", args.join(" "));
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let base = match (std::env::var("TIA_BASE"), std::env::var("GITHUB_BASE_REF")) {
+            (Ok(base), _) if !base.is_empty() => base,
+            (_, Ok(branch)) if !branch.is_empty() => format!("origin/{branch}"),
+            _ => git(&self.root, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).map(|name| name.trim().to_string()).unwrap_or_else(|_| "origin/main".into()),
+        };
+        let fork = match recorded {
+            Some(commit) if !commit.is_empty() && git(&self.root, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok() => commit.to_string(),
+            _ => git(&self.root, &["merge-base", &base, "HEAD"]).map_err(|_| anyhow::anyhow!("no common history with {base}"))?.trim().to_string(),
+        };
+        let top = PathBuf::from(git(&self.root, &["rev-parse", "--show-toplevel"])?.trim());
+        let prefix = git(&self.root, &["rev-parse", "--show-prefix"])?.trim().to_string();
+        let mut changes: Vec<tia::FileChange> = tia::git::changes_since(&top, &fork)?
+            .into_iter()
+            .filter_map(|mut change| {
+                change.path = change.path.strip_prefix(&prefix)?.to_string();
+                Some(change)
+            })
+            .collect();
+        if !self.tests.starts_with(&self.root) {
+            let mut files: Vec<String> = git(&self.tests, &["diff", "--name-only", "--no-renames", "--relative", &fork])?.lines().map(String::from).collect();
+            files.extend(git(&self.tests, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
+            for file in files {
+                if let Some(test) = file.strip_suffix(".rs") {
+                    changes.push(tia::FileChange { path: format!("tests/{test}.php"), kind: tia::ChangeKind::Modified, hunks: Vec::new() });
+                } else if file != "manifest.json" && file != source::ENUMS {
+                    bail!("the Rust tests' {file} changed");
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    // `php artisan route:list --json`, booted as the suite boots.
+    fn routes(&self) -> Option<Value> {
+        let mut command = Command::new("php");
+        for (name, value) in phpunit_env(&self.root).ok()? {
+            if std::env::var_os(&name).is_none() {
+                command.env(name, value);
+            }
+        }
+        let out = command
+            .current_dir(&self.root)
+            .envs(&self.config.env)
+            .env("APP_ENV", "testing")
+            .env("PULSE_ENABLED", "false")
+            .args(["-d", "memory_limit=2G", "artisan", "route:list", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(&text[text.find('[')?..]).ok()
+    }
+
+    // The laravel_tia extension for the PHP the suite runs, built once per PHP build and kept in the cache.
+    fn tia_extension(&self, cache: &Path) -> Result<PathBuf> {
+        let php = Command::new("php").args(["-r", "echo PHP_VERSION, '-', PHP_ZTS, PHP_DEBUG, '-', PHP_OS_FAMILY, '-', php_uname('m');"]).output()?;
+        ensure!(php.status.success(), "Cannot run php");
+        let mut hash = Sha256::new();
+        hash.update(&php.stdout);
+        for name in ["tia/Cargo.lock", "tia/Cargo.toml", "tia/src/lib.rs"] {
+            hash.update(fs::read(self.asset(name))?);
+        }
+        let dir = cache.join("tia").join(&hex(&hash.finalize())[..16]);
+        let library = dir.join("target/release").join(if cfg!(target_os = "macos") { "liblaravel_tia.dylib" } else { "liblaravel_tia.so" });
+        if library.is_file() {
+            return Ok(library);
+        }
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("src"))?;
+        for name in ["Cargo.lock", "Cargo.toml", "src/lib.rs"] {
+            fs::copy(self.asset(&format!("tia/{name}")), source.join(name))?;
+        }
+        let mut command = Command::new("cargo");
+        command.current_dir(&source).args(["build", "--release", "--locked", "--quiet"]).env("CARGO_TARGET_DIR", dir.join("target"));
+        if cfg!(target_os = "macos") {
+            // PHP resolves the engine's symbols when it loads the extension.
+            command.env("RUSTFLAGS", "-C link-arg=-undefined -C link-arg=dynamic_lookup");
+        }
+        let started = Instant::now();
+        ensure!(command.status().context("Cannot start cargo")?.success(), "Cannot build the laravel_tia extension (it needs php-config and libclang)");
+        println!("TIA: built the laravel_tia extension in {:.1} s", started.elapsed().as_secs_f64());
+        Ok(library)
+    }
+
+    fn asset(&self, name: &str) -> PathBuf {
+        self.assets.path().join(name)
+    }
+
+    fn resolve(&self, path: &Path) -> PathBuf {
+        self.base.join(path)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(path: &Path) -> Result<String> {
+    Ok(hex(&Sha256::digest(fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?)))
+}
+
+fn report_line(line: &str) {
+    println!("{line}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY")
+        && let Ok(mut out) = fs::OpenOptions::new().append(true).open(summary)
+    {
+        let _ = writeln!(out, "{line}\n");
+    }
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    serde_json::from_slice(&fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?)
+        .with_context(|| format!("Invalid JSON in {}", path.display()))
+}
+
+// --- build -----------------------------------------------------------------
+
+struct Build<'a> {
+    suite: &'a Suite,
+    output: PathBuf,
+    cache: Option<PathBuf>,
+    shared: Vec<u8>,
+    ready: Option<PathBuf>,
+    // The compiled runtime that every batch links, and its digest.
+    runtime: PathBuf,
+    runtime_digest: String,
+    rustc: codegen::Rustc,
+}
+
+// A batch compiled as a library, before its binary is linked.
+struct Compiled {
+    name: String,
+    dest: PathBuf,
+    krate: String,
+    library: PathBuf,
+    digest: String,
+    cases: usize,
+    // Its active and inactive cases, sorted, that the binary must list.
+    expected: Vec<String>,
+    hit: bool,
+}
+
+// The runtime, its testing API and the batch runner, compiled once per build as the crate
+// that each batch imports. The macros are exported only from here (cfg unit_runtime).
+const RUNTIME_ROOT: &str = "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\ninclude!(\"runtime.rs\");\ninclude!(\"testing.rs\");\ninclude!(\"batch.rs\");\n";
+const RUNTIME_COMMAND: [&str; 8] =
+    ["rustc", "--edition=2021", "-Dwarnings", "--cfg", "unit_runtime", "--crate-type=rlib", "--crate-name", "unit_runtime"];
+// Each batch compiles as a library, and a binary links a group of them. macOS checks every new
+// executable the first time that it runs, one at a time for the whole machine: about 0.2 s, more
+// for a larger file. With a binary per batch, that check took most of a cold build. Each batch's
+// `run` is a hard link to the binary of its group, which runs the batch named by its folder.
+const BATCH_COMMAND: [&str; 5] = ["rustc", "--edition=2021", "-Dwarnings", "--crate-type=rlib", "--crate-name"];
+const LINK_COMMAND: [&str; 6] = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name", "batches"];
+// Batches per binary: GROUP on average, at most GROUP_MAX.
+const GROUP: u64 = 16;
+const GROUP_MAX: usize = 32;
+
+impl Build<'_> {
+    fn prepare(suite: &Suite, output: &Path) -> Result<()> {
+        fs::create_dir_all(output)?;
+        // This binary's own runtime, the crate unit_runtime of every batch.
+        fs::copy(suite.asset("unit/runtime.rs"), output.join("runtime.rs"))?;
+        fs::copy(suite.asset("unit/batch.rs"), output.join("batch.rs"))?;
+        fs::copy(suite.asset("unit/testing.rs"), output.join("testing.rs"))?;
+        fs::write(output.join("unit_runtime.rs"), RUNTIME_ROOT)?;
+        Ok(())
+    }
+
+    // Compile the runtime crate, or take it from the cache. Its key covers the sources and toolchain.
+    // Its digest is in the key of every batch.
+    fn runtime(&self) -> Result<String> {
+        let command: Vec<String> = RUNTIME_COMMAND.into_iter().map(String::from).collect();
+        Ok(self.compile("unit_runtime", &self.output.join("unit_runtime.rs"), &self.runtime, &command, &[], &[])?.2)
+    }
+
+    // Compile a batch as a library, or take it from the cache, and check its PHP.
+    fn one(&self, source: &Path) -> Result<Compiled> {
+        let name = source.file_name().and_then(|n| n.to_str()).context("batch name")?.to_string();
+        let dest = self.output.join(&name);
+        fs::create_dir_all(&dest)?;
+        let mut manifest = read_json(&source.join("report.json"))?;
+        for item in manifest["files"].as_array_mut().context("report files")? {
+            let relative = item["path"].as_str().context("file path")?.to_string();
+            let path = self.suite.root.join(&relative).canonicalize().with_context(|| format!("Missing test {relative}"))?;
+            ensure!(path.starts_with(self.suite.root.join("tests")), "Unexpected test path {relative}");
+            ensure!(
+                Some(digest(&path)?.as_str()) == item["sha256"].as_str(),
+                "Stale translation of {relative}: translate the suite again"
+            );
+            item["path"] = json!(path);
+        }
+        for file in ["bindings.php", "strict.php"] {
+            let _ = fs::remove_file(dest.join(file));
+            if source.join(file).is_file() {
+                fs::copy(source.join(file), dest.join(file))?;
+            }
+        }
+        fs::copy(self.suite.asset("unit/adapter.php"), dest.join("adapter.php"))?;
+        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
+        fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
+        let krate = crate_name(&name);
+        let library = dest.join(format!("lib{krate}.rlib"));
+        let command: Vec<String> = BATCH_COMMAND.into_iter().map(String::from).chain([krate.clone()]).collect();
+        // The runtime's path stays out of the key, its content is in it: a library links only
+        // with the runtime that it was compiled against.
+        let mut runtime = std::ffi::OsString::from("unit_runtime=");
+        runtime.push(&self.runtime);
+        // A typing mistake inside php!(...) fails here, like one in the Rust around it.
+        let (hit, entry, sum) = self.compile(&name, &dest.join("tests.rs"), &library, &command, &["--extern".into(), runtime], &[&self.runtime_digest])?;
+        if !hit {
+            for file in ["bindings.php", "strict.php"] {
+                if dest.join(file).is_file() {
+                    let check = Command::new("php").arg("-l").arg(dest.join(file)).output()?;
+                    if !check.status.success() {
+                        if let Some(entry) = &entry {
+                            let _ = fs::remove_file(entry.join("stamp"));
+                        }
+                        bail!("Invalid PHP in {name}: {}", String::from_utf8_lossy(&check.stdout).trim());
+                    }
+                }
+            }
+        }
+        let cases = manifest["cases"].as_array().context("cases")?;
+        let mut expected: Vec<String> = cases
+            .iter()
+            .chain(manifest["inactive"].as_array().into_iter().flatten())
+            .filter_map(|c| c["rust"].as_str().map(String::from))
+            .collect();
+        expected.sort();
+        Ok(Compiled { digest: sum, name, dest, krate, library, cases: cases.len(), expected, hit })
+    }
+
+    // Link the libraries of a group into one binary, or take it from the cache, and give each
+    // batch its `run`: a hard link to it. Then check the cases of each batch and publish it.
+    fn link(&self, group: &[Compiled]) -> Result<bool> {
+        let first = &group[0];
+        let mut main = String::from(
+            "#![forbid(unsafe_code)]\n// The batches of this binary. Each runs as the `run` in its folder, a hard link to it.\nfn main() -> unit_runtime::Result<()> {\n    let exe = std::env::current_exe()?;\n    match exe.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) {\n",
+        );
+        for batch in group {
+            main.push_str(&format!("        Some({:?}) => {}::main(),\n", batch.name, batch.krate));
+        }
+        main.push_str("        other => Err(format!(\"No batch {other:?} in {}\", exe.display()).into()),\n    }\n}\n");
+        let source = first.dest.join("main.rs");
+        fs::write(&source, main)?;
+        let binary = first.dest.join("run");
+        let command: Vec<String> = LINK_COMMAND.into_iter().map(String::from).collect();
+        let mut unkeyed: Vec<std::ffi::OsString> = Vec::new();
+        for (name, path) in std::iter::once(("unit_runtime", &self.runtime)).chain(group.iter().map(|b| (b.krate.as_str(), &b.library))) {
+            let mut arg = std::ffi::OsString::from(format!("{name}="));
+            arg.push(path);
+            unkeyed.extend(["--extern".into(), arg]);
+        }
+        let digests: Vec<&str> = std::iter::once(self.runtime_digest.as_str()).chain(group.iter().map(|b| b.digest.as_str())).collect();
+        let label = if group.len() == 1 { first.name.clone() } else { format!("{} and {} more", first.name, group.len() - 1) };
+        let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
+        for batch in &group[1..] {
+            let run = batch.dest.join("run");
+            let _ = fs::remove_file(&run);
+            if fs::hard_link(&binary, &run).is_err() {
+                fs::copy(&binary, &run)?;
+            }
+        }
+        for batch in group {
+            let listing = Command::new(batch.dest.join("run")).arg("--list").output()?;
+            ensure!(listing.status.success(), "Cannot list the cases of {}", batch.name);
+            let mut listed: Vec<String> = String::from_utf8(listing.stdout)?
+                .lines()
+                .filter_map(|l| l.strip_suffix(": test").map(String::from))
+                .collect();
+            listed.sort();
+            ensure!(listed == batch.expected, "Case list mismatch in {}", batch.name);
+            if let Some(ready) = &self.ready {
+                // Publish only after hashes and the executable inventory match.
+                fs::File::create_new(ready.join(format!("{}.ready", batch.name)))?;
+            }
+            if !batch.hit {
+                println!("Compiled {}, {} cases", batch.name, batch.expected.len());
+            }
+        }
+        Ok(hit)
+    }
+
+    // The cache keeps one entry per compiled source, so branches that differ share it. `inputs`
+    // are the digests of the compiled crates that the output contains.
+    fn compile(
+        &self,
+        name: &str,
+        source: &Path,
+        binary: &Path,
+        command: &[String],
+        unkeyed: &[std::ffi::OsString],
+        inputs: &[&str],
+    ) -> Result<(bool, Option<PathBuf>, String)> {
+        let key = {
+            let mut h = Sha256::new();
+            h.update(&self.shared);
+            h.update(serde_json::to_vec(command)?);
+            h.update(digest(source)?.as_bytes());
+            for input in inputs {
+                h.update(input.as_bytes());
+            }
+            hex(&h.finalize())
+        };
+        let entry = self.cache.as_ref().map(|cache| cache.join(&key[..32]));
+        if let Some(entry) = &entry {
+            let artifact = entry.join("run");
+            if let Ok(stamp) = fs::read_to_string(entry.join("stamp")) {
+                let saved: Vec<&str> = stamp.split_whitespace().collect();
+                if saved.len() == 2
+                    && saved[0] == key
+                    && artifact.is_file()
+                    && !artifact.is_symlink()
+                    && digest(&artifact)? == saved[1]
+                {
+                    let sum = saved[1].to_string();
+                    let _ = fs::remove_file(binary);
+                    // Keep the inode when possible: macOS repeats first-launch checks on copies.
+                    if fs::hard_link(&artifact, binary).is_err() {
+                        fs::copy(&artifact, binary)?;
+                    }
+                    // A used entry stays: prune_cache removes the ones no run has used for a while.
+                    let _ = fs::File::options().append(true).open(entry.join("stamp")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                    return Ok((true, Some(entry.clone()), sum));
+                }
+            }
+        }
+        let _ = fs::remove_file(binary);
+        // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
+        let status = self.rustc.command().args(&command[1..]).args(unkeyed).arg(source).arg("-o").arg(binary).status()?;
+        ensure!(status.success(), "rustc failed for batch {name}");
+        let sum = digest(binary)?;
+        if let Some(entry) = &entry {
+            fs::create_dir_all(entry)?;
+            let stage = entry.join(format!("stage-{}", std::process::id()));
+            let _ = fs::remove_file(&stage);
+            if fs::hard_link(binary, &stage).is_err() {
+                fs::copy(binary, &stage)?;
+            }
+            fs::rename(&stage, entry.join("run"))?;
+            fs::write(entry.join("stamp"), format!("{key} {sum}\n"))?;
+        }
+        Ok((false, entry, sum))
+    }
+}
+
+fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, ready: Option<PathBuf>, order: Option<Vec<usize>>) -> Result<()> {
+    let manifests: Vec<Value> = suite.batches.iter().map(|b| read_json(&b.join("report.json"))).collect::<Result<_>>()?;
+    let mut files: Vec<&str> = manifests.iter().flat_map(|m| m["files"].as_array().into_iter().flatten()).filter_map(|f| f["path"].as_str()).collect();
+    let total_files = files.len();
+    files.sort_unstable();
+    files.dedup();
+    ensure!(files.len() == total_files, "A test file appears in two batches");
+    let cases: usize = manifests.iter().map(|m| m["cases"].as_array().map_or(0, Vec::len)).sum();
+    report_line(&format!("Inventory: {} test files, {cases} active cases in {} batches.", files.len(), suite.batches.len()));
+    Build::prepare(suite, output)?;
+    let rustc = codegen::Rustc::select(&suite.config.codegen)?;
+    report_line(&format!("Compiling with {}.", rustc.name()));
+    let mut shared = rustc.describe.clone();
+    shared.extend(digest(&output.join("runtime.rs"))?.bytes());
+    shared.extend(digest(&output.join("batch.rs"))?.bytes());
+    shared.extend(digest(&output.join("testing.rs"))?.bytes());
+    // A batch binary contains the runtime crate, so its key covers how that crate is built.
+    shared.extend(RUNTIME_ROOT.bytes());
+    shared.extend(serde_json::to_vec(&RUNTIME_COMMAND)?);
+    let runtime = output.join("libunit_runtime.rlib");
+    let mut builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime, runtime_digest: String::new(), rustc };
+    match builder.runtime() {
+        Ok(sum) => builder.runtime_digest = sum,
+        Err(error) => {
+            if let Some(ready) = &ready {
+                let _ = fs::File::create(ready.join("build.failed"));
+            }
+            return Err(error.context("Cannot compile the runtime crate of the batches"));
+        }
+    }
+    let builder = builder;
+    // The largest batches first, so the last worker is busy for less time; a
+    // pipelined run builds in the order the runner will claim them.
+    let order: Vec<usize> = match order {
+        Some(order) => order,
+        None => {
+            let mut sized: Vec<(u64, usize)> = suite
+                .batches
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (fs::metadata(b.join("tests.rs")).map_or(0, |m| m.len()), i))
+                .collect();
+            sized.sort_by(|a, b| b.cmp(a));
+            sized.into_iter().map(|(_, i)| i).collect()
+        }
+    };
+    let names: Vec<String> = suite.batches.iter().map(|b| b.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+    let groups = groups(&names, &order);
+    let work: Vec<(usize, usize)> = groups.iter().enumerate().flat_map(|(g, members)| members.iter().map(move |&i| (g, i))).collect();
+    let left: Vec<AtomicUsize> = groups.iter().map(|members| AtomicUsize::new(members.len())).collect();
+    let compiled: Vec<Mutex<Option<Compiled>>> = suite.batches.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let linked = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| -> Result<()> {
+        let workers: Vec<_> = (0..jobs.max(1))
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(&(group, index)) = work.get(at) else { return Ok(()) };
+                        // The last batch of a group to compile links the group's binary.
+                        let result = builder.one(&suite.batches[index]).and_then(|batch| {
+                            results.lock().unwrap().push((batch.cases, batch.hit));
+                            *compiled[index].lock().unwrap() = Some(batch);
+                            if left[group].fetch_sub(1, Ordering::SeqCst) > 1 {
+                                return Ok(());
+                            }
+                            let members: Vec<Compiled> =
+                                groups[group].iter().map(|&i| compiled[i].lock().unwrap().take().context("batch of a group")).collect::<Result<_>>()?;
+                            linked.lock().unwrap().push(builder.link(&members)?);
+                            Ok(())
+                        });
+                        if result.is_err() {
+                            // Stop handing out work; the error surfaces below.
+                            next.store(work.len(), Ordering::SeqCst);
+                        }
+                        result?;
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().map_err(|_| anyhow::anyhow!("A build thread panicked"))??;
+        }
+        Ok(())
+    });
+    if outcome.is_err()
+        && let Some(ready) = &ready
+    {
+        let _ = fs::File::create(ready.join("build.failed"));
+    }
+    outcome?;
+    if let Some(cache) = &builder.cache {
+        prune_cache(cache);
+    }
+    let results = results.into_inner().unwrap();
+    let linked = linked.into_inner().unwrap();
+    let total: usize = results.iter().map(|(n, _)| n).sum();
+    let hits = results.iter().filter(|(_, hit)| *hit).count();
+    ensure!(total == cases && linked.len() == groups.len(), "Incomplete inventory: {total} of {cases} cases");
+    report_line(&format!(
+        "Reused {hits}/{} batches and {}/{} binaries, compiled {} in {:.1} s. Verified {total} active cases.",
+        suite.batches.len(),
+        linked.iter().filter(|hit| **hit).count(),
+        groups.len(),
+        suite.batches.len() - hits,
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
+// The batches by name, cut into groups where the hash of a name says so: a batch that comes or
+// goes changes only its own group, and the cache keeps the binaries of the others. Each group
+// lists its batches in `order`, and the groups go by their first batch in it.
+fn groups(names: &[String], order: &[usize]) -> Vec<Vec<usize>> {
+    let mut position = vec![usize::MAX; names.len()];
+    for (at, &index) in order.iter().enumerate() {
+        position[index] = at;
+    }
+    let mut sorted = order.to_vec();
+    sorted.sort_by(|&a, &b| names[a].cmp(&names[b]));
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    for index in sorted {
+        current.push(index);
+        if u64::from(Sha256::digest(names[index].as_bytes())[0]) % GROUP == 0 || current.len() == GROUP_MAX {
+            groups.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    for group in &mut groups {
+        group.sort_by_key(|&index| position[index]);
+    }
+    groups.sort_by_key(|group| position[group[0]]);
+    groups
+}
+
+// A crate name of the batch: Rust's lints want lower case, and the hash keeps two names apart
+// that differ only in case or punctuation.
+fn crate_name(batch: &str) -> String {
+    let clean: String = batch.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("batch_{clean}_{}", &hex(&Sha256::digest(batch.as_bytes()))[..8])
+}
+
+// Remove the entries no run has used for two weeks, and those of the cache by batch name.
+fn prune_cache(cache: &Path) {
+    let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // The laravel_tia extension's builds, one per PHP build.
+        if name == "tia" {
+            continue;
+        }
+        let keyed = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        let stale = fs::metadata(entry.path().join("stamp"))
+            .and_then(|m| m.modified())
+            .map_or(true, |at| at.elapsed().is_ok_and(|age| age > limit));
+        // A run that is still writing its entry has no stamp yet.
+        let writing = keyed && !entry.path().join("stamp").exists();
+        if entry.path().is_dir() && (!keyed || stale) && !writing {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// --- run -------------------------------------------------------------------
+
+// Long batches start first. A batch whose source changed has no profile and
+// runs early, its cases in the original order.
+fn plan(suite: &Suite, history: &Value, width: usize) -> Result<(Vec<usize>, BTreeMap<String, String>)> {
+    let mut estimates = Vec::new();
+    let mut priorities = BTreeMap::new();
+    for (index, batch) in suite.batches.iter().enumerate() {
+        let name = batch.file_name().unwrap().to_string_lossy().to_string();
+        let source = batch.join("tests.rs");
+        let cases = read_json(&batch.join("report.json"))?["cases"].as_array().map_or(0, Vec::len);
+        let row = history.get(&name).and_then(Value::as_array);
+        let times: Option<Vec<u64>> = row
+            .filter(|r| r.len() == 2 && r[0].as_str() == Some(digest(&source).unwrap_or_default().as_str()))
+            .and_then(|r| r[1].as_array())
+            .and_then(|t| t.iter().map(Value::as_u64).collect())
+            .filter(|t: &Vec<u64>| !t.is_empty() && t.len() == cases);
+        match times {
+            None => estimates.push((0u8, Reverse(fs::metadata(&source).map_or(0, |m| m.len())), index)),
+            Some(times) => {
+                let mut slots: BinaryHeap<Reverse<u64>> = (0..width.max(1)).map(|_| Reverse(0)).collect();
+                let mut sorted = times.clone();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                for ms in sorted {
+                    let Reverse(least) = slots.pop().unwrap();
+                    slots.push(Reverse(least + ms));
+                }
+                let longest = slots.into_iter().map(|Reverse(v)| v).max().unwrap_or(0);
+                estimates.push((1, Reverse(longest), index));
+                priorities.insert(index.to_string(), times.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
+            }
+        }
+    }
+    estimates.sort();
+    Ok((estimates.into_iter().map(|(_, _, i)| i).collect(), priorities))
+}
+
+#[derive(Default)]
+struct Outcome {
+    passed: usize,
+    // Batch index and case.
+    failed: Vec<(usize, String)>,
+    skipped: usize,
+    // Per batch index: case -> milliseconds, from PASS lines.
+    times: BTreeMap<usize, BTreeMap<String, u64>>,
+}
+
+fn read_results(log: &Path) -> Result<Outcome> {
+    let mut outcome = Outcome::default();
+    let mut batch: Option<usize> = None;
+    for line in BufReader::new(fs::File::open(log)?).lines() {
+        let line = String::from_utf8_lossy(line?.as_bytes()).to_string();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["BATCH", index] => batch = Some(index.parse()?),
+            ["PASS", case, secs] if case.starts_with("case_") => {
+                outcome.passed += 1;
+                let index = batch.context("A case outside a batch")?;
+                let ms = (secs.parse::<f64>()? * 1000.0).round() as u64;
+                ensure!(outcome.times.entry(index).or_default().insert(case.to_string(), ms).is_none(), "Duplicated case {case}");
+            }
+            ["FAIL", case, ..] if case.starts_with("case_") => outcome
+                .failed
+                .push((batch.context("A case outside a batch")?, case.to_string())),
+            ["SKIP", case, ..] if case.starts_with("case_") => outcome.skipped += 1,
+            _ => {}
+        }
+    }
+    Ok(outcome)
+}
+
+// tests/UserTest.php: it saves a user
+fn failed_tests(suite: &Suite, failed: &[(usize, String)]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (index, case) in failed {
+        let report = read_json(&suite.batches[*index].join("report.json"))?;
+        let found = report["cases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["rust"].as_str() == Some(case));
+        let file =
+            found.and_then(|c| report["files"][c["file"].as_u64()? as usize]["path"].as_str());
+        names.push(format!(
+            "{}: {}",
+            file.unwrap_or("?"),
+            found.and_then(|c| c["name"].as_str()).unwrap_or(case)
+        ));
+    }
+    names.sort();
+    Ok(names)
+}
+
+// Print each complete line of the run's log as it arrives, until the run ends.
+fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let mut log = fs::File::open(path)?;
+    let mut pending = Vec::new();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let done = finished.load(Ordering::SeqCst);
+        loop {
+            let read = std::io::Read::read(&mut log, &mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&chunk[..read]);
+        }
+        let complete = if done { pending.len() } else { pending.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) };
+        if complete > 0 {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&pending[..complete])?;
+            out.flush()?;
+            pending.drain(..complete);
+        }
+        if done {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
+    // <php><env name="..." value="..."/> from phpunit.xml, as Pest applies them.
+    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
+    let mut env = Vec::new();
+    for tag in text.split("<env ").skip(1) {
+        let tag = tag.split('>').next().unwrap_or("");
+        let attr = |name: &str| {
+            tag.split(&format!("{name}=\"")).nth(1).and_then(|v| v.split('"').next()).map(|v| v.replace("&amp;", "&"))
+        };
+        if let (Some(name), Some(value)) = (attr("name"), attr("value")) {
+            env.push((name, value));
+        }
+    }
+    Ok(env)
+}
+
+// Whether phpunit.xml has <groups><exclude><group>, outside comments.
+fn excludes_groups(root: &Path) -> bool {
+    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
+    let mut plain = String::new();
+    for (i, part) in text.split("<!--").enumerate() {
+        plain.push_str(if i == 0 { part } else { part.split_once("-->").map_or("", |(_, rest)| rest) });
+    }
+    plain.split("<groups>").skip(1).filter_map(|groups| groups.split("</groups>").next()).any(|groups| {
+        groups.split("<exclude>").skip(1).any(|exclude| exclude.split("</exclude>").next().is_some_and(|e| e.contains("<group>")))
+    })
+}
+
+fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
+    let config = &suite.config;
+    // A small selection needs no more processes, each with its databases, than it has cases.
+    let mut cases = 0;
+    for batch in &suite.batches {
+        cases += read_json(&batch.join("report.json"))?["cases"].as_array().map_or(0, Vec::len);
+    }
+    let workers = o.workers.unwrap_or(config.workers).min(cases.max(1));
+    let pools = if workers.is_multiple_of(config.pools) { config.pools } else { 1 };
+    let empty = json!({});
+    let history = match &o.timings {
+        Some(path) if path.is_file() => read_json(path).unwrap_or_else(|_| {
+            println!("::warning::Ignoring an unreadable timing profile");
+            json!({})
+        }),
+        _ => empty,
+    };
+    let (order, priorities) = plan(suite, &history, workers / pools)?;
+    report_line(&format!("Duration profile covers {}/{} batches.", priorities.len(), suite.batches.len()));
+    let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
+    // What the application writes to the temporary directory goes away with the run.
+    let temporary = queue.path().canonicalize()?.join("t");
+    fs::create_dir(&temporary)?;
+    fs::write(queue.path().join("order"), serde_json::to_vec(&order)?)?;
+    fs::write(queue.path().join("priorities"), serde_json::to_vec(&priorities)?)?;
+    let mut files = Vec::new();
+    for batch in &suite.batches {
+        for f in read_json(&batch.join("report.json"))?["files"].as_array().into_iter().flatten() {
+            let relative = f["path"].as_str().context("file path")?;
+            files.push(json!(suite.root.join(relative).canonicalize()?));
+        }
+    }
+    fs::write(queue.path().join("files"), serde_json::to_vec(&files)?)?;
+    // --tia-record: each case writes the files it ran to this directory.
+    let tia_dir = queue.path().join("tia");
+    let mut ini_with = ini(&config.ini);
+    // Without the extension the run goes on and records nothing.
+    let recording = o.tia_record && {
+        let cache = o.cache.clone().unwrap_or_else(|| suite.base.join(".laravel-test/cache"));
+        match suite.tia_extension(&cache) {
+            Ok(library) => {
+                ini_with.insert("extension".into(), library.display().to_string());
+                fs::create_dir(&tia_dir)?;
+                true
+            }
+            Err(error) => {
+                println!("::warning::TIA: not recording: {error:#}");
+                false
+            }
+        }
+    };
+    let settings = json!({
+        "root": suite.root,
+        "database": config.database,
+        "databases": config.databases,
+        "workers": workers,
+        "pools": pools,
+        "memory": config.memory,
+        "ini": ini_with,
+        "reuse_postgres": config.reuse_postgres,
+        "parallel_prepare": config.parallel_prepare,
+        "unprepared": config.unprepared,
+        "isolated": config.isolated,
+        "cached_boot": config.cached_boot,
+        "shared": config.shared,
+        "fresh": config.fresh,
+        "limits": config.limits,
+        "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
+        "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
+    });
+    let settings_path = queue.path().join("suite.json");
+    fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+    let binaries: Vec<PathBuf> = suite.batches.iter().map(|b| output.join(b.file_name().unwrap()).join("run")).collect();
+    let mut command = Command::new("php");
+    for (name, value) in phpunit_env(&suite.root)? {
+        if std::env::var_os(&name).is_none() {
+            command.env(name, value);
+        }
+    }
+    command
+        .envs(&config.env)
+        .env("APP_ENV", "testing")
+        .env("PULSE_ENABLED", "false")
+        .env("UNIT_LARAVEL_ROOT", &suite.root)
+        .env("UNIT_REPORT_CASES", "1")
+        .env("TMPDIR", &temporary)
+        .env("UNIT_SUITE_TEMP", &temporary)
+        .env("UNIT_SUITE", &settings_path)
+        .env("DB_DATABASE", &config.database)
+        .env_remove("UNIT_OCTANE_CONTEXT")
+        .env_remove("UNIT_TIA_DIR")
+        .current_dir(&suite.root)
+        .arg("-d")
+        .arg(format!("memory_limit={}", config.memory))
+        .arg(suite.asset("runner/run.php"))
+        .arg(queue.path())
+        .args(&binaries);
+    if pipeline {
+        command.env("UNIT_BUILD_QUEUE", queue.path());
+    }
+    if recording {
+        command.env("UNIT_TIA_DIR", &tia_dir).env("LARAVEL_TIA_ROOT", &suite.root);
+    }
+    let log_path = queue.path().join("cases.log");
+    // Appending: the pools write to the log at the same time.
+    let log = fs::File::options().create_new(true).append(true).open(&log_path)?;
+    command.stdout(log.try_clone()?).stderr(log);
+    let started = Instant::now();
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let status = std::thread::scope(|scope| -> Result<std::process::ExitStatus> {
+        // Show the log as the batches finish, not only at the end of the run.
+        let follower = scope.spawn(|| follow(&log_path, &finished));
+        let builder = pipeline.then(|| {
+            // Leave CPU for PHP and the database while rustc runs.
+            let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
+            let order = order.clone();
+            let ready = queue.path().to_path_buf();
+            scope.spawn(move || build(suite, output, jobs, o.cache.clone(), Some(ready), Some(order)))
+        });
+        let status = command.status().context("Cannot start php");
+        finished.store(true, Ordering::SeqCst);
+        follower.join().map_err(|_| anyhow::anyhow!("The log thread panicked"))??;
+        let status = status?;
+        if let Some(builder) = builder {
+            builder.join().map_err(|_| anyhow::anyhow!("The build thread panicked"))??;
+        }
+        Ok(status)
+    })?;
+    let elapsed = started.elapsed().as_secs_f64();
+    let outcome = read_results(&log_path)?;
+    let completed = (0..suite.batches.len()).filter(|i| queue.path().join(format!("{i}.time")).is_file()).count();
+    let expected: usize = suite
+        .batches
+        .iter()
+        .map(|b| read_json(&b.join("report.json")).map(|m| m["cases"].as_array().map_or(0, Vec::len)))
+        .sum::<Result<usize>>()?;
+    let success = status.success()
+        && completed == suite.batches.len()
+        && outcome.failed.is_empty()
+        && outcome.passed + outcome.skipped == expected;
+    report_line(&format!(
+        "**Rust suite** {} passed, {} skipped, {} failed of {expected} cases in {:.1} s ({} workers, {} pools, laravel-testing-rs {}).",
+        outcome.passed,
+        outcome.skipped,
+        outcome.failed.len(),
+        elapsed,
+        workers,
+        pools,
+        env!("CARGO_PKG_VERSION")
+    ));
+    if recording && let Some(path) = &o.tia_map {
+        // A map of another kind or version is started over.
+        let mut map = tia::Map::load(path).ok().filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php")).unwrap_or_else(|| tia::Map {
+            format: tia::FORMAT, commit: String::new(), created_at: 0, rustc: String::new(), cargo_args: Vec::new(),
+            files: Vec::new(), functions: Vec::new(), binaries: Vec::new(), units: Vec::new(), tests: Vec::new(), ignored: Vec::new(),
+        });
+        let commit = Command::new("git").current_dir(&suite.root).args(["rev-parse", "HEAD"]).output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
+        let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit);
+        // Another run may be reading the map: Map::save replaces it whole.
+        map.save(path)?;
+        let (processes, bytes) = fs::read_dir(&tia_dir).into_iter().flatten().flatten().fold((0, 0), |(count, bytes), entry| (count + 1, bytes + entry.metadata().map(|m| m.len()).unwrap_or(0)));
+        report_line(&format!("TIA: recorded the functions of {recorded} test files ({} known, {} functions in {} application files) in {}; {processes} processes reported {} MB", map.tests.len(), map.functions.len(), map.files.len(), path.display(), bytes / 1_000_000));
+    }
+    let failed = failed_tests(suite, &outcome.failed)?;
+    for name in failed.iter().take(200) {
+        println!("Failed: {name}");
+    }
+    if let Some(path) = &o.report {
+        let report = json!({
+            "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
+                "octane": true, "workers": workers, "pools": pools, "pipeline": pipeline,
+                "cached_boot": config.cached_boot, "reuse_postgres": config.reuse_postgres,
+                "unprepared": config.unprepared, "isolated": config.isolated, "shared": config.shared,
+                "fresh": config.fresh.len()},
+            "seconds": elapsed,
+            "expected": expected,
+            "passed": outcome.passed,
+            "skipped": outcome.skipped,
+            "failed": failed,
+            "completed_batches": completed,
+            "batches": suite.batches.len(),
+            "success": success,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
+    // Learn the durations of each batch whose cases all passed; keep the
+    // previous profile of the others.
+    if completed == suite.batches.len() && let Some(path) = &o.timings {
+        let mut profile = history.as_object().cloned().unwrap_or_default();
+        for (index, batch) in suite.batches.iter().enumerate() {
+            let cases = read_json(&batch.join("report.json"))?;
+            let times = outcome.times.get(&index);
+            let row: Option<Vec<u64>> = cases["cases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| c["rust"].as_str().and_then(|name| times.and_then(|t| t.get(name).copied())))
+                .collect();
+            if let Some(row) = row {
+                profile.insert(batch.file_name().unwrap().to_string_lossy().into(), json!([digest(&batch.join("tests.rs"))?, row]));
+            }
+        }
+        let stage = path.with_extension("tmp");
+        fs::write(&stage, serde_json::to_vec(&profile)?)?;
+        fs::rename(stage, path)?;
+    }
+    Ok(success)
+}
+
+fn contexts(suite: &Suite) -> Result<()> {
+    let target = suite.resolve(suite.config.contexts.as_ref().context("Set contexts in the configuration")?);
+    let status = Command::new("php")
+        .current_dir(&suite.root)
+        .env("APP_ENV", "testing")
+        .env("PULSE_ENABLED", "false")
+        .arg("-d")
+        .arg("memory_limit=4G")
+        .arg(suite.asset("runner/contexts.php"))
+        .arg(&suite.config.prefix)
+        .arg(&target)
+        .args(&suite.config.project_trait)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "Cannot build the contexts map");
+    println!("Wrote {}", target.display());
+    Ok(())
+}
+
+// A partial translation rewrites the manifest without reordering the other rows.
+fn manifest_row(row: &Value) -> Result<String> {
+    let row = row.as_object().context("manifest row")?;
+    let order = |key: &str| ["sha256", "cases", "inactive"].iter().position(|k| *k == key).unwrap_or(3);
+    let mut keys: Vec<&String> = row.keys().collect();
+    keys.sort_by_key(|key| order(key));
+    let fields = keys.into_iter().map(|key| Ok(format!("{}:{}", json!(key), serde_json::to_string(&row[key])?))).collect::<Result<Vec<_>>>()?;
+    Ok(format!("{{{}}}", fields.join(",")))
+}
+
+// Translate the Pest files into a new directory, format it, and only then replace the old one.
+fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
+    let started = Instant::now();
+    let stage = tempfile::tempdir_in(&suite.tests)?;
+    let options = suite.generated.path().join("translate.json");
+    let settings = &suite.config.translate;
+    fs::write(
+        &options,
+        serde_json::to_vec(&json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only}))?,
+    )?;
+    let status = Command::new("php")
+        .current_dir(&suite.root)
+        .env("LARAVEL_TEST_PARSER_AUTOLOAD", suite.root.join("vendor/autoload.php"))
+        .arg("-d")
+        .arg("memory_limit=4G")
+        .arg(suite.asset("source.php"))
+        .arg(&options)
+        .status()?;
+    ensure!(status.success(), "The translation failed; the previous files are unchanged");
+    let mut manifest = source::read_manifest(stage.path())?;
+    let translator = crate::migration::translator();
+    for row in manifest.values_mut() {
+        row.as_object_mut().context("manifest row")?.insert("translator".into(), json!(translator));
+    }
+    let mut files = Vec::new();
+    for path in manifest.keys() {
+        let file = source::rust_path(stage.path(), path)?;
+        if file.is_file() {
+            files.push((file, source::rust_path(&suite.tests, path)?));
+        }
+    }
+    let translated: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
+    source::share(stage.path(), &translated)?;
+    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 200)) {
+        let status = Command::new("rustfmt")
+            .args(["--edition", "2021", "--config", "max_width=120,use_small_heuristics=Max"])
+            .args(chunk.iter().map(|(file, _)| file))
+            .status()
+            .context("Cannot start rustfmt")?;
+        ensure!(status.success(), "rustfmt rejected the translation; the previous files are unchanged");
+    }
+    let mut kept = if suite.tests.join("manifest.json").is_file() { source::read_manifest(&suite.tests)? } else { BTreeMap::new() };
+    if !only.is_empty() {
+        source::merge(&suite.tests, stage.path())?;
+    }
+    {
+        for path in kept.keys().filter(|path| source::selected(only, path)) {
+            let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
+        }
+    }
+    kept.retain(|path, _| !source::selected(only, path));
+    for path in source::shared_files(&suite.tests).into_iter().chain([suite.tests.join(source::ENUMS)]) {
+        let _ = fs::remove_file(&path);
+        let new = stage.path().join(path.file_name().context("file name")?);
+        if new.is_file() {
+            fs::rename(new, path)?;
+        }
+    }
+    for (from, to) in &files {
+        fs::create_dir_all(to.parent().context("test directory")?)?;
+        fs::rename(from, to)?;
+    }
+    {
+        kept.extend(manifest);
+        // One line per test file, as source.php writes them.
+        let rows = kept.iter().map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?))).collect::<Result<Vec<_>>>()?;
+        fs::write(suite.tests.join("manifest.json"), format!("{{\n{}\n}}\n", rows.join(",\n")))?;
+    }
+    println!("Translated {} files in {:.1} s", files.len(), started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+pub fn main(args: &[String]) -> Result<()> {
+    let mut o = options(args)?;
+    let mut suite = Suite::load(&o.config_path)?;
+    o.only = suite.select(&o.only)?;
+    ensure!(!o.tia_record || o.tia_map.is_some(), "--tia-record needs --tia-map FILE");
+    if (o.tia || o.phase == "impact") && o.phase != "contexts" {
+        let changed = match &o.changed {
+            Some(list) => {
+                let text = fs::read_to_string(list).with_context(|| format!("Cannot read {}", list.display()))?;
+                // A unified diff (git diff -U0) gives the changed lines; a list of paths, whole files.
+                Some(if text.starts_with("diff --git ") {
+                    tia::git::parse_diff(&text)
+                } else {
+                    text.lines().filter(|line| !line.is_empty()).map(|path| tia::FileChange { path: path.to_string(), kind: tia::ChangeKind::Modified, hunks: Vec::new() }).collect()
+                })
+            }
+            None => None,
+        };
+        let granularity = match o.tia_granularity.as_deref().unwrap_or(&suite.config.tia_granularity) {
+            "function" => tia::select::Granularity::Function,
+            "file" => tia::select::Granularity::File,
+            other => bail!("tia granularity {other:?}: expected \"function\" or \"file\""),
+        };
+        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity)?;
+        if o.phase == "impact" {
+            return Ok(());
+        }
+        if let Some(files) = selected {
+            if files.is_empty() {
+                println!("TIA: the change affects no test; nothing to run");
+                return Ok(());
+            }
+            o.only = files;
+        }
+    }
+    match o.phase.as_str() {
+        "contexts" => return contexts(&suite),
+        "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
+        "test" => {
+            // Translate what changed, and keep binaries and durations beside the configuration.
+            let stale = suite.stale(&o.only)?;
+            if !stale.is_empty() {
+                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
+            }
+            let home = suite.base.join(".laravel-test");
+            fs::create_dir_all(&home)?;
+            o.output.get_or_insert_with(|| home.join("out"));
+            o.cache.get_or_insert_with(|| home.join("cache"));
+            o.timings.get_or_insert_with(|| home.join("timings.json"));
+            suite.plan(&o.only)?
+        }
+        _ => suite.plan(&o.only)?,
+    }
+    let suite = suite;
+    let output = o.output.clone().context("Set --output to a directory for the binaries")?;
+    let output = {
+        fs::create_dir_all(&output)?;
+        output.canonicalize()?
+    };
+    let jobs = o.jobs.unwrap_or_else(workers);
+    let cache = o.cache.as_ref().map(|c| fs::create_dir_all(c).and_then(|_| c.canonicalize())).transpose()?;
+    let o = Options { cache, ..o };
+    let ok = match o.phase.as_str() {
+        "build" => {
+            build(&suite, &output, jobs, o.cache.clone(), None, None)?;
+            true
+        }
+        "run" => run(&suite, &o, &output, false)?,
+        _ => {
+            Build::prepare(&suite, &output)?;
+            run(&suite, &o, &output, true)?
+        }
+    };
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{excludes_groups, options};
+    use serde_json::json;
+
+    #[test]
+    fn tia_is_a_flag_among_the_paths() {
+        let args: Vec<String> = ["test", "--tia", "tests/Unit", "--workers", "4"].map(String::from).to_vec();
+        let o = options(&args).unwrap();
+        assert!(o.tia);
+        assert_eq!((o.only, o.workers), (vec!["tests/Unit".to_string()], Some(4)));
+        assert!(!options(&["run".to_string()]).unwrap().tia);
+    }
+
+    fn with(xml: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("phpunit.xml"), xml).unwrap();
+        excludes_groups(dir.path())
+    }
+
+    #[test]
+    fn reads_the_excluded_groups_of_phpunit_xml() {
+        assert!(with("<phpunit><groups><exclude><group>perf</group></exclude></groups></phpunit>"));
+        assert!(!with("<phpunit><groups><include><group>perf</group></include></groups></phpunit>"));
+        assert!(!with("<phpunit><!-- <groups><exclude><group>perf</group></exclude></groups> --></phpunit>"));
+        assert!(!with("<phpunit></phpunit>"));
+    }
+
+    // The configuration a cached boot serves already lists bootstrap/providers.php. An application
+    // that marks its configuration as not cached must not merge them into it again: the provider
+    // manifest would never match, and each case's boot would write it again.
+    #[test]
+    fn a_cached_boot_does_not_merge_the_providers_again() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("app");
+        std::fs::create_dir_all(base.join("bootstrap/cache")).unwrap();
+        std::fs::create_dir(dir.path().join("temporary")).unwrap();
+        let settings = serde_json::json!({"root": base, "database": "app_test", "databases": ["app_test"], "workers": 1,
+            "pools": 1, "memory": "512M", "ini": {}, "reuse_postgres": false, "parallel_prepare": false, "cached_boot": true,
+            "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork"});
+        std::fs::write(dir.path().join("suite.json"), settings.to_string()).unwrap();
+        let script = r#"<?php
+use Illuminate\Events\EventServiceProvider;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\LoadConfiguration;
+use Illuminate\Foundation\Bootstrap\RegisterProviders;
+use Illuminate\Foundation\Testing\CachedState;
+require $argv[1];
+require $argv[2];
+CachedState::$cachedConfig = ['app'=>['providers'=>[EventServiceProvider::class]]];
+RegisterProviders::merge([EventServiceProvider::class]);
+PestRustUnit\Suite::useCachedBoot();
+$app = new Application($argv[3]);
+$app->afterBootstrapping(LoadConfiguration::class,static fn(Application $app)=>$app->instance('config_loaded_from_cache',false));
+$app->bootstrapWith([LoadConfiguration::class,RegisterProviders::class]);
+echo json_encode($app['config']['app.providers']);
+"#;
+        std::fs::write(dir.path().join("check.php"), script).unwrap();
+        let output = std::process::Command::new("php")
+            .arg(dir.path().join("check.php"))
+            .arg(root.join("php/vendor/autoload.php"))
+            .arg(root.join("migration/runner/suite.php"))
+            .arg(&base)
+            .env("UNIT_SUITE", dir.path().join("suite.json"))
+            .env("UNIT_SUITE_TEMP", dir.path().join("temporary"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), r#"["Illuminate\\Events\\EventServiceProvider"]"#);
+    }
+
+    // Routes that share a name, as an application's routes do once per domain, still compile; a
+    // request matches the same route and the name finds the first, as without the cache.
+    #[test]
+    fn routes_that_share_a_name_compile_as_they_match() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"<?php
+use Illuminate\Container\Container;
+use Illuminate\Events\Dispatcher;
+use Illuminate\Http\Request;
+use Illuminate\Routing\CompiledRouteCollection;
+use Illuminate\Routing\Router;
+require $argv[1];
+require $argv[2];
+$container = new Container;
+$router = new Router(new Dispatcher($container),$container);
+foreach (['one.test','two.test'] as $domain) $router->domain($domain)->get('/home',fn()=>$domain)->name('home');
+$router->get('/other',fn()=>'other')->name('solo');
+$compile = new ReflectionMethod(PestRustUnit\Suite::class,'compileRoutes');
+$compiled = $compile->invoke(null,$router->getRoutes());
+$cached = (new CompiledRouteCollection($compiled['compiled'],$compiled['attributes']))->setRouter($router)->setContainer($container);
+$out = [];
+foreach (['one.test','two.test'] as $domain) {
+    $route = $cached->match(Request::create("http://$domain/home"));
+    $out[] = $route->getName().'@'.$route->getDomain();
+}
+$out[] = $cached->getByName('home')->getDomain();
+$out[] = $router->getRoutes()->getByName('home')->getDomain();
+$out[] = $cached->match(Request::create('http://x.test/other'))->getName();
+echo implode(' ',$out);
+"#;
+        std::fs::write(dir.path().join("check.php"), script).unwrap();
+        let output = std::process::Command::new("php")
+            .arg(dir.path().join("check.php"))
+            .arg(root.join("php/vendor/autoload.php"))
+            .arg(root.join("migration/runner/suite.php"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "home@one.test home@two.test one.test one.test solo");
+    }
+}

@@ -1953,7 +1953,8 @@ PHP;
             if ($prefix==='' && $param->type) $prefix = $this->typeSignature($param->type).' ';
             $parameters[] = $prefix.$arg.$default;
             $arguments[] = $arg;
-            $value = $this->checkedType(($param->variadic || $param->byRef) ? null : $param->type,'_args.get('.$i.').ok_or("missing callback argument")?.clone()');
+            // The PHP signature of the wrapper below already checked the declared type.
+            $value = '_args.get('.$i.').ok_or("missing callback argument")?.clone()';
             $local = ($param->byRef ? '_promoted_' : '_arg_').count($this->lines);
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;

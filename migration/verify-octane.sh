@@ -205,15 +205,22 @@ echo "Verified leased batches, isolated fallback and recovery"
 cat > "$dest/sockets.php" <<'PHP'
 <?php
 require 'migration/unit/octane-task.php';
-require 'migration/support/dispatch.php';
+require 'migration/runner/suite.php';
+require 'migration/runner/dispatch.php';
 $dir = $argv[1];
+file_put_contents("$dir/suite.json",json_encode(['root'=>$dir,'database'=>'probe_testing','databases'=>['probe_testing'],'workers'=>2,'pools'=>1,
+    'memory'=>'512M','ini'=>[],'reuse_postgres'=>false,'parallel_prepare'=>false,'cached_boot'=>false,'fresh'=>[],'limits'=>[],'shared'=>[],'unprepared'=>false,'isolated'=>'process']));
+mkdir("$dir/t");
+putenv("UNIT_SUITE=$dir/suite.json");
+putenv("UNIT_SUITE_TEMP=$dir/t");
 foreach ([0,1] as $i) touch("$dir/$i.lock");
 putenv("UNIT_OCTANE_DIR=$dir");
 putenv('UNIT_OCTANE_WORKERS=2');
 putenv('UNIT_OCTANE_NAMED=1');
 putenv('UNIT_OCTANE_SOCKETS=1');
 function batchProbe(string $dir,string $binary,string $boot,int $id,bool $reuse): bool {
-    return PestRustUnit\runPoolBatch($dir,2,$binary,$id,dirname($binary).'/bindings.php',$dir.'/'.$boot,$reuse);
+    $batches = [['index'=>$id,'binary'=>$binary,'bindings'=>dirname($binary).'/bindings.php','reuse'=>$reuse],false];
+    return PestRustUnit\runPoolBatches($dir,2,static function () use (&$batches) { return array_shift($batches); },$dir.'/'.$boot);
 }
 if (!batchProbe($dir,$argv[2],'named.php',0,false)) exit(2);
 if (!batchProbe($dir,$argv[2],'batches.php',1,true)) exit(3);
@@ -221,7 +228,7 @@ putenv('LATE_FAILURE=1');
 if (batchProbe($dir,$argv[2],'batches.php',2,true)) exit(4);
 putenv('LATE_FAILURE');
 if (!batchProbe($dir,$argv[2],'batches.php',3,true)) exit(5);
-if (glob("$dir/*.sock")) exit(6);
+if (glob("$dir/*/*.sock")) exit(6);
 PHP
 APP_ENV=testing php "$dest/sockets.php" "$dest" "$binary" > "$dest/sockets.log" 2>&1 || { cat "$dest/sockets.log"; exit 1; }
 test "$(grep -c '5 passed; 0 failed' "$dest/sockets.log")" -eq 4

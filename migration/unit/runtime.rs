@@ -1,11 +1,11 @@
 // Data-only transport for standalone Rust tests of trusted PHP application services.
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+pub use std::io::{BufRead, BufReader, Write};
+pub use std::process::{Child, Command, Stdio};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Callback(usize),
     Object(u64),
     Stream(u64),
@@ -16,15 +16,77 @@ pub(crate) enum Value {
     Text(Vec<u8>),
     Array(Vec<(Value, Value)>),
 }
-use Value::*;
+pub use Value::*;
 
-fn text(s: &str) -> Value {
+pub fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
+}
+
+/// `Foo::class`: PHP resolves the name without loading the class.
+#[allow(dead_code)]
+pub fn class_name(name: &str) -> Value {
+    text(name)
+}
+
+/// `(static fn(TYPE $v) => $v)(ARGUMENT)`: how a translation checks a parameter's type.
+/// The type and the code of the argument.
+pub fn typed_parameter(code: &str) -> Option<(&str, &str)> {
+    let (ty, rest) = code.strip_prefix("(static fn(")?.split_once(" $v) => $v)(")?;
+    Some((ty, rest.strip_suffix(')')?))
+}
+
+/// What a parameter of this type receives for a value whose own type the declaration names,
+/// with no class to check and nothing to coerce: the same value. An integer for a float
+/// widens, as in strict mode. None leaves the check to PHP.
+pub fn typed_value(ty: &str, value: &Value) -> Option<Value> {
+    let (nullable, ty) = match ty.strip_prefix('?') {
+        Some(rest) => (true, rest),
+        None => (false, ty),
+    };
+    if ty.is_empty() || !ty.bytes().all(|b| b == b'|' || b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let has = |name: &str| ty.split('|').any(|part| part.eq_ignore_ascii_case(name));
+    let fits = match value {
+        Null => nullable || has("null") || has("mixed"),
+        Bool(b) => has("bool") || has("mixed") || has(if *b { "true" } else { "false" }),
+        Int(_) => has("int") || has("mixed"),
+        Float(_) => has("float") || has("mixed"),
+        Text(_) => has("string") || has("mixed"),
+        Array(_) => has("array") || has("iterable") || has("mixed"),
+        Object(_) => has("object") || has("mixed"),
+        Callback(_) | Stream(_) => false,
+    };
+    if fits {
+        return Some(value.clone());
+    }
+    match value {
+        // Exact up to 2^53, where PHP and Rust round alike anyway.
+        Int(i) if has("float") && i.unsigned_abs() <= 1 << 53 => Some(Float(*i as f64)),
+        _ => None,
+    }
+}
+
+/// `Name::CONSTANT` or an enum case: the same value for the whole process.
+pub fn class_constant(code: &str) -> bool {
+    let identifier = |s: &str| {
+        let mut bytes = s.bytes();
+        bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic() || b >= 0x80)
+            && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80)
+    };
+    let Some((class, name)) = code.split_once("::") else {
+        return false;
+    };
+    let class = class.strip_prefix('\\').unwrap_or(class);
+    class.split('\\').all(identifier)
+        && identifier(name)
+        && !name.eq_ignore_ascii_case("class")
+        && !["self", "static", "parent"].iter().any(|special| class.eq_ignore_ascii_case(special))
 }
 
 // Large fixtures often consist of repeated HTML or a short binary header
 // followed by padding. A candidate is only valid if every byte matches.
-fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if !(65_536..=33_554_432).contains(&bytes.len()) {
         return None;
     }
@@ -40,7 +102,7 @@ fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-fn write_hex(bytes: &[u8], out: &mut String) {
+pub fn write_hex(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.reserve(bytes.len() * 2 + 1);
     for &byte in bytes {
@@ -49,7 +111,7 @@ fn write_hex(bytes: &[u8], out: &mut String) {
     }
 }
 
-fn read_hex(data: &str) -> Result<Vec<u8>> {
+pub fn read_hex(data: &str) -> Result<Vec<u8>> {
     if data.len() % 2 != 0 {
         return Err("invalid hex length".into());
     }
@@ -75,7 +137,7 @@ fn read_hex(data: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn expand_periodic(data: &str) -> Result<Value> {
+pub fn expand_periodic(data: &str) -> Result<Value> {
     let (size, rest) = data.split_once(':').ok_or("missing size")?;
     let (head, period) = rest.split_once(':').ok_or("missing period")?;
     let len = size.parse::<usize>()?;
@@ -100,7 +162,7 @@ fn expand_periodic(data: &str) -> Result<Value> {
 }
 
 impl Value {
-    fn numeric(&self) -> bool {
+    pub fn numeric(&self) -> bool {
         match self {
             Int(_) | Float(_) => true,
             Text(bytes) => {
@@ -118,7 +180,17 @@ impl Value {
         }
     }
 
-    fn truthy(&self) -> bool {
+    /// Whether a PHP object, stream or Rust callback is part of the value. Their handles
+    /// only hold for one case.
+    pub fn has_handles(&self) -> bool {
+        match self {
+            Callback(_) | Object(_) | Stream(_) => true,
+            Array(entries) => entries.iter().any(|(key, value)| key.has_handles() || value.has_handles()),
+            _ => false,
+        }
+    }
+
+    pub fn truthy(&self) -> bool {
         match self {
             Null | Bool(false) | Int(0) => false,
             Float(f) => *f != 0.0,
@@ -128,7 +200,7 @@ impl Value {
         }
     }
 
-    fn map_values(self, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Self> {
+    pub fn map_values(self, mut f: impl FnMut(Value) -> Result<Value>) -> Result<Self> {
         let Array(entries) = self else {
             return Err("array_map needs an array".into());
         };
@@ -139,7 +211,7 @@ impl Value {
         Ok(Array(output))
     }
 
-    fn concat_bytes(self) -> Result<Vec<u8>> {
+    pub fn concat_bytes(self) -> Result<Vec<u8>> {
         match self {
             Text(bytes) => Ok(bytes),
             Int(n) => Ok(n.to_string().into_bytes()),
@@ -149,7 +221,7 @@ impl Value {
         }
     }
 
-    fn binary(self, op: &str, rhs: Value) -> Result<Value> {
+    pub fn binary(self, op: &str, rhs: Value) -> Result<Value> {
         Ok(match (op, self, rhs) {
             ("concat", left, right) => {
                 let mut a = left.concat_bytes()?;
@@ -177,12 +249,12 @@ impl Value {
 
     // Numeric strings, objects and other coercible offsets need PHP semantics.
     // PHP stores these offsets as they are. Numeric strings, floats and booleans become other keys.
-    fn plain_offset(&self) -> bool {
+    pub fn plain_offset(&self) -> bool {
         matches!(self, Int(_)) || matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
             .iter().any(|byte| !byte.is_ascii_digit()))
     }
 
-    fn plain_entry(&self, key: &Value) -> Option<&Value> {
+    pub fn plain_entry(&self, key: &Value) -> Option<&Value> {
         if let Array(items) = self {
             return items.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         }
@@ -190,7 +262,7 @@ impl Value {
     }
 
     // Read an array that stays in its Rust local. None means that PHP has to decide.
-    fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
+    pub fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
         let mut value = self;
         for key in keys {
             if !matches!(key, Int(_)) && !key.plain_offset() {
@@ -211,7 +283,7 @@ impl Value {
         }
     }
 
-    fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
+    pub fn nested_isset(&self, outer: &Value, inner: &Value) -> Option<bool> {
         if !matches!(self, Array(_)) || !inner.plain_offset() || !outer.plain_offset() {
             return None;
         }
@@ -224,7 +296,7 @@ impl Value {
 
     // Only descend into native arrays. Any unsupported intermediate value
     // falls back to the original binding without changing the arguments.
-    fn set_path(&mut self, keys: &[Value], value: &Value, coalesce: bool) -> bool {
+    pub fn set_path(&mut self, keys: &[Value], value: &Value, coalesce: bool) -> bool {
         let Array(items) = self else { return false };
         let Some((key, path)) = keys.split_first() else {
             return false;
@@ -249,11 +321,77 @@ impl Value {
         slot.set_path(path, value, coalesce)
     }
 
-    fn is_list(&self) -> bool {
+    // Keys as PHP stores them: integers and non-numeric strings, each once.
+    fn plain_keys(&self) -> bool {
+        let Array(items) = self else { return false };
+        let mut seen = std::collections::HashSet::new();
+        items.iter().all(|(key, _)| {
+            key.plain_offset()
+                && seen.insert(match key {
+                    Int(i) => (true, i.to_le_bytes().to_vec()),
+                    Text(bytes) => (false, bytes.clone()),
+                    _ => return false,
+                })
+        })
+    }
+
+    // PHP 8's == for the pairs whose answer does not depend on numeric strings or floats.
+    fn loose_equals(&self, other: &Value) -> Option<bool> {
+        // Bytes that a numeric string can hold: a string with any other byte is not numeric.
+        let words = |bytes: &[u8]| bytes.iter().any(|b| !matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E' | b' ' | b'\t'..=b'\r'));
+        match (self, other) {
+            (Bool(b), other @ (Null | Bool(_) | Int(_) | Text(_) | Array(_))) | (other @ (Null | Int(_) | Text(_) | Array(_)), Bool(b)) => {
+                Some(*b == other.truthy())
+            }
+            (Text(a), Text(b)) if words(a) || words(b) => Some(a == b),
+            (Int(a), Int(b)) => Some(a == b),
+            (Int(_), Text(text)) | (Text(text), Int(_)) if words(text) => Some(false),
+            (Null, Null) => Some(true),
+            (Null, Text(text)) | (Text(text), Null) => Some(text.is_empty()),
+            (Null, Int(n)) | (Int(n), Null) => Some(*n == 0),
+            (Null, Array(items)) | (Array(items), Null) => Some(items.is_empty()),
+            (Array(_), Int(_) | Text(_)) | (Int(_) | Text(_), Array(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    // [...$a, $b]: s spreads its operand, v appends it.
+    fn spread(kinds: &str, args: &[Value]) -> Option<Value> {
+        if kinds.len() != args.len() {
+            return None;
+        }
+        let mut out: Vec<(Value, Value)> = Vec::new();
+        let mut next = 0;
+        for (kind, arg) in kinds.bytes().zip(args) {
+            if kind == b'v' {
+                out.push((Int(next), arg.clone()));
+                next += 1;
+                continue;
+            }
+            // A Traversable or a coercible key goes to PHP.
+            if !arg.plain_keys() {
+                return None;
+            }
+            let Array(items) = arg else { return None };
+            for (key, item) in items {
+                if let Int(_) = key {
+                    out.push((Int(next), item.clone()));
+                    next += 1;
+                } else if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
+                    slot.1 = item.clone();
+                } else {
+                    out.push((key.clone(), item.clone()));
+                }
+            }
+        }
+        Some(Array(out))
+    }
+
+    pub fn is_list(&self) -> bool {
         matches!(self, Array(items) if items.iter().enumerate().all(|(i, (k, _))| *k == Int(i as i64)))
     }
 
-    fn push_item(&mut self, item: Value) -> Result<()> {
+    pub fn push_item(&mut self, item: Value) -> Result<()> {
         let Array(items) = self else {
             return Err("expected list for append".into());
         };
@@ -261,7 +399,7 @@ impl Value {
         Ok(())
     }
 
-    fn put(&mut self, key: Value, value: Value) -> Result<()> {
+    pub fn put(&mut self, key: Value, value: Value) -> Result<()> {
         let Array(items) = self else {
             return Err("expected array for keyed write".into());
         };
@@ -273,7 +411,7 @@ impl Value {
         Ok(())
     }
     #[track_caller]
-    fn get(&self, key: &Value) -> Result<Value> {
+    pub fn get(&self, key: &Value) -> Result<Value> {
         let line = std::panic::Location::caller().line();
         // PHP indexes strings by byte, including negative offsets from the end.
         if let (Text(bytes), Int(offset)) = (self, key) {
@@ -306,7 +444,7 @@ impl Value {
             .ok_or_else(|| format!("missing array key at generated line {line}").into())
     }
 
-    fn encode(&self, out: &mut String) {
+    pub fn encode(&self, out: &mut String) {
         match self {
             Callback(id) => out.push_str(&format!("c{id} ")),
             Stream(id) => out.push_str(&format!("r{id} ")),
@@ -355,7 +493,7 @@ impl Value {
         }
     }
 
-    fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Result<Self> {
+    pub fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Result<Self> {
         if depth > 64 {
             return Err("nested response".into());
         }
@@ -367,6 +505,18 @@ impl Value {
         Ok(match tag {
             "r" => Stream(data.parse()?),
             "o" => Object(data.parse()?),
+            "h" => {
+                let id = data.parse()?;
+                Response::remember(id, Self::decode(tokens, depth + 1)?)?;
+                Object(id)
+            }
+            "k" => {
+                let id = data.parse()?;
+                let mut next = || Self::decode(tokens, depth + 1);
+                let token = SourceToken { id: next()?, text: next()?, line: next()?, pos: next()?, ignorable: next()? };
+                SOURCE_TOKENS.with_borrow_mut(|all| all.insert(id, token));
+                Object(id)
+            }
             "n" if data.is_empty() => Null,
             "t" if data.is_empty() => Bool(true),
             "f" if data.is_empty() => Bool(false),
@@ -401,7 +551,7 @@ impl Value {
         })
     }
 
-    fn has_key(&self, key: &[u8]) -> bool {
+    pub fn has_key(&self, key: &[u8]) -> bool {
         fn lookup<'a>(value: &'a Value, segment: &[u8]) -> Option<&'a Value> {
             let Array(entries) = value else { return None };
             entries.iter().find_map(|(key, item)| match key {
@@ -418,7 +568,7 @@ impl Value {
                 .is_some()
     }
 
-    fn number(&self) -> Result<f64> {
+    pub fn number(&self) -> Result<f64> {
         match self {
             Float(n) => Ok(*n),
             Int(n) if n.unsigned_abs() <= (1 << 53) => Ok(*n as f64),
@@ -426,7 +576,7 @@ impl Value {
         }
     }
 
-    fn check(&self, method: &str, want: &Value) -> Result<bool> {
+    pub fn check(&self, method: &str, want: &Value) -> Result<bool> {
         Ok(match (method, self, want) {
             ("subsetEqual", Int(a), Int(b)) => a == b,
             ("subsetEqual", Float(a), Int(b)) if b.unsigned_abs() <= (1 << 53) => *a == *b as f64,
@@ -478,12 +628,281 @@ impl Value {
     }
 }
 
-struct ServiceException {
+/// What a test can assert on a response without asking PHP again.
+#[allow(dead_code)]
+pub struct Response {
+    pub status: i64,
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    // None for a streamed or binary response.
+    pub body: Option<Vec<u8>>,
+    pub json: std::cell::OnceCell<Option<Value>>,
+}
+
+impl Response {
+    pub fn remember(id: u64, parts: Value) -> Result<()> {
+        let Array(parts) = parts else { return Err("invalid response".into()) };
+        let mut parts = parts.into_iter().map(|(_, part)| part);
+        let (Some(Int(status)), Some(Array(headers)), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err("invalid response".into());
+        };
+        let mut lines = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            lines.push((name.concat_bytes()?, value.concat_bytes()?));
+        }
+        let body = if let Text(bytes) = body { Some(bytes) } else { None };
+        let response = Self { status, headers: lines, body, json: Default::default() };
+        RESPONSES.with_borrow_mut(|all| all.insert(id, std::rc::Rc::new(response)));
+        Ok(())
+    }
+}
+
+/// A PhpToken. Tests that read source code ask for these many times.
+pub struct SourceToken {
+    pub id: Value,
+    pub text: Value,
+    pub line: Value,
+    pub pos: Value,
+    pub ignorable: Value,
+}
+
+impl SourceToken {
+    // None when PHP must answer: another object, or an argument PHP would reject.
+    pub fn read(op: &str, args: &[Value]) -> Option<Value> {
+        let Some(Object(object)) = args.first() else { return None };
+        SOURCE_TOKENS.with_borrow(|all| {
+            let token = all.get(object)?;
+            match (op, &args[1..]) {
+                ("token_id", []) => Some(token.id.clone()),
+                ("token_text", []) => Some(token.text.clone()),
+                ("token_line", []) => Some(token.line.clone()),
+                ("token_pos", []) => Some(token.pos.clone()),
+                ("token_ignorable", []) => Some(token.ignorable.clone()),
+                ("token_is", [kind]) => token.is(kind).map(Bool),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn is(&self, kind: &Value) -> Option<bool> {
+        match kind {
+            Int(_) => Some(self.id == *kind),
+            Text(_) => Some(self.text == *kind),
+            Array(kinds) => {
+                for (_, kind) in kinds {
+                    if !matches!(kind, Int(_) | Text(_)) {
+                        return None;
+                    }
+                    if self.is(kind)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub struct ServiceException {
     // None for the teardown request, which has no generated binding.
-    binding: Option<usize>,
-    classes: Value,
-    message: Value,
-    exception: Value,
+    pub binding: Option<usize>,
+    pub code: Option<&'static str>,
+    pub classes: Value,
+    pub message: Value,
+    pub exception: Value,
+}
+
+// The part of a string that trim(), ltrim() or rtrim() keeps.
+fn trim_bytes<'a>(op: &str, value: &'a [u8], set: &[u8]) -> &'a [u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    if op != "rtrim" {
+        while start < end && set.contains(&value[start]) {
+            start += 1;
+        }
+    }
+    if op != "ltrim" {
+        while end > start && set.contains(&value[end - 1]) {
+            end -= 1;
+        }
+    }
+    &value[start..end]
+}
+
+fn list_pair(first: Value, second: Value) -> Value {
+    Array(vec![(Int(0), first), (Int(1), second)])
+}
+
+// Name the PHP that threw, so that a failure reads without the generated files.
+pub fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
+    if let Some(service) = error.downcast_mut::<ServiceException>() {
+        if service.binding == Some(id) {
+            service.code = Some(code);
+        }
+    }
+    error
+}
+
+// --- Steps of a translated test --------------------------------------------
+
+// The id of a snippet: its file in the batch, and a hash of the code and its
+// argument names. `cargo laravel-test suite` computes the same one.
+#[allow(dead_code)]
+pub const fn php_id(scope: usize, strict: bool, code: &str) -> usize {
+    let bytes = code.as_bytes();
+    let mut hash: u64 = if strict { 0x9ae1_6a3b_2f90_404f } else { 0xcbf2_9ce4_8422_2325 };
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    (scope << 48) | (hash & 0xffff_ffff_ffff) as usize
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        text(value)
+    }
+}
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Bool(value)
+    }
+}
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Int(value)
+    }
+}
+impl From<&Value> for Value {
+    fn from(value: &Value) -> Self {
+        value.clone()
+    }
+}
+
+/// `php!(app, "$user->update($data)", user, data = array!["name" => "X"])`
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php {
+    ($app:expr, $code:literal; $args:expr) => {{
+        let id = php_id(PHP_FILE, false, $code);
+        $app.php(id, $code, $args)
+    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_ref(php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
+}
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_strict {
+    ($app:expr, $code:literal; $args:expr) => {{
+        let id = php_id(PHP_FILE, true, $code);
+        $app.php(id, $code, $args)
+    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_ref(php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
+}
+/// Like php!, but Rust answers when it can do `$op` with these arguments itself.
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! scalar {
+    ($app:expr, $op:literal, $code:literal; $args:expr) => {{
+        let id = php_id(PHP_FILE, false, $code);
+        $app.php_scalar($op, id, $code, $args)
+    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_scalar_ref($op, php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
+}
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! scalar_strict {
+    ($app:expr, $op:literal, $code:literal; $args:expr) => {{
+        let id = php_id(PHP_FILE, true, $code);
+        $app.php_scalar($op, id, $code, $args)
+    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_scalar_ref($op, php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
+}
+// An argument of the macros above, by reference: a slice of them type-checks and compiles to
+// less than a vec! of clones at each of the many steps of a batch.
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_ref {
+    ($name:ident) => {
+        &$name
+    };
+    ($name:ident = $value:expr) => {
+        &Value::from($value)
+    };
+}
+/// A PHP string with values in place of each {}: text!(app, "/users/{}", &id)?
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! text {
+    ($app:expr, $format:literal $(, $value:expr)* $(,)?) => {{
+        let values = vec![$(Value::from($value)),*];
+        $app.format_text($format, values)
+    }};
+}
+/// An enum of the application, with PHP's case names:
+/// `php_enum! { pub enum Status: &'static str { ACTIVE = "active" } }`
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_enum {
+    (pub enum $name:ident { $($case:ident),* $(,)? }) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($case),* }
+        impl $name {
+            pub const CASES: &'static [Self] = &[$(Self::$case),*];
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$case => stringify!($case)),* }
+            }
+        }
+    };
+    (pub enum $name:ident: $type:ty { $($case:ident = $value:expr),* $(,)? }) => {
+        php_enum! { pub enum $name { $($case),* } }
+        impl $name {
+            pub fn value(self) -> $type {
+                match self { $(Self::$case => $value),* }
+            }
+        }
+    };
+}
+// The suite build reads these: imports and functions of the generated PHP.
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_use {
+    ($($name:tt)*) => {};
+}
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_items {
+    ($code:literal) => {};
+}
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_items_strict {
+    ($code:literal) => {};
+}
+/// A PHP array with keys.
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! array {
+    ($($key:expr => $value:expr),* $(,)?) => {
+        Array(vec![$((Value::from($key), Value::from($value))),*])
+    };
+}
+/// A PHP list.
+#[allow(unused_macros)]
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! list {
+    ($($value:expr),* $(,)?) => {
+        Array([$(Value::from($value)),*].into_iter().enumerate().map(|(i, v): (usize, Value)| (Int(i as i64), v)).collect())
+    };
 }
 
 // Keep the full PHP values for exception matching and callbacks, but never
@@ -497,6 +916,7 @@ impl std::fmt::Debug for ServiceException {
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.binding {
+            Some(_) if self.code.is_some() => write!(out, "ServiceException at `{}`", self.code.unwrap_or_default())?,
             Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
             None => write!(out, "ServiceException at PHP teardown")?,
         }
@@ -521,7 +941,7 @@ impl std::fmt::Display for ServiceException {
 impl std::error::Error for ServiceException {}
 
 #[derive(Debug)]
-struct Skipped(String);
+pub struct Skipped(String);
 
 impl std::fmt::Display for Skipped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -531,14 +951,91 @@ impl std::fmt::Display for Skipped {
 
 impl std::error::Error for Skipped {}
 
-fn skip_case(reason: Value) -> Result<()> {
+// The suite build writes a step's `?` as `.or_raise()`: an early return costs the type and
+// borrow checker more than a call, in every step of every test. A raised error unwinds to
+// the nearest `catching` (a PHP catch, an exception expectation, a PHP callback) or to the
+// batch runner, which reports it as the returned error it was before. The error stays in
+// this thread; the unwind carries its number. resume_unwind skips the panic hook.
+pub struct Raised(u64);
+
+thread_local! {
+    static RAISED: std::cell::RefCell<Vec<(u64, Box<dyn std::error::Error>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Raised {
+    fn take(&self) -> Box<dyn std::error::Error> {
+        RAISED
+            .with_borrow_mut(|raised| raised.iter().position(|(id, _)| *id == self.0).map(|at| raised.swap_remove(at).1))
+            .unwrap_or_else(|| "a raised error was lost".into())
+    }
+}
+
+// An unwind that a cleanup replaced with its own error drops the first one here.
+impl Drop for Raised {
+    fn drop(&mut self) {
+        let id = self.0;
+        let _ = RAISED.try_with(|raised| raised.borrow_mut().retain(|(other, _)| *other != id));
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn raise(error: Box<dyn std::error::Error>) -> ! {
+    let id = NEXT_RAISED.get();
+    NEXT_RAISED.set(id + 1);
+    RAISED.with_borrow_mut(|raised| raised.push((id, error)));
+    std::panic::resume_unwind(Box::new(Raised(id)))
+}
+
+pub trait OrRaise<T> {
+    fn or_raise(self) -> T;
+}
+
+impl<T, E: Into<Box<dyn std::error::Error>>> OrRaise<T> for std::result::Result<T, E> {
+    #[inline]
+    fn or_raise(self) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => raise(error.into()),
+        }
+    }
+}
+
+/// The error of a raised unwind, or the payload of any other panic.
+pub fn raised(
+    payload: Box<dyn std::any::Any + Send>,
+) -> std::result::Result<Box<dyn std::error::Error>, Box<dyn std::any::Any + Send>> {
+    payload.downcast::<Raised>().map(|raised| raised.take())
+}
+
+fn catch_raised(body: &mut dyn FnMut()) -> Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => Ok(()),
+        Err(payload) => match raised(payload) {
+            Ok(error) => Err(error),
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+    }
+}
+
+/// Run a body whose error someone inspects, returning a raised error as before. Rust
+/// assertion failures keep unwinding.
+pub fn catching<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut body = Some(body);
+    let mut result = None;
+    catch_raised(&mut || result = body.take().map(|body| body()))?;
+    result.unwrap_or_else(|| Err("a caught body did not run".into()))
+}
+
+pub fn skip_case(reason: Value) -> Result<()> {
     let Text(bytes) = reason else {
         return Err("skip reason must be text".into());
     };
     Err(Box::new(Skipped(String::from_utf8(bytes)?)))
 }
 
-fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
+pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
         let error = error.downcast::<ServiceException>()?;
@@ -554,11 +1051,11 @@ fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) 
     Ok(())
 }
 
-fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
+pub fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     checked_exception(result, class, message).map(|_| ())
 }
 
-fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
+pub fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
     let error = result
         .err()
         .ok_or("service did not throw")?
@@ -576,12 +1073,12 @@ fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -
     Ok(error.exception)
 }
 
-type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
+pub type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
 
 // Closing a duplicate descriptor alone leaves the read half holding a writer.
 // PHP must observe EOF even when Rust is still draining a failed case.
 #[cfg(unix)]
-struct SocketWriter(std::os::unix::net::UnixStream);
+pub struct SocketWriter(std::os::unix::net::UnixStream);
 
 #[cfg(unix)]
 impl Write for SocketWriter {
@@ -603,21 +1100,23 @@ impl Drop for SocketWriter {
 
 // Only completed, acknowledged sessions may return their transport to the pool.
 // Each libtest process serves one suite. Never cache callbacks or object handles.
-struct IdleChannel {
-    input: Box<dyn Write + Send>,
-    reader: BufReader<Box<dyn std::io::Read + Send>>,
-    lease: std::fs::File,
+pub struct IdleChannel {
+    pub input: Box<dyn Write + Send>,
+    pub reader: BufReader<Box<dyn std::io::Read + Send>>,
+    pub lease: std::fs::File,
 }
 // Storage::fake clears a disk shared by all PHP workers of this test binary.
-static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
+pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
+// Class constants without handles, by step: the same in every PHP process of the suite.
+pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // Application-created exports use PHP's own sys_get_temp_dir(). Only a
 // fresh CLI process can give it a case-local root before PHP starts.
-struct CaseDirectory(std::path::PathBuf);
+pub struct CaseDirectory(std::path::PathBuf);
 
 impl CaseDirectory {
-    fn create() -> Result<Self> {
+    pub fn create() -> Result<Self> {
         let root = std::env::temp_dir().canonicalize()?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -639,23 +1138,134 @@ impl Drop for CaseDirectory {
     }
 }
 
-pub(crate) struct Application {
-    tokens: std::collections::HashMap<usize, Value>,
-    _directory: Option<CaseDirectory>,
-    helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
-    callbacks: Vec<CallbackFn>,
-    depth: usize,
-    child: Option<Child>,
-    persistent: bool,
-    input: Option<Box<dyn Write + Send>>,
-    reader: BufReader<Box<dyn std::io::Read + Send>>,
+pub struct Application {
+    pub helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
+    // Factories reach the application of their case without naming it, as Laravel's do.
+    pub shared: std::rc::Rc<std::cell::RefCell<Connection>>,
+}
+
+pub struct Connection {
+    pub tokens: std::collections::HashMap<usize, Value>,
+    pub _directory: Option<CaseDirectory>,
+    pub callbacks: Vec<CallbackFn>,
+    pub depth: usize,
+    pub child: Option<Child>,
+    pub persistent: bool,
+    pub input: Option<Box<dyn Write + Send>>,
+    pub reader: BufReader<Box<dyn std::io::Read + Send>>,
     // Drop the lease after closing both ends of the case's transport.
-    lease: Option<std::fs::File>,
+    pub lease: Option<std::fs::File>,
 }
 
 // PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
+// Counts the assertions a case executed.
+pub type Checks = std::rc::Rc<std::cell::Cell<usize>>;
+pub trait RecordChecks {
+    fn record(&self, count: usize);
+    fn report(&self);
+    fn finish(&self, setup: usize) -> Result<()>;
+    fn expect(&self, value: impl Into<Value>) -> Expectation;
+}
+impl RecordChecks for Checks {
+    fn record(&self, count: usize) {
+        self.set(self.get() + count);
+    }
+    fn report(&self) {
+        self.record(ASSERTED.get());
+        report_checks(CASE.get(), self);
+    }
+    fn finish(&self, setup: usize) -> Result<()> {
+        finish_checks(CASE.get(), self, setup)
+    }
+    fn expect(&self, value: impl Into<Value>) -> Expectation {
+        self.record(1);
+        Expectation { value: value.into(), negated: false }
+    }
+}
+/// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
+/// itself fails, such as one that PHP rejects.
+pub struct Expectation {
+    pub value: Value,
+    pub negated: bool,
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! expectations {
+    ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),*) => {
+        #[allow(dead_code)]
+        impl Expectation {
+            $(#[track_caller]
+            pub fn $name(self) -> Result<()> {
+                self.matches($php, Null)
+            })*
+            $(#[track_caller]
+            pub fn $with(self, want: impl Into<Value>) -> Result<()> {
+                self.matches($php_with, want.into())
+            })*
+        }
+    };
+}
+expectations! {
+    to_be_null "toBeNull", to_be_true "toBeTrue", to_be_false "toBeFalse", to_be_empty "toBeEmpty", to_be_string "toBeString",
+    to_be_array "toBeArray", to_be_int "toBeInt", to_be_bool "toBeBool", to_be_float "toBeFloat", to_be_falsy "toBeFalsy",
+    to_be_truthy "toBeTruthy";
+    to_be "toBe", to_contain "toContain", to_have_count "toHaveCount", to_have_key "toHaveKey", to_start_with "toStartWith",
+    to_end_with "toEndWith", to_be_greater_than "toBeGreaterThan", to_be_less_than "toBeLessThan",
+    to_be_greater_than_or_equal "toBeGreaterThanOrEqual", to_be_less_than_or_equal "toBeLessThanOrEqual"
+}
 #[allow(dead_code)]
-fn without_checks() -> Result<()> {
+impl Expectation {
+    pub fn not(mut self) -> Self {
+        self.negated = !self.negated;
+        self
+    }
+    #[track_caller]
+    pub fn matches(self, matcher: &str, want: Value) -> Result<()> {
+        if self.value.check(matcher, &want)? == self.negated {
+            let short = |value: &Value| {
+                let text = match value {
+                    Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
+                    other => format!("{other:?}"),
+                };
+                if text.chars().count() > 400 { text.chars().take(400).chain("...".chars()).collect() } else { text }
+            };
+            let not = if self.negated { "not " } else { "" };
+            panic!("{not}{matcher}: got {}, expected {}", short(&self.value), short(&want));
+        }
+        Ok(())
+    }
+}
+thread_local! {
+    // The case this thread runs. The batch runner sets it before each one.
+    pub static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    // How long the case waited for a PHP process. It is not part of its duration.
+    pub static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    pub static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+    // The HTTP responses of the case, by object. PHP sends each one once.
+    pub static RESPONSES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Response>>> = Default::default();
+    pub static SOURCE_TOKENS: std::cell::RefCell<std::collections::HashMap<u64, SourceToken>> = Default::default();
+    // The assertions that test responses and the database count themselves.
+    pub static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[allow(dead_code)]
+pub fn report_checks(case: &str, checks: &Checks) {
+    if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
+        eprintln!("{case}: {} checks", checks.get());
+    }
+}
+// A case whose body ran no assertion fails, as PHPUnit reports it risky.
+#[allow(dead_code)]
+pub fn finish_checks(case: &str, checks: &Checks, setup: usize) -> Result<()> {
+    if checks.get() == setup {
+        without_checks()?;
+    }
+    report_checks(case, checks);
+    Ok(())
+}
+#[allow(dead_code)]
+pub fn without_checks() -> Result<()> {
+    if ASSERTED.get() > 0 {
+        return Ok(());
+    }
     if std::env::var("UNIT_ALLOW_RISKY").as_deref() == Ok("1") {
         eprintln!("RISKY test body executed no checks");
         return Ok(());
@@ -665,11 +1275,24 @@ fn without_checks() -> Result<()> {
 
 impl Application {
     #[allow(dead_code)]
-    fn helper_context(&mut self) -> &mut Self {
+    pub fn helper_context(&mut self) -> &mut Self {
         self
     }
 
-    fn isolated() -> Result<Self> {
+    pub fn with(connection: Connection) -> Self {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(connection));
+        CURRENT.set(std::rc::Rc::downgrade(&shared));
+        Self { helper_locals: Default::default(), shared }
+    }
+
+    /// The application of the case that this thread runs.
+    #[allow(dead_code)]
+    pub fn current() -> Result<Self> {
+        let shared = CURRENT.with_borrow(std::rc::Weak::upgrade).ok_or("no application is running")?;
+        Ok(Self { helper_locals: Default::default(), shared })
+    }
+
+    pub fn isolated() -> Result<Self> {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some() {
             // The benchmark supervisor rotates sys_temp_dir in a fresh child.
             // Never opt into this on a persistent channel or a shared slot.
@@ -684,19 +1307,188 @@ impl Application {
         Self::cli(Some(CaseDirectory::create()?), None)
     }
 
-    fn start() -> Result<Self> {
+    #[allow(dead_code)]
+    pub fn for_case() -> Result<Self> {
+        Self::start_case(CASE.get())
+    }
+
+    #[allow(dead_code)]
+    pub fn for_isolated_case() -> Result<Self> {
+        Self::start_isolated(CASE.get())
+    }
+
+    #[allow(dead_code)]
+    pub fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+        self.scalar(op, id, args).map_err(|error| located(error, id, code))
+    }
+
+    // scalar! with its arguments by reference.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn php_scalar_ref(&mut self, op: &str, id: usize, code: &'static str, args: &[&Value]) -> Result<Value> {
+        self.php_scalar(op, id, code, args.iter().map(|&value| value.clone()).collect())
+    }
+
+    // PHP functions that Rust answers exactly for these operands. None leaves them to PHP.
+    pub(crate) fn native(op: &str, args: &[Value]) -> Option<Value> {
+        if let Some(kinds) = op.strip_prefix("spread:") {
+            return Value::spread(kinds, args);
+        }
+        Some(match (op, args) {
+            // === compares scalars as Rust does: NaN differs from itself and 0.0 equals -0.0.
+            ("contains", [needle @ (Null | Bool(_) | Int(_) | Float(_) | Text(_)), Array(items), Bool(true)]) => {
+                Bool(items.iter().any(|(_, item)| item == needle))
+            }
+            ("contains", [needle, Array(items)] | [needle, Array(items), Bool(false)]) => {
+                let mut found = false;
+                for (_, item) in items {
+                    found |= needle.loose_equals(item)?;
+                }
+                Bool(found)
+            }
+            ("ltrim" | "rtrim" | "trim", [Text(value)]) => Text(trim_bytes(op, value, b" \n\r\t\x0b\0").to_vec()),
+            ("ltrim" | "rtrim" | "trim", [Text(value), Text(set)]) if !set.windows(2).any(|pair| pair == b"..") => {
+                Text(trim_bytes(op, value, set).to_vec())
+            }
+            ("implode", [Text(separator), Array(items)]) => {
+                let mut joined = Vec::new();
+                for (i, (_, item)) in items.iter().enumerate() {
+                    if i > 0 {
+                        joined.extend_from_slice(separator);
+                    }
+                    match item {
+                        Text(_) | Int(_) | Bool(_) | Null => joined.extend(item.clone().concat_bytes().ok()?),
+                        _ => return None,
+                    }
+                }
+                Text(joined)
+            }
+            ("str_replace", [Text(search), Text(replace), Text(subject)]) if !search.is_empty() => {
+                let mut out = Vec::with_capacity(subject.len());
+                let mut rest = subject.as_slice();
+                while let Some(at) = rest.windows(search.len()).position(|part| part == search.as_slice()) {
+                    out.extend_from_slice(&rest[..at]);
+                    out.extend_from_slice(replace);
+                    rest = &rest[at + search.len()..];
+                }
+                out.extend_from_slice(rest);
+                Text(out)
+            }
+            ("key_exists", [key @ (Int(_) | Text(_)), array @ Array(items)]) if key.plain_offset() && array.plain_keys() => {
+                Bool(items.iter().any(|(k, _)| k == key))
+            }
+            ("unique", [array @ Array(items)]) if array.plain_keys() => {
+                // SORT_STRING: the first of the values with the same text stays, with its key.
+                let mut seen = std::collections::HashSet::new();
+                let mut kept = Vec::with_capacity(items.len());
+                for (key, item) in items {
+                    if !matches!(item, Text(_) | Int(_) | Bool(_) | Null) {
+                        return None;
+                    }
+                    if seen.insert(item.clone().concat_bytes().ok()?) {
+                        kept.push((key.clone(), item.clone()));
+                    }
+                }
+                Array(kept)
+            }
+            ("pop_pair", [array @ Array(items)]) if array.plain_keys() => {
+                let mut items = items.clone();
+                let last = items.pop().map_or(Null, |(_, item)| item);
+                list_pair(last, Array(items))
+            }
+            ("shift_pair", [array @ Array(items)]) if array.plain_keys() => {
+                let mut items = items.clone();
+                let first = if items.is_empty() { Null } else { items.remove(0).1 };
+                // The integer keys start again from 0.
+                let mut next = 0;
+                for (key, _) in &mut items {
+                    if let Int(_) = key {
+                        *key = Int(next);
+                        next += 1;
+                    }
+                }
+                list_pair(first, Array(items))
+            }
+            ("push_pair", [array @ Array(_), values @ ..]) if array.is_list() => {
+                let mut array = array.clone();
+                for value in values {
+                    array.push_item(value.clone()).ok()?;
+                }
+                let Array(items) = &array else { return None };
+                list_pair(Int(items.len() as i64), array)
+            }
+            // Like the loop accumulators: a list takes the next index, which PHP would also give it.
+            ("append", [array @ Array(_), item]) if array.is_list() => {
+                let mut array = array.clone();
+                array.push_item(item.clone()).ok()?;
+                array
+            }
+            ("append_nested", [array @ Array(_), key, item]) if key.plain_offset() && array.plain_keys() => {
+                let inner = match array.plain_entry(key) {
+                    None | Some(Null) => Array(vec![(Int(0), item.clone())]),
+                    Some(inner) if inner.is_list() => {
+                        let mut inner = inner.clone();
+                        inner.push_item(item.clone()).ok()?;
+                        inner
+                    }
+                    Some(_) => return None,
+                };
+                let mut array = array.clone();
+                array.put(key.clone(), inner).ok()?;
+                array
+            }
+            ("cast_string", [Text(_) | Int(_) | Bool(_) | Null]) => Text(args[0].clone().concat_bytes().ok()?),
+            _ => return None,
+        })
+    }
+
+    pub fn format_text(&mut self, format: &str, values: Vec<Value>) -> Result<Value> {
+        let mut out = Vec::new();
+        let mut values = values.into_iter();
+        let mut chars = format.chars();
+        let mut buffer = [0; 4];
+        while let Some(c) = chars.next() {
+            if !matches!(c, '{' | '}') {
+                out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+                continue;
+            }
+            // {{ and }} are braces; {} takes the next value.
+            if chars.next() == Some(c) {
+                out.push(c as u8);
+                continue;
+            }
+            let value = values.next().ok_or("missing text value")?;
+            let value = if matches!(value, Text(_) | Int(_)) { value } else { self.call((1 << 62) | 5, vec![value])? };
+            out.extend(value.concat_bytes()?);
+        }
+        Ok(Text(out))
+    }
+
+    /// A case that needs its own PHP process. A pool runs it in a private slot,
+    /// which the batch report lists; elsewhere it starts PHP itself.
+    #[allow(dead_code)]
+    pub fn start_isolated(name: &'static str) -> Result<Self> {
+        if std::env::var_os("UNIT_OCTANE_DIR").is_some()
+            && std::env::var_os("UNIT_OCTANE_CHANNELS").is_some()
+        {
+            return Self::start_case(name);
+        }
+        Self::isolated()
+    }
+
+    pub fn start() -> Result<Self> {
         Self::start_with(None)
     }
 
-    pub(crate) fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
+    pub fn start_with(bindings: Option<&std::path::Path>) -> Result<Self> {
         Self::open(bindings, "")
     }
 
-    fn start_case(name: &'static str) -> Result<Self> {
+    pub fn start_case(name: &'static str) -> Result<Self> {
         Self::open(None, name)
     }
 
-    fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
+    pub fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -709,84 +1501,93 @@ impl Application {
             } else {
                 String::new()
             };
-            let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-            let available = if reuse { idle.pop() } else { None };
-            if let Some(mut channel) = available {
-                drop(idle);
-                writeln!(channel.input, "keep {suite}{suffix}")?;
-                return Ok(Self {
-                    _directory: None,
-                    child: None,
-                    persistent: true,
-                    input: Some(channel.input),
-                    reader: channel.reader,
-                    lease: Some(channel.lease),
-                    tokens: Default::default(),
-                    helper_locals: Default::default(),
-                    callbacks: Vec::new(),
-                    depth: 0,
-                });
-            }
-            for i in 0..workers {
-                let lease = File::open(dir.join(format!("{i}.lock")))?;
-                match lease.try_lock() {
-                    Ok(()) => (),
-                    Err(std::fs::TryLockError::WouldBlock) => continue,
-                    Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            // Two binaries can share the slots. Wait for one that the other gives back.
+            let shared = std::env::var_os("UNIT_OCTANE_SHARED").is_some();
+            let asked = std::time::Instant::now();
+            loop {
+                let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
+                let available = if reuse { idle.pop() } else { None };
+                if let Some(mut channel) = available {
+                    drop(idle);
+                    WAITED.set(asked.elapsed());
+                    writeln!(channel.input, "keep {suite}{suffix}")?;
+                    return Ok(Self::with(Connection {
+                        _directory: None,
+                        child: None,
+                        persistent: true,
+                        input: Some(channel.input),
+                        reader: channel.reader,
+                        lease: Some(channel.lease),
+                        tokens: Default::default(),
+                        callbacks: Vec::new(),
+                        depth: 0,
+                    }));
+                }
+                for i in 0..workers {
+                    let lease = File::open(dir.join(format!("{i}.lock")))?;
+                    match lease.try_lock() {
+                        Ok(()) => (),
+                        Err(std::fs::TryLockError::WouldBlock) => continue,
+                        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+                    }
+                    drop(idle);
+                    WAITED.set(asked.elapsed());
+                    let command = if reuse { "keep" } else { "case" };
+                    let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
+                        if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
+                            let mut socket =
+                                std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
+                            writeln!(socket, "{command} {suite}{suffix}")?;
+                            (
+                                Box::new(SocketWriter(socket.try_clone()?)),
+                                Box::new(socket),
+                            )
+                        } else {
+                            let mut writer = File::options()
+                                .write(true)
+                                .open(dir.join(format!("{i}.in")))?;
+                            writeln!(writer, "{command} {suite}{suffix}")?;
+                            (
+                                Box::new(writer),
+                                Box::new(File::open(dir.join(format!("{i}.out")))?),
+                            )
+                        };
+                    let mut reader = BufReader::new(output);
+                    // A failed reusable child may have reverted to per-case forks.
+                    let persistent = if reuse {
+                        let mut mode = String::new();
+                        reader.read_line(&mut mode)?;
+                        match mode.as_str() {
+                            "reuse\n" => true,
+                            "isolated\n" => false,
+                            _ => return Err("missing worker mode".into()),
+                        }
+                    } else {
+                        false
+                    };
+                    return Ok(Self::with(Connection {
+                        _directory: None,
+                        child: None,
+                        persistent,
+                        input: Some(input),
+                        reader,
+                        lease: Some(lease),
+                        tokens: Default::default(),
+                        callbacks: Vec::new(),
+                        depth: 0,
+                    }));
                 }
                 drop(idle);
-                let command = if reuse { "keep" } else { "case" };
-                let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
-                    if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
-                        let mut socket =
-                            std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
-                        writeln!(socket, "{command} {suite}{suffix}")?;
-                        (
-                            Box::new(SocketWriter(socket.try_clone()?)),
-                            Box::new(socket),
-                        )
-                    } else {
-                        let mut writer = File::options()
-                            .write(true)
-                            .open(dir.join(format!("{i}.in")))?;
-                        writeln!(writer, "{command} {suite}{suffix}")?;
-                        (
-                            Box::new(writer),
-                            Box::new(File::open(dir.join(format!("{i}.out")))?),
-                        )
-                    };
-                let mut reader = BufReader::new(output);
-                // A failed reusable child may have reverted to per-case forks.
-                let persistent = if reuse {
-                    let mut mode = String::new();
-                    reader.read_line(&mut mode)?;
-                    match mode.as_str() {
-                        "reuse\n" => true,
-                        "isolated\n" => false,
-                        _ => return Err("missing worker mode".into()),
-                    }
-                } else {
-                    false
-                };
-                return Ok(Self {
-                    _directory: None,
-                    child: None,
-                    persistent,
-                    input: Some(input),
-                    reader,
-                    lease: Some(lease),
-                    tokens: Default::default(),
-                    helper_locals: Default::default(),
-                    callbacks: Vec::new(),
-                    depth: 0,
-                });
+                if !shared {
+                    return Err("No free Octane slot".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            return Err("No free Octane slot".into());
         }
         Self::cli(None, bindings)
     }
 
-    fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
+    pub fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
         let bindings = match bindings {
             Some(path) => path.to_owned(),
             None => std::env::current_exe()?.with_file_name("bindings.php"),
@@ -794,7 +1595,7 @@ impl Application {
         Self::spawn(directory, bindings, Command::new("php"))
     }
 
-    fn spawn(
+    pub fn spawn(
         directory: Option<CaseDirectory>,
         bindings: std::path::PathBuf,
         mut command: Command,
@@ -819,7 +1620,7 @@ impl Application {
             .spawn()?;
         let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
             as Box<dyn std::io::Read + Send>);
-        Ok(Self {
+        Ok(Self::with(Connection {
             input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
             _directory: directory,
             child: Some(child),
@@ -827,44 +1628,51 @@ impl Application {
             lease: None,
             reader,
             tokens: Default::default(),
-            helper_locals: Default::default(),
             callbacks: Vec::new(),
             depth: 0,
-        })
+        }))
     }
 
-    fn register(
+    pub fn register(
         &mut self,
         callback: impl Fn(&mut Self, Vec<Value>) -> Result<Value> + 'static,
     ) -> Value {
-        let id = self.callbacks.len();
-        self.callbacks.push(std::rc::Rc::new(callback));
+        let callbacks = &mut self.shared.borrow_mut().callbacks;
+        let id = callbacks.len();
+        callbacks.push(std::rc::Rc::new(callback));
         Callback(id)
     }
 
-    fn dispatch(&mut self, request: &str) -> Result<Value> {
-        if self.depth >= 32 {
+    pub fn dispatch(&mut self, request: &str) -> Result<Value> {
+        if self.shared.borrow().depth >= 32 {
             return Err("callback recursion limit".into());
         }
         let mut words = request.trim_end().split(' ');
         let id: usize = words.next().ok_or("missing callback id")?.parse()?;
-        let handler = self.callbacks.get(id).ok_or("unknown callback")?.clone();
+        let handler = self.shared.borrow().callbacks.get(id).ok_or("unknown callback")?.clone();
         let mut args = Vec::new();
         while words.clone().next().is_some() {
             args.push(Value::decode(&mut words, 0)?);
         }
-        self.depth += 1;
-        let result = handler(self, args);
-        self.depth -= 1;
+        self.shared.borrow_mut().depth += 1;
+        // PHP sees the callback's error, raised or returned, as before.
+        let result = catching(|| handler(self, args));
+        self.shared.borrow_mut().depth -= 1;
         result
     }
 
     // Keep common token-loop operations local. PHP handles coercions and overflow.
-    fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub fn scalar(&mut self, op: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        if op.starts_with("token_") {
+            if let Some(value) = SourceToken::read(op, &args) {
+                return Ok(value);
+            }
+            return self.call(id, args);
+        }
         // Exact parameter types need no PHP coercion, even in strict mode.
         if matches!(
             (op, args.as_slice()),
-            ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
+            ("bool", [Bool(_)]) | ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
         ) {
             return args
                 .into_iter()
@@ -888,6 +1696,9 @@ impl Application {
             }
             return self.call(id, args);
         }
+        if let Some(value) = Self::native(op, &args) {
+            return Ok(value);
+        }
         let local = match (op, args.as_slice()) {
             ("lookup", [root, keys @ ..]) if keys.iter().all(Value::plain_offset) => {
                 let mut value = root;
@@ -907,17 +1718,14 @@ impl Application {
             }
             ("isset_nested", [root, inner, outer]) => root.nested_isset(outer, inner).map(Bool),
             ("token", []) => {
-                if let Some(value) = self.tokens.get(&id) {
+                if let Some(value) = self.shared.borrow().tokens.get(&id) {
                     return Ok(value.clone());
                 }
                 let value = self.call(id, args)?;
-                self.tokens.insert(id, value.clone());
+                self.shared.borrow_mut().tokens.insert(id, value.clone());
                 return Ok(value);
             }
             ("array", [v]) => Some(Bool(matches!(v, Array(_)))),
-            ("contains", [v @ (Int(_) | Text(_)), Array(items), Bool(true)]) => {
-                Some(Bool(items.iter().any(|(_, item)| item == v)))
-            }
             ("concat", [Text(_) | Int(_), Text(_) | Int(_)]) => {
                 let mut operands = args.into_iter();
                 let left = operands.next().ok_or("missing left operand")?;
@@ -942,6 +1750,9 @@ impl Application {
             ("strlen", [Text(value)]) => Some(Int(value.len() as i64)),
             ("starts", [Text(value), Text(prefix)]) => Some(Bool(value.starts_with(prefix))),
             ("ends", [Text(value), Text(suffix)]) => Some(Bool(value.ends_with(suffix))),
+            ("strrchr", [Text(value), Text(needle)]) if needle.len() == 1 => Some(
+                value.iter().rposition(|byte| *byte == needle[0]).map_or(Bool(false), |at| Text(value[at..].to_vec())),
+            ),
             ("is_string", [v]) => Some(Bool(matches!(v, Text(_)))),
             ("strpos", [Text(value), Text(needle)]) if !needle.is_empty() && needle.len() <= 32 => {
                 let found = value.windows(needle.len()).position(|part| part == needle);
@@ -1005,7 +1816,7 @@ impl Application {
         self.call(id, args)
     }
 
-    pub(crate) fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
+    pub fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
@@ -1014,16 +1825,47 @@ impl Application {
         self.request(Some(id), &input)
     }
 
+    pub fn write(&self, frame: &str) -> Result<()> {
+        let mut connection = self.shared.borrow_mut();
+        connection.input.as_mut().ok_or("missing input pipe")?.write_all(frame.as_bytes())?;
+        Ok(())
+    }
+
+    // PHP starts a case with the handle of its test object, which a step reads as $this.
+    fn remember_test(&mut self, line: &str) -> Result<()> {
+        let mut tokens = line.trim_end().split(' ');
+        let test = Value::decode(&mut tokens, 0)?;
+        self.shared.borrow_mut().tokens.insert(usize::MAX, test);
+        Ok(())
+    }
+
+    /// The test object of the case, without a call: the first frame of PHP carries it.
+    /// Null when the bootstrap returned none.
+    pub fn test_object(&mut self) -> Result<Value> {
+        if !self.shared.borrow().tokens.contains_key(&usize::MAX) {
+            let mut line = String::new();
+            if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
+                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+            }
+            self.remember_test(line.strip_prefix("@ ").ok_or("expected the test object of the case")?)?;
+        }
+        Ok(self.shared.borrow().tokens.get(&usize::MAX).cloned().unwrap_or(Null))
+    }
+
     // Serve callbacks until PHP answers the request.
-    fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
-        self.input
-            .as_mut()
-            .ok_or("missing input pipe")?
-            .write_all(input.as_bytes())?;
+    pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
+        self.write(input)?;
         let mut line = String::new();
         loop {
             line.clear();
-            self.reader.read_line(&mut line)?;
+            if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
+                // PHP wrote why to its error output, just before this case's result.
+                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+            }
+            if let Some(test) = line.strip_prefix("@ ") {
+                self.remember_test(test)?;
+                continue;
+            }
             let Some(request) = line.strip_prefix("? ") else {
                 break;
             };
@@ -1037,16 +1879,13 @@ impl Application {
                         answer = String::from("! ");
                         service.exception.encode(&mut answer);
                     } else {
-                        self.input.take();
+                        self.shared.borrow_mut().input.take();
                         return Err(error);
                     }
                 }
             }
             answer.push('\n');
-            self.input
-                .as_mut()
-                .ok_or("missing callback pipe")?
-                .write_all(answer.as_bytes())?;
+            self.write(&answer)?;
         }
         if let Some(rest) = line.strip_prefix("! ") {
             let mut fields = rest.trim_end().split(' ');
@@ -1058,6 +1897,7 @@ impl Application {
             }
             return Err(Box::new(ServiceException {
                 binding,
+                code: None,
                 classes,
                 message,
                 exception,
@@ -1071,39 +1911,41 @@ impl Application {
         Ok(value)
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
         // be Rust closures, so run them while this side still serves callbacks.
         self.request(None, "teardown\n")?;
-        if let Some(mut child) = self.child.take() {
-            self.input.take();
+        let mut connection = self.shared.borrow_mut();
+        let connection = &mut *connection;
+        if let Some(mut child) = connection.child.take() {
+            connection.input.take();
             if !child.wait()?.success() {
                 return Err("service failed".into());
             }
         } else {
             writeln!(
-                self.input.as_mut().ok_or("missing worker stream")?,
+                connection.input.as_mut().ok_or("missing worker stream")?,
                 "finish"
             )?;
             // Close before the isolated supervisor opens its next FIFO.
-            if !self.persistent {
-                self.input.take();
+            if !connection.persistent {
+                connection.input.take();
             }
             let mut line = String::new();
-            self.reader.read_line(&mut line)?;
+            connection.reader.read_line(&mut line)?;
             if line != "done\n" {
                 return Err("Octane task did not finish".into());
             }
             line.clear();
-            self.reader.read_line(&mut line)?;
-            if self.persistent && line == "ready\n" {
+            connection.reader.read_line(&mut line)?;
+            if connection.persistent && line == "ready\n" {
                 let channel = IdleChannel {
-                    input: self.input.take().ok_or("missing worker stream")?,
+                    input: connection.input.take().ok_or("missing worker stream")?,
                     reader: std::mem::replace(
-                        &mut self.reader,
+                        &mut connection.reader,
                         BufReader::with_capacity(0, Box::new(std::io::empty())),
                     ),
-                    lease: self.lease.take().ok_or("missing worker lease")?,
+                    lease: connection.lease.take().ok_or("missing worker lease")?,
                 };
                 IDLE.lock()
                     .map_err(|_| "worker selection failed")?
@@ -1113,14 +1955,27 @@ impl Application {
             } else {
                 // ok is the supervisor's last frame after waitpid. Close our reader
                 // while holding the lease instead of waiting for a second FIFO EOF.
-                self.reader = BufReader::with_capacity(0, Box::new(std::io::empty()));
+                connection.reader = BufReader::with_capacity(0, Box::new(std::io::empty()));
             }
         }
         Ok(())
     }
 }
 
-impl Drop for Application {
+/// This thread has no more cases. Give its PHP process back and tell the pool,
+/// which starts the next binary on it.
+#[allow(dead_code)]
+pub fn retire_worker() {
+    #[cfg(unix)]
+    if std::env::var_os("UNIT_OCTANE_SHARED").is_some() {
+        if let Ok(mut pool) = std::fs::File::options().write(true).open("/dev/fd/3") {
+            let _ = pool.write_all(b".");
+        }
+        drop(IDLE.lock().ok().and_then(|mut idle| idle.pop()));
+    }
+}
+
+impl Drop for Connection {
     fn drop(&mut self) {
         self.input.take();
         if let Some(child) = self.child.as_mut() {
@@ -1133,7 +1988,7 @@ impl Drop for Application {
     }
 }
 
-fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
+pub fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) -> Result<()> {
     let Array(rows) = rows else {
         return Err("invalid architecture facts".into());
     };
@@ -1156,6 +2011,8 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
             "toHaveMethod" => row
                 .get(&Int(4))?
                 .check("toContain", &text(target.to_ascii_lowercase().as_str()))?,
+            // Pest never compares a namespace with itself.
+            "toUse" if row.get(&Int(8))? == text(target) => continue,
             "toUse" => {
                 let Array(uses) = row.get(&Int(5))? else {
                     return Err("missing dependencies".into());
@@ -1173,7 +2030,7 @@ fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool) ->
     Ok(())
 }
 
-fn check_preset(groups: &Value) -> Result<()> {
+pub fn check_preset(groups: &Value) -> Result<()> {
     fn string(value: &Value) -> Result<&str> {
         let Text(bytes) = value else {
             return Err("expected architecture symbol".into());
@@ -1231,7 +2088,7 @@ fn check_preset(groups: &Value) -> Result<()> {
     Ok(())
 }
 
-fn local_store_unavailable() -> bool {
+pub fn local_store_unavailable() -> bool {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;

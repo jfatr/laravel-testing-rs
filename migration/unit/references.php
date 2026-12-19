@@ -336,6 +336,7 @@ trait UnitReferences
             $value = $slot;
         }
         $this->variables[$name] = $value;
+        $this->rememberName($value,$name);
     }
 
     private function localValue(string $name): string

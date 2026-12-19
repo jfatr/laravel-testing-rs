@@ -1,0 +1,179 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+// One parent watches idle sockets. An active child owns the only reader for
+// its slot. A notification socket reaches EOF on both normal and fatal exits.
+//
+// A slot never waits for the longest case of a batch. When a binary has no more
+// cases to begin it says so on its descriptor 3 and gives its slots back, and the
+// next binary starts on them. $next returns the next batch, null while the
+// builder still compiles it, or false at the end. $poll, while it returns true,
+// runs every few milliseconds: some slots still wait for their database.
+function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstrap, int $offset=0, ?\Closure $poll=null): bool
+{
+    $batches = $children = [];
+    $success = $more = true;
+    try {
+        while (true) {
+            $waiting = $poll && $poll();
+            if (!$waiting) $poll = null;
+            if ($more && count($children)<$slots && array_all($batches,static fn($batch)=>$batch['drained'])) {
+                $batch = $next();
+                if ($batch) $batches[$batch['index']] = startBatch($dir,$slots,$batch);
+                elseif ($batch===false) $more = false;
+                else $waiting = true;
+            }
+            if (!$batches && !$children) {
+                if (!$more) break;
+                usleep(10000);
+                continue;
+            }
+            $read = [];
+            foreach ($children as $i=>$child) $read["child $i"] = $child['notify'];
+            foreach ($batches as $index=>$batch) {
+                $read["batch $index"] = $batch['signal'];
+                foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
+            }
+            $write = $except = null;
+            if (stream_select($read,$write,$except,$waiting ? 0 : null,$waiting ? ($poll ? 2000 : 10000) : null)===false) {
+                throw new \RuntimeException('Cannot monitor workers');
+            }
+            foreach ($read as $key=>$stream) {
+                [$kind,$i] = $words = explode(' ',$key);
+                if ($kind==='batch') {
+                    if ((string)fread($stream,64)!=='') {
+                        $batches[$i]['drained'] = true;
+                        continue;
+                    }
+                    if (!finishBatch($batches[$i])) $success = false;
+                    unset($batches[$i]);
+                } elseif ($kind==='child') {
+                    $ok = waitForSlot($children[$i]['pid']);
+                    if (!$ok) $success = false;
+                    fclose($stream);
+                    if ($children[$i]['output']) {
+                        if ($ok) @fwrite($children[$i]['output'],"ok\n");
+                        fclose($children[$i]['output']);
+                    }
+                    unset($children[$i]);
+                } elseif (!isset($children[$i]) && isset($batches[$words[2]])) {
+                    $batch = $batches[$words[2]];
+                    $in = $out = stream_socket_accept($stream,0);
+                    if (!$in) throw new \RuntimeException('Cannot accept worker connection');
+                    [$watch,$notify] = stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,0);
+                    $pid = pcntl_fork();
+                    if ($pid<0) throw new \RuntimeException('Cannot fork test worker');
+                    if (!$pid) {
+                        fclose($watch);
+                        foreach ($batches as $other) foreach ([$other['signal'],...$other['listeners']] as $fd) fclose($fd);
+                        foreach ($children as $child) foreach (array_filter([$child['notify'],$child['output']]) as $fd) fclose($fd);
+                        serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
+                    }
+                    fclose($notify);
+                    if ($batch['reuse']) fclose($out);
+                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$batch['reuse'] ? null : $out];
+                }
+            }
+        }
+    } finally {
+        foreach ($batches as $batch) {
+            proc_terminate($batch['process']);
+            finishBatch($batch);
+        }
+        foreach ($children as $child) {
+            foreach (array_filter([$child['notify'],$child['output']]) as $fd) fclose($fd);
+            if (!waitForSlot($child['pid'])) $success = false;
+        }
+    }
+    return $success;
+}
+
+function startBatch(string $dir, int $slots, array $batch): array
+{
+    // Each binary has its own sockets. The slot locks are the pool's.
+    $own = $dir.'/'.$batch['index'];
+    if (!mkdir($own,0700)) throw new \RuntimeException('Cannot create batch directory');
+    $listeners = [];
+    for ($i=0;$i<$slots;++$i) {
+        if (!symlink("$dir/$i.lock","$own/$i.lock")) throw new \RuntimeException('Cannot share slot lock');
+        $listeners[$i] = stream_socket_server("unix://$own/$i.sock",$error,$message);
+        if (!$listeners[$i]) throw new \RuntimeException("Cannot listen on worker socket: $message");
+    }
+    putenv("UNIT_OCTANE_DIR=$own");
+    putenv('UNIT_OCTANE_SUITE='.$batch['index']);
+    putenv('UNIT_OCTANE_CHANNELS=1');
+    putenv('UNIT_OCTANE_SHARED=1');
+    putenv(isset($batch['millis']) ? 'UNIT_CASE_MILLIS='.$batch['millis'] : 'UNIT_CASE_MILLIS');
+    // Two binaries can run at once. Keep the output of each together for the result reader.
+    $log = tmpfile();
+    if (!$log) throw new \RuntimeException('Cannot buffer batch output');
+    $process = proc_open([realpath($batch['binary']),"--test-threads=$slots"],[1=>$log,2=>$log,3=>['pipe','w']],$pipes);
+    if (!$process) throw new \RuntimeException('Cannot start test binary');
+    return $batch+['process'=>$process,'signal'=>$pipes[3],'log'=>$log,'listeners'=>$listeners,'directory'=>$own,'drained'=>false,'start'=>hrtime(true)];
+}
+
+function finishBatch(array $batch): bool
+{
+    fclose($batch['signal']);
+    $success = proc_close($batch['process'])===0;
+    foreach ($batch['listeners'] as $listener) fclose($listener);
+    foreach (glob($batch['directory'].'/*') as $path) unlink($path);
+    rmdir($batch['directory']);
+    rewind($batch['log']);
+    $output = (string)stream_get_contents($batch['log']);
+    if (getenv('UNIT_REPORT_CASES')) $output = "BATCH {$batch['index']}\n".$output;
+    // The pools share the run's log, which `cargo laravel-test` shows as it grows.
+    // Each batch's output stays in one piece for the result reader.
+    $queue = getenv('UNIT_SUITE_QUEUE');
+    $lock = $queue ? fopen("$queue/output.lock",'c') : null;
+    if ($lock) flock($lock,LOCK_EX);
+    fwrite(STDERR,$output);
+    if ($lock) fclose($lock);
+    fclose($batch['log']);
+    if (isset($batch['record'])) file_put_contents($batch['record'],(string)((hrtime(true)-$batch['start'])/1e9));
+    return $success;
+}
+
+// The forked child of one slot: every case of a reusable batch, or a single case.
+function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
+{
+    try {
+        ['index'=>$index,'bindings'=>$bindings,'reuse'=>$reuse] = $batch;
+        $command = fgets($in,64);
+        if (!preg_match("/^keep $index (case_[a-z0-9_]+)\\n$/D",(string)$command,$match)) {
+            throw new \RuntimeException('Expected a named test case');
+        }
+        $temp = Suite::useOwnTemporaryDirectory();
+        Suite::$sharedBatch = $reuse;
+        putenv("UNIT_OCTANE_SLOT=$slot");
+        putenv('UNIT_CASE_LIMITS='.($batch['limits'] ?? '[]'));
+        [$worker,$context,$spawn] = (static fn()=>require $bootstrap)();
+        if ($reuse) serveBatch($worker,[$in,$out],$bindings,$context,(string)$index,$match[1]);
+        $private = $spawn && $spawn($match[1],dirname($bindings));
+        if ($private && (Suite::config()['isolated']!=='fork' || Suite::fresh($match[1],dirname($bindings)))) {
+            $task = proc_open([PHP_BINARY,'-d','memory_limit='.Suite::memoryLimit(),'-d','sys_temp_dir='.$temp,dirname(__DIR__).'/octane.php',
+                '--task',$bootstrap,$bindings,$match[1]], [1=>['redirect',2],3=>$in,4=>$out],
+                $unused,null,['UNIT_CASE_TEMP'=>$temp]+getenv());
+            if (!$task) throw new \RuntimeException('Cannot start private task');
+            fwrite($out,"isolated\n");
+            exit(proc_close($task)===0 ? 0 : 1);
+        }
+        if ($private) define('UNIT_PRIVATE_TEMP',$temp);
+        fwrite($out,"isolated\n");
+        serveCase($worker,[$in,$out],$bindings,$context,false,$match[1]);
+    } catch (\Throwable $e) {
+        fwrite(STDERR,$e::class.': '.$e->getMessage().PHP_EOL);
+        exit(1);
+    }
+    exit(0);
+}
+
+function waitForSlot(int $pid): bool
+{
+    do {
+        $done = pcntl_waitpid($pid,$status);
+    } while ($done===-1 && pcntl_get_last_error()===PCNTL_EINTR);
+    return $done===$pid && pcntl_wifexited($status) && pcntl_wexitstatus($status)===0;
+}

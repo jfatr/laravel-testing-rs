@@ -17,6 +17,8 @@ require_once __DIR__.'/unit/objects.php';
 
 require_once __DIR__.'/unit/references.php';
 require_once __DIR__.'/unit/native.php';
+require_once __DIR__.'/unit/readable.php';
+require_once __DIR__.'/unit/testing-api.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/datasets.php';
@@ -32,7 +34,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -112,6 +114,9 @@ final class PestCompiler
     private bool $freshApplication = false;
     private bool $inTemporaryWriter = false;
     private bool $strict = false;
+    private bool $readsTokens = false;
+    private array $enumCaseValues = [];
+    private ?array $enumNames = null;
     private array $reflectionWrappers=[];
     private array $literalMethods = [];
 
@@ -222,6 +227,61 @@ final class PestCompiler
         return '\\'.$name;
     }
 
+    // StatusEnum::ACTIVE->value is the same in the Rust enum, which RustSource writes from PHP's.
+    private function enumScalar(E $x): ?string
+    {
+        if (!$x instanceof E\PropertyFetch || !$x->name instanceof Identifier || !in_array((string)$x->name,['value','name'],true) ||
+            !$x->var instanceof E\ClassConstFetch || !$x->var->class instanceof Name || !$x->var->name instanceof Identifier ||
+            $x->var->class->isSpecialClassName()) return null;
+        $class = ltrim($this->name($x->var->class,true),'\\');
+        $case = (string)$x->var->name;
+        if (!array_key_exists($case,$this->enumCases($class))) return null;
+        if ((string)$x->name==='value' && $this->enumSources[$class][1]->scalarType===null) return null;
+        $this->sourceHashes[$class] = $this->enumSources[$class][0];
+        return 'Value::from(app_enum!("'.str_replace('\\','::',$class).'", '.$case.', '.$x->name.'))';
+    }
+
+    // The cases of an enum whose values are all literals: name => value, or null without one.
+    private function enumCases(string $class): array
+    {
+        if (isset($this->enumCaseValues[$class])) return $this->enumCaseValues[$class];
+        $cases = [];
+        foreach ($this->enumSources[$class][1]->stmts ?? [] as $case) {
+            if (!$case instanceof T\EnumCase) continue;
+            $value = $case->expr;
+            if ($value instanceof E\UnaryMinus && $value->expr instanceof S\Int_) $value = new S\Int_(-$value->expr->value);
+            if (($value && !$value instanceof S\String_ && !$value instanceof S\Int_) || in_array((string)$case->name,['self','Self','super','crate'],true))
+                return $this->enumCaseValues[$class] = [];
+            $cases[(string)$case->name] = $value?->value;
+        }
+        return $this->enumCaseValues[$class] = $cases;
+    }
+
+    // The Rust enum of a PHP enum. The comment lets the build notice a changed enum.
+    public function rustEnum(string $class): string
+    {
+        $cases = $this->enumCases($class);
+        $type = match (true) { is_int(reset($cases))=>': i64', is_string(reset($cases))=>": &'static str", default=>'' };
+        $code = "// enum $class {$this->enumSources[$class][0]}\nphp_enum! {\n    pub enum ".$this->enumName($class)."$type {\n";
+        foreach ($cases as $name=>$value) $code .= "        $name".match (true) {
+            is_int($value)=>" = $value", is_string($value)=>' = '.quoteRs($value), default=>'' }.",\n";
+        return $code."    }\n}\n";
+    }
+
+    // The short name, with the parent namespace when two enums share it.
+    public function enumName(string $class): string
+    {
+        if ($this->enumNames===null) {
+            $short = [];
+            foreach (array_keys($this->enumSources) as $name) $short[substr(strrchr('\\'.$name,'\\'),1)][] = $name;
+            $this->enumNames = [];
+            foreach ($short as $base=>$names) foreach ($names as $name) {
+                $this->enumNames[$name] = count($names)===1 ? (string)$base : str_replace('\\','',substr($name,(int)strpos($name,'\\')+1));
+            }
+        }
+        return $this->enumNames[$class];
+    }
+
     private function invoke(string $symbol, array $args, ?string $index=null): string
     {
         if ($symbol==='\Ramsey\Uuid\Uuid::uuid7()') $symbol='TemporaryFiles::freshUuid()';
@@ -232,6 +292,8 @@ final class PestCompiler
             '(static fn(string $v) => $v)($args[0])' => 'string',
             '(static fn(int $v) => $v)($args[0])' => 'int',
             '(static fn(array $v) => $v)($args[0])' => 'typed_array',
+            '(static fn(bool $v) => $v)($args[0])' => 'bool',
+            '\\strrchr($args[0], $args[1])' => 'strrchr',
             '($args[0][$args[1]] ?? null)',
             '($args[0][$args[1]][$args[2]] ?? null)',
             '($args[0][$args[1]][$args[2]][$args[3]] ?? null)' => 'lookup',
@@ -240,8 +302,20 @@ final class PestCompiler
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]] = $args[3]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]][$args[3]] = $args[4]; return $items; })($args[0],$args)' => 'put_nested',
+            '(static function(array|\\ArrayAccess|null $items,array $args) { $items[] = $args[1]; return $items; })($args[0],$args)' => 'append',
+            '(static function(array|\\ArrayAccess|null $items,array $args) { $items[$args[1]][] = $args[2]; return $items; })($args[0],$args)' => 'append_nested',
             '\\is_array($args[0])' => 'array',
-            '\\in_array($args[0], $args[1], $args[2])' => 'contains',
+            '\\in_array($args[0], $args[1], $args[2])', '\\in_array($args[0], $args[1])' => 'contains',
+            '\\ltrim($args[0])', '\\ltrim($args[0], $args[1])' => 'ltrim',
+            '\\rtrim($args[0])', '\\rtrim($args[0], $args[1])' => 'rtrim',
+            '\\trim($args[0])', '\\trim($args[0], $args[1])' => 'trim',
+            '\\implode($args[0], $args[1])' => 'implode',
+            '\\str_replace($args[0], $args[1], $args[2])' => 'str_replace',
+            '\\array_key_exists($args[0], $args[1])' => 'key_exists',
+            '\\array_unique($args[0])' => 'unique',
+            '(static function($a,...$values) { $result = \\array_pop($a,...$values); return [$result,$a]; })(...$args)' => 'pop_pair',
+            '(static function($a,...$values) { $result = \\array_shift($a,...$values); return [$result,$a]; })(...$args)' => 'shift_pair',
+            '(static function($a,...$values) { $result = \\array_push($a,...$values); return [$result,$a]; })(...$args)' => 'push_pair',
             '($args[0] . $args[1])', 'implode("",$args)' => 'concat',
             '(is_object($args[0]) ? $args[0] : array_key_first([$args[0] => true]))' => 'key',
             '(++$args[0])' => 'inc',
@@ -251,7 +325,7 @@ final class PestCompiler
             '($args[0] & $args[1])' => 'bit_and',
             '($args[0] > $args[1])' => 'gt',
             '($args[0] <= $args[1])' => 'le',
-            '(string)$args[0]' => 'string',
+            '(string)$args[0]' => 'cast_string',
             '\\strlen($args[0])' => 'strlen',
             '\\str_starts_with($args[0], $args[1])' => 'starts',
             '\\str_ends_with($args[0], $args[1])' => 'ends',
@@ -264,9 +338,29 @@ final class PestCompiler
             '\\array_values($args[0])' => 'values',
             '\\count($args[0])' => 'count',
             '($args[0] < $args[1])' => 'lt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a > $b)($args[0],$args[1])' => 'gt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a < $b)($args[0],$args[1])' => 'lt',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a >= $b)($args[0],$args[1])' => 'ge',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a <= $b)($args[0],$args[1])' => 'le',
             '($args[0] >= $args[1])' => 'ge',
-            default => str_starts_with($symbol,'\\T_') && !$args &&
-                in_array(substr($symbol,1),self::BUILTIN_CONSTANTS,true) ? 'token' : null,
+            default => preg_match('/^\\\\T_[A-Z_]+$/D',$symbol) && !$args ? 'token' : null,
+        };
+        // A literal already has the declared type of the parameter that receives it.
+        if (in_array($operation,['string','int','bool','typed_array'],true) && count($args)===1 && self::literalOf($operation,$args[0])) return $args[0];
+        // [...$a, $b, ...$c]: the op names which operands are spread.
+        if ($operation===null && str_contains($symbol,'...') && preg_match_all('/(\.\.\.)?\$args\[(\d+)\]/',$symbol,$items,PREG_SET_ORDER) &&
+            $symbol==='['.implode(',',array_map(static fn($m)=>$m[0],$items)).']' &&
+            array_map(static fn($m)=>(int)$m[2],$items)===array_keys($args))
+            $operation='spread:'.implode('',array_map(static fn($m)=>$m[1]==='' ? 'v' : 's',$items));
+        // PHP sends the contents of a PhpToken once. Any other object goes back to PHP.
+        if ($this->readsTokens) $operation ??= match ($symbol) {
+            '$args[0]->id' => 'token_id',
+            '$args[0]->text' => 'token_text',
+            '$args[0]->line' => 'token_line',
+            '$args[0]->pos' => 'token_pos',
+            '$args[0]->is($args[1])' => 'token_is',
+            '$args[0]->isIgnorable()' => 'token_ignorable',
+            default => null,
         };
         $invoke = $operation === null ? 'app.call(' : 'app.scalar("'.$operation.'", ';
         if ($operation===null && $index===null) [$symbol,$args] = $this->fuse($symbol,$args);
@@ -274,6 +368,7 @@ final class PestCompiler
         $fresh = !isset($this->bindings[$symbol]);
         $id = $this->bindings[$symbol] ??= count($this->bindings);
         $temp = '_result_'.$this->calls++;
+        $this->rememberResult($temp,substr($symbol,1));
         if ($operation==='isset_nested' && preg_match('/^(_state_[0-9]+_[0-9]+)\.clone\(\)$/D',$args[0],$match)) {
             // Borrow loop state for read-only lookups. Keep the PHP fallback
             // for coercible offsets and objects, evaluating each key once.
@@ -299,6 +394,24 @@ final class PestCompiler
         $this->lines[] = $line = 'let '.$temp.' = '.$invoke.$id.', vec!['.implode(', ',$args).'])?;';
         if ($operation===null) $this->issued = [$temp=>[$symbol,$args,$line,$fresh]]+array_slice($this->issued,0,12,true);
         return $temp;
+    }
+
+    // Whether $code is one Rust literal of this parameter type.
+    private static function literalOf(string $type, string $code): bool
+    {
+        if ($type==='string') return preg_match('/^(?:text|class_name)\("(?:[^"\\\\]|\\\\.)*"\)$/D',$code)===1;
+        if ($type==='int') return preg_match('/^Int\(-?\d+\)$/D',$code)===1;
+        if ($type==='bool') return preg_match('/^Bool\((?:true|false)\)$/D',$code)===1;
+        if (!str_starts_with($code,'Array(vec![')) return false;
+        // The parenthesis that opens the array closes at the end.
+        for ($i=0,$depth=0,$n=strlen($code);$i<$n;++$i) {
+            $c = $code[$i];
+            if ($c==='"') {
+                for (++$i;$i<$n && $code[$i]!=='"';++$i) if ($code[$i]==='\\') ++$i;
+            } elseif ($c==='(' || $c==='[') ++$depth;
+            elseif (($c===')' || $c===']') && --$depth===0) return $i===$n-1;
+        }
+        return false;
     }
 
     private function call(string $target, $x, array $values = []): string
@@ -426,6 +539,7 @@ final class PestCompiler
             $this->recordCheck();
             return true;
         }
+        if ($this->testingApi && $this->nativeDatabase($method,$args)) return true;
         $table = $this->value($args[0]);
         if ($method==='assertDatabaseCount' || $method==='assertDatabaseEmpty') {
             $empty = $method==='assertDatabaseEmpty';
@@ -523,11 +637,13 @@ final class PestCompiler
             'assertNotAcceptable'=>406,'assertRequestTimeout'=>408,'assertGone'=>410,'assertUnsupportedMediaType'=>415,
             'assertFailedDependency'=>424,'assertServiceUnavailable'=>503,'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
             'assertUnprocessable'=>422,'assertTooManyRequests'=>429,'assertInternalServerError'=>500];
+        $http = $this->testingApi && $this->isResponse($x);
         $value = $this->value($x);
         $response = '_response_'.count($this->lines);
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if ($this->testingApi && $this->nativeCheck($check,$response,$http)) continue;
             if (count($checks)===1 && preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method)) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
@@ -767,6 +883,14 @@ final class PestCompiler
             [$this->value($expr)]);
     }
 
+    // A helper that stays in PHP can return the path, so its origin is not visible here. The test then
+    // gets a temporary directory of its own, and TemporaryFiles::check accepts only paths in it.
+    private function temporaryPath(PhpParser\Node $x, string $action): void
+    {
+        if ($this->testingApi) $this->privateTemp = $this->hasTemporaryFile = true;
+        must($this->hasTemporaryFile,$x,"$action outside temporary fixture");
+    }
+
     private function value($x): string
     {
         // Calls issued from here on belong to the block that evaluates this expression.
@@ -927,7 +1051,7 @@ final class PestCompiler
             must($count instanceof E\Variable && is_string($count->name),$x,'replacement count');
             $pair=$this->invoke('(static function($a,$b,$c){$s=\\'.$x->name.'($a,$b,$c,$n);return [$s,$n];})(...$args)',
                 [$this->value($from),$this->value($to),$this->value($subject)]);
-            $this->assignLocal($count->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($count->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['print_r']) && count($x->args)===2 &&
@@ -1276,7 +1400,7 @@ final class PestCompiler
                 count($fn->params)<=2 && !($fn->params[1]->byRef ?? false),$x,'recursive walk inputs');
             $pair=$this->invoke('(static function($a,$visitor){$ok=\array_walk_recursive($a,$visitor);return [$ok,$a];})(...$args)',
                 [$this->value($target),$this->callback($fn,outputParameters:true)]);
-            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['array_unshift']) && count($x->args)===2 && ($target=$x->args[0]->value ?? null) instanceof E\ArrayDimFetch &&
@@ -1284,7 +1408,7 @@ final class PestCompiler
             [, $item]=argsOf($x,2);
             $pair=$this->invoke('(static function($a,$k,$v){$n=\array_unshift($a[$k],$v);return [$n,$a];})(...$args)',
                 [$this->value($target->var),$this->value($target->dim),$this->value($item)]);
-            $this->assignLocal($target->var->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->var->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
@@ -1295,7 +1419,7 @@ final class PestCompiler
             array_unshift($values,$this->value($target));
             $pair = $this->invoke('(static function($a,...$values) { $result = \\'.$x->name.
                 '($a,...$values); return [$result,$a]; })(...$args)',$values);
-            $this->assignLocal($target->name,$this->invoke('$args[0][1]',[$pair.'.clone()']));
+            $this->assignLocal($target->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
         if ($x instanceof E\FuncCall && $x->name instanceof E\PropertyFetch &&
@@ -1536,6 +1660,7 @@ final class PestCompiler
             return $this->invoke('loadOperation($args[0],'.($base?'true':'false').')',[$this->value($path)]);
         }
         if ($x instanceof E\Match_) return $this->selection($x);
+        if ($this->testingApi && ($case=$this->enumScalar($x))!==null) return $case;
         if ($x instanceof E\PropertyFetch && $x->name instanceof Identifier && (string)$x->name==='value' &&
             $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
             in_array((string)$x->var->name,['toBeInstanceOf','toBeString','toBeInt','toBeArray'],true) && called($x->var->var,['expect'])) {
@@ -1664,6 +1789,7 @@ final class PestCompiler
                 }
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
+            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeModel($x))!==null) return $native;
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && isset($this->activeTraitMethods[$member]) &&
                 $x->var instanceof E\Variable && $x->var->name==='this') {
@@ -2025,7 +2151,7 @@ final class PestCompiler
         if (called($x,['copy'])) {
             [$from,$to] = argsOf($x,2);
             $values = [$this->value($from),$this->value($to)];
-            must($this->hasTemporaryFile,$x,'copy outside temporary fixture');
+            $this->temporaryPath($x,'copy');
             return $this->invoke('TemporaryFiles::copyLocal(...$args)',$values);
         }
         if (called($x,['storage_path']) && ($x->args[0]->value ?? null) instanceof S\String_ &&
@@ -2046,7 +2172,7 @@ final class PestCompiler
             }
             [$path] = argsOf($x,1);
             $file = $this->value($path);
-            must($this->hasTemporaryFile,$x,'touch outside temporary fixture');
+            $this->temporaryPath($x,'touch');
             return $this->invoke('TemporaryFiles::touch($args[0])',[$file]);
         }
         if (called($x,['file_put_contents'])) {
@@ -2054,7 +2180,7 @@ final class PestCompiler
             $args = [$this->value($path),$this->value($contents)];
             if (!$this->hasTemporaryFile && $path instanceof E\Variable && $contents instanceof E\Variable &&
                 $this->inTemporaryWriter) $this->hasTemporaryFile=$this->privateTemp=true;
-            must($this->hasTemporaryFile,$x,'write outside temporary fixture');
+            $this->temporaryPath($x,'write');
             return $this->invoke('TemporaryFiles::write($args[0],$args[1])',$args);
         }
         if ($x instanceof E\ErrorSuppress && $x->expr instanceof E\MethodCall &&
@@ -2065,7 +2191,8 @@ final class PestCompiler
         }
         if ($x instanceof E\ErrorSuppress && called($x->expr,['mkdir'])) {
             $args = argsOf($x->expr,count($x->expr->args));
-            must(count($args)>=1 && count($args)<=3 && $this->hasTemporaryFile,$x,'directory outside temporary fixture');
+            must(count($args)>=1 && count($args)<=3,$x,'directory arguments');
+            $this->temporaryPath($x,'directory');
             return $this->invoke('@TemporaryFiles::makeDirectory(...$args)',array_map($this->value(...),$args));
         }
         if (called($x,['mkdir'])) {
@@ -2074,14 +2201,14 @@ final class PestCompiler
             $values = array_map($this->value(...),argsOf($x,$count));
             if ($x->args[0]->value instanceof S\String_ && $x->args[0]->value->value==='/tmp')
                 return $this->invoke('(is_dir("/tmp") ?: throw new \LogicException("Missing system temp directory"))',[]);
-            must($this->hasTemporaryFile,$x,'directory outside temporary fixture');
+            $this->temporaryPath($x,'directory');
             return $this->invoke('TemporaryFiles::makeDirectory(...$args)',$values);
         }
         if (called($x,['rmdir']) || ($x instanceof E\ErrorSuppress && called($x->expr,['rmdir']))) {
             $quiet = $x instanceof E\ErrorSuppress;
             [$path] = argsOf($quiet ? $x->expr : $x,1);
             $arg = $this->value($path);
-            must($this->hasTemporaryFile,$x,'directory outside temporary fixture');
+            $this->temporaryPath($x,'directory');
             return $this->invoke('TemporaryFiles::removeDirectory($args[0],'.($quiet?'true':'false').')',[$arg]);
         }
         if (called($x,['unlink']) || ($x instanceof E\ErrorSuppress && called($x->expr,['unlink']))) {
@@ -2102,7 +2229,7 @@ final class PestCompiler
                     preg_match('/^\.[a-z0-9.]+$/iD',$path->right->value) ? $path->left : $path;
                 $fixture=$base instanceof E\PropertyFetch && $base->var instanceof E\Variable &&
                     $base->var->name==='this' && $base->name instanceof Identifier && (string)$base->name==='fixturePath';
-                must($returned || $fixture || ($path instanceof E\Variable && $path->getAttribute("exportPath")) || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
+                must($this->testingApi || $returned || $fixture || ($path instanceof E\Variable && $path->getAttribute("exportPath")) || ($path instanceof E\PropertyFetch && $path->name instanceof Identifier &&
                     (string)$path->name==='tempFilePath'),$x,'unlink outside temporary fixture');
                 $this->privateTemp = true;
             }
@@ -2217,7 +2344,7 @@ final class PestCompiler
             if (!$filter && $count===2 && (($callback instanceof S\String_ && $callback->value==='unlink') ||
                 (called($callback,['unlink']) && $callback->isFirstClassCallable()))) {
                 $paths = $this->value($args[1]);
-                must($this->hasTemporaryFile,$x,'unlink outside temporary fixture');
+                $this->temporaryPath($x,'unlink');
                 return $this->invoke('array_map(static fn($p)=>TemporaryFiles::remove($p,false),$args[0])',[$paths]);
             }
             if ($callback instanceof E\Variable || $callback instanceof E\PropertyFetch) {
@@ -2242,6 +2369,9 @@ final class PestCompiler
                     (called($callback,self::ARRAY_CALLBACKS) && $callback->isFirstClassCallable()),$x,'unsupported array callback');
                 return $this->call('\\'.$x->name,$x);
             }
+            // A body that calls PHP would cross the bridge for each item. Map in PHP when it can.
+            if ($this->callsPhp([$callback->expr]) && ($native=$this->nativeClosure($callback))!==null)
+                return $this->invoke('\\array_map($args[0], $args[1])',[$native,$this->value($args[1])]);
             $array = $args[1];
             must(!$callback->attrGroups && !$callback->byRef,$x,'unsupported array_map callback');
             $param = $callback->params[0];
@@ -2304,6 +2434,8 @@ final class PestCompiler
             } elseif ($x->left instanceof E\PropertyFetch && $x->left->name instanceof Identifier) {
                 $lhs = $this->invoke('($args[0]->'.$x->left->name.' ?? null)',[$this->value($x->left->var)]);
             } else $lhs = $this->value($x->left);
+            // `?? null` adds nothing to a value that is already null when missing.
+            if ($x->right instanceof E\ConstFetch && strtolower((string)$x->right->name)==='null') return $lhs;
             $temp = '_coalesce_'.count($this->lines);
             $this->lines[] = "let $temp = match $lhs { Null => {";
             $rhs = $this->value($x->right);
@@ -2492,7 +2624,8 @@ final class PestCompiler
             }
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
-                return $this->invoke($this->name($x->class,true).'::class',[]);
+                // PHP resolves the name without loading the class.
+                return 'class_name('.quoteRs(ltrim($this->name($x->class,true),'\\')).')';
             }
             $class = $this->name($x->class);
             $symbol = $class.'::'.$x->name;
@@ -2973,6 +3106,9 @@ final class PestCompiler
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        if ($this->testingApi && $target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression) {
+            $this->responseVariables[$target->name] = $this->isResponse($stmt->expr->expr);
+        }
         if ($target && $stmt instanceof T\Expression && ($key=$this->callbackKey($target))!==null) {
             $fn=$stmt->expr->expr;
             unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key],$this->fixtureReceivers['call:'.$key]);
@@ -4940,6 +5076,7 @@ final class PestCompiler
         must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
+        $this->rustNames = $this->resultHints = $this->responseVariables = [];
         $this->usesHelperCells = false;
         $this->testingLinks = $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
@@ -5197,7 +5334,9 @@ final class PestCompiler
             if ($stmt instanceof T\Expression && $op instanceof E\Assign && ($op->var instanceof E\List_ || $op->var instanceof E\Variable)) {
                 $stmt = $this->tupleCallbacks($stmt,$body);
             }
+            if (($marker=$this->sourceMarker($stmt))!==null) $this->lines[] = $marker;
             $this->caseStatement($stmt);
+            $this->rememberNames();
             if (!$stmt instanceof T\Expression || $exception!==null) continue;
             $node = $stmt->expr;
             $verified = false;
@@ -5318,7 +5457,7 @@ final class PestCompiler
             return $rendered;
         }
         if ($this->calls) array_unshift($this->lines,$this->privateTemp
-            ? 'let mut app = Application::isolated()?;' : 'let mut app = Application::start_case("case_'.$i.'")?;');
+            ? 'let mut app = Application::start_isolated("case_'.$i.'")?;' : 'let mut app = Application::start_case("case_'.$i.'")?;');
         if ($this->fakeDisk || $this->testingLinks) {
             // Laravel suffixes Storage::fake roots with the parallel token. Explicit
             // testing paths and symlinks may still be shared, so always lock those.
@@ -5333,11 +5472,13 @@ final class PestCompiler
         $this->lines[] = $this->calls ? 'app.finish()' : 'Ok(())';
         $id = 'case_'.$i;
         $attribute = str_starts_with($i,'f') ? '#[cfg_attr(test, test)]' : '#[test]';
-        $code = "$attribute\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
+        $this->rememberNames();
+        $header = $this->browser ? '' : $this->caseHeader($label,$x->getStartLine())."\n";
+        $code = "$header$attribute\nfn $id() -> Result<()> {\n    ".implode("\n    ",$this->lines)."\n}";
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,
             'octaneSandbox'=>$this->calls>0 && !$this->context && !$this->freshApplication &&
                 !$this->privateTemp && !$this->testingLinks && !$this->fakeDisk,
-            'line'=>$x->getStartLine()],$code,$this->calls ? $setupLines : []];
+            'line'=>$x->getStartLine(),...($this->calls && $this->privateTemp ? ['isolated'=>true] : [])],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
     }
 
     public function compile(string $source, ?string $path = null, ?BrowserCompiler $browser = null, ?array $tree = null): array
@@ -5373,7 +5514,12 @@ final class PestCompiler
                 $summary['incomplete'][] = ['file'=>$index,'review'=>$report['review']];
             }
             foreach (['declared','standalone','service'] as $key) $summary[$key] += $report[$key];
-            foreach ($report['cases'] as $case) $summary['cases'][] = ['file'=>$index]+$case;
+            foreach ($report['cases'] as $case) {
+                // Cases that need a PHP process of their own, by name: a pool gives each one a private slot.
+                if ($case['isolated'] ?? false) $summary['isolated'][] = $case['rust'];
+                unset($case['isolated']);
+                $summary['cases'][] = ['file'=>$index]+$case;
+            }
             foreach ($report['inactive'] ?? [] as $case) $summary['inactive'][] = ['file'=>$index]+$case;
             unset($report['cases'],$report['review'],$report['inactive']);
             $summary['files'][] = ['path'=>$path]+$report;
@@ -5384,11 +5530,12 @@ final class PestCompiler
 
     // Share code only. Every invocation still uses the current Application,
     // registers fresh callbacks and runs inside the original cleanup boundary.
-    private static function shareSetup(array &$code, array $groups, string $prefix): void
+    private static function shareSetup(array &$code, array $groups, string $prefix, array &$readable = []): void
     {
         foreach ($groups as $setup=>$indexes) {
             if (count($indexes)<2) continue;
             $name = 'setup_'.$prefix.array_key_first($indexes);
+            $readable[count($code)] = $readable[array_key_first($indexes)] ?? [[],[]];
             $code[] = "fn $name(app: &mut Application, _checks: &std::rc::Rc<std::cell::Cell<usize>>) -> Result<()> {\n".
                 $setup."\n    Ok(())\n}";
             foreach ($indexes as $index=>$offset) {
@@ -5417,6 +5564,9 @@ final class PestCompiler
     {
         global $parser;
         $this->sourceHashes = [];
+        $this->sourceText = explode("\n",$source);
+        $this->sourcePath = $path;
+        $readable = [];
         $this->applicationRoot = $path!==null && ($at=strrpos($path,'/tests/'))!==false && is_dir(substr($path,0,$at).'/app') ?
             substr($path,0,$at) : $this->applicationRoot;
         $this->namedDoubles = [];
@@ -5427,6 +5577,8 @@ final class PestCompiler
         $this->datasets = $this->sharedDatasets;
         $this->imports = $this->required = [];
         $this->strict = $this->namespaced = false;
+        // A test that changes a token needs PHP's object.
+        $this->readsTokens = str_contains($source,'PhpToken') && !preg_match('/->(?:id|text|line|pos)\s*(?:[.+-]?=(?![=>])|\+\+|--)/',$source);
         $tree ??= $this->sourceTree($source,$path);
         $inventory = new PestInventory;
         (new PhpParser\NodeTraverser($inventory))->traverse($tree);
@@ -5609,6 +5761,7 @@ final class PestCompiler
                     foreach ($generated as $entry) {
                         [$row,$body] = $entry;
                         self::collectSetup($groups,count($code),$body,$entry[2] ?? []);
+                        $readable[count($code)] = $entry[3] ?? [[],[]];
                         $report['cases'][] = $row;
                         $code[] = $body;
                     }
@@ -5618,7 +5771,11 @@ final class PestCompiler
                     $report['review'][] = ['line'=>$case->getStartLine(),'reason'=>$error->getMessage()];
                 }
             }
-            self::shareSetup($code,$groups,$prefix);
+            self::shareSetup($code,$groups,$prefix,$readable);
+            if (!$this->browser) foreach ($code as $index=>$body) {
+                [$names,$hints] = $readable[$index] ?? [[],[]];
+                $code[$index] = $this->readableCase($body,$names,$hints);
+            }
         } catch (DomainException $error) {
             $report['review'][] = ['reason'=>$error->getMessage()];
         }

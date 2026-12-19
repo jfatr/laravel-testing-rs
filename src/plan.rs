@@ -7,9 +7,10 @@ use std::{
 };
 
 fn command(suite: &str, lab: bool) -> Command {
-    let mut cmd = Command::new("cargo");
+    let exe = std::env::current_exe().unwrap_or_else(|_| "cargo-laravel-test".into());
+    let mut cmd = Command::new(exe);
     cmd.args([
-        "laravel-tia",
+        "tia",
         "run",
         "--plan-json",
         "--cargo-arg",
@@ -29,10 +30,10 @@ pub fn prepare(suite: &str, lab: bool) -> Result<Value> {
     let out = command(suite, lab)
         .stderr(std::process::Stdio::inherit())
         .output()
-        .context("starting cargo laravel-tia")?;
+        .context("starting the tia selection")?;
     ensure!(
         out.status.success(),
-        "TIA failed, check the pinned --plan-json revision in README.md"
+        "the tia selection failed"
     );
     let plan: Value = serde_json::from_slice(&out.stdout).context("invalid TIA JSON plan")?;
     Ok(plan)
@@ -130,7 +131,7 @@ mod tests {
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
             [
-                "laravel-tia",
+                "tia",
                 "run",
                 "--plan-json",
                 "--cargo-arg",

@@ -1221,9 +1221,16 @@ final class TemporaryFiles
         return $storage && getenv('UNIT_POOL')==='1' && sys_get_temp_dir()===realpath($storage).'/case';
     }
 
+    // The suite runner deletes its temporary directory when it ends.
+    private static function suite(): bool
+    {
+        $temporary = getenv('UNIT_SUITE_TEMP');
+        return $temporary && sys_get_temp_dir()===$temporary;
+    }
+
     public static function owns(string $path): bool
     {
-        return self::disposable() && str_starts_with($path,sys_get_temp_dir().'/') &&
+        return (self::disposable() || self::suite()) && str_starts_with($path,sys_get_temp_dir().'/') &&
             realpath(dirname($path))===dirname($path) && !in_array(basename($path),['.','..'],true) &&
             (!is_link($path) || str_starts_with((string)realpath($path),sys_get_temp_dir().'/'));
     }
@@ -1231,6 +1238,8 @@ final class TemporaryFiles
     public static function directory(): string
     {
         if (defined('UNIT_PRIVATE_TEMP')) return self::$directory = UNIT_PRIVATE_TEMP;
+        // The application and the test must see the same directory. The suite's cases share it.
+        if (self::suite()) return self::$directory = sys_get_temp_dir();
         if (self::$directory === null) {
             // The application and the test must see the same sys_get_temp_dir().
             if (self::disposable()) {
@@ -1322,7 +1331,7 @@ final class TemporaryFiles
         self::$links = [];
         $dir = self::$directory;
         self::$directory = null;
-        if (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP) return; // Rust owns this root.
+        if (self::suite() || (defined('UNIT_PRIVATE_TEMP') && $dir===UNIT_PRIVATE_TEMP)) return; // Rust owns this root.
         if ($dir === null || is_link($dir) || !is_dir($dir)) return;
         $entries = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
         foreach (new \RecursiveIteratorIterator($entries, \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
@@ -1379,12 +1388,16 @@ final class TemporaryFiles
         // The application can create its own workspace. Allow it when the
         // runner gave this worker a disposable temporary directory.
         elseif (self::disposable() && str_starts_with($path,sys_get_temp_dir().'/')) $dir = sys_get_temp_dir();
+        if (self::suite() && str_starts_with($path,sys_get_temp_dir().'/')) $dir = sys_get_temp_dir();
+        // The suite's own storage directory, outside the application.
+        $storage = realpath((string)getenv('LARAVEL_STORAGE_PATH'));
+        if ($storage && str_starts_with($path,$storage.'/') && !str_starts_with($storage.'/',realpath((string)getenv('UNIT_LARAVEL_ROOT')).'/')) $dir = $storage;
         if (self::recent($path)) return;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
-            throw new \Error('Expected a case-local temporary file');
+            throw new \Error("Expected a case-local temporary file, not $path");
         }
     }
 
@@ -1926,7 +1939,10 @@ function encode(mixed $value, int $depth = 0): string
     if (is_object($value)) {
         $id = spl_object_id($value);
         Registry::$objects[$id] = $value;
-        return "o$id ";
+        if ($value::class===\PhpToken::class) {
+            return "k$id i$value->id ".encode($value->text)."i$value->line i$value->pos ".($value->isIgnorable() ? 't ' : 'f ');
+        }
+        return $value instanceof \Illuminate\Testing\TestResponse ? testResponse($value,$id) : "o$id ";
     }
     if (is_array($value)) {
         $out = 'a'.count($value).' ';
@@ -1939,6 +1955,43 @@ function encode(mixed $value, int $depth = 0): string
         is_string($value)=>'s'.bin2hex($value).' ',
         default=>throw new \RuntimeException('Unsupported service result'),
     };
+}
+
+// Rust asserts on a response by itself, so the first mention carries its contents.
+function testResponse(\Illuminate\Testing\TestResponse $response, int $id): string
+{
+    static $sent = new \WeakMap;
+    $base = $response->baseResponse;
+    if (isset($sent[$response]) || !$base instanceof \Symfony\Component\HttpFoundation\Response) return "o$id ";
+    $sent[$response] = true;
+    $headers = [];
+    foreach ($base->headers->all() as $name=>$values) $headers[$name] = (string)($values[0] ?? '');
+    $body = $base instanceof \Symfony\Component\HttpFoundation\StreamedResponse ||
+        $base instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse ? null : (string)$base->getContent();
+    return "h$id ".encode([$base->getStatusCode(),$headers,$body]);
+}
+
+// The steps that Rust names itself, for requests, models and the database. Their ids
+// start at 2^62, above those of the PHP snippets.
+function testingStep(int $step, array $args): mixed
+{
+    $test = context();
+    switch ($step) {
+        case 0:
+            [$method,$uri,$kind,$data,$headers,$user,$guard] = $args;
+            if ($user!==null) $test->actingAs($user,$guard);
+            return $kind==='json' ? $test->json($method,$uri,$data,$headers)
+                : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
+        case 1:
+            [$class,$count,$attributes] = $args;
+            $factory = $class::factory();
+            return ($count===null ? $factory : $factory->count($count))->create($attributes);
+        case 2: return databaseHas(...$args);
+        case 3: return databaseQuery(...$args)->count();
+        case 4: return databaseHas($args[0],[],null);
+        case 5: return (string)$args[0];
+    }
+    throw new \Error('Unknown testing step');
 }
 
 // Pull one entry at a time so the loop body runs before the next yield.
@@ -2039,13 +2092,11 @@ function dispatch(string $line): void
     while ($index < count($words)) $args[] = token($words,$index);
     try {
         Registry::$browserSync?->beforeService();
-        $result = invokeService((int)$words[0],$args);
+        $id = (int)$words[0];
+        $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
-        // Only application TypeErrors belong to the test. A bad transport
-        // argument in the generated binding must still fail the run.
-        if ($e instanceof \TypeError && in_array($e->getFile(),[__DIR__.'/strict.php',__DIR__.'/bindings.php'],true) &&
-            !str_contains(file($e->getFile())[$e->getLine()-1] ?? '','new \TypeError(')) throw $e; // A test may throw its own.
+        // A TypeError can come from the PHP of a test, which stays in the bindings and may expect it.
         if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
@@ -2277,6 +2328,8 @@ function runSession(array $streams, mixed $context, bool $octane): void
     [Registry::$input, Registry::$output] = $streams;
     Registry::$context = $context;
     try {
+        // Rust reads the handle of the context before the first answer, so $this costs it no call.
+        reply('@ '.(is_object($context) ? encode($context) : 'n '));
         while (($line = fgets(Registry::$input)) !== false) {
             if ($octane && $line === "finish\n") break;
             if ($line === "teardown\n") {
@@ -2574,7 +2627,7 @@ function architectureFacts(array $filters,array ...$extra): array
             }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
                 $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits,
-                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : []];
+                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target];
         }
     }
     return $rows;

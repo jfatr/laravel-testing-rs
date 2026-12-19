@@ -7,7 +7,7 @@ description = "Laravel test sessions, Pest migration and a Cargo test runner for
 repository = "https://github.com/jfatr/laravel-testing-rs"
 rust-version = "1.99"
 include = [
-    "/src/**", "/README.md", "/LICENSE", "php/pool-router.php",
+    "/src/**", "/README.md", "/TIA.md", "/LICENSE", "php/pool-router.php",
     "migration/unit/**", "migration/flesip/browser_roles.rs",
     "migration/browser-accessibility.rs",
     "migration/browser-compiler.php",
@@ -61,8 +61,12 @@ tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thre
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 toml = "1"
-clap = {version="4", features=["derive"]}
+clap = {version="4", features=["derive", "env"]}
+globset = "0.4.22"
+rustc-demangle = "0.1.28"
+sourcemap = "9.3.2"
 anyhow = "1"
 axum = "0.8"
 reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
@@ -70,6 +74,10 @@ rustls = {version="0.23", default-features=false,features=["ring","std"]}
 
 [features]
 octane-lab = []
+
+# The suite build compiles migration/unit as its own crate, which exports the macros.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)"] }
 
 [[test]]
 name = "contract"
