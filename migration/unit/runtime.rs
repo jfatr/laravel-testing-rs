@@ -885,6 +885,83 @@ impl std::fmt::Display for Skipped {
 
 impl std::error::Error for Skipped {}
 
+// The suite build writes a step's `?` as `.or_raise()`: an early return costs the type and
+// borrow checker more than a call, in every step of every test. A raised error unwinds to
+// the nearest `catching` (a PHP catch, an exception expectation, a PHP callback) or to the
+// batch runner, which reports it as the returned error it was before. The error stays in
+// this thread; the unwind carries its number. resume_unwind skips the panic hook.
+pub struct Raised(u64);
+
+thread_local! {
+    static RAISED: std::cell::RefCell<Vec<(u64, Box<dyn std::error::Error>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Raised {
+    fn take(&self) -> Box<dyn std::error::Error> {
+        RAISED
+            .with_borrow_mut(|raised| raised.iter().position(|(id, _)| *id == self.0).map(|at| raised.swap_remove(at).1))
+            .unwrap_or_else(|| "a raised error was lost".into())
+    }
+}
+
+// An unwind that a cleanup replaced with its own error drops the first one here.
+impl Drop for Raised {
+    fn drop(&mut self) {
+        let id = self.0;
+        let _ = RAISED.try_with(|raised| raised.borrow_mut().retain(|(other, _)| *other != id));
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn raise(error: Box<dyn std::error::Error>) -> ! {
+    let id = NEXT_RAISED.get();
+    NEXT_RAISED.set(id + 1);
+    RAISED.with_borrow_mut(|raised| raised.push((id, error)));
+    std::panic::resume_unwind(Box::new(Raised(id)))
+}
+
+pub trait OrRaise<T> {
+    fn or_raise(self) -> T;
+}
+
+impl<T, E: Into<Box<dyn std::error::Error>>> OrRaise<T> for std::result::Result<T, E> {
+    #[inline]
+    fn or_raise(self) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => raise(error.into()),
+        }
+    }
+}
+
+/// The error of a raised unwind, or the payload of any other panic.
+pub fn raised(
+    payload: Box<dyn std::any::Any + Send>,
+) -> std::result::Result<Box<dyn std::error::Error>, Box<dyn std::any::Any + Send>> {
+    payload.downcast::<Raised>().map(|raised| raised.take())
+}
+
+fn catch_raised(body: &mut dyn FnMut()) -> Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => Ok(()),
+        Err(payload) => match raised(payload) {
+            Ok(error) => Err(error),
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+    }
+}
+
+/// Run a body whose error someone inspects, returning a raised error as before. Rust
+/// assertion failures keep unwinding.
+pub fn catching<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut body = Some(body);
+    let mut result = None;
+    catch_raised(&mut || result = body.take().map(|body| body()))?;
+    result.unwrap_or_else(|| Err("a caught body did not run".into()))
+}
+
 pub fn skip_case(reason: Value) -> Result<()> {
     let Text(bytes) = reason else {
         return Err("skip reason must be text".into());
@@ -1510,7 +1587,8 @@ impl Application {
             args.push(Value::decode(&mut words, 0)?);
         }
         self.shared.borrow_mut().depth += 1;
-        let result = handler(self, args);
+        // PHP sees the callback's error, raised or returned, as before.
+        let result = catching(|| handler(self, args));
         self.shared.borrow_mut().depth -= 1;
         result
     }

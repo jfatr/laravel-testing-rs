@@ -355,6 +355,7 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMa
                 .with_context(|| format!("Cannot read the PHP of {}", source.display()))?;
             add_shared(&code, shared, &mut functions);
             used_enums.extend(code.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter_map(|word| enums.get_key_value(word)));
+            let code = raising(&code).with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
             write!(rust, "#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}\n")?;
         }
         scopes.push(php);
@@ -592,6 +593,65 @@ fn top_level(text: &str, keyword: &str) -> Vec<String> {
     items.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect()
 }
 
+/// The test code as a batch compiles it. Each `?` becomes `.or_raise()`, which unwinds to the
+/// case instead of returning: rustc checks a call in much less time than an early return.
+/// A closure called in place whose result the code inspects (a PHP try, an exception
+/// expectation) runs in `catching`, which turns the unwind back into that result.
+/// Lines keep their numbers, which errors cite.
+fn raising(code: &str) -> Result<String> {
+    let bytes = code.as_bytes();
+    // Where each parenthesis that opens a closure called in place closes.
+    let mut closes = BTreeMap::new();
+    let mut tries = Vec::new();
+    let mut open = Vec::new();
+    let mut at = 0;
+    while at < code.len() {
+        if let Some(end) = skip(code, at)? {
+            at = end;
+            continue;
+        }
+        match bytes[at] {
+            b'(' | b'[' | b'{' => open.push(at),
+            b')' | b']' | b'}' => {
+                let start = open.pop().context("Unbalanced brackets")?;
+                ensure!(matches!((bytes[start], bytes[at]), (b'(', b')') | (b'[', b']') | (b'{', b'}')), "Unbalanced brackets");
+                if bytes[at] == b')' {
+                    closes.insert(start, at);
+                }
+            }
+            // The try operator follows an expression.
+            b'?' if at > 0 && (bytes[at - 1] == b'_' || bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b')' | b']' | b'}')) => {
+                tries.push(at)
+            }
+            _ => {}
+        }
+        at += code[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    ensure!(open.is_empty(), "Unbalanced brackets");
+    // (position, bytes replaced, replacement)
+    let mut edits: Vec<(usize, usize, &str)> = tries.into_iter().map(|at| (at, 1, ".or_raise()")).collect();
+    for (&start, &end) in &closes {
+        let inner = code[start + 1..end].trim_start();
+        let inner = inner.strip_prefix("move").filter(|rest| rest.starts_with(char::is_whitespace)).map_or(inner, str::trim_start);
+        let Some(rest) = inner.strip_prefix("||") else { continue };
+        if !rest.trim_start().starts_with("->") || !code[end + 1..].starts_with("()") || code[end + 3..].starts_with('?') {
+            continue;
+        }
+        edits.push((start, 1, "catching("));
+        edits.push((end + 1, 2, ""));
+    }
+    edits.sort_unstable_by_key(|edit| edit.0);
+    let mut out = String::with_capacity(code.len() + edits.len() * 10);
+    let mut from = 0;
+    for (at, length, text) in edits {
+        out.push_str(&code[from..at]);
+        out.push_str(text);
+        from = at + length;
+    }
+    out.push_str(&code[from..]);
+    Ok(out)
+}
+
 fn identifier(code: &str) -> &str {
     let end = code
         .char_indices()
@@ -610,8 +670,11 @@ fn skip(code: &str, at: usize) -> Result<Option<usize>> {
     if rest.starts_with("/*") {
         return Ok(Some(at + rest.find("*/").context("Unclosed comment")? + 2));
     }
+    let word = |b: Option<u8>| b.is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric());
     let previous = code[..at].bytes().last();
-    if bytes[0] == b'r' && !previous.is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+    // r"..." or br"...", not the end of a name.
+    let raw = !word(previous) || (previous == Some(b'b') && !word(code[..at - 1].bytes().last()));
+    if bytes[0] == b'r' && raw {
         let hashes = bytes[1..].iter().take_while(|b| **b == b'#').count();
         if bytes.get(1 + hashes) == Some(&b'"') {
             let close = format!("\"{}", "#".repeat(hashes));
@@ -728,5 +791,28 @@ mod tests {
         assert_eq!(found, BTreeSet::from(["$args[0]->update($args[1], context()->id, $user2)", "now()", "implode('', $args)"]));
         assert_eq!(php.arms[1].values().collect::<Vec<_>>(), [r#"\count("$args[0]")"#]);
         assert!(php.arms[0].contains_key(&php_id(3, false, "$user->update($data, $this->id, $user2)\0user\0data")));
+    }
+
+    #[test]
+    fn raises_step_errors_and_catches_inspected_closures() {
+        let code = r##"// a?
+let x = php!(app, "$a?->b ?? 'c?'", a = list![y.get(&Int(0))?])?;
+assert!(x.check("toBe", &text("?"))?, "got {:?}", br"?");
+let t = (|| -> Result<Value> { Ok(f()?) })()?;
+let attempt = (|| -> Result<()> { php!(app, "x")?; Ok(()) })();
+check_exception((move || -> Result<()> { g('?')?; Ok(()) })(), text("E"), None)?;
+'outer: loop { break 'outer; }
+"##;
+        assert_eq!(
+            raising(code).unwrap(),
+            r##"// a?
+let x = php!(app, "$a?->b ?? 'c?'", a = list![y.get(&Int(0)).or_raise()]).or_raise();
+assert!(x.check("toBe", &text("?")).or_raise(), "got {:?}", br"?");
+let t = (|| -> Result<Value> { Ok(f().or_raise()) })().or_raise();
+let attempt = catching(|| -> Result<()> { php!(app, "x").or_raise(); Ok(()) });
+check_exception(catching(move || -> Result<()> { g('?').or_raise(); Ok(()) }), text("E"), None).or_raise();
+'outer: loop { break 'outer; }
+"##
+        );
     }
 }

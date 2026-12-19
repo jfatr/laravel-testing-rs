@@ -84,7 +84,8 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                     SOURCE_TOKENS.with_borrow_mut(std::collections::HashMap::clear);
                     WAITED.set(std::time::Duration::ZERO);
                     let start = std::time::Instant::now();
-                    let outcome = std::panic::catch_unwind(test);
+                    // A raised step error is the case's error, as a returned one.
+                    let outcome = std::panic::catch_unwind(test).or_else(|payload| raised(payload).map(Err));
                     if report {
                         let status = match &outcome {
                             Ok(Ok(())) => "PASS",
