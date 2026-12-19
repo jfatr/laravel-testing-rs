@@ -138,7 +138,26 @@ final class Suite
             $pdo->exec('alter database '.$quote($copy).' rename to '.$quote($old));
             file_put_contents(self::temporaryDirectory().'/old-databases',$old."\n",FILE_APPEND|LOCK_EX);
         }
-        $pdo->exec('create database '.$quote($copy).' template '.$quote($template).' strategy file_copy');
+        $create = 'create database '.$quote($copy).' template '.$quote($template).' strategy file_copy';
+        // PostgreSQL 18 can clone the template's files (APFS, Btrfs, XFS) instead of writing and
+        // syncing each of them again: about half the time for a large template. Older servers do
+        // not know the setting, and a file system that cannot clone refuses it: both copy as before.
+        try {
+            $pdo->exec("set file_copy_method = 'clone'");
+        } catch (\PDOException) {
+            $pdo->exec($create);
+            return;
+        }
+        try {
+            $pdo->exec($create);
+        } catch (\PDOException $cloning) {
+            $pdo->exec("reset file_copy_method");
+            $exists->execute([$copy]);
+            if ($exists->fetchColumn()) throw $cloning;
+            $pdo->exec($create);
+            return;
+        }
+        $pdo->exec("reset file_copy_method");
     }
 
     // The copies that copyDatabase() renamed.
