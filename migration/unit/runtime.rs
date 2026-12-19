@@ -722,10 +722,9 @@ macro_rules! php {
         let id = php_id(PHP_FILE, false, $code);
         $app.php(id, $code, $args)
     }};
-    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        let id = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
-        $app.php(id, $code, vec![$(php_arg!($name $(= $value)?)),*])
-    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_ref(php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
 }
 #[allow(unused_macros)]
 #[cfg_attr(unit_runtime, macro_export)]
@@ -734,10 +733,9 @@ macro_rules! php_strict {
         let id = php_id(PHP_FILE, true, $code);
         $app.php(id, $code, $args)
     }};
-    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        let id = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
-        $app.php(id, $code, vec![$(php_arg!($name $(= $value)?)),*])
-    }};
+    ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_ref(php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
 }
 /// Like php!, but Rust answers when it can do `$op` with these arguments itself.
 #[allow(unused_macros)]
@@ -747,10 +745,9 @@ macro_rules! scalar {
         let id = php_id(PHP_FILE, false, $code);
         $app.php_scalar($op, id, $code, $args)
     }};
-    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        let id = php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*));
-        $app.php_scalar($op, id, $code, vec![$(php_arg!($name $(= $value)?)),*])
-    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_scalar_ref($op, php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
 }
 #[allow(unused_macros)]
 #[cfg_attr(unit_runtime, macro_export)]
@@ -759,19 +756,20 @@ macro_rules! scalar_strict {
         let id = php_id(PHP_FILE, true, $code);
         $app.php_scalar($op, id, $code, $args)
     }};
-    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {{
-        let id = php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*));
-        $app.php_scalar($op, id, $code, vec![$(php_arg!($name $(= $value)?)),*])
-    }};
+    ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
+        $app.php_scalar_ref($op, php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+    };
 }
+// An argument of the macros above, by reference: a slice of them type-checks and compiles to
+// less than a vec! of clones at each of the many steps of a batch.
 #[allow(unused_macros)]
 #[cfg_attr(unit_runtime, macro_export)]
-macro_rules! php_arg {
+macro_rules! php_ref {
     ($name:ident) => {
-        $name.clone()
+        &$name
     };
     ($name:ident = $value:expr) => {
-        Value::from($value)
+        &Value::from($value)
     };
 }
 /// A PHP string with values in place of each {}: text!(app, "/users/{}", &id)?
@@ -1177,6 +1175,13 @@ impl Application {
     #[allow(dead_code)]
     pub fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         self.scalar(op, id, args).map_err(|error| located(error, id, code))
+    }
+
+    // scalar! with its arguments by reference.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn php_scalar_ref(&mut self, op: &str, id: usize, code: &'static str, args: &[&Value]) -> Result<Value> {
+        self.php_scalar(op, id, code, args.iter().map(|&value| value.clone()).collect())
     }
 
     // PHP functions that Rust answers exactly for these operands. None leaves them to PHP.

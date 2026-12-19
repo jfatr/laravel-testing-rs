@@ -64,7 +64,13 @@ impl Rustc {
         };
         rustc.describe = rustc.version()?;
         rustc.describe.extend(format!("codegen forge {FORGE_VERSION} {sha256}\n").bytes());
-        rustc.check()?;
+        // Once per toolchain: the program of the check is a new executable, which macOS checks
+        // before it runs, one at a time for the whole machine.
+        let checked = dir.join("checked");
+        if fs::read(&checked).ok().as_deref() != Some(rustc.describe.as_slice()) {
+            rustc.check()?;
+            let _ = fs::write(&checked, &rustc.describe);
+        }
         Ok(rustc)
     }
 

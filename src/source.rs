@@ -111,26 +111,42 @@ pub fn generate(
     for (_, (_, boot), files, _) in &mut chunks {
         *boot = files.iter().all(|file| shared_boot.iter().any(|prefix| file.path.starts_with(prefix.as_str())));
     }
-    let mut batches = Vec::new();
+    let mut planned: Vec<(String, Vec<TestFile>)> = Vec::new();
     let mut open: BTreeMap<(bool, bool), (String, Vec<TestFile>, u64)> = BTreeMap::new();
     for (name, kind, files, size) in chunks {
         if size >= SMALL_BATCH_BYTES {
-            batches.push(write_batch(&target.join(&name), &files, &shared, &enums)?);
+            planned.push((name, files));
             continue;
         }
         if let Some((_, _, packed)) = open.get(&kind)
             && packed + size > BATCH_BYTES / 2
         {
             let (first, files, _) = open.remove(&kind).unwrap();
-            batches.push(write_batch(&target.join(first), &files, &shared, &enums)?);
+            planned.push((first, files));
         }
         let entry = open.entry(kind).or_insert_with(|| (name, Vec::new(), 0));
         entry.1.extend(files);
         entry.2 += size;
     }
     for (name, files, _) in open.into_values() {
-        batches.push(write_batch(&target.join(name), &files, &shared, &enums)?);
+        planned.push((name, files));
     }
+    // The batches are written at the same time: a large suite has hundreds of megabytes of them.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let written: Vec<std::sync::Mutex<Option<Result<PathBuf>>>> = planned.iter().map(|_| Default::default()).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(planned.len());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, files)) = planned.get(index) else { break };
+                    *written[index].lock().unwrap() = Some(write_batch(&target.join(name), files, &shared, &enums));
+                }
+            });
+        }
+    });
+    let batches = written.into_iter().map(|slot| slot.into_inner().unwrap().context("unwritten batch")?).collect::<Result<Vec<_>>>()?;
     ensure!(!batches.is_empty(), "No test matches {}", if only.is_empty() { "the suite".into() } else { only.join(", ") });
     Ok(batches)
 }
@@ -347,9 +363,10 @@ fn write_batch(dest: &Path, files: &[TestFile], shared: &Shared, enums: &BTreeMa
     // php_enum! comes from the runtime crate, which a module only sees by importing it.
     let import = if used.is_empty() { "" } else { "use unit_runtime::php_enum;\n" };
     write!(rust, "mod enums {{\n{import}{used}}}\n")?;
+    // The suite build compiles the batch as a library: its binary calls this main.
     write!(
         rust,
-        "#[cfg(not(test))]\nfn main() -> Result<()> {{\n    run_batch(&[\n{active}    ], &[\n{ignored}    ])\n}}\n"
+        "#[cfg(not(test))]\npub fn main() -> Result<()> {{\n    run_batch(&[\n{active}    ], &[\n{ignored}    ])\n}}\n"
     )?;
     fs::write(dest.join("tests.rs"), rust)?;
     let strict = scopes.iter().any(|s| !s.arms[1].is_empty()) || !functions[1].is_empty() || !loaders[1].is_empty();

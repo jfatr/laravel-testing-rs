@@ -38,8 +38,11 @@ and takes the same files and folders.
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run.
 
-The run shows each batch's results as it ends. The tests of small folders share a binary when
-they run the same way, so the build compiles and starts fewer of them.
+The run shows each batch's results as it ends. The tests of small folders share a batch when
+they run the same way, so the build compiles and starts fewer of them. Each batch compiles as a
+library, and one binary links about 16 of them: macOS checks every new executable the first time
+it runs, one at a time for the whole machine, which made a binary per batch slow to build. Each
+batch's `run` is a hard link to its binary, which runs the batch named by its folder.
 
 ## Configuration
 

@@ -358,6 +358,12 @@ macro_rules! assert_statuses {
 }
 
 impl Application {
+    // php! with its arguments by reference.
+    #[inline(never)]
+    pub fn php_ref(&mut self, id: usize, code: &'static str, args: &[&Value]) -> Result<Value> {
+        self.php(id, code, args.iter().map(|&value| value.clone()).collect())
+    }
+
     /// Run the PHP of one step. The suite build wrote it to a file under this id.
     pub fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         if code == "$this" {

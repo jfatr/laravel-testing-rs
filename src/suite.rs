@@ -368,9 +368,23 @@ struct Build<'a> {
     cache: Option<PathBuf>,
     shared: Vec<u8>,
     ready: Option<PathBuf>,
-    // The compiled runtime that every batch links.
+    // The compiled runtime that every batch links, and its digest.
     runtime: PathBuf,
+    runtime_digest: String,
     rustc: codegen::Rustc,
+}
+
+// A batch compiled as a library, before its binary is linked.
+struct Compiled {
+    name: String,
+    dest: PathBuf,
+    krate: String,
+    library: PathBuf,
+    digest: String,
+    cases: usize,
+    // Its active and inactive cases, sorted, that the binary must list.
+    expected: Vec<String>,
+    hit: bool,
 }
 
 // The runtime, its testing API and the batch runner, compiled once per build as the crate
@@ -378,6 +392,15 @@ struct Build<'a> {
 const RUNTIME_ROOT: &str = "#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens)]\ninclude!(\"runtime.rs\");\ninclude!(\"testing.rs\");\ninclude!(\"batch.rs\");\n";
 const RUNTIME_COMMAND: [&str; 8] =
     ["rustc", "--edition=2021", "-Dwarnings", "--cfg", "unit_runtime", "--crate-type=rlib", "--crate-name", "unit_runtime"];
+// Each batch compiles as a library, and a binary links a group of them. macOS checks every new
+// executable the first time that it runs, one at a time for the whole machine: about 0.2 s, more
+// for a larger file. With a binary per batch, that check took most of a cold build. Each batch's
+// `run` is a hard link to the binary of its group, which runs the batch named by its folder.
+const BATCH_COMMAND: [&str; 5] = ["rustc", "--edition=2021", "-Dwarnings", "--crate-type=rlib", "--crate-name"];
+const LINK_COMMAND: [&str; 6] = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name", "batches"];
+// Batches per binary: GROUP on average, at most GROUP_MAX.
+const GROUP: u64 = 16;
+const GROUP_MAX: usize = 32;
 
 impl Build<'_> {
     fn prepare(suite: &Suite, output: &Path) -> Result<()> {
@@ -391,15 +414,16 @@ impl Build<'_> {
     }
 
     // Compile the runtime crate, or take it from the cache. Its key covers the sources and toolchain.
-    fn runtime(&self) -> Result<()> {
+    // Its digest is in the key of every batch.
+    fn runtime(&self) -> Result<String> {
         let command: Vec<String> = RUNTIME_COMMAND.into_iter().map(String::from).collect();
-        self.compile("unit_runtime", &self.output.join("unit_runtime.rs"), &self.runtime, &command, &[])?;
-        Ok(())
+        Ok(self.compile("unit_runtime", &self.output.join("unit_runtime.rs"), &self.runtime, &command, &[], &[])?.2)
     }
 
-    fn one(&self, source: &Path) -> Result<(usize, bool)> {
-        let name = source.file_name().and_then(|n| n.to_str()).context("batch name")?;
-        let dest = self.output.join(name);
+    // Compile a batch as a library, or take it from the cache, and check its PHP.
+    fn one(&self, source: &Path) -> Result<Compiled> {
+        let name = source.file_name().and_then(|n| n.to_str()).context("batch name")?.to_string();
+        let dest = self.output.join(&name);
         fs::create_dir_all(&dest)?;
         let mut manifest = read_json(&source.join("report.json"))?;
         for item in manifest["files"].as_array_mut().context("report files")? {
@@ -421,17 +445,15 @@ impl Build<'_> {
         fs::copy(self.suite.asset("unit/adapter.php"), dest.join("adapter.php"))?;
         fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
         fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
-        let binary = dest.join("run");
-        let command: Vec<String> = ["rustc", "--edition=2021", "-Dwarnings", "-Cstrip=symbols", "--crate-name"]
-            .into_iter()
-            .map(String::from)
-            .chain([format!("batch_{}", name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))])
-            .collect();
-        // The runtime's path stays out of the key: its sources and toolchain are in `shared`.
+        let krate = crate_name(&name);
+        let library = dest.join(format!("lib{krate}.rlib"));
+        let command: Vec<String> = BATCH_COMMAND.into_iter().map(String::from).chain([krate.clone()]).collect();
+        // The runtime's path stays out of the key, its content is in it: a library links only
+        // with the runtime that it was compiled against.
         let mut runtime = std::ffi::OsString::from("unit_runtime=");
         runtime.push(&self.runtime);
         // A typing mistake inside php!(...) fails here, like one in the Rust around it.
-        let (hit, entry) = self.compile(name, &dest.join("tests.rs"), &binary, &command, &["--extern".into(), runtime])?;
+        let (hit, entry, sum) = self.compile(&name, &dest.join("tests.rs"), &library, &command, &["--extern".into(), runtime], &[&self.runtime_digest])?;
         if !hit {
             for file in ["bindings.php", "strict.php"] {
                 if dest.join(file).is_file() {
@@ -445,38 +467,86 @@ impl Build<'_> {
                 }
             }
         }
-        let listing = Command::new(&binary).arg("--list").output()?;
-        ensure!(listing.status.success(), "Cannot list the cases of {name}");
-        let mut listed: Vec<String> = String::from_utf8(listing.stdout)?
-            .lines()
-            .filter_map(|l| l.strip_suffix(": test").map(String::from))
-            .collect();
         let cases = manifest["cases"].as_array().context("cases")?;
         let mut expected: Vec<String> = cases
             .iter()
             .chain(manifest["inactive"].as_array().into_iter().flatten())
             .filter_map(|c| c["rust"].as_str().map(String::from))
             .collect();
-        listed.sort();
         expected.sort();
-        ensure!(listed == expected, "Case list mismatch in {name}");
-        if let Some(ready) = &self.ready {
-            // Publish only after hashes and the executable inventory match.
-            fs::File::create_new(ready.join(format!("{name}.ready")))?;
-        }
-        if !hit {
-            println!("Compiled {name}, {} cases", expected.len());
-        }
-        Ok((cases.len(), hit))
+        Ok(Compiled { digest: sum, name, dest, krate, library, cases: cases.len(), expected, hit })
     }
 
-    // The cache keeps one entry per compiled source, so branches that differ share it.
-    fn compile(&self, name: &str, source: &Path, binary: &Path, command: &[String], unkeyed: &[std::ffi::OsString]) -> Result<(bool, Option<PathBuf>)> {
+    // Link the libraries of a group into one binary, or take it from the cache, and give each
+    // batch its `run`: a hard link to it. Then check the cases of each batch and publish it.
+    fn link(&self, group: &[Compiled]) -> Result<bool> {
+        let first = &group[0];
+        let mut main = String::from(
+            "#![forbid(unsafe_code)]\n// The batches of this binary. Each runs as the `run` in its folder, a hard link to it.\nfn main() -> unit_runtime::Result<()> {\n    let exe = std::env::current_exe()?;\n    match exe.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) {\n",
+        );
+        for batch in group {
+            main.push_str(&format!("        Some({:?}) => {}::main(),\n", batch.name, batch.krate));
+        }
+        main.push_str("        other => Err(format!(\"No batch {other:?} in {}\", exe.display()).into()),\n    }\n}\n");
+        let source = first.dest.join("main.rs");
+        fs::write(&source, main)?;
+        let binary = first.dest.join("run");
+        let command: Vec<String> = LINK_COMMAND.into_iter().map(String::from).collect();
+        let mut unkeyed: Vec<std::ffi::OsString> = Vec::new();
+        for (name, path) in std::iter::once(("unit_runtime", &self.runtime)).chain(group.iter().map(|b| (b.krate.as_str(), &b.library))) {
+            let mut arg = std::ffi::OsString::from(format!("{name}="));
+            arg.push(path);
+            unkeyed.extend(["--extern".into(), arg]);
+        }
+        let digests: Vec<&str> = std::iter::once(self.runtime_digest.as_str()).chain(group.iter().map(|b| b.digest.as_str())).collect();
+        let label = if group.len() == 1 { first.name.clone() } else { format!("{} and {} more", first.name, group.len() - 1) };
+        let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
+        for batch in &group[1..] {
+            let run = batch.dest.join("run");
+            let _ = fs::remove_file(&run);
+            if fs::hard_link(&binary, &run).is_err() {
+                fs::copy(&binary, &run)?;
+            }
+        }
+        for batch in group {
+            let listing = Command::new(batch.dest.join("run")).arg("--list").output()?;
+            ensure!(listing.status.success(), "Cannot list the cases of {}", batch.name);
+            let mut listed: Vec<String> = String::from_utf8(listing.stdout)?
+                .lines()
+                .filter_map(|l| l.strip_suffix(": test").map(String::from))
+                .collect();
+            listed.sort();
+            ensure!(listed == batch.expected, "Case list mismatch in {}", batch.name);
+            if let Some(ready) = &self.ready {
+                // Publish only after hashes and the executable inventory match.
+                fs::File::create_new(ready.join(format!("{}.ready", batch.name)))?;
+            }
+            if !batch.hit {
+                println!("Compiled {}, {} cases", batch.name, batch.expected.len());
+            }
+        }
+        Ok(hit)
+    }
+
+    // The cache keeps one entry per compiled source, so branches that differ share it. `inputs`
+    // are the digests of the compiled crates that the output contains.
+    fn compile(
+        &self,
+        name: &str,
+        source: &Path,
+        binary: &Path,
+        command: &[String],
+        unkeyed: &[std::ffi::OsString],
+        inputs: &[&str],
+    ) -> Result<(bool, Option<PathBuf>, String)> {
         let key = {
             let mut h = Sha256::new();
             h.update(&self.shared);
             h.update(serde_json::to_vec(command)?);
             h.update(digest(source)?.as_bytes());
+            for input in inputs {
+                h.update(input.as_bytes());
+            }
             hex(&h.finalize())
         };
         let entry = self.cache.as_ref().map(|cache| cache.join(&key[..32]));
@@ -490,6 +560,7 @@ impl Build<'_> {
                     && !artifact.is_symlink()
                     && digest(&artifact)? == saved[1]
                 {
+                    let sum = saved[1].to_string();
                     let _ = fs::remove_file(binary);
                     // Keep the inode when possible: macOS repeats first-launch checks on copies.
                     if fs::hard_link(&artifact, binary).is_err() {
@@ -497,7 +568,7 @@ impl Build<'_> {
                     }
                     // A used entry stays: prune_cache removes the ones no run has used for a while.
                     let _ = fs::File::options().append(true).open(entry.join("stamp")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                    return Ok((true, Some(entry.clone())));
+                    return Ok((true, Some(entry.clone()), sum));
                 }
             }
         }
@@ -505,6 +576,7 @@ impl Build<'_> {
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
         let status = self.rustc.command().args(&command[1..]).args(unkeyed).arg(source).arg("-o").arg(binary).status()?;
         ensure!(status.success(), "rustc failed for batch {name}");
+        let sum = digest(binary)?;
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
             let stage = entry.join(format!("stage-{}", std::process::id()));
@@ -513,9 +585,9 @@ impl Build<'_> {
                 fs::copy(binary, &stage)?;
             }
             fs::rename(&stage, entry.join("run"))?;
-            fs::write(entry.join("stamp"), format!("{key} {}\n", digest(binary)?))?;
+            fs::write(entry.join("stamp"), format!("{key} {sum}\n"))?;
         }
-        Ok((false, entry))
+        Ok((false, entry, sum))
     }
 }
 
@@ -539,13 +611,17 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     shared.extend(RUNTIME_ROOT.bytes());
     shared.extend(serde_json::to_vec(&RUNTIME_COMMAND)?);
     let runtime = output.join("libunit_runtime.rlib");
-    let builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime, rustc };
-    if let Err(error) = builder.runtime() {
-        if let Some(ready) = &ready {
-            let _ = fs::File::create(ready.join("build.failed"));
+    let mut builder = Build { suite, output: output.to_path_buf(), cache, shared, ready: ready.clone(), runtime, runtime_digest: String::new(), rustc };
+    match builder.runtime() {
+        Ok(sum) => builder.runtime_digest = sum,
+        Err(error) => {
+            if let Some(ready) = &ready {
+                let _ = fs::File::create(ready.join("build.failed"));
+            }
+            return Err(error.context("Cannot compile the runtime crate of the batches"));
         }
-        return Err(error.context("Cannot compile the runtime crate of the batches"));
     }
+    let builder = builder;
     // The largest batches first, so the last worker is busy for less time; a
     // pipelined run builds in the order the runner will claim them.
     let order: Vec<usize> = match order {
@@ -561,8 +637,14 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
             sized.into_iter().map(|(_, i)| i).collect()
         }
     };
+    let names: Vec<String> = suite.batches.iter().map(|b| b.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+    let groups = groups(&names, &order);
+    let work: Vec<(usize, usize)> = groups.iter().enumerate().flat_map(|(g, members)| members.iter().map(move |&i| (g, i))).collect();
+    let left: Vec<AtomicUsize> = groups.iter().map(|members| AtomicUsize::new(members.len())).collect();
+    let compiled: Vec<Mutex<Option<Compiled>>> = suite.batches.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
+    let linked = Mutex::new(Vec::new());
     let started = Instant::now();
     let outcome = std::thread::scope(|scope| -> Result<()> {
         let workers: Vec<_> = (0..jobs.max(1))
@@ -570,13 +652,24 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
                 scope.spawn(|| -> Result<()> {
                     loop {
                         let at = next.fetch_add(1, Ordering::SeqCst);
-                        let Some(&index) = order.get(at) else { return Ok(()) };
-                        let result = builder.one(&suite.batches[index]);
+                        let Some(&(group, index)) = work.get(at) else { return Ok(()) };
+                        // The last batch of a group to compile links the group's binary.
+                        let result = builder.one(&suite.batches[index]).and_then(|batch| {
+                            results.lock().unwrap().push((batch.cases, batch.hit));
+                            *compiled[index].lock().unwrap() = Some(batch);
+                            if left[group].fetch_sub(1, Ordering::SeqCst) > 1 {
+                                return Ok(());
+                            }
+                            let members: Vec<Compiled> =
+                                groups[group].iter().map(|&i| compiled[i].lock().unwrap().take().context("batch of a group")).collect::<Result<_>>()?;
+                            linked.lock().unwrap().push(builder.link(&members)?);
+                            Ok(())
+                        });
                         if result.is_err() {
                             // Stop handing out work; the error surfaces below.
-                            next.store(order.len(), Ordering::SeqCst);
+                            next.store(work.len(), Ordering::SeqCst);
                         }
-                        results.lock().unwrap().push(result?);
+                        result?;
                     }
                 })
             })
@@ -596,16 +689,54 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
         prune_cache(cache);
     }
     let results = results.into_inner().unwrap();
+    let linked = linked.into_inner().unwrap();
     let total: usize = results.iter().map(|(n, _)| n).sum();
     let hits = results.iter().filter(|(_, hit)| *hit).count();
-    ensure!(total == cases, "Incomplete inventory: {total} of {cases} cases");
+    ensure!(total == cases && linked.len() == groups.len(), "Incomplete inventory: {total} of {cases} cases");
     report_line(&format!(
-        "Reused {hits}/{} binaries, compiled {} in {:.1} s. Verified {total} active cases.",
+        "Reused {hits}/{} batches and {}/{} binaries, compiled {} in {:.1} s. Verified {total} active cases.",
         suite.batches.len(),
+        linked.iter().filter(|hit| **hit).count(),
+        groups.len(),
         suite.batches.len() - hits,
         started.elapsed().as_secs_f64()
     ));
     Ok(())
+}
+
+// The batches by name, cut into groups where the hash of a name says so: a batch that comes or
+// goes changes only its own group, and the cache keeps the binaries of the others. Each group
+// lists its batches in `order`, and the groups go by their first batch in it.
+fn groups(names: &[String], order: &[usize]) -> Vec<Vec<usize>> {
+    let mut position = vec![usize::MAX; names.len()];
+    for (at, &index) in order.iter().enumerate() {
+        position[index] = at;
+    }
+    let mut sorted = order.to_vec();
+    sorted.sort_by(|&a, &b| names[a].cmp(&names[b]));
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    for index in sorted {
+        current.push(index);
+        if u64::from(Sha256::digest(names[index].as_bytes())[0]) % GROUP == 0 || current.len() == GROUP_MAX {
+            groups.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    for group in &mut groups {
+        group.sort_by_key(|&index| position[index]);
+    }
+    groups.sort_by_key(|group| position[group[0]]);
+    groups
+}
+
+// A crate name of the batch: Rust's lints want lower case, and the hash keeps two names apart
+// that differ only in case or punctuation.
+fn crate_name(batch: &str) -> String {
+    let clean: String = batch.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("batch_{clean}_{}", &hex(&Sha256::digest(batch.as_bytes()))[..8])
 }
 
 // Remove the entries no run has used for two weeks, and those of the cache by batch name.
