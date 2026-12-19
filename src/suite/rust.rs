@@ -70,7 +70,9 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         .status()?;
     ensure!(status.success(), "Cannot read the application's factories");
     write_if_changed(&home.join("factories.rs"), &fs::read(&factories)?)?;
-    write_if_changed(&home.join("signatures.rs"), signatures(&suite.root.join("tests"))?.as_bytes())?;
+    let mut signatures = signatures(&suite.root.join("tests"))?;
+    signatures.push_str(&php_test_env(&suite.root));
+    write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
     let schema = match &backend.schema {
         Some(path) => fs::read(suite.resolve(path))?,
         None => dump_schema(suite)?,
@@ -200,6 +202,34 @@ fn signatures(tests: &Path) -> Result<String> {
     }
     out.push_str("    ];\n}\n");
     Ok(out)
+}
+
+/// The `APP_KEY` and `APP_CIPHER` the PHP tests run with, for the casts the evaluator encrypts as
+/// Laravel does: phpunit.xml's `<env>` or `<server>` first, as PHPUnit sets them, then
+/// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
+fn php_test_env(root: &Path) -> String {
+    let mut found = |name: &str| -> Option<String> {
+        for file in ["phpunit.xml", "phpunit.xml.dist"] {
+            let Ok(xml) = fs::read_to_string(root.join(file)) else { continue };
+            for tag in xml.split('<').filter(|tag| tag.starts_with("env ") || tag.starts_with("server ")) {
+                let attribute = |key: &str| tag.split(&format!("{key}=\"")).nth(1).and_then(|rest| rest.split('"').next());
+                if attribute("name") == Some(name) {
+                    return attribute("value").map(str::to_owned);
+                }
+            }
+            break;
+        }
+        let env = fs::read_to_string(root.join(".env.testing")).ok()?;
+        env.lines().find_map(|line| {
+            let value = line.trim().strip_prefix(name)?.strip_prefix('=')?;
+            Some(value.trim().trim_matches('"').trim_matches('\'').to_owned())
+        })
+    };
+    let key = found("APP_KEY").filter(|key| !key.is_empty());
+    let cipher = found("APP_CIPHER").filter(|cipher| !cipher.is_empty());
+    format!(
+        "\n// The APP_KEY and APP_CIPHER of the PHP tests.\npub mod php_env {{\n    pub static APP_KEY: Option<&str> = {key:?};\n    pub static APP_CIPHER: Option<&str> = {cipher:?};\n}}\n"
+    )
 }
 
 /// The functions of PHP code with their parameters: `name` or `Class::name`.

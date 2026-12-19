@@ -202,10 +202,23 @@ test application (`laravel::Application::scope`): a request step goes through
   `->relation()->attach()`, `->relation()->create()`, `->relation()->associate()`, `$model->parent`
   of a `belongsTo`, `->is()`, `Model::create` (without the factory, as Eloquent), `new Model([...])`
   then `save()`, `Model::factory()->count()->state()->for()->create()`, dates, `json()`/`collect()`
-  of a response, collection methods, `match`, casts) are evaluated in Rust. A value for a column
-  whose cast is PHP (`encrypted`, a cast class of the application) needs PHP, and so does reading
-  an accessor or another relation of a saved model. The evaluator writes rows; it runs no model
-  events, observers or global scopes of PHP, so a case that relies on one fails instead.
+  of a response, collection methods, `match`, `->{$name}`, casts) are evaluated in Rust. Reading an
+  accessor or another relation of a saved model needs PHP. A constraint a write breaks is a
+  `QueryException`, for `toThrow()`.
+- **Encrypted casts.** `encrypted` and `encrypted:array` (and the like) columns are written and
+  read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
+  tests: `suite rust` reads them from phpunit.xml's `<env>`/`<server>`, then `.env.testing` (never
+  `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
+  class of the application is the helpers `Class::set` and `Class::get` (given the value and the
+  column); without them, writing or reading that column needs PHP.
+- **Model events.** `factories.php` lists, for each model, the listeners of its events that are
+  the application's code (observers, closures of its models; vendor listeners are left out) and
+  its global scopes (the application's and SoftDeletes). A write runs the helper of each event,
+  `Task::creating`, `Task::saving`, `Task::updating` (given the columns written and the model, and
+  giving the columns back), `Task::created`, `Task::updated`, `Task::saved` (given the model), when
+  the helpers file has it. A listener without one, and a query of a model with global scopes, are
+  noted and not run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: ...);
+  then it failed: ...`, and one that passes passes.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
@@ -253,8 +266,12 @@ test application (`laravel::Application::scope`): a request step goes through
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
   method of the test case (`TestCase::signIn`), or as a model method (`Invoice->number`).
   `rust_backend` exports `create`, `create_plain`, `update`, `refresh`, `attribute`, `pivot`,
-  `query_json`, `object`, `plain_object`, `url_encode`, `hmac_sha256_hex` and `php` (to evaluate
-  PHP) for them.
+  `query_json`, `object`, `plain_object`, `url_encode`, `hmac_sha256_hex`, `encrypt_string`,
+  `decrypt_string` and `php` (to evaluate PHP) for them.
+- **Responses.** The assertions the translator leaves to Laravel's TestResponse
+  (`httpResponse($response)->...`): `assertJsonValidationErrors` (keys, and messages contained,
+  under `errors` or another key) and `assertJsonPath` run in Rust; JSON:API's (`apiResponse`) need
+  PHP.
 
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
 the Rust application does not serve answers 404, as it would in production: a case that asserts

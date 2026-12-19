@@ -422,15 +422,21 @@ foreach ($classes as $class) {
         'relations' => $relations,
         'children' => $children,
         'parents' => $parents,
-        // Columns whose cast is PHP: `encrypted`, which uses the application's key, and the cast
-        // classes of the application (CastsAttributes, Castable).
-        'php_casts' => array_keys(array_filter($model->getCasts(), fn ($cast) => is_string($cast) && (
+        // Columns whose cast is PHP: `encrypted` (and `encrypted:array`...), which the evaluator
+        // does with the tests' key, and the cast classes of the application (CastsAttributes,
+        // Castable), which a helper `Class::set` / `Class::get` does.
+        'php_casts' => array_filter($model->getCasts(), fn ($cast) => is_string($cast) && (
             str_starts_with($cast, 'encrypted') || (class_exists($base = explode(':', $cast)[0]) && (
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class) ||
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes::class) ||
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\Castable::class)
             ))
-        ))),
+        )),
+        // The listeners of the model's events that are the application's code (its observers and
+        // the closures of its models), and its global scopes: the evaluator runs none of them.
+        'events' => modelListeners($class, $root),
+        'scopes' => array_values(array_filter(array_keys($model->getGlobalScopes()), fn ($scope) =>
+            !str_contains($scope, '\\') || str_starts_with($scope, 'App\\') || $scope === Illuminate\Database\Eloquent\SoftDeletingScope::class)),
         'table' => $model->getTable(),
         'key' => $model->getKeyName(),
         'key_type' => $keyType,
@@ -472,7 +478,7 @@ foreach ($models as $class => $info) {
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';
     $entries .= "    ModelInfo {\n        class: ".rustString($class).",\n        table: ".rustString($info['table']).",\n        key: ".rustString($info['key']).
         ",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
-        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        php_casts: &[".implode(', ', array_map(rustString(...), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
+        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => '('.rustString($listener[0]).', '.rustString($listener[1]).')', $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => '('.rustString($column).', '.rustString($cast).')', array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
@@ -482,3 +488,27 @@ foreach ($enums as [$class, $case, $value]) $rust .= '    ('.rustString($class).
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
+
+/** @return list<array{string, string}> the model's events with a listener of the application: event, where. */
+function modelListeners(string $class, string $root): array
+{
+    $events = ['creating', 'created', 'updating', 'updated', 'saving', 'saved', 'deleting', 'deleted', 'restoring', 'restored', 'forceDeleting', 'forceDeleted'];
+    $listeners = app('events')->getRawListeners();
+    $out = [];
+    foreach ($events as $event) {
+        foreach ($listeners["eloquent.$event: $class"] ?? [] as $listener) {
+            if ($listener instanceof Closure) {
+                $function = new ReflectionFunction($listener);
+                $file = (string) $function->getFileName();
+                if (!str_starts_with($file, $root.'/app/')) continue;
+                $where = substr($file, strlen($root) + 1).':'.$function->getStartLine();
+            } else {
+                $name = is_string($listener) ? $listener : (is_array($listener) ? (is_object($listener[0]) ? get_class($listener[0]) : $listener[0]).'@'.$listener[1] : get_debug_type($listener));
+                if (!str_starts_with($name, 'App\\')) continue;
+                $where = $name;
+            }
+            $out[] = [$event, $where];
+        }
+    }
+    return $out;
+}
