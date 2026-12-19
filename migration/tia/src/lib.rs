@@ -1,11 +1,11 @@
 //! laravel_tia: the PHP functions each test case runs, for the runner's Test Impact Analysis.
 //!
 //! The Zend Observer API calls `begin` on every call of a user function, method, closure or included
-//! file. The first call of each function since the last `laravel_tia_take()` copies its file, lines and
-//! name; the others cost one comparison with the last function seen and one probe of a map. PHP frees
-//! code it compiled for a while (eval, generated files), so the map keeps copies, keyed by the function's
-//! address with its file name's address and its lines: code compiled later at the same address is a new
-//! key unless all of them match.
+//! file. Each call costs one comparison with the last function seen and one probe of a map; the first
+//! call of a function in the process copies its file, lines and name and gives it an id. PHP frees code
+//! it compiled for a while (eval, generated files), so the map is keyed by the function's address with
+//! its file name's address and its lines: code compiled later at the same address is a new function
+//! unless all of them match.
 //!
 //! A file's own code (what `include` runs) is reported with lines 0-0: a class file runs it once per
 //! process, when it is autoloaded, so its lines say nothing about the test that happened to load it.
@@ -18,13 +18,29 @@ use ext_php_rs::prelude::*;
 
 type Key = (usize, usize, u32, u32);
 
+/// Ids are given per process: the first report of each in a process carries its description.
 struct Seen {
     last: usize,
-    functions: HashMap<Key, String>,
+    generation: u32,
+    pid: u32,
+    ids: HashMap<Key, u32>,
+    described: Vec<Option<String>>,
+    stamp: Vec<u32>,
+    reported: Vec<bool>,
+    ran: Vec<u32>,
 }
 
 thread_local! {
-    static SEEN: RefCell<Seen> = RefCell::new(Seen { last: 0, functions: HashMap::with_capacity(16384) });
+    static SEEN: RefCell<Seen> = RefCell::new(Seen {
+        last: 0,
+        generation: 1,
+        pid: 0,
+        ids: HashMap::with_capacity(65536),
+        described: Vec::new(),
+        stamp: Vec::new(),
+        reported: Vec::new(),
+        ran: Vec::with_capacity(4096),
+    });
 }
 
 unsafe fn text(name: *const ffi::zend_string) -> Option<String> {
@@ -60,10 +76,18 @@ unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
         seen.last = address;
         let op_array = unsafe { &(*ex.func).op_array };
         let key = (address, op_array.filename as usize, op_array.line_start, op_array.line_end);
-        if !seen.functions.contains_key(&key)
-            && let Some(described) = unsafe { describe(op_array) }
-        {
-            seen.functions.insert(key, described);
+        let next = seen.described.len() as u32;
+        let id = *seen.ids.entry(key).or_insert(next);
+        if id == next {
+            let described = unsafe { describe(op_array) };
+            seen.described.push(described);
+            seen.stamp.push(0);
+            seen.reported.push(false);
+        }
+        let generation = seen.generation;
+        if seen.stamp[id as usize] != generation {
+            seen.stamp[id as usize] = generation;
+            seen.ran.push(id);
         }
     });
 }
@@ -84,20 +108,47 @@ extern "C" fn startup(_ty: i32, _module: i32) -> i32 {
     0
 }
 
-/// The functions run since the last call, as `file\tstart\tend\tname`; the next call starts from none.
+/// The functions run since the last call, by id: `id`, or `id\tfile\tstart\tend\tname` the first time this
+/// process reports it. The next call starts from none.
 #[php_function]
 pub fn laravel_tia_take() -> Vec<String> {
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
+        let seen = &mut *seen;
+        // A forked worker reports every function again: its parent's reports went elsewhere.
+        let pid = std::process::id();
+        if seen.pid != pid {
+            seen.pid = pid;
+            seen.reported.iter_mut().for_each(|reported| *reported = false);
+        }
         seen.last = 0;
-        let mut functions: Vec<String> = seen.functions.drain().map(|(_, function)| function).collect();
-        functions.sort_unstable();
-        functions.dedup();
-        functions
+        seen.generation = seen.generation.wrapping_add(1).max(1);
+        let mut out = Vec::with_capacity(seen.ran.len());
+        for id in seen.ran.drain(..) {
+            let Some(described) = &seen.described[id as usize] else { continue };
+            if seen.reported[id as usize] {
+                out.push(id.to_string());
+            } else {
+                seen.reported[id as usize] = true;
+                out.push(format!("{id}\t{described}"));
+            }
+        }
+        out
     })
+}
+
+/// Forgets the functions run since the last call, without reporting them.
+#[php_function]
+pub fn laravel_tia_reset() {
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        seen.last = 0;
+        seen.generation = seen.generation.wrapping_add(1).max(1);
+        seen.ran.clear();
+    });
 }
 
 #[php_module]
 pub fn module(module: ModuleBuilder) -> ModuleBuilder {
-    module.startup_function(startup).function(wrap_function!(laravel_tia_take))
+    module.startup_function(startup).function(wrap_function!(laravel_tia_take)).function(wrap_function!(laravel_tia_reset))
 }

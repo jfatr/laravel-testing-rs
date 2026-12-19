@@ -44,7 +44,7 @@ $shared = Suite::$sharedBatch;
 // --tia-record: the laravel_tia extension records the PHP functions each case runs, from its context's
 // open to its close. One line per case, in this process's file of the run's directory.
 $tia = getenv('UNIT_TIA_DIR') ?: null;
-if ($tia!==null && !function_exists('laravel_tia_take')) $tia = null;
+if ($tia!==null && !function_exists('laravel_tia_reset')) $tia = null;
 $record = static function (string $path) use ($tia): void {
     $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
@@ -70,7 +70,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         gc_mem_caches();
     }
     $path = Suite::source($case,$directory);
-    if ($tia!==null) laravel_tia_take();
+    if ($tia!==null) laravel_tia_reset();
     $class = Suite::contextFor($path);
     if ($class===null) return $tia===null ? new \stdClass : new OctaneCase(new \stdClass,static fn () => $record($path));
     static $limits = null;

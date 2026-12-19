@@ -999,27 +999,33 @@ final class Billing extends Base implements \App\Contracts\Bills
     }
 }
 
-/// Folds the lines the laravel_tia extension wrote to `dir` ({"test": ..., "functions": ["file\tstart\tend\tname"]})
+/// Folds the lines the laravel_tia extension wrote to `dir` ({"test": ..., "functions": ["id", "id\tfile\tstart\tend\tname"]})
 /// into `map`, in the TIA engine's format: one `php` binary whose tests are the test files. The tests that
 /// ran replace what the map knew of them. Files outside the root, and vendor/, are left out. Returns how
 /// many tests ran.
 pub fn record(map: &mut tia::Map, dir: &Path, root: &Path, commit: &str) -> usize {
     let prefix = format!("{}/", root.display());
     let mut ran: BTreeMap<String, BTreeSet<(String, u32, u32, String)>> = BTreeMap::new();
+    // One file per process, in the order it ran: a function's first report carries what it is.
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        let mut described: HashMap<u32, Option<(String, u32, u32, String)>> = HashMap::new();
         for line in text.lines() {
             let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
             let Some(test) = row["test"].as_str() else { continue };
             let functions = ran.entry(test.to_string()).or_default();
-            for function in row["functions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let mut parts = function.splitn(4, '\t');
-                let (Some(file), Some(start), Some(end), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
-                let (Ok(start), Ok(end)) = (start.parse(), end.parse()) else { continue };
-                if let Some(relative) = file.strip_prefix(&prefix)
-                    && !relative.starts_with("vendor/")
-                {
-                    functions.insert((relative.to_string(), start, end, name.to_string()));
+            for report in row["functions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let mut parts = report.splitn(5, '\t');
+                let Some(Ok(id)) = parts.next().map(str::parse::<u32>) else { continue };
+                if let (Some(file), Some(start), Some(end), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    let function = match (start.parse(), end.parse(), file.strip_prefix(&prefix)) {
+                        (Ok(start), Ok(end), Some(relative)) if !relative.starts_with("vendor/") => Some((relative.to_string(), start, end, name.to_string())),
+                        _ => None,
+                    };
+                    described.insert(id, function);
+                }
+                if let Some(Some(function)) = described.get(&id) {
+                    functions.insert(function.clone());
                 }
             }
         }
@@ -1153,18 +1159,19 @@ mod map_tests {
         }
         let lines = dir.path().join("tia");
         fs::create_dir(&lines).unwrap();
-        let at = |function: &str| format!("{}/{function}", root.display());
+        let at = |id: u32, function: &str| format!("{id}\t{}/{function}", root.display());
+        // Process 1 describes each function the first time it reports it; process 2 has its own ids.
         let rows = [
             json!({"test": "tests/Feature/RenewalTest.php", "functions": [
-                at("app/Services/Renewal.php\t1\t1\tApp\\Services\\Renewal::run"),
-                at("app/Models/Policy.php\t4\t6\tApp\\Models\\Policy::renew"),
-                at("app/Models/Policy.php\t0\t0\t"),
-                at("vendor/x.php\t1\t2\tx"),
+                at(0, "app/Services/Renewal.php\t1\t1\tApp\\Services\\Renewal::run"),
+                at(1, "app/Models/Policy.php\t4\t6\tApp\\Models\\Policy::renew"),
+                at(2, "app/Models/Policy.php\t0\t0\t"),
+                at(3, "vendor/x.php\t1\t2\tx"),
             ]}),
-            json!({"test": "tests/Feature/CancelTest.php", "functions": [at("app/Models/Policy.php\t7\t9\tApp\\Models\\Policy::cancel")]}),
-            json!({"test": "tests/Feature/PolicyTest.php", "functions": []}),
+            json!({"test": "tests/Feature/PolicyTest.php", "functions": ["3"]}),
         ];
         fs::write(lines.join("1.jsonl"), rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+        fs::write(lines.join("2.jsonl"), format!("{}\n", json!({"test": "tests/Feature/CancelTest.php", "functions": [at(0, "app/Models/Policy.php\t7\t9\tApp\\Models\\Policy::cancel")]}))).unwrap();
         let mut map = tia::Map {
             format: tia::FORMAT, commit: String::new(), created_at: 0, rustc: String::new(), cargo_args: Vec::new(),
             files: Vec::new(), functions: Vec::new(), binaries: Vec::new(), units: Vec::new(), tests: Vec::new(), ignored: Vec::new(),
@@ -1172,7 +1179,7 @@ mod map_tests {
         assert_eq!(record(&mut map, &lines, &root, "abc"), 3);
         assert_eq!(map.files, ["app/Models/Policy.php", "app/Services/Renewal.php"]);
         // A second run of one test replaces only what the map knew of it.
-        fs::write(lines.join("1.jsonl"), format!("{}\n", json!({"test": "tests/Feature/CancelTest.php", "functions": [at("app/Models/Policy.php\t7\t9\tApp\\Models\\Policy::cancel")]}))).unwrap();
+        fs::remove_file(lines.join("1.jsonl")).unwrap();
         assert_eq!(record(&mut map, &lines, &root, "def"), 1);
         assert_eq!((map.tests.len(), map.functions.len(), map.commit.as_str()), (3, 4, "def"));
 
