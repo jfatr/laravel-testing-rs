@@ -31,12 +31,11 @@ For Browser page objects use `cargo laravel-test browser-migrate` or
 `migration/browser`. The original `migrate` and `batch` commands remain
 available for existing projects.
 
-The optional TIA integration uses a separate Cargo subcommand. Install the
-compatible revision with read access to its repository.
+Test impact analysis is built in: `cargo laravel-test tia record|run|explain`
+(see [TIA.md](TIA.md)). It was the separate `laravel-tia-rs` crate.
 
 ```bash
-cargo install --locked --git https://github.com/jfatr/laravel-tia-rs.git --rev 4f60333c9ee2a262d52904436c9a2f0f8f61e91a laravel-tia-rs
-cargo laravel-tia run --help
+cargo laravel-test tia run --help
 ```
 
 The runner expects the version 1 JSON plan, including listed and selected
@@ -998,8 +997,8 @@ workflow runs the PHP fixture without any private dependencies. Configure
 Run the dual benchmark on a machine with both repositories available.
 
 Keep all shard inputs identical except the index. The longest historical cases
-are assigned first to the lightest shard. History is optional. TIA requires
-`cargo laravel-tia run --plan-json`. The runner reuses the executable returned by TIA when available and builds locally for older plans. The selection is checked against the
+are assigned first to the lightest shard. History is optional. TIA uses
+`cargo laravel-test tia run --plan-json`. The runner reuses the executable returned by TIA when available and builds locally for older plans. The selection is checked against the
 current binary before allocating servers. A valid empty plan has outcome
 `no_impact`, null success and no rounds. A missing map runs the full selection.
 
