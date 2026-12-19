@@ -98,9 +98,14 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     let mut rust = String::from(
         "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\n",
     );
+    // The helpers file may also have `configure`, which sets a key of config([...]).
+    let mut configure = "None";
     match &backend.helpers {
         Some(path) => {
             let path = suite.resolve(path).canonicalize().context("The [rust] helpers file does not exist")?;
+            if fs::read_to_string(&path)?.contains("pub fn configure(") {
+                configure = "Some(helpers::configure)";
+            }
             writeln!(rust, "#[path = {:?}]\nmod helpers;", path.display().to_string())?;
         }
         None => rust.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
@@ -126,7 +131,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     }
     writeln!(
         rust,
-        "pub fn application() -> laravel::Application {{\n    {}().with_migrations(schema()).with_envs([{envs}]).create()\n}}\n",
+        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs([{envs}])\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
         backend.application
     )?;
     let mut cases = 0;

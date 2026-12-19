@@ -17,14 +17,61 @@ pub mod rust_backend {
     // --- Cases ----------------------------------------------------------------
 
     /// Run one case inside the application, as `#[laravel::test]` runs a test.
-    pub fn run(name: &'static str, application: fn() -> laravel::Application, case: fn() -> Result<()>) {
+    pub fn run(name: &'static str, application: fn(&[(String, Value)]) -> laravel::Application, case: fn() -> Result<()>) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .expect("the test runtime couldn't be created");
-        let outcome = runtime.block_on(async {
-            let app = application();
+        // config([...]) runs the case again in an application created with those values: the
+        // application in Rust reads its configuration once. The case's rows roll back between runs.
+        let mut overrides: Vec<(String, Value)> = Vec::new();
+        let outcome = loop {
+            let outcome = attempt(&runtime, name, application, case, &overrides);
+            match outcome {
+                Ok(Err(error)) if error.is::<Restart>() => {
+                    let Ok(restart) = error.downcast::<Restart>() else { unreachable!() };
+                    overrides = restart.0;
+                }
+                other => break other,
+            }
+        };
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<Skipped>() => println!("{name}: {error}"),
+            // The framework's panic hook may keep quiet on this thread, so the failure is said here.
+            Ok(Err(error)) => {
+                eprintln!("{name}: {error}{}", last_request());
+                std::panic::resume_unwind(Box::new(error.to_string()))
+            }
+            Err(panic) => {
+                let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+                eprintln!("{name}: {}{}", message.as_deref().unwrap_or("panicked"), last_request());
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    type Outcome = std::thread::Result<Result<()>>;
+
+    fn last_request() -> String {
+        STATE.with_borrow(|state| if state.last_request.is_empty() { String::new() } else { format!(" [last request: {}]", state.last_request) })
+    }
+
+    fn attempt(
+        runtime: &tokio::runtime::Runtime,
+        name: &'static str,
+        application: fn(&[(String, Value)]) -> laravel::Application,
+        case: fn() -> Result<()>,
+        overrides: &[(String, Value)],
+    ) -> Outcome {
+        CONFIG_ERROR.with_borrow_mut(Option::take);
+        let applied = overrides.to_vec();
+        runtime.block_on(async {
+            let app = application(overrides);
+            if let Some(error) = CONFIG_ERROR.with_borrow_mut(Option::take) {
+                return Ok(Err(error.into()));
+            }
             let scoped = app.clone();
             app.scope(async move || {
                 APP.with_borrow_mut(|current| *current = Some(scoped));
@@ -33,30 +80,136 @@ pub mod rust_backend {
                     CASE.set(name);
                     ASSERTED.set(0);
                     RESPONSES.with_borrow_mut(HashMap::clear);
-                    STATE.with_borrow_mut(|state| *state = State::default());
+                    STATE.with_borrow_mut(|state| *state = State { config: applied, ..State::default() });
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
                     let outcome = std::panic::catch_unwind(case).or_else(|payload| raised(payload).map(Err));
+                    // The fakes go before the application's scope ends.
+                    HTTP.with_borrow_mut(Option::take);
                     APP.with_borrow_mut(|current| *current = None);
                     outcome
                 })
             })
             .await
+        })
+    }
+
+    /// Http::fake(): the client fake of the case's application, made on the first call.
+    fn http_fake(change: impl FnOnce(laravel::http::client::HttpFake) -> laravel::http::client::HttpFake) -> Result<()> {
+        HTTP.with_borrow_mut(|current| {
+            let fake = current.take().unwrap_or_else(laravel::http::client::fake);
+            *current = Some(change(fake));
         });
-        match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if error.is::<Skipped>() => println!("{name}: {error}"),
-            // The framework's panic hook may keep quiet on this thread, so the failure is said here.
-            Ok(Err(error)) => {
-                eprintln!("{name}: {error}");
-                std::panic::resume_unwind(Box::new(error.to_string()))
+        Ok(())
+    }
+
+    /// The requests the application sent while Http::fake() was on, each as an `HttpRequest`.
+    fn http_sent() -> Result<Vec<Value>> {
+        HTTP.with_borrow(|current| {
+            let fake = current.as_ref().ok_or("Http::assert…() without Http::fake()")?;
+            fake.sent()
+                .iter()
+                .map(|request| {
+                    let mut headers = Vec::new();
+                    for (name, value) in request.headers() {
+                        headers.push((text(name.as_str()), text(value.to_str().unwrap_or_default())));
+                    }
+                    Ok(array![
+                        "__http_request" => list![
+                            request.method().as_str(),
+                            request.url(),
+                            Text(request.body().to_vec()),
+                            Array(headers)
+                        ]
+                    ])
+                })
+                .collect()
+        })
+    }
+
+    /// A value of Http::fake([...]) as laravel-rust's fake handler: Http::response(), a status, a
+    /// body or an array that answers as JSON.
+    fn http_handler(handler: &Value) -> Result<laravel::http::client::FakeHandler> {
+        use laravel::http::client::response;
+        let json = |value: &Value| -> Result<String> {
+            let mut out = String::new();
+            encode_json(value, &mut out)?;
+            Ok(out)
+        };
+        let fake = match handler {
+            Array(items) if items.first().is_some_and(|(key, _)| *key == text("__http_response")) => {
+                let parts = array_items(items[0].1.clone());
+                let (body, status, headers) = (&parts[0].1, &parts[1].1, &parts[2].1);
+                let mut fake = response().status(int_of(status)? as u16);
+                fake = match body {
+                    Text(bytes) => fake.body(bytes.clone()),
+                    Null => fake,
+                    other => fake.header("content-type", "application/json").body(json(other)?),
+                };
+                for (name, value) in array_items(headers.clone()) {
+                    fake = fake.header(&string(&name)?, &string(&value)?);
+                }
+                fake.into()
             }
-            Err(panic) => {
-                let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
-                eprintln!("{name}: {}", message.as_deref().unwrap_or("panicked"));
-                std::panic::resume_unwind(panic)
+            Int(status) => (*status as u16).into(),
+            Text(bytes) => response().body(bytes.clone()).into(),
+            Array(_) => response().header("content-type", "application/json").body(json(handler)?).into(),
+            other => return Err(format!("needs PHP (Http::fake() with {})", shown(other)).into()),
+        };
+        Ok(fake)
+    }
+
+    /// The methods of a request that Http::assertSent(fn ($request) => ...) reads.
+    fn http_request_method(request: &[Value], name: &str, args: &[Value]) -> Result<Value> {
+        let [method, url, body, headers] = request else { return Err("a request".into()) };
+        let header = |wanted: &str| {
+            array_items(headers.clone()).into_iter().find(|(key, _)| string(key).is_ok_and(|key| key.eq_ignore_ascii_case(wanted))).map(|(_, value)| value)
+        };
+        Ok(match (name, args) {
+            ("url", []) => url.clone(),
+            ("method", []) => method.clone(),
+            ("body", []) => body.clone(),
+            ("data" | "json", []) => parse_json(&body.clone().concat_bytes()?).unwrap_or(list![]),
+            ("header", [wanted]) => match header(&string(wanted)?) {
+                Some(value) => list![value],
+                None => list![],
+            },
+            ("hasHeader", [wanted]) => Bool(header(&string(wanted)?).is_some()),
+            ("hasHeader", [wanted, value]) => Bool(header(&string(wanted)?).is_some_and(|found| found == *value)),
+            _ => return Err(format!("->{name}() of a request").into()),
+        })
+    }
+
+    /// Sets a PHP configuration key in the Rust configuration: the `configure` function of the
+    /// project's [rust] helpers.
+    pub type Configure = fn(&mut laravel::config::Config, &str, &Value) -> Result<()>;
+
+    /// The `with_config` callback of a case's application: the values its config([...]) set.
+    pub fn configure(config: &mut laravel::config::Config, overrides: &[(String, Value)], configure: Option<Configure>) {
+        for (key, value) in overrides {
+            let result = match configure {
+                Some(configure) => configure(config, key, value),
+                None => Err(format!("needs PHP (config('{key}') needs a `configure` function in the [rust] helpers)").into()),
+            };
+            if let Err(error) = result {
+                CONFIG_ERROR.with_borrow_mut(|first| {
+                    first.get_or_insert_with(|| error.to_string());
+                });
+                return;
             }
         }
     }
+
+    /// Run the case again with these configuration values.
+    #[derive(Debug)]
+    struct Restart(Vec<(String, Value)>);
+
+    impl std::fmt::Display for Restart {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the case changes the configuration")
+        }
+    }
+
+    impl std::error::Error for Restart {}
 
     /// Wait for a future of the application, inside its case.
     pub fn wait<F: Future>(future: F) -> F::Output {
@@ -70,6 +223,9 @@ pub mod rust_backend {
     thread_local! {
         static APP: RefCell<Option<laravel::Application>> = const { RefCell::new(None) };
         static STATE: RefCell<State> = RefCell::new(State::default());
+        static CONFIG_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// The HTTP client fake of Http::fake(), until the case ends.
+        static HTTP: RefCell<Option<laravel::http::client::HttpFake>> = const { RefCell::new(None) };
     }
 
     /// What PHP's test case would hold: its models, `$this->...` and who it acts as.
@@ -82,7 +238,14 @@ pub mod rust_backend {
         pub responses: u64,
         pub unique: HashMap<String, HashSet<String>>,
         pub seed: u64,
+        /// The config([...]) values the application was created with.
         pub config: Vec<(String, Value)>,
+        /// The values config([...]) set so far in this run of the case.
+        pub config_set: Vec<(String, Value)>,
+        /// Whether a request reached the application, which reads its configuration then.
+        pub requested: bool,
+        /// The last request and its status, said with a failure: `GET /api/users -> 404`.
+        pub last_request: String,
     }
 
     /// A row that a factory, a helper or `Model::create` made, as PHP's model holds it.
@@ -184,6 +347,12 @@ pub mod rust_backend {
     fn request(args: Vec<Value>) -> Result<Value> {
         use laravel::testing::MakesHttpRequests;
         let [method, uri, kind, body, headers, user, _guard] = <[Value; 7]>::try_from(args).map_err(|_| "invalid request step")?;
+        let shown_request = format!("{} {}", string(&method)?, string(&uri)?);
+        STATE.with_borrow_mut(|state| state.last_request = shown_request);
+        // A restart unwinds to `run`, past the step's own handling of its errors.
+        if let Err(restart) = configured() {
+            raise(restart);
+        }
         if user != Null {
             acting_as(user, list!["*"]);
         }
@@ -892,7 +1061,7 @@ pub mod rust_backend {
         let locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
         let mut scope = Scope { locals };
         scope.eval(&expression).map_err(|error| -> Box<dyn std::error::Error> {
-            if error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
+            if error.is::<Restart>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
         })
     }
 
@@ -912,7 +1081,7 @@ pub mod rust_backend {
     }
 
     fn tokens(code: &str) -> Result<Vec<Token>> {
-        const SYMBOLS: &[&str] = &["?->", "...", "=>", "->", "::", "??", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "[", "]", ",", ".", "=", "+", "-", "*", "/", "!", "<", ">", "?", ":", "%"];
+        const SYMBOLS: &[&str] = &["?->", "...", "=>", "->", "::", "??", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "[", "]", ",", ".", "=", "+", "-", "*", "/", "!", "<", ">", "?", ":", "%", "|", "&"];
         let chars: Vec<char> = code.chars().collect();
         let mut out = Vec::new();
         let mut i = 0;
@@ -1385,6 +1554,30 @@ pub mod rust_backend {
                     method(&target, object, name, args)?
                 }
                 Expr::Constant(class, name) => constant(class, name)?,
+                Expr::Static(class, name, args) if short(class) == "Http" && matches!(args.as_slice(), [Expr::Lambda(..)]) => {
+                    let [Expr::Lambda(params, body)] = args.as_slice() else { unreachable!() };
+                    let mut matched = 0;
+                    let mut recorded = Vec::new();
+                    for request in http_sent()? {
+                        let depth = self.locals.len();
+                        if let Some(param) = params.first() {
+                            self.locals.insert(0, (param.clone(), request.clone()));
+                        }
+                        let result = self.eval(body);
+                        self.locals.drain(..self.locals.len() - depth);
+                        if result?.truthy() {
+                            matched += 1;
+                            recorded.push((Int(recorded.len() as i64), request));
+                        }
+                    }
+                    match name.as_str() {
+                        "recorded" => Array(recorded),
+                        "assertSent" if matched == 0 => return Err("Http::assertSent(): no request matched".into()),
+                        "assertNotSent" if matched > 0 => return Err(format!("Http::assertNotSent(): {matched} requests matched").into()),
+                        "assertSent" | "assertNotSent" => Null,
+                        _ => return Err(format!("Http::{name}(fn)").into()),
+                    }
+                }
                 Expr::Static(class, name, args) => {
                     let args: Vec<Value> = args.iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
                     static_call(class, name, args)?
@@ -1485,9 +1678,8 @@ pub mod rust_backend {
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
             ("config", [Array(values)]) => {
-                for (key, value) in values {
-                    config(&string(key)?, value.clone())?;
-                }
+                let mut values: Vec<(String, Value)> = values.iter().map(|(key, value)| Ok((string(key)?, value.clone()))).collect::<Result<_>>()?;
+                config(&mut values)?;
                 Null
             }
             ("(string)", [value]) => text(&string(value)?),
@@ -1542,12 +1734,43 @@ pub mod rust_backend {
         })
     }
 
-    /// `config([...])`: the project's `config` helper sets it in the application in Rust.
-    fn config(key: &str, value: Value) -> Result<()> {
-        let helper = helper("config").ok_or_else(|| format!("config('{key}') needs a `config` helper in Rust"))?;
-        helper(vec![text(key), value])?;
-        STATE.with_borrow_mut(|state| state.config.push((key.to_owned(), Null)));
-        Ok(())
+    /// `config([...])`: the application in Rust reads its configuration once, when it is created,
+    /// so the values set before the case's first request are the ones it is created with. After a
+    /// request, a value that changes needs PHP.
+    fn config(values: &mut Vec<(String, Value)>) -> Result<()> {
+        STATE.with_borrow_mut(|state| {
+            for (key, value) in values.drain(..) {
+                if state.requested {
+                    let current = state.config_set.iter().chain(&state.config).find(|(other, _)| *other == key).map(|(_, set)| set);
+                    if current != Some(&value) {
+                        return Err(format!("needs PHP (config('{key}') changes after a request)").into());
+                    }
+                }
+                state.config_set.retain(|(other, _)| *other != key);
+                state.config_set.push((key, value));
+            }
+            Ok(())
+        })
+    }
+
+    /// Before the case's first request: run the case again when config([...]) set values the
+    /// application was not created with.
+    fn configured() -> Result<()> {
+        STATE.with_borrow_mut(|state| {
+            if std::mem::replace(&mut state.requested, true) {
+                return Ok(());
+            }
+            let mut wanted = state.config.clone();
+            for (key, value) in &state.config_set {
+                wanted.retain(|(other, _)| other != key);
+                wanted.push((key.clone(), value.clone()));
+            }
+            if wanted.iter().all(|entry| state.config.contains(entry)) && wanted.len() == state.config.len() {
+                Ok(())
+            } else {
+                Err(Box::new(Restart(wanted)) as Box<dyn std::error::Error>)
+            }
+        })
     }
 
     fn url_encode(value: &str, plus: bool) -> String {
@@ -1567,6 +1790,52 @@ pub mod rust_backend {
         Ok(match (short(class), name, args.as_slice()) {
             // Memoized values live in PHP; the Rust application keeps none between steps.
             ("Once", "flush", []) => Null,
+            ("Http", "fake", []) => {
+                http_fake(|fake| fake)?;
+                Null
+            }
+            ("Http", "fake", [Array(handlers)]) => {
+                for (pattern, handler) in handlers {
+                    let pattern = string(pattern)?;
+                    let handler = http_handler(handler)?;
+                    http_fake(|fake| fake.with(&pattern, handler))?;
+                }
+                Null
+            }
+            ("Http", "preventStrayRequests", []) => {
+                http_fake(laravel::http::client::HttpFake::prevent_stray_requests)?;
+                Null
+            }
+            // A fake response for Http::fake([...]): [body, status, headers].
+            ("Http", "response", rest) if rest.len() <= 3 => array![
+                "__http_response" => list![
+                    rest.first().cloned().unwrap_or(Null),
+                    rest.get(1).cloned().unwrap_or(Int(200)),
+                    rest.get(2).cloned().unwrap_or(list![])
+                ]
+            ],
+            // Http::recorded(): the requests, as the translated assertions count them.
+            ("Http", "recorded", []) => Array(http_sent()?.into_iter().enumerate().map(|(index, request)| (Int(index as i64), request)).collect()),
+            ("Http", "assertNothingSent", []) => {
+                let sent = http_sent()?.len();
+                if sent > 0 {
+                    return Err(format!("Http::assertNothingSent(): {sent} requests were sent").into());
+                }
+                Null
+            }
+            ("Http", "assertSentCount", [count]) => {
+                let sent = http_sent()?.len() as i64;
+                if sent != int_of(count)? {
+                    return Err(format!("Http::assertSentCount(): {sent} requests were sent").into());
+                }
+                Null
+            }
+            // The application in Rust sends its mail and notifications through laravel-rust's fakes,
+            // whose assertions take the Rust type of the mailable or notification: a PHP class
+            // can't name it until laravel-rust shows what its fakes recorded.
+            ("Mail" | "Notification", _, _) => {
+                return Err(format!("needs PHP ({}::{name}(): laravel-rust's fakes have no public view of what they recorded)", short(class)).into());
+            }
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]));
                 user.clone()
@@ -1701,6 +1970,14 @@ pub mod rust_backend {
                 return Ok(text(&parse_time(&String::from_utf8_lossy(time))?.strftime(&format).to_string()));
             }
             return time_method(&String::from_utf8_lossy(time), name, &args);
+        }
+        if let Array(items) = target {
+            if let [(key, Array(parts))] = items.as_slice() {
+                if *key == text("__http_request") {
+                    let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
+                    return http_request_method(&parts, name, &args);
+                }
+            }
         }
         if model(target).is_some() {
             return Ok(match (name, args.as_slice()) {

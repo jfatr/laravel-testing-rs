@@ -198,11 +198,26 @@ test application (`laravel::Application::scope`): a request step goes through
   short PHP snippets of a step (`$this->x = …`, model attributes, `update`, `refresh`,
   `->relation()->attach()`, `->relation()->create()`, `Model::create`, dates, `json()`/`collect()`
   of a response, collection methods, arrow functions, casts) are evaluated in Rust.
+- **Configuration.** The application in Rust reads its configuration once, when it is created.
+  When a case's `config([...])` sets values that its application was not created with, the case
+  runs again, from the start, in an application created with them (`with_config`); its rows roll
+  back in between. The values that count are the ones set before the case's first request; a
+  value that changes after a request needs PHP. The helpers file maps each PHP key to the Rust
+  configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
+  &Value) -> Result<()>`.
+- **HTTP client.** `Http::fake()`, with patterns that answer `Http::response(...)`, a status, a
+  body or an array, and `Http::preventStrayRequests()`, use laravel-rust's client fake; the
+  assertions (`assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `recorded`)
+  read the requests it recorded: `url()`, `method()`, `body()`, `data()`, `header()`,
+  `hasHeader()`. A closure as a fake response needs PHP.
+- **Mail and notifications** need PHP for now: laravel-rust's `mail::fake()` and
+  `notification::fake()` assert by the Rust type of the mailable or notification, and keep no
+  public view of what they recorded that a PHP class name could match.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
-  method of the test case (`TestCase::signIn`), as a model method (`Invoice->number`), or as
-  `config` for `config([...])`. `rust_backend` exports `create`, `update`, `refresh`, `attribute`,
+  method of the test case (`TestCase::signIn`), or as a model method (`Invoice->number`).
+  `rust_backend` exports `create`, `update`, `refresh`, `attribute`,
   `pivot`, `query_json` and `php` (to evaluate PHP) for them.
 
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
@@ -229,7 +244,9 @@ APP_KEY = "base64:..."
 | `cases` | all | Only the cases whose Rust test name contains one of these. |
 | `schema` | `pg_dump --schema-only` of `database` | SQL that creates the tables of its test database. |
 
+A failure ends with the case's last request, `[last request: GET /api/users]`, which names the
+route when the application in Rust does not serve it.
+
 `[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
 of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
-`Cargo.lock` and target folder. Only PostgreSQL is supported, and `config([...])` needs a `config`
-helper, since the Rust application reads its configuration once.
+`Cargo.lock` and target folder. Only PostgreSQL is supported.
