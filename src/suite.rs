@@ -1223,7 +1223,10 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         let mut map = impact::Map::read(path).unwrap_or_default();
         let commit = Command::new("git").current_dir(&suite.root).args(["rev-parse", "HEAD"]).output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
         let recorded = map.merge(&tia_dir, &suite.root, &commit);
-        fs::write(path, serde_json::to_vec(&map)?)?;
+        // Another run may be reading the map: replace it whole.
+        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&stage, serde_json::to_vec(&map)?)?;
+        fs::rename(&stage, path)?;
         report_line(&format!("TIA: recorded the files of {recorded} test files ({} known, {} application files) in {}", map.tests.len(), map.files.len(), path.display()));
     }
     let failed = failed_tests(suite, &outcome.failed)?;
