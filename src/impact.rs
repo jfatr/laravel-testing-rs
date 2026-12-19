@@ -1080,6 +1080,24 @@ pub fn record(map: &mut tia::Map, dir: &Path, root: &Path, commit: &str) -> usiz
     count
 }
 
+/// Whether every line a hunk adds or removes is blank, a comment, or a namespace import (`use` at the
+/// start of the line; a trait's `use` is indented inside its class): an import alone changes nothing,
+/// the code that starts using it changes as well.
+fn changes_nothing(hunk: &tia::git::Hunk) -> bool {
+    hunk.removed.iter().chain(&hunk.added).all(|line| {
+        let code = line.trim();
+        code.is_empty()
+            || code.starts_with("//")
+            || (code.starts_with('#') && !code.starts_with("#["))
+            || code.starts_with("/*")
+            // A docblock's line, not a product continued from the line before (`* $rate`).
+            || code == "*"
+            || code.starts_with("*/")
+            || code.strip_prefix("* ").is_some_and(|rest| !rest.starts_with(['$', '(']) && !rest.starts_with(|c: char| c.is_ascii_digit()))
+            || (line.starts_with("use ") && code.ends_with(';'))
+    })
+}
+
 /// The tests `changes` affect. In a file the map knows, a changed line inside a function selects the
 /// tests that ran that function (the innermost one, as the TIA engine decides), and a line outside every
 /// function (a constant, a property, an import) the tests that ran any code of the file; the tests that
@@ -1109,7 +1127,7 @@ pub fn select(map: &tia::Map, graph: &Graph, changes: &[tia::FileChange]) -> Sel
         if change.hunks.is_empty() {
             tests.extend(whole());
         }
-        for hunk in change.hunks.iter().filter(|hunk| !hunk.is_comment_only()) {
+        for hunk in change.hunks.iter().filter(|hunk| !(file.ends_with(".php") && changes_nothing(hunk))) {
             let (_, functions, outside) = tia::affected(&index.spans_by_file[id as usize], hunk);
             for function in functions {
                 tests.extend(index.tests_by_function[function as usize].iter().copied());
@@ -1193,6 +1211,10 @@ mod map_tests {
         };
         // Inside cancel(): its test, the test that names the class, and the new one.
         assert_eq!(pick("app/Models/Policy.php", vec![hunk(8, 1)]), ["CancelTest.php", "NewTest.php", "PolicyTest.php"]);
+        // An import or a comment changes nothing; an indented `use` (a trait) does.
+        let lines = |added: &[&str]| tia::git::Hunk { old_start: 2, old_count: 0, new_start: 2, removed: Vec::new(), added: added.iter().map(|line| line.to_string()).collect(), in_string: true };
+        assert_eq!(pick("app/Models/Policy.php", vec![lines(&["use App\\Enums\\Status;", "", "// why"])]), ["NewTest.php", "PolicyTest.php"]);
+        assert_eq!(pick("app/Models/Policy.php", vec![lines(&["    use HasFactory;"])]).len(), 4);
         // The constant, outside every function: every test that ran code of the file.
         assert_eq!(pick("app/Models/Policy.php", vec![hunk(3, 1)]), ["CancelTest.php", "NewTest.php", "PolicyTest.php", "RenewalTest.php"]);
         // A list of paths, without lines: the whole file.

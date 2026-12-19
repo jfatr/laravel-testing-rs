@@ -59,7 +59,9 @@ line inside a function selects the test files that ran that function (the innerm
 inside a method only selects the tests that ran the closure); a line outside every function (a
 constant, a property, an import) selects the test files that ran any code of the file. The test
 files that name the file's class themselves run as well, since reading a constant runs no code of
-its file. A test file the map does not know runs.
+its file. Lines that are blank, comments or namespace imports (`use` at the start of the line; a
+trait's indented `use` counts) change nothing: the code that starts using an import changes too. A
+test file the map does not know runs.
 
 ### The source graph
 
