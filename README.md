@@ -1,5 +1,10 @@
 # Laravel Testing for Rust
 
+[![crates.io](https://img.shields.io/crates/v/laravel-testing-rs.svg)](https://crates.io/crates/laravel-testing-rs)
+[![docs.rs](https://img.shields.io/docsrs/laravel-testing-rs)](https://docs.rs/laravel-testing-rs)
+[![Rust](https://github.com/jfatr/laravel-testing-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/jfatr/laravel-testing-rs/actions/workflows/rust.yml)
+[![CodeQL](https://github.com/jfatr/laravel-testing-rs/actions/workflows/codeql.yml/badge.svg)](https://github.com/jfatr/laravel-testing-rs/actions/workflows/codeql.yml)
+
 Run the same scenario against a PHP server, a Rust application, or both. The default configuration runs PHP CLI. The Octane adapter targets the included Laravel 13 testing application.
 
 For handwritten Rust tests using Eloquent factories, see [Unit tests with an injected application](migration/UNIT.md#handwritten-eloquent-factory-tests).
