@@ -1173,7 +1173,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
     if recording {
-        command.env("UNIT_TIA_DIR", &tia_dir);
+        command.env("UNIT_TIA_DIR", &tia_dir).env("LARAVEL_TIA_ROOT", &suite.root);
     }
     let log_path = queue.path().join("cases.log");
     // Appending: the pools write to the log at the same time.
@@ -1232,7 +1232,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit);
         // Another run may be reading the map: Map::save replaces it whole.
         map.save(path)?;
-        report_line(&format!("TIA: recorded the functions of {recorded} test files ({} known, {} functions in {} application files) in {}", map.tests.len(), map.functions.len(), map.files.len(), path.display()));
+        let (processes, bytes) = fs::read_dir(&tia_dir).into_iter().flatten().flatten().fold((0, 0), |(count, bytes), entry| (count + 1, bytes + entry.metadata().map(|m| m.len()).unwrap_or(0)));
+        report_line(&format!("TIA: recorded the functions of {recorded} test files ({} known, {} functions in {} application files) in {}; {processes} processes reported {} MB", map.tests.len(), map.functions.len(), map.files.len(), path.display(), bytes / 1_000_000));
     }
     let failed = failed_tests(suite, &outcome.failed)?;
     for name in failed.iter().take(200) {

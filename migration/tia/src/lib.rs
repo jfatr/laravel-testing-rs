@@ -3,9 +3,9 @@
 //! The Zend Observer API calls `begin` on every call of a user function, method, closure or included
 //! file. Each call costs one comparison with the last function seen and one probe of a map; the first
 //! call of a function in the process copies its file, lines and name and gives it an id. PHP frees code
-//! it compiled for a while (eval, generated files), so the map is keyed by the function's address with
-//! its file name's address and its lines: code compiled later at the same address is a new function
-//! unless all of them match.
+//! it compiled for a while (eval, generated files), so the map is keyed by the address of the function's
+//! opcodes (shared by every closure object made from it) with its file name's address and its lines:
+//! code compiled later at the same address is a new function unless all of them match.
 //!
 //! A file's own code (what `include` runs) is reported with lines 0-0: a class file runs it once per
 //! process, when it is autoloaded, so its lines say nothing about the test that happened to load it.
@@ -74,9 +74,25 @@ unsafe fn text(name: *const ffi::zend_string) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// The application's root with a slash, from LARAVEL_TIA_ROOT: functions outside it, or under its
+/// vendor/, are not reported.
+fn root() -> &'static Option<(String, String)> {
+    static ROOT: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::env::var("LARAVEL_TIA_ROOT").ok().filter(|root| !root.is_empty())?;
+        let root = format!("{}/", root.trim_end_matches('/'));
+        Some((root.clone(), format!("{root}vendor/")))
+    })
+}
+
 /// `file\tstart\tend\tname`: the name is `Class::method`, `function` or `{closure}`, empty for a file's own code.
 unsafe fn describe(op_array: &ffi::zend_op_array) -> Option<String> {
     let file = unsafe { text(op_array.filename) }?;
+    if let Some((root, vendor)) = root()
+        && (!file.starts_with(root.as_str()) || file.starts_with(vendor.as_str()))
+    {
+        return None;
+    }
     let Some(function) = (unsafe { text(op_array.function_name) }) else {
         return Some(format!("{file}\t0\t0\t"));
     };
@@ -89,7 +105,11 @@ unsafe fn describe(op_array: &ffi::zend_op_array) -> Option<String> {
 
 unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
     let Some(ex) = (unsafe { execute_data.as_ref() }) else { return };
-    let address = ex.func as usize;
+    if ex.func.is_null() {
+        return;
+    }
+    // A closure object copies its function's op_array, not its opcodes: they name the function.
+    let address = unsafe { (*ex.func).op_array.opcodes } as usize;
     if address == 0 {
         return;
     }
