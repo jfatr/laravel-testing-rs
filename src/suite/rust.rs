@@ -70,6 +70,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         .status()?;
     ensure!(status.success(), "Cannot read the application's factories");
     write_if_changed(&home.join("factories.rs"), &fs::read(&factories)?)?;
+    write_if_changed(&home.join("signatures.rs"), signatures(&suite.root.join("tests"))?.as_bytes())?;
     let schema = match &backend.schema {
         Some(path) => fs::read(suite.resolve(path))?,
         None => dump_schema(suite)?,
@@ -96,7 +97,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     }
 
     let mut rust = String::from(
-        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\n",
+        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n",
     );
     // The helpers file may also have `configure`, which sets a key of config([...]).
     let mut configure = "None";
@@ -165,6 +166,134 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
     Ok(command.status().context("Cannot start cargo")?.success())
+}
+
+/// The parameters of the PHP functions and methods under the application's tests, for the named
+/// arguments of a step: `("makeUser", &[("role", ""), ("projects", "[]")])`, each with its
+/// default ("" when it has none). A method is `Class::method`.
+fn signatures(tests: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![tests.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "php") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::from("// Written by `cargo laravel-test suite rust`: the PHP signatures of the tests' functions.\npub mod signatures {\n    pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n");
+    for file in files {
+        let code = fs::read_to_string(&file).unwrap_or_default();
+        for (name, params) in php_functions(&code) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let params: Vec<String> = params.iter().map(|(param, default)| format!("({param:?}, {default:?})")).collect();
+            writeln!(out, "        ({name:?}, &[{}]),", params.join(", "))?;
+        }
+    }
+    out.push_str("    ];\n}\n");
+    Ok(out)
+}
+
+/// The functions of PHP code with their parameters: `name` or `Class::name`.
+fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut class: Option<String> = None;
+    let mut at = 0;
+    let word_at = |at: usize, word: &str| {
+        bytes[at..].starts_with(word.as_bytes())
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'$'))
+            && bytes.get(at + word.len()).is_some_and(|b| b.is_ascii_whitespace())
+    };
+    let name_after = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            at += 1;
+        }
+        (code[start..at].to_owned(), at)
+    };
+    while at < bytes.len() {
+        if word_at(at, "class") || word_at(at, "trait") {
+            let (name, end) = name_after(at + 5);
+            if !name.is_empty() {
+                class = Some(name);
+            }
+            at = end.max(at + 1);
+            continue;
+        }
+        if word_at(at, "function") {
+            let (name, mut end) = name_after(at + 8);
+            while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                end += 1;
+            }
+            if name.is_empty() || bytes.get(end) != Some(&b'(') {
+                at += 8;
+                continue;
+            }
+            // The parameters, up to the parenthesis that closes them.
+            let mut depth = 0;
+            let mut close = end;
+            for (offset, byte) in bytes[end..].iter().enumerate() {
+                match byte {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = end + offset;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut params = Vec::new();
+            let (mut part, mut level) = (String::new(), 0);
+            for c in code[end + 1..close].chars().chain([',']) {
+                match c {
+                    '(' | '[' => level += 1,
+                    ')' | ']' => level -= 1,
+                    ',' if level == 0 => {
+                        let text = std::mem::take(&mut part);
+                        let (head, default) = match text.split_once('=') {
+                            Some((head, default)) => (head.to_owned(), default.trim().to_owned()),
+                            None => (text.clone(), String::new()),
+                        };
+                        if let Some(dollar) = head.find('$') {
+                            let param: String = head[dollar + 1..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                            if !param.is_empty() {
+                                params.push((param, default));
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                part.push(c);
+            }
+            let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+            let indented = at > line_start && code[line_start..at].trim().chars().all(|c| c.is_ascii_lowercase() || c.is_whitespace());
+            let qualified = match (&class, indented && at > line_start) {
+                (Some(class), true) => format!("{class}::{name}"),
+                _ => name,
+            };
+            out.push((qualified, params));
+            at = close.max(at + 1);
+            continue;
+        }
+        at += 1;
+    }
+    out
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {

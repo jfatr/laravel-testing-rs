@@ -188,17 +188,34 @@ test application (`laravel::Application::scope`): a request step goes through
 `MakesHttpRequests`, and the steps that PHP answered are answered in Rust:
 
 - **Factories.** `runner/factories.php` reads the application's factories with PHP-Parser and its
-  models with Eloquent (table, key, UUID or ULID keys, timestamps, `$attributes`, `belongsToMany`
-  and `hasMany` relations, Sanctum's token model) and writes `factories.rs`. Each column keeps its
-  PHP above it. Faker calls, constants, enums, `X::factory()` parents, `Str::`, `Hash::make` and
-  `state()` translate. A closure of the definition (`fn (array $attributes) => ...`) runs in the
-  evaluator below, after the given columns, as Laravel runs it; another column that needs PHP
-  fails the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
+  models with Eloquent (table, key, UUID or ULID keys, timestamps, `$attributes`, `belongsToMany`,
+  `hasMany` and `belongsTo` relations, casts of PHP, Sanctum's token model) and writes
+  `factories.rs`. Each column keeps its PHP above it. Faker calls (`randomElement(Type::array())`
+  of a pure expression too, `bothify`), constants, enums, `X::factory()` parents, `Str::`,
+  `Hash::make` and `state()` translate. Other PHP of the definition (`fn (array $attributes) =>
+  ...`, `now()->addHour()`) runs in the evaluator below, after the given columns, as Laravel runs
+  it, with the class constants it reads written as their values; PHP the evaluator cannot do fails
+  the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
   database's types without a Rust model.
 - **Steps.** `create!`, `models!`, `assert_database_*`, `actingAs` (a Sanctum token row) and the
   short PHP snippets of a step (`$this->x = …`, model attributes, `update`, `refresh`,
-  `->relation()->attach()`, `->relation()->create()`, `Model::create`, dates, `json()`/`collect()`
-  of a response, collection methods, casts) are evaluated in Rust.
+  `->relation()->attach()`, `->relation()->create()`, `->relation()->associate()`, `$model->parent`
+  of a `belongsTo`, `->is()`, `Model::create` (without the factory, as Eloquent), `new Model([...])`
+  then `save()`, `Model::factory()->count()->state()->for()->create()`, dates, `json()`/`collect()`
+  of a response, collection methods, `match`, casts) are evaluated in Rust. A value for a column
+  whose cast is PHP (`encrypted`, a cast class of the application) needs PHP, and so does reading
+  an accessor or another relation of a saved model. The evaluator writes rows; it runs no model
+  events, observers or global scopes of PHP, so a case that relies on one fails instead.
+- **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
+  reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
+  `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
+  are known.
+- **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
+  (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
+  are the helpers `Class->method`. `new` of another class needs PHP.
+- **JSON:API.** `$this->jsonApi('type')` builds a request: `withData`, `withPayload`, `filter`,
+  `page`, `sort`, `includePaths`, `query`, `withHeader(s)`, then `get`/`post`/`patch`/`put`/
+  `delete`, sent with `application/vnd.api+json`.
 - **Closures.** Arrow functions and `function () { ... }` closures are values: a step may keep one
   in `$this->make` and call it later, `($this->make)(...)`, or give it to `array_map`, `tap`,
   `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
@@ -235,8 +252,9 @@ test application (`laravel::Application::scope`): a request step goes through
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
   method of the test case (`TestCase::signIn`), or as a model method (`Invoice->number`).
-  `rust_backend` exports `create`, `update`, `refresh`, `attribute`,
-  `pivot`, `query_json` and `php` (to evaluate PHP) for them.
+  `rust_backend` exports `create`, `create_plain`, `update`, `refresh`, `attribute`, `pivot`,
+  `query_json`, `object`, `plain_object`, `url_encode`, `hmac_sha256_hex` and `php` (to evaluate
+  PHP) for them.
 
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
 the Rust application does not serve answers 404, as it would in production: a case that asserts

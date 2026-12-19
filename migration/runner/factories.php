@@ -90,7 +90,48 @@ final class FactoryTranslator
         if ($parent = $this->parentFactory($expr)) return 'Attr::Parent('.rustString($parent).')';
         $value = $this->value($expr);
         // The whole PHP: the evaluator of `suite rust` runs an arrow function's.
-        return $value === null ? 'Attr::Php('.rustString((new Standard)->prettyPrintExpr($expr)).')' : "Attr::Value($value)";
+        return $value === null ? 'Attr::Php('.rustString((new Standard)->prettyPrintExpr($this->withConstants($expr))).')' : "Attr::Value($value)";
+    }
+
+    // The PHP with the class constants it reads written as their values: `IssueConsts::TENANT_ID`
+    // becomes 'tenant_id', which the evaluator of `suite rust` reads without the class.
+    private function withConstants(E $expr): E
+    {
+        $constants = $this;
+        $traverser = new NodeTraverser(new class ($constants) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private FactoryTranslator $constants) {}
+
+            public function leaveNode(Node $node)
+            {
+                if (!$node instanceof E\ClassConstFetch || !$node->name instanceof Node\Identifier || $node->name->toString() === 'class') return null;
+                try {
+                    $value = $this->constants->constant($node);
+                } catch (Throwable) {
+                    return null;
+                }
+                return is_scalar($value) || $value === null ? PhpParser\BuilderHelpers::normalizeValue($value) : null;
+            }
+        });
+        return $traverser->traverse([clone $expr])[0];
+    }
+
+    // Calls of static methods and functions, constants and arrays of them: nothing that reads a
+    // variable, makes an object or keeps a closure.
+    private function pure(Node $node): bool
+    {
+        $ok = $node instanceof E\StaticCall || $node instanceof E\FuncCall || $node instanceof E\ClassConstFetch ||
+            $node instanceof E\ConstFetch || $node instanceof E\Array_ || $node instanceof Node\ArrayItem ||
+            $node instanceof Node\Arg || $node instanceof Node\Name || $node instanceof Node\Identifier ||
+            $node instanceof Node\Scalar;
+        if (!$ok) return false;
+        if (($node instanceof E\StaticCall || $node instanceof E\FuncCall) && !$node->name instanceof Node\Name && !$node->name instanceof Node\Identifier) return false;
+        if ($node instanceof E\StaticCall && !$node->class instanceof Node\Name) return false;
+        foreach ($node->getSubNodeNames() as $name) {
+            foreach (is_array($node->$name) ? $node->$name : [$node->$name] as $child) {
+                if ($child instanceof Node && !$this->pure($child)) return false;
+            }
+        }
+        return true;
     }
 
     private function parentFactory(E $expr): ?string
@@ -161,7 +202,8 @@ final class FactoryTranslator
                 try {
                     $rust = rustValue($this->constant($arg->value));
                 } catch (Throwable) {
-                    return null;
+                    // randomElement(Type::array()): a pure expression gives the same values each time.
+                    $rust = $this->pure($arg->value) ? rustValue(eval('return '.(new Standard)->prettyPrintExpr($arg->value).';')) : null;
                 }
                 if ($rust === null) return null;
                 $args[] = $rust;
@@ -345,14 +387,23 @@ foreach ($classes as $class) {
     // The belongsToMany relations, for ->relation()->attach(): methods that declare the return type.
     $relations = [];
     $children = [];
+    $parents = [];
     foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
         $type = $method->getReturnType();
         if ($method->isStatic() || $method->getNumberOfRequiredParameters() > 0 || !$type instanceof ReflectionNamedType) continue;
         $hasMany = is_a($type->getName(), Illuminate\Database\Eloquent\Relations\HasOneOrMany::class, true);
-        if (!$hasMany && !is_a($type->getName(), Illuminate\Database\Eloquent\Relations\BelongsToMany::class, true)) continue;
+        $belongsTo = is_a($type->getName(), Illuminate\Database\Eloquent\Relations\BelongsTo::class, true);
+        if (!$hasMany && !$belongsTo && !is_a($type->getName(), Illuminate\Database\Eloquent\Relations\BelongsToMany::class, true)) continue;
         try {
             $relation = $model->{$method->getName()}();
         } catch (Throwable) {
+            continue;
+        }
+        // belongsTo, for ->relation()->associate(): name, related model, foreign key, owner key.
+        if ($relation instanceof Illuminate\Database\Eloquent\Relations\BelongsTo && !$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo) {
+            $parents[] = '('.implode(', ', array_map(rustString(...), [
+                $method->getName(), $relation->getRelated()::class, $relation->getForeignKeyName(), $relation->getOwnerKeyName(),
+            ])).')';
             continue;
         }
         if ($relation instanceof Illuminate\Database\Eloquent\Relations\HasOneOrMany && !$relation instanceof Illuminate\Database\Eloquent\Relations\MorphOneOrMany) {
@@ -370,6 +421,16 @@ foreach ($classes as $class) {
     $models[$class] = [
         'relations' => $relations,
         'children' => $children,
+        'parents' => $parents,
+        // Columns whose cast is PHP: `encrypted`, which uses the application's key, and the cast
+        // classes of the application (CastsAttributes, Castable).
+        'php_casts' => array_keys(array_filter($model->getCasts(), fn ($cast) => is_string($cast) && (
+            str_starts_with($cast, 'encrypted') || (class_exists($base = explode(':', $cast)[0]) && (
+                is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class) ||
+                is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes::class) ||
+                is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\Castable::class)
+            ))
+        ))),
         'table' => $model->getTable(),
         'key' => $model->getKeyName(),
         'key_type' => $keyType,
@@ -411,7 +472,7 @@ foreach ($models as $class => $info) {
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';
     $entries .= "    ModelInfo {\n        class: ".rustString($class).",\n        table: ".rustString($info['table']).",\n        key: ".rustString($info['key']).
         ",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
-        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
+        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        php_casts: &[".implode(', ', array_map(rustString(...), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
