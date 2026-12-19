@@ -204,7 +204,12 @@ test application (`laravel::Application::scope`): a request step goes through
   then `save()`, `Model::factory()->count()->state()->for()->create()`, dates, `json()`/`collect()`
   of a response, collection methods, `match`, `->{$name}`, casts) are evaluated in Rust. Reading an
   accessor or another relation of a saved model needs PHP. A constraint a write breaks is a
-  `QueryException`, for `toThrow()`.
+  `QueryException`, for `toThrow()`; `sole()` or `firstOrFail()` without a row fails the case, as
+  Laravel's `ModelNotFoundException`. `$this->call($method, $uri, $parameters, $cookies, $files,
+  $server, $content)` sends the server's `HTTP_*` and `CONTENT_TYPE` as headers and the content as
+  the raw body; `$closure->call($this, ...)` calls an arrow function or closure the evaluator reads.
+- **The test case's setUp.** Before each case the helper `TestCase::setUp`, when the helpers file
+  has it, does what the PHP test case's `setUp()` does (`$this->user = ...`).
 - **Encrypted casts.** `encrypted` and `encrypted:array` (and the like) columns are written and
   read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
   tests: `suite rust` reads them from phpunit.xml's `<env>`/`<server>`, then `.env.testing` (never
@@ -270,8 +275,13 @@ test application (`laravel::Application::scope`): a request step goes through
   `decrypt_string` and `php` (to evaluate PHP) for them.
 - **Responses.** The assertions the translator leaves to Laravel's TestResponse
   (`httpResponse($response)->...`): `assertJsonValidationErrors` (keys, and messages contained,
-  under `errors` or another key) and `assertJsonPath` run in Rust; JSON:API's (`apiResponse`) need
-  PHP.
+  under `errors` or another key) and `assertJsonPath` run in Rust, and so do laravel-json-api's
+  (`apiResponse($response)->...`): `assertFetchedOne`, `assertFetchedMany`,
+  `assertFetchedManyInOrder`, `assertFetchedNone`, `assertErrorStatus`,
+  `assertCreatedWithServerId`, `assertIncluded`, `assertDoesntHaveIncluded` and `assertExactMeta`,
+  with the status, the media type and the expected members as subsets of the document's, and a
+  model given as the identifier of `jsonApi('type')`. A failed assertion fails the case; it is
+  not PHP to run.
 
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
 the Rust application does not serve answers 404, as it would in production: a case that asserts

@@ -91,8 +91,16 @@ pub mod rust_backend {
                     ASSERTED.set(0);
                     RESPONSES.with_borrow_mut(HashMap::clear);
                     STATE.with_borrow_mut(|state| *state = State { config: applied, ..State::default() });
+                    // The helper `TestCase::setUp` does what the PHP test case's setUp does
+                    // (`$this->user`...), before each case.
+                    let set_up = || -> Result<()> {
+                        if let Some(set_up) = helper("TestCase::setUp") {
+                            set_up(Vec::new())?;
+                        }
+                        case()
+                    };
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
-                    let outcome = std::panic::catch_unwind(case).or_else(|payload| raised(payload).map(Err));
+                    let outcome = std::panic::catch_unwind(set_up).or_else(|payload| raised(payload).map(Err));
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
                     APP.with_borrow_mut(|current| *current = None);
@@ -221,6 +229,18 @@ pub mod rust_backend {
 
     impl std::error::Error for Restart {}
 
+    /// An assertion of the test that the application in Rust failed: a failure, not PHP to run.
+    #[derive(Debug)]
+    struct Failed(String);
+
+    impl std::fmt::Display for Failed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for Failed {}
+
     /// Wait for a future of the application, inside its case.
     pub fn wait<F: Future>(future: F) -> F::Output {
         tokio::runtime::Handle::current().block_on(future)
@@ -263,6 +283,8 @@ pub mod rust_backend {
         /// The PHP of the application the evaluator passed over (listeners, global scopes): a
         /// case that fails afterwards needs PHP for it.
         pub skipped: Vec<String>,
+        /// The resource type each JSON:API request expected (`jsonApi('posts')`), by response id.
+        pub json_api_types: Vec<(u64, String)>,
     }
 
     /// A row that a factory, a helper or `Model::create` made, as PHP's model holds it.
@@ -434,6 +456,7 @@ pub mod rust_backend {
         let method = laravel::http::Method::from_bytes(string(&method)?.as_bytes())?;
         let kind = string(&kind)?;
         let json = kind == "json" || kind == "jsonapi";
+        let raw = kind == "raw";
         // $this->jsonApi(): JSON:API's media type.
         let media = if kind == "jsonapi" { "application/vnd.api+json" } else { "application/json" };
         let mut request = app.request(method.clone(), string(&uri)?);
@@ -441,7 +464,11 @@ pub mod rust_backend {
             request = request.header("accept", media);
         }
         let has_body = matches!(&body, Array(items) if !items.is_empty()) || !matches!(body, Array(_));
-        if method != laravel::http::Method::GET && (json || has_body) {
+        if raw {
+            if let Text(content) = &body {
+                request = request.body(String::from_utf8_lossy(content).into_owned());
+            }
+        } else if method != laravel::http::Method::GET && (json || has_body) {
             let mut encoded = String::new();
             encode_json(&body, &mut encoded)?;
             if json {
@@ -1094,7 +1121,8 @@ pub mod rust_backend {
             ("first" | "firstOrFail" | "sole", []) => {
                 let found = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
                 if found == Null && name != "first" {
-                    return Err(format!("no row of {table} matches").into());
+                    // Laravel's ModelNotFoundException: a failure of the case, not PHP to run.
+                    return Err(Box::new(Failed(format!("No query results for model [{}] (no row of {table} matches)", string(&class).unwrap_or_default()))));
                 }
                 return Ok(found);
             }
@@ -1112,8 +1140,8 @@ pub mod rust_backend {
     fn json_api_method(builder: &Value, name: &str, args: &[Value]) -> Result<Value> {
         let Some(Array(parts)) = builder.plain_entry(&text("__jsonapi")) else { return Err("expected a JSON:API request".into()) };
         let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
-        let [query, headers, payload, data] = parts.as_slice() else { return Err("expected a JSON:API request".into()) };
-        let (mut query, mut headers, mut payload, mut data) = (query.clone(), headers.clone(), payload.clone(), data.clone());
+        let [query, headers, payload, data, kind] = parts.as_slice() else { return Err("expected a JSON:API request".into()) };
+        let (mut query, mut headers, mut payload, mut data, mut kind) = (query.clone(), headers.clone(), payload.clone(), data.clone(), kind.clone());
         let joined = |args: &[Value]| -> Result<Value> {
             let mut names = Vec::new();
             for arg in args {
@@ -1125,7 +1153,7 @@ pub mod rust_backend {
             Ok(text(&names.join(",")))
         };
         match (name, args) {
-            ("expects", _) => {}
+            ("expects", [resource]) => kind = resource.clone(),
             ("filter" | "page", [Array(values)]) => {
                 for (key, value) in values {
                     query.push_item(list![format!("{name}[{}]", string(key)?), value.clone()])?;
@@ -1159,11 +1187,16 @@ pub mod rust_backend {
                     (Null, data) => array!["data" => data.clone()],
                     (payload, _) => payload.clone(),
                 };
-                return request(vec![text(&name.to_ascii_uppercase()), text(&uri), text("jsonapi"), body, headers, Null, Null]);
+                let response = request(vec![text(&name.to_ascii_uppercase()), text(&uri), text("jsonapi"), body, headers, Null, Null])?;
+                if let (Object(id), Text(_)) = (&response, &kind) {
+                    let kind = string(&kind)?;
+                    STATE.with_borrow_mut(|state| state.json_api_types.push((*id, kind)));
+                }
+                return Ok(response);
             }
             _ => return Err(format!("->{name}() of a JSON:API request").into()),
         }
-        Ok(array!["__jsonapi" => list![query, headers, payload, data]])
+        Ok(array!["__jsonapi" => list![query, headers, payload, data, kind]])
     }
 
     /// Model::factory(): `["__factory" => [class, states, attribute arrays, count]]`.
@@ -1681,7 +1714,7 @@ pub mod rust_backend {
         }
         let mut scope = Scope { locals };
         scope.eval(&expression).map_err(|error| -> Box<dyn std::error::Error> {
-            if error.is::<Restart>() || error.is::<ServiceException>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
+            if error.is::<Restart>() || error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
         })
     }
 
@@ -2926,6 +2959,7 @@ pub mod rust_backend {
             "post" | "put" | "patch" | "delete" | "postJson" | "putJson" | "patchJson" | "deleteJson" => {
                 Some(own(&[("uri", ""), ("data", "[]"), ("headers", "[]"), ("options", "0")]))
             }
+            "call" => Some(own(&[("method", ""), ("uri", ""), ("parameters", "[]"), ("cookies", "[]"), ("files", "[]"), ("server", "[]"), ("content", "null")])),
             _ => None,
         };
         let signatures = crate::signatures::SIGNATURES;
@@ -2972,6 +3006,142 @@ pub mod rust_backend {
         }
         locals.extend(closure.captured.iter().cloned());
         Scope { locals }.eval(&closure.body)
+    }
+
+    /// laravel-json-api's assertions (cloudcreativity/json-api-testing): the status and the media
+    /// type, then the expected members as subsets (array_replace_recursive) of the document's.
+    fn json_api_assert(response: &Response, kind: Option<&str>, name: &str, args: &[Value]) -> Result<()> {
+        // A model, or its key, is the resource identifier of the request's type.
+        let resource = |value: &Value| -> Result<Value> {
+            let id = match value {
+                Array(_) => return Ok(value.clone()),
+                Int(_) | Text(_) => value.clone(),
+                other => {
+                    let found = model(other).ok_or_else(|| format!("{} as a JSON:API resource", shown(other)))?;
+                    attribute(other, info(&found.class)?.key)?
+                }
+            };
+            let kind = kind.ok_or("You must set an expected resource type on your test.")?;
+            Ok(array!["type" => text(kind), "id" => text(&string(&id)?)])
+        };
+        let resources = |value: &Value| -> Result<Vec<Value>> { array_items(value.clone()).into_iter().map(|(_, item)| resource(&item)).collect() };
+        fn subset(expected: &Value, actual: &Value) -> bool {
+            match (expected, actual) {
+                (Array(expected), Array(actual)) => {
+                    expected.iter().all(|(key, value)| actual.iter().find(|(member, _)| member == key).is_some_and(|(_, member)| subset(value, member)))
+                }
+                (Array(_), _) => false,
+                _ => expected == actual,
+            }
+        }
+        let document = response.body_json().cloned().unwrap_or(Null);
+        let at = |pointer: &str| document.plain_entry(&text(pointer)).cloned();
+        let shown_document = || String::from_utf8_lossy(response.body.as_deref().unwrap_or_default()).chars().take(600).collect::<String>();
+        let content = |status: Option<i64>| -> Result<()> {
+            if let Some(status) = status {
+                if response.status != status {
+                    return Err(format!("expected the status {status}, the response was {}: {}", response.status, shown_document()).into());
+                }
+            }
+            let media = response.header("content-type").unwrap_or_default();
+            if media != "application/vnd.api+json" {
+                return Err(format!("Expecting content with media type application/vnd.api+json, got {media:?}").into());
+            }
+            if response.body.as_deref().unwrap_or_default().is_empty() {
+                return Err("Expecting HTTP body to have content.".into());
+            }
+            Ok(())
+        };
+        // OnlySubsetsInList: each member of the list is one of the expected, and each expected is in it.
+        let only = |expected: &[Value], pointer: &str| -> Result<()> {
+            let Some(Array(actual)) = at(pointer) else { return Err(format!("no list at /{pointer}: {}", shown_document()).into()) };
+            let fits = actual.iter().all(|(_, item)| expected.iter().any(|wanted| subset(wanted, item)))
+                && expected.iter().all(|wanted| actual.iter().any(|(_, item)| subset(wanted, item)));
+            if !fits {
+                return Err(format!("the list at /{pointer} is not only {}: {}", shown(&Array(expected.iter().cloned().enumerate().map(|(i, item)| (Int(i as i64), item)).collect())), shown_document()).into());
+            }
+            Ok(())
+        };
+        match (name, args) {
+            ("assertFetchedOne", [expected, ..]) => {
+                content(Some(200))?;
+                if !subset(&resource(expected)?, &at("data").unwrap_or(Null)) {
+                    return Err(format!("/data is not {}: {}", shown(&resource(expected)?), shown_document()).into());
+                }
+            }
+            ("assertFetchedMany", [expected, ..]) => {
+                content(Some(200))?;
+                only(&resources(expected)?, "data")?;
+            }
+            ("assertFetchedManyInOrder", [expected, ..]) if array_items(expected.clone()).is_empty() => {
+                return json_api_assert(response, kind, "assertFetchedNone", &[]);
+            }
+            ("assertFetchedManyInOrder", [expected, ..]) => {
+                content(Some(200))?;
+                let expected = resources(expected)?;
+                let Some(Array(actual)) = at("data") else { return Err(format!("no list at /data: {}", shown_document()).into()) };
+                if expected.len() > actual.len() || !expected.iter().zip(&actual).all(|(wanted, (_, item))| subset(wanted, item)) {
+                    return Err(format!("/data is not in order {}: {}", shown(&Array(expected.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect())), shown_document()).into());
+                }
+            }
+            ("assertFetchedNone", []) => {
+                content(Some(200))?;
+                if !matches!(at("data"), Some(Array(items)) if items.is_empty()) {
+                    return Err(format!("/data is not an empty list: {}", shown_document()).into());
+                }
+            }
+            ("assertErrorStatus", [error, ..]) => {
+                let status = error.plain_entry(&text("status")).ok_or("Expecting error to have a status member.")?;
+                // (int) $error['status']: JSON:API gives it as a string.
+                content(Some(string(status)?.trim().parse::<i64>().map_err(|_| format!("the error status {}", shown(status)))?))?;
+                if at("data").is_some() {
+                    return Err(format!("the error document has /data: {}", shown_document()).into());
+                }
+                only(std::slice::from_ref(error), "errors")?;
+            }
+            ("assertCreatedWithServerId", [location, expected, ..]) => {
+                content(Some(201))?;
+                let expected = resource(expected)?;
+                let data = at("data").unwrap_or(Null);
+                if !subset(&expected, &data) {
+                    return Err(format!("/data is not {}: {}", shown(&expected), shown_document()).into());
+                }
+                let id = data.plain_entry(&text("id")).cloned().unwrap_or(Null);
+                if matches!(&id, Null) || id == text("") {
+                    return Err("Expecting content to contain a resource id.".into());
+                }
+                let header = response.header("location");
+                match location {
+                    Null if header.is_some() => return Err(format!("Expecting no Location header, got {header:?}").into()),
+                    Null => {}
+                    location => {
+                        let wanted = format!("{}/{}", string(location)?.trim_end_matches('/'), string(&id)?);
+                        if header.as_deref() != Some(wanted.as_str()) {
+                            return Err(format!("expected the Location {wanted}, got {header:?}").into());
+                        }
+                    }
+                }
+            }
+            ("assertIncluded", [expected, ..]) => {
+                content(None)?;
+                only(&resources(expected)?, "included")?;
+            }
+            ("assertDoesntHaveIncluded", []) => {
+                content(None)?;
+                if at("included").is_some() {
+                    return Err("Document has included resources.".into());
+                }
+            }
+            ("assertExactMeta", [expected, ..]) => {
+                content(None)?;
+                let meta = at("meta").unwrap_or(Null);
+                if !(subset(expected, &meta) && subset(&meta, expected)) {
+                    return Err(format!("/meta is not {}: {}", shown(expected), shown(&meta)).into());
+                }
+            }
+            _ => return Err(format!("->{name}() of a JSON:API response").into()),
+        }
+        Ok(())
     }
 
     fn response_of(value: &Value) -> Option<std::rc::Rc<Response>> {
@@ -3202,7 +3372,14 @@ pub mod rust_backend {
             }
             ("collect", [value]) => value.clone(),
             // The adapter's guard for the assertions of Laravel's TestResponse: the response itself.
-            ("httpResponse", [value]) if response_of(value).is_some() => value.clone(),
+            ("httpResponse" | "apiResponse", [value]) if response_of(value).is_some() => value.clone(),
+            // The adapter's checks of a response: the status, 200, 2xx (or the status).
+            ("responseStatus", [value]) if response_of(value).is_some() => Int(response_of(value).map_or(0, |response| response.status)),
+            ("responseOk", [value]) if response_of(value).is_some() => Bool(response_of(value).is_some_and(|response| response.status == 200)),
+            ("successful", [value]) if response_of(value).is_some() => {
+                let status = response_of(value).map_or(0, |response| response.status);
+                if (200..300).contains(&status) { Bool(true) } else { Int(status) }
+            }
             ("collect", []) => Array(Vec::new()),
             ("array_values", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
             ("array_keys", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (key, _))| (Int(i as i64), key.clone())).collect()),
@@ -3444,7 +3621,30 @@ pub mod rust_backend {
                     Null
                 }
                 // $this->jsonApi('posts'): a JSON:API request, built until its method names the URI.
-                ("jsonApi", rest) if rest.len() <= 1 => array!["__jsonapi" => list![list![], list![], Null, Null]],
+                ("jsonApi", rest) if rest.len() <= 1 => array!["__jsonapi" => list![list![], list![], Null, Null, rest.first().cloned().unwrap_or(Null)]],
+                // $this->call($method, $uri, $parameters, $cookies, $files, $server, $content):
+                // the server's HTTP_* (and CONTENT_TYPE) are the headers; the content, the raw body.
+                ("call", [method, uri, rest @ ..]) if rest.len() <= 5 => {
+                    let parameters = rest.first().cloned().unwrap_or(list![]);
+                    if rest.get(1).is_some_and(|cookies| !array_items(cookies.clone()).is_empty()) || rest.get(2).is_some_and(|files| !array_items(files.clone()).is_empty()) {
+                        return Err("$this->call() with cookies or files".into());
+                    }
+                    let mut headers = list![];
+                    for (key, value) in array_items(rest.get(3).cloned().unwrap_or(list![])) {
+                        let key = string(&key)?;
+                        let name = match key.strip_prefix("HTTP_") {
+                            Some(name) => name.to_owned(),
+                            None if key == "CONTENT_TYPE" || key == "CONTENT_LENGTH" => key.clone(),
+                            None => continue,
+                        };
+                        headers.put(text(&name.replace('_', "-").to_ascii_lowercase()), value)?;
+                    }
+                    let (kind, body) = match rest.get(4) {
+                        Some(Null) | None => ("http", parameters),
+                        Some(content) => ("raw", content.clone()),
+                    };
+                    request(vec![text(&string(method)?.to_ascii_uppercase()), uri.clone(), text(kind), body, headers, Null, Null])?
+                }
                 // freezeTime() and freezeSecond() stop the application's clock, as Carbon's test now.
                 ("freezeTime", []) => {
                     app()?.freeze_time();
@@ -3502,7 +3702,7 @@ pub mod rust_backend {
                     };
                     let ok = if name == "assertSuccessful" { (200..300).contains(&response.status) } else { response.status == expected };
                     if !ok {
-                        return Err(format!("expected the status {expected}, got {}", response.status).into());
+                        return Err(Box::new(Failed(format!("expected the status {expected}, the response was {}", response.status))));
                     }
                     target.clone()
                 }
@@ -3536,11 +3736,11 @@ pub mod rust_backend {
                         _ => None,
                     };
                     let Some(Array(found)) = found else {
-                        return Err(format!("expected validation errors under `{response_key}`; the response was {} with the body:\n{}", response.status, String::from_utf8_lossy(response.body.as_deref().unwrap_or_default())).into());
+                        return Err(Box::new(Failed(format!("expected validation errors under `{response_key}`; the response was {} with the body:\n{}", response.status, String::from_utf8_lossy(response.body.as_deref().unwrap_or_default())))));
                     };
                     for (key, messages) in expected {
                         let Some((_, actual)) = found.iter().find(|(name, _)| *name == text(&key)) else {
-                            return Err(format!("expected a validation error for `{key}`; the errors were {}", shown(&Array(found.clone()))).into());
+                            return Err(Box::new(Failed(format!("expected a validation error for `{key}`; the errors were {}", shown(&Array(found.clone()))))));
                         };
                         let actual: Vec<String> = match actual {
                             Array(list) => list.iter().map(|(_, message)| string(message)).collect::<Result<_>>()?,
@@ -3548,17 +3748,29 @@ pub mod rust_backend {
                         };
                         for message in messages {
                             if !actual.iter().any(|candidate| candidate.contains(&message)) {
-                                return Err(format!("expected the validation error of `{key}` to contain {message:?}; it was {actual:?}").into());
+                                return Err(Box::new(Failed(format!("expected the validation error of `{key}` to contain {message:?}; it was {actual:?}"))));
                             }
                         }
                     }
+                    target.clone()
+                }
+                (
+                    "assertFetchedOne" | "assertFetchedMany" | "assertFetchedManyInOrder" | "assertFetchedNone" | "assertErrorStatus" | "assertCreatedWithServerId" | "assertIncluded"
+                    | "assertDoesntHaveIncluded" | "assertExactMeta",
+                    _,
+                ) => {
+                    let id = match target { Object(id) => *id, _ => 0 };
+                    let kind = STATE.with_borrow(|state| state.json_api_types.iter().rev().find(|(response, _)| *response == id).map(|(_, kind)| kind.clone()));
+                    json_api_assert(&response, kind.as_deref(), name, &args).map_err(|error| -> Box<dyn std::error::Error> {
+                        if error.to_string().contains("needs PHP") { error } else { Box::new(Failed(error.to_string())) }
+                    })?;
                     target.clone()
                 }
                 ("assertJsonPath", [path, expected]) => {
                     let actual = descend(response.json(), &string(path)?);
                     let matches = if matches!(expected, Callback(_)) { invoke(expected, vec![actual.clone()])? == Bool(true) } else { actual == *expected };
                     if !matches {
-                        return Err(format!("assertJsonPath {}: got {}, expected {}", string(path)?, shown(&actual), shown(expected)).into());
+                        return Err(Box::new(Failed(format!("assertJsonPath {}: got {}, expected {}", string(path)?, shown(&actual), shown(expected)))));
                     }
                     target.clone()
                 }
@@ -3702,6 +3914,10 @@ pub mod rust_backend {
                 ("get", [key]) => target.plain_entry(key).cloned().unwrap_or(Null),
                 _ => return Err(format!("->{name}() of an array").into()),
             });
+        }
+        // Closure::call($newThis, ...$args): the case's `$this` is the test's already.
+        if let (Callback(_), "call", [_, rest @ ..]) = (target, name, args.as_slice()) {
+            return invoke(target, rest.to_vec());
         }
         Err(format!("->{name}() of {}", shown(target)).into())
     }
