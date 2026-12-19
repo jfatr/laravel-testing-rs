@@ -1105,11 +1105,21 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     // --tia-record: each case writes the files it ran to this directory.
     let tia_dir = queue.path().join("tia");
     let mut ini_with = ini(&config.ini);
-    if o.tia_record {
+    // Without the extension the run goes on and records nothing.
+    let recording = o.tia_record && {
         let cache = o.cache.clone().unwrap_or_else(|| suite.base.join(".laravel-test/cache"));
-        ini_with.insert("extension".into(), suite.tia_extension(&cache)?.display().to_string());
-        fs::create_dir(&tia_dir)?;
-    }
+        match suite.tia_extension(&cache) {
+            Ok(library) => {
+                ini_with.insert("extension".into(), library.display().to_string());
+                fs::create_dir(&tia_dir)?;
+                true
+            }
+            Err(error) => {
+                println!("::warning::TIA: not recording: {error:#}");
+                false
+            }
+        }
+    };
     let settings = json!({
         "root": suite.root,
         "database": config.database,
@@ -1159,7 +1169,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     if pipeline {
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
-    if o.tia_record {
+    if recording {
         command.env("UNIT_TIA_DIR", &tia_dir);
     }
     let log_path = queue.path().join("cases.log");
@@ -1209,7 +1219,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         pools,
         env!("CARGO_PKG_VERSION")
     ));
-    if o.tia_record && let Some(path) = &o.tia_map {
+    if recording && let Some(path) = &o.tia_map {
         let mut map = impact::Map::read(path).unwrap_or_default();
         let commit = Command::new("git").current_dir(&suite.root).args(["rev-parse", "HEAD"]).output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
         let recorded = map.merge(&tia_dir, &suite.root, &commit);
