@@ -1114,7 +1114,7 @@ fn changes_nothing(hunk: &tia::git::Hunk) -> bool {
 /// name the file's class themselves also run, since reading a constant runs no code of its file. A file no
 /// test ran (an interface, an enum, a view) is placed by the source graph. Test files the map does not
 /// know always run.
-pub fn select(map: &tia::Map, graph: &Graph, changes: &[tia::FileChange]) -> Selection {
+pub fn select(map: &tia::Map, graph: &Graph, changes: &[tia::FileChange], granularity: tia::select::Granularity) -> Selection {
     let index = map.index();
     let recorded: HashSet<&str> = map.tests.iter().map(|test| test.name.as_str()).collect();
     let mut selected: BTreeSet<String> = graph.tests.iter().filter(|test| !recorded.contains(test.as_str())).cloned().collect();
@@ -1134,10 +1134,11 @@ pub fn select(map: &tia::Map, graph: &Graph, changes: &[tia::FileChange]) -> Sel
         };
         let mut tests: BTreeSet<u32> = BTreeSet::new();
         let whole = || index.tests_by_file[id as usize].iter().copied();
-        if change.hunks.is_empty() {
+        let hunks: Vec<&tia::git::Hunk> = change.hunks.iter().filter(|hunk| !(file.ends_with(".php") && changes_nothing(hunk))).collect();
+        if change.hunks.is_empty() || (granularity == tia::select::Granularity::File && !hunks.is_empty()) {
             tests.extend(whole());
         }
-        for hunk in change.hunks.iter().filter(|hunk| !(file.ends_with(".php") && changes_nothing(hunk))) {
+        for hunk in hunks.into_iter().filter(|_| granularity == tia::select::Granularity::Function) {
             let (_, functions, outside) = tia::affected(&index.spans_by_file[id as usize], hunk);
             for function in functions {
                 tests.extend(index.tests_by_function[function as usize].iter().copied());
@@ -1213,12 +1214,15 @@ mod map_tests {
 
         let tests: Vec<String> = ["tests/Feature/CancelTest.php", "tests/Feature/NewTest.php", "tests/Feature/PolicyTest.php", "tests/Feature/RenewalTest.php"].map(String::from).to_vec();
         let graph = Graph::build(&root, &tests, None);
-        let pick = |path: &str, hunks: Vec<tia::git::Hunk>| {
-            match select(&map, &graph, &[tia::FileChange { path: path.into(), kind: tia::ChangeKind::Modified, hunks }]) {
+        let pick_with = |granularity: tia::select::Granularity, path: &str, hunks: Vec<tia::git::Hunk>| {
+            match select(&map, &graph, &[tia::FileChange { path: path.into(), kind: tia::ChangeKind::Modified, hunks }], granularity) {
                 Selection::Files(files) => files.into_iter().map(|file| file.trim_start_matches("tests/Feature/").to_string()).collect::<Vec<_>>(),
                 Selection::Full(reason) => vec![format!("full: {reason}")],
             }
         };
+        let pick = |path: &str, hunks: Vec<tia::git::Hunk>| pick_with(tia::select::Granularity::Function, path, hunks);
+        // By file, as Pest does: every test that ran code of the file, but still not for an import.
+        assert_eq!(pick_with(tia::select::Granularity::File, "app/Models/Policy.php", vec![hunk(8, 1)]).len(), 4);
         // Inside cancel(): its test, the test that names the class, and the new one.
         assert_eq!(pick("app/Models/Policy.php", vec![hunk(8, 1)]), ["CancelTest.php", "NewTest.php", "PolicyTest.php"]);
         // An import or a comment changes nothing; an indented `use` (a trait) does.

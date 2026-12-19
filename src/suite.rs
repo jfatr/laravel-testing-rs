@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +79,10 @@ struct Config {
     fresh: Vec<Fresh>,
     #[serde(default)]
     limits: Vec<Limit>,
+    /// How --tia reads a changed file the map knows: "function" selects the tests that ran the
+    /// changed functions; "file", the tests that ran any code of the file, as Pest does.
+    #[serde(default = "function")]
+    tia_granularity: String,
 }
 
 /// What the translator reads besides the test files, relative to the application.
@@ -111,6 +115,10 @@ struct Limit {
     max: usize,
     #[serde(default)]
     tests: Vec<String>,
+}
+
+fn function() -> String {
+    "function".into()
 }
 
 fn forge() -> String {
@@ -166,13 +174,15 @@ struct Options {
     /// The map of the files each test runs: --tia selects with it, --tia-record writes it.
     tia_map: Option<PathBuf>,
     tia_record: bool,
+    /// Overrides the configuration's tia_granularity.
+    tia_granularity: Option<String>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
     ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact"].contains(&phase.as_str()), USAGE);
-    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false };
+    let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false, tia_granularity: None };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
             o.only.push(flag.clone());
@@ -198,6 +208,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--only" => o.only.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
             "--tia-map" => o.tia_map = Some(value.into()),
+            "--tia-granularity" => o.tia_granularity = Some(value.clone()),
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
@@ -347,7 +358,7 @@ impl Suite {
     }
 
     // The test files a change can affect, among the selected ones; None: all of them.
-    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>) -> Result<Option<Vec<String>>> {
+    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
         // A map another version wrote, or of another kind, is no map.
         let map = map.and_then(|path| tia::Map::load(path).ok()).filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php"));
@@ -367,7 +378,7 @@ impl Suite {
                 }
                 let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
                 match &map {
-                    Some(map) => impact::select(map, &graph, &changes),
+                    Some(map) => impact::select(map, &graph, &changes, granularity),
                     None => graph.select(&changes.into_iter().map(|change| change.path).collect::<Vec<_>>()),
                 }
             }
@@ -1401,7 +1412,12 @@ pub fn main(args: &[String]) -> Result<()> {
             }
             None => None,
         };
-        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref())?;
+        let granularity = match o.tia_granularity.as_deref().unwrap_or(&suite.config.tia_granularity) {
+            "function" => tia::select::Granularity::Function,
+            "file" => tia::select::Granularity::File,
+            other => bail!("tia granularity {other:?}: expected \"function\" or \"file\""),
+        };
+        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity)?;
         if o.phase == "impact" {
             return Ok(());
         }

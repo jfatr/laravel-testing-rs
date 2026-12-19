@@ -63,6 +63,10 @@ its file. Lines that are blank, comments or namespace imports (`use` at the star
 trait's indented `use` counts) change nothing: the code that starts using an import changes too. A
 test file the map does not know runs.
 
+`tia_granularity = "file"` in `laravel-testing.toml`, or `--tia-granularity file`, selects by file
+instead, as Pest does: any change to a file the map knows selects every test file that ran code of
+it (imports and comments still select nothing). The default is `"function"`.
+
 ### The source graph
 
 A changed file no case ran (an interface, an enum, a class only its constants are read from, a
