@@ -1301,7 +1301,7 @@ pub mod rust_backend {
     const QUERY_METHODS: &[&str] = &[
         "where", "whereKey", "whereNull", "whereNotNull", "whereIn", "whereNotIn", "orderBy", "orderByDesc", "latest", "oldest",
         "count", "exists", "doesntExist", "max", "min", "sum", "avg", "first", "firstOrFail", "sole", "get", "all", "pluck", "value",
-        "find", "findOrFail", "limit", "take", "toBase", "update", "delete", "create",
+        "find", "findOrFail", "limit", "take", "toBase", "update", "delete", "create", "firstOrCreate",
     ];
 
     /// A query, as a value: `["__query" => [class, table, conditions, orders, limit]]`. A class of
@@ -1457,6 +1457,19 @@ pub mod rust_backend {
                     ("pluck", Array(items)) => Array(items),
                     (_, value) => value,
                 });
+            }
+            // ->firstOrCreate($attributes, $values): the first row with those attributes, or a new
+            // model of both (the model's defaults, not its factory's).
+            ("firstOrCreate", [Array(attributes), rest @ ..]) if class != Null && rest.len() <= 1 => {
+                for (column, value) in attributes {
+                    conditions.push(condition(column, "=", value.clone()));
+                }
+                if let Some(found) = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next() {
+                    return Ok(found);
+                }
+                let mut row = attributes.clone();
+                row.extend(array_items(rest.first().cloned().unwrap_or(Null)));
+                return insert_model(&string(&class)?, None, row);
             }
             ("first" | "firstOrFail" | "sole", []) => {
                 let found = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
@@ -1789,6 +1802,18 @@ pub mod rust_backend {
         }
         let value = if value.len() == 10 { format!("{value}T00:00:00") } else { value };
         Ok(format!("{value}Z").parse::<laravel::time::Timestamp>().map_err(|_| format!("{value:?} is not a date"))?)
+    }
+
+    /// PHP's crc32(): the IEEE CRC-32 of the bytes.
+    pub fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
     }
 
     pub fn uuid7() -> String {
@@ -2404,6 +2429,18 @@ pub mod rust_backend {
                     let value = self.assignment()?;
                     self.eat(";");
                     Ok(Stmt::Return(Some(value)))
+                }
+                // unset($items[$key]), unset($a, $b[$k]): each target removed.
+                "unset" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let mut targets = Vec::new();
+                    while !self.eat(")") {
+                        targets.push(self.expression(0)?);
+                        self.eat(",");
+                    }
+                    self.eat(";");
+                    Ok(Stmt::Expr(Expr::Call("__unset".into(), targets)))
                 }
                 "foreach" => {
                     self.at += 1;
@@ -3212,6 +3249,8 @@ pub mod rust_backend {
                                 let result = invoke(&function, vec![item.clone(), key.clone()])?;
                                 match name.as_str() {
                                     "map" => out.push((key, result)),
+                                    // [$key => $value] pairs of the result.
+                                    "mapWithKeys" => out.extend(array_items(result)),
                                     "filter" | "where" if result.truthy() => out.push((key, item)),
                                     "filter" | "where" => {}
                                     "reject" if !result.truthy() => out.push((key, item)),
@@ -3267,6 +3306,22 @@ pub mod rust_backend {
                         }
                     }
                     Bool(true)
+                }
+                Expr::Call(name, args) if name == "__unset" => {
+                    for target in args {
+                        match target {
+                            Expr::Index(base, key) => {
+                                let key = self.eval(key)?;
+                                if let Array(mut items) = self.eval(base)? {
+                                    items.retain(|(existing, _)| !existing.loose_equals(&key).unwrap_or(false));
+                                    self.assign(base, Array(items))?;
+                                }
+                            }
+                            Expr::Variable(_) => self.assign(target, Null)?,
+                            _ => return Err("unset of a property".into()),
+                        }
+                    }
+                    Null
                 }
                 Expr::Call(name, args) if name == "__instanceof" => {
                     let value = self.eval(&args[0])?;
@@ -3837,11 +3892,23 @@ pub mod rust_backend {
                         out.push(c);
                         continue;
                     }
-                    match chars.next() {
-                        Some('%') => out.push('%'),
-                        Some('s') => out.push_str(&string(values.next().ok_or("sprintf() needs more values")?)?),
-                        Some('d') => out.push_str(&function("(int)", vec![values.next().ok_or("sprintf() needs more values")?.clone()]).and_then(|value| string(&value))?),
+                    // A padding of zeros or spaces and a width: %05d, %3s.
+                    let zero = chars.next_if_eq(&'0').is_some();
+                    let mut width = 0;
+                    while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                        width = width * 10 + digit.to_digit(10).unwrap_or(0) as usize;
+                    }
+                    let piece = match chars.next() {
+                        Some('%') => "%".to_owned(),
+                        Some('s') => string(values.next().ok_or("sprintf() needs more values")?)?,
+                        Some('d') => function("(int)", vec![values.next().ok_or("sprintf() needs more values")?.clone()]).and_then(|value| string(&value))?,
                         other => return Err(format!("sprintf() with %{}", other.unwrap_or(' ')).into()),
+                    };
+                    let pad = width.saturating_sub(piece.chars().count());
+                    match (zero, piece.strip_prefix('-')) {
+                        (true, Some(digits)) => out.push_str(&format!("-{}{digits}", "0".repeat(pad))),
+                        (true, None) => out.push_str(&format!("{}{piece}", "0".repeat(pad))),
+                        (false, _) => out.push_str(&format!("{}{piece}", " ".repeat(pad))),
                     }
                 }
                 text(&out)
@@ -3868,6 +3935,22 @@ pub mod rust_backend {
                 }
                 Array(kept)
             }
+            // The adapter's requireMessage(): the message of a constant, as it is.
+            ("requireMessage", [message]) => message.clone(),
+            ("ltrim" | "rtrim" | "trim", [value, set]) => {
+                let set = string(set)?;
+                if set.contains("..") {
+                    return Err(format!("{name}() with a range of characters").into());
+                }
+                Text(crate::trim_bytes(name, &value.clone().concat_bytes()?, set.as_bytes()).to_vec())
+            }
+            ("data_get", [target, path, rest @ ..]) if rest.len() <= 1 => match descend(target, &string(path)?) {
+                Null => rest.first().cloned().unwrap_or(Null),
+                found => found,
+            },
+            ("crc32", [value]) => Int(i64::from(crc32(&value.clone().concat_bytes()?))),
+            // fake(): the Faker generator, whose methods the steps call.
+            ("fake", []) => array!["__faker" => Null],
             ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &string(subject)?)?.is_some() as i64),
             ("preg_replace", [pattern, replacement, subject]) => {
                 // PHP's $1 and \1 are the regex crate's ${1}.
@@ -4071,7 +4154,6 @@ pub mod rust_backend {
                     rest.get(2).cloned().unwrap_or(list![])
                 ]
             ],
-            // Http::recorded(): the requests, as the translated assertions count them.
             // Http::recorded(): [request, response] pairs; the response is not kept.
             ("Http", "recorded", []) => Array(http_sent()?.into_iter().enumerate().map(|(index, request)| (Int(index as i64), list![request, Null])).collect()),
             ("Http", "assertNothingSent", []) => {
@@ -4106,6 +4188,37 @@ pub mod rust_backend {
             }
             // Model::query(), Model::where(...), DB::table('t'): a query of the database.
             ("DB", "table", [table]) => query_new(Null, &string(table)?),
+            ("DB", "getDriverName", []) => text("pgsql"),
+            // DB::transaction(fn): the closure in a savepoint, rolled back when it throws.
+            ("DB", "transaction", [callback @ Callback(_), ..]) => {
+                query_json("SAVEPOINT laravel_test_transaction", vec![])?;
+                match invoke(callback, Vec::new()) {
+                    Ok(value) => {
+                        query_json("RELEASE SAVEPOINT laravel_test_transaction", vec![])?;
+                        value
+                    }
+                    Err(error) => {
+                        query_json("ROLLBACK TO SAVEPOINT laravel_test_transaction", vec![])?;
+                        return Err(error);
+                    }
+                }
+            }
+            // Schema::hasIndex($table, 'name' or [columns]).
+            ("Schema", "hasIndex", [table, index, ..]) => {
+                let columns: Vec<String> = match index {
+                    Array(columns) => columns.iter().map(|(_, column)| string(column)).collect::<Result<_>>()?,
+                    other => vec![string(other)?],
+                };
+                let mut json = String::new();
+                encode_json(&Array(columns.iter().enumerate().map(|(i, column)| (Int(i as i64), text(column))).collect()), &mut json)?;
+                let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class c ON c.oid = i.indexrelid \
+                    WHERE t.relname = $1 AND (c.relname = $2::json->>0 AND json_array_length($2::json) = 1 \
+                    OR ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n, o) JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.n ORDER BY k.o) \
+                    = ARRAY(SELECT json_array_elements_text($2::json)))))::text";
+                query_json(sql, vec![string(table)?, json])?.into_iter().next().unwrap_or(Bool(false))
+            }
+            // The application in Rust loads nothing lazily: nothing to prevent.
+            ("Model", "preventLazyLoading" | "preventSilentlyDiscardingAttributes" | "shouldBeStrict", _) => Null,
             (_, "query", []) if info(class).is_ok() => query_new(text(info(class)?.class), info(class)?.table),
             (_, method, _) if QUERY_METHODS.contains(&method) && info(class).is_ok() => {
                 let query = query_new(text(info(class)?.class), info(class)?.table);
@@ -4800,7 +4913,20 @@ pub mod rust_backend {
             if items.len() == 1 && items[0].0 == text("__config") {
                 return match (name, args.as_slice()) {
                     ("get" | "string" | "integer" | "boolean" | "float" | "array", [key, rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first()),
+                    // config()->set('key', value) and config()->set([...]): as config([...]).
+                    ("set", [Array(values)]) => function("config", vec![Array(values.clone())]),
+                    ("set", [key, value]) => function("config", vec![array![string(key)?.as_str() => value.clone()]]),
                     _ => Err(format!("config()->{name}()").into()),
+                };
+            }
+            // fake()->uuid(), ->word()...: the values Faker makes, random.
+            if items.len() == 1 && items[0].0 == text("__faker") {
+                return match (name, args.as_slice()) {
+                    ("uuid", []) => Ok(text(&uuid7())),
+                    ("word", []) => Ok(text(&random_text(8).to_lowercase())),
+                    ("sentence", _) => Ok(text(&format!("{} {}.", random_text(8), random_text(6).to_lowercase()))),
+                    ("email" | "safeEmail", []) => Ok(text(&format!("{}@example.com", random_text(10).to_lowercase()))),
+                    _ => Err(format!("fake()->{name}()").into()),
                 };
             }
         }
@@ -5009,6 +5135,32 @@ pub mod rust_backend {
                     target.clone()
                 }
                 ("save" | "saveQuietly", []) => Bool(true),
+                // $model->delete(): its deleted_at set under SoftDeletes, else the row gone;
+                // ->forceDelete() removes it. The deleting and deleted events run as for a write.
+                ("delete" | "forceDelete", []) => {
+                    let found = model(target).ok_or("expected a model")?;
+                    let info = info(&found.class)?;
+                    skip_listeners(info, "deleting");
+                    let soft = name == "delete" && info.scopes.iter().any(|scope| scope.ends_with("\\SoftDeletingScope"));
+                    let table = quote(info.table)?;
+                    let column = quote(info.key)?;
+                    let gone = if soft {
+                        let stamp = info.updated_at.map(|updated| quote(updated).map(|updated| format!(", {updated} = CAST($2 AS timestamp)"))).transpose()?.unwrap_or_default();
+                        let sql = format!("WITH gone AS (UPDATE {table} SET deleted_at = CAST($2 AS timestamp){stamp} WHERE {column}::text = $1 RETURNING 1) SELECT to_json(count(*))::text FROM gone");
+                        query_json(&sql, vec![string(&key(target)?)?, now()])?
+                    } else {
+                        let sql = format!("WITH gone AS (DELETE FROM {table} WHERE {column}::text = $1 RETURNING 1) SELECT to_json(count(*))::text FROM gone");
+                        query_json(&sql, vec![string(&key(target)?)?])?
+                    };
+                    if gone.first() == Some(&Int(0)) {
+                        return Ok(Bool(false));
+                    }
+                    if soft {
+                        refresh(target)?;
+                    }
+                    after_event(info, "deleted", target)?;
+                    Bool(true)
+                }
                 ("refresh", []) => refresh(target)?,
                 ("fresh", []) => {
                     let copy = remember(model(target).ok_or("expected a model")?);
@@ -5048,6 +5200,11 @@ pub mod rust_backend {
                 ("sort", []) => {
                     let mut sorted = items.clone();
                     sorted.sort_by(|(_, a), (_, b)| compare(a, b));
+                    Array(sorted)
+                }
+                ("sortDesc", []) => {
+                    let mut sorted = items.clone();
+                    sorted.sort_by(|(_, a), (_, b)| compare(b, a));
                     Array(sorted)
                 }
                 ("first", []) => items.first().map_or(Null, |(_, item)| item.clone()),

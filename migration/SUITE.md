@@ -245,14 +245,19 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Closures.** Arrow functions and `function () { ... }` closures are values: a step may keep one
   in `$this->make` and call it later, `($this->make)(...)`, or give it to `array_map`, `tap`,
   `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
-  `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, use `? :` and strings with `{$variables}`. A
-  closure that the case's Rust registers (`app.register`) is called the same way.
+  `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, `unset($list[$key])`, use `? :` and strings with
+  `{$variables}`. A closure that the case's Rust registers (`app.register`) is called the same
+  way. `DB::transaction(fn)` runs the closure in a savepoint, rolled back when it throws.
 - **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
-  `get`, `update`, `delete`, `create`, `insert` and `insertGetId`; `toBase()` updates without
-  `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a `QueryException`.
-  `$user->createToken($name, $abilities)` writes a Sanctum token: `->plainTextToken`.
+  `get`, `update`, `delete`, `create`, `firstOrCreate`, `insert` and `insertGetId`; `toBase()`
+  updates without `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a
+  `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
+  otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
+  helper `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the catalog, and
+  `Model::preventLazyLoading()` changes nothing. `$user->createToken($name, $abilities)` writes a
+  Sanctum token: `->plainTextToken`.
 - **Time.** `freezeTime()`, `freezeSecond()`, `travelTo()`, `travel(5)->minutes()`, `travelBack()`
   and `Carbon::setTestNow()` move the application's clock (laravel-rust's `travel_to`,
   `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
@@ -269,7 +274,7 @@ test application (`laravel::Application::scope`): a request step goes through
   configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
   &Value) -> Result<()>`. `config('key')` and `config()->string('key')` read what the case set;
   `app.timezone` is UTC, as the steps keep their dates; another key is read by the helper
-  `config`, or needs PHP. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
+  `config`, or needs PHP; `config()->set()` sets as `config([...])` does. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
   the requests after them, and `$this->json($method, $uri, $data)` sends any method.
 - **HTTP client.** `Http::fake()`, with patterns that answer `Http::response(...)`, a status, a
   body or an array, and `Http::preventStrayRequests()`, use laravel-rust's client fake; the
@@ -345,8 +350,8 @@ of its own on the PHP suite's server, `<database>_rust`. Tests run with the crat
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
 unoptimized, and a case runs several times faster than in a debug build. The cases share one
-Tokio runtime, and the application reaches PostgreSQL through a relay on `127.0.0.1` that the
-crate starts (`DATABASE_URL` points to it): when a case's application closes its connection, the
-relay rolls the session back, runs `DISCARD ALL` and keeps it for the next connection to the same
-database, so a case does not start a server process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
+Tokio runtime, and the application reaches PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
+when a case's application closes its connection, the relay rolls the session back, runs `DISCARD
+ALL` and keeps it for the next connection to the same database, so a case does not start a server
+process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
 Only PostgreSQL is supported.
