@@ -18,16 +18,12 @@ pub mod rust_backend {
 
     /// Run one case inside the application, as `#[laravel::test]` runs a test.
     pub fn run(name: &'static str, application: fn(&[(String, Value)]) -> laravel::Application, case: fn() -> Result<()>) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("the test runtime couldn't be created");
+        let runtime = &*RUNTIME;
         // config([...]) runs the case again in an application created with those values: the
         // application in Rust reads its configuration once. The case's rows roll back between runs.
         let mut overrides: Vec<(String, Value)> = Vec::new();
         let outcome = loop {
-            let outcome = attempt(&runtime, name, application, case, &overrides);
+            let outcome = attempt(runtime, name, application, case, &overrides);
             match outcome {
                 Ok(Err(error)) if error.is::<Restart>() => {
                     let Ok(restart) = error.downcast::<Restart>() else { unreachable!() };
@@ -52,6 +48,16 @@ pub mod rust_backend {
             }
         }
     }
+
+    /// One runtime for every case of the binary: laravel-rust leaves a finished case's database
+    /// connection to the next case, which can only use it on the runtime it was opened on.
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(std::thread::available_parallelism().map_or(1, usize::from))
+            .enable_all()
+            .build()
+            .expect("the test runtime couldn't be created")
+    });
 
     type Outcome = std::thread::Result<Result<()>>;
 

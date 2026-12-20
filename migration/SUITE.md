@@ -316,5 +316,7 @@ route when the application in Rust does not serve it.
 of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
-unoptimized, and a case runs several times faster than in a debug build. Only PostgreSQL is
-supported.
+unoptimized, and a case runs several times faster than in a debug build. The cases share one
+Tokio runtime: laravel-rust after 0.4.0 hands a finished case's database copy and connection to
+the next case on the same runtime, rolled back, so a case does not connect again. Only PostgreSQL
+is supported.
