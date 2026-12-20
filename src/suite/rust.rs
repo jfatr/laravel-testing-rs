@@ -53,19 +53,29 @@ const BUILD: &str = r#"fn main() {
 }
 "#;
 
+/// What the cases run besides the PHP application: the application in Rust, its helpers and its
+/// schema. The PHP path's impact map does not know them, so TIA runs every case when one changes.
+pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
+    let Some(backend) = suite.config.rust.as_ref() else { return Vec::new() };
+    let mut paths = vec![suite.resolve(&backend.krate)];
+    paths.extend(backend.helpers.iter().map(|path| suite.resolve(path)));
+    paths.extend(backend.schema.iter().map(|path| suite.resolve(path)));
+    paths
+}
+
 fn application() -> String {
     "app::testing::configure".into()
 }
 
-pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Result<bool> {
+pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_args: &[String]) -> Result<bool> {
     let backend = suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?;
     let targets = suite.select(&backend.tests)?;
     let manifest = source::read_manifest(&suite.tests)?;
     let files: Vec<(&String, &serde_json::Value)> = manifest
         .iter()
-        .filter(|(path, row)| source::selected(&targets, path) && source::selected(only, path) && row["cases"].as_array().is_some_and(|c| !c.is_empty()))
+        .filter(|(path, row)| source::selected(&targets, path) && row["cases"].as_array().is_some_and(|c| !c.is_empty()))
         .collect();
-    ensure!(!files.is_empty(), "No translated test of [rust] tests is selected");
+    ensure!(files.iter().any(|(path, _)| source::selected(only, path)), "No translated test of [rust] tests is selected");
     let krate = suite.resolve(&backend.krate).canonicalize().context("The [rust] crate does not exist")?;
     let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
@@ -154,7 +164,10 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
         backend.application
     )?;
+    // Every file of [rust] tests is in the crate, and the files asked for (by path or by TIA) are
+    // chosen when it runs: another choice of files does not build the tests again.
     let mut cases = 0;
+    let mut chosen = Vec::new();
     let mut functions = std::collections::BTreeSet::new();
     for (index, (path, row)) in files.iter().enumerate() {
         let file = source::rust_path(&suite.tests, path)?;
@@ -168,6 +181,10 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
             let call = if code.contains(&format!("pub async fn {function}(")) { format!("|| run(f{index}::{function}())") } else { format!("f{index}::{function}") };
             writeln!(rust, "// {name}\n#[test]\nfn {stem}__{function}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
             cases += 1;
+            let test = format!("{stem}__{function}");
+            if source::selected(only, path) && (backend.cases.is_empty() || backend.cases.iter().any(|case| test.contains(case.as_str()))) {
+                chosen.push(test);
+            }
         }
     }
     // The PHP functions of the files, which the evaluator runs when it reads all they do.
@@ -181,7 +198,12 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     }
     rust.push_str("];\n");
     write_if_changed(&home.join("tests/suite.rs"), rust.as_bytes())?;
-    println!("Rust backend: {cases} cases of {} files against {}", files.len(), krate.display());
+    let asked = files.iter().filter(|(path, _)| source::selected(only, path)).count();
+    println!("Rust backend: {} of {cases} cases, of {asked} of {} files, against {}", chosen.len(), files.len(), krate.display());
+    if chosen.is_empty() {
+        println!("No case of these files is in [rust] cases; nothing to run");
+        return Ok(true);
+    }
 
     // As the batches of the PHP path: Forge where it is, else LLVM. Forge builds the crate cold in
     // about half the time and a third of the CPU, and what it makes runs as fast.
@@ -194,9 +216,16 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     command
         .current_dir(&home)
         .args(["test", "--test", "suite", "--"])
-        .arg(format!("--test-threads={}", suite.config.workers.min(workers())))
-        .args(cargo_args)
-        .args(&backend.cases)
+        // --workers, as for the PHP path: --workers 1 runs the cases one after another.
+        .arg(format!("--test-threads={}", threads.unwrap_or(suite.config.workers.min(workers())).max(1)))
+        .args(cargo_args);
+    // All of them: by the filters of [rust] cases; some files: by the names of their cases.
+    if only.is_empty() {
+        command.args(&backend.cases);
+    } else {
+        command.arg("--exact").args(&chosen);
+    }
+    command
         .env("CARGO_TARGET_DIR", target);
     rustc.cargo(&mut command);
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.

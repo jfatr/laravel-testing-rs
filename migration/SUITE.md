@@ -181,6 +181,13 @@ the same translated files run against it:
 cargo laravel-test suite rust
 ```
 
+`suite rust tests/Feature/UserTest.php` runs the cases of those files, and `--workers 1` runs
+them one after another. The crate always holds every file of `[rust] tests`, so another choice of
+files does not build it again. `--tia` chooses the files as it does for PHP, with the map or the
+source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
+the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
+`--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
+
 Nothing in a translated file says which backend it runs on. The suite build compiles it against
 PHP; `rust` compiles it again, with `cfg(rust_backend)`, into a cargo crate in
 `.laravel-test/rust/` that depends on the application's crate. Each case runs inside the Rust

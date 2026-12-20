@@ -362,7 +362,10 @@ impl Suite {
     }
 
     // The test files a change can affect, among the selected ones; None: all of them.
-    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity) -> Result<Option<Vec<String>>> {
+    // `outside`: what the tests run besides the application, outside its root, which the map and
+    // the source graph know nothing of (for `suite rust`, the application in Rust): a change to it
+    // runs everything.
+    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity, outside: &[PathBuf]) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
         // A map another version wrote, or of another kind, is no map.
         let map = map.and_then(|path| tia::Map::load(path).ok()).filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php"));
@@ -371,10 +374,14 @@ impl Suite {
         }
         let changes = match changed {
             Some(changed) => Ok(changed),
-            None => self.changes(map.as_ref().map(|map| map.commit.as_str())),
+            None => self.changes(map.as_ref().map(|map| map.commit.as_str()), outside),
         };
+        let reached = |change: &tia::FileChange| outside.iter().any(|path| lexical(&self.root.join(&change.path)).starts_with(path));
         let selection = match changes {
             Err(reason) => impact::Selection::Full(reason.to_string()),
+            Ok(ref changes) if let Some(change) = changes.iter().find(|change| reached(change)) => {
+                impact::Selection::Full(format!("{} changed, which the impact map does not cover", change.path))
+            }
             Ok(changes) => {
                 let routes = self.routes();
                 if routes.is_none() {
@@ -412,7 +419,9 @@ impl Suite {
     // root, uncommitted and untracked files included; a Rust test stands for its PHP test file. The base:
     // the map's commit when this branch has it, else where the branch left TIA_BASE, else
     // origin/$GITHUB_BASE_REF, else the remote's default branch.
-    fn changes(&self, recorded: Option<&str>) -> Result<Vec<tia::FileChange>> {
+    // A change outside the root is kept, relative to it (`../backend-rust/src/lib.rs`), when it is
+    // under one of `outside`.
+    fn changes(&self, recorded: Option<&str>, outside: &[PathBuf]) -> Result<Vec<tia::FileChange>> {
         let git = |dir: &Path, args: &[&str]| -> Result<String> {
             let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().context("Cannot start git")?;
             ensure!(out.status.success(), "git {} failed", args.join(" "));
@@ -432,7 +441,13 @@ impl Suite {
         let mut changes: Vec<tia::FileChange> = tia::git::changes_since(&top, &fork)?
             .into_iter()
             .filter_map(|mut change| {
-                change.path = change.path.strip_prefix(&prefix)?.to_string();
+                change.path = match change.path.strip_prefix(&prefix) {
+                    Some(path) => path.to_string(),
+                    None if outside.iter().any(|path| top.join(&change.path).starts_with(path)) => {
+                        format!("{}{}", "../".repeat(Path::new(&prefix).components().count()), change.path)
+                    }
+                    None => return None,
+                };
                 Some(change)
             })
             .collect();
@@ -514,6 +529,21 @@ impl Suite {
     fn resolve(&self, path: &Path) -> PathBuf {
         self.base.join(path)
     }
+}
+
+// The path without its `.` and `..`, as written: `/a/b/../c` is `/a/c`.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1422,7 +1452,20 @@ pub fn main(args: &[String]) -> Result<()> {
             "file" => tia::select::Granularity::File,
             other => bail!("tia granularity {other:?}: expected \"function\" or \"file\""),
         };
-        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity)?;
+        // `suite rust` also runs the application in Rust, its helpers, its schema and this
+        // configuration.
+        let outside = if o.phase == "rust" {
+            // Out of the test files a change reaches, only those of [rust] tests run here.
+            if o.only.is_empty() {
+                o.only = suite.select(&suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?.tests)?;
+            }
+            let mut paths = rust::inputs(&suite);
+            paths.push(o.config_path.clone());
+            paths.into_iter().map(|path| path.canonicalize().unwrap_or_else(|_| lexical(&std::env::current_dir().unwrap_or_default().join(&path)))).collect()
+        } else {
+            Vec::new()
+        };
+        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity, &outside)?;
         if o.phase == "impact" {
             return Ok(());
         }
@@ -1444,7 +1487,7 @@ pub fn main(args: &[String]) -> Result<()> {
             if !stale.is_empty() {
                 translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
             }
-            ensure!(rust::run(&suite, &o.only, &[])?, "Tests failed against the application in Rust");
+            ensure!(rust::run(&suite, &o.only, o.workers, &[])?, "Tests failed against the application in Rust");
             return Ok(());
         }
         "test" => {
@@ -1492,6 +1535,11 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::{excludes_groups, options};
     use serde_json::json;
+
+    #[test]
+    fn lexical_paths_lose_their_dots() {
+        assert_eq!(super::lexical(std::path::Path::new("/a/backend/../backend-rust/./src/lib.rs")), std::path::PathBuf::from("/a/backend-rust/src/lib.rs"));
+    }
 
     #[test]
     fn tia_is_a_flag_among_the_paths() {
