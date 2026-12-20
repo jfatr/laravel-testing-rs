@@ -3249,8 +3249,15 @@ pub mod rust_backend {
                                 let result = invoke(&function, vec![item.clone(), key.clone()])?;
                                 match name.as_str() {
                                     "map" => out.push((key, result)),
-                                    // [$key => $value] pairs of the result.
-                                    "mapWithKeys" => out.extend(array_items(result)),
+                                    // [$key => $value] pairs of the result; a later key replaces an earlier one.
+                                    "mapWithKeys" => {
+                                        for (key, value) in array_items(result) {
+                                            match out.iter_mut().find(|(existing, _)| *existing == key) {
+                                                Some((_, slot)) => *slot = value,
+                                                None => out.push((key, value)),
+                                            }
+                                        }
+                                    }
                                     "filter" | "where" if result.truthy() => out.push((key, item)),
                                     "filter" | "where" => {}
                                     "reject" if !result.truthy() => out.push((key, item)),
@@ -3703,7 +3710,8 @@ pub mod rust_backend {
         Ok(())
     }
 
-    /// An event after a write (`created`, `updated`, `saved`): the helper gets the model.
+    /// An event after a write (`created`, `updated`, `saved`) or around a delete (`deleting`,
+    /// `deleted`): the helper gets the model.
     fn after_event(info: &ModelInfo, event: &str, model: &Value) -> Result<()> {
         if let Some(hook) = helper(&format!("{}::{event}", short(info.class))) {
             hook(vec![model.clone()])?;
@@ -4189,33 +4197,24 @@ pub mod rust_backend {
             // Model::query(), Model::where(...), DB::table('t'): a query of the database.
             ("DB", "table", [table]) => query_new(Null, &string(table)?),
             ("DB", "getDriverName", []) => text("pgsql"),
-            // DB::transaction(fn): the closure in a savepoint, rolled back when it throws.
-            ("DB", "transaction", [callback @ Callback(_), ..]) => {
-                query_json("SAVEPOINT laravel_test_transaction", vec![])?;
-                match invoke(callback, Vec::new()) {
-                    Ok(value) => {
-                        query_json("RELEASE SAVEPOINT laravel_test_transaction", vec![])?;
-                        value
-                    }
-                    Err(error) => {
-                        query_json("ROLLBACK TO SAVEPOINT laravel_test_transaction", vec![])?;
-                        return Err(error);
-                    }
-                }
-            }
-            // Schema::hasIndex($table, 'name' or [columns]).
-            ("Schema", "hasIndex", [table, index, ..]) => {
-                let columns: Vec<String> = match index {
-                    Array(columns) => columns.iter().map(|(_, column)| string(column)).collect::<Result<_>>()?,
-                    other => vec![string(other)?],
-                };
+            // DB::transaction(fn): the closure, as committed. The evaluator's queries share no
+            // connection to hold a transaction on; a closure that throws needs PHP before it rolls
+            // anything back.
+            ("DB", "transaction", [callback @ Callback(_), ..]) => invoke(callback, Vec::new())?,
+            // Schema::hasIndex($table, 'name') by its name, Schema::hasIndex($table, [columns]) by its
+            // columns in order; a type to match needs PHP.
+            ("Schema", "hasIndex", [table, Array(columns)]) => {
                 let mut json = String::new();
-                encode_json(&Array(columns.iter().enumerate().map(|(i, column)| (Int(i as i64), text(column))).collect()), &mut json)?;
-                let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class c ON c.oid = i.indexrelid \
-                    WHERE t.relname = $1 AND (c.relname = $2::json->>0 AND json_array_length($2::json) = 1 \
-                    OR ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n, o) JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.n ORDER BY k.o) \
-                    = ARRAY(SELECT json_array_elements_text($2::json)))))::text";
+                encode_json(&Array(columns.iter().enumerate().map(|(i, (_, column))| Ok((Int(i as i64), text(&string(column)?)))).collect::<Result<_>>()?), &mut json)?;
+                let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname = $1 \
+                    AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n, o) JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.n ORDER BY k.o) \
+                    = ARRAY(SELECT json_array_elements_text($2::json))))::text";
                 query_json(sql, vec![string(table)?, json])?.into_iter().next().unwrap_or(Bool(false))
+            }
+            ("Schema", "hasIndex", [table, name]) => {
+                let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class c ON c.oid = i.indexrelid \
+                    WHERE t.relname = $1 AND c.relname = $2))::text";
+                query_json(sql, vec![string(table)?, string(name)?])?.into_iter().next().unwrap_or(Bool(false))
             }
             // The application in Rust loads nothing lazily: nothing to prevent.
             ("Model", "preventLazyLoading" | "preventSilentlyDiscardingAttributes" | "shouldBeStrict", _) => Null,
@@ -5140,7 +5139,7 @@ pub mod rust_backend {
                 ("delete" | "forceDelete", []) => {
                     let found = model(target).ok_or("expected a model")?;
                     let info = info(&found.class)?;
-                    skip_listeners(info, "deleting");
+                    after_event(info, "deleting", target)?;
                     let soft = name == "delete" && info.scopes.iter().any(|scope| scope.ends_with("\\SoftDeletingScope"));
                     let table = quote(info.table)?;
                     let column = quote(info.key)?;

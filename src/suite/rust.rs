@@ -39,10 +39,10 @@ pub(super) struct Backend {
     schema: Option<PathBuf>,
 }
 
-/// The generated crate's build script.
 /// The generated crate's library: the migrations, which only a new schema recompiles.
 const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
 
+/// The generated crate's build script.
 const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_backend");
     println!("cargo::rustc-check-cfg=cfg(rust_backend)");

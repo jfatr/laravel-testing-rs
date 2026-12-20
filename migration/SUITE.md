@@ -247,7 +247,7 @@ test application (`laravel::Application::scope`): a request step goes through
   `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
   `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, `unset($list[$key])`, use `? :` and strings with
   `{$variables}`. A closure that the case's Rust registers (`app.register`) is called the same
-  way. `DB::transaction(fn)` runs the closure in a savepoint, rolled back when it throws.
+  way. `DB::transaction(fn)` runs the closure as committed; one that throws needs PHP.
 - **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
@@ -255,7 +255,8 @@ test application (`laravel::Application::scope`): a request step goes through
   updates without `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a
   `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
   otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
-  helper `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the catalog, and
+  helpers `Model::deleting` and `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the
+  catalog, by the index's name or its columns, and
   `Model::preventLazyLoading()` changes nothing. `$user->createToken($name, $abilities)` writes a
   Sanctum token: `->plainTextToken`.
 - **Time.** `freezeTime()`, `freezeSecond()`, `travelTo()`, `travel(5)->minutes()`, `travelBack()`
