@@ -49,8 +49,8 @@ pub mod rust_backend {
         }
     }
 
-    /// One runtime for every case of the binary: laravel-rust leaves a finished case's database
-    /// connection to the next case, which can only use it on the runtime it was opened on.
+    /// One runtime for every case of the binary, with a worker per core: building one for each
+    /// case costs more than the case. The database relay runs on it too.
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(std::thread::available_parallelism().map_or(1, usize::from))
@@ -58,6 +58,239 @@ pub mod rust_backend {
             .build()
             .expect("the test runtime couldn't be created")
     });
+
+    /// The application's environment, with `DATABASE_URL` sent through the [`relay`] when it names
+    /// a PostgreSQL server.
+    pub fn relayed(envs: &[(&'static str, &'static str)]) -> Vec<(&'static str, String)> {
+        envs.iter()
+            .map(|(name, value)| {
+                let value = match *name {
+                    "DATABASE_URL" if std::env::var_os("LARAVEL_TEST_NO_RELAY").is_none() => relay::url(value),
+                    _ => (*value).to_owned(),
+                };
+                (*name, value)
+            })
+            .collect()
+    }
+
+    /// A relay in front of PostgreSQL that keeps a case's server sessions for the next case.
+    ///
+    /// Each case builds an application whose pool connects anew, and a PostgreSQL connection costs
+    /// a server process: a few milliseconds, which a case otherwise spends in a fraction of that.
+    /// The relay answers the application's connection from a session it keeps, replaying how the
+    /// server greeted it. When the application closes its connection, the relay rolls back,
+    /// `DISCARD ALL`s (temporary tables, settings, prepared statements, listeners, advisory
+    /// locks) and keeps the session for the next connection with the same startup message (user,
+    /// database, options). A session that doesn't come back clean is closed.
+    mod relay {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, PoisonError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        const SSL_REQUEST: u32 = 80_877_103;
+        const GSS_REQUEST: u32 = 80_877_104;
+        const CANCEL_REQUEST: u32 = 80_877_102;
+        const PROTOCOL_3: u32 = 196_608;
+        const MARKER: &str = "laravel-test-relay-reset";
+
+        /// Sessions by startup message: the server's stream and the greeting to replay.
+        type Idle = HashMap<Vec<u8>, Vec<(Framed, Vec<u8>)>>;
+        static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
+        /// The relays started, by the server they front: their local ports.
+        static RELAYS: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+
+        /// The URL with its host and port replaced by the relay's; the URL as it was when it isn't
+        /// `postgres://` or the relay can't start.
+        pub fn url(url: &str) -> String {
+            let Some((scheme, rest)) = url.split_once("://").filter(|(scheme, _)| matches!(*scheme, "postgres" | "postgresql")) else { return url.to_owned() };
+            let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+            let (login, host) = match authority.rsplit_once('@') {
+                Some((login, host)) => (Some(login), host),
+                None => (None, authority),
+            };
+            // A socket path, several hosts or a bare IPv6 address: left as they are.
+            if host.is_empty() || host.contains(',') || host.starts_with('[') || host.starts_with('%') {
+                return url.to_owned();
+            }
+            let target = if host.contains(':') { host.to_owned() } else { format!("{host}:5432") };
+            let Ok(port) = start(&target) else { return url.to_owned() };
+            let login = login.map_or(String::new(), |login| format!("{login}@"));
+            format!("{scheme}://{login}127.0.0.1:{port}{tail}")
+        }
+
+        fn start(target: &str) -> std::io::Result<u16> {
+            let mut relays = RELAYS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, port)) = relays.iter().find(|(known, _)| known == target) {
+                return Ok(*port);
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let port = listener.local_addr()?.port();
+            let target = target.to_owned();
+            relays.push((target.clone(), port));
+            let runtime = &*super::RUNTIME;
+            let _guard = runtime.enter();
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            runtime.spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let _ = client.set_nodelay(true);
+                    tokio::spawn(serve(client, target.clone()));
+                }
+            });
+            Ok(port)
+        }
+
+        /// A stream read message by message: a type byte and a length that counts itself. Reading
+        /// is cancel-safe, so a relay can wait on both sides at once.
+        struct Framed {
+            stream: TcpStream,
+            buffer: Vec<u8>,
+        }
+
+        impl Framed {
+            fn complete(&self) -> Option<usize> {
+                let header = self.buffer.get(..5)?;
+                let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize + 1;
+                (self.buffer.len() >= length).then_some(length)
+            }
+
+            /// The next message; None when the stream ends.
+            async fn next(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+                loop {
+                    if let Some(length) = self.complete() {
+                        return Ok(Some(self.buffer.drain(..length).collect()));
+                    }
+                    if self.stream.read_buf(&mut self.buffer).await? == 0 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        fn query(sql: &str) -> Vec<u8> {
+            let mut message = vec![b'Q'];
+            message.extend_from_slice(&(sql.len() as u32 + 5).to_be_bytes());
+            message.extend_from_slice(sql.as_bytes());
+            message.push(0);
+            message
+        }
+
+        async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
+            // The startup message, after any request for TLS or GSS, which the relay declines.
+            let startup = loop {
+                let length = client.read_u32().await? as usize;
+                if !(8..=10_000).contains(&length) {
+                    return Ok(());
+                }
+                let mut body = vec![0; length - 4];
+                client.read_exact(&mut body).await?;
+                let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                match code {
+                    SSL_REQUEST | GSS_REQUEST => client.write_all(b"N").await?,
+                    CANCEL_REQUEST => {
+                        let mut server = TcpStream::connect(&target).await?;
+                        server.write_all(&(length as u32).to_be_bytes()).await?;
+                        return server.write_all(&body).await;
+                    }
+                    PROTOCOL_3 => {
+                        let mut startup = (length as u32).to_be_bytes().to_vec();
+                        startup.extend_from_slice(&body);
+                        break startup;
+                    }
+                    _ => return Ok(()),
+                }
+            };
+            let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
+            let mut client = Framed { stream: client, buffer: Vec::new() };
+            let (mut server, greeting) = match kept {
+                Some((server, greeting)) => {
+                    client.stream.write_all(&greeting).await?;
+                    (server, greeting)
+                }
+                None => match greet(&mut client, &startup, &target).await? {
+                    Some(fresh) => fresh,
+                    None => return Ok(()),
+                },
+            };
+            // Relay until the application closes its connection.
+            loop {
+                tokio::select! {
+                    message = client.next() => match message? {
+                        Some(message) if message[0] == b'X' => break,
+                        Some(message) => server.stream.write_all(&message).await?,
+                        None => break,
+                    },
+                    message = server.next() => match message? {
+                        Some(message) => client.stream.write_all(&message).await?,
+                        None => return Ok(()),
+                    },
+                }
+            }
+            drop(client);
+            if reset(&mut server).await? {
+                IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+            }
+            Ok(())
+        }
+
+        /// Connect to the server for this startup message, passing the authentication through, and
+        /// keep the greeting that follows it: AuthenticationOk, the parameters, the key data and
+        /// ReadyForQuery.
+        async fn greet(client: &mut Framed, startup: &[u8], target: &str) -> std::io::Result<Option<(Framed, Vec<u8>)>> {
+            let stream = TcpStream::connect(target).await?;
+            let _ = stream.set_nodelay(true);
+            let mut server = Framed { stream, buffer: Vec::new() };
+            server.stream.write_all(startup).await?;
+            let mut greeting = Vec::new();
+            loop {
+                let Some(message) = server.next().await? else { return Ok(None) };
+                client.stream.write_all(&message).await?;
+                let code = (message[0] == b'R' && message.len() >= 9).then(|| u32::from_be_bytes([message[5], message[6], message[7], message[8]]));
+                match (message[0], code) {
+                    (b'E', _) => return Ok(None),
+                    // Cleartext, MD5 and SASL ask the client for an answer.
+                    (b'R', Some(3 | 5 | 10 | 11)) => {
+                        let Some(answer) = client.next().await? else { return Ok(None) };
+                        server.stream.write_all(&answer).await?;
+                    }
+                    (b'R', Some(0)) => greeting = message,
+                    (b'Z', _) => {
+                        greeting.extend_from_slice(&message);
+                        return Ok(Some((server, greeting)));
+                    }
+                    _ if !greeting.is_empty() => greeting.extend_from_slice(&message),
+                    _ => {}
+                }
+            }
+        }
+
+        /// End what the application left (an unfinished extended query, a transaction) and clear the
+        /// session; true when it ended idle, with `DISCARD ALL` done.
+        async fn reset(server: &mut Framed) -> std::io::Result<bool> {
+            let mut messages = vec![b'S', 0, 0, 0, 4];
+            messages.extend(query("ROLLBACK"));
+            messages.extend(query("DISCARD ALL"));
+            messages.extend(query(&format!("SELECT '{MARKER}'")));
+            server.stream.write_all(&messages).await?;
+            let (mut discarded, mut marked) = (false, false);
+            let read = async {
+                while let Some(message) = server.next().await? {
+                    match message[0] {
+                        b'C' if message[5..].starts_with(b"DISCARD ALL") => discarded = true,
+                        b'D' if message.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()) => marked = true,
+                        b'Z' if marked => return Ok::<_, std::io::Error>(discarded && message.get(5) == Some(&b'I')),
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+                Ok(result) => result,
+                Err(_) => Ok(false),
+            }
+        }
+    }
 
     type Outcome = std::thread::Result<Result<()>>;
 
@@ -121,8 +354,13 @@ pub mod rust_backend {
                     };
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
-                    #[cfg(laravel_fake_views)]
-                    FAKES.with_borrow_mut(|fakes| *fakes = Fakes::default());
+                    let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).unselected_jobs() {
+                        // A job that Queue::fake([...]) leaves to run went to the fake instead.
+                        Some(jobs) if !outcome_needs_php(&outcome) => {
+                            Ok(Err(format!("needs PHP (Queue::fake() of some jobs, and the application dispatched {jobs}, which PHP runs and laravel-rust 0.4's fake records)").into()))
+                        }
+                        _ => outcome,
+                    };
                     APP.with_borrow_mut(|current| *current = None);
                     outcome
                 })
@@ -308,7 +546,6 @@ pub mod rust_backend {
         static HTTP: RefCell<Option<laravel::http::client::HttpFake>> = const { RefCell::new(None) };
         /// The fakes of Mail::fake(), Notification::fake() and Queue::fake() or Bus::fake(), until
         /// the case ends.
-        #[cfg(laravel_fake_views)]
         static FAKES: RefCell<Fakes> = RefCell::new(Fakes::default());
     }
 
@@ -3853,12 +4090,7 @@ pub mod rust_backend {
             }
             // The application in Rust sends its mail, notifications and jobs through laravel-rust's
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
-            #[cfg(laravel_fake_views)]
             ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(short(class), name, &args)?,
-            #[cfg(not(laravel_fake_views))]
-            ("Mail" | "Notification", _, _) => {
-                return Err(format!("needs PHP ({}::{name}(): laravel-rust's fakes have no public view of what they recorded)", short(class)).into());
-            }
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]));
                 user.clone()
@@ -3909,34 +4141,151 @@ pub mod rust_backend {
 
     // --- Mail, notifications and jobs -------------------------------------------
 
-    #[cfg(laravel_fake_views)]
     #[derive(Default)]
     pub struct Fakes {
         mail: Option<laravel::mail::MailFake>,
         notification: Option<laravel::notification::NotificationFake>,
         queue: Option<laravel::queue::QueueFake>,
+        /// The jobs of Queue::fake([...]) (true) or Queue::fakeExcept([...]) (false), which the
+        /// fake records all the same: laravel-rust 0.4 selects them by their Rust type.
+        selection: Option<(bool, Vec<String>)>,
+    }
+
+    impl Fakes {
+        /// The jobs the fake recorded that a PHP fake with this selection would have let run.
+        fn unselected_jobs(&self) -> Option<String> {
+            let (only, classes) = self.selection.as_ref()?;
+            let recorded = debug_strings(&format!("{:?}", self.queue.as_ref()?), "recorded_jobs").ok()?;
+            let unselected: Vec<String> = recorded.into_iter().filter(|job| classes.iter().any(|class| names_class(job, class)) != *only).collect();
+            (!unselected.is_empty()).then(|| unselected.join(", "))
+        }
+    }
+
+    fn outcome_needs_php(outcome: &Outcome) -> bool {
+        match outcome {
+            Ok(Err(error)) => error.to_string().contains("needs PHP"),
+            Ok(Ok(())) => false,
+            Err(payload) => payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).is_some_and(|message| message.contains("needs PHP")),
+        }
     }
 
     /// Whether a Rust type or job name names the PHP class: `app::mail::TicketCreated` and
     /// `App\Mail\TicketCreated`.
-    #[cfg(laravel_fake_views)]
     fn names_class(rust: &str, class: &str) -> bool {
-        rust == class || rust.rsplit("::").next() == Some(short(class))
+        rust == class || rust.rsplit("::").next().and_then(|last| last.rsplit('\\').next()) == Some(short(class))
     }
 
-    /// The job of the application that a PHP job class names, by its registered name. A class
-    /// that no job of the application names keeps its PHP name, which nothing dispatches.
-    #[cfg(laravel_fake_views)]
-    fn job_name(class: &str) -> String {
-        laravel::queue::job_names()
+    // laravel-rust 0.4's fakes list what they recorded only in their `Debug`, which names each
+    // record's type, how it went and to whom; their typed views need the Rust type, which a PHP
+    // class doesn't give. The views below read that list.
+
+    /// The strings of the list `field: [...]` in a `Debug` output.
+    fn debug_strings(debug: &str, field: &str) -> Result<Vec<String>> {
+        let unreadable = || -> Box<dyn std::error::Error> { format!("needs PHP (laravel-rust's fake lists what it recorded in a form this version of laravel-testing-rs doesn't read: {debug})").into() };
+        let at = debug.find(&format!("{field}: [")).ok_or_else(unreadable)? + field.len() + 3;
+        let mut chars = debug[at..].chars().peekable();
+        let mut out = Vec::new();
+        loop {
+            match chars.next().ok_or_else(unreadable)? {
+                ']' => return Ok(out),
+                ',' | ' ' => {}
+                '"' => {
+                    let mut text = String::new();
+                    loop {
+                        match chars.next().ok_or_else(unreadable)? {
+                            '"' => break,
+                            '\\' => match chars.next().ok_or_else(unreadable)? {
+                                'n' => text.push('\n'),
+                                'r' => text.push('\r'),
+                                't' => text.push('\t'),
+                                '0' => text.push('\0'),
+                                'u' => {
+                                    let code: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                                    text.push(u32::from_str_radix(&code, 16).ok().and_then(char::from_u32).ok_or_else(unreadable)?);
+                                }
+                                other => text.push(other),
+                            },
+                            other => text.push(other),
+                        }
+                    }
+                    out.push(text);
+                }
+                _ => return Err(unreadable()),
+            }
+        }
+    }
+
+    /// The addresses of `[Name <a@b.c>, d@e.f]`.
+    fn addresses(list: &str) -> Vec<String> {
+        list.split(", ")
+            .filter_map(|address| {
+                let address = address.trim();
+                let email = match (address.rfind('<'), address.ends_with('>')) {
+                    (Some(open), true) => &address[open + 1..address.len() - 1],
+                    _ => address,
+                };
+                email.contains('@').then(|| email.to_owned())
+            })
+            .collect()
+    }
+
+    /// An email the mail fake recorded: `app::mail::Welcome sent via `smtp` to [a@b.c]: "Hi"`.
+    struct RecordedEmail {
+        name: String,
+        queued: bool,
+    }
+
+    impl RecordedEmail {
+        fn mailable_name(&self) -> &str {
+            &self.name
+        }
+
+        fn queued(&self) -> bool {
+            self.queued
+        }
+    }
+
+    fn recorded_emails(fake: &laravel::mail::MailFake) -> Result<Vec<RecordedEmail>> {
+        debug_strings(&format!("{fake:?}"), "recorded")?
             .into_iter()
-            .find(|name| names_class(name, class))
-            .map_or_else(|| class.to_owned(), str::to_owned)
+            .map(|record| {
+                let (name, queued) = match (record.find(" sent via `"), record.find(" queued via `")) {
+                    (Some(at), queued) if queued.is_none_or(|queued| at < queued) => (&record[..at], false),
+                    (_, Some(at)) => (&record[..at], true),
+                    _ => return Err(format!("needs PHP (laravel-rust's mail fake recorded {record:?}, which this version of laravel-testing-rs doesn't read)").into()),
+                };
+                Ok(RecordedEmail { name: name.to_owned(), queued })
+            })
+            .collect()
+    }
+
+    /// A notification the fake recorded: `app::Invoiced sent by mail to [a@b.c]: "Paid" and ...`;
+    /// the addresses of its mail, when it went by mail.
+    struct RecordedNotification {
+        name: String,
+        mail: Option<Vec<String>>,
+    }
+
+    fn recorded_notifications(fake: &laravel::notification::NotificationFake) -> Result<Vec<RecordedNotification>> {
+        debug_strings(&format!("{fake:?}"), "recorded")?
+            .into_iter()
+            .map(|record| {
+                let at = match (record.find(" sent by "), record.find(" queued by ")) {
+                    (Some(at), queued) if queued.is_none_or(|queued| at < queued) => at,
+                    (_, Some(at)) => at,
+                    _ => return Err(format!("needs PHP (laravel-rust's notification fake recorded {record:?}, which this version of laravel-testing-rs doesn't read)").into()),
+                };
+                let mail = record[at..].find(" by mail to [").map(|start| {
+                    let list = &record[at + start + " by mail to [".len()..];
+                    addresses(&list[..list.find("]: ").unwrap_or(list.len())])
+                });
+                Ok(RecordedNotification { name: record[..at].to_owned(), mail })
+            })
+            .collect()
     }
 
     /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
     /// share the application's one queue fake, which `dispatch_sync` records too.
-    #[cfg(laravel_fake_views)]
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
         let classes = |value: Option<&Value>| -> Result<Vec<String>> {
             match value {
@@ -3956,20 +4305,16 @@ pub mod rust_backend {
                 FAKES.with_borrow_mut(|fakes| fakes.notification = Some(fake));
                 return Ok(Null);
             }
-            ("Queue" | "Bus", "fake", rest) if rest.len() <= 1 => {
-                let mut fake = laravel::queue::fake();
-                for class in classes(rest.first())? {
-                    fake = fake.only_named(job_name(&class));
-                }
-                FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
-                return Ok(Null);
-            }
-            ("Queue" | "Bus", "fakeExcept", [except]) => {
-                let mut fake = laravel::queue::fake();
-                for class in classes(Some(except))? {
-                    fake = fake.except_named(job_name(&class));
-                }
-                FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
+            // laravel-rust 0.4 selects the jobs a fake records by their Rust type only: the fake
+            // records them all, and a case whose application dispatched another job needs PHP.
+            ("Queue" | "Bus", "fake" | "fakeExcept", rest) if rest.len() <= 1 => {
+                let selected = classes(rest.first())?;
+                let selection = (name == "fakeExcept" || !selected.is_empty()).then_some((name == "fake", selected));
+                let fake = laravel::queue::fake();
+                FAKES.with_borrow_mut(|fakes| {
+                    fakes.queue = Some(fake);
+                    fakes.selection = selection;
+                });
                 return Ok(Null);
             }
             _ => {}
@@ -3982,26 +4327,15 @@ pub mod rust_backend {
         match facade {
             "Queue" | "Bus" => {
                 // The job as the callback of an assertion reads it: its fields, as the queue keeps them.
-                let jobs = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| fake.jobs()));
-                let jobs = jobs.ok_or_else(|| format!("{facade}::{name}() without {facade}::fake()"))?;
-                let matching = |class: &Value, filter: Option<&Value>| -> Result<usize> {
+                let jobs = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| debug_strings(&format!("{fake:?}"), "recorded_jobs")));
+                let jobs = jobs.ok_or_else(|| format!("{facade}::{name}() without {facade}::fake()"))??;
+                // laravel-rust 0.4's fake names the jobs it recorded, without their fields.
+                if matches!(args.last(), Some(Callback(_))) {
+                    return Err(format!("needs PHP ({facade}::{name}() with a callback: laravel-rust 0.4 doesn't list a recorded job's fields)").into());
+                }
+                let matching = |class: &Value, _filter: Option<&Value>| -> Result<usize> {
                     let class = string(class)?;
-                    let mut count = 0;
-                    for job in jobs.iter().filter(|job| names_class(job.name(), &class)) {
-                        let accepted = match filter {
-                            Some(filter @ Callback(_)) => {
-                                let data = parse_json(job.data().to_string().as_bytes()).unwrap_or(Null);
-                                let properties = match data {
-                                    Array(fields) => fields.into_iter().map(|(key, value)| Ok((string(&key)?, value))).collect::<Result<Vec<_>>>()?,
-                                    _ => Vec::new(),
-                                };
-                                invoke(filter, vec![object(&class, properties)])? == Bool(true)
-                            }
-                            _ => true,
-                        };
-                        count += usize::from(accepted);
-                    }
-                    Ok(count)
+                    Ok(jobs.iter().filter(|job| names_class(job, &class)).count())
                 };
                 match (name, args) {
                     ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class]) | ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class, Callback(_)]) => {
@@ -4021,8 +4355,7 @@ pub mod rust_backend {
                     }
                     ("assertNothingPushed" | "assertNothingDispatched", []) => {
                         if !jobs.is_empty() {
-                            let names: Vec<&str> = jobs.iter().map(|job| job.name()).collect();
-                            return failed(format!("recorded {}", names.join(", ")));
+                            return failed(format!("recorded {}", jobs.join(", ")));
                         }
                     }
                     ("assertCount", [count]) => return count_of(jobs.len(), count),
@@ -4031,8 +4364,8 @@ pub mod rust_backend {
                 Ok(Null)
             }
             "Mail" => {
-                let emails = FAKES.with_borrow(|fakes| fakes.mail.as_ref().map(|fake| fake.emails()));
-                let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))?;
+                let emails = FAKES.with_borrow(|fakes| fakes.mail.as_ref().map(recorded_emails));
+                let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))??;
                 let of = |class: &Value, queued: Option<bool>| -> Result<usize> {
                     let class = string(class)?;
                     Ok(emails.iter().filter(|email| names_class(email.mailable_name(), &class) && queued.is_none_or(|queued| email.queued() == queued)).count())
@@ -4070,8 +4403,8 @@ pub mod rust_backend {
                 Ok(Null)
             }
             "Notification" => {
-                let recorded = FAKES.with_borrow(|fakes| fakes.notification.as_ref().map(|fake| fake.notifications()));
-                let recorded = recorded.ok_or_else(|| format!("Notification::{name}() without Notification::fake()"))?;
+                let recorded = FAKES.with_borrow(|fakes| fakes.notification.as_ref().map(recorded_notifications));
+                let recorded = recorded.ok_or_else(|| format!("Notification::{name}() without Notification::fake()"))??;
                 // A notifiable is a model the notification reached through its mail address; one
                 // the fake recorded without a mail address can't be told apart.
                 let notifiables = |value: &Value| -> Result<Vec<String>> {
@@ -4083,11 +4416,11 @@ pub mod rust_backend {
                 };
                 let to = |notifiable: &str, class: &str| -> Result<usize> {
                     let mut count = 0;
-                    for sent in recorded.iter().filter(|sent| names_class(sent.name(), class)) {
-                        let Some(address) = sent.mail_address() else {
+                    for sent in recorded.iter().filter(|sent| names_class(&sent.name, class)) {
+                        let Some(addresses) = &sent.mail else {
                             return Err(format!("needs PHP (Notification::{name}(): {} reached a notifiable without a mail address)", short(class)).into());
                         };
-                        count += usize::from(address.email().eq_ignore_ascii_case(notifiable));
+                        count += usize::from(addresses.iter().any(|address| address.eq_ignore_ascii_case(notifiable)));
                     }
                     Ok(count)
                 };
@@ -4121,8 +4454,8 @@ pub mod rust_backend {
                     ("assertNothingSentTo", [notifiable]) => {
                         for address in notifiables(notifiable)? {
                             for sent in &recorded {
-                                if sent.mail_address().is_none_or(|reached| reached.email().eq_ignore_ascii_case(&address)) {
-                                    return failed(format!("{} reached {address}", sent.name()));
+                                if sent.mail.as_ref().is_none_or(|reached| reached.iter().any(|reached| reached.eq_ignore_ascii_case(&address))) {
+                                    return failed(format!("{} reached {address}", sent.name));
                                 }
                             }
                         }
@@ -4131,11 +4464,11 @@ pub mod rust_backend {
                     ("assertNothingSent", []) => {}
                     ("assertSentTimes", [class, times]) => {
                         let class = string(class)?;
-                        return count_of(recorded.iter().filter(|sent| names_class(sent.name(), &class)).count(), times);
+                        return count_of(recorded.iter().filter(|sent| names_class(&sent.name, &class)).count(), times);
                     }
                     ("assertNotSent" | "assertNothingSentOf", [class]) => {
                         let class = string(class)?;
-                        if recorded.iter().any(|sent| names_class(sent.name(), &class)) {
+                        if recorded.iter().any(|sent| names_class(&sent.name, &class)) {
                             return failed(format!("{} was sent", short(&class)));
                         }
                     }

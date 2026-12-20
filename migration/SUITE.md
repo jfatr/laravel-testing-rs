@@ -279,19 +279,21 @@ test application (`laravel::Application::scope`): a request step goes through
   application sends from the case's thread, with what it returns or a failed connection when it
   throws `ConnectionException`; what it cannot answer fails the case.
 - **Mail, notifications and jobs.** `Mail::fake()`, `Notification::fake()`, `Queue::fake()` and
-  `Bus::fake()` (with a list of classes, or `fakeExcept`) use laravel-rust's fakes, which Bus and
-  Queue share, and `dispatch_sync` records too. A PHP class names the Rust mailable, notification
-  or job whose type or registered name ends with its short name (`App\Jobs\SyncTask` and
-  `app::jobs::SyncTask`). The assertions count what the fakes recorded: `assertSent`,
-  `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`,
-  `assertNothingOutgoing` and the counts of Mail; `assertSentTo`, `assertNotSentTo`,
-  `assertSentToTimes`, `assertNothingSentTo`, `assertSentTimes`, `assertNothingSent` and
-  `assertCount` of Notification, whose notifiable is a model matched by its `email` to the
-  notification's mail address; `assertPushed`, `assertDispatched`, `assertNotPushed`,
-  `assertNotDispatched`, their counts and `assertNothingPushed` of Queue and Bus, whose closure
-  reads the job's fields as the queue encodes them (`$job->ticket_id`). A closure for a mailable
-  or a notification needs PHP: it reads the PHP object. These need laravel-rust after 0.4.0, which
-  lists what its fakes recorded; with 0.4.0 they need PHP.
+  `Bus::fake()` use laravel-rust's fakes, which Bus and Queue share, and `dispatch_sync` records
+  too. laravel-rust 0.4 lists what they recorded only in their `Debug` output (each record's type,
+  whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
+  listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
+  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`). The
+  assertions count what the fakes recorded: `assertSent`, `assertQueued`, `assertNotSent`,
+  `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`, `assertNothingOutgoing` and the
+  counts of Mail; `assertSentTo`, `assertNotSentTo`, `assertSentToTimes`, `assertNothingSentTo`,
+  `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
+  model matched by its `email` to the notification's mail addresses; `assertPushed`,
+  `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
+  `assertNothingPushed` of Queue and Bus. `Queue::fake([...])` and `fakeExcept([...])` record every
+  job, since laravel-rust 0.4 selects jobs by their Rust type: a case whose application dispatched
+  a job that PHP would have let run needs PHP. A closure in an assertion needs PHP: it reads the
+  PHP mailable or notification, or a job's fields, which 0.4 doesn't list.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -343,6 +345,8 @@ of its own on the PHP suite's server, `<database>_rust`. Tests run with the crat
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
 unoptimized, and a case runs several times faster than in a debug build. The cases share one
-Tokio runtime: laravel-rust after 0.4.0 hands a finished case's database copy and connection to
-the next case on the same runtime, rolled back, so a case does not connect again. Only PostgreSQL
-is supported.
+Tokio runtime, and the application reaches PostgreSQL through a relay on `127.0.0.1` that the
+crate starts (`DATABASE_URL` points to it): when a case's application closes its connection, the
+relay rolls the session back, runs `DISCARD ALL` and keeps it for the next connection to the same
+database, so a case does not start a server process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
+Only PostgreSQL is supported.

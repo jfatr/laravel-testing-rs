@@ -39,28 +39,11 @@ pub(super) struct Backend {
     schema: Option<PathBuf>,
 }
 
-/// The generated crate's build script. `laravel_fake_views` when the laravel-rust that Cargo
-/// resolved lists what its fakes recorded (`MailFake::emails`, `QueueFake::jobs`...), for
-/// Mail::fake(), Notification::fake(), Queue::fake() and Bus::fake(): a release after 0.4.0, or a
-/// local checkout of it, which a `[patch]` points to.
+/// The generated crate's build script.
 const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_backend");
     println!("cargo::rustc-check-cfg=cfg(rust_backend)");
     println!("cargo::rustc-check-cfg=cfg(unit_runtime)");
-    println!("cargo::rustc-check-cfg=cfg(laravel_fake_views)");
-    println!("cargo::rerun-if-changed=Cargo.lock");
-    let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
-    let views = lock.split("[[package]]").any(|package| {
-        let field = |name: &str| package.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = ")).map(|value| value.trim_matches('"'));
-        if field("name") != Some("laravel-rust-queue") {
-            return false;
-        }
-        let version: Vec<u64> = field("version").unwrap_or("0").split(['.', '-']).map_while(|part| part.parse().ok()).collect();
-        field("source").is_none() || version > vec![0, 4, 0]
-    });
-    if views {
-        println!("cargo:rustc-cfg=laravel_fake_views");
-    }
 }
 "#;
 
@@ -112,7 +95,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
 
     let (package, laravel) = app_package(&krate)?;
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\"] }}\nregex = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\"] }}\nregex = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
         krate.display().to_string()
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
@@ -158,7 +141,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     }
     writeln!(
         rust,
-        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs([{envs}])\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
+        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
         backend.application
     )?;
     let mut cases = 0;
