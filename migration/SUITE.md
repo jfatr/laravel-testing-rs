@@ -228,6 +228,14 @@ test application (`laravel::Application::scope`): a request step goes through
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
   are known.
+- **Functions of the files.** The PHP functions a test file declares (and the shared ones of
+  `helpers.php`) run in the evaluator when it reads all they do, unless a helper of the same name
+  exists: `suite rust` lists their PHP in `PHP_FUNCTIONS`. The evaluator also reads `instanceof`,
+  `isset()`, `throw` as an expression, `parse_url()` with its `PHP_URL_*` components,
+  `parse_str()` and `preg_match()` into their variables, `preg_replace()`, `strtok()`, `strtr()`,
+  `array_unique()`, `base64_encode()`/`base64_decode()`, `str_replace()` with lists and the
+  public constants of the application's classes (`TaskEvent::NOTE`), which `factories.php` lists
+  with its enums.
 - **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
   (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
   are the helpers `Class->method`. `new` of another class needs PHP.
@@ -242,7 +250,9 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
-  `get`, `update`, `delete`, `create`; `toBase()` updates without `updated_at`.
+  `get`, `update`, `delete`, `create`, `insert` and `insertGetId`; `toBase()` updates without
+  `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a `QueryException`.
+  `$user->createToken($name, $abilities)` writes a Sanctum token: `->plainTextToken`.
 - **Time.** `freezeTime()`, `freezeSecond()`, `travelTo()`, `travel(5)->minutes()`, `travelBack()`
   and `Carbon::setTestNow()` move the application's clock (laravel-rust's `travel_to`,
   `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
@@ -257,12 +267,17 @@ test application (`laravel::Application::scope`): a request step goes through
   back in between. The values that count are the ones set before the case's first request; a
   value that changes after a request needs PHP. The helpers file maps each PHP key to the Rust
   configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
-  &Value) -> Result<()>`.
+  &Value) -> Result<()>`. `config('key')` and `config()->string('key')` read what the case set;
+  `app.timezone` is UTC, as the steps keep their dates; another key is read by the helper
+  `config`, or needs PHP. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
+  the requests after them, and `$this->json($method, $uri, $data)` sends any method.
 - **HTTP client.** `Http::fake()`, with patterns that answer `Http::response(...)`, a status, a
   body or an array, and `Http::preventStrayRequests()`, use laravel-rust's client fake; the
   assertions (`assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `recorded`)
   read the requests it recorded: `url()`, `method()`, `body()`, `data()`, `header()`,
-  `hasHeader()`. A closure as a fake response needs PHP.
+  `hasHeader()`. A closure (`Http::fake(fn (Request $request) => ...)`) answers each request the
+  application sends from the case's thread, with what it returns or a failed connection when it
+  throws `ConnectionException`; what it cannot answer fails the case.
 - **Mail, notifications and jobs.** `Mail::fake()`, `Notification::fake()`, `Queue::fake()` and
   `Bus::fake()` (with a list of classes, or `fakeExcept`) use laravel-rust's fakes, which Bus and
   Queue share, and `dispatch_sync` records too. A PHP class names the Rust mailable, notification

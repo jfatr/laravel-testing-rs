@@ -368,6 +368,15 @@ foreach ($classes as $class) {
             }
             continue;
         }
+        // The public constants a class declares (TaskEvent::NOTE), whose values JSON keeps.
+        if (class_exists($class) || interface_exists($class)) {
+            foreach ((new ReflectionClass($class))->getReflectionConstants(ReflectionClassConstant::IS_PUBLIC) as $constant) {
+                if ($constant->getDeclaringClass()->getName() !== $class) continue;
+                $value = $constant->getValue();
+                if (!is_scalar($value) && $value !== null && !(is_array($value) && array_filter($value, fn ($item) => !is_scalar($item) && $item !== null) === [])) continue;
+                $enums[] = [$class, $constant->getName(), json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION)];
+            }
+        }
         if (!class_exists($class) || !is_subclass_of($class, Illuminate\Database\Eloquent\Model::class) || (new ReflectionClass($class))->isAbstract()) continue;
         $model = new $class;
     } catch (Throwable) {
@@ -483,11 +492,11 @@ foreach ($models as $class => $info) {
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
-$rust .= "/// The application's backed enums: class, case and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
+$rust .= "/// The application's backed enums and public class constants: class, name and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
 foreach ($enums as [$class, $case, $value]) $rust .= '    ('.rustString($class).', '.rustString($case).', '.rustString($value)."),\n";
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
-fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
+fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
 
 /** @return list<array{string, string}> the model's events with a listener of the application: event, where. */
 function modelListeners(string $class, string $root): array

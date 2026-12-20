@@ -299,6 +299,29 @@ fn read_shared(dir: &Path) -> Result<Shared> {
     Ok(shared)
 }
 
+/// The PHP functions a translated file declares in its `php_items!`, and those of the shared
+/// helpers files: the application in Rust runs the ones its evaluator reads.
+pub fn php_functions(dir: &Path, code: &str) -> Result<Vec<String>> {
+    let mut functions = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("\nphp_items") {
+        rest = &rest[at + 1..];
+        let word = identifier(rest);
+        let Some(after) = rest[word.len()..].strip_prefix("!(") else { continue };
+        let (text, after) = literal(after)?;
+        let text = text.split_once("\n//functions\n").map_or(text, |(_, functions)| functions);
+        functions.extend(top_level(text, "function ").into_iter().filter(|item| item.starts_with("function ")));
+        rest = after;
+    }
+    for name in shared_files(dir).iter().filter(|path| path.is_file()) {
+        let text = fs::read_to_string(name)?;
+        if let Some((_, items)) = text.split_once("\nnamespace PestRustUnit;\n") {
+            functions.extend(top_level(items, "function ").into_iter().filter(|item| item.starts_with("function ")));
+        }
+    }
+    Ok(functions)
+}
+
 // The shared functions that this code names, and those that they name in turn.
 fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]) {
     let mut pending = vec![code];

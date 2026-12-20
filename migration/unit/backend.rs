@@ -107,6 +107,18 @@ pub mod rust_backend {
                     };
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
                     let outcome = std::panic::catch_unwind(set_up).or_else(|payload| raised(payload).map(Err));
+                    // A closure of Http::fake() that could not answer: the case's failure.
+                    let case = std::thread::current().id();
+                    let handler_error = {
+                        let mut errors = HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mine = errors.iter().position(|(thread, _)| *thread == case).map(|index| errors[index].1.clone());
+                        errors.retain(|(thread, _)| *thread != case);
+                        mine
+                    };
+                    let outcome = match handler_error {
+                        Some(error) => Ok(Err(error.into())),
+                        None => outcome,
+                    };
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
                     #[cfg(laravel_fake_views)]
@@ -132,25 +144,34 @@ pub mod rust_backend {
     fn http_sent() -> Result<Vec<Value>> {
         HTTP.with_borrow(|current| {
             let fake = current.as_ref().ok_or("Http::assert…() without Http::fake()")?;
-            fake.sent()
-                .iter()
-                .map(|request| {
-                    let mut headers = Vec::new();
-                    for (name, value) in request.headers() {
-                        headers.push((text(name.as_str()), text(value.to_str().unwrap_or_default())));
-                    }
-                    Ok(array![
-                        "__http_request" => list![
-                            request.method().as_str(),
-                            request.url(),
-                            Text(request.body().to_vec()),
-                            Array(headers)
-                        ]
-                    ])
-                })
-                .collect()
+            Ok(fake.sent().iter().map(http_request_value).collect())
         })
     }
+
+    /// A request of the application's HTTP client, as the steps read it: `$request->url()`...
+    fn http_request_value(request: &laravel::http::client::Request) -> Value {
+        let mut headers = Vec::new();
+        for (name, value) in request.headers() {
+            headers.push((text(name.as_str()), text(value.to_str().unwrap_or_default())));
+        }
+        array![
+            "__http_request" => list![
+                request.method().as_str(),
+                request.url(),
+                Text(request.body().to_vec()),
+                Array(headers)
+            ]
+        ]
+    }
+
+    /// The first class of a thrown exception: the one the test named.
+    fn thrown_class(thrown: &ServiceException) -> Option<String> {
+        array_items(thrown.classes.clone()).first().and_then(|(_, class)| string(class).ok())
+    }
+
+    /// What the closures of Http::fake() could not answer, by the thread of their case: the
+    /// application's client got a 500, and the case fails with this.
+    static HANDLER_ERRORS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> = std::sync::Mutex::new(Vec::new());
 
     /// A value of Http::fake([...]) as laravel-rust's fake handler: Http::response(), a status, a
     /// body or an array that answers as JSON.
@@ -177,6 +198,27 @@ pub mod rust_backend {
                 fake.into()
             }
             Int(status) => (*status as u16).into(),
+            // A closure answers each request; it runs on the case's thread, where its PHP is.
+            Callback(id) => {
+                let id = *id;
+                let case = std::thread::current().id();
+                laravel::http::client::FakeHandler::from(move |request: &laravel::http::client::Request| -> laravel::http::client::FakeHandler {
+                    let fail = |why: String| {
+                        HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why));
+                        laravel::http::client::FakeHandler::from(500)
+                    };
+                    if std::thread::current().id() != case {
+                        return fail("needs PHP (Http::fake() with a closure: the application sent the request off the case's thread)".into());
+                    }
+                    match invoke(&Callback(id), vec![http_request_value(request)]).and_then(|answer| http_handler(&answer)) {
+                        Ok(handler) => handler,
+                        Err(error) => match error.downcast_ref::<ServiceException>() {
+                            Some(thrown) if thrown_class(thrown).is_some_and(|class| short(&class) == "ConnectionException") => laravel::http::client::failed_connection(),
+                            _ => fail(error.to_string()),
+                        },
+                    }
+                })
+            }
             Text(bytes) => response().body(bytes.clone()).into(),
             Array(_) => response().header("content-type", "application/json").body(json(handler)?).into(),
             other => return Err(format!("needs PHP (Http::fake() with {})", shown(other)).into()),
@@ -297,6 +339,8 @@ pub mod rust_backend {
         pub skipped: Vec<String>,
         /// The resource type each JSON:API request expected (`jsonApi('posts')`), by response id.
         pub json_api_types: Vec<(u64, String)>,
+        /// The headers of $this->withHeaders([...]), sent with each request after.
+        pub headers: Vec<(Value, Value)>,
     }
 
     /// A row that a factory, a helper or `Model::create` made, as PHP's model holds it.
@@ -488,6 +532,22 @@ pub mod rust_backend {
             } else {
                 request = request.form(serde_form(&body)?);
             }
+        }
+        // $this->withHeaders([...]) before: its headers, under those of the request.
+        let mut headers = headers;
+        let defaults = STATE.with_borrow(|state| state.headers.clone());
+        if !defaults.is_empty() {
+            let mut items = match headers {
+                Array(items) => items,
+                _ => Vec::new(),
+            };
+            for (name, value) in defaults {
+                let lower = string(&name)?.to_ascii_lowercase();
+                if !items.iter().any(|(given, _)| string(given).is_ok_and(|given| given.to_ascii_lowercase() == lower)) {
+                    items.push((name, value));
+                }
+            }
+            headers = Array(items);
         }
         if let Array(headers) = &headers {
             for (name, value) in headers {
@@ -951,10 +1011,20 @@ pub mod rust_backend {
             let message = error.to_string();
             // A constraint the row breaks is Laravel's QueryException, which a test may expect.
             if message.contains("violates") {
+                let mut classes = list!["Illuminate\\Database\\QueryException", "PDOException", "RuntimeException", "Exception", "Throwable"];
+                // A duplicate key: Laravel's UniqueConstraintViolationException, a QueryException.
+                if message.contains("unique constraint") {
+                    if let Array(items) = &mut classes {
+                        items.insert(0, (Int(0), text("Illuminate\\Database\\UniqueConstraintViolationException")));
+                        for (index, (key, _)) in items.iter_mut().enumerate() {
+                            *key = Int(index as i64);
+                        }
+                    }
+                }
                 Box::new(ServiceException {
                     binding: None,
                     code: None,
-                    classes: list!["Illuminate\\Database\\QueryException", "PDOException", "RuntimeException", "Exception", "Throwable"],
+                    classes,
                     message: text(&message),
                     exception: Null,
                 })
@@ -1094,6 +1164,27 @@ pub mod rust_backend {
                 let sql = format!("{head}{}", renumber(&sql[head.len()..], 1));
                 binds.insert(0, json);
                 return Ok(query_json(&format!("{sql}) RETURNING 1) SELECT to_json(count(*))::text FROM changed"), binds)?.into_iter().next().unwrap_or(Int(0)));
+            }
+            // DB::table($t)->insert($row or $rows), ->insertGetId($row): the columns given, the
+            // table's defaults for the rest.
+            ("insert" | "insertGetId", [Array(given)]) if conditions.is_empty() && !given.is_empty() => {
+                let rows: Vec<Vec<(Value, Value)>> = if given.iter().all(|(_, row)| matches!(row, Array(_))) {
+                    given.iter().map(|(_, row)| array_items(row.clone())).collect()
+                } else {
+                    vec![given.clone()]
+                };
+                let quoted = quote(&table)?;
+                let mut last = Null;
+                for row in rows {
+                    let columns: Vec<String> = row.iter().map(|(column, _)| quote(&string(column)?)).collect::<Result<_>>()?;
+                    let list = columns.join(", ");
+                    let mut json = String::new();
+                    encode_json(&Array(row.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()), &mut json)?;
+                    let returning = if name == "insertGetId" { format!("to_json({})", quote(&key_column)?) } else { "to_json(1)".to_owned() };
+                    let sql = format!("INSERT INTO {quoted} ({list}) SELECT {list} FROM json_populate_record(NULL::{quoted}, $1::json) RETURNING {returning}::text");
+                    last = query_json(&sql, vec![json])?.into_iter().next().unwrap_or(Null);
+                }
+                return Ok(if name == "insertGetId" { last } else { Bool(true) });
             }
             ("delete", []) => {
                 let quoted = quote(&table)?;
@@ -1941,6 +2032,39 @@ pub mod rust_backend {
         variadic: bool,
     }
 
+    thread_local! {
+        /// The PHP functions of the test files by name, parsed when a step first calls them; None
+        /// when the evaluator cannot read one.
+        static PHP_FUNCTION_CACHE: RefCell<Option<std::collections::HashMap<String, Option<Closure>>>> = const { RefCell::new(None) };
+    }
+
+    /// A PHP function of the test files (`issue_caa90609`), as a closure the evaluator runs.
+    fn php_function(name: &str) -> Result<Option<Closure>> {
+        let name = name.trim_start_matches('\\');
+        let name = name.strip_prefix("PestRustUnit\\").unwrap_or(name);
+        PHP_FUNCTION_CACHE.with_borrow_mut(|cache| {
+            let cache = cache.get_or_insert_with(|| {
+                crate::PHP_FUNCTIONS
+                    .iter()
+                    .filter_map(|source| {
+                        let rest = source.strip_prefix("function ")?;
+                        let end = rest.find('(')?;
+                        Some((rest[..end].trim().to_owned(), None::<Closure>))
+                    })
+                    .collect()
+            });
+            let Some(entry) = cache.get_mut(name) else { return Ok(None) };
+            if entry.is_none() {
+                let source = crate::PHP_FUNCTIONS.iter().find(|source| source.strip_prefix("function ").is_some_and(|rest| rest.starts_with(name) && rest[name.len()..].trim_start().starts_with('('))).ok_or("a PHP function")?;
+                let after_name = &source["function ".len() + name.len()..];
+                let mut parser = Parser { tokens: tokens(after_name).map_err(|error| format!("needs PHP ({name}(): {error})"))?, at: 0 };
+                let Expr::Lambda(params, body) = parser.function().map_err(|error| format!("needs PHP ({name}(): {error})"))? else { return Err("a PHP function".into()) };
+                *entry = Some(Closure { params, body: *body, captured: Vec::new() });
+            }
+            Ok(entry.clone())
+        })
+    }
+
     /// An arrow function made a value: its code and the variables it closed over.
     #[derive(Clone)]
     pub struct Closure {
@@ -2202,6 +2326,13 @@ pub mod rust_backend {
                     expression = Expr::Invoke(Box::new(expression), self.arguments()?);
                     continue;
                 }
+                // `$value instanceof Class`, which binds tighter than `!`.
+                if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("instanceof")) {
+                    let Some(Token::Name(class)) = self.tokens.get(self.at + 1).cloned() else { return Err("instanceof of a dynamic class".into()) };
+                    self.at += 2;
+                    expression = Expr::Call("__instanceof".into(), vec![expression, Expr::Literal(text(class.trim_start_matches('\\')))]);
+                    continue;
+                }
                 return Ok(expression);
             }
         }
@@ -2356,6 +2487,8 @@ pub mod rust_backend {
                         }
                         Expr::Match(Box::new(subject), arms)
                     }
+                    // `fn () => throw new X(...)`: the exception, as the call `__throw`.
+                    "throw" => Expr::Call("__throw".into(), vec![self.assignment()?]),
                     "function" | "static" | "match" | "clone" => return Err(format!("{name}")),
                     _ if self.eat("::") => {
                         let member = match self.peek().cloned() {
@@ -2374,6 +2507,15 @@ pub mod rust_backend {
                         "JSON_UNESCAPED_UNICODE" => Expr::Literal(Int(256)),
                         "JSON_PRESERVE_ZERO_FRACTION" => Expr::Literal(Int(1024)),
                         "PHP_EOL" => Expr::Literal(text("\n")),
+                        // parse_url()'s components.
+                        "PHP_URL_SCHEME" => Expr::Literal(Int(0)),
+                        "PHP_URL_HOST" => Expr::Literal(Int(1)),
+                        "PHP_URL_PORT" => Expr::Literal(Int(2)),
+                        "PHP_URL_USER" => Expr::Literal(Int(3)),
+                        "PHP_URL_PASS" => Expr::Literal(Int(4)),
+                        "PHP_URL_PATH" => Expr::Literal(Int(5)),
+                        "PHP_URL_QUERY" => Expr::Literal(Int(6)),
+                        "PHP_URL_FRAGMENT" => Expr::Literal(Int(7)),
                         "PHP_INT_MAX" => Expr::Literal(Int(i64::MAX)),
                         _ => return Err(format!("the constant {name}")),
                     },
@@ -2773,6 +2915,10 @@ pub mod rust_backend {
                         }
                         return Err(format!("->{name} of a response").into());
                     }
+                    // A backed enum's case is its value: `$case->value`.
+                    if name == "value" && matches!(object, Text(_) | Int(_)) {
+                        return Ok(object);
+                    }
                     if let Text(time) = &object {
                         return time_property(&String::from_utf8_lossy(time), name);
                     }
@@ -2876,9 +3022,73 @@ pub mod rust_backend {
                     let args: Vec<Value> = self.eval_named(args, &format!("{}::{name}", short(class)))?;
                     static_call(class, name, args)?
                 }
+                // isset(...): each value set and not null; reading what is missing is not set.
+                Expr::Call(name, args) if name == "isset" => {
+                    for arg in args {
+                        if !matches!(self.eval(arg), Ok(value) if value != Null) {
+                            return Ok(Bool(false));
+                        }
+                    }
+                    Bool(true)
+                }
+                Expr::Call(name, args) if name == "__instanceof" => {
+                    let value = self.eval(&args[0])?;
+                    let class = string(&self.eval(&args[1])?)?;
+                    let named = |actual: &str| actual.trim_start_matches('\\') == class || short(actual) == short(&class);
+                    Bool(match &value {
+                        Callback(_) => short(&class) == "Closure",
+                        _ => match model(&value) {
+                            Some(found) => named(&found.class),
+                            None => plain_object(&value).is_some_and(|(actual, _)| named(&actual)),
+                        },
+                    })
+                }
+                // parse_str($query, $result) and preg_match($pattern, $subject, $matches): the
+                // variable they write.
+                Expr::Call(name, args) if (name == "parse_str" && args.len() == 2) || (name == "preg_match" && args.len() == 3) => {
+                    let values: Vec<Value> = args[..args.len() - 1].iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
+                    let (result, written) = match name.as_str() {
+                        "parse_str" => (Null, parse_query(&string(&values[0])?)),
+                        _ => {
+                            let groups = preg_match(&string(&values[0])?, &string(&values[1])?)?;
+                            (Int(groups.is_some() as i64), Array(groups.unwrap_or_default().into_iter().enumerate().map(|(index, group)| (Int(index as i64), group)).collect()))
+                        }
+                    };
+                    self.assign(&args[args.len() - 1], written)?;
+                    result
+                }
+                Expr::Call(name, args) if name == "__throw" => {
+                    // An exception of the test's, which a test may expect (toThrow) and a fake
+                    // may answer with (Http::fake(fn () => throw new ConnectionException(...))).
+                    let [Expr::New(class, args)] = args.as_slice() else { return Err("throw of a dynamic exception".into()) };
+                    let args: Vec<Value> = self.eval_named(args, &format!("{}::__construct", short(class)))?;
+                    let class = class.trim_start_matches('\\');
+                    return Err(Box::new(ServiceException {
+                        binding: None,
+                        code: None,
+                        classes: list![class, "Exception", "Throwable"],
+                        message: args.first().cloned().unwrap_or_else(|| text("")),
+                        exception: Null,
+                    }));
+                }
                 Expr::Call(name, args) => {
                     let args: Vec<Value> = self.eval_named(args, helper_name(name))?;
-                    function(name, args)?
+                    match php_function(name)? {
+                        Some(closure) if helper(name).is_none() => {
+                            let id = STATE.with_borrow_mut(|state| {
+                                state.closures.push(closure);
+                                CLOSURES + state.closures.len() - 1
+                            });
+                            invoke(&Callback(id), args).map_err(|error| -> Box<dyn std::error::Error> {
+                                if error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") {
+                                    error
+                                } else {
+                                    format!("needs PHP ({}(): {error})", short(name)).into()
+                                }
+                            })?
+                        }
+                        _ => function(name, args)?,
+                    }
                 }
                 Expr::Named(name, _) => return Err(format!("the named argument {name}: outside a call").into()),
                 Expr::New(class, args) => {
@@ -3165,9 +3375,10 @@ pub mod rust_backend {
         if name == "class" {
             return Ok(text(class));
         }
-        crate::factories::ENUMS
-            .iter()
-            .find(|(enum_class, case, _)| (*enum_class == class || short(enum_class) == short(class)) && *case == name)
+        let class = class.trim_start_matches('\\');
+        let named = |exact: bool| crate::factories::ENUMS.iter().find(move |(owner, case, _)| *case == name && if exact { *owner == class } else { short(owner) == short(class) });
+        named(true)
+            .or_else(|| named(false))
             .map(|(_, _, value)| parse_json(value.as_bytes()).unwrap_or(Null))
             .ok_or_else(|| format!("{class}::{name}").into())
     }
@@ -3235,13 +3446,60 @@ pub mod rust_backend {
                 invoke(function, vec![value.clone()])?;
                 value.clone()
             }
+            // config('key', $default): a value the case set; the evaluator's own timezone, UTC.
+            ("config", [key, rest @ ..]) if matches!(key, Text(_)) && rest.len() <= 1 => read_config(&string(key)?, rest.first())?,
+            // config(): the repository, whose reads are ->get('key'), ->string('key')...
+            ("config", []) => array!["__config" => Null],
             ("config", [Array(values)]) => {
                 let mut values: Vec<(String, Value)> = values.iter().map(|(key, value)| Ok((string(key)?, value.clone()))).collect::<Result<_>>()?;
                 config(&mut values)?;
                 Null
             }
             ("(string)", [value]) => text(&string(value)?),
+            // str_replace with lists: each search by the replacement at its place, or "".
+            ("str_replace", [Array(searches), replace, subject]) => {
+                let mut subject = string(subject)?;
+                for (index, (_, search)) in searches.iter().enumerate() {
+                    let replacement = match replace {
+                        Array(replacements) => replacements.get(index).map(|(_, value)| string(value)).transpose()?.unwrap_or_default(),
+                        other => string(other)?,
+                    };
+                    subject = subject.replace(&string(search)?, &replacement);
+                }
+                text(&subject)
+            }
             ("str_replace", [search, replace, subject]) => text(&string(subject)?.replace(&string(search)?, &string(replace)?)),
+            ("base64_encode", [value]) => text(&base64_encode(&value.clone().concat_bytes()?)),
+            ("base64_decode", [value, ..]) => match base64_decode(&string(value)?) {
+                Some(bytes) => Text(bytes),
+                None => Bool(false),
+            },
+            ("strtr", [subject, from, to]) => {
+                let (from, to): (Vec<char>, Vec<char>) = (string(from)?.chars().collect(), string(to)?.chars().collect());
+                text(&string(subject)?.chars().map(|c| from.iter().position(|f| *f == c).and_then(|at| to.get(at)).copied().unwrap_or(c)).collect::<String>())
+            }
+            ("strtr", [subject, Array(pairs)]) => {
+                // The longest key first, as PHP replaces.
+                let mut pairs: Vec<(String, String)> = pairs.iter().map(|(key, value)| Ok((string(key)?, string(value)?))).collect::<Result<_>>()?;
+                pairs.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+                let subject = string(subject)?;
+                let mut out = String::new();
+                let mut at = 0;
+                while at < subject.len() {
+                    match pairs.iter().find(|(key, _)| !key.is_empty() && subject[at..].starts_with(key.as_str())) {
+                        Some((key, value)) => {
+                            out.push_str(value);
+                            at += key.len();
+                        }
+                        None => {
+                            let c = subject[at..].chars().next().unwrap_or_default();
+                            out.push(c);
+                            at += c.len_utf8();
+                        }
+                    }
+                }
+                text(&out)
+            }
             ("(int)" | "(integer)", [value]) => match value {
                 Float(number) => Int(*number as i64),
                 Bool(flag) => Int(*flag as i64),
@@ -3352,6 +3610,62 @@ pub mod rust_backend {
                 text(&out)
             }
             ("str_contains", [haystack, needle]) => Bool(string(haystack)?.contains(&string(needle)?)),
+            ("strtok", [subject, delimiters]) => {
+                let (subject, delimiters) = (string(subject)?, string(delimiters)?);
+                match subject.split(|c: char| delimiters.contains(c)).find(|token| !token.is_empty()) {
+                    Some(token) => text(token),
+                    None => Bool(false),
+                }
+            }
+            ("array_unique", [Array(items)]) => {
+                let mut kept: Vec<(Value, Value)> = Vec::new();
+                for (key, item) in items {
+                    // PHP compares them as strings.
+                    let seen = kept.iter().any(|(_, other)| match (string(other), string(item)) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => other == item,
+                    });
+                    if !seen {
+                        kept.push((key.clone(), item.clone()));
+                    }
+                }
+                Array(kept)
+            }
+            ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &string(subject)?)?.is_some() as i64),
+            ("preg_replace", [pattern, replacement, subject]) => {
+                // PHP's $1 and \1 are the regex crate's ${1}.
+                let replacement = string(replacement)?;
+                let mut out = String::new();
+                let mut chars = replacement.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if (c == '$' || c == '\\') && chars.peek().is_some_and(char::is_ascii_digit) {
+                        out.push_str("${");
+                        while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                            out.push(digit);
+                        }
+                        out.push('}');
+                    } else if c == '$' {
+                        out.push_str("$$");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                text(&pcre(&string(pattern)?)?.replace_all(&string(subject)?, out.as_str()))
+            }
+            ("parse_url", [url]) => {
+                let parts = parse_url(&string(url)?);
+                let mut out = Vec::new();
+                for (index, name) in ["scheme", "host", "port", "user", "pass", "path", "query", "fragment"].into_iter().enumerate() {
+                    if let Some(part) = parts[index].clone() {
+                        out.push((text(name), part));
+                    }
+                }
+                Array(out)
+            }
+            ("parse_url", [url, Int(component)]) => {
+                let parts = parse_url(&string(url)?);
+                parts.get(*component as usize).cloned().flatten().unwrap_or(Null)
+            }
             ("str_starts_with", [haystack, needle]) => Bool(string(haystack)?.starts_with(&string(needle)?)),
             ("str_ends_with", [haystack, needle]) => Bool(string(haystack)?.ends_with(&string(needle)?)),
             ("strlen", [value]) => Int(string(value)?.len() as i64),
@@ -3421,6 +3735,23 @@ pub mod rust_backend {
         })
     }
 
+    /// config('key'): the value the case set, or what the evaluator knows of the application.
+    fn read_config(key: &str, default: Option<&Value>) -> Result<Value> {
+        let set = STATE.with_borrow(|state| state.config_set.iter().rev().chain(&state.config).find(|(other, _)| other == key).map(|(_, value)| value.clone()));
+        if let Some(value) = set {
+            return Ok(value);
+        }
+        Ok(match key {
+            // The steps keep their dates in UTC.
+            "app.timezone" => text("UTC"),
+            _ => match helper("config") {
+                // The [rust] helpers may read the application's configuration: config(key).
+                Some(read) => read(vec![text(key), default.cloned().unwrap_or(Null)])?,
+                None => return Err(format!("needs PHP (config('{key}') reads the application's configuration)").into()),
+            },
+        })
+    }
+
     /// Before the case's first request: run the case again when config([...]) set values the
     /// application was not created with.
     fn configured() -> Result<()> {
@@ -3478,6 +3809,11 @@ pub mod rust_backend {
                 http_fake(|fake| fake)?;
                 Null
             }
+            ("Http", "fake", [handler @ Callback(_)]) => {
+                let handler = http_handler(handler)?;
+                http_fake(|fake| fake.with("*", handler))?;
+                Null
+            }
             ("Http", "fake", [Array(handlers)]) => {
                 for (pattern, handler) in handlers {
                     let pattern = string(pattern)?;
@@ -3499,7 +3835,8 @@ pub mod rust_backend {
                 ]
             ],
             // Http::recorded(): the requests, as the translated assertions count them.
-            ("Http", "recorded", []) => Array(http_sent()?.into_iter().enumerate().map(|(index, request)| (Int(index as i64), request)).collect()),
+            // Http::recorded(): [request, response] pairs; the response is not kept.
+            ("Http", "recorded", []) => Array(http_sent()?.into_iter().enumerate().map(|(index, request)| (Int(index as i64), list![request, Null])).collect()),
             ("Http", "assertNothingSent", []) => {
                 let sent = http_sent()?.len();
                 if sent > 0 {
@@ -3544,6 +3881,11 @@ pub mod rust_backend {
             }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => text(&format_time(parse_time(&string(value)?)?)),
             ("Date" | "Carbon" | "CarbonImmutable", "now", []) => text(&now()),
+            ("Date" | "Carbon" | "CarbonImmutable", "createFromTimestamp", [seconds, rest @ ..])
+                if rest.first().is_none_or(|zone| string(zone).is_ok_and(|zone| zone == "UTC")) =>
+            {
+                text(&format_time(laravel::time::Timestamp::from_second(int_of(seconds)?)?))
+            }
             ("Date" | "Carbon" | "CarbonImmutable", "setTestNow", [] | [Null]) => {
                 app()?.travel_back();
                 Null
@@ -3806,6 +4148,167 @@ pub mod rust_backend {
         }
     }
 
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+            for index in 0..4 {
+                if index <= chunk.len() {
+                    out.push(BASE64[((n >> (18 - 6 * index)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    fn base64_decode(text: &str) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let (mut buffer, mut bits) = (0u32, 0);
+        for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=') {
+            let value = match byte {
+                b'-' => 62,
+                b'_' => 63,
+                _ => BASE64.iter().position(|c| *c == byte)? as u32,
+            };
+            buffer = (buffer << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+            }
+        }
+        Some(out)
+    }
+
+    /// A query string as PHP's parse_str() reads it; `a[]=1` and `a[b]=1` make arrays.
+    fn parse_query(query: &str) -> Value {
+        let mut out: Vec<(Value, Value)> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let (key, value) = (url_decode(key), text(&url_decode(value)));
+            match key.split_once('[') {
+                Some((name, rest)) => {
+                    let inner = rest.trim_end_matches(']');
+                    let slot = match out.iter().position(|(existing, _)| *existing == text(name)) {
+                        Some(index) => index,
+                        None => {
+                            out.push((text(name), list![]));
+                            out.len() - 1
+                        }
+                    };
+                    if let Array(items) = &mut out[slot].1 {
+                        let key = if inner.is_empty() { Int(items.len() as i64) } else { text(inner) };
+                        items.push((key, value));
+                    }
+                }
+                None => match out.iter_mut().find(|(existing, _)| *existing == text(&key)) {
+                    Some(entry) => entry.1 = value,
+                    None => out.push((text(&key), value)),
+                },
+            }
+        }
+        Array(out)
+    }
+
+    fn url_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'+' => out.push(b' '),
+                b'%' if at + 2 < bytes.len() && u8::from_str_radix(std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap_or(""), 16).is_ok() => {
+                    out.push(u8::from_str_radix(std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap_or("0"), 16).unwrap_or(b'%'));
+                    at += 2;
+                }
+                byte => out.push(byte),
+            }
+            at += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// A PCRE pattern of preg_match(), `~...~flags`, as the regex crate reads it.
+    fn pcre(pattern: &str) -> Result<regex::Regex> {
+        let delimiter = pattern.chars().next().ok_or("an empty pattern")?;
+        let closing = match delimiter {
+            '(' => ')',
+            '{' => '}',
+            '[' => ']',
+            '<' => '>',
+            other => other,
+        };
+        let end = pattern.rfind(closing).filter(|end| *end > 0).ok_or("a pattern without its closing delimiter")?;
+        let (body, flags) = (&pattern[delimiter.len_utf8()..end], &pattern[end + closing.len_utf8()..]);
+        let mut inline = String::new();
+        for flag in flags.chars() {
+            match flag {
+                'i' | 'm' | 's' | 'x' => inline.push(flag),
+                'u' | 'D' => {}
+                other => return Err(format!("the pattern flag {other}").into()),
+            }
+        }
+        let body = if inline.is_empty() { body.to_owned() } else { format!("(?{inline}){body}") };
+        Ok(regex::Regex::new(&body)?)
+    }
+
+    /// preg_match()'s groups, the whole match first; an unmatched group is "".
+    fn preg_match(pattern: &str, subject: &str) -> Result<Option<Vec<Value>>> {
+        Ok(pcre(pattern)?.captures(subject).map(|captures| captures.iter().map(|group| text(group.map_or("", |group| group.as_str()))).collect()))
+    }
+
+    /// The parts of a URL as PHP's parse_url() splits it: scheme, host, port, user, pass, path,
+    /// query and fragment, each absent when the URL has none.
+    fn parse_url(url: &str) -> [Option<Value>; 8] {
+        let mut parts: [Option<Value>; 8] = Default::default();
+        let (rest, fragment) = match url.split_once('#') {
+            Some((rest, fragment)) => (rest, Some(fragment)),
+            None => (url, None),
+        };
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
+            None => (rest, None),
+        };
+        let mut path = rest;
+        if let Some((scheme, after)) = rest.split_once("://") {
+            parts[0] = Some(text(scheme));
+            let (authority, tail) = match after.find('/') {
+                Some(at) => (&after[..at], &after[at..]),
+                None => (after, ""),
+            };
+            path = tail;
+            let host = match authority.rsplit_once('@') {
+                Some((login, host)) => {
+                    let (user, pass) = match login.split_once(':') {
+                        Some((user, pass)) => (user, Some(pass)),
+                        None => (login, None),
+                    };
+                    parts[3] = Some(text(user));
+                    parts[4] = pass.map(text);
+                    host
+                }
+                None => authority,
+            };
+            match host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()) {
+                Some((host, port)) => {
+                    parts[1] = Some(text(host));
+                    parts[2] = Some(Int(port.parse::<i64>().unwrap_or_default()));
+                }
+                None => parts[1] = Some(text(host)),
+            }
+        }
+        if !path.is_empty() {
+            parts[5] = Some(text(path));
+        }
+        parts[6] = query.map(text);
+        parts[7] = fragment.map(text);
+        parts
+    }
+
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".
     fn time_method(time: &str, name: &str, args: &[Value]) -> Result<Value> {
         let parsed = parse_time(time)?;
@@ -3816,6 +4319,10 @@ pub mod rust_backend {
             ("toDateString", []) => return Ok(text(&format_time(parsed)[..10])),
             ("copy" | "clone" | "toImmutable" | "toMutable", []) => return Ok(text(&format_time(parsed))),
             ("startOfDay", []) => return Ok(text(&format!("{} 00:00:00", &format_time(parsed)[..10]))),
+            // The steps keep seconds: a second starts where it is.
+            ("startOfSecond", []) => return Ok(text(&format_time(parsed))),
+            ("startOfMinute", []) => return Ok(text(&format!("{}:00", &format_time(parsed)[..16]))),
+            ("startOfHour", []) => return Ok(text(&format!("{}:00:00", &format_time(parsed)[..13]))),
             ("endOfDay", []) => return Ok(text(&format!("{} 23:59:59", &format_time(parsed)[..10]))),
             _ => {}
         }
@@ -3870,6 +4377,26 @@ pub mod rust_backend {
                 ("travelTo", [time]) => {
                     app()?.travel_to(parse_time(&string(time)?)?);
                     Null
+                }
+                ("withHeaders", [Array(values)]) => {
+                    STATE.with_borrow_mut(|state| state.headers.extend(values.iter().cloned()));
+                    Object(u64::MAX)
+                }
+                ("withHeader", [header, value]) => {
+                    STATE.with_borrow_mut(|state| state.headers.push((header.clone(), value.clone())));
+                    Object(u64::MAX)
+                }
+                ("withToken", [token, rest @ ..]) if rest.len() <= 1 => {
+                    let kind = rest.first().map(string).transpose()?.unwrap_or_else(|| "Bearer".into());
+                    STATE.with_borrow_mut(|state| state.headers.push((text("Authorization"), text(&format!("{kind} {}", string(token).unwrap_or_default())))));
+                    Object(u64::MAX)
+                }
+                // $this->json($method, $uri, $data, $headers): a JSON request of any method.
+                ("json", [method, uri, rest @ ..]) if rest.len() <= 2 => {
+                    let method = string(method)?.to_ascii_uppercase();
+                    let body = rest.first().cloned().unwrap_or(list![]);
+                    let headers = rest.get(1).cloned().unwrap_or(list![]);
+                    request(vec![text(&method), uri.clone(), text("json"), body, headers, Null, Null])?
                 }
                 ("travelBack", []) => {
                     app()?.travel_back();
@@ -3934,6 +4461,15 @@ pub mod rust_backend {
                     return Err(format!("$this->{name}()").into());
                 }
             });
+        }
+        // config()->string('key'), ->get('key', $default)...: the reads of config('key').
+        if let Array(items) = target {
+            if items.len() == 1 && items[0].0 == text("__config") {
+                return match (name, args.as_slice()) {
+                    ("get" | "string" | "integer" | "boolean" | "float" | "array", [key, rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first()),
+                    _ => Err(format!("config()->{name}()").into()),
+                };
+            }
         }
         if let Some(response) = response_of(target) {
             let is_headers = matches!(source, Expr::Property(_, property, _) if property == "headers");
@@ -4114,6 +4650,23 @@ pub mod rust_backend {
         }
         if model(target).is_some() {
             return Ok(match (name, args.as_slice()) {
+                // Sanctum's $user->createToken($name, $abilities): ->plainTextToken and ->accessToken.
+                ("createToken", [token_name, rest @ ..]) if rest.len() <= 1 && rest.first().is_none_or(|abilities| matches!(abilities, Array(_))) => {
+                    let found = model(target).ok_or("expected a model")?;
+                    let plain = random_text(40);
+                    let mut abilities = String::new();
+                    encode_json(&rest.first().cloned().unwrap_or(list!["*"]), &mut abilities)?;
+                    let row = array![
+                        "tokenable_type" => found.class.as_str(),
+                        "tokenable_id" => key(target)?,
+                        "name" => token_name.clone(),
+                        "token" => Text(sha256_hex(plain.as_bytes()).into_bytes()),
+                        "abilities" => abilities.as_str()
+                    ];
+                    let token = create(crate::factories::TOKEN_MODEL, &[], array_items(row))?;
+                    let plain = format!("{}|{plain}", string(&key(&token)?)?);
+                    object("Laravel\\Sanctum\\NewAccessToken", vec![("plainTextToken".into(), text(&plain)), ("accessToken".into(), token)])
+                }
                 ("update", [Array(changes)]) => {
                     update(target, changes)?;
                     Bool(true)

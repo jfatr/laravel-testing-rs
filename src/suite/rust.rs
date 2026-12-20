@@ -112,7 +112,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
 
     let (package, laravel) = app_package(&krate)?;
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\"] }}\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\"] }}\nregex = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
         krate.display().to_string()
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
@@ -162,9 +162,11 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         backend.application
     )?;
     let mut cases = 0;
+    let mut functions = std::collections::BTreeSet::new();
     for (index, (path, row)) in files.iter().enumerate() {
         let file = source::rust_path(&suite.tests, path)?;
         let code = fs::read_to_string(&file).with_context(|| format!("Cannot read {}: translate the suite again", file.display()))?;
+        functions.extend(source::php_functions(&suite.tests, &code)?);
         let code = source::raising(&code).with_context(|| format!("Cannot read the Rust of {}", file.display()))?;
         writeln!(rust, "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}")?;
         let stem = Path::new(path.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("test");
@@ -175,6 +177,16 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
             cases += 1;
         }
     }
+    // The PHP functions of the files, which the evaluator runs when it reads all they do.
+    rust.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
+    for function in &functions {
+        let mut marks = "#".to_string();
+        while function.contains(&format!("\"{marks}")) {
+            marks.push('#');
+        }
+        writeln!(rust, "    r{marks}\"{function}\"{marks},")?;
+    }
+    rust.push_str("];\n");
     write_if_changed(&home.join("tests/suite.rs"), rust.as_bytes())?;
     println!("Rust backend: {cases} cases of {} files against {}", files.len(), krate.display());
 
