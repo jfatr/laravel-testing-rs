@@ -183,6 +183,13 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     write_if_changed(&home.join("tests/suite.rs"), rust.as_bytes())?;
     println!("Rust backend: {cases} cases of {} files against {}", files.len(), krate.display());
 
+    // As the batches of the PHP path: Forge where it is, else LLVM. Forge builds the crate cold in
+    // about half the time and a third of the CPU, and what it makes runs as fast.
+    let rustc = crate::codegen::Rustc::select(&suite.config.codegen)?;
+    println!("Compiling with {}.", rustc.name());
+    // Its own build: the application's own target builds the dependencies unoptimized. Each
+    // compiler keeps its own, so that falling back to LLVM rebuilds nothing of Forge's.
+    let target = if rustc.name() == "Forge" { home.join("target/forge") } else { home.join("target") };
     let mut command = Command::new("cargo");
     command
         .current_dir(&home)
@@ -190,8 +197,8 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         .arg(format!("--test-threads={}", suite.config.workers.min(workers())))
         .args(cargo_args)
         .args(&backend.cases)
-        // Its own build: the application's own target builds the dependencies unoptimized.
-        .env("CARGO_TARGET_DIR", home.join("target"));
+        .env("CARGO_TARGET_DIR", target);
+    rustc.cargo(&mut command);
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
