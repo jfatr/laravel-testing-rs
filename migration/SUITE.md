@@ -350,7 +350,10 @@ of its own on the PHP suite's server, `<database>_rust`. Tests run with the crat
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
 unoptimized, and a case runs several times faster than in a debug build. The cases share one
-Tokio runtime, and the application reaches PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
+Tokio runtime. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
+laravel-rust rebuilds its test databases whenever the crate that calls `migrations!` recompiles,
+so they last until the schema changes, not until the next translation. The application reaches
+PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
 when a case's application closes its connection, the relay rolls the session back, runs `DISCARD
 ALL` and keeps it for the next connection to the same database, so a case does not start a server
 process. `LARAVEL_TEST_NO_RELAY=1` connects directly.

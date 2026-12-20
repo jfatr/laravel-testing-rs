@@ -40,10 +40,16 @@ pub(super) struct Backend {
 }
 
 /// The generated crate's build script.
+/// The generated crate's library: the migrations, which only a new schema recompiles.
+const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
+
 const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_backend");
     println!("cargo::rustc-check-cfg=cfg(rust_backend)");
     println!("cargo::rustc-check-cfg=cfg(unit_runtime)");
+    // Without it, any change to the tests reruns this script and recompiles the library, whose
+    // migrations then rebuild every test database.
+    println!("cargo::rerun-if-changed=build.rs");
 }
 "#;
 
@@ -93,6 +99,10 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         b"//! The tables of the PHP application's test database (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {\n    tx.query(laravel::db::AssertSqlSafe(include_str!(\"../schema.sql\"))).unprepared().await?;\n\n    Ok(())\n}\n",
     )?;
 
+    // laravel-rust rebuilds its test databases whenever the crate that calls `migrations!`
+    // recompiles: in a library of their own, they outlive a new translation of the tests.
+    write_if_changed(&home.join("src/lib.rs"), LIB.as_bytes())?;
+
     let (package, laravel) = app_package(&krate)?;
     let cargo = format!(
         "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\"] }}\nregex = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
@@ -123,7 +133,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
     let enums = suite.tests.join(source::ENUMS);
     let enums = if enums.is_file() { fs::read_to_string(enums)? } else { String::new() };
     writeln!(rust, "mod enums {{\nuse super::*;\n{enums}\n}}")?;
-    writeln!(rust, "laravel::db::migrations!(fn schema = \"migrations\");\n")?;
+    writeln!(rust, "use laravel_test_rust_backend::schema;\n")?;
     let mut env = backend.env.clone();
     if !env.contains_key("DATABASE_URL") {
         // A database of its own beside the PHP one, on the same server.
@@ -347,6 +357,9 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     if fs::read(path).ok().as_deref() != Some(content) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(path, content)?;
     }
     Ok(())
