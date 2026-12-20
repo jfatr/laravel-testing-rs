@@ -39,6 +39,31 @@ pub(super) struct Backend {
     schema: Option<PathBuf>,
 }
 
+/// The generated crate's build script. `laravel_fake_views` when the laravel-rust that Cargo
+/// resolved lists what its fakes recorded (`MailFake::emails`, `QueueFake::jobs`...), for
+/// Mail::fake(), Notification::fake(), Queue::fake() and Bus::fake(): a release after 0.4.0, or a
+/// local checkout of it, which a `[patch]` points to.
+const BUILD: &str = r#"fn main() {
+    println!("cargo:rustc-cfg=rust_backend");
+    println!("cargo::rustc-check-cfg=cfg(rust_backend)");
+    println!("cargo::rustc-check-cfg=cfg(unit_runtime)");
+    println!("cargo::rustc-check-cfg=cfg(laravel_fake_views)");
+    println!("cargo::rerun-if-changed=Cargo.lock");
+    let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
+    let views = lock.split("[[package]]").any(|package| {
+        let field = |name: &str| package.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(" = ")).map(|value| value.trim_matches('"'));
+        if field("name") != Some("laravel-rust-queue") {
+            return false;
+        }
+        let version: Vec<u64> = field("version").unwrap_or("0").split(['.', '-']).map_while(|part| part.parse().ok()).collect();
+        field("source").is_none() || version > vec![0, 4, 0]
+    });
+    if views {
+        println!("cargo:rustc-cfg=laravel_fake_views");
+    }
+}
+"#;
+
 fn application() -> String {
     "app::testing::configure".into()
 }
@@ -91,10 +116,7 @@ pub(super) fn run(suite: &Suite, only: &[String], cargo_args: &[String]) -> Resu
         krate.display().to_string()
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
-    write_if_changed(
-        &home.join("build.rs"),
-        b"fn main() {\n    println!(\"cargo:rustc-cfg=rust_backend\");\n    println!(\"cargo::rustc-check-cfg=cfg(rust_backend)\");\n    println!(\"cargo::rustc-check-cfg=cfg(unit_runtime)\");\n}\n",
-    )?;
+    write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
     // The application's versions of the crates they share.
     if !home.join("Cargo.lock").is_file() && krate.join("Cargo.lock").is_file() {
         fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;

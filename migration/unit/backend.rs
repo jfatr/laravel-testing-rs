@@ -109,6 +109,8 @@ pub mod rust_backend {
                     let outcome = std::panic::catch_unwind(set_up).or_else(|payload| raised(payload).map(Err));
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
+                    #[cfg(laravel_fake_views)]
+                    FAKES.with_borrow_mut(|fakes| *fakes = Fakes::default());
                     APP.with_borrow_mut(|current| *current = None);
                     outcome
                 })
@@ -262,6 +264,10 @@ pub mod rust_backend {
         static CONFIG_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
         /// The HTTP client fake of Http::fake(), until the case ends.
         static HTTP: RefCell<Option<laravel::http::client::HttpFake>> = const { RefCell::new(None) };
+        /// The fakes of Mail::fake(), Notification::fake() and Queue::fake() or Bus::fake(), until
+        /// the case ends.
+        #[cfg(laravel_fake_views)]
+        static FAKES: RefCell<Fakes> = RefCell::new(Fakes::default());
     }
 
     /// What PHP's test case would hold: its models, `$this->...` and who it acts as.
@@ -3508,9 +3514,11 @@ pub mod rust_backend {
                 }
                 Null
             }
-            // The application in Rust sends its mail and notifications through laravel-rust's fakes,
-            // whose assertions take the Rust type of the mailable or notification: a PHP class
-            // can't name it until laravel-rust shows what its fakes recorded.
+            // The application in Rust sends its mail, notifications and jobs through laravel-rust's
+            // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
+            #[cfg(laravel_fake_views)]
+            ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(short(class), name, &args)?,
+            #[cfg(not(laravel_fake_views))]
             ("Mail" | "Notification", _, _) => {
                 return Err(format!("needs PHP ({}::{name}(): laravel-rust's fakes have no public view of what they recorded)", short(class)).into());
             }
@@ -3555,6 +3563,247 @@ pub mod rust_backend {
                 return Err(format!("{class}::{name}()").into());
             }
         })
+    }
+
+    // --- Mail, notifications and jobs -------------------------------------------
+
+    #[cfg(laravel_fake_views)]
+    #[derive(Default)]
+    pub struct Fakes {
+        mail: Option<laravel::mail::MailFake>,
+        notification: Option<laravel::notification::NotificationFake>,
+        queue: Option<laravel::queue::QueueFake>,
+    }
+
+    /// Whether a Rust type or job name names the PHP class: `app::mail::TicketCreated` and
+    /// `App\Mail\TicketCreated`.
+    #[cfg(laravel_fake_views)]
+    fn names_class(rust: &str, class: &str) -> bool {
+        rust == class || rust.rsplit("::").next() == Some(short(class))
+    }
+
+    /// The job of the application that a PHP job class names, by its registered name. A class
+    /// that no job of the application names keeps its PHP name, which nothing dispatches.
+    #[cfg(laravel_fake_views)]
+    fn job_name(class: &str) -> String {
+        laravel::queue::job_names()
+            .into_iter()
+            .find(|name| names_class(name, class))
+            .map_or_else(|| class.to_owned(), str::to_owned)
+    }
+
+    /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
+    /// share the application's one queue fake, which `dispatch_sync` records too.
+    #[cfg(laravel_fake_views)]
+    fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
+        let classes = |value: Option<&Value>| -> Result<Vec<String>> {
+            match value {
+                None => Ok(Vec::new()),
+                Some(Array(items)) => items.iter().map(|(_, class)| string(class)).collect(),
+                Some(class) => Ok(vec![string(class)?]),
+            }
+        };
+        match (facade, name, args) {
+            ("Mail", "fake", []) => {
+                let fake = laravel::mail::fake();
+                FAKES.with_borrow_mut(|fakes| fakes.mail = Some(fake));
+                return Ok(Null);
+            }
+            ("Notification", "fake", []) => {
+                let fake = laravel::notification::fake();
+                FAKES.with_borrow_mut(|fakes| fakes.notification = Some(fake));
+                return Ok(Null);
+            }
+            ("Queue" | "Bus", "fake", rest) if rest.len() <= 1 => {
+                let mut fake = laravel::queue::fake();
+                for class in classes(rest.first())? {
+                    fake = fake.only_named(job_name(&class));
+                }
+                FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
+                return Ok(Null);
+            }
+            ("Queue" | "Bus", "fakeExcept", [except]) => {
+                let mut fake = laravel::queue::fake();
+                for class in classes(Some(except))? {
+                    fake = fake.except_named(job_name(&class));
+                }
+                FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
+                return Ok(Null);
+            }
+            _ => {}
+        }
+        let failed = |message: String| -> Result<Value> { Err(Box::new(Failed(format!("{facade}::{name}(): {message}")))) };
+        let count_of = |count: usize, expected: &Value| -> Result<Value> {
+            let expected = int_of(expected)?;
+            if count as i64 == expected { Ok(Null) } else { failed(format!("{count} recorded, {expected} expected")) }
+        };
+        match facade {
+            "Queue" | "Bus" => {
+                // The job as the callback of an assertion reads it: its fields, as the queue keeps them.
+                let jobs = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| fake.jobs()));
+                let jobs = jobs.ok_or_else(|| format!("{facade}::{name}() without {facade}::fake()"))?;
+                let matching = |class: &Value, filter: Option<&Value>| -> Result<usize> {
+                    let class = string(class)?;
+                    let mut count = 0;
+                    for job in jobs.iter().filter(|job| names_class(job.name(), &class)) {
+                        let accepted = match filter {
+                            Some(filter @ Callback(_)) => {
+                                let data = parse_json(job.data().to_string().as_bytes()).unwrap_or(Null);
+                                let properties = match data {
+                                    Array(fields) => fields.into_iter().map(|(key, value)| Ok((string(&key)?, value))).collect::<Result<Vec<_>>>()?,
+                                    _ => Vec::new(),
+                                };
+                                invoke(filter, vec![object(&class, properties)])? == Bool(true)
+                            }
+                            _ => true,
+                        };
+                        count += usize::from(accepted);
+                    }
+                    Ok(count)
+                };
+                match (name, args) {
+                    ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class]) | ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class, Callback(_)]) => {
+                        if matching(class, args.get(1))? == 0 {
+                            return failed(format!("no {} was recorded", string(class)?));
+                        }
+                    }
+                    ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class, times @ Int(_)]) | ("assertPushedTimes" | "assertDispatchedTimes", [class, times]) => {
+                        return count_of(matching(class, None)?, times);
+                    }
+                    ("assertPushedTimes" | "assertDispatchedTimes", [class]) => return count_of(matching(class, None)?, &Int(1)),
+                    ("assertNotPushed" | "assertNotDispatched" | "assertNotDispatchedSync", [class]) | ("assertNotPushed" | "assertNotDispatched" | "assertNotDispatchedSync", [class, Callback(_)]) => {
+                        let count = matching(class, args.get(1))?;
+                        if count > 0 {
+                            return failed(format!("{count} {} were recorded", string(class)?));
+                        }
+                    }
+                    ("assertNothingPushed" | "assertNothingDispatched", []) => {
+                        if !jobs.is_empty() {
+                            let names: Vec<&str> = jobs.iter().map(|job| job.name()).collect();
+                            return failed(format!("recorded {}", names.join(", ")));
+                        }
+                    }
+                    ("assertCount", [count]) => return count_of(jobs.len(), count),
+                    _ => return Err(format!("needs PHP ({facade}::{name}() with these arguments)").into()),
+                }
+                Ok(Null)
+            }
+            "Mail" => {
+                let emails = FAKES.with_borrow(|fakes| fakes.mail.as_ref().map(|fake| fake.emails()));
+                let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))?;
+                let of = |class: &Value, queued: Option<bool>| -> Result<usize> {
+                    let class = string(class)?;
+                    Ok(emails.iter().filter(|email| names_class(email.mailable_name(), &class) && queued.is_none_or(|queued| email.queued() == queued)).count())
+                };
+                let total = |queued: bool| emails.iter().filter(|email| email.queued() == queued).count();
+                match (name, args) {
+                    // A callback reads the mailable, which only its Rust type can.
+                    (_, [_, Callback(_)]) => return Err(format!("needs PHP (Mail::{name}() with a callback: it reads the PHP mailable)").into()),
+                    ("assertSent" | "assertQueued", [class]) => {
+                        if of(class, Some(name == "assertQueued"))? == 0 {
+                            return failed(format!("no {} was {}", string(class)?, if name == "assertQueued" { "queued" } else { "sent" }));
+                        }
+                    }
+                    ("assertSent" | "assertQueued", [class, times @ Int(_)]) => return count_of(of(class, Some(name == "assertQueued"))?, times),
+                    ("assertNotSent" | "assertNotQueued", [class]) => {
+                        let count = of(class, Some(name == "assertNotQueued"))?;
+                        if count > 0 {
+                            return failed(format!("{count} {} were recorded", string(class)?));
+                        }
+                    }
+                    ("assertNotOutgoing", [class]) => {
+                        if of(class, None)? > 0 {
+                            return failed(format!("{} was recorded", string(class)?));
+                        }
+                    }
+                    ("assertNothingSent", []) if total(false) > 0 => return failed(format!("{} were sent", total(false))),
+                    ("assertNothingQueued", []) if total(true) > 0 => return failed(format!("{} were queued", total(true))),
+                    ("assertNothingOutgoing", []) if !emails.is_empty() => return failed(format!("{} were recorded", emails.len())),
+                    ("assertNothingSent" | "assertNothingQueued" | "assertNothingOutgoing", []) => {}
+                    ("assertSentCount", [count]) => return count_of(total(false), count),
+                    ("assertQueuedCount", [count]) => return count_of(total(true), count),
+                    ("assertOutgoingCount", [count]) => return count_of(emails.len(), count),
+                    _ => return Err(format!("needs PHP (Mail::{name}() with these arguments)").into()),
+                }
+                Ok(Null)
+            }
+            "Notification" => {
+                let recorded = FAKES.with_borrow(|fakes| fakes.notification.as_ref().map(|fake| fake.notifications()));
+                let recorded = recorded.ok_or_else(|| format!("Notification::{name}() without Notification::fake()"))?;
+                // A notifiable is a model the notification reached through its mail address; one
+                // the fake recorded without a mail address can't be told apart.
+                let notifiables = |value: &Value| -> Result<Vec<String>> {
+                    let models = match value {
+                        Array(items) => items.iter().map(|(_, item)| item.clone()).collect(),
+                        other => vec![other.clone()],
+                    };
+                    models.iter().map(|model| string(&attribute(model, "email")?)).collect()
+                };
+                let to = |notifiable: &str, class: &str| -> Result<usize> {
+                    let mut count = 0;
+                    for sent in recorded.iter().filter(|sent| names_class(sent.name(), class)) {
+                        let Some(address) = sent.mail_address() else {
+                            return Err(format!("needs PHP (Notification::{name}(): {} reached a notifiable without a mail address)", short(class)).into());
+                        };
+                        count += usize::from(address.email().eq_ignore_ascii_case(notifiable));
+                    }
+                    Ok(count)
+                };
+                match (name, args) {
+                    (_, [.., Callback(_)]) => return Err(format!("needs PHP (Notification::{name}() with a callback: it reads the PHP notification)").into()),
+                    ("assertSentTo", [notifiable, class]) | ("assertSentTo", [notifiable, class, Int(_)]) => {
+                        let class = string(class)?;
+                        for address in notifiables(notifiable)? {
+                            let count = to(&address, &class)?;
+                            match args.get(2) {
+                                Some(times) => count_of(count, times)?,
+                                None if count == 0 => return failed(format!("no {} reached {address}", short(&class))),
+                                None => Null,
+                            };
+                        }
+                    }
+                    ("assertSentToTimes", [notifiable, class, times]) => {
+                        let class = string(class)?;
+                        for address in notifiables(notifiable)? {
+                            count_of(to(&address, &class)?, times)?;
+                        }
+                    }
+                    ("assertNotSentTo", [notifiable, class]) => {
+                        let class = string(class)?;
+                        for address in notifiables(notifiable)? {
+                            if to(&address, &class)? > 0 {
+                                return failed(format!("{} reached {address}", short(&class)));
+                            }
+                        }
+                    }
+                    ("assertNothingSentTo", [notifiable]) => {
+                        for address in notifiables(notifiable)? {
+                            for sent in &recorded {
+                                if sent.mail_address().is_none_or(|reached| reached.email().eq_ignore_ascii_case(&address)) {
+                                    return failed(format!("{} reached {address}", sent.name()));
+                                }
+                            }
+                        }
+                    }
+                    ("assertNothingSent", []) if !recorded.is_empty() => return failed(format!("{} were sent", recorded.len())),
+                    ("assertNothingSent", []) => {}
+                    ("assertSentTimes", [class, times]) => {
+                        let class = string(class)?;
+                        return count_of(recorded.iter().filter(|sent| names_class(sent.name(), &class)).count(), times);
+                    }
+                    ("assertNotSent" | "assertNothingSentOf", [class]) => {
+                        let class = string(class)?;
+                        if recorded.iter().any(|sent| names_class(sent.name(), &class)) {
+                            return failed(format!("{} was sent", short(&class)));
+                        }
+                    }
+                    ("assertCount", [count]) => return count_of(recorded.len(), count),
+                    _ => return Err(format!("needs PHP (Notification::{name}() with these arguments)").into()),
+                }
+                Ok(Null)
+            }
+            _ => Err(format!("{facade}::{name}()").into()),
+        }
     }
 
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".

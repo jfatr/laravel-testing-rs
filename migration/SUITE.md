@@ -263,9 +263,20 @@ test application (`laravel::Application::scope`): a request step goes through
   assertions (`assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `recorded`)
   read the requests it recorded: `url()`, `method()`, `body()`, `data()`, `header()`,
   `hasHeader()`. A closure as a fake response needs PHP.
-- **Mail and notifications** need PHP for now: laravel-rust's `mail::fake()` and
-  `notification::fake()` assert by the Rust type of the mailable or notification, and keep no
-  public view of what they recorded that a PHP class name could match.
+- **Mail, notifications and jobs.** `Mail::fake()`, `Notification::fake()`, `Queue::fake()` and
+  `Bus::fake()` (with a list of classes, or `fakeExcept`) use laravel-rust's fakes, which Bus and
+  Queue share, and `dispatch_sync` records too. A PHP class names the Rust mailable, notification
+  or job whose type or registered name ends with its short name (`App\Jobs\SyncTask` and
+  `app::jobs::SyncTask`). The assertions count what the fakes recorded: `assertSent`,
+  `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`,
+  `assertNothingOutgoing` and the counts of Mail; `assertSentTo`, `assertNotSentTo`,
+  `assertSentToTimes`, `assertNothingSentTo`, `assertSentTimes`, `assertNothingSent` and
+  `assertCount` of Notification, whose notifiable is a model matched by its `email` to the
+  notification's mail address; `assertPushed`, `assertDispatched`, `assertNotPushed`,
+  `assertNotDispatched`, their counts and `assertNothingPushed` of Queue and Bus, whose closure
+  reads the job's fields as the queue encodes them (`$job->ticket_id`). A closure for a mailable
+  or a notification needs PHP: it reads the PHP object. These need laravel-rust after 0.4.0, which
+  lists what its fakes recorded; with 0.4.0 they need PHP.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
