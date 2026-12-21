@@ -110,6 +110,27 @@ pub fn run(test: impl AsyncFnOnce(TestApp) -> Result<()>) -> Result<()> {
 mod tests {
     use super::runtime::{Application, Value, Value::*};
 
+    #[test]
+    fn floats_print_as_php_prints_them() {
+        // PHP 8's (string) of each, precision 14.
+        for (number, php) in [
+            (1.5, "1.5"),
+            (1.0, "1"),
+            (0.00001, "1.0E-5"),
+            (1e20, "1.0E+20"),
+            (0.1 + 0.2, "0.3"),
+            (123456789012345678.0, "1.2345678901235E+17"),
+            (-0.0, "-0"),
+            (1e14, "1.0E+14"),
+            (1e13, "10000000000000"),
+            (0.0001, "0.0001"),
+            (99999999999999.5, "1.0E+14"),
+            (-2.25, "-2.25"),
+        ] {
+            assert_eq!(super::runtime::php_float(number), php, "{number}");
+        }
+    }
+
     fn text(s: &str) -> Value {
         Text(s.as_bytes().to_vec())
     }

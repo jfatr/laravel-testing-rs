@@ -78,6 +78,26 @@ impl Rustc {
         if self.forge { "Forge" } else { "LLVM" }
     }
 
+    /// A `cargo` command that compiles with this compiler: with LLVM, as it was; with Forge, the
+    /// toolchain's rustc and the backend's flag after the caller's own flags.
+    pub fn cargo(&self, command: &mut Command) {
+        if !self.forge {
+            return;
+        }
+        let mut flags: Vec<String> = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+            Ok(encoded) => encoded.split('\x1f').filter(|flag| !flag.is_empty()).map(str::to_owned).collect(),
+            Err(_) => std::env::var("RUSTFLAGS").unwrap_or_default().split_whitespace().map(str::to_owned).collect(),
+        };
+        flags.extend(self.args.iter().cloned());
+        command.env("RUSTC", &self.program).env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f")).env_remove("RUSTFLAGS");
+        let rustc = self.command();
+        for (key, value) in rustc.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+    }
+
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);

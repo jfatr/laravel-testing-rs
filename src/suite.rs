@@ -2,6 +2,8 @@
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
+
+mod rust;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -83,6 +85,8 @@ struct Config {
     /// changed functions; "file", the tests that ran any code of the file, as Pest does.
     #[serde(default = "function")]
     tia_granularity: String,
+    /// The application in Rust that the tests of `tests` also run against (`suite rust`).
+    rust: Option<rust::Backend>,
 }
 
 /// What the translator reads besides the test files, relative to the application.
@@ -181,7 +185,7 @@ struct Options {
 fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     let phase = it.next().context(USAGE)?.clone();
-    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact"].contains(&phase.as_str()), USAGE);
+    ensure!(["test", "translate", "build", "run", "pipeline", "contexts", "impact", "rust"].contains(&phase.as_str()), USAGE);
     let mut o = Options { phase, config_path: "laravel-testing.toml".into(), output: None, workers: None, jobs: None, cache: None, timings: None, report: None, only: Vec::new(), tia: false, changed: None, tia_map: None, tia_record: false, tia_granularity: None };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -325,6 +329,33 @@ impl Suite {
         Ok(stale)
     }
 
+    // The translated enums must match their PHP, or the tests would assert old values.
+    fn check_enums(&self) -> Result<()> {
+        let stale = self.stale_enums()?;
+        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
+        Ok(())
+    }
+
+    // The tests of each file that phpunit.xml's excluded groups leave out of the suite.
+    fn excluded(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
+        let excluded = self
+            .config
+            .contexts
+            .as_ref()
+            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
+        Ok(match excluded {
+            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()))?,
+            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+            Some(path) if excludes_groups(&self.root) => bail!(
+                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+                path.display()
+            ),
+            _ => BTreeMap::new(),
+        })
+    }
+
     fn plan(&mut self, only: &[String]) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let missing: Vec<String> =
@@ -334,31 +365,18 @@ impl Suite {
             "Not translated: {}. Run suite translate",
             missing.join(", ")
         );
-        let stale = self.stale_enums()?;
-        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
-        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
-        let excluded = self
-            .config
-            .contexts
-            .as_ref()
-            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
-        let excluded: BTreeMap<String, Vec<String>> = match excluded {
-            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("Invalid {}", path.display()))?,
-            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
-            Some(path) if excludes_groups(&self.root) => bail!(
-                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
-                path.display()
-            ),
-            _ => BTreeMap::new(),
-        };
+        self.check_enums()?;
+        let excluded = self.excluded()?;
         let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
         self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh, &self.config.shared)?;
         Ok(())
     }
 
     // The test files a change can affect, among the selected ones; None: all of them.
-    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity) -> Result<Option<Vec<String>>> {
+    // `outside`: what the tests run besides the application, outside its root, which the map and
+    // the source graph know nothing of (for `suite rust`, the application in Rust): a change to it
+    // runs everything.
+    fn impact(&self, only: &[String], changed: Option<Vec<tia::FileChange>>, map: Option<&Path>, granularity: tia::select::Granularity, outside: &[PathBuf]) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
         // A map another version wrote, or of another kind, is no map.
         let map = map.and_then(|path| tia::Map::load(path).ok()).filter(|map| map.format == tia::FORMAT && map.binaries.first().is_some_and(|binary| binary.kind == "php"));
@@ -367,10 +385,14 @@ impl Suite {
         }
         let changes = match changed {
             Some(changed) => Ok(changed),
-            None => self.changes(map.as_ref().map(|map| map.commit.as_str())),
+            None => self.changes(map.as_ref().map(|map| map.commit.as_str()), outside),
         };
+        let reached = |change: &tia::FileChange| outside.iter().any(|path| lexical(&self.root.join(&change.path)).starts_with(path));
         let selection = match changes {
             Err(reason) => impact::Selection::Full(reason.to_string()),
+            Ok(ref changes) if let Some(change) = changes.iter().find(|change| reached(change)) => {
+                impact::Selection::Full(format!("{} changed, which the impact map does not cover", change.path))
+            }
             Ok(changes) => {
                 let routes = self.routes();
                 if routes.is_none() {
@@ -408,7 +430,9 @@ impl Suite {
     // root, uncommitted and untracked files included; a Rust test stands for its PHP test file. The base:
     // the map's commit when this branch has it, else where the branch left TIA_BASE, else
     // origin/$GITHUB_BASE_REF, else the remote's default branch.
-    fn changes(&self, recorded: Option<&str>) -> Result<Vec<tia::FileChange>> {
+    // A change outside the root is kept, relative to it (`../backend-rust/src/lib.rs`), when it is
+    // under one of `outside`.
+    fn changes(&self, recorded: Option<&str>, outside: &[PathBuf]) -> Result<Vec<tia::FileChange>> {
         let git = |dir: &Path, args: &[&str]| -> Result<String> {
             let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().context("Cannot start git")?;
             ensure!(out.status.success(), "git {} failed", args.join(" "));
@@ -428,10 +452,46 @@ impl Suite {
         let mut changes: Vec<tia::FileChange> = tia::git::changes_since(&top, &fork)?
             .into_iter()
             .filter_map(|mut change| {
-                change.path = change.path.strip_prefix(&prefix)?.to_string();
+                change.path = match change.path.strip_prefix(&prefix) {
+                    Some(path) => path.to_string(),
+                    None if outside.iter().any(|path| top.join(&change.path).starts_with(path)) => {
+                        format!("{}{}", "../".repeat(Path::new(&prefix).components().count()), change.path)
+                    }
+                    None => return None,
+                };
                 Some(change)
             })
             .collect();
+        // What the tests run from another repository (a [rust] crate checked out beside the
+        // application): its own changes since its fork from the base; all of it when they can't be read.
+        let up = "../".repeat(self.root.components().count().saturating_sub(1));
+        let relative = |file: &Path| format!("{up}{}", file.strip_prefix("/").unwrap_or(file).display());
+        // Each repository's changes are read once, however many of its paths the tests run.
+        let mut repositories: BTreeMap<PathBuf, Option<Vec<tia::FileChange>>> = BTreeMap::new();
+        for path in outside.iter().filter(|path| !path.starts_with(&top)) {
+            let dir = if path.is_dir() { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone()) };
+            let found = tia::git::toplevel(&dir).ok().and_then(|other| {
+                let read = repositories
+                    .entry(other.clone())
+                    .or_insert_with(|| {
+                        let fork = tia::git::merge_base(&other, &base, "HEAD").or_else(|_| tia::git::merge_base(&other, "origin/HEAD", "HEAD")).ok()?;
+                        tia::git::changes_since(&other, fork.trim()).ok()
+                    })
+                    .as_ref()?;
+                Some(
+                    read.iter()
+                        .filter_map(|change| {
+                            let file = other.join(&change.path);
+                            file.starts_with(path).then(|| tia::FileChange { path: relative(&file), ..change.clone() })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            });
+            match found {
+                Some(found) => changes.extend(found),
+                None => changes.push(tia::FileChange { path: relative(path), kind: tia::ChangeKind::Modified, hunks: Vec::new() }),
+            }
+        }
         if !self.tests.starts_with(&self.root) {
             let mut files: Vec<String> = git(&self.tests, &["diff", "--name-only", "--no-renames", "--relative", &fork])?.lines().map(String::from).collect();
             files.extend(git(&self.tests, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
@@ -510,6 +570,21 @@ impl Suite {
     fn resolve(&self, path: &Path) -> PathBuf {
         self.base.join(path)
     }
+}
+
+// The path without its `.` and `..`, as written: `/a/b/../c` is `/a/c`.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1418,7 +1493,20 @@ pub fn main(args: &[String]) -> Result<()> {
             "file" => tia::select::Granularity::File,
             other => bail!("tia granularity {other:?}: expected \"function\" or \"file\""),
         };
-        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity)?;
+        // `suite rust` also runs the application in Rust, its helpers, its schema and this
+        // configuration.
+        let outside = if o.phase == "rust" {
+            // Out of the test files a change reaches, only those of [rust] tests run here.
+            if o.only.is_empty() {
+                o.only = suite.select(&suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?.tests)?;
+            }
+            let mut paths = rust::inputs(&suite);
+            paths.push(o.config_path.clone());
+            paths.into_iter().map(|path| path.canonicalize().unwrap_or_else(|_| lexical(&std::env::current_dir().unwrap_or_default().join(&path)))).collect()
+        } else {
+            Vec::new()
+        };
+        let selected = suite.impact(&o.only, changed, o.tia_map.as_deref(), granularity, &outside)?;
         if o.phase == "impact" {
             return Ok(());
         }
@@ -1433,6 +1521,17 @@ pub fn main(args: &[String]) -> Result<()> {
     match o.phase.as_str() {
         "contexts" => return contexts(&suite),
         "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
+        "rust" => {
+            // The tests of [rust] tests that changed are translated again, as `test` does.
+            let targets = suite.select(&suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?.tests)?;
+            let stale: Vec<String> = suite.stale(&o.only)?.into_iter().filter(|path| source::selected(&targets, path)).collect();
+            if !stale.is_empty() {
+                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
+            }
+            suite.check_enums()?;
+            ensure!(rust::run(&suite, &o.only, o.workers, &[])?, "Tests failed against the application in Rust");
+            return Ok(());
+        }
         "test" => {
             // Translate what changed, and keep binaries and durations beside the configuration.
             let stale = suite.stale(&o.only)?;
@@ -1478,6 +1577,11 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::{excludes_groups, options};
     use serde_json::json;
+
+    #[test]
+    fn lexical_paths_lose_their_dots() {
+        assert_eq!(super::lexical(std::path::Path::new("/a/backend/../backend-rust/./src/lib.rs")), std::path::PathBuf::from("/a/backend-rust/src/lib.rs"));
+    }
 
     #[test]
     fn tia_is_a_flag_among_the_paths() {

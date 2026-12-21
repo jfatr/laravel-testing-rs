@@ -24,6 +24,41 @@ pub fn text(s: &str) -> Value {
 
 /// `Foo::class`: PHP resolves the name without loading the class.
 #[allow(dead_code)]
+/// PHP's `(string)` of a float: the `precision` ini (14 significant digits, `%.14G`), as
+/// `1.5`, `1`, `0.3`, `1.0E-5`, `1.0E+20`, `-0`.
+pub fn php_float(number: f64) -> String {
+    if number.is_nan() {
+        return "NAN".into();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 { "INF".into() } else { "-INF".into() };
+    }
+    if number == 0.0 {
+        return if number.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let formatted = format!("{number:.13e}");
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    if !(-4..14).contains(&exponent) {
+        let rest = if digits.len() > 1 { &digits[1..] } else { "0" };
+        let sign_e = if exponent < 0 { '-' } else { '+' };
+        return format!("{sign}{}.{rest}E{sign_e}{}", &digits[..1], exponent.abs());
+    }
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize));
+    }
+    let whole = exponent as usize + 1;
+    if digits.len() <= whole {
+        format!("{sign}{digits}{}", "0".repeat(whole - digits.len()))
+    } else {
+        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+    }
+}
+
 pub fn class_name(name: &str) -> Value {
     text(name)
 }
@@ -735,6 +770,7 @@ fn list_pair(first: Value, second: Value) -> Value {
 
 // Name the PHP that threw, so that a failure reads without the generated files.
 pub fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
+    let code = code.split('\0').next().unwrap_or(code);
     if let Some(service) = error.downcast_mut::<ServiceException>() {
         if service.binding == Some(id) {
             service.code = Some(code);
@@ -789,7 +825,7 @@ macro_rules! php {
         $app.php(id, $code, $args)
     }};
     ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
-        $app.php_ref(php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+        $app.php_ref(php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), concat!($code $(, "\0", stringify!($name))*), &[$(php_ref!($name $(= $value)?)),*])
     };
 }
 #[allow(unused_macros)]
@@ -800,7 +836,7 @@ macro_rules! php_strict {
         $app.php(id, $code, $args)
     }};
     ($app:expr, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
-        $app.php_ref(php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+        $app.php_ref(php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), concat!($code $(, "\0", stringify!($name))*), &[$(php_ref!($name $(= $value)?)),*])
     };
 }
 /// Like php!, but Rust answers when it can do `$op` with these arguments itself.
@@ -812,7 +848,7 @@ macro_rules! scalar {
         $app.php_scalar($op, id, $code, $args)
     }};
     ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
-        $app.php_scalar_ref($op, php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+        $app.php_scalar_ref($op, php_id(PHP_FILE, false, concat!($code $(, "\0", stringify!($name))*)), concat!($code $(, "\0", stringify!($name))*), &[$(php_ref!($name $(= $value)?)),*])
     };
 }
 #[allow(unused_macros)]
@@ -823,7 +859,7 @@ macro_rules! scalar_strict {
         $app.php_scalar($op, id, $code, $args)
     }};
     ($app:expr, $op:literal, $code:literal $(, $name:ident $(= $value:expr)?)* $(,)?) => {
-        $app.php_scalar_ref($op, php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), $code, &[$(php_ref!($name $(= $value)?)),*])
+        $app.php_scalar_ref($op, php_id(PHP_FILE, true, concat!($code $(, "\0", stringify!($name))*)), concat!($code $(, "\0", stringify!($name))*), &[$(php_ref!($name $(= $value)?)),*])
     };
 }
 // An argument of the macros above, by reference: a slice of them type-checks and compiles to
@@ -1309,17 +1345,42 @@ impl Application {
 
     #[allow(dead_code)]
     pub fn for_case() -> Result<Self> {
+        #[cfg(rust_backend)]
+        return Ok(Self::without_php());
+        #[cfg(not(rust_backend))]
         Self::start_case(CASE.get())
     }
 
     #[allow(dead_code)]
     pub fn for_isolated_case() -> Result<Self> {
+        #[cfg(rust_backend)]
+        return Ok(Self::without_php());
+        #[cfg(not(rust_backend))]
         Self::start_isolated(CASE.get())
+    }
+
+    // The application in Rust answers the case's steps (backend.rs): no PHP process.
+    #[cfg(rust_backend)]
+    pub fn without_php() -> Self {
+        Self::with(Connection {
+            tokens: Default::default(),
+            _directory: None,
+            callbacks: Vec::new(),
+            depth: 0,
+            child: None,
+            persistent: false,
+            input: None,
+            reader: BufReader::with_capacity(0, Box::new(std::io::empty())),
+            lease: None,
+        })
     }
 
     #[allow(dead_code)]
     pub fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
-        self.scalar(op, id, args).map_err(|error| located(error, id, code))
+        #[cfg(rust_backend)]
+        return rust_backend::php(code, args);
+        #[cfg(not(rust_backend))]
+        self.scalar(op, id, args).map_err(|error| located(error, id, code.split('\0').next().unwrap_or(code)))
     }
 
     // scalar! with its arguments by reference.
@@ -1817,6 +1878,8 @@ impl Application {
     }
 
     pub fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_backend)]
+        return Err(format!("needs PHP: step {id} runs PHP that the application in Rust doesn't answer").into());
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
@@ -1912,6 +1975,8 @@ impl Application {
     }
 
     pub fn finish(mut self) -> Result<()> {
+        #[cfg(rust_backend)]
+        return Ok(());
         // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
         // be Rust closures, so run them while this side still serves callbacks.
         self.request(None, "teardown\n")?;
