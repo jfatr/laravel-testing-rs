@@ -27,6 +27,12 @@ pub mod rust_backend {
             match outcome {
                 Ok(Err(error)) if error.is::<Restart>() => {
                     let Ok(restart) = error.downcast::<Restart>() else { unreachable!() };
+                    // A key that gets another value on each run (config(['key' => Str::random()]))
+                    // never matches the application created for it.
+                    let changing = restart.0.iter().find(|(key, value)| overrides.iter().any(|(had, before)| had == key && before != value));
+                    if let Some((key, _)) = changing {
+                        break Ok(Err(format!("needs PHP (config('{key}') gets a new value on each run of the case)").into()));
+                    }
                     overrides = restart.0;
                 }
                 other => break other,
@@ -587,6 +593,9 @@ pub mod rust_backend {
         pub attributes: Vec<(String, Value)>,
         /// Whether its row is in the database: false for `new Model([...])` until `save()`.
         pub exists: bool,
+        /// Its row as last read or written (empty while not saved): what Eloquent keeps as the
+        /// original. The attributes that differ from it are dirty, and `save()` writes only those.
+        pub original: Vec<(String, Value)>,
     }
 
     // Models are PHP objects to the test: an id in their own range, apart from the responses'.
@@ -643,6 +652,31 @@ pub mod rust_backend {
                 STATE.with_borrow_mut(|state| state.models[index as usize] = model);
             }
         }
+    }
+
+    /// data_get of values that may be models: a segment of a model reads it as `$model->name`
+    /// does; anything else as testing.rs's get_path (`*`, `{first}`, `{last}`, arrays).
+    fn model_path(value: &Value, segments: &[&str]) -> Result<Value> {
+        let Some((segment, rest)) = segments.split_first() else { return Ok(value.clone()) };
+        if *segment == "*" {
+            let Array(items) = value else { return Ok(Null) };
+            let found: Vec<Value> = items.iter().map(|(_, item)| model_path(item, rest)).collect::<Result<_>>()?;
+            let flat: Vec<Value> = if rest.contains(&"*") {
+                found.into_iter().filter_map(|item| if let Array(items) = item { Some(items) } else { None }).flatten().map(|(_, item)| item).collect()
+            } else {
+                found
+            };
+            return Ok(Array(flat.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect()));
+        }
+        if model(value).is_some() && !segment.starts_with('{') {
+            return model_path(&model_property(value, segment)?, rest);
+        }
+        let found = match (*segment, value) {
+            ("{first}", Array(items)) => items.first().map(|(_, item)| item),
+            ("{last}", Array(items)) => items.last().map(|(_, item)| item),
+            _ => value.plain_entry(&key_of(segment)),
+        };
+        found.map_or(Ok(Null), |item| model_path(item, rest))
     }
 
     /// An attribute of a model, as `$model->name` reads it.
@@ -705,22 +739,33 @@ pub mod rust_backend {
                 Ok(Array(models))
             }
             2 => {
-                let [table, Array(columns), _] = <[Value; 3]>::try_from(args).map_err(|_| "invalid database step")? else {
+                let [table, Array(columns), connection] = <[Value; 3]>::try_from(args).map_err(|_| "invalid database step")? else {
                     return Err("expected the columns of the rows".into());
                 };
+                default_connection(&connection)?;
                 Ok(Bool(count_rows(&table_of(&table)?, &columns)? > 0))
             }
             3 => {
-                let [table, _] = <[Value; 2]>::try_from(args).map_err(|_| "invalid database step")?;
+                let [table, connection] = <[Value; 2]>::try_from(args).map_err(|_| "invalid database step")?;
+                default_connection(&connection)?;
                 Ok(Int(count_rows(&table_of(&table)?, &[])?))
             }
             4 => {
-                let [model, _] = <[Value; 2]>::try_from(args).map_err(|_| "invalid database step")?;
+                let [model, connection] = <[Value; 2]>::try_from(args).map_err(|_| "invalid database step")?;
+                default_connection(&connection)?;
                 let found = self::model(&model).ok_or("expected a model")?;
                 let info = info(&found.class)?;
                 Ok(Bool(count_rows(info.table, &[(text(info.key), key(&model)?)])? > 0))
             }
             _ => Err(format!("step {step} needs PHP").into()),
+        }
+    }
+
+    /// The evaluator reads the default connection only: an assertion on another one needs PHP.
+    fn default_connection(connection: &Value) -> Result<()> {
+        match connection {
+            Null => Ok(()),
+            other => Err(format!("needs PHP (a database assertion on the connection {}: the evaluator queries the default one)", shown(other)).into()),
         }
     }
 
@@ -735,7 +780,7 @@ pub mod rust_backend {
 
     fn request(args: Vec<Value>) -> Result<Value> {
         use laravel::testing::MakesHttpRequests;
-        let [method, uri, kind, body, headers, user, _guard] = <[Value; 7]>::try_from(args).map_err(|_| "invalid request step")?;
+        let [method, uri, kind, body, headers, user, guard] = <[Value; 7]>::try_from(args).map_err(|_| "invalid request step")?;
         let shown_request = format!("{} {}", string(&method)?, string(&uri)?);
         STATE.with_borrow_mut(|state| state.last_request = shown_request);
         // A restart unwinds to `run`, past the step's own handling of its errors.
@@ -743,7 +788,7 @@ pub mod rust_backend {
             raise(restart);
         }
         if user != Null {
-            acting_as(user, list!["*"]);
+            acting_as(user, list!["*"], &guard)?;
         }
         let app = app()?;
         let method = laravel::http::Method::from_bytes(string(&method)?.as_bytes())?;
@@ -752,16 +797,24 @@ pub mod rust_backend {
         let raw = kind == "raw";
         // $this->jsonApi(): JSON:API's media type.
         let media = if kind == "jsonapi" { "application/vnd.api+json" } else { "application/json" };
-        let mut request = app.request(method.clone(), string(&uri)?);
+        let has_body = matches!(&body, Array(items) if !items.is_empty()) || !matches!(body, Array(_));
+        let reads = method == laravel::http::Method::GET || method == laravel::http::Method::HEAD;
+        let mut uri = string(&uri)?;
+        // $this->call('GET', $uri, $parameters): the parameters go in the query string.
+        if reads && !json && !raw && has_body {
+            let Array(items) = &body else { return Err("the parameters of a GET request are an array".into()) };
+            let pairs = items.iter().map(|(key, value)| Ok((string(key)?, string(value)?))).collect::<Result<Vec<_>>>()?;
+            append_query(&mut uri, &pairs);
+        }
+        let mut request = app.request(method.clone(), uri);
         if json {
             request = request.header("accept", media);
         }
-        let has_body = matches!(&body, Array(items) if !items.is_empty()) || !matches!(body, Array(_));
         if raw {
             if let Text(content) = &body {
                 request = request.body(String::from_utf8_lossy(content).into_owned());
             }
-        } else if method != laravel::http::Method::GET && (json || has_body) {
+        } else if (!reads && (json || has_body)) || (json && has_body) {
             let mut encoded = String::new();
             encode_json(&body, &mut encoded)?;
             if json {
@@ -808,6 +861,23 @@ pub mod rust_backend {
         Ok(Object(id))
     }
 
+    /// A header of $this->withHeader(s)/withToken: the last one of a name wins.
+    fn default_header(name: Value, value: Value) {
+        let lower = string(&name).map(|name| name.to_ascii_lowercase()).unwrap_or_default();
+        STATE.with_borrow_mut(|state| {
+            state.headers.retain(|(other, _)| string(other).map(|other| other.to_ascii_lowercase()).unwrap_or_default() != lower);
+            state.headers.push((name, value));
+        });
+    }
+
+    /// The pairs as the query string of `uri`, after any it has.
+    fn append_query(uri: &mut String, pairs: &[(String, String)]) {
+        for (index, (key, value)) in pairs.iter().enumerate() {
+            let separator = if index == 0 && !uri.contains('?') { '?' } else { '&' };
+            uri.push_str(&format!("{separator}{}={}", url_encode(key, true), url_encode(value, true)));
+        }
+    }
+
     // A form body as the pairs that `form` sends.
     fn serde_form(body: &Value) -> Result<Vec<(String, String)>> {
         let Array(items) = body else { return Err("a form body is an array".into()) };
@@ -818,14 +888,19 @@ pub mod rust_backend {
 
     /// `Sanctum::actingAs($user, $abilities)` and `actingAs($user)`: the requests after it carry a
     /// Sanctum token of the user, as the application in Rust reads them from the database.
-    pub fn acting_as(user: Value, abilities: Value) {
+    pub fn acting_as(user: Value, abilities: Value, guard: &Value) -> Result<()> {
+        if !matches!(guard, Null) && string(guard).ok().as_deref() != Some("sanctum") {
+            return Err(format!("needs PHP (actingAs(..., {}): the application in Rust authenticates the requests with Sanctum tokens)", shown(guard)).into());
+        }
         STATE.with_borrow_mut(|state| {
-            if state.actor.as_ref().is_some_and(|(actor, _)| actor == &user) {
+            // The same user with other abilities gets a new token.
+            if state.actor.as_ref().is_some_and(|(actor, had)| actor == &user && had == &abilities) {
                 return;
             }
             state.actor = Some((user, abilities));
             state.token = None;
         });
+        Ok(())
     }
 
     fn bearer() -> Result<Option<String>> {
@@ -947,12 +1022,20 @@ pub mod rust_backend {
         } else if !states.is_empty() {
             return Err(format!("{class} has no factory").into());
         }
+        // A state's column replaces the definition's before any of them is evaluated: an
+        // overridden closure or parent factory never runs.
         for state in states {
             let (_, state) = info.states.iter().find(|(name, _)| name == state).ok_or_else(|| format!("no state {state} in the factory of {class}"))?;
-            definition.extend(state(&mut faker)?);
+            for (column, attr) in state(&mut faker)? {
+                match definition.iter_mut().find(|(name, _)| *name == column) {
+                    Some(entry) => entry.1 = attr,
+                    None => definition.push((column, attr)),
+                }
+            }
         }
         // A closure of the definition gets the other attributes, after the given ones: Laravel's order.
         let mut closures = Vec::new();
+        let mut replaced: Vec<String> = Vec::new();
         for (column, attr) in definition {
             if given.iter().any(|(name, _)| name == column) {
                 continue;
@@ -969,10 +1052,12 @@ pub mod rust_backend {
                     .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?,
             };
             set(&mut row, column, value);
+            replaced.push(column.to_owned());
         }
         for (column, value) in given {
             let value = if model(&value).is_some() { key(&value)? } else { value };
             set(&mut row, &column, value);
+            replaced.push(column);
         }
         for (column, php) in closures {
             let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
@@ -980,43 +1065,83 @@ pub mod rust_backend {
                 .and_then(|function| invoke(&function, vec![attributes]))
                 .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?;
             set(&mut row, column, value);
+            replaced.push(column.to_owned());
         }
-        if !row.iter().any(|(name, _)| name == info.key) {
-            match info.key_type {
-                "uuid" => set(&mut row, info.key, text(&uuid7())),
-                "ulid" => set(&mut row, info.key, text(&laravel::str::ulid().to_string())),
-                _ => {}
+        // A default no definition, attribute or closure replaced is stored already (getAttributes());
+        // a value set over it is raw input, cast even when it equals the default.
+        let defaults: Vec<(String, Value)> = info
+            .defaults
+            .iter()
+            .filter(|(column, _)| !replaced.iter().any(|name| name == column))
+            .map(|(column, json)| ((*column).to_owned(), parse_json(json.as_bytes()).unwrap_or(Null)))
+            .collect();
+        insert_row(info, row, &defaults, true, None)
+    }
+
+    /// The tail of every insert of a model (a factory's, `Model::create`, `save()` of a new one):
+    /// its key and timestamps when missing, the saving and creating hooks (`events`), the cast of
+    /// each column not `stored` already, the row in, and the model saved: `target` in place, else
+    /// a new one.
+    fn insert_row(info: &ModelInfo, mut row: Vec<(String, Value)>, stored: &[(String, Value)], events: bool, target: Option<&Value>) -> Result<Value> {
+        let set = |row: &mut Vec<(String, Value)>, column: &str, value: Value| {
+            if !row.iter().any(|(name, _)| name == column) {
+                row.push((column.to_owned(), value));
             }
+        };
+        match info.key_type {
+            "uuid" => set(&mut row, info.key, text(&uuid7())),
+            "ulid" => set(&mut row, info.key, text(&laravel::str::ulid().to_string())),
+            _ => {}
         }
         let now = text(&now());
         for column in [info.created_at, info.updated_at].into_iter().flatten() {
-            if !row.iter().any(|(name, _)| name == column) {
-                set(&mut row, column, now.clone());
+            set(&mut row, column, now.clone());
+        }
+        // The hooks get no model: a new one has no row yet.
+        listened(info, if events { &["saving", "creating"] } else { &[] }, &mut row, &Null, stored)?;
+        let attributes = insert(info.table, &row)?;
+        let saved = Model { class: info.class.to_owned(), original: attributes.clone(), attributes, exists: true };
+        let saved = match target {
+            Some(target) => {
+                replace(target, saved);
+                target.clone()
+            }
+            None => remember(saved),
+        };
+        if events {
+            after_event(info, "created", &saved)?;
+            after_event(info, "saved", &saved)?;
+        }
+        Ok(saved)
+    }
+
+    /// The hooks of a write (`saving`, `creating`, `updating`) on its row, then the cast of each
+    /// column not `stored` already with that value: raw input, and what a hook set, as a setter
+    /// would; never a stored value again.
+    fn listened(info: &ModelInfo, hooks: &[&str], row: &mut Vec<(String, Value)>, model: &Value, stored: &[(String, Value)]) -> Result<()> {
+        for hook in hooks {
+            before_event(info, hook, row, model)?;
+        }
+        for (column, value) in row.iter_mut() {
+            if !stored.iter().any(|(name, before)| name == column && before == value) {
+                *value = cast_set(info, column, std::mem::replace(value, Null))?;
             }
         }
-        before_event(info, "saving", &mut row, &Null)?;
-        before_event(info, "creating", &mut row, &Null)?;
-        for (column, value) in &mut row {
-            *value = cast_set(info, column, std::mem::replace(value, Null))?;
-        }
-        let attributes = insert(info.table, &row)?;
-        let created = remember(Model { class: info.class.to_owned(), attributes, exists: true });
-        after_event(info, "created", &created)?;
-        after_event(info, "saved", &created)?;
-        Ok(created)
+        Ok(())
     }
 
     /// Insert a row, PostgreSQL turning each JSON value into its column's type, and read it back.
-    pub fn insert(table: &str, row: &[(String, Value)]) -> Result<Vec<(String, Value)>> {
+    pub fn insert(name: &str, row: &[(String, Value)]) -> Result<Vec<(String, Value)>> {
         let columns: Vec<String> = row.iter().map(|(column, _)| quote(column)).collect::<Result<_>>()?;
-        let table = quote(table)?;
+        let table = quote(name)?;
         let list = columns.join(", ");
         let mut json = String::new();
         encode_json(&Array(row.iter().map(|(column, value)| (text(column), json_value(value))).collect()), &mut json)?;
         let sql = format!(
             "INSERT INTO {table} AS t ({list}) SELECT {list} FROM json_populate_record(NULL::{table}, $1::json) RETURNING row_to_json(t)::text"
         );
-        let rows = query_json(&sql, vec![json])?;
+        let mut rows = query_json(&sql, vec![json])?;
+        as_columns(name, &mut rows)?;
         let Some(Array(attributes)) = rows.into_iter().next() else { return Err(format!("the insert into {table} returned nothing").into()) };
         attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect()
     }
@@ -1054,6 +1179,7 @@ pub mod rust_backend {
         if value == Null {
             return Ok(Null);
         }
+        let cast = cast.strip_prefix("inbound:").unwrap_or(cast);
         match cast.split_once(':').map_or(cast, |(kind, _)| kind) {
             "encrypted" if cast == "encrypted" => Ok(text(&encrypt_string(&string(&value)?)?)),
             "encrypted" => {
@@ -1071,6 +1197,10 @@ pub mod rust_backend {
     /// What `$model->column` reads for a column with a cast of PHP.
     fn cast_get(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
         let Some(&(_, cast)) = info.php_casts.iter().find(|(name, _)| *name == column) else { return Ok(value) };
+        // A cast that only sets (CastsInboundAttributes): PHP reads the stored value.
+        if cast.starts_with("inbound:") {
+            return Ok(value);
+        }
         match cast.split_once(':').map_or(cast, |(kind, _)| kind) {
             _ if value == Null => Ok(Null),
             "encrypted" if cast == "encrypted" => Ok(text(&decrypt_string(&string(&value)?)?)),
@@ -1082,16 +1212,90 @@ pub mod rust_backend {
         }
     }
 
-    /// Update a model's row and its attributes, as `$model->update([...])` and `->forceFill()->save()`.
-    pub fn update(value: &Value, changes: &[(Value, Value)]) -> Result<()> {
+    /// A model not saved yet (`new Model([...])`, `->relation()->make([...])`): the model's
+    /// defaults, under the given attributes cast as a setter casts them, as PHP's model has them.
+    fn unsaved(info: &ModelInfo, attributes: Vec<(String, Value)>) -> Result<Value> {
+        let mut all: Vec<(String, Value)> = info.defaults.iter().map(|(column, json)| ((*column).to_owned(), parse_json(json.as_bytes()).unwrap_or(Null))).collect();
+        for (column, value) in attributes {
+            let value = cast_set(info, &column, value)?;
+            match all.iter_mut().find(|(name, _)| *name == column) {
+                Some(entry) => entry.1 = value,
+                None => all.push((column, value)),
+            }
+        }
+        Ok(remember(Model { class: info.class.to_owned(), attributes: all, exists: false, original: Vec::new() }))
+    }
+
+    /// fill / forceFill / `$model->x = `: each attribute set as stored, its cast applied once,
+    /// here; `save()` writes the ones that differ from the row.
+    pub fn fill(value: &Value, changes: &[(Value, Value)]) -> Result<()> {
         let mut found = model(value).ok_or("expected a model")?;
         let info = info(&found.class)?;
-        let mut row: Vec<(String, Value)> = changes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
-        before_event(info, "saving", &mut row, value)?;
-        before_event(info, "updating", &mut row, value)?;
-        for (column, value) in &mut row {
-            *value = cast_set(info, column, std::mem::replace(value, Null))?;
+        for (column, change) in changes {
+            let name = string(column)?;
+            let stored = cast_set(info, &name, change.clone())?;
+            match found.attributes.iter_mut().find(|(other, _)| *other == name) {
+                Some(entry) => entry.1 = stored,
+                None => found.attributes.push((name, stored)),
+            }
         }
+        replace(value, found);
+        Ok(())
+    }
+
+    /// The attributes that differ from the row: Eloquent's getDirty().
+    fn dirty(found: &Model) -> Result<Vec<(String, Value)>> {
+        let info = info(&found.class)?;
+        Ok(found
+            .attributes
+            .iter()
+            .filter(|(column, value)| found.original.iter().find(|(name, _)| name == column).is_none_or(|(_, before)| !equivalent(info, column, before, value)))
+            .cloned()
+            .collect())
+    }
+
+    /// Eloquent's originalIsEquivalent: the same value, or, for a column without a PHP cast, two
+    /// numbers with the same PHP string (`1` and `'1'`, `1.5` and `'1.5'`, not `1.0E-5` and `'0.00001'`).
+    fn equivalent(info: &ModelInfo, column: &str, before: &Value, value: &Value) -> bool {
+        before == value
+            || (!info.php_casts.iter().any(|(name, _)| *name == column)
+                && before.numeric()
+                && value.numeric()
+                && string(before).ok().is_some_and(|before| string(value).ok().as_deref() == Some(before.as_str())))
+    }
+
+    /// The key of the model's row: the one it was read with, even when a new key is filled.
+    fn row_key(value: &Value) -> Result<Value> {
+        let found = model(value).ok_or("expected a model")?;
+        let key = info(&found.class)?.key;
+        match found.original.iter().find(|(name, _)| name == key) {
+            Some((_, saved)) if found.exists => Ok(saved.clone()),
+            _ => self::key(value),
+        }
+    }
+
+    /// `$model->save()` (`events`) or `->saveQuietly()`, as Eloquent's: a new model's row goes
+    /// in; a saved one's dirty attributes are written, and nothing when none is. A failed write
+    /// leaves the model as it was, its changes still dirty.
+    pub fn save(value: &Value, events: bool) -> Result<()> {
+        let found = model(value).ok_or("expected a model")?;
+        let info = info(&found.class)?;
+        if !found.exists {
+            insert_row(info, found.attributes.clone(), &found.attributes, events, Some(value))?;
+            return Ok(());
+        }
+        let stored = dirty(&found)?;
+        let mut row = stored.clone();
+        if events {
+            before_event(info, "saving", &mut row, value)?;
+        }
+        if row.is_empty() {
+            if events {
+                after_event(info, "saved", value)?;
+            }
+            return Ok(());
+        }
+        listened(info, if events { &["updating"] } else { &[] }, &mut row, value, &stored)?;
         if let Some(updated) = info.updated_at {
             if !row.iter().any(|(name, _)| name == updated) {
                 row.push((updated.to_owned(), text(&now())));
@@ -1102,20 +1306,31 @@ pub mod rust_backend {
         let mut json = String::new();
         encode_json(&Array(row.iter().map(|(column, value)| (text(column), json_value(value))).collect()), &mut json)?;
         let mut key_json = String::new();
-        encode_json(&key(value)?, &mut key_json)?;
+        encode_json(&row_key(value)?, &mut key_json)?;
         let sql = format!(
             "UPDATE {table} AS t SET {} FROM json_populate_record(NULL::{table}, $1::json) AS r WHERE t.{key}::text = ($2::json #>> '{{}}') RETURNING row_to_json(t)::text",
             assignments.join(", "),
             key = quote(info.key)?
         );
-        let rows = query_json(&sql, vec![json, key_json])?;
+        let mut rows = query_json(&sql, vec![json, key_json])?;
+        as_columns(info.table, &mut rows)?;
         if let Some(Array(attributes)) = rows.into_iter().next() {
+            let mut found = model(value).ok_or("expected a model")?;
             found.attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+            found.original = found.attributes.clone();
             replace(value, found);
         }
-        after_event(info, "updated", value)?;
-        after_event(info, "saved", value)?;
+        if events {
+            after_event(info, "updated", value)?;
+            after_event(info, "saved", value)?;
+        }
         Ok(())
+    }
+
+    /// `$model->update([...])`: fill and save, with its events.
+    pub fn update(value: &Value, changes: &[(Value, Value)]) -> Result<()> {
+        fill(value, changes)?;
+        save(value, true)
     }
 
     /// `$model->refresh()`: its attributes as the database has them now.
@@ -1123,11 +1338,13 @@ pub mod rust_backend {
         let mut found = model(value).ok_or("expected a model")?;
         let info = info(&found.class)?;
         let mut key_json = String::new();
-        encode_json(&key(value)?, &mut key_json)?;
+        encode_json(&row_key(value)?, &mut key_json)?;
         let sql = format!("SELECT row_to_json(t)::text FROM {} AS t WHERE t.{}::text = ($1::json #>> '{{}}')", quote(info.table)?, quote(info.key)?);
-        let rows = query_json(&sql, vec![key_json])?;
+        let mut rows = query_json(&sql, vec![key_json])?;
+        as_columns(info.table, &mut rows)?;
         let Some(Array(attributes)) = rows.into_iter().next() else { return Ok(Null) };
         found.attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+        found.original = found.attributes.clone();
         replace(value, found);
         Ok(value.clone())
     }
@@ -1166,7 +1383,7 @@ pub mod rust_backend {
         let (foreign_column, related_column) = (quote(foreign)?, quote(related)?);
         let delete = |only: Option<&[Value]>| -> Result<()> {
             let mut json = String::new();
-            let ids = Array(only.unwrap_or_default().iter().map(|id| (Int(0), json_value(id))).collect());
+            let ids = Array(only.unwrap_or_default().iter().enumerate().map(|(index, id)| (Int(index as i64), json_value(id))).collect());
             encode_json(&array![foreign => json_value(&owner), "ids" => ids], &mut json)?;
             let filter = match only {
                 Some(_) => format!(" AND t.{related_column}::text IN (SELECT jsonb_array_elements_text(($1::jsonb)->'ids'))"),
@@ -1206,7 +1423,23 @@ pub mod rust_backend {
             "sync" | "syncWithoutDetaching" => {
                 let had: Vec<String> = existing()?.iter().map(string).collect::<Result<_>>()?;
                 let wanted: Vec<String> = ids.iter().map(|(id, _)| string(id)).collect::<Result<_>>()?;
-                if operation == "sync" {
+                // sync($ids, false) detaches nothing, as syncWithoutDetaching.
+                let detaching = operation == "sync" && args.get(1) != Some(&Bool(false));
+                // The pivot attributes of an id already attached are updated.
+                for (id, attributes) in ids.iter().filter(|(id, attributes)| !attributes.is_empty() && had.contains(&string(id).unwrap_or_default())) {
+                    let mut row: Vec<(String, Value)> = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
+                    if timestamps && !updated.is_empty() && !row.iter().any(|(name, _)| name == updated) {
+                        row.push((updated.to_owned(), text(&now())));
+                    }
+                    let assignments: Vec<String> = row.iter().map(|(column, _)| Ok(format!("{0} = r.{0}", quote(column)?))).collect::<Result<_>>()?;
+                    let mut values: Vec<(Value, Value)> = row.iter().map(|(column, value)| (text(column), json_value(value))).collect();
+                    values.push((text(foreign), json_value(&owner)));
+                    values.push((text(related), json_value(id)));
+                    let mut json = String::new();
+                    encode_json(&Array(values), &mut json)?;
+                    query_json(&format!("WITH changed AS (UPDATE {pivot} AS t SET {} FROM json_populate_record(NULL::{pivot}, $1::json) AS r WHERE t.{foreign_column} = r.{foreign_column} AND t.{related_column} = r.{related_column} RETURNING 1) SELECT to_json(count(*))::text FROM changed", assignments.join(", ")), vec![json])?;
+                }
+                if detaching {
                     let gone: Vec<Value> = had.iter().filter(|id| !wanted.contains(id)).map(|id| text(id)).collect();
                     if !gone.is_empty() {
                         delete(Some(&gone))?;
@@ -1222,6 +1455,13 @@ pub mod rust_backend {
 
     pub fn count_rows(table: &str, columns: &[(Value, Value)]) -> Result<i64> {
         let table = quote(table)?;
+        // assertDatabaseCount / assertDatabaseEmpty: every row, with nothing to match.
+        if columns.is_empty() {
+            return match query_json(&format!("SELECT to_json(count(*))::text FROM {table}"), Vec::new())?.into_iter().next() {
+                Some(Int(count)) => Ok(count),
+                other => Err(format!("expected a count, got {other:?}").into()),
+            };
+        }
         let mut conditions = Vec::new();
         for (column, value) in columns {
             let column = quote(&string(column)?)?;
@@ -1272,15 +1512,46 @@ pub mod rust_backend {
         let mut values = Vec::with_capacity(rows.len());
         for row in rows {
             let json: Option<String> = row.try_get(0).map_err(|error| error.to_string())?;
-            let mut value = json.and_then(|json| parse_json(json.as_bytes())).unwrap_or(Null);
-            if let Array(columns) = &mut value {
-                for (_, column) in columns.iter_mut() {
-                    timestamp_as_column(column);
-                }
-            }
-            values.push(value);
+            values.push(json.and_then(|json| parse_json(json.as_bytes())).unwrap_or(Null));
         }
         Ok(values)
+    }
+
+    std::thread_local! {
+        static TIMESTAMPS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+    }
+
+    /// The columns of a table whose type is a timestamp, read once.
+    fn timestamp_columns(table: &str) -> Result<Vec<String>> {
+        if let Some(found) = TIMESTAMPS.with_borrow(|known| known.get(table).cloned()) {
+            return Ok(found);
+        }
+        let sql = "SELECT coalesce(json_agg(a.attname::text), '[]'::json)::text FROM pg_attribute a \
+            WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND format_type(a.atttypid, a.atttypmod) LIKE 'timestamp%'";
+        let names = match query_json(sql, vec![quote(table)?])?.into_iter().next() {
+            Some(Array(items)) => items.into_iter().map(|(_, name)| string(&name)).collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
+        TIMESTAMPS.with_borrow_mut(|known| known.insert(table.to_owned(), names.clone()));
+        Ok(names)
+    }
+
+    /// The timestamps of rows of `table` as Laravel reads them; other columns as they are.
+    fn as_columns(table: &str, rows: &mut [Value]) -> Result<()> {
+        let timestamps = timestamp_columns(table)?;
+        if timestamps.is_empty() {
+            return Ok(());
+        }
+        for row in rows {
+            if let Array(columns) = row {
+                for (name, value) in columns.iter_mut() {
+                    if string(name).is_ok_and(|name| timestamps.contains(&name)) {
+                        timestamp_as_column(value);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// row_to_json writes a `timestamp` as `2026-10-01T10:00:00`; PostgreSQL and Laravel read it
@@ -1438,20 +1709,31 @@ pub mod rust_backend {
                 return Ok(found);
             }
             ("count" | "exists" | "doesntExist" | "max" | "min" | "sum" | "avg" | "value" | "pluck", _) => {
-                let column = match args.first() {
-                    Some(column) => quote(&string(column)?)?,
+                let named = args.first().map(string).transpose()?;
+                let column = match &named {
+                    Some(column) => quote(column)?,
                     None => "*".to_owned(),
                 };
                 let select = match name {
+                    // count('email'): the rows whose email is not NULL.
+                    "count" if named.is_some() => format!("to_json(count(t.{column}))"),
                     "count" => "to_json(count(*))".to_owned(),
                     "exists" => "to_json(count(*) > 0)".to_owned(),
                     "doesntExist" => "to_json(count(*) = 0)".to_owned(),
                     "max" | "min" | "sum" | "avg" => format!("to_json({name}(t.{column}))"),
-                    "value" => format!("(array_agg(to_json(t.{column})))[1]"),
+                    // value('name'): the first row's, in the query's order.
+                    "value" => format!("to_json(t.{column})"),
                     _ => format!("coalesce(json_agg(t.{column}), '[]'::json)"),
                 };
+                let limit = if name == "value" { Int(1) } else { limit.clone() };
                 let (sql, binds) = query_sql(&format!("SELECT {select}::text FROM (SELECT * FROM {} AS t", quote(&table)?), &conditions, &orders, &limit)?;
-                let value = query_json(&format!("{sql}) AS t"), binds)?.into_iter().next().unwrap_or(Null);
+                let mut value = query_json(&format!("{sql}) AS t"), binds)?.into_iter().next().unwrap_or(Null);
+                if matches!(name, "value" | "max" | "min" | "pluck") && named.as_ref().is_some_and(|column| timestamp_columns(&table).is_ok_and(|found| found.contains(column))) {
+                    match &mut value {
+                        Array(items) => items.iter_mut().for_each(|(_, item)| timestamp_as_column(item)),
+                        item => timestamp_as_column(item),
+                    }
+                }
                 return Ok(match (name, value) {
                     ("sum", Null) => Int(0),
                     ("pluck", Array(items)) => Array(items),
@@ -1472,7 +1754,12 @@ pub mod rust_backend {
                 return insert_model(&string(&class)?, None, row);
             }
             ("first" | "firstOrFail" | "sole", []) => {
-                let found = query_rows(&class, &table, &conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
+                // sole(): a second row is Laravel's MultipleRecordsFoundException.
+                let rows = query_rows(&class, &table, &conditions, &orders, &Int(if name == "sole" { 2 } else { 1 }))?;
+                if rows.len() > 1 {
+                    return Err(Box::new(Failed(format!("MultipleRecordsFoundException: 2 or more rows of {table} match sole()"))));
+                }
+                let found = rows.into_iter().next().unwrap_or(Null);
                 if found == Null && name != "first" {
                     // Laravel's ModelNotFoundException: a failure of the case, not PHP to run.
                     return Err(Box::new(Failed(format!("No query results for model [{}] (no row of {table} matches)", string(&class).unwrap_or_default()))));
@@ -1529,12 +1816,13 @@ pub mod rust_backend {
             }
             ("get" | "post" | "patch" | "put" | "delete", [uri, ..]) => {
                 let mut uri = string(uri)?;
-                for (index, (_, pair)) in array_items(query).into_iter().enumerate() {
+                let mut pairs = Vec::new();
+                for (_, pair) in array_items(query) {
                     let pair: Vec<Value> = array_items(pair).into_iter().map(|(_, part)| part).collect();
                     let [key, value] = pair.as_slice() else { continue };
-                    let separator = if index == 0 && !uri.contains('?') { '?' } else { '&' };
-                    uri.push_str(&format!("{separator}{}={}", url_encode(&string(key)?, true), url_encode(&string(value)?, true)));
+                    pairs.push((string(key)?, string(value)?));
                 }
+                append_query(&mut uri, &pairs);
                 let body = match (&payload, &data) {
                     (Null, Null) => list![],
                     (Null, data) => array!["data" => data.clone()],
@@ -1649,7 +1937,8 @@ pub mod rust_backend {
                 }
                 ("=" | "!=" | "<>", value) => {
                     binds.push(query_bind(value)?);
-                    let op = if op == "=" { "=" } else { "IS DISTINCT FROM" };
+                    // SQL's <>, as Laravel's query: a NULL column matches neither = nor !=.
+                    let op = if op == "=" { "=" } else { "<>" };
                     sql.push_str(&format!("{column}::text {op} (${}::json #>> '{{}}')", binds.len()));
                 }
                 (other, _) => return Err(format!("->where() with {other}").into()),
@@ -1671,14 +1960,16 @@ pub mod rust_backend {
     /// The rows of a query: models of its class, or plain arrays of `DB::table`.
     fn query_rows(class: &Value, table: &str, conditions: &[Value], orders: &[Value], limit: &Value) -> Result<Vec<Value>> {
         let (sql, binds) = query_sql(&format!("SELECT row_to_json(t)::text FROM {} AS t", quote(table)?), conditions, orders, limit)?;
+        let mut rows = query_json(&sql, binds)?;
+        as_columns(table, &mut rows)?;
         let mut out = Vec::new();
-        for row in query_json(&sql, binds)? {
+        for row in rows {
             let Array(attributes) = row else { continue };
             out.push(match class {
                 Null => Array(attributes),
                 class => {
-                    let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
-                    remember(Model { class: string(class)?, attributes, exists: true })
+                    let attributes: Vec<(String, Value)> = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                    remember(Model { class: string(class)?, original: attributes.clone(), attributes, exists: true })
                 }
             });
         }
@@ -1706,7 +1997,7 @@ pub mod rust_backend {
         match value {
             Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
             Int(number) => Ok(number.to_string()),
-            Float(number) => Ok(number.to_string()),
+            Float(number) => Ok(php_float(*number)),
             Bool(true) => Ok("1".into()),
             Bool(false) | Null => Ok(String::new()),
             other => Err(format!("expected text, got {}", shown(other)).into()),
@@ -1818,6 +2109,11 @@ pub mod rust_backend {
 
     pub fn uuid7() -> String {
         laravel::str::uuid7().to_string()
+    }
+
+    /// Str::uuid() and Faker's uuid: version 4, as Laravel's.
+    pub fn uuid4() -> String {
+        laravel::str::uuid().to_string()
     }
 
     pub fn random_text(length: usize) -> String {
@@ -1994,7 +2290,7 @@ pub mod rust_backend {
                 "postcode" | "postalCode" => format!("{:05}", next_random() % 100_000),
                 "url" => format!("https://{}.example.com/{}", self.pick(WORDS), self.pick(WORDS)),
                 "domainName" => format!("{}.example.com", self.pick(WORDS)),
-                "uuid" => uuid7(),
+                "uuid" => uuid4(),
                 "ipv4" | "localIpv4" => format!("10.{}.{}.{}", next_random() % 255, next_random() % 255, next_random() % 255),
                 "md5" => sha256_hex(&next_random().to_le_bytes())[..32].to_owned(),
                 "sha1" => sha256_hex(&next_random().to_le_bytes())[..40].to_owned(),
@@ -3209,7 +3505,12 @@ pub mod rust_backend {
                                         _ => Vec::new(),
                                     };
                                     attributes.push((text(foreign), attribute(&parent, local)?));
-                                    return create(related, &[], attributes);
+                                    // make(): a model not saved yet; create(): the model's defaults, not its factory.
+                                    if name == "make" {
+                                        let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                                        return unsaved(info(related)?, attributes);
+                                    }
+                                    return create_plain(related, attributes);
                                 }
                             }
                         }
@@ -3283,7 +3584,7 @@ pub mod rust_backend {
                     method(&target, object, name, args)?
                 }
                 Expr::Constant(class, name) => constant(class, name)?,
-                Expr::Static(class, name, args) if short(class) == "Http" && matches!(args.as_slice(), [Expr::Lambda(..)]) => {
+                Expr::Static(class, name, args) if short(class) == "Http" && ["assertSent", "assertNotSent", "recorded"].contains(&name.as_str()) && matches!(args.as_slice(), [Expr::Lambda(..)]) => {
                     let function = self.eval(&args[0])?;
                     let mut matched = 0;
                     let mut recorded = Vec::new();
@@ -3295,8 +3596,8 @@ pub mod rust_backend {
                     }
                     match name.as_str() {
                         "recorded" => Array(recorded),
-                        "assertSent" if matched == 0 => return Err("Http::assertSent(): no request matched".into()),
-                        "assertNotSent" if matched > 0 => return Err(format!("Http::assertNotSent(): {matched} requests matched").into()),
+                        "assertSent" if matched == 0 => return Err(Box::new(Failed("Http::assertSent(): no request matched".into()))),
+                        "assertNotSent" if matched > 0 => return Err(Box::new(Failed(format!("Http::assertNotSent(): {matched} requests matched")))),
                         "assertSent" | "assertNotSent" => Null,
                         _ => return Err(format!("Http::{name}(fn)").into()),
                     }
@@ -3394,10 +3695,10 @@ pub mod rust_backend {
                     let args: Vec<Value> = self.eval_named(args, &format!("{}::__construct", short(class)))?;
                     match (info(class), args.as_slice()) {
                         // new Model([...]): a model not saved yet.
-                        (Ok(info), []) => remember(Model { class: info.class.to_owned(), attributes: Vec::new(), exists: false }),
+                        (Ok(info), []) => unsaved(info, Vec::new())?,
                         (Ok(info), [Array(attributes)]) => {
                             let attributes = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
-                            remember(Model { class: info.class.to_owned(), attributes, exists: false })
+                            unsaved(info, attributes)?
                         }
                         _ => return Err(format!("new {}: a PHP class", short(class)).into()),
                     }
@@ -3406,6 +3707,13 @@ pub mod rust_backend {
                     let left = self.eval(left)?;
                     if *op == "??" {
                         return if left == Null { self.eval(right) } else { Ok(left) };
+                    }
+                    // && and || stop at the left operand, as PHP does.
+                    if *op == "&&" && !left.truthy() {
+                        return Ok(Bool(false));
+                    }
+                    if *op == "||" && left.truthy() {
+                        return Ok(Bool(true));
                     }
                     let right = self.eval(right)?;
                     match *op {
@@ -3807,7 +4115,14 @@ pub mod rust_backend {
                 Text(_) => Int(string(value)?.trim().parse::<f64>().map(|number| number as i64).unwrap_or(0)),
                 other => Int(int_of(other)?),
             },
-            ("(float)", [value]) => Float(string(value)?.trim().parse().unwrap_or(0.0)),
+            // A number keeps its value: string() rounds a float to PHP's 14 digits.
+            ("(float)", [value]) => match value {
+                Float(number) => Float(*number),
+                Int(number) => Float(*number as f64),
+                Bool(flag) => Float(f64::from(u8::from(*flag))),
+                Null => Float(0.0),
+                other => Float(string(other)?.trim().parse().unwrap_or(0.0)),
+            },
             ("(bool)" | "(boolean)", [value]) => Bool(value.truthy()),
             ("(array)", [value]) => match value {
                 Array(_) => value.clone(),
@@ -3854,12 +4169,11 @@ pub mod rust_backend {
                 }
                 sum
             }
+            // With one array, array_map keeps its keys.
             ("array_map", [function @ Callback(_), Array(items)]) => {
-                let keep_keys = items.iter().any(|(key, _)| matches!(key, Text(_)));
                 let mut out = Vec::new();
-                for (index, (key, item)) in items.iter().enumerate() {
-                    let key = if keep_keys { key.clone() } else { Int(index as i64) };
-                    out.push((key, invoke(function, vec![item.clone()])?));
+                for (key, item) in items {
+                    out.push((key.clone(), invoke(function, vec![item.clone()])?));
                 }
                 Array(out)
             }
@@ -3952,7 +4266,7 @@ pub mod rust_backend {
                 }
                 Text(crate::trim_bytes(name, &value.clone().concat_bytes()?, set.as_bytes()).to_vec())
             }
-            ("data_get", [target, path, rest @ ..]) if rest.len() <= 1 => match descend(target, &string(path)?) {
+            ("data_get", [target, path, rest @ ..]) if rest.len() <= 1 => match model_path(target, &string(path)?.split('.').collect::<Vec<_>>())? {
                 Null => rest.first().cloned().unwrap_or(Null),
                 found => found,
             },
@@ -4167,14 +4481,14 @@ pub mod rust_backend {
             ("Http", "assertNothingSent", []) => {
                 let sent = http_sent()?.len();
                 if sent > 0 {
-                    return Err(format!("Http::assertNothingSent(): {sent} requests were sent").into());
+                    return Err(Box::new(Failed(format!("Http::assertNothingSent(): {sent} requests were sent"))));
                 }
                 Null
             }
             ("Http", "assertSentCount", [count]) => {
                 let sent = http_sent()?.len() as i64;
                 if sent != int_of(count)? {
-                    return Err(format!("Http::assertSentCount(): {sent} requests were sent").into());
+                    return Err(Box::new(Failed(format!("Http::assertSentCount(): {sent} requests were sent"))));
                 }
                 Null
             }
@@ -4182,7 +4496,7 @@ pub mod rust_backend {
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
             ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(short(class), name, &args)?,
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
-                acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]));
+                acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]), rest.get(1).unwrap_or(&Null))?;
                 user.clone()
             }
             (_, "create", [Array(attributes)]) if info(class).is_ok() => create_plain(class, attributes.clone())?,
@@ -4200,7 +4514,11 @@ pub mod rust_backend {
             // DB::transaction(fn): the closure, as committed. The evaluator's queries share no
             // connection to hold a transaction on; a closure that throws needs PHP before it rolls
             // anything back.
-            ("DB", "transaction", [callback @ Callback(_), ..]) => invoke(callback, Vec::new())?,
+            ("DB", "transaction", [callback @ Callback(_), ..]) => match invoke(callback, Vec::new()) {
+                Ok(value) => value,
+                Err(error) if error.is::<Restart>() || error.is::<Failed>() => return Err(error),
+                Err(error) => return Err(format!("needs PHP (DB::transaction() whose closure throws: the evaluator can't roll back its writes): {error}").into()),
+            },
             // Schema::hasIndex($table, 'name') by its name, Schema::hasIndex($table, [columns]) by its
             // columns in order; a type to match needs PHP.
             ("Schema", "hasIndex", [table, Array(columns)]) => {
@@ -4239,7 +4557,8 @@ pub mod rust_backend {
                 Null
             }
             ("Str", "random", [Int(length)]) => text(&random_text(*length as usize)),
-            ("Str", "uuid" | "orderedUuid" | "uuid7", []) => text(&uuid7()),
+            ("Str", "uuid", []) => text(&uuid4()),
+            ("Str", "orderedUuid" | "uuid7", []) => text(&uuid7()),
             ("Str", "lower", [value]) => text(&string(value)?.to_lowercase()),
             ("Str", "upper", [value]) => text(&string(value)?.to_uppercase()),
             _ => {
@@ -4450,16 +4769,19 @@ pub mod rust_backend {
                     Ok(jobs.iter().filter(|job| names_class(job, &class)).count())
                 };
                 match (name, args) {
-                    ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class]) | ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class, Callback(_)]) => {
+                    ("assertDispatchedSync" | "assertNotDispatchedSync", _) => {
+                        return Err(format!("needs PHP ({facade}::{name}(): laravel-rust 0.4's fake doesn't record whether a job ran synchronously)").into());
+                    }
+                    ("assertPushed" | "assertDispatched", [class]) | ("assertPushed" | "assertDispatched", [class, Callback(_)]) => {
                         if matching(class, args.get(1))? == 0 {
                             return failed(format!("no {} was recorded", string(class)?));
                         }
                     }
-                    ("assertPushed" | "assertDispatched" | "assertDispatchedSync", [class, times @ Int(_)]) | ("assertPushedTimes" | "assertDispatchedTimes", [class, times]) => {
+                    ("assertPushed" | "assertDispatched", [class, times @ Int(_)]) | ("assertPushedTimes" | "assertDispatchedTimes", [class, times]) => {
                         return count_of(matching(class, None)?, times);
                     }
                     ("assertPushedTimes" | "assertDispatchedTimes", [class]) => return count_of(matching(class, None)?, &Int(1)),
-                    ("assertNotPushed" | "assertNotDispatched" | "assertNotDispatchedSync", [class]) | ("assertNotPushed" | "assertNotDispatched" | "assertNotDispatchedSync", [class, Callback(_)]) => {
+                    ("assertNotPushed" | "assertNotDispatched", [class]) | ("assertNotPushed" | "assertNotDispatched", [class, Callback(_)]) => {
                         let count = matching(class, args.get(1))?;
                         if count > 0 {
                             return failed(format!("{count} {} were recorded", string(class)?));
@@ -4815,8 +5137,8 @@ pub mod rust_backend {
         // $this->...: the test case.
         if *target == Object(u64::MAX) {
             return Ok(match (name, args.as_slice()) {
-                ("actingAs" | "be", [user, ..]) => {
-                    acting_as(user.clone(), list!["*"]);
+                ("actingAs" | "be", [user, rest @ ..]) => {
+                    acting_as(user.clone(), list!["*"], rest.first().unwrap_or(&Null))?;
                     Object(u64::MAX)
                 }
                 ("travelTo", [time]) => {
@@ -4824,16 +5146,18 @@ pub mod rust_backend {
                     Null
                 }
                 ("withHeaders", [Array(values)]) => {
-                    STATE.with_borrow_mut(|state| state.headers.extend(values.iter().cloned()));
+                    for (header, value) in values {
+                        default_header(header.clone(), value.clone());
+                    }
                     Object(u64::MAX)
                 }
                 ("withHeader", [header, value]) => {
-                    STATE.with_borrow_mut(|state| state.headers.push((header.clone(), value.clone())));
+                    default_header(header.clone(), value.clone());
                     Object(u64::MAX)
                 }
                 ("withToken", [token, rest @ ..]) if rest.len() <= 1 => {
                     let kind = rest.first().map(string).transpose()?.unwrap_or_else(|| "Bearer".into());
-                    STATE.with_borrow_mut(|state| state.headers.push((text("Authorization"), text(&format!("{kind} {}", string(token).unwrap_or_default())))));
+                    default_header(text("Authorization"), text(&format!("{kind} {}", string(token).unwrap_or_default())));
                     Object(u64::MAX)
                 }
                 // $this->json($method, $uri, $data, $headers): a JSON request of any method.
@@ -4921,7 +5245,7 @@ pub mod rust_backend {
             // fake()->uuid(), ->word()...: the values Faker makes, random.
             if items.len() == 1 && items[0].0 == text("__faker") {
                 return match (name, args.as_slice()) {
-                    ("uuid", []) => Ok(text(&uuid7())),
+                    ("uuid", []) => Ok(text(&uuid4())),
                     ("word", []) => Ok(text(&random_text(8).to_lowercase())),
                     ("sentence", _) => Ok(text(&format!("{} {}.", random_text(8), random_text(6).to_lowercase()))),
                     ("email" | "safeEmail", []) => Ok(text(&format!("{}@example.com", random_text(10).to_lowercase()))),
@@ -4943,6 +5267,7 @@ pub mod rust_backend {
                         ("assertStatus", [status]) => int_of(status)?,
                         ("assertOk" | "assertSuccessful", _) => 200,
                         ("assertCreated", _) => 201,
+                        ("assertNoContent", [status]) => int_of(status)?,
                         ("assertNoContent", _) => 204,
                         ("assertNotFound", _) => 404,
                         ("assertForbidden", _) => 403,
@@ -4952,6 +5277,9 @@ pub mod rust_backend {
                     let ok = if name == "assertSuccessful" { (200..300).contains(&response.status) } else { response.status == expected };
                     if !ok {
                         return Err(Box::new(Failed(format!("expected the status {expected}, the response was {}", response.status))));
+                    }
+                    if name == "assertNoContent" && response.body.as_ref().is_some_and(|body| !body.is_empty()) {
+                        return Err(Box::new(Failed("expected an empty response body".into())));
                     }
                     target.clone()
                 }
@@ -5027,7 +5355,7 @@ pub mod rust_backend {
             });
         }
         if let Text(time) = target {
-            if name == "toDateTimeString" || name == "toIso8601String" || name == "copy" || name == "utc" || name == "toImmutable" {
+            if name == "toDateTimeString" || name == "copy" || name == "utc" || name == "toImmutable" {
                 return Ok(target.clone());
             }
             if name == "format" {
@@ -5083,24 +5411,15 @@ pub mod rust_backend {
             return Err(format!("->{name}() of {}", short(&class)).into());
         }
         if model(target).is_some_and(|found| !found.exists) {
-            let mut found = model(target).ok_or("expected a model")?;
+            let found = model(target).ok_or("expected a model")?;
             return Ok(match (name, args.as_slice()) {
                 ("forceFill" | "fill", [Array(changes)]) => {
-                    for (column, value) in changes {
-                        let column = string(column)?;
-                        match found.attributes.iter_mut().find(|(name, _)| *name == column) {
-                            Some(entry) => entry.1 = value.clone(),
-                            None => found.attributes.push((column, value.clone())),
-                        }
-                    }
-                    replace(target, found);
+                    fill(target, changes)?;
                     target.clone()
                 }
                 // save(): the row goes in, and the value becomes the saved model.
                 ("save" | "saveQuietly", []) => {
-                    let attributes = found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect();
-                    let saved = create_plain(&found.class, attributes)?;
-                    replace(target, model(&saved).ok_or("expected a model")?);
+                    save(target, name == "save")?;
                     Bool(true)
                 }
                 _ => return Err(format!("->{name}() of a {} not saved yet", short(&found.class)).into()),
@@ -5125,15 +5444,24 @@ pub mod rust_backend {
                     let plain = format!("{}|{plain}", string(&key(&token)?)?);
                     object("Laravel\\Sanctum\\NewAccessToken", vec![("plainTextToken".into(), text(&plain)), ("accessToken".into(), token)])
                 }
+                // update([...]) is fill([...]) and save(): earlier changes go with it.
                 ("update", [Array(changes)]) => {
-                    update(target, changes)?;
+                    fill(target, changes)?;
+                    save(target, true)?;
                     Bool(true)
                 }
                 ("forceFill" | "fill", [Array(changes)]) => {
-                    update(target, changes)?;
+                    fill(target, changes)?;
                     target.clone()
                 }
-                ("save" | "saveQuietly", []) => Bool(true),
+                ("save", []) => {
+                    save(target, true)?;
+                    Bool(true)
+                }
+                ("saveQuietly", []) => {
+                    save(target, false)?;
+                    Bool(true)
+                }
                 // $model->delete(): its deleted_at set under SoftDeletes, else the row gone;
                 // ->forceDelete() removes it. The deleting and deleted events run as for a write.
                 ("delete" | "forceDelete", []) => {
@@ -5146,10 +5474,10 @@ pub mod rust_backend {
                     let gone = if soft {
                         let stamp = info.updated_at.map(|updated| quote(updated).map(|updated| format!(", {updated} = CAST($2 AS timestamp)"))).transpose()?.unwrap_or_default();
                         let sql = format!("WITH gone AS (UPDATE {table} SET deleted_at = CAST($2 AS timestamp){stamp} WHERE {column}::text = $1 RETURNING 1) SELECT to_json(count(*))::text FROM gone");
-                        query_json(&sql, vec![string(&key(target)?)?, now()])?
+                        query_json(&sql, vec![string(&row_key(target)?)?, now()])?
                     } else {
                         let sql = format!("WITH gone AS (DELETE FROM {table} WHERE {column}::text = $1 RETURNING 1) SELECT to_json(count(*))::text FROM gone");
-                        query_json(&sql, vec![string(&key(target)?)?])?
+                        query_json(&sql, vec![string(&row_key(target)?)?])?
                     };
                     if gone.first() == Some(&Int(0)) {
                         return Ok(Bool(false));
@@ -5194,7 +5522,8 @@ pub mod rust_backend {
                 ("count", []) => Int(items.len() as i64),
                 ("pluck", [path]) => {
                     let path = string(path)?;
-                    Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), descend(item, &path))).collect())
+                    let segments: Vec<&str> = path.split('.').collect();
+                    Array(items.iter().enumerate().map(|(i, (_, item))| Ok((Int(i as i64), model_path(item, &segments)?))).collect::<Result<_>>()?)
                 }
                 ("sort", []) => {
                     let mut sorted = items.clone();

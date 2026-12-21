@@ -55,14 +55,7 @@ pub fn generate(
             continue;
         }
         if let (Some(left_out), Some(cases)) = (excluded.get(&path), row["cases"].as_array_mut()) {
-            // A dataset adds its row to the name.
-            cases.retain(|case| {
-                let name = case[1].as_str().unwrap_or("");
-                !left_out.iter().any(|test| {
-                    name.strip_prefix(test.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with "))
-                })
-            });
+            cases.retain(|case| !excluded_case(case[1].as_str().unwrap_or(""), left_out));
         }
         let cases = row["cases"].as_array().context("manifest cases")?;
         let isolated = fresh.contains(&path.as_str()) || cases.iter().any(|case| case[2].as_str() == Some("isolated"));
@@ -279,6 +272,11 @@ fn write_shared<'a>(dir: &Path, mode: usize, functions: impl Iterator<Item = &'a
     Ok(())
 }
 
+/// Whether a case is one of the tests phpunit.xml leaves out: a dataset adds its row to the name.
+pub fn excluded_case(name: &str, left_out: &[String]) -> bool {
+    left_out.iter().any(|test| name.strip_prefix(test.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(" with ")))
+}
+
 pub fn shared_files(dir: &Path) -> [PathBuf; 2] {
     SHARED_FILES.map(|name| dir.join(name))
 }
@@ -299,9 +297,21 @@ fn read_shared(dir: &Path) -> Result<Shared> {
     Ok(shared)
 }
 
-/// The PHP functions a translated file declares in its `php_items!`, and those of the shared
-/// helpers files: the application in Rust runs the ones its evaluator reads.
-pub fn php_functions(dir: &Path, code: &str) -> Result<Vec<String>> {
+/// The PHP functions of the shared helpers files, read once for every translated file: with
+/// each file's own (file_php_functions), the ones the application in Rust's evaluator runs.
+pub fn shared_php_functions(dir: &Path) -> Result<Vec<String>> {
+    let mut functions = Vec::new();
+    for name in shared_files(dir).iter().filter(|path| path.is_file()) {
+        let text = fs::read_to_string(name)?;
+        if let Some((_, items)) = text.split_once("\nnamespace PestRustUnit;\n") {
+            functions.extend(top_level(items, "function ").into_iter().filter(|item| item.starts_with("function ")));
+        }
+    }
+    Ok(functions)
+}
+
+/// The PHP functions a translated file declares in its `php_items!`.
+pub fn file_php_functions(code: &str) -> Result<Vec<String>> {
     let mut functions = Vec::new();
     let mut rest = code;
     while let Some(at) = rest.find("\nphp_items") {
@@ -312,12 +322,6 @@ pub fn php_functions(dir: &Path, code: &str) -> Result<Vec<String>> {
         let text = text.split_once("\n//functions\n").map_or(text, |(_, functions)| functions);
         functions.extend(top_level(text, "function ").into_iter().filter(|item| item.starts_with("function ")));
         rest = after;
-    }
-    for name in shared_files(dir).iter().filter(|path| path.is_file()) {
-        let text = fs::read_to_string(name)?;
-        if let Some((_, items)) = text.split_once("\nnamespace PestRustUnit;\n") {
-            functions.extend(top_level(items, "function ").into_iter().filter(|item| item.starts_with("function ")));
-        }
     }
     Ok(functions)
 }
@@ -574,8 +578,30 @@ fn resolve(text: &str, names: &[&str]) -> String {
     out
 }
 
+/// The length of any PHP string or comment that starts here: php_literal's, a double-quoted
+/// string with its escapes, or a heredoc up to its closing label.
+pub(crate) fn skip_php_literal(rest: &str) -> Option<usize> {
+    if let Some(length) = php_literal(rest) {
+        return Some(length);
+    }
+    if rest.starts_with('"') {
+        let mut escaped = false;
+        return Some(
+            rest[1..]
+                .char_indices()
+                .find(|(_, c)| {
+                    let end = *c == '"' && !escaped;
+                    escaped = *c == '\\' && !escaped;
+                    end
+                })
+                .map_or(rest.len(), |(i, _)| i + 2),
+        );
+    }
+    rest.starts_with("<<<").then(|| document(rest, 3 + usize::from(rest.starts_with("<<<\""))))
+}
+
 /// The length of the single-quoted string, nowdoc or comment that starts here.
-fn php_literal(rest: &str) -> Option<usize> {
+pub(crate) fn php_literal(rest: &str) -> Option<usize> {
     if rest.starts_with('\'') {
         let mut escaped = false;
         return Some(

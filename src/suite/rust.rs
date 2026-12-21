@@ -76,6 +76,12 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
         .filter(|(path, row)| source::selected(&targets, path) && row["cases"].as_array().is_some_and(|c| !c.is_empty()))
         .collect();
     ensure!(files.iter().any(|(path, _)| source::selected(only, path)), "No translated test of [rust] tests is selected");
+    // A test deleted after its translation keeps its row: the PHP path refuses it too.
+    for (path, _) in &files {
+        ensure!(suite.root.join(path.as_str()).is_file(), "Missing test {path}: translate the suite again");
+    }
+    // The cases of the groups phpunit.xml leaves out, which the PHP path drops too.
+    let excluded = suite.excluded()?;
     let krate = suite.resolve(&backend.krate).canonicalize().context("The [rust] crate does not exist")?;
     let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
@@ -120,9 +126,14 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
     write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
-    // The application's versions of the crates they share.
-    if !home.join("Cargo.lock").is_file() && krate.join("Cargo.lock").is_file() {
-        fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;
+    // The application's versions of the crates they share, again whenever its lockfile changes.
+    if krate.join("Cargo.lock").is_file() {
+        let digest = super::digest(&krate.join("Cargo.lock"))?;
+        let mark = home.join("app-lock.sha256");
+        if !home.join("Cargo.lock").is_file() || fs::read_to_string(&mark).ok().as_deref() != Some(digest.as_str()) {
+            fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;
+            fs::write(&mark, &digest)?;
+        }
     }
 
     let mut rust = String::from(
@@ -149,10 +160,10 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
         // A database of its own beside the PHP one, on the same server.
         let php = php_env(suite);
         let get = |key: &str, default: &str| php.get(key).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| default.to_string());
-        let password = php.get("DB_PASSWORD").filter(|v| !v.is_empty()).map(|p| format!(":{p}")).unwrap_or_default();
+        let password = php.get("DB_PASSWORD").filter(|v| !v.is_empty()).map(|p| format!(":{}", userinfo(p))).unwrap_or_default();
         env.insert(
             "DATABASE_URL".into(),
-            format!("postgres://{}{password}@{}:{}/{}_rust", get("DB_USERNAME", "postgres"), get("DB_HOST", "127.0.0.1"), get("DB_PORT", "5432"), suite.config.database),
+            format!("postgres://{}{password}@{}:{}/{}_rust", userinfo(&get("DB_USERNAME", "postgres")), get("DB_HOST", "127.0.0.1"), get("DB_PORT", "5432"), suite.config.database),
         );
     }
     let mut envs = String::new();
@@ -168,20 +179,25 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     // chosen when it runs: another choice of files does not build the tests again.
     let mut cases = 0;
     let mut chosen = Vec::new();
-    let mut functions = std::collections::BTreeSet::new();
+    // The shared helpers' functions once, then each file's own.
+    let mut functions: std::collections::BTreeSet<String> = source::shared_php_functions(&suite.tests)?.into_iter().collect();
+    let mut names = std::collections::HashSet::new();
     for (index, (path, row)) in files.iter().enumerate() {
         let file = source::rust_path(&suite.tests, path)?;
         let code = fs::read_to_string(&file).with_context(|| format!("Cannot read {}: translate the suite again", file.display()))?;
-        functions.extend(source::php_functions(&suite.tests, &code)?);
+        functions.extend(source::file_php_functions(&code)?);
         let code = source::raising(&code).with_context(|| format!("Cannot read the Rust of {}", file.display()))?;
         writeln!(rust, "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}")?;
         let stem = Path::new(path.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("test");
         for case in row["cases"].as_array().into_iter().flatten() {
             let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {path}") };
+            if excluded.get(path.as_str()).is_some_and(|left_out| source::excluded_case(name, left_out)) {
+                continue;
+            }
             let call = if code.contains(&format!("pub async fn {function}(")) { format!("|| run(f{index}::{function}())") } else { format!("f{index}::{function}") };
-            writeln!(rust, "// {name}\n#[test]\nfn {stem}__{function}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
+            let test = test_name(stem, function, index, &mut names);
+            writeln!(rust, "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
             cases += 1;
-            let test = format!("{stem}__{function}");
             if source::selected(only, path) && (backend.cases.is_empty() || backend.cases.iter().any(|case| test.contains(case.as_str()))) {
                 chosen.push(test);
             }
@@ -336,25 +352,46 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
                 at += 8;
                 continue;
             }
-            // The parameters, up to the parenthesis that closes them.
+            // The parameters, up to the parenthesis that closes them; brackets in strings and
+            // comments don't count.
             let mut depth = 0;
-            let mut close = end;
-            for (offset, byte) in bytes[end..].iter().enumerate() {
-                match byte {
+            let mut close = None;
+            let mut i = end;
+            while i < bytes.len() {
+                if let Some(length) = literal_at(code, i) {
+                    i += length.max(1);
+                    continue;
+                }
+                match bytes[i] {
                     b'(' | b'[' => depth += 1,
                     b')' | b']' => {
                         depth -= 1;
                         if depth == 0 {
-                            close = end + offset;
+                            close = Some(i);
                             break;
                         }
                     }
                     _ => {}
                 }
+                i += 1;
             }
+            let Some(close) = close else {
+                at = end + 1;
+                continue;
+            };
             let mut params = Vec::new();
             let (mut part, mut level) = (String::new(), 0);
-            for c in code[end + 1..close].chars().chain([',']) {
+            let inner = &code[end + 1..close];
+            let mut j = 0;
+            while j <= inner.len() {
+                if let Some(length) = (j < inner.len()).then(|| literal_at(inner, j)).flatten() {
+                    let length = length.max(1).min(inner.len() - j);
+                    part.push_str(&inner[j..j + length]);
+                    j += length;
+                    continue;
+                }
+                let c = inner[j..].chars().next().unwrap_or(',');
+                j += c.len_utf8().max(usize::from(j == inner.len()));
                 match c {
                     '(' | '[' => level += 1,
                     ')' | ']' => level -= 1,
@@ -391,6 +428,37 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
     out
 }
 
+/// The length of the PHP string or comment that starts at `at`, if one does.
+fn literal_at(code: &str, at: usize) -> Option<usize> {
+    if !matches!(code.as_bytes().get(at), Some(b'\'' | b'"' | b'/' | b'#' | b'<')) {
+        return None;
+    }
+    source::skip_php_literal(&code[at..])
+}
+
+/// The test function of a case: `{stem}__{function}`, a Rust identifier, with the file's index
+/// when another folder has a file of the same name and case.
+fn test_name(stem: &str, function: &str, index: usize, taken: &mut std::collections::HashSet<String>) -> String {
+    let mut stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if stem.is_empty() || stem.starts_with(|c: char| c.is_ascii_digit()) {
+        stem.insert(0, '_');
+    }
+    let mut name = format!("{stem}__{function}");
+    if !taken.insert(name.clone()) {
+        name = format!("{stem}_{index}__{function}");
+        taken.insert(name.clone());
+    }
+    name
+}
+
+/// A user or password in a URL's userinfo, percent-encoded (RFC 3986).
+fn userinfo(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { (byte as char).to_string() } else { format!("%{byte:02X}") })
+        .collect()
+}
+
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     if fs::read(path).ok().as_deref() != Some(content) {
         if let Some(parent) = path.parent() {
@@ -415,7 +483,16 @@ fn app_package(krate: &Path) -> Result<(String, String)> {
         toml::Value::String(version) => format!("version = {version:?}"),
         spec => match (spec.get("version"), spec.get("path"), spec.get("git")) {
             (_, Some(path), _) => format!("path = {:?}", krate.join(path.as_str().unwrap_or_default()).display().to_string()),
-            (_, _, Some(git)) => format!("git = {git}"),
+            (_, _, Some(git)) => {
+                // The revision the application pins, else the default branch would build.
+                let mut requirement = format!("git = {git}");
+                for key in ["rev", "tag", "branch"] {
+                    if let Some(value) = spec.get(key) {
+                        write!(requirement, ", {key} = {value}")?;
+                    }
+                }
+                requirement
+            }
             (Some(version), _, _) => format!("version = {version}"),
             _ => bail!("Cannot read the laravel-rust requirement of the [rust] crate"),
         },
@@ -435,19 +512,54 @@ fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
     }
     let output = command.output().context("Cannot start pg_dump")?;
     ensure!(output.status.success(), "pg_dump of {} failed: {}", suite.config.database, String::from_utf8_lossy(&output.stderr).trim());
+    Ok(clean_schema(&String::from_utf8(output.stdout)?).into_bytes())
+}
+
+// pg_dump's psql commands, settings and comments go; they come only between statements, so a
+// line inside one (a function's body, a string of several lines) stays as it is.
+fn clean_schema(dump: &str) -> String {
     let mut sql = String::new();
-    for line in String::from_utf8(output.stdout)?.lines() {
+    let mut open = false;
+    let mut dollar: Option<String> = None;
+    for line in dump.lines() {
+        let between = !open && dollar.is_none();
         let skip = line.starts_with("--") || line.starts_with('\\') || line.starts_with("SET ") || line.starts_with("SELECT pg_catalog.set_config") || line.is_empty();
-        if !skip {
-            sql.push_str(line);
-            sql.push('\n');
+        if between && skip {
+            continue;
         }
+        sql.push_str(line);
+        sql.push('\n');
+        dollar_quotes(line, &mut dollar);
+        open = dollar.is_some() || !line.trim_end().ends_with(';');
     }
-    Ok(sql.into_bytes())
+    sql
+}
+
+// The dollar quote ($$ or $tag$) a line leaves open, after the one it was in.
+fn dollar_quotes(line: &str, open: &mut Option<String>) {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'$' {
+            let tag_end = bytes[at + 1..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map(|n| at + 1 + n);
+            if let Some(end) = tag_end.filter(|end| bytes[*end] == b'$' && !bytes.get(at + 1).is_some_and(u8::is_ascii_digit)) {
+                let tag = &line[at..=end];
+                match open {
+                    Some(current) if current == tag => *open = None,
+                    Some(_) => {}
+                    None => *open = Some(tag.to_owned()),
+                }
+                at = end + 1;
+                continue;
+            }
+        }
+        at += 1;
+    }
 }
 
 // The database connection of the PHP tests: the application's .env, its .env.testing, the
-// <env> of phpunit.xml, the suite's [env] and this process's environment, each over the one before.
+// <env> of phpunit.xml, this process's environment and the suite's [env], each over the one
+// before, as the PHP tests get them (the suite's [env] is set last when it starts PHP).
 fn php_env(suite: &Suite) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for name in [".env", ".env.testing"] {
@@ -469,11 +581,62 @@ fn php_env(suite: &Suite) -> BTreeMap<String, String> {
             }
         }
     }
-    env.extend(suite.config.env.clone());
     for key in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.to_string(), value);
         }
     }
+    env.extend(suite.config.env.clone());
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signatures_skip_brackets_in_strings() {
+        let found = php_functions("<?php\nfunction helper($prefix = '(', $end = \")\") {}\nfunction last($a = [1, 2]) {}\n");
+        assert_eq!(found, vec![
+            ("helper".to_string(), vec![("prefix".to_string(), "'('".to_string()), ("end".to_string(), "\")\"".to_string())]),
+            ("last".to_string(), vec![("a".to_string(), "[1, 2]".to_string())]),
+        ]);
+        // No closing parenthesis: skipped, not a panic.
+        assert!(php_functions("<?php\nfunction broken($a = '(' ").is_empty());
+    }
+
+    #[test]
+    fn test_names_are_identifiers_and_unique() {
+        let mut taken = std::collections::HashSet::new();
+        assert_eq!(test_name("UserTest", "it_saves", 0, &mut taken), "UserTest__it_saves");
+        assert_eq!(test_name("UserTest", "it_saves", 3, &mut taken), "UserTest_3__it_saves");
+        assert_eq!(test_name("user-profileTest", "it_saves", 4, &mut taken), "user_profileTest__it_saves");
+        assert_eq!(test_name("2faTest", "it_saves", 5, &mut taken), "_2faTest__it_saves");
+    }
+
+    #[test]
+    fn userinfo_is_percent_encoded() {
+        assert_eq!(userinfo("a/b:c@d"), "a%2Fb%3Ac%40d");
+        assert_eq!(userinfo("plain-user_1.x~"), "plain-user_1.x~");
+    }
+
+    #[test]
+    fn schema_keeps_function_bodies() {
+        let dump = "SET statement_timeout = 0;\n-- comment\n\nCREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\nSET LOCAL search_path TO reporting;\n-- inside\n\nEND;\n$body$ LANGUAGE plpgsql;\n\nCREATE TABLE t (\n    note text DEFAULT '\n-- kept'\n);\n";
+        assert_eq!(
+            clean_schema(dump),
+            "CREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\nSET LOCAL search_path TO reporting;\n-- inside\n\nEND;\n$body$ LANGUAGE plpgsql;\nCREATE TABLE t (\n    note text DEFAULT '\n-- kept'\n);\n"
+        );
+    }
+
+    #[test]
+    fn git_requirements_keep_their_revision() {
+        let dir = std::env::temp_dir().join(format!("laravel-test-app-package-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = { git = \"https://example.com/laravel-rust\", rev = \"abc123\" }\n").unwrap();
+        let (package, requirement) = app_package(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(package, "api");
+        assert_eq!(requirement, "git = \"https://example.com/laravel-rust\", rev = \"abc123\"");
+    }
 }

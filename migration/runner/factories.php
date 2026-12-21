@@ -54,6 +54,19 @@ function rustValue(mixed $value): ?string
     };
 }
 
+// Hash::make($plain) as the application's hasher makes it, but the same on every run for bcrypt:
+// a new salt each time would change factories.rs, and the test crate would build again.
+function stableHash(mixed $plain): string
+{
+    if (!is_string($plain)) throw new InvalidArgumentException('a string to hash');
+    if (config('hashing.driver', 'bcrypt') !== 'bcrypt') return Illuminate\Support\Facades\Hash::make($plain);
+    $rounds = (int) config('hashing.bcrypt.rounds', 12);
+    $salt = substr(strtr(base64_encode(hash('sha256', $plain, true)), '+', '.'), 0, 22);
+    $hash = crypt($plain, sprintf('$2y$%02d$', $rounds).$salt);
+    if (strlen($hash) !== 60) return Illuminate\Support\Facades\Hash::make($plain);
+    return $hash;
+}
+
 function phpComment(Node $node): string
 {
     $php = preg_replace('/\s+/', ' ', (new Standard)->prettyPrintExpr($node));
@@ -126,6 +139,8 @@ final class FactoryTranslator
         if (!$ok) return false;
         if (($node instanceof E\StaticCall || $node instanceof E\FuncCall) && !$node->name instanceof Node\Name && !$node->name instanceof Node\Identifier) return false;
         if ($node instanceof E\StaticCall && !$node->class instanceof Node\Name) return false;
+        // self::, static:: and parent:: name the factory, which this script is not.
+        if ($node instanceof E\StaticCall && in_array(strtolower($node->class->toString()), ['self', 'static', 'parent'], true)) return false;
         foreach ($node->getSubNodeNames() as $name) {
             foreach (is_array($node->$name) ? $node->$name : [$node->$name] as $child) {
                 if ($child instanceof Node && !$this->pure($child)) return false;
@@ -141,7 +156,16 @@ final class FactoryTranslator
             $body = $expr instanceof E\ArrowFunction ? $expr->expr
                 : (count($expr->stmts) === 1 && $expr->stmts[0] instanceof T\Return_ ? $expr->stmts[0]->expr : null);
             if ($body instanceof E\PropertyFetch && $body->var instanceof E\MethodCall && $body->var->name instanceof Node\Identifier &&
-                $body->var->name->toString() === 'create' && !$body->var->args) $body = $body->var->var;
+                $body->var->name->toString() === 'create' && !$body->var->args) {
+                // ->create()->id is the parent's key; another property (->email) runs as PHP.
+                $class = $this->parentFactory($body->var->var);
+                if ($class === null || !$body->name instanceof Node\Identifier) return null;
+                try {
+                    return $body->name->toString() === (new $class)->getKeyName() ? $class : null;
+                } catch (Throwable) {
+                    return null;
+                }
+            }
             return $body instanceof E ? $this->parentFactory($body) : null;
         }
         if ($expr instanceof E\StaticCall && $expr->class instanceof Node\Name && $expr->name instanceof Node\Identifier &&
@@ -197,17 +221,6 @@ final class FactoryTranslator
         } elseif ($call instanceof E\MethodCall && $call->name instanceof Node\Identifier) {
             $name = $call->name->toString();
             $base = $call->var;
-            foreach ($call->args as $arg) {
-                if (!$arg instanceof Node\Arg || $arg->unpack || $arg->name) return null;
-                try {
-                    $rust = rustValue($this->constant($arg->value));
-                } catch (Throwable) {
-                    // randomElement(Type::array()): a pure expression gives the same values each time.
-                    $rust = $this->pure($arg->value) ? rustValue(eval('return '.(new Standard)->prettyPrintExpr($arg->value).';')) : null;
-                }
-                if ($rust === null) return null;
-                $args[] = $rust;
-            }
         }
         if ($name !== null) {
             if ($base instanceof E\MethodCall && $base->name instanceof Node\Identifier && $base->name->toString() === 'unique' && !$base->args) {
@@ -217,6 +230,27 @@ final class FactoryTranslator
             $isFaker = ($base instanceof E\FuncCall && $base->name instanceof Node\Name && $base->name->toString() === 'fake' && !$base->args) ||
                 ($base instanceof E\PropertyFetch && $base->var instanceof E\Variable && $base->var->name === 'this' &&
                     $base->name instanceof Node\Identifier && $base->name->toString() === 'faker');
+            // Only Faker's arguments are evaluated here: any other call's run in the application.
+            if ($isFaker && $call instanceof E\MethodCall) {
+                foreach ($call->args as $arg) {
+                    if (!$arg instanceof Node\Arg || $arg->unpack || $arg->name) return null;
+                    try {
+                        $rust = rustValue($this->constant($arg->value));
+                    } catch (Throwable) {
+                        $rust = null;
+                    }
+                    // randomElement(Type::array()): a pure expression gives the same values each time.
+                    if ($rust === null && $this->pure($arg->value)) {
+                        try {
+                            $rust = rustValue(eval('return '.(new Standard)->prettyPrintExpr($arg->value).';'));
+                        } catch (Throwable) {
+                            $rust = null;
+                        }
+                    }
+                    if ($rust === null) return null;
+                    $args[] = $rust;
+                }
+            }
             if ($isFaker) {
                 return 'faker.value('.rustString($name).', &['.implode(', ', $args).'], '.($unique ? 'true' : 'false').')?';
             }
@@ -228,14 +262,15 @@ final class FactoryTranslator
                 $length = $this->value($expr->args[0]->value);
                 return $length === null ? null : "text(&random_text(int_of(&$length)? as usize))";
             }
-            if ($class === 'Illuminate\Support\Str' && in_array($method, ['uuid', 'orderedUuid', 'uuid7'], true) && !$expr->args) return 'text(&uuid7())';
+            if ($class === 'Illuminate\Support\Str' && $method === 'uuid' && !$expr->args) return 'text(&uuid4())';
+            if ($class === 'Illuminate\Support\Str' && in_array($method, ['orderedUuid', 'uuid7'], true) && !$expr->args) return 'text(&uuid7())';
             if ($class === 'Illuminate\Support\Str' && in_array($method, ['lower', 'upper'], true) && count($expr->args) === 1) {
                 $inner = $this->value($expr->args[0]->value);
                 return $inner === null ? null : "text(&string(&$inner)?.to_{$method}case())";
             }
             if (in_array($class, ['Illuminate\Support\Facades\Hash'], true) && $method === 'make' && count($expr->args) === 1) {
                 try {
-                    return rustValue(Illuminate\Support\Facades\Hash::make($this->constant($expr->args[0]->value)));
+                    return rustValue(stableHash($this->constant($expr->args[0]->value)));
                 } catch (Throwable) {
                     return null;
                 }
@@ -248,7 +283,7 @@ final class FactoryTranslator
             if ($function === 'now' && !$expr->args) return 'text(&now())';
             if ($function === 'bcrypt' && count($expr->args) === 1) {
                 try {
-                    return rustValue(bcrypt($this->constant($expr->args[0]->value)));
+                    return rustValue(stableHash($this->constant($expr->args[0]->value)));
                 } catch (Throwable) {
                     return null;
                 }
@@ -326,7 +361,10 @@ $translator = new FactoryTranslator;
 $factories = [];
 $directory = $root.'/database/factories';
 if (is_dir($directory)) {
-    $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));
+    $files = iterator_to_array(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS)), false);
+    // In order of path, so that the choice below is the same on every machine.
+    usort($files, fn ($a, $b) => strcmp($a->getPathname(), $b->getPathname()));
+    $candidates = [];
     foreach ($files as $file) {
         if (!str_ends_with($file->getFilename(), 'Factory.php')) continue;
         $ast = $parser->parse(file_get_contents($file->getPathname()));
@@ -340,8 +378,22 @@ if (is_dir($directory)) {
             } catch (Throwable) {
                 continue;
             }
-            $factories[$model] = [$name, substr($file->getPathname(), strlen($root) + 1), $class];
+            $candidates[$model][] = [$name, substr($file->getPathname(), strlen($root) + 1), $class];
         }
+    }
+    // Several factories of one model: the one Model::factory() resolves, else the first by path.
+    foreach ($candidates as $model => $found) {
+        $chosen = $found[0];
+        if (count($found) > 1) {
+            try {
+                $resolved = get_class($model::factory());
+                foreach ($found as $candidate) {
+                    if ($candidate[0] === $resolved) $chosen = $candidate;
+                }
+            } catch (Throwable) {
+            }
+        }
+        $factories[$model] = $chosen;
     }
 }
 
@@ -391,7 +443,7 @@ foreach ($classes as $class) {
     };
     $defaults = [];
     foreach ($model->getAttributes() as $column => $value) {
-        $defaults[] = '('.rustString($column).', '.rustString(json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: 'null').')';
+        $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) === false ? 'null' : $json).')';
     }
     // The belongsToMany relations, for ->relation()->attach(): methods that declare the return type.
     $relations = [];
@@ -434,13 +486,17 @@ foreach ($classes as $class) {
         // Columns whose cast is PHP: `encrypted` (and `encrypted:array`...), which the evaluator
         // does with the tests' key, and the cast classes of the application (CastsAttributes,
         // Castable), which a helper `Class::set` / `Class::get` does.
-        'php_casts' => array_filter($model->getCasts(), fn ($cast) => is_string($cast) && (
+        // A cast that only sets (CastsInboundAttributes) is marked `inbound:`: reading gives the stored value.
+        'php_casts' => array_map(fn ($cast) => class_exists($base = explode(':', $cast)[0]) &&
+            is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes::class) &&
+            !is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class) ? "inbound:$cast" : $cast,
+        array_filter($model->getCasts(), fn ($cast) => is_string($cast) && (
             str_starts_with($cast, 'encrypted') || (class_exists($base = explode(':', $cast)[0]) && (
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class) ||
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes::class) ||
                 is_subclass_of($base, Illuminate\Contracts\Database\Eloquent\Castable::class)
             ))
-        )),
+        ))),
         // The listeners of the model's events that are the application's code (its observers and
         // the closures of its models), and its global scopes: the evaluator runs none of them.
         'events' => modelListeners($class, $root),
@@ -472,14 +528,20 @@ foreach ($models as $class => $info) {
             $functions .= "// $factoryClass::definition() ($path)\nfn {$ident}_definition(faker: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Ok(vec![\n$columns\n    ])\n}\n\n";
             $factory = "Some({$ident}_definition)";
         } else {
-            $functions .= "// $factoryClass::definition() ($path) has no Rust form: its tests need PHP.\n\n";
+            // Its factory()->create() needs PHP, rather than a model without the definition.
+            $functions .= "// $factoryClass::definition() ($path) has no Rust form: its tests need PHP.\nfn {$ident}_definition(_: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Err(".rustString("needs PHP ($factoryClass::definition() has no Rust form)").".into())\n}\n\n";
+            $factory = "Some({$ident}_definition)";
         }
         foreach ($node->getMethods() as $method) {
             $name = $method->name->toString();
             if ($name === 'definition' || !$method->isPublic() || $method->isStatic() || !($array = stateArray($method))) continue;
             $stateColumns = rustColumns($translator, $array, '        ');
-            if ($stateColumns === null) continue;
             $function = $ident.'_'.rustIdent($name);
+            if ($stateColumns === null) {
+                $functions .= "// $factoryClass::$name() has no Rust form: its tests need PHP.\nfn $function(_: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Err(".rustString("needs PHP ($factoryClass::$name() has no Rust form)").".into())\n}\n\n";
+                $states[] = '('.rustString($name).", $function)";
+                continue;
+            }
             $functions .= "// $factoryClass::$name()\nfn $function(faker: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Ok(vec![\n$stateColumns\n    ])\n}\n\n";
             $states[] = '('.rustString($name).", $function)";
         }
@@ -502,10 +564,21 @@ fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and cons
 function modelListeners(string $class, string $root): array
 {
     $events = ['creating', 'created', 'updating', 'updated', 'saving', 'saved', 'deleting', 'deleted', 'restoring', 'restored', 'forceDeleting', 'forceDeleted'];
-    $listeners = app('events')->getRawListeners();
+    $dispatcher = app('events');
+    $listeners = $dispatcher->getRawListeners();
+    // Listeners of a pattern, `eloquent.creating: *`, which the dispatcher keeps apart.
+    $wildcards = [];
+    if ($dispatcher instanceof Illuminate\Events\Dispatcher && property_exists($dispatcher, 'wildcards')) {
+        $wildcards = (fn () => $this->wildcards)->call($dispatcher);
+    }
     $out = [];
     foreach ($events as $event) {
-        foreach ($listeners["eloquent.$event: $class"] ?? [] as $listener) {
+        $eventName = "eloquent.$event: $class";
+        $matching = $listeners[$eventName] ?? [];
+        foreach ($wildcards as $pattern => $patternListeners) {
+            if (Illuminate\Support\Str::is($pattern, $eventName)) array_push($matching, ...$patternListeners);
+        }
+        foreach ($matching as $listener) {
             if ($listener instanceof Closure) {
                 $function = new ReflectionFunction($listener);
                 $file = (string) $function->getFileName();

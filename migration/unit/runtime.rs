@@ -24,6 +24,41 @@ pub fn text(s: &str) -> Value {
 
 /// `Foo::class`: PHP resolves the name without loading the class.
 #[allow(dead_code)]
+/// PHP's `(string)` of a float: the `precision` ini (14 significant digits, `%.14G`), as
+/// `1.5`, `1`, `0.3`, `1.0E-5`, `1.0E+20`, `-0`.
+pub fn php_float(number: f64) -> String {
+    if number.is_nan() {
+        return "NAN".into();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 { "INF".into() } else { "-INF".into() };
+    }
+    if number == 0.0 {
+        return if number.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let formatted = format!("{number:.13e}");
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    if !(-4..14).contains(&exponent) {
+        let rest = if digits.len() > 1 { &digits[1..] } else { "0" };
+        let sign_e = if exponent < 0 { '-' } else { '+' };
+        return format!("{sign}{}.{rest}E{sign_e}{}", &digits[..1], exponent.abs());
+    }
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize));
+    }
+    let whole = exponent as usize + 1;
+    if digits.len() <= whole {
+        format!("{sign}{digits}{}", "0".repeat(whole - digits.len()))
+    } else {
+        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+    }
+}
+
 pub fn class_name(name: &str) -> Value {
     text(name)
 }

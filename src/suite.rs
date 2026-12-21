@@ -329,6 +329,33 @@ impl Suite {
         Ok(stale)
     }
 
+    // The translated enums must match their PHP, or the tests would assert old values.
+    fn check_enums(&self) -> Result<()> {
+        let stale = self.stale_enums()?;
+        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
+        Ok(())
+    }
+
+    // The tests of each file that phpunit.xml's excluded groups leave out of the suite.
+    fn excluded(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
+        let excluded = self
+            .config
+            .contexts
+            .as_ref()
+            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
+        Ok(match excluded {
+            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()))?,
+            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+            Some(path) if excludes_groups(&self.root) => bail!(
+                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+                path.display()
+            ),
+            _ => BTreeMap::new(),
+        })
+    }
+
     fn plan(&mut self, only: &[String]) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let missing: Vec<String> =
@@ -338,24 +365,8 @@ impl Suite {
             "Not translated: {}. Run suite translate",
             missing.join(", ")
         );
-        let stale = self.stale_enums()?;
-        ensure!(stale.is_empty(), "Changed after their translation: {}. Run suite translate", stale.join(", "));
-        // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
-        let excluded = self
-            .config
-            .contexts
-            .as_ref()
-            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
-        let excluded: BTreeMap<String, Vec<String>> = match excluded {
-            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("Invalid {}", path.display()))?,
-            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
-            Some(path) if excludes_groups(&self.root) => bail!(
-                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
-                path.display()
-            ),
-            _ => BTreeMap::new(),
-        };
+        self.check_enums()?;
+        let excluded = self.excluded()?;
         let fresh: Vec<&str> = self.config.fresh.iter().map(|fresh| fresh.file.as_str()).collect();
         self.batches = source::generate(&self.tests, self.generated.path(), only, &excluded, &fresh, &self.config.shared)?;
         Ok(())
@@ -451,6 +462,36 @@ impl Suite {
                 Some(change)
             })
             .collect();
+        // What the tests run from another repository (a [rust] crate checked out beside the
+        // application): its own changes since its fork from the base; all of it when they can't be read.
+        let up = "../".repeat(self.root.components().count().saturating_sub(1));
+        let relative = |file: &Path| format!("{up}{}", file.strip_prefix("/").unwrap_or(file).display());
+        // Each repository's changes are read once, however many of its paths the tests run.
+        let mut repositories: BTreeMap<PathBuf, Option<Vec<tia::FileChange>>> = BTreeMap::new();
+        for path in outside.iter().filter(|path| !path.starts_with(&top)) {
+            let dir = if path.is_dir() { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone()) };
+            let found = tia::git::toplevel(&dir).ok().and_then(|other| {
+                let read = repositories
+                    .entry(other.clone())
+                    .or_insert_with(|| {
+                        let fork = tia::git::merge_base(&other, &base, "HEAD").or_else(|_| tia::git::merge_base(&other, "origin/HEAD", "HEAD")).ok()?;
+                        tia::git::changes_since(&other, fork.trim()).ok()
+                    })
+                    .as_ref()?;
+                Some(
+                    read.iter()
+                        .filter_map(|change| {
+                            let file = other.join(&change.path);
+                            file.starts_with(path).then(|| tia::FileChange { path: relative(&file), ..change.clone() })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            });
+            match found {
+                Some(found) => changes.extend(found),
+                None => changes.push(tia::FileChange { path: relative(path), kind: tia::ChangeKind::Modified, hunks: Vec::new() }),
+            }
+        }
         if !self.tests.starts_with(&self.root) {
             let mut files: Vec<String> = git(&self.tests, &["diff", "--name-only", "--no-renames", "--relative", &fork])?.lines().map(String::from).collect();
             files.extend(git(&self.tests, &["ls-files", "--others", "--exclude-standard"])?.lines().map(String::from));
@@ -1487,6 +1528,7 @@ pub fn main(args: &[String]) -> Result<()> {
             if !stale.is_empty() {
                 translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
             }
+            suite.check_enums()?;
             ensure!(rust::run(&suite, &o.only, o.workers, &[])?, "Tests failed against the application in Rust");
             return Ok(());
         }
