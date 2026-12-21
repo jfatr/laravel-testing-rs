@@ -31,7 +31,7 @@ and takes the same files and folders.
 | `test` | Translates what changed, compiles and runs. |
 | `translate` | Writes one Rust file for each test file, and `enums.rs` with the application's enums that they use. |
 | `contexts` | Writes the PHP class that each test file runs in. |
-| `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. |
+| `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. After each build it drops the entries no run has used for two weeks and, past `LARAVEL_TESTING_CACHE_MAX_SIZE` (20G by default, 0 for no limit), the least recently used ones. |
 | `run` | Runs the compiled tests. |
 | `pipeline` | Compiles and runs at the same time. |
 | `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |

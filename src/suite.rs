@@ -542,7 +542,10 @@ impl Suite {
         }
         let dir = cache.join("tia").join(&hex(&hash.finalize())[..16]);
         let library = dir.join("target/release").join(if cfg!(target_os = "macos") { "liblaravel_tia.dylib" } else { "liblaravel_tia.so" });
+        // prune_cache removes the builds no run has used for two weeks.
+        let mark = || fs::write(dir.join("used"), b"");
         if library.is_file() {
+            let _ = mark();
             return Ok(library);
         }
         let source = dir.join("source");
@@ -560,6 +563,7 @@ impl Suite {
         let started = Instant::now();
         ensure!(command.status().context("Cannot start cargo")?.success(), "Cannot build the laravel_tia extension (it needs php-config and libclang)");
         println!("TIA: built the laravel_tia extension in {:.1} s", started.elapsed().as_secs_f64());
+        mark()?;
         Ok(library)
     }
 
@@ -841,6 +845,7 @@ impl Build<'_> {
 }
 
 fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, ready: Option<PathBuf>, order: Option<Vec<usize>>) -> Result<()> {
+    let run_started = std::time::SystemTime::now();
     let manifests: Vec<Value> = suite.batches.iter().map(|b| read_json(&b.join("report.json"))).collect::<Result<_>>()?;
     let mut files: Vec<&str> = manifests.iter().flat_map(|m| m["files"].as_array().into_iter().flatten()).filter_map(|f| f["path"].as_str()).collect();
     let total_files = files.len();
@@ -935,7 +940,7 @@ fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, read
     }
     outcome?;
     if let Some(cache) = &builder.cache {
-        prune_cache(cache);
+        prune_cache(cache, run_started, max_cache_size());
     }
     let results = results.into_inner().unwrap();
     let linked = linked.into_inner().unwrap();
@@ -988,26 +993,92 @@ fn crate_name(batch: &str) -> String {
     format!("batch_{clean}_{}", &hex(&Sha256::digest(batch.as_bytes()))[..8])
 }
 
-// Remove the entries no run has used for two weeks, and those of the cache by batch name.
-fn prune_cache(cache: &Path) {
+// Remove the entries no run has used for two weeks, and those of the cache by batch name. Then,
+// while the cache is larger than its limit, the entries used least recently, except the ones
+// this run used (since `run_started`). The laravel_tia builds go after two weeks unused.
+fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
     let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    let used = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let stale = |at: Option<std::time::SystemTime>| at.is_none_or(|at| at.elapsed().is_ok_and(|age| age > limit));
     let Ok(entries) = fs::read_dir(cache) else { return };
+    let mut kept = Vec::new();
+    let mut freed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        // The laravel_tia extension's builds, one per PHP build.
+        let path = entry.path();
+        // The laravel_tia extension's builds, one per PHP build; tia_extension marks the one it uses.
         if name == "tia" {
+            for build in fs::read_dir(&path).into_iter().flatten().flatten() {
+                if build.path().is_dir() && stale(used(&build.path().join("used")).or_else(|| used(&build.path()))) {
+                    freed += size(&build.path());
+                    let _ = fs::remove_dir_all(build.path());
+                } else {
+                    kept.push((used(&build.path().join("used")), size(&build.path()), None));
+                }
+            }
             continue;
         }
         let keyed = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
-        let stale = fs::metadata(entry.path().join("stamp"))
-            .and_then(|m| m.modified())
-            .map_or(true, |at| at.elapsed().is_ok_and(|age| age > limit));
+        let stamp = used(&path.join("stamp"));
         // A run that is still writing its entry has no stamp yet.
-        let writing = keyed && !entry.path().join("stamp").exists();
-        if entry.path().is_dir() && (!keyed || stale) && !writing {
-            let _ = fs::remove_dir_all(entry.path());
+        let writing = keyed && stamp.is_none();
+        if !path.is_dir() || writing {
+            continue;
+        }
+        if !keyed || stale(stamp) {
+            freed += size(&path);
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            kept.push((stamp, size(&path), Some(path)));
         }
     }
+    let mut total: u64 = kept.iter().map(|(_, bytes, _)| bytes).sum();
+    if max > 0 && total > max {
+        kept.sort_by_key(|(at, _, _)| *at);
+        for (at, bytes, path) in kept {
+            if total <= max {
+                break;
+            }
+            let Some(path) = path else { continue };
+            if at.is_some_and(|at| at >= run_started) {
+                continue;
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                total -= bytes;
+                freed += bytes;
+            }
+        }
+    }
+    if freed > 0 {
+        println!("Cache: freed {:.1} GB, {:.1} GB kept in {}", freed as f64 / 1e9, total as f64 / 1e9, cache.display());
+    }
+}
+
+// The cache's size limit: LARAVEL_TESTING_CACHE_MAX_SIZE in bytes or with a K, M, G or T suffix
+// (powers of 1024), 0 for none. 20G by default.
+fn max_cache_size() -> u64 {
+    std::env::var("LARAVEL_TESTING_CACHE_MAX_SIZE").ok().and_then(|value| parse_size(&value)).unwrap_or(20 << 30)
+}
+
+fn parse_size(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let (number, shift) = match value.chars().last()?.to_ascii_uppercase() {
+        'K' => (&value[..value.len() - 1], 10),
+        'M' => (&value[..value.len() - 1], 20),
+        'G' => (&value[..value.len() - 1], 30),
+        'T' => (&value[..value.len() - 1], 40),
+        _ => (value, 0),
+    };
+    number.trim().parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+// The bytes of the files under `path`, without following links.
+fn size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path).into_iter().flatten().flatten().map(|entry| size(&entry.path())).sum()
 }
 
 // --- run -------------------------------------------------------------------
@@ -1575,7 +1646,7 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{excludes_groups, options};
+    use super::{excludes_groups, options, parse_size, prune_cache};
     use serde_json::json;
 
     #[test]
@@ -1590,6 +1661,55 @@ mod tests {
         assert!(o.tia);
         assert_eq!((o.only, o.workers), (vec!["tests/Unit".to_string()], Some(4)));
         assert!(!options(&["run".to_string()]).unwrap().tia);
+    }
+
+    #[test]
+    fn reads_the_cache_size_limit() {
+        assert_eq!(parse_size("20G"), Some(20 << 30));
+        assert_eq!(parse_size(" 512m "), Some(512 << 20));
+        assert_eq!(parse_size("1000"), Some(1000));
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("lots"), None);
+        assert_eq!(parse_size(""), None);
+    }
+
+    // Over its limit the cache loses the entries used least recently, never one this run used,
+    // nor one another run is still writing; a laravel_tia build goes after two weeks unused.
+    #[test]
+    fn prunes_the_cache_down_to_its_limit() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let entry = |name: &str, bytes: usize, ago: u64| {
+            let path = cache.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("run"), vec![0u8; bytes]).unwrap();
+            let stamp = std::fs::File::create(path.join("stamp")).unwrap();
+            stamp.set_modified(SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        };
+        let key = |c: char| c.to_string().repeat(32);
+        entry(&key('a'), 1000, 3 * 3600);
+        entry(&key('b'), 1000, 2 * 3600);
+        entry(&key('c'), 1000, 3600);
+        entry(&key('d'), 1000, 0);
+        entry(&key('e'), 1000, 20 * 24 * 3600);
+        std::fs::create_dir_all(cache.join(key('f'))).unwrap();
+        std::fs::write(cache.join(key('f')).join("run"), vec![0u8; 5000]).unwrap();
+        let old = cache.join("tia/0123456789abcdef");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::File::create(old.join("used")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(20 * 24 * 3600)).unwrap();
+        let new = cache.join("tia/fedcba9876543210");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("used"), b"").unwrap();
+        prune_cache(cache, SystemTime::now() - Duration::from_secs(60), 2500);
+        let left = |c: char| cache.join(key(c)).exists();
+        assert_eq!(['a', 'b', 'c', 'd', 'e', 'f'].map(left), [false, false, true, true, false, true]);
+        assert!(!old.exists() && new.exists());
+        // The entries this run used stay even over the limit.
+        prune_cache(cache, SystemTime::now() - Duration::from_secs(7200), 0);
+        assert_eq!(['c', 'd', 'f'].map(left), [true, true, true]);
+        prune_cache(cache, SystemTime::now() - Duration::from_secs(60), 1);
+        assert_eq!(['c', 'd'].map(left), [false, true]);
     }
 
     fn with(xml: &str) -> bool {
