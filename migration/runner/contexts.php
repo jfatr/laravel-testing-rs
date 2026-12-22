@@ -88,8 +88,8 @@ foreach ($files as $file) {
     $traits=array_keys($traits);
     sort($traits,SORT_STRING);
     $name=$prefix.'_'.hash('sha256',implode("\n",[$base,...$traits]));
-    // Rust reads test properties from outside the class, such as the $user a TenantTestCase keeps protected.
-    $properties='';
+    // Rust reads test properties from outside the class, such as Laravel's $app and the $user a TenantTestCase keeps protected.
+    $properties="    public \$app;\n";
     foreach ((new ReflectionClass($base))->getProperties(ReflectionProperty::IS_PROTECTED) as $property)
         if (!$property->isStatic() && !$property->isReadOnly() && $property->hasType() && !$property->hasDefaultValue() &&
             str_starts_with($property->getDeclaringClass()->getName(),'Tests\\'))

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,12 +31,43 @@ pub(super) struct Backend {
     /// Only the cases whose Rust test name (`InvoiceSearchTest__it_finds_…`) contains one of these.
     #[serde(default)]
     cases: Vec<String>,
+    /// The test files in the crate: those with a case to run, or every file of `tests`.
+    #[serde(default)]
+    compile: Compile,
     /// The environment of its test application, such as DATABASE_URL.
     #[serde(default)]
     env: BTreeMap<String, String>,
     /// The schema of its test database as SQL. By default, `pg_dump --schema-only` of the suite's
     /// PHP test database, with the connection of the application's .env.testing or .env.
     schema: Option<PathBuf>,
+}
+
+/// `selected` builds in a fraction of the time and disk when few cases of a large suite run.
+/// `all` does not build again for another choice of files, and a run with a case to run compiles
+/// every translated file.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Compile {
+    #[default]
+    Selected,
+    All,
+}
+
+/// The cases of a test file in the crate.
+struct FileCases<'a> {
+    path: &'a str,
+    /// Its place among all the files of `[rust] tests`, whichever are compiled.
+    index: usize,
+    /// The translated function, the PHP name and the Rust test name of each.
+    cases: Vec<(&'a str, &'a str, String)>,
+    /// The Rust test names of those to run.
+    chosen: Vec<String>,
+}
+
+impl FileCases<'_> {
+    fn compiled(&self, compile: Compile) -> bool {
+        compile == Compile::All || !self.chosen.is_empty()
+    }
 }
 
 /// The generated crate's library: the migrations, which only a new schema recompiles.
@@ -67,6 +98,26 @@ fn application() -> String {
     "app::testing::configure".into()
 }
 
+/// One `suite rust` of a project at a time: they share the crate, whose tests depend on the files
+/// chosen, and the binary that cargo builds from it. Take it before reading what to translate or
+/// run, and keep it until the tests end.
+pub(super) fn lock(suite: &Suite) -> Result<File> {
+    let home = suite.base.join(".laravel-test/rust");
+    fs::create_dir_all(&home)?;
+    // The suite's own build stays out of the application's repository.
+    write_if_changed(&home.join(".gitignore"), b"/target\n/run.lock\n")?;
+    let lock = File::create(home.join("run.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            println!("Waiting for another `suite rust` of this project to finish.");
+            lock.lock().context("Cannot lock .laravel-test/rust")?;
+        }
+        Err(TryLockError::Error(error)) => return Err(error).context("Cannot lock .laravel-test/rust"),
+    }
+    Ok(lock)
+}
+
 pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_args: &[String]) -> Result<bool> {
     let backend = suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?;
     let targets = suite.select(&backend.tests)?;
@@ -83,11 +134,23 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     // The cases of the groups phpunit.xml leaves out, which the PHP path drops too.
     let excluded = suite.excluded()?;
     let krate = suite.resolve(&backend.krate).canonicalize().context("The [rust] crate does not exist")?;
+    let plan = plan(&files, &excluded, only, &backend.cases)?;
+    let chosen: Vec<&String> = plan.iter().flat_map(|file| &file.chosen).collect();
+    let cases: usize = plan.iter().map(|file| file.cases.len()).sum();
+    if chosen.is_empty() {
+        println!("Rust backend: 0 of {cases} cases, of {} files; no case of these files is in [rust] cases, nothing to run", plan.len());
+        return Ok(true);
+    }
+    println!(
+        "Rust backend: {} of {cases} cases, compiling {} of {} files, against {}",
+        chosen.len(),
+        plan.iter().filter(|file| file.compiled(backend.compile)).count(),
+        plan.len(),
+        krate.display()
+    );
     let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
     fs::create_dir_all(home.join("tests"))?;
-    // The suite's own build (see below) stays out of the application's repository.
-    write_if_changed(&home.join(".gitignore"), b"/target\n")?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
     for name in ["runtime.rs", "testing.rs", "backend.rs"] {
@@ -175,51 +238,8 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
         "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
         backend.application
     )?;
-    // Every file of [rust] tests is in the crate, and the files asked for (by path or by TIA) are
-    // chosen when it runs: another choice of files does not build the tests again.
-    let mut cases = 0;
-    let mut chosen = Vec::new();
-    // The shared helpers' functions once, then each file's own.
-    let mut functions: std::collections::BTreeSet<String> = source::shared_php_functions(&suite.tests)?.into_iter().collect();
-    let mut names = std::collections::HashSet::new();
-    for (index, (path, row)) in files.iter().enumerate() {
-        let file = source::rust_path(&suite.tests, path)?;
-        let code = fs::read_to_string(&file).with_context(|| format!("Cannot read {}: translate the suite again", file.display()))?;
-        functions.extend(source::file_php_functions(&code)?);
-        let code = source::raising(&code).with_context(|| format!("Cannot read the Rust of {}", file.display()))?;
-        writeln!(rust, "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}")?;
-        let stem = Path::new(path.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("test");
-        for case in row["cases"].as_array().into_iter().flatten() {
-            let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {path}") };
-            if excluded.get(path.as_str()).is_some_and(|left_out| source::excluded_case(name, left_out)) {
-                continue;
-            }
-            let call = if code.contains(&format!("pub async fn {function}(")) { format!("|| run(f{index}::{function}())") } else { format!("f{index}::{function}") };
-            let test = test_name(stem, function, index, &mut names);
-            writeln!(rust, "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
-            cases += 1;
-            if source::selected(only, path) && (backend.cases.is_empty() || backend.cases.iter().any(|case| test.contains(case.as_str()))) {
-                chosen.push(test);
-            }
-        }
-    }
-    // The PHP functions of the files, which the evaluator runs when it reads all they do.
-    rust.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
-    for function in &functions {
-        let mut marks = "#".to_string();
-        while function.contains(&format!("\"{marks}")) {
-            marks.push('#');
-        }
-        writeln!(rust, "    r{marks}\"{function}\"{marks},")?;
-    }
-    rust.push_str("];\n");
+    rust.push_str(&modules(&suite.tests, &plan, backend.compile)?);
     write_if_changed(&home.join("tests/suite.rs"), rust.as_bytes())?;
-    let asked = files.iter().filter(|(path, _)| source::selected(only, path)).count();
-    println!("Rust backend: {} of {cases} cases, of {asked} of {} files, against {}", chosen.len(), files.len(), krate.display());
-    if chosen.is_empty() {
-        println!("No case of these files is in [rust] cases; nothing to run");
-        return Ok(true);
-    }
 
     // As the batches of the PHP path: Forge where it is, else LLVM. Forge builds the crate cold in
     // about half the time and a third of the CPU, and what it makes runs as fast.
@@ -436,6 +456,65 @@ fn literal_at(code: &str, at: usize) -> Option<usize> {
     source::skip_php_literal(&code[at..])
 }
 
+/// The cases of each file and those to run: of the files in `only`, the ones whose test name
+/// contains a filter. The names and indices come from every file, so they are the same whichever
+/// files are compiled.
+fn plan<'a>(files: &[(&'a String, &'a serde_json::Value)], excluded: &BTreeMap<String, Vec<String>>, only: &[String], filters: &[String]) -> Result<Vec<FileCases<'a>>> {
+    let mut names = std::collections::HashSet::new();
+    let mut plan = Vec::new();
+    for (index, (path, row)) in files.iter().enumerate() {
+        let stem = Path::new(path.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("test");
+        let mut file = FileCases { path, index, cases: Vec::new(), chosen: Vec::new() };
+        for case in row["cases"].as_array().into_iter().flatten() {
+            let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {path}") };
+            if excluded.get(path.as_str()).is_some_and(|left_out| source::excluded_case(name, left_out)) {
+                continue;
+            }
+            let test = test_name(stem, function, index, &mut names);
+            if source::selected(only, path) && (filters.is_empty() || filters.iter().any(|filter| test.contains(filter.as_str()))) {
+                file.chosen.push(test.clone());
+            }
+            file.cases.push((function, name, test));
+        }
+        plan.push(file);
+    }
+    Ok(plan)
+}
+
+/// The modules and tests of the compiled files, and the PHP functions of every file.
+fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String> {
+    let mut rust = String::new();
+    // The shared helpers' functions once, then each file's own: a case can call a function that
+    // another file declares, so those of the files left out too.
+    let mut functions: std::collections::BTreeSet<String> = source::shared_php_functions(tests)?.into_iter().collect();
+    for file in plan {
+        let FileCases { path, index, .. } = file;
+        let source = source::rust_path(tests, path)?;
+        let code = fs::read_to_string(&source).with_context(|| format!("Cannot read {}: translate the suite again", source.display()))?;
+        functions.extend(source::file_php_functions(&code)?);
+        if !file.compiled(compile) {
+            continue;
+        }
+        let code = source::raising(&code).with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
+        writeln!(rust, "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}")?;
+        for (function, name, test) in &file.cases {
+            let call = if code.contains(&format!("pub async fn {function}(")) { format!("|| run(f{index}::{function}())") } else { format!("f{index}::{function}") };
+            writeln!(rust, "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
+        }
+    }
+    // The PHP functions of the files, which the evaluator runs when it reads all they do.
+    rust.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
+    for function in &functions {
+        let mut marks = "#".to_string();
+        while function.contains(&format!("\"{marks}")) {
+            marks.push('#');
+        }
+        writeln!(rust, "    r{marks}\"{function}\"{marks},")?;
+    }
+    rust.push_str("];\n");
+    Ok(rust)
+}
+
 /// The test function of a case: `{stem}__{function}`, a Rust identifier, with the file's index
 /// when another folder has a file of the same name and case.
 fn test_name(stem: &str, function: &str, index: usize, taken: &mut std::collections::HashSet<String>) -> String {
@@ -593,6 +672,61 @@ fn php_env(suite: &Suite) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_keeps_names_whichever_files_run() {
+        let row = serde_json::json!({"cases": [["it_saves", "it saves"], ["it_fails", "it fails with (1)"]]});
+        let paths = ["tests/A/UserTest.php", "tests/B/UserTest.php", "tests/PostTest.php"].map(String::from);
+        let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
+        let excluded = BTreeMap::from([(paths[2].clone(), vec!["it fails".to_string()])]);
+        let names = |plan: &[FileCases]| plan.iter().map(|file| (file.index, file.cases.iter().map(|case| case.2.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let chosen = |plan: &[FileCases]| plan.iter().map(|file| file.chosen.clone()).collect::<Vec<_>>();
+
+        let all = plan(&files, &excluded, &[], &[]).unwrap();
+        assert_eq!(names(&all), vec![
+            (0, vec!["UserTest__it_saves".to_string(), "UserTest__it_fails".to_string()]),
+            (1, vec!["UserTest_1__it_saves".to_string(), "UserTest_1__it_fails".to_string()]),
+            (2, vec!["PostTest__it_saves".to_string()]),
+        ]);
+        assert!(all.iter().all(|file| file.chosen.len() == file.cases.len()));
+
+        // By file and by [rust] cases: the second UserTest keeps its name without the first.
+        let one = plan(&files, &excluded, &paths[1..2], &["it_saves".to_string()]).unwrap();
+        assert_eq!(names(&one), names(&all));
+        assert_eq!(chosen(&one), vec![vec![], vec!["UserTest_1__it_saves".to_string()], vec![]]);
+        assert!(plan(&files, &excluded, &[], &["nothing".to_string()]).unwrap().iter().all(|file| file.chosen.is_empty()));
+    }
+
+    #[test]
+    fn modules_leave_out_files_but_not_their_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ATest.rs"), "use super::*;\nphp_items!(r#\"\n//functions\nfunction helper_of_a(int $x) { return $x; }\n\"#);\npub fn it_a() {}\n").unwrap();
+        fs::write(dir.path().join("BTest.rs"), "pub fn it_b() {}\n").unwrap();
+        let paths = ["tests/ATest.php", "tests/BTest.php"].map(String::from);
+        let rows = [serde_json::json!({"cases": [["it_a", "it a"]]}), serde_json::json!({"cases": [["it_b", "it b"]]})];
+        let files: Vec<_> = paths.iter().zip(&rows).collect();
+        let plan = plan(&files, &BTreeMap::new(), &paths[1..], &[]).unwrap();
+
+        let selected = modules(dir.path(), &plan, Compile::Selected).unwrap();
+        assert!(!selected.contains("mod f0 {") && !selected.contains("fn ATest__it_a()"), "{selected}");
+        assert!(selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"), "{selected}");
+        // The case of BTest can call it.
+        assert!(selected.split_once("PHP_FUNCTIONS").unwrap().1.contains("function helper_of_a(int $x)"), "{selected}");
+
+        let all = modules(dir.path(), &plan, Compile::All).unwrap();
+        for part in ["mod f0 {", "fn ATest__it_a()", "mod f1 {", "fn BTest__it_b()"] {
+            assert!(all.contains(part), "{part} is not in {all}");
+        }
+    }
+
+    #[test]
+    fn compile_defaults_to_the_selected_files() {
+        let read = |extra: &str| toml::from_str::<Backend>(&format!("crate = \"app\"\ntests = []\n{extra}")).map(|backend| backend.compile == Compile::All);
+        assert!(!read("").unwrap());
+        assert!(!read("compile = \"selected\"").unwrap());
+        assert!(read("compile = \"all\"").unwrap());
+        assert!(read("compile = \"some\"").is_err());
+    }
 
     #[test]
     fn signatures_skip_brackets_in_strings() {
