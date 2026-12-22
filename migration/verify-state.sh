@@ -135,6 +135,10 @@ test('lazy memoization keeps PHP keys',function(){
     expect($take('nil',null))->toBeNull();
     expect($take('nil','now'))->toBe('now');
     expect($cache)->toBe([5=>'int','08'=>'text','nil'=>'now']);
+    $text = 'a';
+    $put = function ($key,$value) use (&$text) { return $text[$key] ??= $value; };
+    expect($put(1,'b'))->toBe('b');
+    expect($text)->toBe('ab');
 });
 test('named data',function(array $values){
     expect($values)->toBe(['x','x','y']);
