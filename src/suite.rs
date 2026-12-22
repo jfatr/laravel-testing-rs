@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -1529,36 +1529,91 @@ fn size(path: &Path) -> u64 {
 
 // --- run -------------------------------------------------------------------
 
-// Long batches start first. A batch whose source changed has no profile and
-// runs early, its cases in the original order.
+/// Milliseconds of each case, by test file and name.
+type Timings = BTreeMap<String, BTreeMap<String, u64>>;
+
+// A profile that cannot be read, or of the versions that kept one row per batch, is started over.
+fn read_timings(path: Option<&Path>) -> Timings {
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        return Timings::new();
+    };
+    read_json(path)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
+        .unwrap_or_else(|_| {
+            println!(
+                "::warning::Ignoring a timing profile that is unreadable or of another version"
+            );
+            Timings::new()
+        })
+}
+
+// The milliseconds of a batch's cases, in its order, and how many of them the profile knows. A case
+// it does not know counts as the longest of the batch, so it starts early.
+fn case_millis(history: &Timings, report: &Value) -> Option<(Vec<u64>, usize)> {
+    let known: Vec<Option<u64>> = cases(report)
+        .map(|(file, name, _)| history.get(file)?.get(name).copied())
+        .collect();
+    let longest = known.iter().flatten().copied().max()?;
+    let count = known.iter().flatten().count();
+    let millis = known.into_iter().map(|ms| ms.unwrap_or(longest));
+    Some((millis.collect(), count))
+}
+
+// The test file, the name and the Rust name of each case in a batch's report.json.
+fn cases(report: &Value) -> impl Iterator<Item = (&str, &str, &str)> {
+    report["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|case| {
+            let file = &report["files"][case["file"].as_u64().unwrap_or(u64::MAX) as usize];
+            (
+                file["path"].as_str().unwrap_or("?"),
+                case["name"].as_str().unwrap_or("?"),
+                case["rust"].as_str().unwrap_or("?"),
+            )
+        })
+}
+
+// The durations of this run over those of the previous ones, for the tests that still exist.
+fn learn(history: Timings, learned: Timings, manifest: &BTreeMap<String, Value>) -> Timings {
+    let mut profile = history;
+    for (file, times) in learned {
+        profile.entry(file).or_default().extend(times);
+    }
+    profile.retain(|file, times| {
+        let names: BTreeSet<&str> = manifest
+            .get(file)
+            .and_then(|row| row["cases"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|case| case[1].as_str())
+            .collect();
+        times.retain(|name, _| names.contains(name.as_str()));
+        !times.is_empty()
+    });
+    profile
+}
+
+// Long batches start first. A batch none of whose cases has a duration runs before them, its cases
+// in the original order. Also returns how many cases have a duration.
 fn plan(
     suite: &Suite,
-    history: &Value,
+    history: &Timings,
     width: usize,
-) -> Result<(Vec<usize>, BTreeMap<String, String>)> {
+) -> Result<(Vec<usize>, BTreeMap<String, String>, usize)> {
     let mut estimates = Vec::new();
     let mut priorities = BTreeMap::new();
+    let mut covered = 0;
     for (index, batch) in suite.batches.iter().enumerate() {
-        let name = batch.file_name().unwrap().to_string_lossy().to_string();
-        let source = batch.join("tests.rs");
-        let cases = read_json(&batch.join("report.json"))?["cases"]
-            .as_array()
-            .map_or(0, Vec::len);
-        let row = history.get(&name).and_then(Value::as_array);
-        let times: Option<Vec<u64>> = row
-            .filter(|r| {
-                r.len() == 2 && r[0].as_str() == Some(digest(&source).unwrap_or_default().as_str())
-            })
-            .and_then(|r| r[1].as_array())
-            .and_then(|t| t.iter().map(Value::as_u64).collect())
-            .filter(|t: &Vec<u64>| !t.is_empty() && t.len() == cases);
-        match times {
+        match case_millis(history, &read_json(&batch.join("report.json"))?) {
             None => estimates.push((
                 0u8,
-                Reverse(fs::metadata(&source).map_or(0, |m| m.len())),
+                Reverse(fs::metadata(batch.join("tests.rs")).map_or(0, |m| m.len())),
                 index,
             )),
-            Some(times) => {
+            Some((times, known)) => {
+                covered += known;
                 let mut slots: BinaryHeap<Reverse<u64>> =
                     (0..width.max(1)).map(|_| Reverse(0)).collect();
                 let mut sorted = times.clone();
@@ -1584,6 +1639,7 @@ fn plan(
     Ok((
         estimates.into_iter().map(|(_, _, i)| i).collect(),
         priorities,
+        covered,
     ))
 }
 
@@ -1593,7 +1649,7 @@ struct Outcome {
     // Batch index and case.
     failed: Vec<(usize, String)>,
     skipped: usize,
-    // Per batch index: case -> milliseconds, from PASS lines.
+    // Per batch index: case -> milliseconds, from PASS and SKIP lines.
     times: BTreeMap<usize, BTreeMap<String, u64>>,
 }
 
@@ -1605,8 +1661,12 @@ fn read_results(log: &Path) -> Result<Outcome> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["BATCH", index] => batch = Some(index.parse()?),
-            ["PASS", case, secs] if case.starts_with("case_") => {
-                outcome.passed += 1;
+            [state @ ("PASS" | "SKIP"), case, secs] if case.starts_with("case_") => {
+                if *state == "PASS" {
+                    outcome.passed += 1;
+                } else {
+                    outcome.skipped += 1;
+                }
                 let index = batch.context("A case outside a batch")?;
                 let ms = (secs.parse::<f64>()? * 1000.0).round() as u64;
                 ensure!(
@@ -1622,7 +1682,6 @@ fn read_results(log: &Path) -> Result<Outcome> {
             ["FAIL", case, ..] if case.starts_with("case_") => outcome
                 .failed
                 .push((batch.context("A case outside a batch")?, case.to_string())),
-            ["SKIP", case, ..] if case.starts_with("case_") => outcome.skipped += 1,
             _ => {}
         }
     }
@@ -1745,20 +1804,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     } else {
         1
     };
-    let empty = json!({});
-    let history = match &o.timings {
-        Some(path) if path.is_file() => read_json(path).unwrap_or_else(|_| {
-            println!("::warning::Ignoring an unreadable timing profile");
-            json!({})
-        }),
-        _ => empty,
-    };
-    let (order, priorities) = plan(suite, &history, workers / pools)?;
-    report_line(&format!(
-        "Duration profile covers {}/{} batches.",
-        priorities.len(),
-        suite.batches.len()
-    ));
+    let history = read_timings(o.timings.as_deref());
+    let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
+    report_line(&format!("Durations known for {covered}/{cases} cases."));
     let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
     // What the application writes to the temporary directory goes away with the run.
     let temporary = queue.path().canonicalize()?.join("t");
@@ -1999,32 +2047,22 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
-    // Learn the durations of each batch whose cases all passed; keep the
-    // previous profile of the others.
-    if completed == suite.batches.len()
-        && let Some(path) = &o.timings
-    {
-        let mut profile = history.as_object().cloned().unwrap_or_default();
+    if let Some(path) = &o.timings {
+        let mut learned = Timings::new();
         for (index, batch) in suite.batches.iter().enumerate() {
-            let cases = read_json(&batch.join("report.json"))?;
-            let times = outcome.times.get(&index);
-            let row: Option<Vec<u64>> = cases["cases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| {
-                    c["rust"]
-                        .as_str()
-                        .and_then(|name| times.and_then(|t| t.get(name).copied()))
-                })
-                .collect();
-            if let Some(row) = row {
-                profile.insert(
-                    batch.file_name().unwrap().to_string_lossy().into(),
-                    json!([digest(&batch.join("tests.rs"))?, row]),
-                );
+            let Some(times) = outcome.times.get(&index) else {
+                continue;
+            };
+            for (file, name, rust) in self::cases(&read_json(&batch.join("report.json"))?) {
+                if let Some(ms) = times.get(rust) {
+                    learned
+                        .entry(file.into())
+                        .or_default()
+                        .insert(name.into(), *ms);
+                }
             }
         }
+        let profile = learn(history, learned, &source::read_manifest(&suite.tests)?);
         let stage = path.with_extension("tmp");
         fs::write(&stage, serde_json::to_vec(&profile)?)?;
         fs::rename(stage, path)?;
@@ -2355,7 +2393,12 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{digest, excludes_groups, options, parse_size, prune_cache, reuse};
+    use super::{
+        Timings, case_millis, digest, excludes_groups, learn, options, parse_size, prune_cache,
+        read_results, read_timings, reuse,
+    };
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     #[test]
     fn lexical_paths_lose_their_dots() {
@@ -2379,6 +2422,82 @@ mod tests {
             (vec!["tests/Unit".to_string()], Some(4))
         );
         assert!(!options(&["run".to_string()]).unwrap().tia);
+    }
+
+    fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
+        let row = |names: &[&str]| {
+            let cases: Vec<Value> = names
+                .iter()
+                .map(|name| json!(["test", name, "none"]))
+                .collect();
+            json!({ "cases": cases })
+        };
+        let rows = files
+            .iter()
+            .map(|(file, names)| (file.to_string(), row(names)));
+        rows.collect()
+    }
+
+    // A duration belongs to its case: it serves any batch that has the case, whatever its other
+    // files, and a case without one counts as the longest.
+    #[test]
+    fn a_duration_follows_its_case_to_another_batch() {
+        let history: Timings =
+            serde_json::from_value(json!({"tests/A.php": {"one": 5, "two": 90}})).unwrap();
+        let report = |cases: Value| json!({"files": [{"path": "tests/B.php"}, {"path": "tests/A.php"}], "cases": cases});
+        let known = report(json!([
+            {"file": 0, "name": "one", "rust": "case_f0_0"},
+            {"file": 1, "name": "two", "rust": "case_f1_1"},
+            {"file": 1, "name": "one", "rust": "case_f1_0"},
+        ]));
+        assert_eq!(case_millis(&history, &known), Some((vec![90, 90, 5], 2)));
+        let new = report(json!([{"file": 0, "name": "one", "rust": "case_f0_0"}]));
+        assert_eq!(case_millis(&history, &new), None);
+    }
+
+    #[test]
+    fn learns_the_cases_that_ran_and_forgets_the_ones_that_left() {
+        let timings = |value| serde_json::from_value::<Timings>(value).unwrap();
+        let history = timings(
+            json!({"tests/A.php": {"one": 5, "gone": 7}, "tests/B.php": {"one": 1}, "tests/Gone.php": {"one": 2}}),
+        );
+        let learned = timings(json!({"tests/A.php": {"two": 9}, "tests/B.php": {"one": 3}}));
+        let manifest = manifest(&[("tests/A.php", &["one", "two"]), ("tests/B.php", &["one"])]);
+        assert_eq!(
+            learn(history, learned, &manifest),
+            timings(json!({"tests/A.php": {"one": 5, "two": 9}, "tests/B.php": {"one": 3}}))
+        );
+    }
+
+    #[test]
+    fn starts_over_a_timing_profile_of_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timings.json");
+        std::fs::write(&path, r#"{"Feature-1":["abc",[1,2]]}"#).unwrap();
+        assert!(read_timings(Some(&path)).is_empty());
+        std::fs::write(&path, r#"{"tests/A.php":{"one":1}}"#).unwrap();
+        assert_eq!(read_timings(Some(&path))["tests/A.php"]["one"], 1);
+        assert!(read_timings(None).is_empty());
+    }
+
+    // The log of a run with a skipped case: it has a duration as well, and a failed one has none.
+    #[test]
+    fn reads_the_durations_of_passed_and_skipped_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cases.log");
+        std::fs::write(
+            &log,
+            "BATCH 1\nPASS case_f0_0 0.012000\nSKIP case_f0_1 0.001000\nFAIL case_f0_2 0.500000\n",
+        )
+        .unwrap();
+        let outcome = read_results(&log).unwrap();
+        assert_eq!((outcome.passed, outcome.skipped), (1, 1));
+        assert_eq!(outcome.failed, [(1, "case_f0_2".to_string())]);
+        let times: Vec<_> = outcome.times[&1]
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        assert_eq!(times, [("case_f0_0", 12), ("case_f0_1", 1)]);
     }
 
     #[test]

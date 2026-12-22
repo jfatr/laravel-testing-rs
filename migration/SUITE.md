@@ -155,7 +155,9 @@ file of the Rust tests but `manifest.json`, or no common history with the base. 
 prints the selection and stops.
 
 `--timings` keeps each case's duration, so the next run
-starts the longest ones first. Use it: without it, one long case can extend the run.
+starts the longest ones first. Use it: without it, one long case can extend the run. A duration
+belongs to its test file and case, so a run of some files, as `--tia` makes, uses what the whole
+suite learned, and the other way round. A profile written by 0.4.3 or earlier is started over.
 
 The run shows each batch's results as it ends. The tests of small folders share a batch when
 they run the same way, so the build compiles and starts fewer of them. Each batch compiles as a
