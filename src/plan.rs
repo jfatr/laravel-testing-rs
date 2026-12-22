@@ -31,10 +31,7 @@ pub fn prepare(suite: &str, lab: bool) -> Result<Value> {
         .stderr(std::process::Stdio::inherit())
         .output()
         .context("starting the tia selection")?;
-    ensure!(
-        out.status.success(),
-        "the tia selection failed"
-    );
+    ensure!(out.status.success(), "the tia selection failed");
     let plan: Value = serde_json::from_slice(&out.stdout).context("invalid TIA JSON plan")?;
     Ok(plan)
 }

@@ -17,6 +17,8 @@ impl GeneratePdf {
     async fn handle(self) {}
 }
 
+// A test that runs only on PHP does not use the Rust application.
+#[allow(dead_code)]
 async fn issue() -> laravel::Result<Html<&'static str>> {
     mail::to("demo@example.org")
         .send(Message::new().subject("Receipt").text("Issued"))
@@ -27,6 +29,7 @@ async fn issue() -> laravel::Result<Html<&'static str>> {
     GeneratePdf { id: 1 }.dispatch().await?;
     Ok(Html("Issued"))
 }
+#[allow(dead_code)]
 fn application() -> Application {
     Application::configure().for_testing(env!("CARGO_MANIFEST_DIR"))
  .with_providers(|providers|{providers.add(BrowserServiceProvider);})

@@ -13,8 +13,10 @@ const FORGE_VERSION: &str = "v0.2.3";
 const FORGE_TOOLCHAIN: &str = "1.100.1";
 
 // The release archives of FORGE_VERSION, by target.
-const FORGE_RELEASES: &[(&str, &str)] =
-    &[("aarch64-apple-darwin", "9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6")];
+const FORGE_RELEASES: &[(&str, &str)] = &[(
+    "aarch64-apple-darwin",
+    "9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6",
+)];
 
 pub struct Rustc {
     program: PathBuf,
@@ -27,7 +29,8 @@ pub struct Rustc {
 impl Rustc {
     /// The compiler named by `codegen` ("forge" or "llvm"), or by LARAVEL_TESTING_CODEGEN when set.
     pub fn select(codegen: &str) -> Result<Self> {
-        let codegen = std::env::var("LARAVEL_TESTING_CODEGEN").unwrap_or_else(|_| codegen.to_string());
+        let codegen =
+            std::env::var("LARAVEL_TESTING_CODEGEN").unwrap_or_else(|_| codegen.to_string());
         match codegen.as_str() {
             "llvm" => Self::llvm(),
             "forge" => Self::forge().or_else(|error| {
@@ -39,18 +42,33 @@ impl Rustc {
     }
 
     fn llvm() -> Result<Self> {
-        let mut rustc = Rustc { program: "rustc".into(), args: Vec::new(), forge: false, describe: Vec::new() };
+        let mut rustc = Rustc {
+            program: "rustc".into(),
+            args: Vec::new(),
+            forge: false,
+            describe: Vec::new(),
+        };
         rustc.describe = rustc.version()?;
         Ok(rustc)
     }
 
     fn forge() -> Result<Self> {
-        let target = format!("{}-{}", std::env::consts::ARCH, if cfg!(target_os = "macos") { "apple-darwin" } else { std::env::consts::OS });
+        let target = format!(
+            "{}-{}",
+            std::env::consts::ARCH,
+            if cfg!(target_os = "macos") {
+                "apple-darwin"
+            } else {
+                std::env::consts::OS
+            }
+        );
         let Some(&(_, sha256)) = FORGE_RELEASES.iter().find(|(name, _)| *name == target) else {
             bail!("no release of Forge {FORGE_VERSION} for {target}");
         };
         let home = std::env::var_os("HOME").context("HOME is not set")?;
-        let dir = Path::new(&home).join(".cache/laravel-testing-rs/forge").join(FORGE_VERSION);
+        let dir = Path::new(&home)
+            .join(".cache/laravel-testing-rs/forge")
+            .join(FORGE_VERSION);
         let backend = dir.join("backend/librustc_codegen_forge.dylib");
         if !backend.is_file() {
             install(&dir, &target, sha256)?;
@@ -63,7 +81,9 @@ impl Rustc {
             describe: Vec::new(),
         };
         rustc.describe = rustc.version()?;
-        rustc.describe.extend(format!("codegen forge {FORGE_VERSION} {sha256}\n").bytes());
+        rustc
+            .describe
+            .extend(format!("codegen forge {FORGE_VERSION} {sha256}\n").bytes());
         // Once per toolchain: the program of the check is a new executable, which macOS checks
         // before it runs, one at a time for the whole machine.
         let checked = dir.join("checked");
@@ -85,11 +105,22 @@ impl Rustc {
             return;
         }
         let mut flags: Vec<String> = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-            Ok(encoded) => encoded.split('\x1f').filter(|flag| !flag.is_empty()).map(str::to_owned).collect(),
-            Err(_) => std::env::var("RUSTFLAGS").unwrap_or_default().split_whitespace().map(str::to_owned).collect(),
+            Ok(encoded) => encoded
+                .split('\x1f')
+                .filter(|flag| !flag.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Err(_) => std::env::var("RUSTFLAGS")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
         };
         flags.extend(self.args.iter().cloned());
-        command.env("RUSTC", &self.program).env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f")).env_remove("RUSTFLAGS");
+        command
+            .env("RUSTC", &self.program)
+            .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
+            .env_remove("RUSTFLAGS");
         let rustc = self.command();
         for (key, value) in rustc.get_envs() {
             if let Some(value) = value {
@@ -106,7 +137,12 @@ impl Rustc {
             command.env("RUSTC_BOOTSTRAP", "1");
             // As rustup does for the rustc it runs: the tools of the toolchain, such as the strip
             // of -Cstrip, load the toolchain's own libraries.
-            if let Some(lib) = self.program.parent().and_then(Path::parent).map(|t| t.join("lib")) {
+            if let Some(lib) = self
+                .program
+                .parent()
+                .and_then(Path::parent)
+                .map(|t| t.join("lib"))
+            {
                 command.env("DYLD_FALLBACK_LIBRARY_PATH", lib);
             }
         }
@@ -114,33 +150,75 @@ impl Rustc {
     }
 
     fn version(&self) -> Result<Vec<u8>> {
-        let out = self.command().arg("-vV").output().with_context(|| format!("Cannot run {}", self.program.display()))?;
-        ensure!(out.status.success(), "{} -vV failed", self.program.display());
+        let out = self
+            .command()
+            .arg("-vV")
+            .output()
+            .with_context(|| format!("Cannot run {}", self.program.display()))?;
+        ensure!(
+            out.status.success(),
+            "{} -vV failed",
+            self.program.display()
+        );
         Ok(out.stdout)
     }
 
     // A program it compiles runs, or the batches use LLVM.
     fn check(&self) -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join("check.rs"), "fn main() { println!(\"{}\", 6 * 7); }\n")?;
-        let out = self.command().arg("--edition=2021").arg(dir.path().join("check.rs")).arg("-o").arg(dir.path().join("check")).output()?;
-        ensure!(out.status.success(), "it cannot compile: {}", String::from_utf8_lossy(&out.stderr).trim());
+        fs::write(
+            dir.path().join("check.rs"),
+            "fn main() { println!(\"{}\", 6 * 7); }\n",
+        )?;
+        let out = self
+            .command()
+            .arg("--edition=2021")
+            .arg(dir.path().join("check.rs"))
+            .arg("-o")
+            .arg(dir.path().join("check"))
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "it cannot compile: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
         let run = Command::new(dir.path().join("check")).output()?;
-        ensure!(run.status.success() && run.stdout == b"42\n", "what it compiles does not run");
+        ensure!(
+            run.status.success() && run.stdout == b"42\n",
+            "what it compiles does not run"
+        );
         Ok(())
     }
 }
 
 // The rustc of FORGE_TOOLCHAIN, installed by rustup when missing.
 fn toolchain() -> Result<PathBuf> {
-    let which = || Command::new("rustup").args(["which", "--toolchain", FORGE_TOOLCHAIN, "rustc"]).output();
+    let which = || {
+        Command::new("rustup")
+            .args(["which", "--toolchain", FORGE_TOOLCHAIN, "rustc"])
+            .output()
+    };
     let mut out = which().context("Cannot run rustup")?;
     if !out.status.success() {
         eprintln!("Installing Rust {FORGE_TOOLCHAIN} for Forge");
-        let status = Command::new("rustup").args(["toolchain", "install", FORGE_TOOLCHAIN, "--profile", "minimal"]).status()?;
-        ensure!(status.success(), "rustup could not install Rust {FORGE_TOOLCHAIN}");
+        let status = Command::new("rustup")
+            .args([
+                "toolchain",
+                "install",
+                FORGE_TOOLCHAIN,
+                "--profile",
+                "minimal",
+            ])
+            .status()?;
+        ensure!(
+            status.success(),
+            "rustup could not install Rust {FORGE_TOOLCHAIN}"
+        );
         out = which()?;
-        ensure!(out.status.success(), "rustup has no rustc for Rust {FORGE_TOOLCHAIN}");
+        ensure!(
+            out.status.success(),
+            "rustup has no rustc for Rust {FORGE_TOOLCHAIN}"
+        );
     }
     Ok(PathBuf::from(String::from_utf8(out.stdout)?.trim()))
 }
@@ -150,21 +228,46 @@ fn toolchain() -> Result<PathBuf> {
 fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
     let parent = dir.parent().context("Forge folder")?;
     fs::create_dir_all(parent)?;
-    let stage = tempfile::Builder::new().prefix(".forge-").tempdir_in(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".forge-")
+        .tempdir_in(parent)?;
     let archive = stage.path().join("forge.tar.gz");
-    let url = format!("https://github.com/0xtlt/forge/releases/download/{FORGE_VERSION}/forge-{FORGE_VERSION}-{target}.tar.gz");
+    let url = format!(
+        "https://github.com/0xtlt/forge/releases/download/{FORGE_VERSION}/forge-{FORGE_VERSION}-{target}.tar.gz"
+    );
     eprintln!("Downloading Forge {FORGE_VERSION}");
-    let status = Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&archive).arg(&url).status().context("Cannot run curl")?;
+    let status = Command::new("curl")
+        .args(["-fsSL", "--retry", "3", "-o"])
+        .arg(&archive)
+        .arg(&url)
+        .status()
+        .context("Cannot run curl")?;
     ensure!(status.success(), "cannot download {url}");
     let digest = Sha256::digest(fs::read(&archive)?);
     let found: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    ensure!(found == sha256, "the archive of Forge {FORGE_VERSION} has digest {found}, not {sha256}");
+    ensure!(
+        found == sha256,
+        "the archive of Forge {FORGE_VERSION} has digest {found}, not {sha256}"
+    );
     let unpacked = stage.path().join("forge");
     fs::create_dir(&unpacked)?;
-    let status = Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&unpacked).status().context("Cannot run tar")?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&unpacked)
+        .status()
+        .context("Cannot run tar")?;
     ensure!(status.success(), "cannot unpack the archive of Forge");
-    ensure!(unpacked.join("backend/librustc_codegen_forge.dylib").is_file(), "the archive of Forge has no backend");
-    if fs::rename(&unpacked, dir).is_err() && !dir.join("backend/librustc_codegen_forge.dylib").is_file() {
+    ensure!(
+        unpacked
+            .join("backend/librustc_codegen_forge.dylib")
+            .is_file(),
+        "the archive of Forge has no backend"
+    );
+    if fs::rename(&unpacked, dir).is_err()
+        && !dir.join("backend/librustc_codegen_forge.dylib").is_file()
+    {
         bail!("cannot install Forge in {}", dir.display());
     }
     Ok(())

@@ -117,7 +117,10 @@ impl From<GranularityArg> for select::Granularity {
 
 /// Runs as rustc when `record` builds the suite with coverage: returns the exit code to end with.
 pub fn rustc_wrapper(args: &[String]) -> Option<i32> {
-    if std::env::var_os(cargo::WRAPPER_ENV).is_none() || args.is_empty() || matches!(args[0].as_str(), "tia" | "laravel-test" | "suite") {
+    if std::env::var_os(cargo::WRAPPER_ENV).is_none()
+        || args.is_empty()
+        || matches!(args[0].as_str(), "tia" | "laravel-test" | "suite")
+    {
         return None;
     }
     Some(cargo::wrap_rustc(args).unwrap_or_else(|error| {

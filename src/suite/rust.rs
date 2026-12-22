@@ -87,7 +87,9 @@ const BUILD: &str = r#"fn main() {
 /// What the cases run besides the PHP application: the application in Rust, its helpers and its
 /// schema. The PHP path's impact map does not know them, so TIA runs every case when one changes.
 pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
-    let Some(backend) = suite.config.rust.as_ref() else { return Vec::new() };
+    let Some(backend) = suite.config.rust.as_ref() else {
+        return Vec::new();
+    };
     let mut paths = vec![suite.resolve(&backend.krate)];
     paths.extend(backend.helpers.iter().map(|path| suite.resolve(path)));
     paths.extend(backend.schema.iter().map(|path| suite.resolve(path)));
@@ -113,38 +115,66 @@ pub(super) fn lock(suite: &Suite) -> Result<File> {
             println!("Waiting for another `suite rust` of this project to finish.");
             lock.lock().context("Cannot lock .laravel-test/rust")?;
         }
-        Err(TryLockError::Error(error)) => return Err(error).context("Cannot lock .laravel-test/rust"),
+        Err(TryLockError::Error(error)) => {
+            return Err(error).context("Cannot lock .laravel-test/rust");
+        }
     }
     Ok(lock)
 }
 
-pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_args: &[String]) -> Result<bool> {
-    let backend = suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?;
+pub(super) fn run(
+    suite: &Suite,
+    only: &[String],
+    threads: Option<usize>,
+    cargo_args: &[String],
+) -> Result<bool> {
+    let backend = suite
+        .config
+        .rust
+        .as_ref()
+        .context("Add a [rust] section to run the tests against the application in Rust")?;
     let targets = suite.select(&backend.tests)?;
     let manifest = source::read_manifest(&suite.tests)?;
     let files: Vec<(&String, &serde_json::Value)> = manifest
         .iter()
-        .filter(|(path, row)| source::selected(&targets, path) && row["cases"].as_array().is_some_and(|c| !c.is_empty()))
+        .filter(|(path, row)| {
+            source::selected(&targets, path)
+                && row["cases"].as_array().is_some_and(|c| !c.is_empty())
+        })
         .collect();
-    ensure!(files.iter().any(|(path, _)| source::selected(only, path)), "No translated test of [rust] tests is selected");
+    ensure!(
+        files.iter().any(|(path, _)| source::selected(only, path)),
+        "No translated test of [rust] tests is selected"
+    );
     // A test deleted after its translation keeps its row: the PHP path refuses it too.
     for (path, _) in &files {
-        ensure!(suite.root.join(path.as_str()).is_file(), "Missing test {path}: translate the suite again");
+        ensure!(
+            suite.root.join(path.as_str()).is_file(),
+            "Missing test {path}: translate the suite again"
+        );
     }
     // The cases of the groups phpunit.xml leaves out, which the PHP path drops too.
     let excluded = suite.excluded()?;
-    let krate = suite.resolve(&backend.krate).canonicalize().context("The [rust] crate does not exist")?;
+    let krate = suite
+        .resolve(&backend.krate)
+        .canonicalize()
+        .context("The [rust] crate does not exist")?;
     let plan = plan(&files, &excluded, only, &backend.cases)?;
     let chosen: Vec<&String> = plan.iter().flat_map(|file| &file.chosen).collect();
     let cases: usize = plan.iter().map(|file| file.cases.len()).sum();
     if chosen.is_empty() {
-        println!("Rust backend: 0 of {cases} cases, of {} files; no case of these files is in [rust] cases, nothing to run", plan.len());
+        println!(
+            "Rust backend: 0 of {cases} cases, of {} files; no case of these files is in [rust] cases, nothing to run",
+            plan.len()
+        );
         return Ok(true);
     }
     println!(
         "Rust backend: {} of {cases} cases, compiling {} of {} files, against {}",
         chosen.len(),
-        plan.iter().filter(|file| file.compiled(backend.compile)).count(),
+        plan.iter()
+            .filter(|file| file.compiled(backend.compile))
+            .count(),
         plan.len(),
         krate.display()
     );
@@ -154,7 +184,10 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
 
     // The runtime, as each batch has it, and the backend that answers its steps.
     for name in ["runtime.rs", "testing.rs", "backend.rs"] {
-        write_if_changed(&home.join(name), &fs::read(suite.asset(&format!("unit/{name}")))?)?;
+        write_if_changed(
+            &home.join(name),
+            &fs::read(suite.asset(&format!("unit/{name}")))?,
+        )?;
     }
     let factories = suite.generated.path().join("factories.rs");
     let status = Command::new("php")
@@ -193,7 +226,9 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     if krate.join("Cargo.lock").is_file() {
         let digest = super::digest(&krate.join("Cargo.lock"))?;
         let mark = home.join("app-lock.sha256");
-        if !home.join("Cargo.lock").is_file() || fs::read_to_string(&mark).ok().as_deref() != Some(digest.as_str()) {
+        if !home.join("Cargo.lock").is_file()
+            || fs::read_to_string(&mark).ok().as_deref() != Some(digest.as_str())
+        {
             fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;
             fs::write(&mark, &digest)?;
         }
@@ -215,18 +250,37 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
         None => rust.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
     }
     let enums = suite.tests.join(source::ENUMS);
-    let enums = if enums.is_file() { fs::read_to_string(enums)? } else { String::new() };
+    let enums = if enums.is_file() {
+        fs::read_to_string(enums)?
+    } else {
+        String::new()
+    };
     writeln!(rust, "mod enums {{\nuse super::*;\n{enums}\n}}")?;
     writeln!(rust, "use laravel_test_rust_backend::schema;\n")?;
     let mut env = backend.env.clone();
     if !env.contains_key("DATABASE_URL") {
         // A database of its own beside the PHP one, on the same server.
         let php = php_env(suite);
-        let get = |key: &str, default: &str| php.get(key).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| default.to_string());
-        let password = php.get("DB_PASSWORD").filter(|v| !v.is_empty()).map(|p| format!(":{}", userinfo(p))).unwrap_or_default();
+        let get = |key: &str, default: &str| {
+            php.get(key)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| default.to_string())
+        };
+        let password = php
+            .get("DB_PASSWORD")
+            .filter(|v| !v.is_empty())
+            .map(|p| format!(":{}", userinfo(p)))
+            .unwrap_or_default();
         env.insert(
             "DATABASE_URL".into(),
-            format!("postgres://{}{password}@{}:{}/{}_rust", userinfo(&get("DB_USERNAME", "postgres")), get("DB_HOST", "127.0.0.1"), get("DB_PORT", "5432"), suite.config.database),
+            format!(
+                "postgres://{}{password}@{}:{}/{}_rust",
+                userinfo(&get("DB_USERNAME", "postgres")),
+                get("DB_HOST", "127.0.0.1"),
+                get("DB_PORT", "5432"),
+                suite.config.database
+            ),
         );
     }
     let mut envs = String::new();
@@ -247,13 +301,22 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     println!("Compiling with {}.", rustc.name());
     // Its own build: the application's own target builds the dependencies unoptimized. Each
     // compiler keeps its own, so that falling back to LLVM rebuilds nothing of Forge's.
-    let target = if rustc.name() == "Forge" { home.join("target/forge") } else { home.join("target") };
+    let target = if rustc.name() == "Forge" {
+        home.join("target/forge")
+    } else {
+        home.join("target")
+    };
     let mut command = Command::new("cargo");
     command
         .current_dir(&home)
         .args(["test", "--test", "suite", "--"])
         // --workers, as for the PHP path: --workers 1 runs the cases one after another.
-        .arg(format!("--test-threads={}", threads.unwrap_or(suite.config.workers.min(workers())).max(1)))
+        .arg(format!(
+            "--test-threads={}",
+            threads
+                .unwrap_or(suite.config.workers.min(workers()))
+                .max(1)
+        ))
         .args(cargo_args);
     // All of them: by the filters of [rust] cases; some files: by the names of their cases.
     if only.is_empty() {
@@ -261,8 +324,7 @@ pub(super) fn run(suite: &Suite, only: &[String], threads: Option<usize>, cargo_
     } else {
         command.arg("--exact").args(&chosen);
     }
-    command
-        .env("CARGO_TARGET_DIR", target);
+    command.env("CARGO_TARGET_DIR", target);
     rustc.cargo(&mut command);
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
@@ -278,7 +340,9 @@ fn signatures(tests: &Path) -> Result<String> {
     let mut files = Vec::new();
     let mut pending = vec![tests.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -290,14 +354,19 @@ fn signatures(tests: &Path) -> Result<String> {
     }
     files.sort();
     let mut seen = std::collections::BTreeSet::new();
-    let mut out = String::from("// Written by `cargo laravel-test suite rust`: the PHP signatures of the tests' functions.\npub mod signatures {\n    pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n");
+    let mut out = String::from(
+        "// Written by `cargo laravel-test suite rust`: the PHP signatures of the tests' functions.\npub mod signatures {\n    pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n",
+    );
     for file in files {
         let code = fs::read_to_string(&file).unwrap_or_default();
         for (name, params) in php_functions(&code) {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let params: Vec<String> = params.iter().map(|(param, default)| format!("({param:?}, {default:?})")).collect();
+            let params: Vec<String> = params
+                .iter()
+                .map(|(param, default)| format!("({param:?}, {default:?})"))
+                .collect();
             writeln!(out, "        ({name:?}, &[{}]),", params.join(", "))?;
         }
     }
@@ -309,11 +378,20 @@ fn signatures(tests: &Path) -> Result<String> {
 /// Laravel does: phpunit.xml's `<env>` or `<server>` first, as PHPUnit sets them, then
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
 fn php_test_env(root: &Path) -> String {
-    let mut found = |name: &str| -> Option<String> {
+    let found = |name: &str| -> Option<String> {
         for file in ["phpunit.xml", "phpunit.xml.dist"] {
-            let Ok(xml) = fs::read_to_string(root.join(file)) else { continue };
-            for tag in xml.split('<').filter(|tag| tag.starts_with("env ") || tag.starts_with("server ")) {
-                let attribute = |key: &str| tag.split(&format!("{key}=\"")).nth(1).and_then(|rest| rest.split('"').next());
+            let Ok(xml) = fs::read_to_string(root.join(file)) else {
+                continue;
+            };
+            for tag in xml
+                .split('<')
+                .filter(|tag| tag.starts_with("env ") || tag.starts_with("server "))
+            {
+                let attribute = |key: &str| {
+                    tag.split(&format!("{key}=\""))
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                };
                 if attribute("name") == Some(name) {
                     return attribute("value").map(str::to_owned);
                 }
@@ -341,15 +419,23 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut at = 0;
     let word_at = |at: usize, word: &str| {
         bytes[at..].starts_with(word.as_bytes())
-            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'$'))
-            && bytes.get(at + word.len()).is_some_and(|b| b.is_ascii_whitespace())
+            && (at == 0
+                || !(bytes[at - 1].is_ascii_alphanumeric()
+                    || bytes[at - 1] == b'_'
+                    || bytes[at - 1] == b'$'))
+            && bytes
+                .get(at + word.len())
+                .is_some_and(|b| b.is_ascii_whitespace())
     };
     let name_after = |mut at: usize| {
         while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
         let start = at;
-        while bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        while bytes
+            .get(at)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
             at += 1;
         }
         (code[start..at].to_owned(), at)
@@ -422,7 +508,10 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
                             None => (text.clone(), String::new()),
                         };
                         if let Some(dollar) = head.find('$') {
-                            let param: String = head[dollar + 1..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                            let param: String = head[dollar + 1..]
+                                .chars()
+                                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                                .collect();
                             if !param.is_empty() {
                                 params.push((param, default));
                             }
@@ -434,7 +523,11 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
                 part.push(c);
             }
             let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
-            let indented = at > line_start && code[line_start..at].trim().chars().all(|c| c.is_ascii_lowercase() || c.is_whitespace());
+            let indented = at > line_start
+                && code[line_start..at]
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_whitespace());
             let qualified = match (&class, indented && at > line_start) {
                 (Some(class), true) => format!("{class}::{name}"),
                 _ => name,
@@ -450,7 +543,10 @@ fn php_functions(code: &str) -> Vec<(String, Vec<(String, String)>)> {
 
 /// The length of the PHP string or comment that starts at `at`, if one does.
 fn literal_at(code: &str, at: usize) -> Option<usize> {
-    if !matches!(code.as_bytes().get(at), Some(b'\'' | b'"' | b'/' | b'#' | b'<')) {
+    if !matches!(
+        code.as_bytes().get(at),
+        Some(b'\'' | b'"' | b'/' | b'#' | b'<')
+    ) {
         return None;
     }
     source::skip_php_literal(&code[at..])
@@ -459,19 +555,40 @@ fn literal_at(code: &str, at: usize) -> Option<usize> {
 /// The cases of each file and those to run: of the files in `only`, the ones whose test name
 /// contains a filter. The names and indices come from every file, so they are the same whichever
 /// files are compiled.
-fn plan<'a>(files: &[(&'a String, &'a serde_json::Value)], excluded: &BTreeMap<String, Vec<String>>, only: &[String], filters: &[String]) -> Result<Vec<FileCases<'a>>> {
+fn plan<'a>(
+    files: &[(&'a String, &'a serde_json::Value)],
+    excluded: &BTreeMap<String, Vec<String>>,
+    only: &[String],
+    filters: &[String],
+) -> Result<Vec<FileCases<'a>>> {
     let mut names = std::collections::HashSet::new();
     let mut plan = Vec::new();
     for (index, (path, row)) in files.iter().enumerate() {
-        let stem = Path::new(path.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("test");
-        let mut file = FileCases { path, index, cases: Vec::new(), chosen: Vec::new() };
+        let stem = Path::new(path.as_str())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("test");
+        let mut file = FileCases {
+            path,
+            index,
+            cases: Vec::new(),
+            chosen: Vec::new(),
+        };
         for case in row["cases"].as_array().into_iter().flatten() {
-            let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else { bail!("Invalid case in {path}") };
-            if excluded.get(path.as_str()).is_some_and(|left_out| source::excluded_case(name, left_out)) {
+            let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else {
+                bail!("Invalid case in {path}")
+            };
+            if excluded
+                .get(path.as_str())
+                .is_some_and(|left_out| source::excluded_case(name, left_out))
+            {
                 continue;
             }
             let test = test_name(stem, function, index, &mut names);
-            if source::selected(only, path) && (filters.is_empty() || filters.iter().any(|filter| test.contains(filter.as_str()))) {
+            if source::selected(only, path)
+                && (filters.is_empty()
+                    || filters.iter().any(|filter| test.contains(filter.as_str())))
+            {
                 file.chosen.push(test.clone());
             }
             file.cases.push((function, name, test));
@@ -486,20 +603,37 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
     let mut rust = String::new();
     // The shared helpers' functions once, then each file's own: a case can call a function that
     // another file declares, so those of the files left out too.
-    let mut functions: std::collections::BTreeSet<String> = source::shared_php_functions(tests)?.into_iter().collect();
+    let mut functions: std::collections::BTreeSet<String> =
+        source::shared_php_functions(tests)?.into_iter().collect();
     for file in plan {
         let FileCases { path, index, .. } = file;
         let source = source::rust_path(tests, path)?;
-        let code = fs::read_to_string(&source).with_context(|| format!("Cannot read {}: translate the suite again", source.display()))?;
+        let code = fs::read_to_string(&source).with_context(|| {
+            format!(
+                "Cannot read {}: translate the suite again",
+                source.display()
+            )
+        })?;
         functions.extend(source::file_php_functions(&code)?);
         if !file.compiled(compile) {
             continue;
         }
-        let code = source::raising(&code).with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
-        writeln!(rust, "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}")?;
+        let code = source::raising(&code)
+            .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
+        writeln!(
+            rust,
+            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}"
+        )?;
         for (function, name, test) in &file.cases {
-            let call = if code.contains(&format!("pub async fn {function}(")) { format!("|| run(f{index}::{function}())") } else { format!("f{index}::{function}") };
-            writeln!(rust, "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}")?;
+            let call = if code.contains(&format!("pub async fn {function}(")) {
+                format!("|| run(f{index}::{function}())")
+            } else {
+                format!("f{index}::{function}")
+            };
+            writeln!(
+                rust,
+                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}"
+            )?;
         }
     }
     // The PHP functions of the files, which the evaluator runs when it reads all they do.
@@ -517,8 +651,22 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
 
 /// The test function of a case: `{stem}__{function}`, a Rust identifier, with the file's index
 /// when another folder has a file of the same name and case.
-fn test_name(stem: &str, function: &str, index: usize, taken: &mut std::collections::HashSet<String>) -> String {
-    let mut stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+fn test_name(
+    stem: &str,
+    function: &str,
+    index: usize,
+    taken: &mut std::collections::HashSet<String>,
+) -> String {
+    let mut stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if stem.is_empty() || stem.starts_with(|c: char| c.is_ascii_digit()) {
         stem.insert(0, '_');
     }
@@ -534,7 +682,13 @@ fn test_name(stem: &str, function: &str, index: usize, taken: &mut std::collecti
 fn userinfo(value: &str) -> String {
     value
         .bytes()
-        .map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { (byte as char).to_string() } else { format!("%{byte:02X}") })
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
         .collect()
 }
 
@@ -551,17 +705,31 @@ fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
 // The application crate's package name and its laravel-rust requirement.
 fn app_package(krate: &Path) -> Result<(String, String)> {
     let manifest: toml::Value = toml::from_str(&fs::read_to_string(krate.join("Cargo.toml"))?)?;
-    let package = manifest["package"]["name"].as_str().context("The [rust] crate has no package name")?.to_string();
+    let package = manifest["package"]["name"]
+        .as_str()
+        .context("The [rust] crate has no package name")?
+        .to_string();
     let laravel = manifest
         .get("dependencies")
         .and_then(|deps| deps.as_table())
-        .and_then(|deps| deps.iter().find(|(name, spec)| *name == "laravel-rust" || spec.get("package").and_then(|p| p.as_str()) == Some("laravel-rust")))
+        .and_then(|deps| {
+            deps.iter().find(|(name, spec)| {
+                *name == "laravel-rust"
+                    || spec.get("package").and_then(|p| p.as_str()) == Some("laravel-rust")
+            })
+        })
         .map(|(_, spec)| spec.clone())
         .context("The [rust] crate does not depend on laravel-rust")?;
     let requirement = match &laravel {
         toml::Value::String(version) => format!("version = {version:?}"),
         spec => match (spec.get("version"), spec.get("path"), spec.get("git")) {
-            (_, Some(path), _) => format!("path = {:?}", krate.join(path.as_str().unwrap_or_default()).display().to_string()),
+            (_, Some(path), _) => format!(
+                "path = {:?}",
+                krate
+                    .join(path.as_str().unwrap_or_default())
+                    .display()
+                    .to_string()
+            ),
             (_, _, Some(git)) => {
                 // The revision the application pins, else the default branch would build.
                 let mut requirement = format!("git = {git}");
@@ -583,14 +751,31 @@ fn app_package(krate: &Path) -> Result<(String, String)> {
 fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
     let env = php_env(suite);
     let mut command = Command::new("pg_dump");
-    command.args(["--schema-only", "--no-owner", "--no-privileges", "--no-comments"]).arg(&suite.config.database);
-    for (key, var) in [("DB_HOST", "PGHOST"), ("DB_PORT", "PGPORT"), ("DB_USERNAME", "PGUSER"), ("DB_PASSWORD", "PGPASSWORD")] {
+    command
+        .args([
+            "--schema-only",
+            "--no-owner",
+            "--no-privileges",
+            "--no-comments",
+        ])
+        .arg(&suite.config.database);
+    for (key, var) in [
+        ("DB_HOST", "PGHOST"),
+        ("DB_PORT", "PGPORT"),
+        ("DB_USERNAME", "PGUSER"),
+        ("DB_PASSWORD", "PGPASSWORD"),
+    ] {
         if let Some(value) = env.get(key) {
             command.env(var, value);
         }
     }
     let output = command.output().context("Cannot start pg_dump")?;
-    ensure!(output.status.success(), "pg_dump of {} failed: {}", suite.config.database, String::from_utf8_lossy(&output.stderr).trim());
+    ensure!(
+        output.status.success(),
+        "pg_dump of {} failed: {}",
+        suite.config.database,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(clean_schema(&String::from_utf8(output.stdout)?).into_bytes())
 }
 
@@ -602,7 +787,11 @@ fn clean_schema(dump: &str) -> String {
     let mut dollar: Option<String> = None;
     for line in dump.lines() {
         let between = !open && dollar.is_none();
-        let skip = line.starts_with("--") || line.starts_with('\\') || line.starts_with("SET ") || line.starts_with("SELECT pg_catalog.set_config") || line.is_empty();
+        let skip = line.starts_with("--")
+            || line.starts_with('\\')
+            || line.starts_with("SET ")
+            || line.starts_with("SELECT pg_catalog.set_config")
+            || line.is_empty();
         if between && skip {
             continue;
         }
@@ -620,8 +809,13 @@ fn dollar_quotes(line: &str, open: &mut Option<String>) {
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'$' {
-            let tag_end = bytes[at + 1..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map(|n| at + 1 + n);
-            if let Some(end) = tag_end.filter(|end| bytes[*end] == b'$' && !bytes.get(at + 1).is_some_and(u8::is_ascii_digit)) {
+            let tag_end = bytes[at + 1..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map(|n| at + 1 + n);
+            if let Some(end) = tag_end.filter(|end| {
+                bytes[*end] == b'$' && !bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+            }) {
                 let tag = &line[at..=end];
                 match open {
                     Some(current) if current == tag => *open = None,
@@ -642,19 +836,34 @@ fn dollar_quotes(line: &str, open: &mut Option<String>) {
 fn php_env(suite: &Suite) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for name in [".env", ".env.testing"] {
-        let Ok(text) = fs::read_to_string(suite.root.join(name)) else { continue };
+        let Ok(text) = fs::read_to_string(suite.root.join(name)) else {
+            continue;
+        };
         for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             let key = key.trim().trim_start_matches("export ").to_string();
             if key.starts_with('#') {
                 continue;
             }
-            env.insert(key, value.trim().trim_matches('"').trim_matches('\'').to_string());
+            env.insert(
+                key,
+                value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            );
         }
     }
     if let Ok(xml) = fs::read_to_string(suite.root.join("phpunit.xml")) {
         for tag in xml.split("<env ").skip(1) {
-            let attribute = |name: &str| tag.split_once(&format!("{name}=\"")).and_then(|(_, rest)| rest.split_once('"')).map(|(value, _)| value.to_string());
+            let attribute = |name: &str| {
+                tag.split_once(&format!("{name}=\""))
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(value, _)| value.to_string())
+            };
             if let (Some(name), Some(value)) = (attribute("name"), attribute("value")) {
                 env.insert(name, value);
             }
@@ -676,25 +885,69 @@ mod tests {
     #[test]
     fn plan_keeps_names_whichever_files_run() {
         let row = serde_json::json!({"cases": [["it_saves", "it saves"], ["it_fails", "it fails with (1)"]]});
-        let paths = ["tests/A/UserTest.php", "tests/B/UserTest.php", "tests/PostTest.php"].map(String::from);
+        let paths = [
+            "tests/A/UserTest.php",
+            "tests/B/UserTest.php",
+            "tests/PostTest.php",
+        ]
+        .map(String::from);
         let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
         let excluded = BTreeMap::from([(paths[2].clone(), vec!["it fails".to_string()])]);
-        let names = |plan: &[FileCases]| plan.iter().map(|file| (file.index, file.cases.iter().map(|case| case.2.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
-        let chosen = |plan: &[FileCases]| plan.iter().map(|file| file.chosen.clone()).collect::<Vec<_>>();
+        let names = |plan: &[FileCases]| {
+            plan.iter()
+                .map(|file| {
+                    (
+                        file.index,
+                        file.cases
+                            .iter()
+                            .map(|case| case.2.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let chosen = |plan: &[FileCases]| {
+            plan.iter()
+                .map(|file| file.chosen.clone())
+                .collect::<Vec<_>>()
+        };
 
         let all = plan(&files, &excluded, &[], &[]).unwrap();
-        assert_eq!(names(&all), vec![
-            (0, vec!["UserTest__it_saves".to_string(), "UserTest__it_fails".to_string()]),
-            (1, vec!["UserTest_1__it_saves".to_string(), "UserTest_1__it_fails".to_string()]),
-            (2, vec!["PostTest__it_saves".to_string()]),
-        ]);
+        assert_eq!(
+            names(&all),
+            vec![
+                (
+                    0,
+                    vec![
+                        "UserTest__it_saves".to_string(),
+                        "UserTest__it_fails".to_string()
+                    ]
+                ),
+                (
+                    1,
+                    vec![
+                        "UserTest_1__it_saves".to_string(),
+                        "UserTest_1__it_fails".to_string()
+                    ]
+                ),
+                (2, vec!["PostTest__it_saves".to_string()]),
+            ]
+        );
         assert!(all.iter().all(|file| file.chosen.len() == file.cases.len()));
 
         // By file and by [rust] cases: the second UserTest keeps its name without the first.
         let one = plan(&files, &excluded, &paths[1..2], &["it_saves".to_string()]).unwrap();
         assert_eq!(names(&one), names(&all));
-        assert_eq!(chosen(&one), vec![vec![], vec!["UserTest_1__it_saves".to_string()], vec![]]);
-        assert!(plan(&files, &excluded, &[], &["nothing".to_string()]).unwrap().iter().all(|file| file.chosen.is_empty()));
+        assert_eq!(
+            chosen(&one),
+            vec![vec![], vec!["UserTest_1__it_saves".to_string()], vec![]]
+        );
+        assert!(
+            plan(&files, &excluded, &[], &["nothing".to_string()])
+                .unwrap()
+                .iter()
+                .all(|file| file.chosen.is_empty())
+        );
     }
 
     #[test]
@@ -703,25 +956,49 @@ mod tests {
         fs::write(dir.path().join("ATest.rs"), "use super::*;\nphp_items!(r#\"\n//functions\nfunction helper_of_a(int $x) { return $x; }\n\"#);\npub fn it_a() {}\n").unwrap();
         fs::write(dir.path().join("BTest.rs"), "pub fn it_b() {}\n").unwrap();
         let paths = ["tests/ATest.php", "tests/BTest.php"].map(String::from);
-        let rows = [serde_json::json!({"cases": [["it_a", "it a"]]}), serde_json::json!({"cases": [["it_b", "it b"]]})];
+        let rows = [
+            serde_json::json!({"cases": [["it_a", "it a"]]}),
+            serde_json::json!({"cases": [["it_b", "it b"]]}),
+        ];
         let files: Vec<_> = paths.iter().zip(&rows).collect();
         let plan = plan(&files, &BTreeMap::new(), &paths[1..], &[]).unwrap();
 
         let selected = modules(dir.path(), &plan, Compile::Selected).unwrap();
-        assert!(!selected.contains("mod f0 {") && !selected.contains("fn ATest__it_a()"), "{selected}");
-        assert!(selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"), "{selected}");
+        assert!(
+            !selected.contains("mod f0 {") && !selected.contains("fn ATest__it_a()"),
+            "{selected}"
+        );
+        assert!(
+            selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"),
+            "{selected}"
+        );
         // The case of BTest can call it.
-        assert!(selected.split_once("PHP_FUNCTIONS").unwrap().1.contains("function helper_of_a(int $x)"), "{selected}");
+        assert!(
+            selected
+                .split_once("PHP_FUNCTIONS")
+                .unwrap()
+                .1
+                .contains("function helper_of_a(int $x)"),
+            "{selected}"
+        );
 
         let all = modules(dir.path(), &plan, Compile::All).unwrap();
-        for part in ["mod f0 {", "fn ATest__it_a()", "mod f1 {", "fn BTest__it_b()"] {
+        for part in [
+            "mod f0 {",
+            "fn ATest__it_a()",
+            "mod f1 {",
+            "fn BTest__it_b()",
+        ] {
             assert!(all.contains(part), "{part} is not in {all}");
         }
     }
 
     #[test]
     fn compile_defaults_to_the_selected_files() {
-        let read = |extra: &str| toml::from_str::<Backend>(&format!("crate = \"app\"\ntests = []\n{extra}")).map(|backend| backend.compile == Compile::All);
+        let read = |extra: &str| {
+            toml::from_str::<Backend>(&format!("crate = \"app\"\ntests = []\n{extra}"))
+                .map(|backend| backend.compile == Compile::All)
+        };
         assert!(!read("").unwrap());
         assert!(!read("compile = \"selected\"").unwrap());
         assert!(read("compile = \"all\"").unwrap());
@@ -730,11 +1007,25 @@ mod tests {
 
     #[test]
     fn signatures_skip_brackets_in_strings() {
-        let found = php_functions("<?php\nfunction helper($prefix = '(', $end = \")\") {}\nfunction last($a = [1, 2]) {}\n");
-        assert_eq!(found, vec![
-            ("helper".to_string(), vec![("prefix".to_string(), "'('".to_string()), ("end".to_string(), "\")\"".to_string())]),
-            ("last".to_string(), vec![("a".to_string(), "[1, 2]".to_string())]),
-        ]);
+        let found = php_functions(
+            "<?php\nfunction helper($prefix = '(', $end = \")\") {}\nfunction last($a = [1, 2]) {}\n",
+        );
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "helper".to_string(),
+                    vec![
+                        ("prefix".to_string(), "'('".to_string()),
+                        ("end".to_string(), "\")\"".to_string())
+                    ]
+                ),
+                (
+                    "last".to_string(),
+                    vec![("a".to_string(), "[1, 2]".to_string())]
+                ),
+            ]
+        );
         // No closing parenthesis: skipped, not a panic.
         assert!(php_functions("<?php\nfunction broken($a = '(' ").is_empty());
     }
@@ -742,10 +1033,22 @@ mod tests {
     #[test]
     fn test_names_are_identifiers_and_unique() {
         let mut taken = std::collections::HashSet::new();
-        assert_eq!(test_name("UserTest", "it_saves", 0, &mut taken), "UserTest__it_saves");
-        assert_eq!(test_name("UserTest", "it_saves", 3, &mut taken), "UserTest_3__it_saves");
-        assert_eq!(test_name("user-profileTest", "it_saves", 4, &mut taken), "user_profileTest__it_saves");
-        assert_eq!(test_name("2faTest", "it_saves", 5, &mut taken), "_2faTest__it_saves");
+        assert_eq!(
+            test_name("UserTest", "it_saves", 0, &mut taken),
+            "UserTest__it_saves"
+        );
+        assert_eq!(
+            test_name("UserTest", "it_saves", 3, &mut taken),
+            "UserTest_3__it_saves"
+        );
+        assert_eq!(
+            test_name("user-profileTest", "it_saves", 4, &mut taken),
+            "user_profileTest__it_saves"
+        );
+        assert_eq!(
+            test_name("2faTest", "it_saves", 5, &mut taken),
+            "_2faTest__it_saves"
+        );
     }
 
     #[test]
@@ -765,12 +1068,16 @@ mod tests {
 
     #[test]
     fn git_requirements_keep_their_revision() {
-        let dir = std::env::temp_dir().join(format!("laravel-test-app-package-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("laravel-test-app-package-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = { git = \"https://example.com/laravel-rust\", rev = \"abc123\" }\n").unwrap();
         let (package, requirement) = app_package(&dir).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(package, "api");
-        assert_eq!(requirement, "git = \"https://example.com/laravel-rust\", rev = \"abc123\"");
+        assert_eq!(
+            requirement,
+            "git = \"https://example.com/laravel-rust\", rev = \"abc123\""
+        );
     }
 }
