@@ -803,27 +803,10 @@ impl Build<'_> {
             hex(&h.finalize())
         };
         let entry = self.cache.as_ref().map(|cache| cache.join(&key[..32]));
-        if let Some(entry) = &entry {
-            let artifact = entry.join("run");
-            if let Ok(stamp) = fs::read_to_string(entry.join("stamp")) {
-                let saved: Vec<&str> = stamp.split_whitespace().collect();
-                if saved.len() == 2
-                    && saved[0] == key
-                    && artifact.is_file()
-                    && !artifact.is_symlink()
-                    && digest(&artifact)? == saved[1]
-                {
-                    let sum = saved[1].to_string();
-                    let _ = fs::remove_file(binary);
-                    // Keep the inode when possible: macOS repeats first-launch checks on copies.
-                    if fs::hard_link(&artifact, binary).is_err() {
-                        fs::copy(&artifact, binary)?;
-                    }
-                    // A used entry stays: prune_cache removes the ones no run has used for a while.
-                    let _ = fs::File::options().append(true).open(entry.join("stamp")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                    return Ok((true, Some(entry.clone()), sum));
-                }
-            }
+        if let Some(entry) = &entry
+            && let Some(sum) = reuse(entry, &key, binary)
+        {
+            return Ok((true, Some(entry.clone()), sum));
         }
         let _ = fs::remove_file(binary);
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
@@ -842,6 +825,25 @@ impl Build<'_> {
         }
         Ok((false, entry, sum))
     }
+}
+
+// Link the artifact of a cache entry to `binary` and give its digest. Without a whole entry
+// there is none, also when the pruning of another run removes it meanwhile: it compiles again.
+fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
+    let artifact = entry.join("run");
+    let stamp = fs::read_to_string(entry.join("stamp")).ok()?;
+    let saved: Vec<&str> = stamp.split_whitespace().collect();
+    if saved.len() != 2 || saved[0] != key || !artifact.is_file() || artifact.is_symlink() || digest(&artifact).ok()? != saved[1] {
+        return None;
+    }
+    let _ = fs::remove_file(binary);
+    // Keep the inode when possible: macOS repeats first-launch checks on copies.
+    if fs::hard_link(&artifact, binary).is_err() {
+        fs::copy(&artifact, binary).ok()?;
+    }
+    // A used entry stays: prune_cache removes the ones used least recently.
+    let _ = fs::File::options().append(true).open(entry.join("stamp")).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    Some(saved[1].to_string())
 }
 
 fn build(suite: &Suite, output: &Path, jobs: usize, cache: Option<PathBuf>, ready: Option<PathBuf>, order: Option<Vec<usize>>) -> Result<()> {
@@ -1647,7 +1649,7 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{excludes_groups, options, parse_size, prune_cache};
+    use super::{digest, excludes_groups, options, parse_size, prune_cache, reuse};
     use serde_json::json;
 
     #[test]
@@ -1711,6 +1713,39 @@ mod tests {
         assert_eq!(['c', 'd', 'f'].map(left), [true, true, true]);
         prune_cache(cache, SystemTime::now() - Duration::from_secs(60), 1);
         assert_eq!(['c', 'd'].map(left), [false, true]);
+    }
+
+    // Two runs share the cache of a machine: the pruning of one can remove the entry that the
+    // other is taking. That run compiles it again instead of failing.
+    #[test]
+    fn an_entry_removed_while_it_is_taken_is_a_miss() {
+        use std::time::SystemTime;
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, binary) = (dir.path().join("cache"), dir.path().join("binary"));
+        let key = "a".repeat(64);
+        let entry = cache.join(&key[..32]);
+        let (mut taken, mut missed) = (0, 0);
+        for round in 0..200 {
+            std::fs::create_dir_all(&entry).unwrap();
+            std::fs::write(entry.join("run"), vec![1u8; 200_000]).unwrap();
+            let sum = digest(&entry.join("run")).unwrap();
+            std::fs::write(entry.join("stamp"), format!("{key} {sum}\n")).unwrap();
+            let _ = std::fs::remove_file(&binary);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_micros(round * 20));
+                    prune_cache(&cache, SystemTime::now() + std::time::Duration::from_secs(60), 1);
+                });
+                match reuse(&entry, &key, &binary) {
+                    Some(found) => {
+                        assert_eq!((&found, digest(&binary).unwrap()), (&sum, sum.clone()));
+                        taken += 1;
+                    }
+                    None => missed += 1,
+                }
+            });
+        }
+        assert_eq!(taken + missed, 200);
     }
 
     fn with(xml: &str) -> bool {
