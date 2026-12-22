@@ -187,10 +187,6 @@ The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buf
 `[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
-With `reuse_postgres`, a process that runs a shared batch turns off PHP's automatic garbage collection
-and collects cycles every 32 cases, between two of them. An application whose cases need it on calls
-`gc_enable()` in its `application` hook.
-
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
