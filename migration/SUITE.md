@@ -10,6 +10,9 @@ Each version tag after 0.4.2 has a [release](https://github.com/jfatr/laravel-te
 the binary compiled for Macs with Apple silicon (`aarch64-apple-darwin`) and its SHA-256 checksum. The
 binary holds the runner's PHP and Rust files, so it needs no checkout of this repository. It still
 needs what a suite uses: PHP, and `rustc` and `rustfmt` to translate and compile the tests.
+`suite` starts no browser. `cargo laravel-test --reuse-browser` and `--prewarm-browser` do, with the
+Playwright driver that compiling the tool leaves in the user's cache: a machine that only downloads it
+needs `playwright-rs install` (`cargo install playwright-rs --features cli`) for them.
 
 This downloads and checks it, and compiles the same version when the release has no binary for the
 machine or cannot be reached. A file with another checksum stops the installation:

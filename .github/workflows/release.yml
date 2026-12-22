@@ -38,7 +38,7 @@ jobs:
       # No build cache: a release holds only what this run compiled.
       - name: Build
         env:
-          # The binary never starts a browser; the driver would only be downloaded here.
+          # The driver would stay in this machine's cache: the archive does not carry it.
           PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: '1'
         run: cargo build --release --locked --target "$TARGET" --bin cargo-laravel-test
       - name: Pack with its checksum
@@ -68,7 +68,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           extensions: sockets, pcntl, mbstring, simplexml, dom, sqlite3
           coverage: none
       - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
