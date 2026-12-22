@@ -39,7 +39,10 @@ fn project(base: &Path) {
         &base.join("translated/manifest.json"),
         r#"{"tests/Alpha.php": {"cases": [["it_works", "it works"]]}, "tests/Beta.php": {"cases": [["it_works", "it works"]]}}"#,
     );
-    write(&base.join("api/Cargo.toml"), "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = \"0.4\"\n");
+    write(
+        &base.join("api/Cargo.toml"),
+        "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = \"0.4\"\n",
+    );
     write(&base.join("schema.sql"), "");
     write(
         &base.join("laravel-testing.toml"),
@@ -56,7 +59,14 @@ fn suite_rust(base: &Path, file: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
     command
         .current_dir(base)
-        .env("PATH", format!("{}:{}", base.join("bin").display(), std::env::var("PATH").unwrap()))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                base.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
         .env_remove("LARAVEL_TESTING_CODEGEN")
         // The stub cargo writes to $STARTED: never to a path of the caller's.
         .env_remove("STARTED")
@@ -75,7 +85,11 @@ fn concurrent_runs_of_different_files_keep_their_cases() {
     project(base);
     let (started, second_done) = (base.join("started"), base.join("second-done"));
 
-    let first = suite_rust(base, "tests/Alpha.php").env("STARTED", &started).env("WAIT_FOR", &second_done).spawn().unwrap();
+    let first = suite_rust(base, "tests/Alpha.php")
+        .env("STARTED", &started)
+        .env("WAIT_FOR", &second_done)
+        .spawn()
+        .unwrap();
     let limit = Instant::now() + Duration::from_secs(30);
     while !started.exists() && Instant::now() < limit {
         std::thread::sleep(Duration::from_millis(20));
@@ -84,8 +98,15 @@ fn concurrent_runs_of_different_files_keep_their_cases() {
     std::fs::write(&second_done, "").unwrap();
     let first = first.wait_with_output().unwrap();
 
-    for (output, case) in [(second, "ran Beta__it_works"), (first, "ran Alpha__it_works")] {
+    for (output, case) in [
+        (second, "ran Beta__it_works"),
+        (first, "ran Alpha__it_works"),
+    ] {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && stdout.contains(case), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains(case),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

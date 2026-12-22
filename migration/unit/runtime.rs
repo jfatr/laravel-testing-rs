@@ -31,10 +31,18 @@ pub fn php_float(number: f64) -> String {
         return "NAN".into();
     }
     if number.is_infinite() {
-        return if number > 0.0 { "INF".into() } else { "-INF".into() };
+        return if number > 0.0 {
+            "INF".into()
+        } else {
+            "-INF".into()
+        };
     }
     if number == 0.0 {
-        return if number.is_sign_negative() { "-0".into() } else { "0".into() };
+        return if number.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
     }
     let formatted = format!("{number:.13e}");
     let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
@@ -66,7 +74,9 @@ pub fn class_name(name: &str) -> Value {
 /// `(static fn(TYPE $v) => $v)(ARGUMENT)`: how a translation checks a parameter's type.
 /// The type and the code of the argument.
 pub fn typed_parameter(code: &str) -> Option<(&str, &str)> {
-    let (ty, rest) = code.strip_prefix("(static fn(")?.split_once(" $v) => $v)(")?;
+    let (ty, rest) = code
+        .strip_prefix("(static fn(")?
+        .split_once(" $v) => $v)(")?;
     Some((ty, rest.strip_suffix(')')?))
 }
 
@@ -106,7 +116,9 @@ pub fn typed_value(ty: &str, value: &Value) -> Option<Value> {
 pub fn class_constant(code: &str) -> bool {
     let identifier = |s: &str| {
         let mut bytes = s.bytes();
-        bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic() || b >= 0x80)
+        bytes
+            .next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic() || b >= 0x80)
             && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80)
     };
     let Some((class, name)) = code.split_once("::") else {
@@ -116,7 +128,9 @@ pub fn class_constant(code: &str) -> bool {
     class.split('\\').all(identifier)
         && identifier(name)
         && !name.eq_ignore_ascii_case("class")
-        && !["self", "static", "parent"].iter().any(|special| class.eq_ignore_ascii_case(special))
+        && !["self", "static", "parent"]
+            .iter()
+            .any(|special| class.eq_ignore_ascii_case(special))
 }
 
 // Large fixtures often consist of repeated HTML or a short binary header
@@ -220,7 +234,9 @@ impl Value {
     pub fn has_handles(&self) -> bool {
         match self {
             Callback(_) | Object(_) | Stream(_) => true,
-            Array(entries) => entries.iter().any(|(key, value)| key.has_handles() || value.has_handles()),
+            Array(entries) => entries
+                .iter()
+                .any(|(key, value)| key.has_handles() || value.has_handles()),
             _ => false,
         }
     }
@@ -285,7 +301,8 @@ impl Value {
     // Numeric strings, objects and other coercible offsets need PHP semantics.
     // PHP stores these offsets as they are. Numeric strings, floats and booleans become other keys.
     pub fn plain_offset(&self) -> bool {
-        matches!(self, Int(_)) || matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
+        matches!(self, Int(_))
+            || matches!(self, Text(bytes) if bytes.strip_prefix(b"-").unwrap_or(bytes)
             .iter().any(|byte| !byte.is_ascii_digit()))
     }
 
@@ -373,11 +390,12 @@ impl Value {
     // PHP 8's == for the pairs whose answer does not depend on numeric strings or floats.
     fn loose_equals(&self, other: &Value) -> Option<bool> {
         // Bytes that a numeric string can hold: a string with any other byte is not numeric.
-        let words = |bytes: &[u8]| bytes.iter().any(|b| !matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E' | b' ' | b'\t'..=b'\r'));
+        let words = |bytes: &[u8]| {
+            bytes.iter().any(|b| !matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E' | b' ' | b'\t'..=b'\r'))
+        };
         match (self, other) {
-            (Bool(b), other @ (Null | Bool(_) | Int(_) | Text(_) | Array(_))) | (other @ (Null | Int(_) | Text(_) | Array(_)), Bool(b)) => {
-                Some(*b == other.truthy())
-            }
+            (Bool(b), other @ (Null | Bool(_) | Int(_) | Text(_) | Array(_)))
+            | (other @ (Null | Int(_) | Text(_) | Array(_)), Bool(b)) => Some(*b == other.truthy()),
             (Text(a), Text(b)) if words(a) || words(b) => Some(a == b),
             (Int(a), Int(b)) => Some(a == b),
             (Int(_), Text(text)) | (Text(text), Int(_)) if words(text) => Some(false),
@@ -534,7 +552,11 @@ impl Value {
         }
         let word = tokens.next().ok_or("incomplete response")?;
         if word.is_empty() || !word.is_ascii() {
-            return Err(format!("invalid encoding near {:?}", word.chars().take(40).collect::<String>()).into());
+            return Err(format!(
+                "invalid encoding near {:?}",
+                word.chars().take(40).collect::<String>()
+            )
+            .into());
         }
         let (tag, data) = word.split_at(1);
         Ok(match tag {
@@ -548,7 +570,13 @@ impl Value {
             "k" => {
                 let id = data.parse()?;
                 let mut next = || Self::decode(tokens, depth + 1);
-                let token = SourceToken { id: next()?, text: next()?, line: next()?, pos: next()?, ignorable: next()? };
+                let token = SourceToken {
+                    id: next()?,
+                    text: next()?,
+                    line: next()?,
+                    pos: next()?,
+                    ignorable: next()?,
+                };
                 SOURCE_TOKENS.with_borrow_mut(|all| all.insert(id, token));
                 Object(id)
             }
@@ -582,7 +610,13 @@ impl Value {
                 }
                 Array(entries)
             }
-            _ => return Err(format!("bad response type {:?}", word.chars().take(40).collect::<String>()).into()),
+            _ => {
+                return Err(format!(
+                    "bad response type {:?}",
+                    word.chars().take(40).collect::<String>()
+                )
+                .into());
+            }
         })
     }
 
@@ -675,17 +709,30 @@ pub struct Response {
 
 impl Response {
     pub fn remember(id: u64, parts: Value) -> Result<()> {
-        let Array(parts) = parts else { return Err("invalid response".into()) };
+        let Array(parts) = parts else {
+            return Err("invalid response".into());
+        };
         let mut parts = parts.into_iter().map(|(_, part)| part);
-        let (Some(Int(status)), Some(Array(headers)), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(Int(status)), Some(Array(headers)), Some(body)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             return Err("invalid response".into());
         };
         let mut lines = Vec::with_capacity(headers.len());
         for (name, value) in headers {
             lines.push((name.concat_bytes()?, value.concat_bytes()?));
         }
-        let body = if let Text(bytes) = body { Some(bytes) } else { None };
-        let response = Self { status, headers: lines, body, json: Default::default() };
+        let body = if let Text(bytes) = body {
+            Some(bytes)
+        } else {
+            None
+        };
+        let response = Self {
+            status,
+            headers: lines,
+            body,
+            json: Default::default(),
+        };
         RESPONSES.with_borrow_mut(|all| all.insert(id, std::rc::Rc::new(response)));
         Ok(())
     }
@@ -703,7 +750,9 @@ pub struct SourceToken {
 impl SourceToken {
     // None when PHP must answer: another object, or an argument PHP would reject.
     pub fn read(op: &str, args: &[Value]) -> Option<Value> {
-        let Some(Object(object)) = args.first() else { return None };
+        let Some(Object(object)) = args.first() else {
+            return None;
+        };
         SOURCE_TOKENS.with_borrow(|all| {
             let token = all.get(object)?;
             match (op, &args[1..]) {
@@ -769,7 +818,11 @@ fn list_pair(first: Value, second: Value) -> Value {
 }
 
 // Name the PHP that threw, so that a failure reads without the generated files.
-pub fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static str) -> Box<dyn std::error::Error> {
+pub fn located(
+    mut error: Box<dyn std::error::Error>,
+    id: usize,
+    code: &'static str,
+) -> Box<dyn std::error::Error> {
     let code = code.split('\0').next().unwrap_or(code);
     if let Some(service) = error.downcast_mut::<ServiceException>() {
         if service.binding == Some(id) {
@@ -786,7 +839,11 @@ pub fn located(mut error: Box<dyn std::error::Error>, id: usize, code: &'static 
 #[allow(dead_code)]
 pub const fn php_id(scope: usize, strict: bool, code: &str) -> usize {
     let bytes = code.as_bytes();
-    let mut hash: u64 = if strict { 0x9ae1_6a3b_2f90_404f } else { 0xcbf2_9ce4_8422_2325 };
+    let mut hash: u64 = if strict {
+        0x9ae1_6a3b_2f90_404f
+    } else {
+        0xcbf2_9ce4_8422_2325
+    };
     let mut i = 0;
     while i < bytes.len() {
         hash = (hash ^ bytes[i] as u64).wrapping_mul(0x0100_0000_01b3);
@@ -952,7 +1009,11 @@ impl std::fmt::Debug for ServiceException {
 impl std::fmt::Display for ServiceException {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.binding {
-            Some(_) if self.code.is_some() => write!(out, "ServiceException at `{}`", self.code.unwrap_or_default())?,
+            Some(_) if self.code.is_some() => write!(
+                out,
+                "ServiceException at `{}`",
+                self.code.unwrap_or_default()
+            )?,
             Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
             None => write!(out, "ServiceException at PHP teardown")?,
         }
@@ -1002,7 +1063,12 @@ thread_local! {
 impl Raised {
     fn take(&self) -> Box<dyn std::error::Error> {
         RAISED
-            .with_borrow_mut(|raised| raised.iter().position(|(id, _)| *id == self.0).map(|at| raised.swap_remove(at).1))
+            .with_borrow_mut(|raised| {
+                raised
+                    .iter()
+                    .position(|(id, _)| *id == self.0)
+                    .map(|at| raised.swap_remove(at).1)
+            })
             .unwrap_or_else(|| "a raised error was lost".into())
     }
 }
@@ -1091,7 +1157,11 @@ pub fn check_exception(result: Result<()>, class: Value, message: Option<Value>)
     checked_exception(result, class, message).map(|_| ())
 }
 
-pub fn checked_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<Value> {
+pub fn checked_exception(
+    result: Result<()>,
+    class: Value,
+    message: Option<Value>,
+) -> Result<Value> {
     let error = result
         .err()
         .ok_or("service did not throw")?
@@ -1145,7 +1215,8 @@ pub struct IdleChannel {
 pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 // Class constants without handles, by step: the same in every PHP process of the suite.
-pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // Application-created exports use PHP's own sys_get_temp_dir(). Only a
 // fresh CLI process can give it a case-local root before PHP starts.
@@ -1175,7 +1246,8 @@ impl Drop for CaseDirectory {
 }
 
 pub struct Application {
-    pub helper_locals: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
+    pub helper_locals:
+        std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
     // Factories reach the application of their case without naming it, as Laravel's do.
     pub shared: std::rc::Rc<std::cell::RefCell<Connection>>,
 }
@@ -1215,7 +1287,10 @@ impl RecordChecks for Checks {
     }
     fn expect(&self, value: impl Into<Value>) -> Expectation {
         self.record(1);
-        Expectation { value: value.into(), negated: false }
+        Expectation {
+            value: value.into(),
+            negated: false,
+        }
     }
 }
 /// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
@@ -1262,10 +1337,18 @@ impl Expectation {
                     Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
                     other => format!("{other:?}"),
                 };
-                if text.chars().count() > 400 { text.chars().take(400).chain("...".chars()).collect() } else { text }
+                if text.chars().count() > 400 {
+                    text.chars().take(400).chain("...".chars()).collect()
+                } else {
+                    text
+                }
             };
             let not = if self.negated { "not " } else { "" };
-            panic!("{not}{matcher}: got {}, expected {}", short(&self.value), short(&want));
+            panic!(
+                "{not}{matcher}: got {}, expected {}",
+                short(&self.value),
+                short(&want)
+            );
         }
         Ok(())
     }
@@ -1318,14 +1401,22 @@ impl Application {
     pub fn with(connection: Connection) -> Self {
         let shared = std::rc::Rc::new(std::cell::RefCell::new(connection));
         CURRENT.set(std::rc::Rc::downgrade(&shared));
-        Self { helper_locals: Default::default(), shared }
+        Self {
+            helper_locals: Default::default(),
+            shared,
+        }
     }
 
     /// The application of the case that this thread runs.
     #[allow(dead_code)]
     pub fn current() -> Result<Self> {
-        let shared = CURRENT.with_borrow(std::rc::Weak::upgrade).ok_or("no application is running")?;
-        Ok(Self { helper_locals: Default::default(), shared })
+        let shared = CURRENT
+            .with_borrow(std::rc::Weak::upgrade)
+            .ok_or("no application is running")?;
+        Ok(Self {
+            helper_locals: Default::default(),
+            shared,
+        })
     }
 
     pub fn isolated() -> Result<Self> {
@@ -1376,18 +1467,36 @@ impl Application {
     }
 
     #[allow(dead_code)]
-    pub fn php_scalar(&mut self, op: &str, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
+    pub fn php_scalar(
+        &mut self,
+        op: &str,
+        id: usize,
+        code: &'static str,
+        args: Vec<Value>,
+    ) -> Result<Value> {
         #[cfg(rust_backend)]
         return rust_backend::php(code, args);
         #[cfg(not(rust_backend))]
-        self.scalar(op, id, args).map_err(|error| located(error, id, code.split('\0').next().unwrap_or(code)))
+        self.scalar(op, id, args)
+            .map_err(|error| located(error, id, code.split('\0').next().unwrap_or(code)))
     }
 
     // scalar! with its arguments by reference.
     #[allow(dead_code)]
     #[inline(never)]
-    pub fn php_scalar_ref(&mut self, op: &str, id: usize, code: &'static str, args: &[&Value]) -> Result<Value> {
-        self.php_scalar(op, id, code, args.iter().map(|&value| value.clone()).collect())
+    pub fn php_scalar_ref(
+        &mut self,
+        op: &str,
+        id: usize,
+        code: &'static str,
+        args: &[&Value],
+    ) -> Result<Value> {
+        self.php_scalar(
+            op,
+            id,
+            code,
+            args.iter().map(|&value| value.clone()).collect(),
+        )
     }
 
     // PHP functions that Rust answers exactly for these operands. None leaves them to PHP.
@@ -1397,9 +1506,14 @@ impl Application {
         }
         Some(match (op, args) {
             // === compares scalars as Rust does: NaN differs from itself and 0.0 equals -0.0.
-            ("contains", [needle @ (Null | Bool(_) | Int(_) | Float(_) | Text(_)), Array(items), Bool(true)]) => {
-                Bool(items.iter().any(|(_, item)| item == needle))
-            }
+            (
+                "contains",
+                [
+                    needle @ (Null | Bool(_) | Int(_) | Float(_) | Text(_)),
+                    Array(items),
+                    Bool(true),
+                ],
+            ) => Bool(items.iter().any(|(_, item)| item == needle)),
             ("contains", [needle, Array(items)] | [needle, Array(items), Bool(false)]) => {
                 let mut found = false;
                 for (_, item) in items {
@@ -1407,8 +1521,12 @@ impl Application {
                 }
                 Bool(found)
             }
-            ("ltrim" | "rtrim" | "trim", [Text(value)]) => Text(trim_bytes(op, value, b" \n\r\t\x0b\0").to_vec()),
-            ("ltrim" | "rtrim" | "trim", [Text(value), Text(set)]) if !set.windows(2).any(|pair| pair == b"..") => {
+            ("ltrim" | "rtrim" | "trim", [Text(value)]) => {
+                Text(trim_bytes(op, value, b" \n\r\t\x0b\0").to_vec())
+            }
+            ("ltrim" | "rtrim" | "trim", [Text(value), Text(set)])
+                if !set.windows(2).any(|pair| pair == b"..") =>
+            {
                 Text(trim_bytes(op, value, set).to_vec())
             }
             ("implode", [Text(separator), Array(items)]) => {
@@ -1418,7 +1536,9 @@ impl Application {
                         joined.extend_from_slice(separator);
                     }
                     match item {
-                        Text(_) | Int(_) | Bool(_) | Null => joined.extend(item.clone().concat_bytes().ok()?),
+                        Text(_) | Int(_) | Bool(_) | Null => {
+                            joined.extend(item.clone().concat_bytes().ok()?)
+                        }
                         _ => return None,
                     }
                 }
@@ -1427,7 +1547,10 @@ impl Application {
             ("str_replace", [Text(search), Text(replace), Text(subject)]) if !search.is_empty() => {
                 let mut out = Vec::with_capacity(subject.len());
                 let mut rest = subject.as_slice();
-                while let Some(at) = rest.windows(search.len()).position(|part| part == search.as_slice()) {
+                while let Some(at) = rest
+                    .windows(search.len())
+                    .position(|part| part == search.as_slice())
+                {
                     out.extend_from_slice(&rest[..at]);
                     out.extend_from_slice(replace);
                     rest = &rest[at + search.len()..];
@@ -1435,7 +1558,9 @@ impl Application {
                 out.extend_from_slice(rest);
                 Text(out)
             }
-            ("key_exists", [key @ (Int(_) | Text(_)), array @ Array(items)]) if key.plain_offset() && array.plain_keys() => {
+            ("key_exists", [key @ (Int(_) | Text(_)), array @ Array(items)])
+                if key.plain_offset() && array.plain_keys() =>
+            {
                 Bool(items.iter().any(|(k, _)| k == key))
             }
             ("unique", [array @ Array(items)]) if array.plain_keys() => {
@@ -1459,7 +1584,11 @@ impl Application {
             }
             ("shift_pair", [array @ Array(items)]) if array.plain_keys() => {
                 let mut items = items.clone();
-                let first = if items.is_empty() { Null } else { items.remove(0).1 };
+                let first = if items.is_empty() {
+                    Null
+                } else {
+                    items.remove(0).1
+                };
                 // The integer keys start again from 0.
                 let mut next = 0;
                 for (key, _) in &mut items {
@@ -1484,7 +1613,9 @@ impl Application {
                 array.push_item(item.clone()).ok()?;
                 array
             }
-            ("append_nested", [array @ Array(_), key, item]) if key.plain_offset() && array.plain_keys() => {
+            ("append_nested", [array @ Array(_), key, item])
+                if key.plain_offset() && array.plain_keys() =>
+            {
                 let inner = match array.plain_entry(key) {
                     None | Some(Null) => Array(vec![(Int(0), item.clone())]),
                     Some(inner) if inner.is_list() => {
@@ -1498,7 +1629,9 @@ impl Application {
                 array.put(key.clone(), inner).ok()?;
                 array
             }
-            ("cast_string", [Text(_) | Int(_) | Bool(_) | Null]) => Text(args[0].clone().concat_bytes().ok()?),
+            ("cast_string", [Text(_) | Int(_) | Bool(_) | Null]) => {
+                Text(args[0].clone().concat_bytes().ok()?)
+            }
             _ => return None,
         })
     }
@@ -1519,7 +1652,11 @@ impl Application {
                 continue;
             }
             let value = values.next().ok_or("missing text value")?;
-            let value = if matches!(value, Text(_) | Int(_)) { value } else { self.call((1 << 62) | 5, vec![value])? };
+            let value = if matches!(value, Text(_) | Int(_)) {
+                value
+            } else {
+                self.call((1 << 62) | 5, vec![value])?
+            };
             out.extend(value.concat_bytes()?);
         }
         Ok(Text(out))
@@ -1596,8 +1733,9 @@ impl Application {
                     let command = if reuse { "keep" } else { "case" };
                     let (input, output): (Box<dyn Write + Send>, Box<dyn std::io::Read + Send>) =
                         if std::env::var_os("UNIT_OCTANE_SOCKETS").is_some() {
-                            let mut socket =
-                                std::os::unix::net::UnixStream::connect(dir.join(format!("{i}.sock")))?;
+                            let mut socket = std::os::unix::net::UnixStream::connect(
+                                dir.join(format!("{i}.sock")),
+                            )?;
                             writeln!(socket, "{command} {suite}{suffix}")?;
                             (
                                 Box::new(SocketWriter(socket.try_clone()?)),
@@ -1648,7 +1786,10 @@ impl Application {
         Self::cli(None, bindings)
     }
 
-    pub fn cli(directory: Option<CaseDirectory>, bindings: Option<&std::path::Path>) -> Result<Self> {
+    pub fn cli(
+        directory: Option<CaseDirectory>,
+        bindings: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let bindings = match bindings {
             Some(path) => path.to_owned(),
             None => std::env::current_exe()?.with_file_name("bindings.php"),
@@ -1710,7 +1851,13 @@ impl Application {
         }
         let mut words = request.trim_end().split(' ');
         let id: usize = words.next().ok_or("missing callback id")?.parse()?;
-        let handler = self.shared.borrow().callbacks.get(id).ok_or("unknown callback")?.clone();
+        let handler = self
+            .shared
+            .borrow()
+            .callbacks
+            .get(id)
+            .ok_or("unknown callback")?
+            .clone();
         let mut args = Vec::new();
         while words.clone().next().is_some() {
             args.push(Value::decode(&mut words, 0)?);
@@ -1733,7 +1880,10 @@ impl Application {
         // Exact parameter types need no PHP coercion, even in strict mode.
         if matches!(
             (op, args.as_slice()),
-            ("bool", [Bool(_)]) | ("string", [Text(_)]) | ("int", [Int(_)]) | ("typed_array", [Array(_)])
+            ("bool", [Bool(_)])
+                | ("string", [Text(_)])
+                | ("int", [Int(_)])
+                | ("typed_array", [Array(_)])
         ) {
             return args
                 .into_iter()
@@ -1812,7 +1962,10 @@ impl Application {
             ("starts", [Text(value), Text(prefix)]) => Some(Bool(value.starts_with(prefix))),
             ("ends", [Text(value), Text(suffix)]) => Some(Bool(value.ends_with(suffix))),
             ("strrchr", [Text(value), Text(needle)]) if needle.len() == 1 => Some(
-                value.iter().rposition(|byte| *byte == needle[0]).map_or(Bool(false), |at| Text(value[at..].to_vec())),
+                value
+                    .iter()
+                    .rposition(|byte| *byte == needle[0])
+                    .map_or(Bool(false), |at| Text(value[at..].to_vec())),
             ),
             ("is_string", [v]) => Some(Bool(matches!(v, Text(_)))),
             ("strpos", [Text(value), Text(needle)]) if !needle.is_empty() && needle.len() <= 32 => {
@@ -1828,7 +1981,9 @@ impl Application {
                     && usize::try_from(*offset).is_ok_and(|start| start <= value.len()) =>
             {
                 let start = *offset as usize;
-                let found = value[start..].windows(needle.len()).position(|part| part == needle);
+                let found = value[start..]
+                    .windows(needle.len())
+                    .position(|part| part == needle);
                 Some(found.map_or(Bool(false), |index| Int((start + index) as i64)))
             }
             ("substr", [Text(value), Int(offset), Int(length)]) if *offset >= 0 && *length >= 0 => {
@@ -1879,7 +2034,10 @@ impl Application {
 
     pub fn call(&mut self, id: usize, args: Vec<Value>) -> Result<Value> {
         #[cfg(rust_backend)]
-        return Err(format!("needs PHP: step {id} runs PHP that the application in Rust doesn't answer").into());
+        return Err(format!(
+            "needs PHP: step {id} runs PHP that the application in Rust doesn't answer"
+        )
+        .into());
         let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
@@ -1890,7 +2048,11 @@ impl Application {
 
     pub fn write(&self, frame: &str) -> Result<()> {
         let mut connection = self.shared.borrow_mut();
-        connection.input.as_mut().ok_or("missing input pipe")?.write_all(frame.as_bytes())?;
+        connection
+            .input
+            .as_mut()
+            .ok_or("missing input pipe")?
+            .write_all(frame.as_bytes())?;
         Ok(())
     }
 
@@ -1908,11 +2070,23 @@ impl Application {
         if !self.shared.borrow().tokens.contains_key(&usize::MAX) {
             let mut line = String::new();
             if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
-                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+                return Err(
+                    "the PHP process of this case stopped during the step: see the PHP error above"
+                        .into(),
+                );
             }
-            self.remember_test(line.strip_prefix("@ ").ok_or("expected the test object of the case")?)?;
+            self.remember_test(
+                line.strip_prefix("@ ")
+                    .ok_or("expected the test object of the case")?,
+            )?;
         }
-        Ok(self.shared.borrow().tokens.get(&usize::MAX).cloned().unwrap_or(Null))
+        Ok(self
+            .shared
+            .borrow()
+            .tokens
+            .get(&usize::MAX)
+            .cloned()
+            .unwrap_or(Null))
     }
 
     // Serve callbacks until PHP answers the request.
@@ -1923,7 +2097,10 @@ impl Application {
             line.clear();
             if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
                 // PHP wrote why to its error output, just before this case's result.
-                return Err("the PHP process of this case stopped during the step: see the PHP error above".into());
+                return Err(
+                    "the PHP process of this case stopped during the step: see the PHP error above"
+                        .into(),
+                );
             }
             if let Some(test) = line.strip_prefix("@ ") {
                 self.remember_test(test)?;
