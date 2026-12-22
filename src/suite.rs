@@ -1595,6 +1595,7 @@ pub fn main(args: &[String]) -> Result<()> {
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
             let targets = suite.select(&suite.config.rust.as_ref().context("Add a [rust] section to run the tests against the application in Rust")?.tests)?;
+            let _lock = rust::lock(&suite)?;
             let stale: Vec<String> = suite.stale(&o.only)?.into_iter().filter(|path| source::selected(&targets, path)).collect();
             if !stale.is_empty() {
                 translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;

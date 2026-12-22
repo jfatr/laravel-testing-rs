@@ -4,6 +4,52 @@
 against the Laravel application with Octane. The binary carries the runner. The project keeps
 `laravel-testing.toml`, an optional hook file and the translated tests.
 
+## Install
+
+Each version tag after 0.4.2 has a [release](https://github.com/jfatr/laravel-testing-rs/releases) with
+the binary compiled for Macs with Apple silicon (`aarch64-apple-darwin`) and its SHA-256 checksum. The
+binary holds the runner's PHP and Rust files, so it needs no checkout of this repository. It still
+needs what a suite uses: PHP, and `rustc` and `rustfmt` to translate and compile the tests.
+`suite` starts no browser. `cargo laravel-test --reuse-browser` and `--prewarm-browser` do, with the
+Playwright driver that compiling the tool leaves in the user's cache: install the tool with
+`cargo install` on a machine that uses them.
+
+This downloads and checks it, and compiles the same version when the release has no binary for the
+machine or cannot be reached. A file with another checksum stops the installation:
+
+```bash
+(
+  set -euo pipefail
+  version=0.4.3
+  root="$HOME/.cargo"
+  archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
+  url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"
+  cd "$(mktemp -d)"
+  if [ "$(uname -sm)" = "Darwin arm64" ] && curl -fsSL --fail-early --retry 3 --remote-name-all "$url/$archive" "$url/$archive.sha256"; then
+    shasum -a 256 -c "$archive.sha256"
+    tar -xzf "$archive" cargo-laravel-test
+    # Cargo's record of a copy it installed would describe the downloaded file.
+    cargo uninstall laravel-testing-rs --root "$root" 2>/dev/null || true
+    mkdir -p "$root/bin"
+    mv cargo-laravel-test "$root/bin/"
+  else
+    cargo install laravel-testing-rs --version "$version" --locked --force --root "$root"
+  fi
+)
+```
+
+Cargo does not know of a downloaded binary: a later `cargo install` of the tool needs `--force`.
+
+The checksum file comes from the same release as the binary, so it only finds a damaged download. In
+CI, keep the checksum in the workflow, next to the version, and compare with that one: then a file
+replaced in the release does not run either.
+
+```bash
+echo "$RUNNER_SHA256  $archive" | shasum -a 256 -c -
+```
+
+## Run
+
 While you work, run one file or folder. Add as many as you need:
 
 ```bash
@@ -182,8 +228,11 @@ cargo laravel-test suite rust
 ```
 
 `suite rust tests/Feature/UserTest.php` runs the cases of those files, and `--workers 1` runs
-them one after another. The crate always holds every file of `[rust] tests`, so another choice of
-files does not build it again. `--tia` chooses the files as it does for PHP, with the map or the
+them one after another. The crate holds only the files with a case to run, so another choice of
+files builds its tests again (not the application or the other dependencies). With
+`compile = "all"` it always holds every file of `[rust] tests`: another choice builds nothing, and
+a run with a case to run compiles every translated file, but a large suite takes minutes and
+gigabytes. Two `suite rust` of a project run one after the other. `--tia` chooses the files as it does for PHP, with the map or the
 source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
@@ -348,6 +397,7 @@ APP_KEY = "base64:..."
 | `helpers` | none | The Rust helpers file. |
 | `tests` | required | The test files and folders that run against it. |
 | `cases` | all | Only the cases whose Rust test name contains one of these. |
+| `compile` | `"selected"` | The test files in the crate: those with a case to run, or `"all"` of `tests`. |
 | `schema` | `pg_dump --schema-only` of `database` | SQL that creates the tables of its test database. |
 
 A failure ends with the case's last request, `[last request: GET /api/users]`, which names the

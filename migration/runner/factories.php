@@ -503,7 +503,8 @@ foreach ($classes as $class) {
         'scopes' => array_values(array_filter(array_keys($model->getGlobalScopes()), fn ($scope) =>
             !str_contains($scope, '\\') || str_starts_with($scope, 'App\\') || $scope === Illuminate\Database\Eloquent\SoftDeletingScope::class)),
         'table' => $model->getTable(),
-        'key' => $model->getKeyName(),
+        // A model without a primary key (a pivot, a log table) has none: "" in Rust.
+        'key' => $model->getKeyName() ?? '',
         'key_type' => $keyType,
         'created_at' => $model->usesTimestamps() ? $model->getCreatedAtColumn() : null,
         'updated_at' => $model->usesTimestamps() ? $model->getUpdatedAtColumn() : null,

@@ -711,7 +711,16 @@ pub mod rust_backend {
     /// The model's primary key.
     pub fn key(value: &Value) -> Result<Value> {
         let model = model(value).ok_or("expected a model")?;
-        attribute(value, info(&model.class)?.key)
+        attribute(value, key_name(info(&model.class)?)?)
+    }
+
+    /// The model's primary key column. A model without one (`$primaryKey = null`) is found,
+    /// saved, refreshed or deleted by PHP.
+    fn key_name(info: &ModelInfo) -> Result<&'static str> {
+        match info.key {
+            "" => Err(format!("needs PHP ({} has no primary key)", info.class).into()),
+            key => Ok(key),
+        }
     }
 
     // --- Steps of testing.rs --------------------------------------------------
@@ -755,7 +764,7 @@ pub mod rust_backend {
                 default_connection(&connection)?;
                 let found = self::model(&model).ok_or("expected a model")?;
                 let info = info(&found.class)?;
-                Ok(Bool(count_rows(info.table, &[(text(info.key), key(&model)?)])? > 0))
+                Ok(Bool(count_rows(info.table, &[(text(key_name(info)?), key(&model)?)])? > 0))
             }
             _ => Err(format!("step {step} needs PHP").into()),
         }
@@ -1088,9 +1097,10 @@ pub mod rust_backend {
                 row.push((column.to_owned(), value));
             }
         };
-        match info.key_type {
-            "uuid" => set(&mut row, info.key, text(&uuid7())),
-            "ulid" => set(&mut row, info.key, text(&laravel::str::ulid().to_string())),
+        match (info.key, info.key_type) {
+            ("", _) => {}
+            (key, "uuid") => set(&mut row, key, text(&uuid7())),
+            (key, "ulid") => set(&mut row, key, text(&laravel::str::ulid().to_string())),
             _ => {}
         }
         let now = text(&now());
@@ -1267,7 +1277,7 @@ pub mod rust_backend {
     /// The key of the model's row: the one it was read with, even when a new key is filled.
     fn row_key(value: &Value) -> Result<Value> {
         let found = model(value).ok_or("expected a model")?;
-        let key = info(&found.class)?.key;
+        let key = key_name(info(&found.class)?)?;
         match found.original.iter().find(|(name, _)| name == key) {
             Some((_, saved)) if found.exists => Ok(saved.clone()),
             _ => self::key(value),
@@ -1310,7 +1320,7 @@ pub mod rust_backend {
         let sql = format!(
             "UPDATE {table} AS t SET {} FROM json_populate_record(NULL::{table}, $1::json) AS r WHERE t.{key}::text = ($2::json #>> '{{}}') RETURNING row_to_json(t)::text",
             assignments.join(", "),
-            key = quote(info.key)?
+            key = quote(key_name(info)?)?
         );
         let mut rows = query_json(&sql, vec![json, key_json])?;
         as_columns(info.table, &mut rows)?;
@@ -1339,7 +1349,7 @@ pub mod rust_backend {
         let info = info(&found.class)?;
         let mut key_json = String::new();
         encode_json(&row_key(value)?, &mut key_json)?;
-        let sql = format!("SELECT row_to_json(t)::text FROM {} AS t WHERE t.{}::text = ($1::json #>> '{{}}')", quote(info.table)?, quote(info.key)?);
+        let sql = format!("SELECT row_to_json(t)::text FROM {} AS t WHERE t.{}::text = ($1::json #>> '{{}}')", quote(info.table)?, quote(key_name(info)?)?);
         let mut rows = query_json(&sql, vec![key_json])?;
         as_columns(info.table, &mut rows)?;
         let Some(Array(attributes)) = rows.into_iter().next() else { return Ok(Null) };
@@ -5470,7 +5480,7 @@ pub mod rust_backend {
                     after_event(info, "deleting", target)?;
                     let soft = name == "delete" && info.scopes.iter().any(|scope| scope.ends_with("\\SoftDeletingScope"));
                     let table = quote(info.table)?;
-                    let column = quote(info.key)?;
+                    let column = quote(key_name(info)?)?;
                     let gone = if soft {
                         let stamp = info.updated_at.map(|updated| quote(updated).map(|updated| format!(", {updated} = CAST($2 AS timestamp)"))).transpose()?.unwrap_or_default();
                         let sql = format!("WITH gone AS (UPDATE {table} SET deleted_at = CAST($2 AS timestamp){stamp} WHERE {column}::text = $1 RETURNING 1) SELECT to_json(count(*))::text FROM gone");
