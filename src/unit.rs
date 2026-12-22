@@ -1,4 +1,6 @@
 //! Handwritten factory tests over the generated Unit runner's PHP transport.
+// The translated suites use the rest of it.
+#[allow(dead_code)]
 #[path = "../migration/unit/runtime.rs"]
 mod runtime;
 

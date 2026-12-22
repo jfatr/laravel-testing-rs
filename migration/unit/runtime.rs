@@ -161,7 +161,7 @@ pub fn write_hex(bytes: &[u8], out: &mut String) {
 }
 
 pub fn read_hex(data: &str) -> Result<Vec<u8>> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err("invalid hex length".into());
     }
     const NIBBLES: [u8; 256] = {
@@ -508,13 +508,13 @@ impl Value {
             Float(v) => out.push_str(&format!("d{:016x} ", v.to_bits())),
             Text(bytes) => {
                 // Small printable tokens cannot contain protocol delimiters.
-                if (1..=512).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic) {
-                    if let Ok(raw) = std::str::from_utf8(bytes) {
-                        out.push('u');
-                        out.push_str(raw);
-                        out.push(' ');
-                        return;
-                    }
+                let token =
+                    (1..=512).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic);
+                if let Some(Ok(raw)) = token.then(|| std::str::from_utf8(bytes)) {
+                    out.push('u');
+                    out.push_str(raw);
+                    out.push(' ');
+                    return;
                 }
                 // Stream fixtures often consist of repeated chunks. Check every
                 // byte before using the bounded run token, including binary NULs.
@@ -824,10 +824,11 @@ pub fn located(
     code: &'static str,
 ) -> Box<dyn std::error::Error> {
     let code = code.split('\0').next().unwrap_or(code);
-    if let Some(service) = error.downcast_mut::<ServiceException>() {
-        if service.binding == Some(id) {
-            service.code = Some(code);
-        }
+    if let Some(service) = error
+        .downcast_mut::<ServiceException>()
+        .filter(|service| service.binding == Some(id))
+    {
+        service.code = Some(code);
     }
     error
 }
@@ -1302,7 +1303,8 @@ pub struct Expectation {
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! expectations {
     ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),*) => {
-        #[allow(dead_code)]
+        // The names are those of Pest, which end a chain.
+        #[allow(dead_code, clippy::wrong_self_convention)]
         impl Expectation {
             $(#[track_caller]
             pub fn $name(self) -> Result<()> {

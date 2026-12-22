@@ -45,10 +45,6 @@ jobs:
     name: fmt and clippy
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Informational until main is clean: rustfmt differs in
-    # migration/unit/runtime.rs and clippy reports existing warnings.
-    # Remove continue-on-error and add `-D warnings` once both are fixed.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -59,4 +55,4 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

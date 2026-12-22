@@ -2356,7 +2356,6 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{digest, excludes_groups, options, parse_size, prune_cache, reuse};
-    use serde_json::json;
 
     #[test]
     fn lexical_paths_lose_their_dots() {

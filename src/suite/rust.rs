@@ -378,7 +378,7 @@ fn signatures(tests: &Path) -> Result<String> {
 /// Laravel does: phpunit.xml's `<env>` or `<server>` first, as PHPUnit sets them, then
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
 fn php_test_env(root: &Path) -> String {
-    let mut found = |name: &str| -> Option<String> {
+    let found = |name: &str| -> Option<String> {
         for file in ["phpunit.xml", "phpunit.xml.dist"] {
             let Ok(xml) = fs::read_to_string(root.join(file)) else {
                 continue;

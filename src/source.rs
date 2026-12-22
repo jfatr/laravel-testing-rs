@@ -97,7 +97,9 @@ pub fn generate(
     let enums = read_enums(&dir.join(ENUMS))?;
     // Each binary costs a compilation of the runtime and a process start, so the
     // small batches of different folders go together, when they run the same way.
-    let mut chunks: Vec<(String, (bool, bool), Vec<TestFile>, u64)> = Vec::new();
+    // The name, whether it is isolated and shares the pool's boot, the files and their bytes.
+    type Chunk = (String, (bool, bool), Vec<TestFile>, u64);
+    let mut chunks: Vec<Chunk> = Vec::new();
     for ((group, isolated), files) in groups {
         // A partial run keeps its binaries apart from those of the whole suite.
         let group = if !only.is_empty() {
@@ -300,8 +302,8 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
             },
         )?;
     }
-    for mode in 0..2 {
-        write_shared(dir, mode, shared[mode].values().copied())?;
+    for (mode, items) in shared.iter().enumerate() {
+        write_shared(dir, mode, items.values().copied())?;
     }
     Ok(())
 }
@@ -454,10 +456,10 @@ fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]
             .filter(|word| word.len() > 9)
         {
             for mode in 0..2 {
-                if let Some(item) = shared[mode].get(name) {
-                    if functions[mode].insert(item.clone()) {
-                        pending.push(item);
-                    }
+                if let Some(item) = shared[mode].get(name)
+                    && functions[mode].insert(item.clone())
+                {
+                    pending.push(item);
                 }
             }
         }
@@ -780,11 +782,10 @@ pub(crate) fn skip_php_literal(rest: &str) -> Option<usize> {
     if let Some(length) = php_literal(rest) {
         return Some(length);
     }
-    if rest.starts_with('"') {
+    if let Some(body) = rest.strip_prefix('"') {
         let mut escaped = false;
         return Some(
-            rest[1..]
-                .char_indices()
+            body.char_indices()
                 .find(|(_, c)| {
                     let end = *c == '"' && !escaped;
                     escaped = *c == '\\' && !escaped;
@@ -799,11 +800,10 @@ pub(crate) fn skip_php_literal(rest: &str) -> Option<usize> {
 
 /// The length of the single-quoted string, nowdoc or comment that starts here.
 pub(crate) fn php_literal(rest: &str) -> Option<usize> {
-    if rest.starts_with('\'') {
+    if let Some(body) = rest.strip_prefix('\'') {
         let mut escaped = false;
         return Some(
-            rest[1..]
-                .char_indices()
+            body.char_indices()
                 .find(|(_, c)| {
                     let end = *c == '\'' && !escaped;
                     escaped = *c == '\\' && !escaped;
@@ -812,8 +812,8 @@ pub(crate) fn php_literal(rest: &str) -> Option<usize> {
                 .map_or(rest.len(), |(i, _)| i + 2),
         );
     }
-    if rest.starts_with("/*") {
-        return Some(rest[2..].find("*/").map_or(rest.len(), |i| i + 4));
+    if let Some(body) = rest.strip_prefix("/*") {
+        return Some(body.find("*/").map_or(rest.len(), |i| i + 4));
     }
     if rest.starts_with("//") || rest.starts_with('#') && !rest.starts_with("#[") {
         return Some(rest.find('\n').unwrap_or(rest.len()));

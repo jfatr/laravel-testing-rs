@@ -196,12 +196,8 @@ mod tests {
         let mut recorder = Recorder::create(&path);
         let mut writer = File::options().append(true).open(path).unwrap();
         for n in 1..=100 {
-            writeln!(
-                writer,
-                "{}",
-                r#"{"status":200,"sent":{"Mail":1},"queued":{},"pushed":{"Pdf":2}}"#
-            )
-            .unwrap();
+            let row = r#"{"status":200,"sent":{"Mail":1},"queued":{},"pushed":{"Pdf":2}}"#;
+            writeln!(writer, "{row}").unwrap();
             assert_eq!(recorder.count("sent", "Mail"), n);
             assert_eq!(recorder.count("queued", "Mail"), 0);
             assert_eq!(recorder.count("pushed", "Pdf"), 2 * n);
@@ -258,12 +254,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
         let mut reader = Recorder::create(&path);
-        writeln!(
-            File::options().append(true).open(path).unwrap(),
-            "{}",
-            r#"{"status":200,"sent":{},"queued":{},"pushed":{}}"#
-        )
-        .unwrap();
+        let row = r#"{"status":200,"sent":{},"queued":{},"pushed":{}}"#;
+        writeln!(File::options().append(true).open(path).unwrap(), "{row}").unwrap();
         reader.count("dispatched", "Issued");
     }
 }
@@ -275,11 +267,7 @@ fn untracked_event_cannot_pass_a_zero_assertion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let mut reader = Recorder::create(&path);
-    writeln!(
-        File::options().append(true).open(path).unwrap(),
-        "{}",
-        r#"{"status":200,"sent":{},"queued":{},"pushed":{},"dispatched":{"Tracked":0}}"#
-    )
-    .unwrap();
+    let row = r#"{"status":200,"sent":{},"queued":{},"pushed":{},"dispatched":{"Tracked":0}}"#;
+    writeln!(File::options().append(true).open(path).unwrap(), "{row}").unwrap();
     reader.count("dispatched", "Other");
 }
