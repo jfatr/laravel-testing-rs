@@ -182,8 +182,10 @@ cargo laravel-test suite rust
 ```
 
 `suite rust tests/Feature/UserTest.php` runs the cases of those files, and `--workers 1` runs
-them one after another. The crate always holds every file of `[rust] tests`, so another choice of
-files does not build it again. `--tia` chooses the files as it does for PHP, with the map or the
+them one after another. The crate holds only the files with a case to run, so another choice of
+files builds its tests again (not the application or the other dependencies). With
+`compile = "all"` it always holds every file of `[rust] tests`: another choice builds nothing, and
+every translated file is checked to compile, but a large suite takes minutes and gigabytes. `--tia` chooses the files as it does for PHP, with the map or the
 source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
@@ -348,6 +350,7 @@ APP_KEY = "base64:..."
 | `helpers` | none | The Rust helpers file. |
 | `tests` | required | The test files and folders that run against it. |
 | `cases` | all | Only the cases whose Rust test name contains one of these. |
+| `compile` | `"selected"` | The test files in the crate: those with a case to run, or `"all"` of `tests`. |
 | `schema` | `pg_dump --schema-only` of `database` | SQL that creates the tables of its test database. |
 
 A failure ends with the case's last request, `[last request: GET /api/users]`, which names the
