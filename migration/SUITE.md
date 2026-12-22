@@ -92,8 +92,8 @@ anything is translated, compiled or run. It needs no coverage driver.
 `--tia-record --tia-map FILE` loads the runner's own PHP extension, `laravel_tia`, into the
 processes that run the cases, and writes to `FILE` the application functions each test file ran,
 with their lines. The extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of
-a user function through the Zend Observer API, gives each function an id the first time the
-process runs it, and reports the ids each case ran, with the file, lines and name the first time,
+a user function of the application (not of its `vendor/`) through the Zend Observer API, gives each
+function an id the first time the process runs it, and reports the ids each case ran, with the file, lines and name the first time,
 so a call costs a few nanoseconds. The runner builds it for
 the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
 cache; when it cannot, the run goes on and records nothing. A run with `--tia-record` replaces what
