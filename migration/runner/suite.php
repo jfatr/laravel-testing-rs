@@ -27,7 +27,7 @@ final class Suite
         $path = getenv('UNIT_SUITE');
         if (!$path || !is_file($path)) throw new \RuntimeException('Run through cargo laravel-test suite');
         $config = json_decode(file_get_contents($path),true,flags:JSON_THROW_ON_ERROR);
-        foreach (['root','database','databases','workers','pools','memory','ini','reuse_postgres','parallel_prepare','cached_boot','fresh','limits','shared','unprepared','isolated'] as $key) {
+        foreach (['root','database','databases','workers','pools','memory','ini','reuse_postgres','parallel_prepare','cached_boot','fresh','limits','shared','unprepared','isolated','template'] as $key) {
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
         if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
@@ -70,7 +70,8 @@ final class Suite
     // The project's hook file returns an array of optional closures:
     //   boot(Application, array $files): once in the controller, before the worker databases are prepared;
     //     Suite::loadContexts() gives it the context classes
-    //   prepare(int $token): prepare one worker database (default: Laravel's ParallelTesting callbacks);
+    //   prepare(int $token): prepare one worker database (default: copy it with [template], or else run
+    //     Laravel's ParallelTesting callbacks);
     //     with parallel_prepare, in a child process per token at the same time
     //   pool(Application, array $files): once in each pool, after boot; preload what every case reads
     //   application(Application): each time a test case creates its application
@@ -92,9 +93,11 @@ final class Suite
     }
 
     // For a boot hook: run $build only when the files under $paths (folders or files; default: the
-    // project's database folder) or $key changed since the last build of the suite database. The fingerprint is a comment on the
-    // PostgreSQL database, written once $build succeeds; tests only ever change the workers' copies.
-    public static function freshTemplate(Application $app, \Closure $build, array $paths = ['database'], string $key = ''): bool
+    // project's database folder) or $key changed since the last build of the suite database. With null,
+    // the files are the database folder, those PHP had loaded once $build ended and $also. The fingerprint is a
+    // comment on the PostgreSQL database, written once $build succeeds; tests only ever change the
+    // workers' copies.
+    public static function freshTemplate(Application $app, \Closure $build, ?array $paths = ['database'], string $key = '', array $also = []): bool
     {
         $connection = $app['db']->connection();
         $database = $connection->getDatabaseName();
@@ -102,6 +105,20 @@ final class Suite
             $build();
             return true;
         }
+        $quoted = '"'.str_replace('"','""',$database).'"';
+        $current = (string)$connection->scalar("select shobj_description(oid,'pg_database') from pg_database where datname = ?",[$database]);
+        // "laravel-testing HASH", then the loaded files when $paths is null.
+        $known = $paths ?? json_decode(explode(' ',$current,3)[2] ?? '',true);
+        if (is_array($known) && $current===self::templateMark($known,$key,$paths===null)) return false;
+        $connection->statement("comment on database $quoted is null");
+        $build();
+        $mark = self::templateMark($paths ?? [...self::loadedFiles($app),...$also],$key,$paths===null);
+        $app['db']->connection()->statement("comment on database $quoted is '".str_replace("'","''",$mark)."'");
+        return true;
+    }
+
+    private static function templateMark(array $paths, string $key, bool $list): string
+    {
         $hash = hash_init('sha256');
         // Not the database's name: a copy of the database under another name, such as a CI run's, keeps its mark.
         hash_update($hash,PHP_VERSION.' '.$key);
@@ -113,15 +130,80 @@ final class Suite
             // Relative names: each runner of a machine checks the project out in a folder of its own.
             foreach ($names as $file) hash_update($hash,substr($file,strlen(self::root()))."\0".hash_file('sha256',$file)."\0");
         }
-        $mark = 'laravel-testing '.hash_final($hash);
-        $quoted = '"'.str_replace('"','""',$database).'"';
-        $current = $connection->scalar("select shobj_description(oid,'pg_database') from pg_database where datname = ?",[$database]);
-        if ($current===$mark) return false;
-        $connection->statement("comment on database $quoted is null");
-        $build();
-        // The mark is ASCII letters, digits and a space.
-        $app['db']->connection()->statement("comment on database $quoted is '$mark'");
-        return true;
+        return 'laravel-testing '.hash_final($hash).($list ? ' '.json_encode($paths,JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR) : '');
+    }
+
+    // What a build of the suite database read: the folders of migrations, the PHP files loaded so far,
+    // the environment files and the locked packages, relative to the application. Not what changes on
+    // every run: the runner's own files, and those Laravel writes.
+    private static function loadedFiles(Application $app): array
+    {
+        $files = ['database','.env','.env.testing','composer.lock'];
+        foreach ([...$app['migrator']->paths(),...get_included_files()] as $file) {
+            $file = realpath($file);
+            if (!$file || str_starts_with($file,dirname(__DIR__).'/') || str_starts_with($file,self::temporaryDirectory().'/')) continue;
+            // It can be outside the application, as a package of the same repository is.
+            for ($base=self::root().'/',$up='';!str_starts_with($file,$base);$base=rtrim(dirname($base),'/').'/') $up .= '../';
+            $path = $up.substr($file,strlen($base));
+            if (!preg_match('~^(vendor|storage|bootstrap/cache|database)/~',$path)) $files[] = $path;
+        }
+        $files = array_values(array_unique($files));
+        sort($files);
+        return $files;
+    }
+
+    // [template]: migrate and seed the suite database once, and keep it while what built it is the same.
+    public static function buildTemplate(Application $app): void
+    {
+        $template = self::config()['template'];
+        $connection = $app['db']->connection();
+        if ($connection->getDriverName()!=='pgsql') throw new \RuntimeException('[template] needs a PostgreSQL connection');
+        // Held until this process ends: a second run would replace the copies this one is using.
+        static $lock;
+        $server = $connection->getConfig('host').':'.$connection->getConfig('port');
+        $lock = fopen(dirname(self::temporaryDirectory(),2).'/laravel-testing-'.hash('xxh128',$server.'/'.self::config()['database']).'.lock','c');
+        if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) throw new \RuntimeException('Another run is using the database '.self::config()['database']);
+        $pdo = self::maintenance($app);
+        $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
+        $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
+        $main = self::config()['database'];
+        $others = array_values(array_diff(self::config()['databases'],[$main]));
+        $missing = [];
+        foreach ([$main,...$others] as $database) {
+            $exists->execute([$database]);
+            if (!$exists->fetchColumn()) $missing[] = $database;
+        }
+        if (in_array($main,$missing,true)) $pdo->exec('create database '.$quote($main));
+        // The mark is on the main database: without the others, it no longer tells what they hold.
+        elseif ($missing) $pdo->exec('comment on database '.$quote($main).' is null');
+        $options = ['--force'=>true];
+        if ($template['seed'] || $template['seeder']!==null) $options['--seed'] = true;
+        if ($template['seeder']!==null) $options['--seeder'] = $template['seeder'];
+        self::freshTemplate($app,static function () use ($app,$options,$pdo,$quote,$others): void {
+            // migrate:fresh empties only the main database: the migrations of another connection start from nothing too.
+            foreach ($others as $database) {
+                $pdo->exec('drop database if exists '.$quote($database));
+                $pdo->exec('create database '.$quote($database));
+            }
+            $kernel = $app->make(\Illuminate\Contracts\Console\Kernel::class);
+            if ($kernel->call('migrate:fresh',$options)!==0) throw new \RuntimeException("Cannot migrate the suite database:\n".$kernel->output());
+        },null,json_encode($template,JSON_THROW_ON_ERROR),$template['paths']);
+        // PostgreSQL copies a database only while nobody is connected to it.
+        foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    }
+
+    // [template]: one worker's copy of every suite database.
+    public static function copyTemplate(Application $app, int $token): void
+    {
+        $pdo = self::maintenance($app);
+        foreach (self::config()['databases'] as $database) self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
+    }
+
+    // A session of its own in the server's maintenance database.
+    private static function maintenance(Application $app): \PDO
+    {
+        $config = $app['db']->connection()->getConfig();
+        return $app['db.factory']->make(['database'=>'postgres']+$config,'laravel-testing')->getPdo();
     }
 
     // For a prepare hook: copy a PostgreSQL template into a worker database. The previous copy is only
