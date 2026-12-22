@@ -4,6 +4,44 @@
 against the Laravel application with Octane. The binary carries the runner. The project keeps
 `laravel-testing.toml`, an optional hook file and the translated tests.
 
+## Install
+
+Each version tag after 0.4.2 has a [release](https://github.com/jfatr/laravel-testing-rs/releases) with
+the binary compiled for Macs with Apple silicon (`aarch64-apple-darwin`) and its SHA-256 checksum. The
+binary holds the runner's PHP and Rust files, so it needs no checkout of this repository. It still
+needs what a suite uses: PHP, and `rustc` and `rustfmt` to translate and compile the tests.
+
+This downloads and checks it, and compiles the same version when the release has no binary for the
+machine or cannot be reached. A file with another checksum stops the installation:
+
+```bash
+(
+  set -euo pipefail
+  version=0.4.3
+  root="$HOME/.cargo"
+  archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
+  url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"
+  cd "$(mktemp -d)"
+  if [ "$(uname -sm)" = "Darwin arm64" ] && curl -fsSL --fail-early --retry 3 --remote-name-all "$url/$archive" "$url/$archive.sha256"; then
+    shasum -a 256 -c "$archive.sha256"
+    mkdir -p "$root/bin"
+    tar -xzf "$archive" -C "$root/bin" cargo-laravel-test
+  else
+    cargo install laravel-testing-rs --version "$version" --locked --root "$root"
+  fi
+)
+```
+
+The checksum file comes from the same release as the binary, so it only finds a damaged download. In
+CI, keep the checksum in the workflow, next to the version, and compare with that one: then a file
+replaced in the release does not run either.
+
+```bash
+echo "$RUNNER_SHA256  $archive" | shasum -a 256 -c -
+```
+
+## Run
+
 While you work, run one file or folder. Add as many as you need:
 
 ```bash
