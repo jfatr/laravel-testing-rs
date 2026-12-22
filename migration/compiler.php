@@ -1505,7 +1505,7 @@ final class PestCompiler
             $this->lines[] = "let $result = match $existing { Null => {";
             $value = $this->value($x->expr);
             $this->lines[] = "let _fresh = $value;";
-            $updated = $this->invoke('(static function($a,$k,$v){$a[$k]=$v;return $a;})(...$args)',
+            $updated = $this->invoke('(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
                 [$this->localValue($name),$key,'_fresh.clone()']);
             $this->assignLocal($name,$updated);
             $this->lines[] = '_fresh }, found => found };';
