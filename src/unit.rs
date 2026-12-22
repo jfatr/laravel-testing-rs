@@ -1,4 +1,6 @@
 //! Handwritten factory tests over the generated Unit runner's PHP transport.
+// The translated suites use the rest of it.
+#[allow(dead_code)]
 #[path = "../migration/unit/runtime.rs"]
 mod runtime;
 
@@ -136,7 +138,13 @@ mod tests {
     }
 
     fn list(items: Vec<Value>) -> Value {
-        Array(items.into_iter().enumerate().map(|(i, v)| (Int(i as i64), v)).collect())
+        Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (Int(i as i64), v))
+                .collect(),
+        )
     }
 
     fn native(op: &str, args: Vec<Value>) -> Option<Value> {
@@ -145,28 +153,79 @@ mod tests {
 
     #[test]
     fn in_array_answers_only_what_php_8_decides_without_numeric_strings() {
-        assert_eq!(native("contains", vec![Null, list(vec![Int(0), Null]), Bool(true)]), Some(Bool(true)));
-        assert_eq!(native("contains", vec![Int(1), list(vec![text("1")]), Bool(true)]), Some(Bool(false)));
-        assert_eq!(native("contains", vec![text("abc"), list(vec![Int(0)])]), Some(Bool(false)));
-        assert_eq!(native("contains", vec![text("abc"), list(vec![Bool(true)])]), Some(Bool(true)));
-        assert_eq!(native("contains", vec![Int(0), list(vec![Null])]), Some(Bool(true)));
-        assert_eq!(native("contains", vec![text(""), list(vec![Null])]), Some(Bool(true)));
+        assert_eq!(
+            native("contains", vec![Null, list(vec![Int(0), Null]), Bool(true)]),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            native("contains", vec![Int(1), list(vec![text("1")]), Bool(true)]),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            native("contains", vec![text("abc"), list(vec![Int(0)])]),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            native("contains", vec![text("abc"), list(vec![Bool(true)])]),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            native("contains", vec![Int(0), list(vec![Null])]),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            native("contains", vec![text(""), list(vec![Null])]),
+            Some(Bool(true))
+        );
         // "1" == "01" is numeric: PHP decides.
-        assert_eq!(native("contains", vec![text("1"), list(vec![text("01")])]), None);
-        assert_eq!(native("contains", vec![Int(1), list(vec![Float(1.0)])]), None);
-        assert_eq!(native("contains", vec![list(vec![]), list(vec![]), Bool(true)]), None);
+        assert_eq!(
+            native("contains", vec![text("1"), list(vec![text("01")])]),
+            None
+        );
+        assert_eq!(
+            native("contains", vec![Int(1), list(vec![Float(1.0)])]),
+            None
+        );
+        assert_eq!(
+            native("contains", vec![list(vec![]), list(vec![]), Bool(true)]),
+            None
+        );
     }
 
     #[test]
     fn string_functions_match_php() {
-        assert_eq!(native("trim", vec![text(" \t\x0bab\0\n")]), Some(text("ab")));
-        assert_eq!(native("ltrim", vec![text("//a/b/"), text("/")]), Some(text("a/b/")));
-        assert_eq!(native("rtrim", vec![text("//a/b/"), text("/")]), Some(text("//a/b")));
+        assert_eq!(
+            native("trim", vec![text(" \t\x0bab\0\n")]),
+            Some(text("ab"))
+        );
+        assert_eq!(
+            native("ltrim", vec![text("//a/b/"), text("/")]),
+            Some(text("a/b/"))
+        );
+        assert_eq!(
+            native("rtrim", vec![text("//a/b/"), text("/")]),
+            Some(text("//a/b"))
+        );
         assert_eq!(native("trim", vec![text("abc"), text("a..c")]), None);
-        assert_eq!(native("implode", vec![text("|"), list(vec![text("a"), Int(2), Bool(true), Null])]), Some(text("a|2|1|")));
-        assert_eq!(native("implode", vec![text("|"), list(vec![Float(1.5)])]), None);
-        assert_eq!(native("str_replace", vec![text("aa"), text("b"), text("aaaaa")]), Some(text("bba")));
-        assert_eq!(native("str_replace", vec![text(""), text("b"), text("a")]), None);
+        assert_eq!(
+            native(
+                "implode",
+                vec![text("|"), list(vec![text("a"), Int(2), Bool(true), Null])]
+            ),
+            Some(text("a|2|1|"))
+        );
+        assert_eq!(
+            native("implode", vec![text("|"), list(vec![Float(1.5)])]),
+            None
+        );
+        assert_eq!(
+            native("str_replace", vec![text("aa"), text("b"), text("aaaaa")]),
+            Some(text("bba"))
+        );
+        assert_eq!(
+            native("str_replace", vec![text(""), text("b"), text("a")]),
+            None
+        );
         assert_eq!(native("cast_string", vec![Int(-5)]), Some(text("-5")));
         assert_eq!(native("cast_string", vec![Bool(false)]), Some(text("")));
         assert_eq!(native("cast_string", vec![Float(1.0)]), None);
@@ -175,9 +234,18 @@ mod tests {
     #[test]
     fn parameter_types_that_rust_checks_alone() {
         use super::runtime::{class_constant, typed_parameter, typed_value};
-        assert_eq!(typed_parameter("(static fn(?string $v) => $v)(null)"), Some(("?string", "null")));
-        assert_eq!(typed_parameter("(static fn(User $v) => $v)($author)"), Some(("User", "$author")));
-        assert_eq!(typed_parameter("responseOk((static fn(TestResponse $v) => $v)($r))"), None);
+        assert_eq!(
+            typed_parameter("(static fn(?string $v) => $v)(null)"),
+            Some(("?string", "null"))
+        );
+        assert_eq!(
+            typed_parameter("(static fn(User $v) => $v)($author)"),
+            Some(("User", "$author"))
+        );
+        assert_eq!(
+            typed_parameter("responseOk((static fn(TestResponse $v) => $v)($r))"),
+            None
+        );
         assert_eq!(typed_value("?array", &Null), Some(Null));
         assert_eq!(typed_value("string|null", &Null), Some(Null));
         assert_eq!(typed_value("mixed", &Null), Some(Null));
@@ -212,30 +280,77 @@ mod tests {
     #[test]
     fn array_functions_match_php() {
         let keyed = Array(vec![(text("a"), Int(1)), (Int(5), Int(2))]);
-        assert_eq!(native("key_exists", vec![Int(5), keyed.clone()]), Some(Bool(true)));
+        assert_eq!(
+            native("key_exists", vec![Int(5), keyed.clone()]),
+            Some(Bool(true))
+        );
         assert_eq!(native("key_exists", vec![text("5"), keyed.clone()]), None);
-        assert_eq!(native("unique", vec![list(vec![Int(1), text("1"), text("b"), Int(1)])]), Some(Array(vec![(Int(0), Int(1)), (Int(2), text("b"))])));
+        assert_eq!(
+            native(
+                "unique",
+                vec![list(vec![Int(1), text("1"), text("b"), Int(1)])]
+            ),
+            Some(Array(vec![(Int(0), Int(1)), (Int(2), text("b"))]))
+        );
         assert_eq!(
             native("pop_pair", vec![keyed.clone()]),
             Some(list(vec![Int(2), Array(vec![(text("a"), Int(1))])]))
         );
         assert_eq!(
-            native("shift_pair", vec![Array(vec![(Int(3), Int(1)), (text("k"), Int(2)), (Int(9), Int(3))])]),
-            Some(list(vec![Int(1), Array(vec![(text("k"), Int(2)), (Int(0), Int(3))])]))
+            native(
+                "shift_pair",
+                vec![Array(vec![
+                    (Int(3), Int(1)),
+                    (text("k"), Int(2)),
+                    (Int(9), Int(3))
+                ])]
+            ),
+            Some(list(vec![
+                Int(1),
+                Array(vec![(text("k"), Int(2)), (Int(0), Int(3))])
+            ]))
         );
-        assert_eq!(native("pop_pair", vec![list(vec![])]), Some(list(vec![Null, list(vec![])])));
-        assert_eq!(native("push_pair", vec![list(vec![Int(1)]), Int(2)]), Some(list(vec![Int(2), list(vec![Int(1), Int(2)])])));
+        assert_eq!(
+            native("pop_pair", vec![list(vec![])]),
+            Some(list(vec![Null, list(vec![])]))
+        );
+        assert_eq!(
+            native("push_pair", vec![list(vec![Int(1)]), Int(2)]),
+            Some(list(vec![Int(2), list(vec![Int(1), Int(2)])]))
+        );
         assert_eq!(native("push_pair", vec![keyed.clone(), Int(2)]), None);
         // [...$a, $b, ...$c]: integer keys continue, string keys keep their first place and take the last value.
         assert_eq!(
-            native("spread:svs", vec![Array(vec![(text("x"), Int(1)), (Int(7), Int(2))]), Int(3), Array(vec![(text("x"), Int(4)), (Int(0), Int(5))])]),
-            Some(Array(vec![(text("x"), Int(4)), (Int(0), Int(2)), (Int(1), Int(3)), (Int(2), Int(5))]))
+            native(
+                "spread:svs",
+                vec![
+                    Array(vec![(text("x"), Int(1)), (Int(7), Int(2))]),
+                    Int(3),
+                    Array(vec![(text("x"), Int(4)), (Int(0), Int(5))])
+                ]
+            ),
+            Some(Array(vec![
+                (text("x"), Int(4)),
+                (Int(0), Int(2)),
+                (Int(1), Int(3)),
+                (Int(2), Int(5))
+            ]))
         );
         assert_eq!(native("spread:s", vec![Object(1)]), None);
-        assert_eq!(native("append", vec![list(vec![Int(1)]), Int(2)]), Some(list(vec![Int(1), Int(2)])));
+        assert_eq!(
+            native("append", vec![list(vec![Int(1)]), Int(2)]),
+            Some(list(vec![Int(1), Int(2)]))
+        );
         assert_eq!(native("append", vec![keyed.clone(), Int(2)]), None);
         assert_eq!(
-            native("append_nested", vec![Array(vec![(text("a"), list(vec![Int(1)]))]), text("a"), Int(2)]),
+            native(
+                "append_nested",
+                vec![
+                    Array(vec![(text("a"), list(vec![Int(1)]))]),
+                    text("a"),
+                    Int(2)
+                ]
+            ),
             Some(Array(vec![(text("a"), list(vec![Int(1), Int(2)]))]))
         );
         assert_eq!(

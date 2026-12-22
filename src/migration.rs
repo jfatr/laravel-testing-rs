@@ -95,12 +95,18 @@ const FILES: &[(&str, &[u8])] = assets![
 pub fn translator() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".php") && !name.starts_with("runner/")) {
+    for (name, body) in FILES
+        .iter()
+        .filter(|(name, _)| name.ends_with(".php") && !name.starts_with("runner/"))
+    {
         hash.update(name.as_bytes());
         hash.update((body.len() as u64).to_le_bytes());
         hash.update(body);
     }
-    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    hash.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn extract(root: &Path) -> Result<()> {
@@ -129,11 +135,17 @@ mod tests {
             let text = String::from_utf8_lossy(body);
             let dir = name.rsplit_once('/').map_or("", |(dir, _)| dir);
             for part in text.split("__DIR__.'/").skip(1) {
-                let Some(target) = part.split('\'').next() else { continue };
+                let Some(target) = part.split('\'').next() else {
+                    continue;
+                };
                 if target.is_empty() || target.contains('$') || target.ends_with('/') {
                     continue;
                 }
-                let mut path: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
+                let mut path: Vec<&str> = if dir.is_empty() {
+                    Vec::new()
+                } else {
+                    dir.split('/').collect()
+                };
                 for piece in target.split('/') {
                     match piece {
                         ".." => {
@@ -145,7 +157,10 @@ mod tests {
                 }
                 let resolved = path.join("/");
                 // Only files that live in this source tree are packaged.
-                if std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migration").join(&resolved).is_file()
+                if std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migration")
+                    .join(&resolved)
+                    .is_file()
                     && !names.contains(&resolved.as_str())
                 {
                     missing.push(format!("{name} loads {resolved}"));

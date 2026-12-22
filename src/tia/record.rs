@@ -129,11 +129,7 @@ pub fn record(workspace: &Workspace, options: &Options) -> Result<PathBuf> {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
     std::fs::create_dir_all(&profiles)?;
-    eprintln!(
-        "tia: running {} tests in {} jobs",
-        jobs.len(),
-        options.jobs
-    );
+    eprintln!("tia: running {} tests in {} jobs", jobs.len(), options.jobs);
     let run_started = Instant::now();
     let serial = serial_binaries(&workspace.config)?;
     let (serial_jobs, parallel_jobs): (Vec<usize>, Vec<usize>) = (0..jobs.len())
