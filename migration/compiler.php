@@ -299,6 +299,7 @@ final class PestCompiler
             '($args[0][$args[1]][$args[2]][$args[3]] ?? null)' => 'lookup',
             'isset($args[0][$args[2]][$args[1]])' => 'isset_nested',
             '(static function(array $a,$i,$j){$a[$i][$j] ??= [];return $a;})(...$args)' => 'ensure_array',
+            '(static function($a,$k,$v){$a[$k]=$v;return $a;})(...$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]] = $args[2]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]] = $args[3]; return $items; })($args[0],$args)',
             '(static function(array|\ArrayAccess|null $items,array $args) { $items[$args[1]][$args[2]][$args[3]] = $args[4]; return $items; })($args[0],$args)' => 'put_nested',
