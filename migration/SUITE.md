@@ -185,7 +185,8 @@ cargo laravel-test suite rust
 them one after another. The crate holds only the files with a case to run, so another choice of
 files builds its tests again (not the application or the other dependencies). With
 `compile = "all"` it always holds every file of `[rust] tests`: another choice builds nothing, and
-every translated file is checked to compile, but a large suite takes minutes and gigabytes. `--tia` chooses the files as it does for PHP, with the map or the
+a run with a case to run compiles every translated file, but a large suite takes minutes and
+gigabytes. Two `suite rust` of a project run one after the other. `--tia` chooses the files as it does for PHP, with the map or the
 source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
