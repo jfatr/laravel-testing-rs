@@ -12,6 +12,13 @@ trait BrowserPageOperations
         'assertPathBeginsWith','assertPathEndsWith','assertFragmentIs','assertFragmentIsNot','assertFragmentBeginsWith',
         'assertSchemeIs','assertSchemeIsNot','assertHostIs','assertHostIsNot','assertPortIs','assertPortIsNot'];
 
+    // Playwright's Rust client looks at the page again every 100 ms unless told otherwise.
+    // Pest leaves the wait to the driver, which answers sooner.
+    private function expectation(string $locator): string
+    {
+        return 'laravel_browser::playwright_rs::expect('.$locator.').with_poll_interval(std::time::Duration::from_millis(10))';
+    }
+
     // Pest retries URL assertions during client-side navigation. Playwright
     // keeps the predicate active when a replacement document is committed.
     private function awaitLocation(string $predicate): string
@@ -79,7 +86,7 @@ trait BrowserPageOperations
         $needle=$text instanceof S\String_ ? quoteRs($text->value).'.to_owned()'
             : 'String::from_utf8('.$input($text).'.concat_bytes()?)?';
         $negative=$method==='assertDontSee' ? '.not()' : '';
-        return 'let _needle = '.$needle.'; '.$this->driver('laravel_browser::playwright_rs::expect(tab.get_by_text(&_needle, false).visible().first())'.
+        return 'let _needle = '.$needle.'; '.$this->driver($this->expectation('tab.get_by_text(&_needle, false).visible().first()').
             $negative.'.to_be_visible().await').';';
     }
 
@@ -103,7 +110,7 @@ trait BrowserPageOperations
         $state=['assertVisible'=>'visible','assertMissing'=>'hidden','assertEnabled'=>'enabled','assertDisabled'=>'disabled'];
         if (isset($state[$method])) {
             argsOf($step,1);
-            return $this->driver('laravel_browser::playwright_rs::expect('.$this->target($selector).').to_be_'.$state[$method].'().await').';';
+            return $this->driver($this->expectation($this->target($selector)).'.to_be_'.$state[$method].'().await').';';
         }
         if ($method==='press') {
             argsOf($step,1);

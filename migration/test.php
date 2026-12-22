@@ -230,6 +230,7 @@ mod laravel_browser {
         pub fn expect(visible:bool) -> Check { Check(visible) }
         impl Check {
             pub fn with_timeout(self, _:std::time::Duration) -> Self { self }
+            pub fn with_poll_interval(self, _:std::time::Duration) -> Self { self }
             pub fn not(self) -> Self { Check(!self.0) }
             pub async fn to_be_enabled(self) -> Result<(),()> { self.0.then_some(()).ok_or(()) }
             pub async fn to_be_disabled(self) -> Result<(),()> { (!self.0).then_some(()).ok_or(()) }

@@ -1,3 +1,6 @@
+/// How often an assertion looks at the page again. Playwright's Rust client waits 100 ms.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
 impl crate::TestApp {
     /// Check visibility on the current page without starting a second browser.
     pub async fn assert_visibility(
@@ -15,14 +18,15 @@ impl crate::TestApp {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let check = laravel_browser::playwright_rs::expect(handle.locator(target.as_str()))
-                    .with_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+                    .with_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .with_poll_interval(POLL_INTERVAL);
                 let check = if visible { check } else { check.not() };
                 match check.to_be_visible().await {
                     Err(error)
                         if error.to_string().contains("strict mode violation")
                             && std::time::Instant::now() < deadline =>
                     {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(POLL_INTERVAL).await;
                     }
                     result => break result,
                 }
@@ -47,7 +51,8 @@ impl crate::TestApp {
         let handle = page.playwright().clone();
         let target = selector.to_owned();
         laravel_browser::run(async move {
-            let check = laravel_browser::playwright_rs::expect(handle.locator(target.as_str()));
+            let check = laravel_browser::playwright_rs::expect(handle.locator(target.as_str()))
+                .with_poll_interval(POLL_INTERVAL);
             if enabled {
                 check.to_be_enabled().await
             } else {
