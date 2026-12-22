@@ -26,6 +26,10 @@ if (Suite::$worker) {
 }
 Suite::pointConnections($worker->application(),$slot);
 Suite::useConnector($worker->application());
+// A shared batch collects cycles between its cases (below), not whenever PHP's root buffer fills in the
+// middle of one. Without reuse_postgres PHP keeps doing it: an unreachable application holds connections.
+$collect = Suite::config()['reuse_postgres'] ? 32 : 4;
+if (Suite::$sharedBatch && Suite::config()['reuse_postgres']) gc_disable();
 Suite::hook('application')?->__invoke($worker->application());
 // Cases of a shared batch boot from this slot's configuration, with its own databases.
 if (Suite::$sharedBatch && Suite::config()['cached_boot']) {
@@ -49,7 +53,7 @@ $record = static function (string $path) use ($tia): void {
     $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
 };
-$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
+$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$collect,$tia,$record): object {
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();
@@ -65,7 +69,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     }
     // Collect unreachable applications before the next case builds routes and fixtures.
     static $cases = 0;
-    if ($shared && ++$cases % (Suite::config()['reuse_postgres'] ? 8 : 4) === 0) {
+    if ($shared && ++$cases % $collect === 0) {
         gc_collect_cycles();
         gc_mem_caches();
     }
