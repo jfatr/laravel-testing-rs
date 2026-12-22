@@ -11,8 +11,8 @@ the binary compiled for Macs with Apple silicon (`aarch64-apple-darwin`) and its
 binary holds the runner's PHP and Rust files, so it needs no checkout of this repository. It still
 needs what a suite uses: PHP, and `rustc` and `rustfmt` to translate and compile the tests.
 `suite` starts no browser. `cargo laravel-test --reuse-browser` and `--prewarm-browser` do, with the
-Playwright driver that compiling the tool leaves in the user's cache: a machine that only downloads it
-needs `playwright-rs install` (`cargo install playwright-rs --features cli`) for them.
+Playwright driver that compiling the tool leaves in the user's cache: install the tool with
+`cargo install` on a machine that uses them.
 
 This downloads and checks it, and compiles the same version when the release has no binary for the
 machine or cannot be reached. A file with another checksum stops the installation:
@@ -27,13 +27,18 @@ machine or cannot be reached. A file with another checksum stops the installatio
   cd "$(mktemp -d)"
   if [ "$(uname -sm)" = "Darwin arm64" ] && curl -fsSL --fail-early --retry 3 --remote-name-all "$url/$archive" "$url/$archive.sha256"; then
     shasum -a 256 -c "$archive.sha256"
+    tar -xzf "$archive" cargo-laravel-test
+    # Cargo's record of a copy it installed would describe the downloaded file.
+    cargo uninstall laravel-testing-rs --root "$root" 2>/dev/null || true
     mkdir -p "$root/bin"
-    tar -xzf "$archive" -C "$root/bin" cargo-laravel-test
+    mv cargo-laravel-test "$root/bin/"
   else
-    cargo install laravel-testing-rs --version "$version" --locked --root "$root"
+    cargo install laravel-testing-rs --version "$version" --locked --force --root "$root"
   fi
 )
 ```
+
+Cargo does not know of a downloaded binary: a later `cargo install` of the tool needs `--force`.
 
 The checksum file comes from the same release as the binary, so it only finds a damaged download. In
 CI, keep the checksum in the workflow, next to the version, and compare with that one: then a file
