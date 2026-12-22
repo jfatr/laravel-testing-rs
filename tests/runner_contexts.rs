@@ -41,14 +41,15 @@ namespace {
 }
 "#;
 
-// Laravel's test case declares $app protected, and Rust reads it from outside the class.
+// Laravel's test case declares $app protected, and Rust reads it from outside the class. The
+// trait's __get and __set open a protected property too, so ask for the visibility itself.
 const CHECK: &str = r#"<?php
 require $argv[1].'/vendor/autoload.php';
 require $argv[2];
 $contexts = require $argv[3];
 $test = (new ReflectionClass($contexts['tests/Feature/HomeTest.php']))->newInstanceWithoutConstructor();
 $test->app = new ArrayObject(['name'=>'app']);
-echo json_encode([isset($test->app),$test->app['name'],$contexts['tests/Unit/SumTest.php']]);
+echo json_encode([(new ReflectionProperty($test,'app'))->isPublic(),$test->app['name'],$contexts['tests/Unit/SumTest.php']]);
 "#;
 
 fn php(directory: &Path, arguments: &[&Path]) -> String {
