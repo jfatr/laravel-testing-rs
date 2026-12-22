@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a small Pest suite with a released binary, in a new folder outside any checkout.
 # Usage: ci/smoke-binary.sh cargo-laravel-test-TARGET.tar.gz (its .sha256 file next to it)
-# It needs PHP 8.5 with sqlite, Composer, rustc and rustfmt.
+# It needs PHP 8.4 or later with sqlite, Composer, rustc and rustfmt.
 set -euo pipefail
 archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d)
