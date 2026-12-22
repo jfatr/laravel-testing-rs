@@ -1,11 +1,13 @@
 //! laravel_tia: the PHP functions each test case runs, for the runner's Test Impact Analysis.
 //!
 //! The Zend Observer API calls `begin` on every call of a user function, method, closure or included
-//! file. Each call costs one comparison with the last function seen and one probe of a map; the first
-//! call of a function in the process copies its file, lines and name and gives it an id. PHP frees code
-//! it compiled for a while (eval, generated files), so the map is keyed by the address of the function's
-//! opcodes (shared by every closure object made from it) with its file name's address and its lines:
-//! code compiled later at the same address is a new function unless all of them match.
+//! file of the application: `init` leaves out the ones outside it or in its vendor/, which PHP then
+//! calls at their usual cost. Each call costs one comparison with the last function seen and one probe
+//! of a map; the first call of a function in the process copies its file, lines and name and gives it
+//! an id. PHP frees code it compiled for a while (eval, generated files), so the map is keyed by the
+//! address of the function's opcodes (shared by every closure object made from it) with its file
+//! name's address and its lines: code compiled later at the same address is a new function unless all
+//! of them match.
 //!
 //! A file's own code (what `include` runs) is reported with lines 0-0: a class file runs it once per
 //! process, when it is autoloaded, so its lines say nothing about the test that happened to load it.
@@ -45,7 +47,7 @@ impl Hasher for AddressHasher {
 
 /// Ids are given per process: the first report of each in a process carries its description.
 struct Seen {
-    last: usize,
+    last: Key,
     generation: u32,
     pid: u32,
     ids: HashMap<Key, u32, BuildHasherDefault<AddressHasher>>,
@@ -57,7 +59,7 @@ struct Seen {
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::new(Seen {
-        last: 0,
+        last: Key::default(),
         generation: 1,
         pid: 0,
         ids: HashMap::with_capacity_and_hasher(65536, BuildHasherDefault::default()),
@@ -75,7 +77,7 @@ unsafe fn text(name: *const ffi::zend_string) -> Option<String> {
 }
 
 /// The application's root with a slash, from LARAVEL_TIA_ROOT: functions outside it, or under its
-/// vendor/, are not reported.
+/// vendor/, are not observed.
 fn root() -> &'static Option<(String, String)> {
     static ROOT: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
@@ -85,14 +87,17 @@ fn root() -> &'static Option<(String, String)> {
     })
 }
 
+/// Whether the function's file is one the map reports.
+unsafe fn observed(op_array: &ffi::zend_op_array) -> bool {
+    let Some(file) = (unsafe { op_array.filename.as_ref() }) else { return false };
+    let Some((root, vendor)) = root() else { return true };
+    let file = unsafe { std::slice::from_raw_parts(file.val.as_ptr().cast::<u8>(), file.len) };
+    file.starts_with(root.as_bytes()) && !file.starts_with(vendor.as_bytes())
+}
+
 /// `file\tstart\tend\tname`: the name is `Class::method`, `function` or `{closure}`, empty for a file's own code.
 unsafe fn describe(op_array: &ffi::zend_op_array) -> Option<String> {
     let file = unsafe { text(op_array.filename) }?;
-    if let Some((root, vendor)) = root()
-        && (!file.starts_with(root.as_str()) || file.starts_with(vendor.as_str()))
-    {
-        return None;
-    }
     let Some(function) = (unsafe { text(op_array.function_name) }) else {
         return Some(format!("{file}\t0\t0\t"));
     };
@@ -115,12 +120,12 @@ unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
     }
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
-        if seen.last == address {
-            return;
-        }
-        seen.last = address;
         let op_array = unsafe { &(*ex.func).op_array };
         let key = (address, op_array.filename as usize, op_array.line_start, op_array.line_end);
+        if seen.last == key {
+            return;
+        }
+        seen.last = key;
         let next = seen.described.len() as u32;
         let id = *seen.ids.entry(key).or_insert(next);
         if id == next {
@@ -142,6 +147,7 @@ unsafe extern "C" fn init(execute_data: *mut ffi::zend_execute_data) -> ffi::zen
     if let Some(ex) = unsafe { execute_data.as_ref() }
         && !ex.func.is_null()
         && u32::from(unsafe { (*ex.func).common.type_ }) == ffi::ZEND_USER_FUNCTION
+        && unsafe { observed(&(*ex.func).op_array) }
     {
         handlers.begin = Some(begin);
     }
@@ -166,7 +172,7 @@ pub fn laravel_tia_take() -> Vec<String> {
             seen.pid = pid;
             seen.reported.iter_mut().for_each(|reported| *reported = false);
         }
-        seen.last = 0;
+        seen.last = Key::default();
         seen.generation = seen.generation.wrapping_add(1).max(1);
         let mut out = Vec::with_capacity(seen.ran.len());
         for id in seen.ran.drain(..) {
@@ -187,7 +193,7 @@ pub fn laravel_tia_take() -> Vec<String> {
 pub fn laravel_tia_reset() {
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
-        seen.last = 0;
+        seen.last = Key::default();
         seen.generation = seen.generation.wrapping_add(1).max(1);
         seen.ran.clear();
     });

@@ -126,6 +126,20 @@ test('lazy memoization',function(){
     expect($take('k',1))->toBe(0);
     expect($cache)->toBe(['k'=>0]);
 });
+test('lazy memoization keeps PHP keys',function(){
+    $cache = null;
+    $take = function ($key,$value) use (&$cache) { return $cache[$key] ??= $value; };
+    expect($take(5,'int'))->toBe('int');
+    expect($take('5','again'))->toBe('int');
+    expect($take('08','text'))->toBe('text');
+    expect($take('nil',null))->toBeNull();
+    expect($take('nil','now'))->toBe('now');
+    expect($cache)->toBe([5=>'int','08'=>'text','nil'=>'now']);
+    $text = 'a';
+    $put = function ($key,$value) use (&$text) { return $text[$key] ??= $value; };
+    expect($put(1,'b'))->toBe('b');
+    expect($text)->toBe('ab');
+});
 test('named data',function(array $values){
     expect($values)->toBe(['x','x','y']);
 })->with(['spread'=>[[...array_fill(0,2,'x'),'y']]]);
