@@ -1,23 +1,23 @@
 include!("support/application.rs");
 #[laravel_test]
 async fn pest_1_press_button(app: TestApp) {
-    pest_cases_faa11ff78056::pest_1_press_button(app)
+    pest_cases_f472b73a6239::pest_1_press_button(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_2_click_link(app: TestApp) {
-    pest_cases_faa11ff78056::pest_2_click_link(app)
+    pest_cases_f472b73a6239::pest_2_click_link(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_3_issue_receipt(app: TestApp) {
-    pest_cases_faa11ff78056::pest_3_issue_receipt(app)
+    pest_cases_f472b73a6239::pest_3_issue_receipt(app)
         .await
         .expect("Pest case");
 }
-mod pest_cases_faa11ff78056 {
+mod pest_cases_f472b73a6239 {
     #![forbid(unsafe_code)]
     #![allow(dead_code)]
 
@@ -112,6 +112,7 @@ mod pest_cases_faa11ff78056 {
                 laravel_browser::playwright_rs::expect(
                     tab.get_by_text(&_needle, false).visible().first(),
                 )
+                .with_poll_interval(std::time::Duration::from_millis(10))
                 .to_be_visible()
                 .await
             })
@@ -139,6 +140,7 @@ mod pest_cases_faa11ff78056 {
                 laravel_browser::playwright_rs::expect(
                     tab.get_by_text(&_needle, false).visible().first(),
                 )
+                .with_poll_interval(std::time::Duration::from_millis(10))
                 .to_be_visible()
                 .await
             })
@@ -157,6 +159,7 @@ mod pest_cases_faa11ff78056 {
                 laravel_browser::playwright_rs::expect(
                     tab.get_by_text(&_needle, false).visible().first(),
                 )
+                .with_poll_interval(std::time::Duration::from_millis(10))
                 .to_be_visible()
                 .await
             })
