@@ -58,8 +58,18 @@ cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
 ```
 
 `test` translates the selected tests that changed, compiles them and runs them. The paths can
-leave out `tests/` and `.php`, or name the Rust file. It keeps binaries and durations in
-`.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+leave out `tests/` and `.php`, or name the Rust file. It keeps binaries, durations and the cases
+that failed in `.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+
+After a run with failures, run only the cases that failed:
+
+```bash
+cargo laravel-test suite test --failed
+```
+
+Add files or folders to run only their failures. A case stays in the list until it passes, also
+when other tests run in between. A file whose failed case has another name now runs whole.
+`--failed` does not go with `--tia` or `--tia-record`.
 
 For the whole suite:
 

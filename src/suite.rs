@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--failed] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +174,10 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
+    /// Only the cases that failed the last time they ran.
+    failed: bool,
+    /// Where `test` keeps the cases that failed.
+    failures: Option<PathBuf>,
     /// Only the test files the change can affect.
     tia: bool,
     /// The changed files, one per line relative to the root, instead of git's.
@@ -212,6 +216,8 @@ fn options(args: &[String]) -> Result<Options> {
         timings: None,
         report: None,
         only: Vec::new(),
+        failed: false,
+        failures: None,
         tia: false,
         changed: None,
         tia_map: None,
@@ -221,6 +227,10 @@ fn options(args: &[String]) -> Result<Options> {
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
             o.only.push(flag.clone());
+            continue;
+        }
+        if flag == "--failed" {
+            o.failed = true;
             continue;
         }
         if flag == "--tia" {
@@ -249,6 +259,15 @@ fn options(args: &[String]) -> Result<Options> {
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
+    ensure!(
+        !o.failed || o.phase == "test",
+        "--failed goes with `suite test`, which keeps the cases that failed"
+    );
+    // A map that records some cases of a file would forget what its other cases run.
+    ensure!(
+        !o.failed || !(o.tia || o.tia_record || o.changed.is_some()),
+        "--failed does not go with --tia, --tia-record or --changed"
+    );
     Ok(o)
 }
 
@@ -456,7 +475,8 @@ impl Suite {
         })
     }
 
-    fn plan(&mut self, only: &[String]) -> Result<()> {
+    // `cases`: the only cases to run of the files it has.
+    fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let missing: Vec<String> = self
             .test_files()?
@@ -480,6 +500,7 @@ impl Suite {
             &self.tests,
             self.generated.path(),
             only,
+            cases,
             &excluded,
             &fresh,
             &self.config.shared,
@@ -1529,6 +1550,60 @@ fn size(path: &Path) -> u64 {
 
 // --- run -------------------------------------------------------------------
 
+/// Names of cases, by test file.
+type Cases = BTreeMap<String, BTreeSet<String>>;
+
+// The cases of the files in `only` that failed the last time they ran.
+fn read_failed(path: &Path, root: &Path, only: &[String]) -> Result<Cases> {
+    ensure!(
+        path.is_file(),
+        "No run has kept its failed cases yet: run suite test without --failed"
+    );
+    let mut failed: Cases = serde_json::from_value(read_json(path)?)
+        .with_context(|| format!("Invalid {}", path.display()))?;
+    failed.retain(|file, _| source::selected(only, file) && root.join(file).is_file());
+    Ok(failed)
+}
+
+// A failed case that its file no longer has can have another name now: the whole file runs.
+fn known_cases(mut failed: Cases, manifest: &BTreeMap<String, Value>) -> Cases {
+    failed.retain(|file, names| names.is_subset(&manifest_cases(manifest, file)));
+    failed
+}
+
+fn manifest_cases(manifest: &BTreeMap<String, Value>, file: &str) -> BTreeSet<String> {
+    manifest
+        .get(file)
+        .and_then(|row| row["cases"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|case| case[1].as_str().map(str::to_string))
+        .collect()
+}
+
+// The failed cases after a run: the ones it ran change, and the others stay until they pass.
+fn merge_failed(
+    mut failed: Cases,
+    passed: &Cases,
+    new: Cases,
+    root: &Path,
+    manifest: &BTreeMap<String, Value>,
+) -> Cases {
+    for file in passed.keys().chain(new.keys()) {
+        if let Some(names) = failed.get_mut(file) {
+            let known = manifest_cases(manifest, file);
+            names.retain(|name| {
+                known.contains(name) && !passed.get(file).is_some_and(|p| p.contains(name))
+            });
+        }
+    }
+    for (file, names) in new {
+        failed.entry(file).or_default().extend(names);
+    }
+    failed.retain(|file, names| !names.is_empty() && root.join(file).is_file());
+    failed
+}
+
 /// Milliseconds of each case, by test file and name.
 type Timings = BTreeMap<String, BTreeMap<String, u64>>;
 
@@ -1582,14 +1657,8 @@ fn learn(history: Timings, learned: Timings, manifest: &BTreeMap<String, Value>)
         profile.entry(file).or_default().extend(times);
     }
     profile.retain(|file, times| {
-        let names: BTreeSet<&str> = manifest
-            .get(file)
-            .and_then(|row| row["cases"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|case| case[1].as_str())
-            .collect();
-        times.retain(|name, _| names.contains(name.as_str()));
+        let names = manifest_cases(manifest, file);
+        times.retain(|name, _| names.contains(name));
         !times.is_empty()
     });
     profile
@@ -2047,6 +2116,35 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
+    if let Some(path) = &o.failures {
+        let (mut passed, mut lost) = (Cases::new(), Cases::new());
+        for (index, batch) in suite.batches.iter().enumerate() {
+            let times = outcome.times.get(&index);
+            // A batch that no pool took says nothing about its cases.
+            let taken = queue.path().join(index.to_string()).is_dir();
+            for (file, name, rust) in self::cases(&read_json(&batch.join("report.json"))?) {
+                let list = if times.is_some_and(|times| times.contains_key(rust)) {
+                    &mut passed
+                } else if taken {
+                    // It failed, or its batch ended before it.
+                    &mut lost
+                } else {
+                    continue;
+                };
+                list.entry(file.into()).or_default().insert(name.into());
+            }
+        }
+        let previous = if path.is_file() {
+            serde_json::from_value(read_json(path)?).unwrap_or_default()
+        } else {
+            Cases::new()
+        };
+        let manifest = source::read_manifest(&suite.tests)?;
+        let failed = merge_failed(previous, &passed, lost, &suite.root, &manifest);
+        let stage = path.with_extension("tmp");
+        fs::write(&stage, serde_json::to_vec_pretty(&failed)?)?;
+        fs::rename(stage, path)?;
+    }
     if let Some(path) = &o.timings {
         let mut learned = Timings::new();
         for (index, batch) in suite.batches.iter().enumerate() {
@@ -2344,19 +2442,32 @@ pub fn main(args: &[String]) -> Result<()> {
             return Ok(());
         }
         "test" => {
-            // Translate what changed, and keep binaries and durations beside the configuration.
+            // Translate what changed, and keep binaries, durations and failures beside the
+            // configuration.
+            let home = suite.base.join(".laravel-test");
+            let failures = home.join("failed.json");
+            let mut failed = Cases::new();
+            if o.failed {
+                failed = read_failed(&failures, &suite.root, &o.only)?;
+                if failed.is_empty() {
+                    println!("No failed case to run again");
+                    return Ok(());
+                }
+                o.only = failed.keys().cloned().collect();
+            }
             let stale = suite.stale(&o.only)?;
             if !stale.is_empty() {
                 translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
             }
-            let home = suite.base.join(".laravel-test");
             fs::create_dir_all(&home)?;
             o.output.get_or_insert_with(|| home.join("out"));
             o.cache.get_or_insert_with(|| home.join("cache"));
             o.timings.get_or_insert_with(|| home.join("timings.json"));
-            suite.plan(&o.only)?
+            o.failures = Some(failures);
+            let cases = known_cases(failed, &source::read_manifest(&suite.tests)?);
+            suite.plan(&o.only, &cases)?
         }
-        _ => suite.plan(&o.only)?,
+        _ => suite.plan(&o.only, &Cases::new())?,
     }
     let suite = suite;
     let output = o
@@ -2394,8 +2505,8 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Timings, case_millis, digest, excludes_groups, learn, options, parse_size, prune_cache,
-        read_results, read_timings, reuse,
+        Cases, Timings, case_millis, digest, excludes_groups, known_cases, learn, merge_failed,
+        options, parse_size, prune_cache, read_results, read_timings, reuse,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2424,6 +2535,18 @@ mod tests {
         assert!(!options(&["run".to_string()]).unwrap().tia);
     }
 
+    #[test]
+    fn failed_goes_only_with_test() {
+        let parse =
+            |args: &[&str]| options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let o = parse(&["test", "--failed", "tests/Unit"]).unwrap();
+        assert!(o.failed);
+        assert_eq!(o.only, ["tests/Unit"]);
+        assert!(parse(&["pipeline", "--failed"]).is_err());
+        assert!(parse(&["test", "--failed", "--tia"]).is_err());
+        assert!(parse(&["test", "--failed", "--tia-record"]).is_err());
+    }
+
     fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
         let row = |names: &[&str]| {
             let cases: Vec<Value> = names
@@ -2435,6 +2558,14 @@ mod tests {
         let rows = files
             .iter()
             .map(|(file, names)| (file.to_string(), row(names)));
+        rows.collect()
+    }
+
+    fn named(files: &[(&str, &[&str])]) -> Cases {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rows = files
+            .iter()
+            .map(|(file, list)| (file.to_string(), names(list)));
         rows.collect()
     }
 
@@ -2498,6 +2629,54 @@ mod tests {
             .map(|(k, v)| (k.as_str(), *v))
             .collect();
         assert_eq!(times, [("case_f0_0", 12), ("case_f0_1", 1)]);
+    }
+
+    #[test]
+    fn a_failed_case_stays_until_it_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tests")).unwrap();
+        for file in ["A", "B"] {
+            std::fs::write(dir.path().join(format!("tests/{file}.php")), "").unwrap();
+        }
+        let manifest = manifest(&[
+            ("tests/A.php", &["one", "two", "new"]),
+            ("tests/B.php", &["one"]),
+        ]);
+        let before = named(&[
+            ("tests/A.php", &["one", "two", "renamed"]),
+            ("tests/B.php", &["one"]),
+            ("tests/Gone.php", &["one"]),
+        ]);
+        // B did not run, so its failure stays; the case A no longer has goes.
+        let after = merge_failed(
+            before,
+            &named(&[("tests/A.php", &["one"])]),
+            named(&[("tests/A.php", &["new"])]),
+            dir.path(),
+            &manifest,
+        );
+        assert_eq!(
+            after,
+            named(&[("tests/A.php", &["new", "two"]), ("tests/B.php", &["one"])])
+        );
+        let after = merge_failed(
+            after,
+            &named(&[("tests/A.php", &["new", "two"]), ("tests/B.php", &["one"])]),
+            Cases::new(),
+            dir.path(),
+            &manifest,
+        );
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn a_file_whose_failed_case_was_renamed_runs_whole() {
+        let manifest = manifest(&[("tests/A.php", &["one"]), ("tests/B.php", &["one", "two"])]);
+        let failed = named(&[("tests/A.php", &["old name"]), ("tests/B.php", &["two"])]);
+        assert_eq!(
+            known_cases(failed, &manifest),
+            named(&[("tests/B.php", &["two"])])
+        );
     }
 
     #[test]

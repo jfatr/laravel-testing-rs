@@ -49,12 +49,14 @@ pub fn selected(paths: &[String], file: &str) -> bool {
         })
 }
 
+/// `cases`: the only cases to run of the files it has; the other files run whole.
 /// `excluded`: the tests of each file whose group phpunit.xml leaves out of the suite.
 /// `fresh`: the files whose cases each run in a new PHP process.
 pub fn generate(
     dir: &Path,
     target: &Path,
     only: &[String],
+    cases: &BTreeMap<String, BTreeSet<String>>,
     excluded: &BTreeMap<String, Vec<String>>,
     fresh: &[&str],
     shared_boot: &[String],
@@ -68,6 +70,9 @@ pub fn generate(
         }
         if let (Some(left_out), Some(cases)) = (excluded.get(&path), row["cases"].as_array_mut()) {
             cases.retain(|case| !excluded_case(case[1].as_str().unwrap_or(""), left_out));
+        }
+        if let (Some(names), Some(all)) = (cases.get(&path), row["cases"].as_array_mut()) {
+            all.retain(|case| case[1].as_str().is_some_and(|name| names.contains(name)));
         }
         let cases = row["cases"].as_array().context("manifest cases")?;
         let isolated = fresh.contains(&path.as_str())
