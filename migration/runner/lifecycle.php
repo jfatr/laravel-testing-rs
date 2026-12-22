@@ -11,7 +11,8 @@ use Pest\TestSuite;
 // beforeEach and afterEach hooks, as `vendor/bin/pest` runs it.
 trait FeatureLifecycle
 {
-    public $app;
+    // $app is not here: before PHP 8.5 a trait cannot widen the protected one Laravel's test case
+    // declares. Each generated class does it (contexts.php).
     protected string $featurePath = '';
     private bool $booted = false;
 
