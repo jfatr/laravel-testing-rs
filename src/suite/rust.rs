@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_names_whichever_files_run() {
-        let row = serde_json::json!({"cases": [["it_saves", "it saves"], ["it_fails", "it fails with (1)"]]});
+        let row = serde_json::json!({"cases": [["it_saves", "it saves"], ["it_fails", "it fails with data set \"(1)\""]]});
         let paths = [
             "tests/A/UserTest.php",
             "tests/B/UserTest.php",

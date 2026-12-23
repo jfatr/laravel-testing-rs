@@ -18,7 +18,7 @@ namespace Pest {
                 private array $uses;
                 public function __construct(private string $root)
                 {
-                    $this->uses = [$root.'/tests/Feature'=>[[\Tests\TestCase::class],[],[]]];
+                    $this->uses = [$root.'/tests/Feature'=>[[\Tests\TestCase::class],[],[]],$root.'/tests/Feature/OtherTest.php'=>[[\Tests\OtherCase::class],[],[]]];
                 }
                 public function get(string $file): object { return (object)['methods'=>[]]; }
             };
@@ -27,6 +27,7 @@ namespace Pest {
     }
     final class Kernel { public static function boot(mixed ...$arguments): self { return new self; } }
 }
+namespace Pest\Bootstrappers { final class BootFiles { public function boot(): void {} } }
 namespace PHPUnit\Framework { abstract class TestCase {} }
 namespace PHPUnit\Runner {
     class Exception extends \Exception {}
@@ -36,20 +37,27 @@ namespace PHPUnit\TextUI\Configuration { final class Builder { public function b
 namespace {
     require getenv('BRIDGE_AUTOLOAD');
     spl_autoload_register(static function (string $class): void {
-        if ($class === 'Tests\TestCase') require __DIR__.'/../tests/TestCase.php';
+        if (in_array($class,['Tests\TestCase','Tests\OtherCase'],true)) require __DIR__.'/../tests/'.substr($class,6).'.php';
     });
 }
 "#;
 
 // Laravel's test case declares $app protected, and Rust reads it from outside the class. The
 // trait's __get and __set open a protected property too, so ask for the visibility itself.
+// A pool declares the classes of its tests, whose paths are absolute, before it forks.
 const CHECK: &str = r#"<?php
-require $argv[1].'/vendor/autoload.php';
-require $argv[2];
-$contexts = require $argv[3];
-$test = (new ReflectionClass($contexts['tests/Feature/HomeTest.php']))->newInstanceWithoutConstructor();
+use PestRustUnit\Suite;
+require __DIR__.'/vendor/autoload.php';
+require $argv[1];
+(new ReflectionProperty(Suite::class,'config'))->setValue(null,['root'=>__DIR__,'contexts'=>$argv[2]]);
+(new ReflectionProperty(Suite::class,'hooks'))->setValue(null,[]);
+Suite::initialize(new Illuminate\Foundation\Application(__DIR__),[__DIR__.'/tests/Feature/HomeTest.php',__DIR__.'/tests/Unit/SumTest.php']);
+$home = Suite::contextFor('tests/Feature/HomeTest.php');
+$declared = [class_exists($home,false),class_exists(Suite::contextFor('tests/Feature/OtherTest.php'),false)];
+$test = (new ReflectionClass($home))->newInstanceWithoutConstructor();
 $test->app = new ArrayObject(['name'=>'app']);
-echo json_encode([(new ReflectionProperty($test,'app'))->isPublic(),$test->app['name'],$contexts['tests/Unit/SumTest.php']]);
+$open = array_map(static fn($name)=>(new ReflectionProperty($test,$name))->isPublic(),['app','user']);
+echo json_encode([...$declared,...$open,$test->app['name'],Suite::contextFor('tests/Unit/SumTest.php')]);
 "#;
 
 fn php(directory: &Path, arguments: &[&Path]) -> String {
@@ -70,74 +78,58 @@ fn php(directory: &Path, arguments: &[&Path]) -> String {
 }
 
 #[test]
-fn a_generated_class_opens_the_application_of_laravels_test_case() {
-    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner");
+fn a_pool_declares_the_classes_of_its_tests_and_opens_their_properties() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for folder in ["vendor", "tests/Feature", "tests/Unit"] {
-        fs::create_dir_all(root.join(folder)).unwrap();
-    }
     for (file, content) in [
         ("vendor/autoload.php", AUTOLOAD),
+        ("bootstrap/app.php", "<?php\n"),
         ("check.php", CHECK),
         ("phpunit.xml", "<phpunit/>"),
         (
+            "laravel-testing.toml",
+            "root = \".\"\ntests = \"rust\"\ncontexts = \"rust/contexts.php\"\ndatabase = \"app_testing\"\ncodegen = \"llvm\"\n",
+        ),
+        ("rust/enums.rs", ""),
+        (
             "tests/TestCase.php",
-            "<?php\nnamespace Tests;\nabstract class TestCase extends \\Illuminate\\Foundation\\Testing\\TestCase {}\n",
+            "<?php\nnamespace Tests;\nabstract class TestCase extends \\Illuminate\\Foundation\\Testing\\TestCase { protected ?\\ArrayObject $user; }\n",
         ),
         ("tests/Feature/HomeTest.php", "<?php\n"),
+        ("tests/Feature/OtherTest.php", "<?php\n"),
         ("tests/Unit/SumTest.php", "<?php\n"),
     ] {
-        fs::write(root.join(file), content).unwrap();
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
     }
-    let map = root.join("contexts.php");
-    php(
-        &root,
-        &[&runner.join("contexts.php"), Path::new("Context"), &map],
+    // Two test cases, so that the class of the other test is not the one of the pool's.
+    fs::write(
+        root.join("tests/OtherCase.php"),
+        "<?php\nnamespace Tests;\nabstract class OtherCase extends TestCase {}\n",
+    )
+    .unwrap();
+    let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("php/vendor/autoload.php");
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
+        .current_dir(&root)
+        .args(["suite", "contexts"])
+        .env("BRIDGE_AUTOLOAD", vendor)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let printed = php(
-        &root,
-        &[
-            &root.join("check.php"),
-            &root,
-            &runner.join("lifecycle.php"),
-            &map,
-        ],
-    );
-    assert_eq!(printed, r#"[true,"app",null]"#);
-
-    // A new test joins the map alone, and the map ends as if it had been asked for whole.
-    fs::write(root.join("tests/Feature/NewTest.php"), "<?php\n").unwrap();
-    fs::write(root.join("only.json"), r#"["tests/Feature/NewTest.php"]"#).unwrap();
-    let full = root.join("full/contexts.php");
-    fs::create_dir(root.join("full")).unwrap();
-    let write = |target: &Path, only: &str| {
-        let output = Command::new("php")
-            .current_dir(&root)
-            .arg(runner.join("contexts.php"))
-            .arg("Context")
-            .arg(target)
-            .env(
-                "BRIDGE_AUTOLOAD",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("php/vendor/autoload.php"),
-            )
-            .env("CONTEXTS_ONLY", only)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    // It would ask for every file if it could not read the map: this one it leaves as it was.
-    fs::write(root.join("tests/Unit/OtherTest.php"), "<?php\n").unwrap();
-    write(&map, "only.json");
-    let partial = fs::read_to_string(&map).unwrap();
-    assert!(partial.contains("NewTest.php") && !partial.contains("OtherTest.php"));
-    fs::remove_file(root.join("tests/Unit/OtherTest.php")).unwrap();
-    write(&full, "");
-    assert_eq!(partial, fs::read_to_string(&full).unwrap());
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner/suite.php");
+    let map = root.join("rust/contexts.php");
+    // With the map in OPcache, as in a run.
+    for opcache in ["0", "1"] {
+        let setting = format!("-dopcache.enable_cli={opcache}");
+        let check = root.join("check.php");
+        let printed = php(&root, &[Path::new(&setting), &check, &suite, &map]);
+        assert_eq!(printed, r#"[true,false,true,true,"app",null]"#);
+    }
 }
 
 #[test]

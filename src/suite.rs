@@ -5,7 +5,7 @@ use crate::{codegen, impact, migration, source, tia};
 
 mod rust;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -352,6 +352,7 @@ impl Suite {
             config.database.ends_with("_testing") || config.database.ends_with("_test"),
             "The suite database name must end with _testing or _test"
         );
+        config.project_trait = config.project_trait.filter(|name| !name.is_empty());
         if config.databases.is_empty() {
             config.databases.push(config.database.clone());
         }
@@ -426,8 +427,8 @@ impl Suite {
         Ok(found)
     }
 
-    // The selected tests that have no translation or that changed after it.
-    fn stale(&self, only: &[String]) -> Result<Vec<String>> {
+    // Those of these test files that have no translation or that changed after it.
+    fn stale(&self, files: &[String]) -> Result<Vec<String>> {
         let known = if self.tests.join("manifest.json").is_file() {
             source::read_manifest(&self.tests)?
         } else {
@@ -435,52 +436,73 @@ impl Suite {
         };
         let mut stale = Vec::new();
         let translator = crate::migration::translator();
-        for path in self.test_files(only)? {
-            let row = known.get(&path);
+        for path in files {
+            let row = known.get(path);
             let current =
                 row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
             let source = row.and_then(|row| row["sha256"].as_str());
-            if !current || source != Some(digest(&self.root.join(&path))?.as_str()) {
-                stale.push(path);
+            if !current || source != Some(digest(&self.root.join(path))?.as_str()) {
+                stale.push(path.clone());
             }
         }
         Ok(stale)
     }
 
-    // The selected test files whose entry of the contexts map can be missing or old: the ones to
-    // translate, and those that the map does not have. `ran`: they all ran before, with an entry.
-    fn unmapped(&self, only: &[String], stale: &[String], ran: bool) -> Result<Vec<String>> {
-        let Some(map) = &self.config.contexts else {
-            return Ok(Vec::new());
+    // The contexts map of the configuration.
+    fn map(&self) -> Option<PathBuf> {
+        let map = self.resolve(self.config.contexts.as_ref()?);
+        // As `tests` is, so that `--tia` sees whether it is there.
+        let folder = map.parent().and_then(|folder| folder.canonicalize().ok());
+        Some(match (folder, map.file_name()) {
+            (Some(folder), Some(name)) => folder.join(name),
+            _ => map,
+        })
+    }
+
+    // The version of contexts.php: what another one answered is asked for again.
+    fn asker(&self) -> Result<String> {
+        Ok(digest(&self.asset("runner/contexts.php"))?[..16].to_string())
+    }
+
+    // The test files to ask Pest for before a run of `files`: the ones that changed since their
+    // answer. Some(empty): all. None: nothing.
+    fn to_ask(&self, files: &[String]) -> Result<Option<Vec<String>>> {
+        let Some(map) = self.map() else {
+            return Ok(None);
         };
-        if ran {
-            return Ok(stale.to_vec());
+        if files.is_empty() {
+            return Ok(None);
         }
-        let map = fs::read_to_string(self.resolve(map)).unwrap_or_default();
-        let mapped = mapped(&map);
-        let mut files: BTreeSet<String> = stale.iter().cloned().collect();
-        if self.tests.join("manifest.json").is_file() {
-            for path in source::read_manifest(&self.tests)?.into_keys() {
-                if source::selected(only, &path)
-                    && !mapped.contains(path.as_str())
-                    && self.root.join(&path).is_file()
-                {
-                    files.insert(path);
-                }
-            }
+        let answers = Answers::read(&map);
+        if !answers.are_whole(&self.asker()?) {
+            return Ok(Some(Vec::new()));
         }
-        Ok(files.into_iter().collect())
+        let old = |path: &String| !answers.is_current(&self.root, path);
+        let ask: Vec<String> = files.iter().filter(|path| old(path)).cloned().collect();
+        // What a test file gives to others, uses() or a trait, changes them too, selected or not.
+        let gives: Vec<&String> = answers
+            .files
+            .iter()
+            .filter_map(|(path, answer)| answer.elsewhere.then_some(path))
+            .collect();
+        let moved = |(file, source): (&String, &Source)| !same(&self.root, file, &source.sha256);
+        if gives.iter().any(|path| old(path))
+            || (!ask.is_empty() && !gives.is_empty())
+            || answers.sources.iter().any(moved)
+        {
+            return Ok(Some(Vec::new()));
+        }
+        Ok((!ask.is_empty()).then_some(ask))
     }
 
     // The selected test files, or all of them. The path of a folder has everything in it.
     fn test_files(&self, only: &[String]) -> Result<Vec<String>> {
         let mut files = BTreeSet::new();
         let mut folders = Vec::new();
-        let test = |path: &str| path.ends_with("Test.php") && !path.starts_with("tests/Browser/");
         for path in only {
             if self.root.join(path).is_dir() {
                 folders.push(self.root.join(path));
-            } else if test(path) && self.root.join(path).is_file() {
+            } else if is_test(path) && self.root.join(path).is_file() {
                 files.insert(path.clone());
             }
         }
@@ -496,7 +518,7 @@ impl Suite {
                     folders.push(path);
                 } else {
                     let path = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
-                    if test(&path) {
+                    if is_test(&path) {
                         files.insert(path);
                     }
                 }
@@ -543,11 +565,7 @@ impl Suite {
     // The tests of each file that phpunit.xml's excluded groups leave out of the suite.
     fn excluded(&self) -> Result<BTreeMap<String, Vec<String>>> {
         // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
-        let excluded = self
-            .config
-            .contexts
-            .as_ref()
-            .map(|map| self.resolve(map).with_file_name("feature-excluded.json"));
+        let excluded = self.map().map(|map| map.with_file_name(EXCLUDED));
         Ok(match excluded {
             Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
                 .with_context(|| format!("Invalid {}", path.display()))?,
@@ -570,11 +588,11 @@ impl Suite {
                 continue;
             }
             files += 1;
-            let left_out = excluded.get(&path);
+            let left_out = excluded.get(&path).map_or(&[][..], Vec::as_slice);
             let mut cases = row["cases"].as_array().into_iter().flatten();
-            if cases.any(|case| {
-                !left_out.is_some_and(|names| names.iter().any(|name| case[1] == name.as_str()))
-            }) {
+            if cases
+                .any(|case| !source::excluded_case(case[1].as_str().unwrap_or_default(), left_out))
+            {
                 return Ok(true);
             }
         }
@@ -829,6 +847,8 @@ impl Suite {
                     .lines()
                     .map(String::from),
             );
+            // Its answers change with each test. What they change for others is in the map.
+            let answers = self.map().map(|map| Answers::path(&map));
             for file in files {
                 if let Some(test) = file.strip_suffix(".rs") {
                     changes.push(tia::FileChange {
@@ -836,7 +856,10 @@ impl Suite {
                         kind: tia::ChangeKind::Modified,
                         hunks: Vec::new(),
                     });
-                } else if file != "manifest.json" && file != source::ENUMS {
+                } else if file != "manifest.json"
+                    && file != source::ENUMS
+                    && answers.as_ref() != Some(&self.tests.join(&file))
+                {
                     bail!("the Rust tests' {file} changed");
                 }
             }
@@ -1980,6 +2003,8 @@ struct Outcome {
     skipped: usize,
     // Per batch index: case -> milliseconds, from PASS and SKIP lines.
     times: BTreeMap<usize, BTreeMap<String, u64>>,
+    // The same of the FAIL lines, apart: how long a case took to fail says nothing of the next run.
+    failed_times: BTreeMap<usize, BTreeMap<String, u64>>,
     // Per batch index: the cases of the SKIP lines.
     skips: BTreeMap<usize, BTreeSet<String>>,
     // Batch index and case: the file and line of the generated Rust where it failed.
@@ -2014,9 +2039,14 @@ fn read_results(log: &Path) -> Result<Outcome> {
                     "Duplicated case {case}"
                 );
             }
-            ["FAIL", case, ..] if case.starts_with("case_") => outcome
-                .failed
-                .push((batch.context("A case outside a batch")?, case.to_string())),
+            ["FAIL", case, rest @ ..] if case.starts_with("case_") => {
+                let index = batch.context("A case outside a batch")?;
+                if let Some(Ok(secs)) = rest.first().map(|secs| secs.parse::<f64>()) {
+                    let times = outcome.failed_times.entry(index).or_default();
+                    times.insert(case.to_string(), (secs * 1000.0).round() as u64);
+                }
+                outcome.failed.push((index, case.to_string()));
+            }
             ["AT", ..] => {
                 if let (Some(place), Some(failed)) = (failed_at(&line), outcome.failed.last()) {
                     outcome.places.insert(failed.clone(), place);
@@ -2127,30 +2157,48 @@ fn php_place(rust: &str, line: usize, file: &str) -> Option<(usize, String)> {
     None
 }
 
-// Where a case of this test file failed, as people read it.
-fn shown_place(place: &(PathBuf, usize), file: &str) -> String {
-    let (path, number) = place;
+// Where a case of this test file failed, as people read it. `batch`: the folder of its batch in the
+// output of this run. The path is the one that its library was compiled with, which the cache can
+// have from another output with the same source.
+fn shown_place(place: &(PathBuf, usize), file: &str, batch: &Path) -> String {
+    let (compiled, number) = place;
+    let tests = Path::new(batch.file_name().unwrap_or_default()).join("tests.rs");
+    let own = if compiled.ends_with(tests) {
+        batch.join("tests.rs")
+    } else {
+        // The runtime, beside the batches.
+        batch.with_file_name(compiled.file_name().unwrap_or_default())
+    };
+    let path = if own.is_file() { &own } else { compiled };
     let rust = fs::read_to_string(path).unwrap_or_default();
-    match php_place(&rust, *number, file) {
-        Some((number, php)) => format!("  at {file}:{number}: {php}"),
-        None => {
-            let text = rust.lines().nth(number.saturating_sub(1)).unwrap_or("?");
-            format!("  at {}:{number}: {}", path.display(), text.trim())
-        }
+    if let Some((number, php)) = php_place(&rust, *number, file) {
+        return format!("  at {file}:{number}: {php}");
     }
+    let place = format!("  at {}:{number}", path.display());
+    match rust.lines().nth(number.saturating_sub(1)) {
+        Some(text) => format!("{place}: {}", text.trim()),
+        None => place,
+    }
+}
+
+// Where a build leaves this generated batch.
+fn in_output(batch: &Path, output: &Path) -> PathBuf {
+    output.join(batch.file_name().unwrap_or_default())
 }
 
 /// The run's log as people read it: each case by its test's name, a failure at its line of PHP.
 struct Readable {
     // Per batch: the test file and the name of each case.
     names: Vec<BTreeMap<String, (String, String)>>,
+    // Per batch: its folder in the output.
+    folders: Vec<PathBuf>,
     root: String,
     batch: usize,
     failed: String,
 }
 
 impl Readable {
-    fn new(suite: &Suite) -> Result<Self> {
+    fn new(suite: &Suite, output: &Path) -> Result<Self> {
         let names = suite.batches.iter().map(|batch| {
             let report = read_json(&batch.join("report.json"))?;
             Ok(cases(&report)
@@ -2159,6 +2207,7 @@ impl Readable {
         });
         Ok(Self {
             names: names.collect::<Result<_>>()?,
+            folders: suite.batches.iter().map(|b| in_output(b, output)).collect(),
             root: format!("{}/", suite.root.display()),
             batch: 0,
             failed: String::new(),
@@ -2186,7 +2235,7 @@ impl Readable {
             }
             ["AT", ..] => {
                 if let (Some(place), Some((file, _))) = (failed_at(line), self.case(&self.failed)) {
-                    return Some(shown_place(&place, file));
+                    return Some(shown_place(&place, file, self.folders.get(self.batch)?));
                 }
             }
             // A case that fails leaves its PHP process at half a test. Its FAIL line says why.
@@ -2247,7 +2296,7 @@ const SLOW_MILLIS: u64 = 1_000;
 fn slowest(suite: &Suite, outcome: &Outcome) -> Result<(Vec<(u64, String)>, u64)> {
     let mut slow = Vec::new();
     let mut total = 0;
-    for (index, times) in &outcome.times {
+    for (index, times) in outcome.times.iter().chain(&outcome.failed_times) {
         let report = read_json(&suite.batches[*index].join("report.json"))?;
         for (file, name, rust) in cases(&report) {
             if let Some(&ms) = times.get(rust) {
@@ -2261,31 +2310,48 @@ fn slowest(suite: &Suite, outcome: &Outcome) -> Result<(Vec<(u64, String)>, u64)
 }
 
 // Each failed case, as `tests/UserTest.php: it saves a user`, and where it failed.
-fn failed_tests(suite: &Suite, outcome: &Outcome) -> Result<Vec<(String, Option<String>)>> {
+fn failed_tests(
+    suite: &Suite,
+    outcome: &Outcome,
+    output: &Path,
+) -> Result<Vec<(String, Option<String>)>> {
     let mut names = Vec::new();
     for key in &outcome.failed {
         let (index, case) = key;
         let report = read_json(&suite.batches[*index].join("report.json"))?;
         let found = cases(&report).find(|(_, _, rust)| rust == case);
         let (file, name) = found.map_or(("?", case.as_str()), |(file, name, _)| (file, name));
-        let place = outcome.places.get(key).map(|at| shown_place(at, file));
+        let folder = in_output(&suite.batches[*index], output);
+        let place = outcome.places.get(key);
+        let place = place.map(|at| shown_place(at, file, &folder));
         names.push((format!("{file}: {name}"), place));
     }
     names.sort();
     Ok(names)
 }
 
-// The tests that the translator could not write in Rust: no run has them.
+// The tests that the translator could not write in Rust: no run has them. PHP would not run those
+// that it always skips, nor those that phpunit.xml leaves out.
 fn untranslated(suite: &Suite, only: &[String]) -> Result<Vec<String>> {
     let excluded = suite.excluded()?;
     let mut found = Vec::new();
     for (path, row) in source::read_manifest(&suite.tests)? {
-        if !source::selected(only, &path) || excluded.contains_key(&path) {
+        if !source::selected(only, &path) {
             continue;
         }
+        let left_out = excluded.get(&path).map_or(&[][..], Vec::as_slice);
         for test in row["review"].as_array().into_iter().flatten() {
+            // The name has no dataset. Without a name it is not known, so it stays in the list.
+            let name = test["name"].as_str();
+            if test["skipped"] == true
+                || name.is_some_and(|name| left_out.iter().any(|test| test == name))
+            {
+                continue;
+            }
             let reason = test["reason"].as_str().unwrap_or("unknown reason");
-            found.push(format!("{path}:{}: {reason}", test["line"]));
+            // A file that is rejected whole has no line.
+            let line = test["line"].as_u64().map(|line| format!(":{line}"));
+            found.push(format!("{path}{}: {reason}", line.unwrap_or_default()));
         }
     }
     Ok(found)
@@ -2464,7 +2530,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     let binaries: Vec<PathBuf> = suite
         .batches
         .iter()
-        .map(|b| output.join(b.file_name().unwrap()).join("run"))
+        .map(|b| in_output(b, output).join("run"))
         .collect();
     let mut command = Command::new("php");
     for (name, value) in phpunit_env(&suite.root)? {
@@ -2510,7 +2576,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .append(true)
         .open(&log_path)?;
     command.stdout(log.try_clone()?).stderr(log);
-    let readable = Readable::new(suite)?;
+    let readable = Readable::new(suite, output)?;
     let started = Instant::now();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let (status, followed, built) = std::thread::scope(|scope| {
@@ -2654,7 +2720,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             untranslated[..untranslated.len().min(20)].join("\n- ")
         ));
     }
-    let failed = failed_tests(suite, &outcome)?;
+    let failed = failed_tests(suite, &outcome, output)?;
     for (name, place) in failed.iter().take(200) {
         println!("Failed: {name}");
         if let Some(place) = place {
@@ -2687,43 +2753,307 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     Ok(success)
 }
 
-// The test files of the map that `suite contexts` writes. Each has its line, such as
-// `  'tests/Feature/HomeTest.php' => 'Context_1f…',`.
-fn mapped(map: &str) -> BTreeSet<&str> {
-    map.lines()
-        .filter_map(|line| Some(line.strip_prefix("  '")?.split_once("' =>")?.0))
-        .collect()
+fn is_test(path: &str) -> bool {
+    path.ends_with("Test.php") && !path.starts_with("tests/Browser/")
 }
 
-// `only`: ask Pest for these files and keep the rest of the map. Empty: ask for all.
-fn contexts(suite: &Suite, only: &[String]) -> Result<()> {
-    let target = suite.resolve(
-        suite
-            .config
-            .contexts
-            .as_ref()
-            .context("Set contexts in the configuration")?,
-    );
-    let mut command = Command::new("php");
-    if !only.is_empty() {
-        let list = suite.generated.path().join("contexts.json");
-        fs::write(&list, serde_json::to_vec(only)?)?;
-        command.env("CONTEXTS_ONLY", list);
+// Beside the contexts map: the tests of the groups that phpunit.xml leaves out.
+const EXCLUDED: &str = "feature-excluded.json";
+
+/// What Pest says of every test file, translated or not, and all that the contexts map is made of.
+/// It is beside the map, with its name and .answers.json.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Answers {
+    files: BTreeMap<String, Answer>,
+    /// The test files that declare a trait of some test. Nothing else loads it, so the map has a copy.
+    #[serde(default)]
+    sources: BTreeMap<String, Source>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Answer {
+    /// The test file it is for.
+    sha256: String,
+    /// The one that asked: see `Suite::asker`.
+    #[serde(default)]
+    by: String,
+    /// The test case. None: the file runs without Laravel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    /// The protected properties of the test case that Rust reads, such as `?\\App\\User $user`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    traits: Vec<String>,
+    /// Those of its traits that a test file declares, with that file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local: BTreeMap<String, String>,
+    /// Its tests in the groups that phpunit.xml leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded: Vec<String>,
+    /// The file gives uses() to other files too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    elsewhere: bool,
+    /// It has no Pest tests, so it is not in the map.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    phpunit: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Source {
+    sha256: String,
+    /// The traits that `text` declares.
+    traits: Vec<String>,
+    text: String,
+}
+
+impl Answers {
+    fn path(map: &Path) -> PathBuf {
+        map.with_extension("answers.json")
     }
-    let status = command
+
+    // Those beside the map. None if the file does not parse, such as in the middle of a merge.
+    fn read(map: &Path) -> Self {
+        fs::read(Self::path(map))
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default()
+    }
+
+    // Whether they can take the ones of a few files: Pest answered this contexts.php for all.
+    fn are_whole(&self, asker: &str) -> bool {
+        !self.files.is_empty() && self.files.values().all(|answer| answer.by == asker)
+    }
+
+    // Whether Pest answered for the test file as it is, and the copies of its traits are here.
+    fn is_current(&self, root: &Path, path: &str) -> bool {
+        self.files.get(path).is_some_and(|answer| {
+            same(root, path, &answer.sha256)
+                && answer.local.iter().all(|(name, file)| {
+                    let source = self.sources.get(file);
+                    source.is_some_and(|source| source.traits.contains(name))
+                })
+        })
+    }
+
+    // Take these, and forget the tests that no longer exist.
+    fn add(&mut self, new: Answers, root: &Path) {
+        self.files.extend(new.files);
+        self.sources.extend(new.sources);
+        self.files.retain(|path, _| root.join(path).is_file());
+        let files = &self.files;
+        self.sources
+            .retain(|file, _| files.values().any(|a| a.local.values().any(|f| f == file)));
+    }
+
+    // One line per file, so that two branches change different ones.
+    fn text(&self) -> Result<String> {
+        fn lines<T: Serialize>(rows: &BTreeMap<String, T>) -> Result<String> {
+            let rows = rows
+                .iter()
+                .map(|(path, row)| {
+                    Ok(format!(
+                        "\n{}: {}",
+                        json!(path),
+                        serde_json::to_string(row)?
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(rows.join(","))
+        }
+        Ok(format!(
+            "{{\"files\": {{{}\n}},\n\"sources\": {{{}\n}}}}\n",
+            lines(&self.files)?,
+            lines(&self.sources)?
+        ))
+    }
+
+    // The contexts map. PHP declares a class when a test needs it: one whose test case or trait is
+    // gone, an error that PHP 8.4 cannot catch, does not stop the tests that do not use it.
+    fn map(&self, prefix: &str, project_trait: Option<&str>) -> String {
+        let mut cases = String::new();
+        for (file, source) in &self.sources {
+            for name in &source.traits {
+                cases += &format!("        case {}:\n", quoted(name));
+            }
+            // A namespace cannot be inside a function. The text declares all its traits.
+            cases += &format!(
+                "            // From {file}\n            if (!isset($copied[{0}])) {{\n                $copied[{0}] = true;\n                eval({1});\n            }}\n            return;\n",
+                quoted(file),
+                quoted(&source.text)
+            );
+        }
+        let mut classes = BTreeMap::new();
+        let mut entries = String::new();
+        for (path, answer) in self.files.iter().filter(|(_, answer)| !answer.phpunit) {
+            let class = answer.base.as_ref().map(|base| {
+                let traits = ["PestRustUnit\\FeatureLifecycle"]
+                    .into_iter()
+                    // The project's own trait, declared in its hook file, joins every context class.
+                    .chain(project_trait)
+                    .chain(answer.traits.iter().map(String::as_str))
+                    .map(|name| format!("                use \\{name};\n"));
+                // Rust reads test properties from outside the class, such as Laravel's $app.
+                let properties = ["$app"]
+                    .into_iter()
+                    .chain(answer.properties.iter().map(String::as_str))
+                    .map(|property| format!("                public {property};\n"));
+                let body: String = traits.chain(properties).collect();
+                let body = format!("extends \\{base} {{\n{body}            }}");
+                let name = format!("{prefix}_{}", hex(&Sha256::digest(&body)));
+                classes.insert(name.clone(), body);
+                name
+            });
+            let class = class.map_or("null".into(), |name| quoted(&name));
+            entries += &format!("    {} => {class},\n", quoted(path));
+        }
+        for (name, body) in classes {
+            cases += &format!(
+                "        case {}:\n            class {name} {body}\n            return;\n",
+                quoted(&name)
+            );
+        }
+        format!(
+            "<?php\n// Written by `cargo laravel-test suite`, from the .answers.json file beside it.\nspl_autoload_register(static function (string $class): void {{\n    static $copied = [];\n    switch ($class) {{\n{cases}    }}\n}}, prepend: true);\nreturn [\n{entries}];\n"
+        )
+    }
+}
+
+fn same(root: &Path, file: &str, sha256: &str) -> bool {
+    digest(&root.join(file)).is_ok_and(|now| now == sha256)
+}
+
+// A string of PHP.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+// Pest's answers for these test files, or for all of them if there is none, and whether they are
+// for all. It can answer for more files.
+fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
+    let list = suite.generated.path().join("contexts-files.json");
+    let output = suite.generated.path().join("contexts-answers.json");
+    fs::write(&list, serde_json::to_vec(files)?)?;
+    let status = Command::new("php")
         .current_dir(&suite.root)
         .env("APP_ENV", "testing")
         .env("PULSE_ENABLED", "false")
         .arg("-d")
         .arg("memory_limit=4G")
         .arg(suite.asset("runner/contexts.php"))
-        .arg(&suite.config.prefix)
-        .arg(&target)
-        .args(&suite.config.project_trait)
+        .args([&output, &list])
         .stdin(Stdio::null())
         .status()?;
-    ensure!(status.success(), "Cannot build the contexts map");
+    if !status.success() {
+        ensure!(!files.is_empty(), "Pest cannot load the test files");
+        // Such as one that uses a trait of another test file, which only loading that one declares.
+        println!(
+            "Asking Pest for all the test files, as these cannot be loaded without the others"
+        );
+        return ask(suite, &[]);
+    }
+    let mut answers: Answers =
+        serde_json::from_slice(&fs::read(&output)?).context("Invalid answers of contexts.php")?;
+    let asker = suite.asker()?;
+    for answer in answers.files.values_mut() {
+        answer.by.clone_from(&asker);
+    }
+    Ok((answers, files.is_empty()))
+}
+
+// Keep the new answers beside the map, and write the map and the list of excluded tests that come
+// from all of them. `whole`: the new ones are for all the test files.
+fn store_contexts(suite: &Suite, (new, whole): (Answers, bool)) -> Result<()> {
+    let map = suite.map().context("Set contexts in the configuration")?;
+    let locked = lock(&suite.tests)?;
+    let mut answers = Answers::default();
+    if !whole {
+        // Another run, or a checkout, can have changed them while Pest worked.
+        answers = Answers::read(&map);
+        if !answers.are_whole(&suite.asker()?) {
+            drop(locked);
+            return store_contexts(suite, ask(suite, &[])?);
+        }
+    }
+    answers.add(new, &suite.root);
+    let mut excluded = Vec::new();
+    answers
+        .files
+        .iter()
+        .filter(|(_, answer)| !answer.excluded.is_empty())
+        .map(|(path, answer)| (path, &answer.excluded))
+        .collect::<BTreeMap<_, _>>()
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut excluded,
+            serde_json::ser::PrettyFormatter::with_indent(b"    "),
+        ))?;
+    excluded.push(b'\n');
+    let project_trait = suite.config.project_trait.as_deref();
+    let text = answers.map(&suite.config.prefix, project_trait);
+    // The answers last, so that an error before them leaves the old ones.
+    let written = write_changed(&[
+        (map.with_file_name(EXCLUDED), excluded),
+        (map.clone(), text.into_bytes()),
+        (Answers::path(&map), answers.text()?.into_bytes()),
+    ])?;
+    for path in written.iter().filter(|path| **path != Answers::path(&map)) {
+        println!("Wrote {}", path.display());
+    }
     Ok(())
+}
+
+// Write the files that do not have this content, in order, and give their paths. None is replaced
+// until all are written, so a full disk leaves the old ones. Another run can read them meanwhile.
+fn write_changed(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>> {
+    let stage = |path: &Path| {
+        let mut stage = path.as_os_str().to_owned();
+        stage.push(".tmp");
+        PathBuf::from(stage)
+    };
+    let changed: Vec<_> = files
+        .iter()
+        .filter(|(path, text)| !fs::read(path).is_ok_and(|now| now == *text))
+        .collect();
+    let write = || -> Result<()> {
+        let failed = |path: &Path| format!("Cannot write {}", path.display());
+        for (path, text) in &changed {
+            fs::write(stage(path), text).with_context(|| failed(path))?;
+        }
+        for (path, _) in &changed {
+            fs::rename(stage(path), path).with_context(|| failed(path))?;
+        }
+        Ok(())
+    };
+    let written = write();
+    if written.is_err() {
+        for (path, _) in &changed {
+            let _ = fs::remove_file(stage(path));
+        }
+    }
+    written?;
+    Ok(changed.iter().map(|(path, _)| path.clone()).collect())
+}
+
+// Before a run of these test files: translate the ones that changed and ask Pest for the class of
+// each one meanwhile, which takes less time.
+fn prepare(suite: &Suite, jobs: usize, files: &[String]) -> Result<()> {
+    let stale = suite.stale(files)?;
+    let to_ask = suite.to_ask(files)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let answers = to_ask.map(|files| scope.spawn(move || ask(suite, &files)));
+        if !stale.is_empty() {
+            translate(suite, jobs, &stale)?;
+        }
+        let answers = answers.map_or(Ok((Answers::default(), false)), |answers| {
+            answers
+                .join()
+                .unwrap_or_else(|_| bail!("The contexts thread panicked"))
+        })?;
+        if suite.config.contexts.is_none() || files.is_empty() {
+            return Ok(());
+        }
+        store_contexts(suite, answers)
+    })
 }
 
 // A partial translation rewrites the manifest without reordering the other rows.
@@ -2756,19 +3086,33 @@ fn write_manifest(tests: &Path, manifest: &BTreeMap<String, Value>) -> Result<()
         .iter()
         .map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?)))
         .collect::<Result<Vec<_>>>()?;
-    fs::write(
-        tests.join("manifest.json"),
-        format!("{{\n{}\n}}\n", rows.join(",\n")),
-    )?;
+    let text = format!("{{\n{}\n}}\n", rows.join(",\n"));
+    write_changed(&[(tests.join("manifest.json"), text.into_bytes())])?;
     Ok(())
+}
+
+// The rows of the manifest; none before the first translation.
+fn manifest(tests: &Path) -> Result<BTreeMap<String, Value>> {
+    if tests.join("manifest.json").is_file() {
+        source::read_manifest(tests)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+// One run at a time changes the translation and the contexts map, from reading the manifest to
+// writing it. Do not hold it while Pest or the translator work, nor take it twice.
+fn lock(tests: &Path) -> Result<fs::File> {
+    let lock = fs::File::open(tests)?;
+    lock.lock()
+        .with_context(|| format!("Cannot lock {}", tests.display()))?;
+    Ok(lock)
 }
 
 // Remove the translation of the selected tests whose PHP file no longer exists.
 fn forget_deleted(root: &Path, tests: &Path, only: &[String]) -> Result<()> {
-    if !tests.join("manifest.json").is_file() {
-        return Ok(());
-    }
-    let mut manifest = source::read_manifest(tests)?;
+    let _lock = lock(tests)?;
+    let mut manifest = manifest(tests)?;
     let deleted: Vec<String> = manifest
         .keys()
         .filter(|path| source::selected(only, path) && !root.join(path).is_file())
@@ -2848,11 +3192,8 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
             "rustfmt rejected the translation; the previous files are unchanged"
         );
     }
-    let mut kept = if suite.tests.join("manifest.json").is_file() {
-        source::read_manifest(&suite.tests)?
-    } else {
-        BTreeMap::new()
-    };
+    let _lock = lock(&suite.tests)?;
+    let mut kept = self::manifest(&suite.tests)?;
     if !only.is_empty() {
         source::merge(&suite.tests, stage.path())?;
     }
@@ -2972,8 +3313,10 @@ pub fn main(args: &[String]) -> Result<()> {
         }
     }
     match o.phase.as_str() {
-        "contexts" => return contexts(&suite, &[]),
-        "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
+        "contexts" => return store_contexts(&suite, ask(&suite, &[])?),
+        "translate" => {
+            return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only);
+        }
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
             let targets = suite.select(
@@ -2987,14 +3330,9 @@ pub fn main(args: &[String]) -> Result<()> {
                     .tests,
             )?;
             let _lock = rust::lock(&suite)?;
-            let stale: Vec<String> = suite
-                .stale(&o.only)?
-                .into_iter()
-                .filter(|path| source::selected(&targets, path))
-                .collect();
-            if !stale.is_empty() {
-                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
-            }
+            let mut files = suite.test_files(&o.only)?;
+            files.retain(|path| source::selected(&targets, path));
+            prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
             suite.check_enums()?;
             ensure!(
                 rust::run(&suite, &o.only, o.workers, &[])?,
@@ -3018,22 +3356,9 @@ pub fn main(args: &[String]) -> Result<()> {
                 o.only = owed.keys().cloned().collect();
             }
             // First what reads the tests: without the folder, nothing here may look deleted.
-            let stale = suite.stale(&o.only)?;
+            let files = suite.test_files(&o.only)?;
+            prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
             forget_deleted(&suite.root, &suite.tests, &o.only)?;
-            // A new test, or one that changed its uses(), needs its class in the contexts map too.
-            // Pest answers for a few files in less time than their translation takes.
-            let unmapped = suite.unmapped(&o.only, &stale, o.failed)?;
-            std::thread::scope(|scope| -> Result<()> {
-                let map =
-                    (!unmapped.is_empty()).then(|| scope.spawn(|| contexts(&suite, &unmapped)));
-                if !stale.is_empty() {
-                    translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
-                }
-                map.map_or(Ok(()), |map| {
-                    map.join()
-                        .unwrap_or_else(|_| bail!("The contexts thread panicked"))
-                })
-            })?;
             let mut cases = Cases::new();
             if o.failed {
                 let manifest = source::read_manifest(&suite.tests)?;
@@ -3140,13 +3465,6 @@ mod tests {
     }
 
     #[test]
-    fn the_contexts_map_names_its_files() {
-        let map = "namespace {\nclass C_1 extends \\Tests\\TestCase {\n    use \\A;\n}\nreturn array (\n  'tests/ATest.php' => 'C_1',\n  'tests/BTest.php' => NULL,\n);\n}\n";
-        let files: Vec<&str> = super::mapped(map).into_iter().collect();
-        assert_eq!(files, ["tests/ATest.php", "tests/BTest.php"]);
-    }
-
-    #[test]
     fn a_line_of_rust_leads_to_its_line_of_php() {
         let rust = "mod users {\n    // it adds (SumTest.php:9)\n    pub fn it_adds() {\n        // L11: $total = 4;\n        let total = 4;\n        // L12: expect($total)->toBe(5);\n        checks\n            .to_be(5);\n    }\n    fn setup_0() {\n        php!(app);\n        ready();\n    }\n";
         let place = |line| super::php_place(rust, line, "tests/Unit/SumTest.php");
@@ -3157,12 +3475,39 @@ mod tests {
         assert_eq!(place(13), None);
     }
 
+    // The cache gives a library that another output compiled, with the paths of that one.
+    #[test]
+    fn a_place_of_another_output_is_read_in_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let rust = |php: &str| {
+            format!("// it adds (SumTest.php:9)\nfn a() {{\n    // L11: {php}\n    b();\n}}\n")
+        };
+        for (output, php) in [(&old, "old();"), (&new, "sum();")] {
+            std::fs::create_dir_all(output.join("f0")).unwrap();
+            std::fs::write(output.join("f0/tests.rs"), rust(php)).unwrap();
+        }
+        std::fs::write(new.join("runtime.rs"), "ready()\n").unwrap();
+        let batch = new.join("f0");
+        let shown = |path: std::path::PathBuf, line| {
+            super::shown_place(&(path, line), "tests/SumTest.php", &batch)
+        };
+        let place = "  at tests/SumTest.php:11: sum();";
+        assert_eq!(shown(old.join("f0/tests.rs"), 4), place);
+        std::fs::remove_dir_all(&old).unwrap();
+        assert_eq!(shown(old.join("f0/tests.rs"), 4), place);
+        let runtime = format!("  at {}:1: ready()", new.join("runtime.rs").display());
+        assert_eq!(shown(old.join("runtime.rs"), 1), runtime);
+        assert_eq!(shown("/none/core.rs".into(), 3), "  at /none/core.rs:3");
+    }
+
     #[test]
     fn the_shown_log_names_the_tests_and_shortens_the_errors_of_php() {
         let name = ("tests/SumTest.php".to_string(), "it adds".to_string());
         let mut readable = super::Readable {
             names: vec![BTreeMap::from([("case_f0_0".to_string(), name)])],
             root: "/app/".into(),
+            folders: vec!["/none/batch".into()],
             batch: 7,
             failed: String::new(),
         };
@@ -3172,7 +3517,7 @@ mod tests {
         assert_eq!(line("FAIL case_f0_0 0.250000").as_deref(), Some(shown));
         assert_eq!(
             line("AT /none/tests.rs:27").as_deref(),
-            Some("  at /none/tests.rs:27: ?")
+            Some("  at /none/tests.rs:27")
         );
         assert_eq!(line("case_f0_0: got 4: no").as_deref(), Some("  got 4: no"));
         assert_eq!(line("Error: \"batch failed\""), None);

@@ -392,7 +392,7 @@ pub fn leave_out(row: &mut Value, left_out: &[String]) -> bool {
 pub fn excluded_case(name: &str, left_out: &[String]) -> bool {
     left_out.iter().any(|test| {
         name.strip_prefix(test.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with "))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with data set \""))
     })
 }
 
@@ -1054,6 +1054,14 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_that_continues_an_excluded_one_is_another_test() {
+        let left_out = ["it loads".to_string()];
+        assert!(excluded_case("it loads", &left_out));
+        assert!(excluded_case("it loads with data set \"(1)\"", &left_out));
+        assert!(!excluded_case("it loads with retries", &left_out));
+    }
 
     // The names of the cases in the batches, and the Rust that runs them.
     fn generated(cases: &[(&str, &[&str])], excluded: &[(&str, &[&str])]) -> (Vec<String>, String) {

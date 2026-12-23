@@ -166,13 +166,14 @@ TIA: the change affects no test; nothing to run
 The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
 routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
 translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
-file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
+file of the Rust tests but `manifest.json` and the answers of Pest, or no common history with the base. `suite impact`
 prints the selection and stops.
 
 The log names each test as Pest does. A failure shows its line of the test file and the PHP of
 that line. The summary lists the tests of one second or more, the longest first, and the tests
-that did not run because they could not be translated, with the reason. `--report` writes the 50
-longest under `slowest` and the others under `untranslated`.
+that did not run because they could not be translated, with the reason, but not those that PHP
+would not run either: a `todo()`, a `skip()` without a condition or a group that `phpunit.xml` leaves
+out. A test that is skipped another way, such as from a helper, is in the list. `--report` writes the 50 longest under `slowest` and the others under `untranslated`.
 
 PHP before 8.4.29, 8.5.14 and 8.6.1 can crash, above all on ARM, when several processes fill
 OPcache at the same time: update it. If PHP crashes, the run says so with the signal.
@@ -184,9 +185,16 @@ says that there is nothing to run and ends well.
 `.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
 to the translator makes it anew, and it can be deleted at any time.
 
-`suite test` keeps the contexts map up to date for the files it translates, so a new test runs
-without `suite contexts`. Run `suite contexts` after a change to the `uses()` of `tests/Pest.php`
-or to `phpunit.xml`, and commit the map with the tests.
+`suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
+(its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name
+and `.answers.json`. A run asks again for the tests that changed and writes the map from all the answers, so a
+new test runs without `suite contexts`. Commit both with the tests. Without the answers, as in the first
+run or after an update of the tool that changes the question, the run asks for all the test files, so
+all of them must load.
+
+The answers do not say when something that the tests share changes. After a change to
+`tests/Pest.php`, to `phpunit.xml` or to a base test class, such as the type of one of its properties,
+run `suite contexts` before the next run, also when a merge brings it.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration
