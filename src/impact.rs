@@ -325,7 +325,8 @@ fn reads_files(tokens: &[Token], classes: &[String]) -> bool {
                 && match &tokens[at - 1] {
                     Token::Punct(before) => ["->", "?->", "::"].contains(before),
                     Token::Name(before) => {
-                        before.eq_ignore_ascii_case("function") || before.eq_ignore_ascii_case("new")
+                        before.eq_ignore_ascii_case("function")
+                            || before.eq_ignore_ascii_case("new")
                     }
                     _ => false,
                 };
@@ -1692,6 +1693,10 @@ fn tracked<'a>(reported: &BTreeSet<&'a str>, root: &Path) -> HashMap<&'a str, Ve
             continue;
         }
         let path = Path::new(report);
+        // Whether a folder exists says nothing of its files.
+        if !report.ends_with('/') && path.is_dir() {
+            continue;
+        }
         let target = path.canonicalize().ok().or_else(|| {
             let parent = path.parent()?.canonicalize().ok()?;
             Some(parent.join(path.file_name()?))
@@ -1711,7 +1716,10 @@ fn tracked<'a>(reported: &BTreeSet<&'a str>, root: &Path) -> HashMap<&'a str, Ve
             if target != names[0] {
                 names.push(target.clone());
             }
-            real.entry(target).or_default().push(report);
+            // git refuses the whole list for one of these.
+            if !target.ends_with("./") {
+                real.entry(target).or_default().push(report);
+            }
         }
     }
     for ignored in ignored(root, real.keys()) {
@@ -1764,8 +1772,8 @@ pub fn forget(map: &mut tia::Map, changes: &[tia::FileChange]) {
 }
 
 /// Folds the lines the laravel_tia extension wrote to `dir` ({"test": ..., "functions": ["id", "id\tfile\tstart\tend\tname"],
-/// "reads": ["path\tid,id"], "boot": ["path\tid,id"]}) into `map`, in the TIA engine's format: one `php`
-/// binary whose tests are the test files. The tests that ran replace what the map knew of them. Functions
+/// "reads": ["path\tid,id"], "boot": ["path\tid,id"]}, with `?` before a path only asked about) into `map`, in the TIA engine's
+/// format: one `php` binary whose tests are the test files. The tests that ran replace what the map knew of them. Functions
 /// outside the root, and vendor/, are left out. A test of `failed` stopped before it ran all it runs, so
 /// the map does not vouch for it. Returns how many tests ran.
 pub fn record(
@@ -1794,7 +1802,10 @@ pub fn record(
         if !test.passed {
             unproven.insert(test.name.clone());
         }
-        let paths = test.reads.iter().map(|&at| known_paths[at as usize].clone());
+        let paths = test
+            .reads
+            .iter()
+            .map(|&at| known_paths[at as usize].clone());
         known_reads.insert(test.name.clone(), paths.collect());
         let ran = known.entry(test.name.clone()).or_default();
         for &function in &test.functions {
@@ -1869,9 +1880,16 @@ pub fn record(
                     })
                     .collect()
             };
-            boot.extend(paths("boot").into_iter().map(|(path, _)| path));
+            // Packages look at whole folders while they boot: only what they open counts.
+            boot.extend(
+                paths("boot")
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .filter(|path| !path.starts_with('?')),
+            );
             let test_reads = read.entry(test.to_string()).or_default();
             for (path, ids) in paths("reads") {
+                let path = path.trim_start_matches('?').to_string();
                 for id in ids {
                     if let Some(Some(function)) = described.get(&id) {
                         read_by.entry(*function).or_default().insert(path.clone());
@@ -1903,7 +1921,10 @@ pub fn record(
     }
     unproven.extend(failed.iter().cloned());
     known.extend(ran);
-    known_reads.extend(read.iter().map(|(test, paths)| (test.clone(), names(paths))));
+    known_reads.extend(
+        read.iter()
+            .map(|(test, paths)| (test.clone(), names(paths))),
+    );
     // A test that ran a function that reads a file depends on it, though another test of its process
     // read it first and the function kept what it had.
     let read_by: HashMap<u32, BTreeSet<String>> = read_by
@@ -1912,7 +1933,10 @@ pub fn record(
         .collect();
     for (test, functions) in &known {
         let reads = known_reads.entry(test.clone()).or_default();
-        for paths in functions.iter().filter_map(|function| read_by.get(function)) {
+        for paths in functions
+            .iter()
+            .filter_map(|function| read_by.get(function))
+        {
             reads.extend(paths.iter().cloned());
         }
     }
@@ -2404,7 +2428,11 @@ mod map_tests {
     }
 
     /// What `lines`, one process's reports, make of the map of an application in a git repository.
-    fn recorded(files: &[(&str, &str)], lines: &[Value], failed: &[&str]) -> (tempfile::TempDir, tia::Map) {
+    fn recorded(
+        files: &[(&str, &str)],
+        lines: &[Value],
+        failed: &[&str],
+    ) -> (tempfile::TempDir, tia::Map) {
         let dir = tempfile::tempdir().unwrap();
         for (path, source) in files {
             let path = dir.path().join(path);
@@ -2463,10 +2491,10 @@ mod map_tests {
         let load = "0\tROOT/app/tests/Support/Docs.php\t3\t5\tDocs::load";
         let get = "1\tROOT/app/tests/Support/Docs.php\t7\t9\tDocs::get";
         let lines = [
-            json!({"test": "tests/One.php", "functions": [load, get], "boot": ["ROOT/app/.env\t", "ROOT/app/app/A.php\t", "ROOT/app/app/\t"],
+            json!({"test": "tests/One.php", "functions": [load, get], "boot": ["ROOT/app/.env\t", "?ROOT/app/bun.lock\t", "ROOT/app/app/A.php\t", "ROOT/app/app/\t"],
                 "reads": ["ROOT/app/docs/a.md\t0,1", "ROOT/app/storage/log\t", "ROOT/app/\t"]}),
             // Another test of the process finds what load() kept.
-            json!({"test": "tests/Two.php", "functions": ["1"], "reads": ["ROOT/shared/cases.json\t", "ROOT/app/app/\t", "ROOT/app/none.md\t"], "boot": []}),
+            json!({"test": "tests/Two.php", "functions": ["1"], "reads": ["?ROOT/shared/cases.json\t", "?ROOT/app/app\t", "ROOT/app/app/\t", "ROOT/app/none.md\t"], "boot": []}),
             json!({"test": "tests/Three.php", "functions": [], "reads": ["*\t"], "boot": ["*\t"]}),
         ];
         let (_dir, map) = recorded(&files, &lines, &["tests/Three.php"]);
@@ -2504,7 +2532,8 @@ mod map_tests {
 
     #[test]
     fn what_a_test_read_selects_it() {
-        let controller = "<?php namespace App;\nclass A {\n    function run() {\n        return 1;\n    }\n}\n";
+        let controller =
+            "<?php namespace App;\nclass A {\n    function run() {\n        return 1;\n    }\n}\n";
         let text = "<?php namespace App;\nclass B {\n    function run() {\n        return <<<MD\n# Title\nMD;\n    }\n}\n";
         let files = [
             (
@@ -2518,7 +2547,9 @@ mod map_tests {
             ("app/tests/RunTest.php", "<?php"),
             ("app/tests/SharedTest.php", "<?php"),
         ];
-        let run = |id: u32, class: &str| format!("{id}\tROOT/app/app/{class}.php\t3\t7\tApp\\{class}::run");
+        let run = |id: u32, class: &str| {
+            format!("{id}\tROOT/app/app/{class}.php\t3\t7\tApp\\{class}::run")
+        };
         let lines = [
             json!({"test": "tests/ArchTest.php", "functions": [], "reads": ["ROOT/app/app/\t", "ROOT/app/app/A.php\t", "ROOT/app/tests/\t", "ROOT/app/tests/RunTest.php\t"], "boot": []}),
             json!({"test": "tests/ProcessTest.php", "functions": [], "reads": ["*\t"], "boot": []}),
@@ -2564,7 +2595,11 @@ mod map_tests {
         let shared = changed("../shared/cases.json", modified, &["1"]);
         assert_eq!(pick(&[shared]), "Process Shared");
         // A class that no test reaches still runs everything, though a test lists its folder.
-        fs::write(root.join("app/New.php"), "<?php namespace App; class New_ {}").unwrap();
+        fs::write(
+            root.join("app/New.php"),
+            "<?php namespace App; class New_ {}",
+        )
+        .unwrap();
         assert_eq!(
             pick(&[changed("app/New.php", added, &["1"])]),
             "full: app/New.php is outside the graph"

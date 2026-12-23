@@ -110,11 +110,22 @@ a user function of the application (not of its `vendor/`) through the Zend Obser
 function an id the first time the process runs it, and reports the ids each case ran, with the file, lines and name the first time,
 so a call costs a few nanoseconds. The runner builds it for
 the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
-cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or PHP
-cannot load the extension, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
-the map knew of the test files it ran and keeps the others; the map records the commit it ran on.
+cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or that
+`php-config` is of another PHP version, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
+the map knew of the test files it ran and keeps the others; the map records the commit it ran on. Of the
+others, it forgets those that ran or read a file that changed since the commit the map had: they run,
+and are recorded, the next time.
 The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
 whose tests are the test files.
+
+The extension also records the files each test reads or asks about (`file_get_contents`, `is_file`, a
+`SplFileInfo`, a view Laravel compiles) and the folders it lists (Finder, `scandir`, `glob`), anywhere
+in the repository but `vendor/` and what git ignores. This is how a test that scans the source as text
+is linked to it. The PHP code that `include` loads is not a read: its functions are recorded. Nor
+is what Composer looks for, or the lines Sentry copies around each call of a stack. The files
+the application opens while it boots are kept apart, since every test repeats it. A test that runs a
+function also depends on what that function read for another test, which a static property can keep
+for the rest of the process.
 
 `--tia --tia-map FILE` selects with the map, by line as `cargo laravel-test tia` does: a changed
 line inside a function selects the test files that ran that function (the innermost one: a closure
@@ -122,8 +133,15 @@ inside a method only selects the tests that ran the closure); a line outside eve
 constant, a property, an import) selects the test files that ran any code of the file. The test
 files that name the file's class themselves run as well, since reading a constant runs no code of
 its file. Lines that are blank, comments or namespace imports (`use` at the start of the line; a
-trait's indented `use` counts) change nothing: the code that starts using an import changes too. A
-test file the map does not know runs.
+trait's indented `use` counts) run nothing: the code that starts using an import changes too. In a file
+with a string of several lines they count, since they may be part of it.
+
+Whatever the changed lines are, comments included, these test files run too:
+
+- those that read the changed file, inside the application or elsewhere in the repository;
+- when the file is new or deleted, those that listed a folder above it;
+- on any change, those that started a process (`grep`, `git`), which can read any file unseen;
+- those the map does not know, and those with a case that failed or did not run when it was recorded.
 
 `tia_granularity = "file"` in `laravel-testing.toml`, or `--tia-granularity file`, selects by file
 instead, as Pest does: any change to a file the map knows selects every test file that ran code of
@@ -145,8 +163,11 @@ source, read in Rust:
 - A test that calls `artisan('records:purge')` reaches that command; a file under `tests/` or
   `resources/` that is not PHP reaches the files whose strings name it.
 
-The graph never misses a test it should run, but it reaches far more than the map does: use it as
-the fallback, not as the selection.
+The graph does not know which files a test reads. Without a map, the tests whose code, or a helper
+under `tests/` that they name, reads files, lists folders or starts processes run on any change; what
+`tests/TestCase.php` or the application itself reads is not seen. The graph also reaches far more than
+the map does: use it as the fallback, not as the selection. A map of version 0.5.0 or earlier has no
+reads and counts as no map, with a warning: record it again.
 
 ### What changed
 
@@ -160,14 +181,18 @@ each changed on every line.
 ```text
 TIA: 37 of 4027 test files to run (1.9 s)
 TIA: full suite — the change touches the application's wiring (config/queue.php) (0.1 s)
+TIA: full suite — no recorded test reads production.Dockerfile (0.1 s)
 TIA: the change affects no test; nothing to run
 ```
 
 The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
 routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
 translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
-file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
-prints the selection and stops.
+file of the application's folder that no recorded test reads (a Dockerfile, a guide), one the
+application reads when it boots, this configuration and its hooks, any other
+file of the Rust tests but `manifest.json`, or no common history with the base. The line says which
+file it was. A changed file of the repository outside the application's folder that no recorded test
+reads selects nothing. `suite impact` prints the selection and stops.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration

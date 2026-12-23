@@ -65,7 +65,8 @@ struct Seen {
     reported: Vec<bool>,
     ran: Vec<u32>,
     /// The files read, the folders listed (with a slash at the end) and PROCESS, by the functions that did.
-    reads: BTreeMap<String, BTreeSet<u32>>,
+    /// False: the code only asked about the file (whether it exists, its size).
+    reads: BTreeMap<String, (BTreeSet<u32>, bool)>,
 }
 
 /// Stands for every file: a process the test starts can read any, and nothing here sees it.
@@ -185,24 +186,57 @@ unsafe fn readers(seen: &Seen) -> BTreeSet<u32> {
     readers
 }
 
-fn note(path: String) {
+/// Whether a package reads for a purpose of its own, which says nothing of what the test depends on:
+/// Composer looks for the file of a class before it includes it, and the reporters of exceptions copy
+/// the lines around each call.
+unsafe fn incidental() -> bool {
+    const READERS: [&[u8]; 3] = [b"Composer\\Autoload\\", b"Sentry\\", b"Spatie\\Backtrace\\"];
+    let mut frame = unsafe { ffi::ext_php_rs_executor_globals().as_ref() }
+        .map_or(std::ptr::null_mut(), |globals| globals.current_execute_data);
+    while let Some(ex) = unsafe { frame.as_ref() } {
+        frame = ex.prev_execute_data;
+        let Some(function) = (unsafe { ex.func.as_ref() }) else { continue };
+        if u32::from(unsafe { function.common.type_ }) != ffi::ZEND_USER_FUNCTION {
+            continue;
+        }
+        let name = unsafe { function.common.scope.as_ref() }.and_then(|class| unsafe { class.name.as_ref() });
+        return name.is_some_and(|name| {
+            let name = unsafe { std::slice::from_raw_parts(name.val.as_ptr().cast::<u8>(), name.len) };
+            READERS.iter().any(|reader| name.starts_with(reader))
+        });
+    }
+    false
+}
+
+fn note(path: String, read: bool) {
+    if unsafe { incidental() } {
+        return;
+    }
     SEEN.with(|seen| {
         // PHP can open a file while it runs this extension's own code: that is no read of a test.
         let Ok(mut seen) = seen.try_borrow_mut() else { return };
         let readers = unsafe { readers(&seen) };
-        seen.reads.entry(path).or_default().extend(readers);
+        let known = seen.reads.entry(path).or_default();
+        known.0.extend(readers);
+        known.1 |= read;
     });
 }
 
 fn note_file(path: &str) {
     if let Some(path) = tracked(path) {
-        note(path);
+        note(path, true);
+    }
+}
+
+fn note_question(path: &str) {
+    if let Some(path) = tracked(path) {
+        note(path, false);
     }
 }
 
 fn note_folder(path: &str) {
     if let Some(path) = tracked(path) {
-        note(format!("{path}/"));
+        note(format!("{path}/"), true);
     }
 }
 
@@ -290,7 +324,7 @@ unsafe extern "C" fn stat(
     buffer: *mut ffi::php_stream_statbuf,
     context: *mut ffi::php_stream_context,
 ) -> c_int {
-    unsafe { noted(path, note_file) };
+    unsafe { noted(path, note_question) };
     STAT.get().map_or(-1, |stat| unsafe { stat(wrapper, path, flags, buffer, context) })
 }
 
@@ -320,6 +354,7 @@ unsafe fn watch_files() {
 #[derive(Clone, Copy, PartialEq)]
 enum Internal {
     File,
+    Question,
     Glob,
     Process,
 }
@@ -328,7 +363,8 @@ unsafe fn internal(function: &ffi::zend_function) -> Option<Internal> {
     let common = unsafe { &function.common };
     let name = unsafe { text(common.function_name) }?;
     match (unsafe { common.scope.as_ref() }, name.as_str()) {
-        (None, "file_exists" | "is_readable" | "is_writable" | "is_writeable" | "is_executable" | "realpath" | "php_strip_whitespace" | "highlight_file" | "show_source") => Some(Internal::File),
+        (None, "file_exists" | "is_readable" | "is_writable" | "is_writeable" | "is_executable" | "realpath") => Some(Internal::Question),
+        (None, "php_strip_whitespace" | "highlight_file" | "show_source") => Some(Internal::File),
         (None, "glob") => Some(Internal::Glob),
         (None, "proc_open" | "popen" | "exec" | "shell_exec" | "system" | "passthru" | "pcntl_exec") => Some(Internal::Process),
         (Some(class), "open") if unsafe { text(class.name) }.as_deref() == Some("ZipArchive") => Some(Internal::File),
@@ -349,14 +385,8 @@ unsafe extern "C" fn begin_internal(execute_data: *mut ffi::zend_execute_data) {
     let Some(kind) = (unsafe { ex.func.as_ref() }).and_then(|function| unsafe { internal(function) }) else { return };
     let argument = unsafe { argument(ex) };
     match (kind, argument) {
-        // Composer looks for the file of a class before it includes it.
-        (Internal::File, Some(path)) => {
-            let caller = unsafe { ex.prev_execute_data.as_ref() }.and_then(|caller| unsafe { caller.func.as_ref() });
-            let class = caller.and_then(|function| unsafe { function.common.scope.as_ref() }).and_then(|class| unsafe { text(class.name) });
-            if class.as_deref() != Some("Composer\\Autoload\\ClassLoader") {
-                note_file(&path);
-            }
-        }
+        (Internal::File, Some(path)) => note_file(&path),
+        (Internal::Question, Some(path)) => note_question(&path),
         // The folder before the first wildcard.
         (Internal::Glob, Some(pattern)) => {
             let fixed = &pattern[..pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len())];
@@ -364,7 +394,7 @@ unsafe extern "C" fn begin_internal(execute_data: *mut ffi::zend_execute_data) {
         }
         // Symfony's console asks stty for the terminal's size.
         (Internal::Process, Some(command)) if command.trim_start().starts_with("stty") => {}
-        (Internal::Process, _) => note(PROCESS.into()),
+        (Internal::Process, _) => note(PROCESS.into(), true),
         _ => {}
     }
 }
@@ -457,15 +487,16 @@ pub fn laravel_tia_take() -> Vec<String> {
 }
 
 /// The files read since the last call, the folders listed, which end with a slash, and `*` when a
-/// process was started: `path\tid,id`, with the ids of the functions that did. The next call starts from none.
+/// process was started: `path\tid,id`, with the ids of the functions that did. `?` goes before a file
+/// that was only asked about, never opened. The next call starts from none.
 #[php_function]
 pub fn laravel_tia_reads() -> Vec<String> {
     let reads = SEEN.with(|seen| std::mem::take(&mut seen.borrow_mut().reads));
     reads
         .into_iter()
-        .map(|(path, functions)| {
+        .map(|(path, (functions, read))| {
             let functions: Vec<String> = functions.iter().map(u32::to_string).collect();
-            format!("{path}\t{}", functions.join(","))
+            format!("{}{path}\t{}", if read { "" } else { "?" }, functions.join(","))
         })
         .collect()
 }

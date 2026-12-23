@@ -537,7 +537,7 @@ impl Suite {
         outside: &[PathBuf],
     ) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
-        let map = map.and_then(|path| recorded_map(path));
+        let map = map.and_then(recorded_map);
         if map.is_none() {
             println!("TIA: no recorded map; the source graph decides");
         }
@@ -900,7 +900,9 @@ fn php_config() -> Result<Option<PathBuf>> {
 fn same_php(php_config: &Path) -> Result<()> {
     let version = |command: &mut Command| {
         let output = command.output().ok().filter(|out| out.status.success())?;
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        // PHP can print a warning of its configuration first.
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        text.lines().last().map(String::from)
     };
     let minor = |version: &str| version.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
     if let Some(headers) = version(Command::new(php_config).arg("--version"))
@@ -3454,7 +3456,10 @@ echo implode("\n",$out);
         let other = php_config("other", "7.1.0");
         let error = super::same_php(&other).unwrap_err().to_string();
         assert!(
-            error.starts_with(&format!("php is {php} but {} is of PHP 7.1.0: set PHP_CONFIG", other.display())),
+            error.starts_with(&format!(
+                "php is {php} but {} is of PHP 7.1.0: set PHP_CONFIG",
+                other.display()
+            )),
             "{error}"
         );
     }
@@ -3497,6 +3502,10 @@ echo implode("\n",$out);
             "<?php\nclass Docs {\n    static $text;\n    static function get() { return self::$text ??= self::load(); }\n    static function load() { return file_get_contents(__DIR__.'/../docs/one.md'); }\n}\n",
         );
         write("app/vendor/b.php", "<?php\nfunction package() {\n}\n");
+        write(
+            "app/vendor/sentry.php",
+            "<?php\nnamespace Sentry;\nclass Frames { static function lines($file) { return new \\SplFileObject($file); } }\n",
+        );
         write("app/vendor-local/c.php", "<?php\nfunction near() {\n}\n");
         write("app-other/d.php", "<?php\nfunction outside() {\n}\n");
         for n in 1..=8 {
@@ -3511,7 +3520,7 @@ echo implode("\n",$out);
             "check.php",
             r#"<?php
 $root = $argv[1];
-foreach (["$root/app/a.php","$root/app/Docs.php","$root/vendor/b.php","$root/vendor-local/c.php","$root-other/d.php"] as $file) require $file;
+foreach (["$root/app/a.php","$root/app/Docs.php","$root/vendor/b.php","$root/vendor/sentry.php","$root/vendor-local/c.php","$root-other/d.php"] as $file) require $file;
 $take = static function () use ($root): array {
     $lines = array_map(static fn($line)=>str_replace(["$root/","\t"],['',' '],preg_replace('/^\d+/','#',$line)),laravel_tia_take());
     sort($lines);
@@ -3544,6 +3553,7 @@ file_exists("$root/none");
 is_file("$root/../shared.json");
 $out[] = $reads();
 shell_exec('stty -a 2>/dev/null');
+Sentry\Frames::lines("$root/app/a.php");
 $out[] = $reads();
 shell_exec('true');
 $out[] = $reads();
@@ -3573,7 +3583,7 @@ echo json_encode($out,JSON_UNESCAPED_SLASHES);
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],[["app/docs/one.md 2,3"],2],[[],1],[],["app/app/ ","app/docs/ ","app/docs/new.md ","app/docs/one.md ","app/none ","shared.json "],[],["* "],8]"##
+            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],[["app/docs/one.md 2,3"],2],[[],1],[],["app/app/ ","app/docs/ ","?app/docs/new.md ","?app/docs/one.md ","?app/none ","?shared.json "],[],["* "],8]"##
         );
     }
 }
