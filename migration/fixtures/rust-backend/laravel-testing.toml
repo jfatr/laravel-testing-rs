@@ -21,7 +21,6 @@ MAIL_MAILER = "array"
 [rust]
 crate = "api"
 helpers = "helpers.rs"
-schema = "schema.sql"
 tests = ["tests/Feature"]
 
 [rust.env]

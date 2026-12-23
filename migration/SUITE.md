@@ -446,7 +446,15 @@ APP_KEY = "base64:..."
 | `tests` | required | The test files and folders that run against it. |
 | `cases` | all | Only the cases whose Rust test name contains one of these. |
 | `compile` | `"selected"` | The test files in the crate: those with a case to run, or `"all"` of `tests`. |
-| `schema` | `pg_dump --schema-only` of `database` | SQL that creates the tables of its test database. |
+| `schema` | `pg_dump --schema-only` of `database`, without `migrations` | SQL that creates the tables of its test database. See below. |
+
+The default schema leaves out Laravel's `migrations` table with its sequence and constraints:
+laravel-rust creates its own, always with that name, before it loads the schema. Laravel's table
+stays when `config/database.php` gives it another name, since nothing collides. A `migrations` table
+with columns other than `id`, `migration` and `batch` is the application's own and stays too: the
+cases then fail with `relation "migrations" already exists`, because laravel-rust needs the name.
+A `schema` file is loaded as it is, so it must not create `migrations`. The raw output of `pg_dump`
+does not load: it has commands for `psql` and empties the `search_path`.
 
 A failure ends with the case's last request, `[last request: GET /api/users]`, which names the
 route when the application in Rust does not serve it.
