@@ -67,6 +67,37 @@ it('dispatches a unique job once', function () {
     Bus::assertDispatchedTimes(SyncAccount::class, 1);
 });
 
+it('pushes the jobs of a batch', function () {
+    Queue::fake();
+    User::factory()->count(2)->create();
+
+    $this->postJson('/api/accounts/sync')->assertOk();
+
+    Queue::assertPushed(SyncAccount::class, 2);
+    Queue::assertCount(2);
+});
+
+it('keeps a batch apart from the dispatched jobs', function () {
+    Bus::fake();
+    User::factory()->count(2)->create();
+
+    $this->postJson('/api/accounts/sync')->assertOk();
+
+    Bus::assertNotDispatched(SyncAccount::class);
+    Bus::assertNothingDispatched();
+});
+
+it('dispatches to the bus what the queue then does not get', function () {
+    Queue::fake();
+    Bus::fake();
+
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+
+    Bus::assertDispatched(SyncAccount::class, 1);
+    Queue::assertNotPushed(SyncAccount::class);
+    Queue::assertNothingPushed();
+});
+
 it('dispatches nothing for a rejected account', function () {
     Bus::fake();
 

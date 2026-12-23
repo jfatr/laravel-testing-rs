@@ -29,6 +29,27 @@ it('finds no pushed job', function () {
     Queue::assertNothingPushed();
 });
 
+it('finds no pushed job of a batch', function () {
+    Queue::fake();
+    User::factory()->create();
+    $this->postJson('/api/accounts/sync')->assertOk();
+    Queue::assertNothingPushed();
+});
+
+it('finds in the queue a job of the bus', function () {
+    Queue::fake();
+    Bus::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertPushed(SyncAccount::class);
+});
+
+it('leaves to the queue a class with a leading backslash', function () {
+    Queue::fake();
+    Bus::fake(['\App\Jobs\SyncAccount']);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertNothingPushed();
+});
+
 it('counts the dispatched jobs', function () {
     Bus::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
