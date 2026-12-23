@@ -397,6 +397,9 @@ test application (`laravel::Application::scope`): a request step goes through
   job, since laravel-rust selects jobs by their Rust type: a case whose application dispatched
   a job that PHP would have let run needs PHP. A closure in an assertion needs PHP: it reads the
   PHP mailable or notification, or a job's fields, which the fake doesn't list.
+  `Queue::pushed(Job::class)->count()`, `Mail::sent(...)->count()` and `Mail::queued(...)->count()`,
+  which the translation counts with, are read in a test too; anything else of what those list needs
+  PHP.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -468,4 +471,4 @@ tests expect another than English, and translate laravel-rust's messages in the 
 `lang/<locale>.json`.
 
 `bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
-of its own.
+of its own, and checks that the cases with a wrong count of a fake fail on both.

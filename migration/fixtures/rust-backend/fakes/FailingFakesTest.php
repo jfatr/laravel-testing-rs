@@ -1,0 +1,80 @@
+<?php
+
+// Each case expects of a fake what the application didn't do: all of them fail, on PHP and on Rust.
+use App\Jobs\SyncAccount;
+use App\Mail\Welcome;
+use App\Models\User;
+use App\Notifications\AccountOpened;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Queue;
+
+it('counts the pushed jobs', function () {
+    Queue::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertPushed(SyncAccount::class, 2);
+});
+
+it('finds a pushed job', function () {
+    Queue::fake();
+    $this->postJson('/api/accounts', [])->assertUnprocessable();
+    Queue::assertPushed(SyncAccount::class);
+});
+
+it('finds no pushed job', function () {
+    Queue::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertNothingPushed();
+});
+
+it('counts the dispatched jobs', function () {
+    Bus::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Bus::assertDispatchedTimes(SyncAccount::class, 2);
+});
+
+it('finds no dispatched job of a class', function () {
+    Bus::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Bus::assertNotDispatched(SyncAccount::class);
+});
+
+it('counts the sent emails', function () {
+    Mail::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Mail::assertSent(Welcome::class, 2);
+});
+
+it('finds no sent email of a class', function () {
+    Mail::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Mail::assertNotSent(Welcome::class);
+});
+
+it('tells a sent email from a queued one', function () {
+    Mail::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Mail::assertQueued(Welcome::class, 1);
+});
+
+it('finds the notification of a user', function () {
+    Notification::fake();
+    [$user, $other] = User::factory()->count(2)->create();
+    $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
+    Notification::assertSentTo($other, AccountOpened::class);
+});
+
+it('counts the notifications', function () {
+    Notification::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
+    Notification::assertCount(2);
+});
+
+it('finds no notification', function () {
+    Notification::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
+    Notification::assertNothingSent();
+});

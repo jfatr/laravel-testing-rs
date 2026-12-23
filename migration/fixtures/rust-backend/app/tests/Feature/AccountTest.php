@@ -1,7 +1,9 @@
 <?php
 
+use App\Jobs\SyncAccount;
+use App\Mail\Welcome;
 use App\Models\User;
-use App\Support\Accounts;
+use App\Notifications\AccountOpened;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -41,7 +43,18 @@ it('queues a unique job once', function () {
 
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
 
+    Queue::assertPushed(SyncAccount::class);
+    Queue::assertPushed(SyncAccount::class, 1);
     Queue::assertCount(1);
+});
+
+it('dispatches a unique job once', function () {
+    Bus::fake();
+
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+
+    Bus::assertDispatched(SyncAccount::class);
+    Bus::assertDispatchedTimes(SyncAccount::class, 1);
 });
 
 it('dispatches nothing for a rejected account', function () {
@@ -49,7 +62,20 @@ it('dispatches nothing for a rejected account', function () {
 
     $this->postJson('/api/accounts', [])->assertUnprocessable();
 
+    Bus::assertNotDispatched(SyncAccount::class);
     Bus::assertNothingDispatched();
+});
+
+it('queues and sends nothing for a rejected account', function () {
+    Queue::fake();
+    Mail::fake();
+    Notification::fake();
+
+    $this->postJson('/api/accounts', [])->assertUnprocessable();
+
+    Queue::assertNothingPushed();
+    Mail::assertNotSent(Welcome::class);
+    Notification::assertNothingSent();
 });
 
 it('sends the welcome email', function () {
@@ -57,6 +83,8 @@ it('sends the welcome email', function () {
 
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
 
+    Mail::assertSent(Welcome::class, 1);
+    Mail::assertNotQueued(Welcome::class);
     Mail::assertSentCount(1);
     Mail::assertNothingQueued();
 });
@@ -67,7 +95,8 @@ it('notifies the account', function () {
 
     $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
 
-    Accounts::assertNotified($user);
+    Notification::assertSentTo($user, AccountOpened::class);
+    Notification::assertCount(1);
 });
 
 it('asks the rates service', function () {

@@ -53,16 +53,29 @@ suite() { "$bin" laravel-test suite "$@"; }
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
-grep -q '8 passed, 0 skipped, 0 failed of 8 cases' php.log
+grep -q '10 passed, 0 skipped, 0 failed of 10 cases' php.log
 # Its build goes with the folder, wherever the caller keeps the others.
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
-grep -q 'test result: ok. 8 passed; 0 failed; 0 ignored' rust.log
+grep -q 'test result: ok. 10 passed; 0 failed; 0 ignored' rust.log
+
+# Cases that expect of a fake what the application didn't do fail on both. Those with a closure pass
+# on PHP and need it on Rust.
+cp fakes/*.php app/tests/Feature/
+suite translate
+suite contexts
+if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/FakeClosuresTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
+grep -q '4 passed, 0 skipped, 11 failed of 15 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # A case whose connection the server closes has lost its rows: it fails, though it finds none.
 cp lost/ClosedConnectionTest.php app/tests/Feature/
 suite translate
 export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
-if rust tests/Feature/ClosedConnectionTest.php > lost.log 2>&1; then cat lost.log; exit 1; fi
-grep -q "the PostgreSQL server closed the case's connection" lost.log || { cat lost.log; exit 1; }
-echo 'Verified 8 cases on PHP and on laravel-rust with PostgreSQL, and that a lost connection fails its case'
+# In one run, which compiles the three files once.
+if rust tests/Feature/FailingFakesTest.php tests/Feature/FakeClosuresTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
+found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
+found 1 'test result: FAILED\. 0 passed; 16 failed; 0 ignored'
+found 1 "^it .*: the PostgreSQL server closed the case's connection"
+found 11 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+found 4 '^it .*: needs PHP \(.* with a callback'
+echo 'Verified 10 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that a closure of a fake needs PHP'

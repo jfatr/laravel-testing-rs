@@ -3449,6 +3449,10 @@ pub mod rust_backend {
         }
 
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
+            if let Some((facade, read, args)) = translated_fake(expression) {
+                let args = self.eval_named(args, &format!("{facade}::{read}"))?;
+                return fake_call(facade, &read, &args);
+            }
             Ok(match expression {
                 Expr::Literal(value) => value.clone(),
                 Expr::Variable(name) if name == "this" => Object(u64::MAX),
@@ -3838,6 +3842,44 @@ pub mod rust_backend {
                     array.plain_entry(&index).cloned().unwrap_or(Null)
                 }
             })
+        }
+    }
+
+    /// What fakes.php writes for an assertion of a fake that it doesn't call as the test does: the
+    /// facade, what `fake_call` answers it with, and the arguments.
+    /// - `notificationFake(Notification::getFacadeRoot())->assertSentTo(...)`: the assertion.
+    /// - `Queue::pushed(...)->count()`, `Mail::sent(...)->count()`, `Mail::queued(...)->count()`: the
+    ///   count the case compares.
+    /// - `Bus::dispatched(...)->count() + Bus::dispatchedAfterResponse(...)->count() +
+    ///   Bus::dispatchedSync(...)->count()`: the jobs dispatched in any way, which is what
+    ///   laravel-rust's fake records. It doesn't tell them apart, so one of them alone needs PHP.
+    fn translated_fake(expression: &Expr) -> Option<(&'static str, String, &[Expr])> {
+        fn count(expression: &Expr) -> Option<(&str, &str, &[Expr])> {
+            let Expr::Method(read, method, none, false) = expression else { return None };
+            let Expr::Static(class, name, args) = &**read else { return None };
+            (method == "count" && none.is_empty()).then_some((short(class), name.as_str(), args.as_slice()))
+        }
+        match expression {
+            Expr::Method(fake, name, args, false) => {
+                if let Expr::Call(wrapper, root) = &**fake {
+                    let of_notification = matches!(root.as_slice(), [Expr::Static(class, method, _)] if short(class) == "Notification" && method == "getFacadeRoot");
+                    return (short(wrapper) == "notificationFake" && of_notification).then(|| ("Notification", name.clone(), args.as_slice()));
+                }
+                match count(expression)? {
+                    ("Queue", "pushed", args) => Some(("Queue", "pushed()->count".into(), args)),
+                    ("Mail", read @ ("sent" | "queued"), args) => Some(("Mail", format!("{read}()->count"), args)),
+                    _ => None,
+                }
+            }
+            Expr::Binary("+", others, sync) => {
+                let Expr::Binary("+", queued, after) = &**others else { return None };
+                let (("Bus", "dispatched", args), ("Bus", "dispatchedAfterResponse", second), ("Bus", "dispatchedSync", third)) = (count(queued)?, count(after)?, count(sync)?) else {
+                    return None;
+                };
+                let same = |other: &[Expr]| format!("{args:?}") == format!("{other:?}");
+                (same(second) && same(third)).then(|| ("Bus", "dispatched()->count".into(), args))
+            }
+            _ => None,
         }
     }
 
@@ -4780,7 +4822,8 @@ pub mod rust_backend {
     }
 
     /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
-    /// share the application's one queue fake, which `dispatch_sync` records too.
+    /// share the application's one queue fake, which `dispatch_sync` records too. The names that end
+    /// in `()->count` are the counts of `translated_fake`.
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
         let classes = |value: Option<&Value>| -> Result<Vec<String>> {
             match value {
@@ -4819,6 +4862,9 @@ pub mod rust_backend {
             let expected = int_of(expected)?;
             if count as i64 == expected { Ok(Null) } else { failed(format!("{count} recorded, {expected} expected")) }
         };
+        // Queue::pushedJobs() and Notification::sentNotifications(), which a case compares with []:
+        // what they list are PHP objects, so more than nothing is an object that only differs from it.
+        let listed = |names: Vec<String>| if names.is_empty() { list![] } else { object(&format!("what {facade}::fake() recorded"), names.into_iter().map(|name| (name, Null)).collect()) };
         match facade {
             "Queue" | "Bus" => {
                 // The job as the callback of an assertion reads it: its fields, as the queue keeps them.
@@ -4857,6 +4903,8 @@ pub mod rust_backend {
                         }
                     }
                     ("assertCount", [count]) => return count_of(jobs.len(), count),
+                    ("pushed()->count" | "dispatched()->count", [class]) => return Ok(Int(matching(class, None)? as i64)),
+                    ("pushedJobs", []) if facade == "Queue" => return Ok(listed(jobs)),
                     _ => return Err(format!("needs PHP ({facade}::{name}() with these arguments)").into()),
                 }
                 Ok(Null)
@@ -4896,6 +4944,7 @@ pub mod rust_backend {
                     ("assertSentCount", [count]) => return count_of(total(false), count),
                     ("assertQueuedCount", [count]) => return count_of(total(true), count),
                     ("assertOutgoingCount", [count]) => return count_of(emails.len(), count),
+                    ("sent()->count" | "queued()->count", [class]) => return Ok(Int(of(class, Some(name == "queued()->count"))? as i64)),
                     _ => return Err(format!("needs PHP (Mail::{name}() with these arguments)").into()),
                 }
                 Ok(Null)
@@ -4971,6 +5020,7 @@ pub mod rust_backend {
                         }
                     }
                     ("assertCount", [count]) => return count_of(recorded.len(), count),
+                    ("sentNotifications", []) => return Ok(listed(recorded.into_iter().map(|sent| sent.name).collect())),
                     _ => return Err(format!("needs PHP (Notification::{name}() with these arguments)").into()),
                 }
                 Ok(Null)

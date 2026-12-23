@@ -2,19 +2,7 @@
 use super::*;
 
 pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
-    vec![
-        ("Accounts::assertNotified", assert_notified),
-        ("closeConnection", close_connection),
-    ]
-}
-
-/// `App\Support\Accounts::assertNotified()`, with what laravel-rust's fake recorded.
-fn assert_notified(args: Vec<Value>) -> Result<Value> {
-    rust_backend::php(
-        "Notification::assertSentTo($user, 'App\\Notifications\\AccountOpened')",
-        args,
-    )?;
-    rust_backend::php("Notification::assertCount(1)", Vec::new())
+    vec![("closeConnection", close_connection)]
 }
 
 /// Ends the case's session while a query runs, as an administrator or a restart does.
