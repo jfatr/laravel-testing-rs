@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--failed] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,6 +190,10 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
+    /// Only the cases that failed the last time they ran.
+    failed: bool,
+    /// Where `test` keeps the cases that failed.
+    failures: Option<PathBuf>,
     /// Only the test files the change can affect.
     tia: bool,
     /// The changed files, one per line relative to the root, instead of git's.
@@ -228,6 +232,8 @@ fn options(args: &[String]) -> Result<Options> {
         timings: None,
         report: None,
         only: Vec::new(),
+        failed: false,
+        failures: None,
         tia: false,
         changed: None,
         tia_map: None,
@@ -237,6 +243,10 @@ fn options(args: &[String]) -> Result<Options> {
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
             o.only.push(flag.clone());
+            continue;
+        }
+        if flag == "--failed" {
+            o.failed = true;
             continue;
         }
         if flag == "--tia" {
@@ -265,6 +275,15 @@ fn options(args: &[String]) -> Result<Options> {
             _ => bail!("Unknown option {flag}. {USAGE}"),
         }
     }
+    ensure!(
+        !o.failed || o.phase == "test",
+        "--failed goes with `suite test`, which keeps the cases that failed"
+    );
+    // A map that records some cases of a file would forget what its other cases run.
+    ensure!(
+        !o.failed || !(o.tia || o.tia_record || o.changed.is_some()),
+        "--failed does not go with --tia, --tia-record or --changed"
+    );
     Ok(o)
 }
 
@@ -472,7 +491,8 @@ impl Suite {
         })
     }
 
-    fn plan(&mut self, only: &[String]) -> Result<()> {
+    // `cases`: the only cases to run of the files it has.
+    fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let missing: Vec<String> = self
             .test_files()?
@@ -496,6 +516,7 @@ impl Suite {
             &self.tests,
             self.generated.path(),
             only,
+            cases,
             &excluded,
             &fresh,
             &self.config.shared,
@@ -1587,36 +1608,241 @@ fn size(path: &Path) -> u64 {
 
 // --- run -------------------------------------------------------------------
 
-// Long batches start first. A batch whose source changed has no profile and
-// runs early, its cases in the original order.
+/// Names of cases, by test file.
+type Cases = BTreeMap<String, BTreeSet<String>>;
+
+/// The cases that `--failed` runs: the ones that failed, until they pass, and the ones that a broken
+/// run did not reach, until they pass or are skipped. A file under `not_run` is of the second kind.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Owed {
+    #[serde(default)]
+    not_run: Cases,
+    #[serde(flatten)]
+    failed: Cases,
+}
+
+/// What a run says of the cases it was asked for.
+#[derive(Default)]
+struct Ran {
+    /// The files of the batches that a pool took.
+    files: BTreeSet<String>,
+    passed: Cases,
+    skipped: Cases,
+    owed: Owed,
+}
+
+// The cases that the files in `only` owe.
+fn read_owed(path: &Path, root: &Path, only: &[String]) -> Result<Cases> {
+    ensure!(
+        path.is_file(),
+        "No run has kept its failed cases yet: run suite test without --failed"
+    );
+    let owed: Owed = load(path).with_context(|| start_over(path))?;
+    let mut cases = owed.failed;
+    for (file, names) in owed.not_run {
+        cases.entry(file).or_default().extend(names);
+    }
+    cases.retain(|file, _| source::selected(only, file) && root.join(file).is_file());
+    Ok(cases)
+}
+
+fn start_over(path: &Path) -> String {
+    format!(
+        "Cannot read the failed cases. Delete {} to start over",
+        path.display()
+    )
+}
+
+// The files to run for the owed cases, and the only cases to run of each. A case that its file no
+// longer has can have another name now: the whole file runs. A case that phpunit.xml excludes now
+// does not run, but is still owed if its group comes back.
+fn to_run(
+    owed: Cases,
+    manifest: &BTreeMap<String, Value>,
+    excluded: &BTreeMap<String, Vec<String>>,
+) -> (Vec<String>, Cases) {
+    let (mut files, mut cases) = (Vec::new(), Cases::new());
+    for (file, mut names) in owed {
+        let left_out = excluded.get(&file).map_or(&[][..], Vec::as_slice);
+        names.retain(|name| !source::excluded_case(name, left_out));
+        if names.is_empty() {
+            continue;
+        }
+        if names.is_subset(&manifest_cases(manifest, &file)) {
+            cases.insert(file.clone(), names);
+        } else if let Some(row) = manifest.get(&file)
+            && !left_out.is_empty()
+            && !source::leave_out(&mut row.clone(), left_out)
+        {
+            continue;
+        }
+        files.push(file);
+    }
+    (files, cases)
+}
+
+fn manifest_cases(manifest: &BTreeMap<String, Value>, file: &str) -> BTreeSet<String> {
+    manifest
+        .get(file)
+        .and_then(|row| row["cases"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|case| case[1].as_str().map(str::to_string))
+        .collect()
+}
+
+// The owed cases after a run. The ones of files it did not run stay as they were.
+fn settle(mut owed: Owed, ran: &Ran, root: &Path, manifest: &BTreeMap<String, Value>) -> Owed {
+    let has = |cases: &Cases, file: &str, name: &str| {
+        cases.get(file).is_some_and(|names| names.contains(name))
+    };
+    for file in &ran.files {
+        let known = manifest_cases(manifest, file);
+        for cases in [&mut owed.failed, &mut owed.not_run] {
+            if let Some(names) = cases.get_mut(file) {
+                names.retain(|name| known.contains(name) && !has(&ran.passed, file, name));
+            }
+        }
+        if let Some(names) = owed.not_run.get_mut(file) {
+            names.retain(|name| !has(&ran.skipped, file, name));
+        }
+    }
+    for (cases, new) in [
+        (&mut owed.failed, &ran.owed.failed),
+        (&mut owed.not_run, &ran.owed.not_run),
+    ] {
+        for (file, names) in new {
+            let owed = cases.entry(file.clone()).or_default();
+            owed.extend(names.iter().cloned());
+        }
+    }
+    // A case that failed is owed as such, also when it did not run later.
+    for (file, names) in &mut owed.not_run {
+        names.retain(|name| !has(&owed.failed, file, name));
+    }
+    for cases in [&mut owed.failed, &mut owed.not_run] {
+        cases.retain(|file, names| !names.is_empty() && root.join(file).is_file());
+    }
+    owed
+}
+
+// Replace a JSON file that several runs write: each one applies its change to what the last one
+// left, one at a time. The lock is the file `<path>.lock`, which stays. When the change fails the
+// file stays as it was.
+fn replace<T: serde::Serialize>(path: &Path, change: impl FnOnce() -> Result<T>) -> Result<()> {
+    let beside = |end: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        PathBuf::from(name)
+    };
+    let lock = beside(".lock");
+    let lock =
+        fs::File::create(&lock).with_context(|| format!("Cannot write {}", lock.display()))?;
+    lock.lock()
+        .with_context(|| format!("Cannot lock {}", path.display()))?;
+    let stage = beside(".tmp");
+    fs::write(&stage, serde_json::to_vec(&change()?)?)?;
+    fs::rename(stage, path)?;
+    Ok(())
+}
+
+// What a JSON file has; the default when it does not exist.
+fn load<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    if !path
+        .try_exists()
+        .with_context(|| format!("Cannot read {}", path.display()))?
+    {
+        return Ok(T::default());
+    }
+    serde_json::from_value(read_json(path)?).with_context(|| format!("Invalid {}", path.display()))
+}
+
+/// Milliseconds of each case, by test file and name.
+type Timings = BTreeMap<String, BTreeMap<String, u64>>;
+
+// A profile that cannot be read, or of the versions that kept one row per batch, is started over.
+fn read_timings(path: Option<&Path>) -> Timings {
+    path.map_or(Ok(Timings::new()), load).unwrap_or_else(|_| {
+        println!("::warning::Ignoring a timing profile that is unreadable or of another version");
+        Timings::new()
+    })
+}
+
+// The milliseconds of a batch's cases, in its order, and how many of them the profile knows. A case
+// it does not know counts as the longest of the batch, so it starts early.
+fn case_millis(history: &Timings, report: &Value) -> Option<(Vec<u64>, usize)> {
+    let known: Vec<Option<u64>> = cases(report)
+        .map(|(file, name, _)| history.get(file)?.get(name).copied())
+        .collect();
+    let longest = known.iter().flatten().copied().max()?;
+    let count = known.iter().flatten().count();
+    let millis = known.into_iter().map(|ms| ms.unwrap_or(longest));
+    Some((millis.collect(), count))
+}
+
+// The test file, the name and the Rust name of each case in a batch's report.json.
+fn cases(report: &Value) -> impl Iterator<Item = (&str, &str, &str)> {
+    report["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|case| {
+            let file = &report["files"][case["file"].as_u64().unwrap_or(u64::MAX) as usize];
+            (
+                file["path"].as_str().unwrap_or("?"),
+                case["name"].as_str().unwrap_or("?"),
+                case["rust"].as_str().unwrap_or("?"),
+            )
+        })
+}
+
+// The durations of this run over those of the previous ones, for the tests that still exist. A
+// skipped case ends at once: its time counts only while no other is known.
+fn learn(
+    history: Timings,
+    learned: Timings,
+    skipped: &Cases,
+    manifest: &BTreeMap<String, Value>,
+) -> Timings {
+    let mut profile = history;
+    for (file, times) in learned {
+        let skipped = skipped.get(&file);
+        let known = profile.entry(file).or_default();
+        for (name, ms) in times {
+            if skipped.is_some_and(|names| names.contains(&name)) {
+                known.entry(name).or_insert(ms);
+            } else {
+                known.insert(name, ms);
+            }
+        }
+    }
+    profile.retain(|file, times| {
+        let names = manifest_cases(manifest, file);
+        times.retain(|name, _| names.contains(name));
+        !times.is_empty()
+    });
+    profile
+}
+
+// Long batches start first. A batch none of whose cases has a duration runs before them, its cases
+// in the original order. Also returns how many cases have a duration.
 fn plan(
     suite: &Suite,
-    history: &Value,
+    history: &Timings,
     width: usize,
-) -> Result<(Vec<usize>, BTreeMap<String, String>)> {
+) -> Result<(Vec<usize>, BTreeMap<String, String>, usize)> {
     let mut estimates = Vec::new();
     let mut priorities = BTreeMap::new();
+    let mut covered = 0;
     for (index, batch) in suite.batches.iter().enumerate() {
-        let name = batch.file_name().unwrap().to_string_lossy().to_string();
-        let source = batch.join("tests.rs");
-        let cases = read_json(&batch.join("report.json"))?["cases"]
-            .as_array()
-            .map_or(0, Vec::len);
-        let row = history.get(&name).and_then(Value::as_array);
-        let times: Option<Vec<u64>> = row
-            .filter(|r| {
-                r.len() == 2 && r[0].as_str() == Some(digest(&source).unwrap_or_default().as_str())
-            })
-            .and_then(|r| r[1].as_array())
-            .and_then(|t| t.iter().map(Value::as_u64).collect())
-            .filter(|t: &Vec<u64>| !t.is_empty() && t.len() == cases);
-        match times {
+        match case_millis(history, &read_json(&batch.join("report.json"))?) {
             None => estimates.push((
                 0u8,
-                Reverse(fs::metadata(&source).map_or(0, |m| m.len())),
+                Reverse(fs::metadata(batch.join("tests.rs")).map_or(0, |m| m.len())),
                 index,
             )),
-            Some(times) => {
+            Some((times, known)) => {
+                covered += known;
                 let mut slots: BinaryHeap<Reverse<u64>> =
                     (0..width.max(1)).map(|_| Reverse(0)).collect();
                 let mut sorted = times.clone();
@@ -1642,6 +1868,7 @@ fn plan(
     Ok((
         estimates.into_iter().map(|(_, _, i)| i).collect(),
         priorities,
+        covered,
     ))
 }
 
@@ -1651,8 +1878,10 @@ struct Outcome {
     // Batch index and case.
     failed: Vec<(usize, String)>,
     skipped: usize,
-    // Per batch index: case -> milliseconds, from PASS lines.
+    // Per batch index: case -> milliseconds, from PASS and SKIP lines.
     times: BTreeMap<usize, BTreeMap<String, u64>>,
+    // Per batch index: the cases of the SKIP lines.
+    skips: BTreeMap<usize, BTreeSet<String>>,
 }
 
 fn read_results(log: &Path) -> Result<Outcome> {
@@ -1663,9 +1892,15 @@ fn read_results(log: &Path) -> Result<Outcome> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["BATCH", index] => batch = Some(index.parse()?),
-            ["PASS", case, secs] if case.starts_with("case_") => {
-                outcome.passed += 1;
+            [state @ ("PASS" | "SKIP"), case, secs] if case.starts_with("case_") => {
                 let index = batch.context("A case outside a batch")?;
+                if *state == "PASS" {
+                    outcome.passed += 1;
+                } else {
+                    outcome.skipped += 1;
+                    let skips = outcome.skips.entry(index).or_default();
+                    skips.insert(case.to_string());
+                }
                 let ms = (secs.parse::<f64>()? * 1000.0).round() as u64;
                 ensure!(
                     outcome
@@ -1680,11 +1915,73 @@ fn read_results(log: &Path) -> Result<Outcome> {
             ["FAIL", case, ..] if case.starts_with("case_") => outcome
                 .failed
                 .push((batch.context("A case outside a batch")?, case.to_string())),
-            ["SKIP", case, ..] if case.starts_with("case_") => outcome.skipped += 1,
             _ => {}
         }
     }
     Ok(outcome)
+}
+
+// Keep what the next run needs: the cases that this one leaves owed, and the durations.
+fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Result<()> {
+    if o.failures.is_none() && o.timings.is_none() {
+        return Ok(());
+    }
+    let mut ran = Ran::default();
+    let mut learned = Timings::new();
+    let mut unreached = 0;
+    for (index, batch) in suite.batches.iter().enumerate() {
+        let report = read_json(&batch.join("report.json"))?;
+        if queue.join(index.to_string()).is_dir() {
+            let files = report["files"].as_array().into_iter().flatten();
+            ran.files
+                .extend(files.filter_map(|file| file["path"].as_str().map(str::to_string)));
+        }
+        let times = outcome.times.get(&index);
+        let skips = outcome.skips.get(&index);
+        let failed: BTreeSet<&str> = outcome
+            .failed
+            .iter()
+            .filter(|(of, _)| *of == index)
+            .map(|(_, rust)| rust.as_str())
+            .collect();
+        for (file, name, rust) in cases(&report) {
+            let ms = times.and_then(|times| times.get(rust));
+            if let Some(ms) = ms {
+                let times = learned.entry(file.into()).or_default();
+                times.insert(name.into(), *ms);
+            }
+            let list = if failed.contains(rust) {
+                &mut ran.owed.failed
+            } else if skips.is_some_and(|skips| skips.contains(rust)) {
+                &mut ran.skipped
+            } else if ms.is_some() {
+                &mut ran.passed
+            } else {
+                // No pool took its batch, or the batch ended before it.
+                unreached += 1;
+                &mut ran.owed.not_run
+            };
+            list.entry(file.into()).or_default().insert(name.into());
+        }
+    }
+    let manifest = source::read_manifest(&suite.tests)?;
+    // Neither file waits for the other: an error of one does not lose the other.
+    let kept = o.failures.as_ref().map_or(Ok(()), |path| {
+        replace(path, || {
+            let owed = load(path).with_context(|| start_over(path))?;
+            Ok(settle(owed, &ran, &suite.root, &manifest))
+        })
+    });
+    if o.failures.is_some() && kept.is_ok() && unreached > 0 {
+        println!("Cases that did not run: {unreached}. suite test --failed runs them too");
+    }
+    let timed = o.timings.as_ref().map_or(Ok(()), |path| {
+        replace(path, || {
+            let history = load(path).unwrap_or_default();
+            Ok(learn(history, learned, &ran.skipped, &manifest))
+        })
+    });
+    kept.and(timed)
 }
 
 // tests/UserTest.php: it saves a user
@@ -1803,20 +2100,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     } else {
         1
     };
-    let empty = json!({});
-    let history = match &o.timings {
-        Some(path) if path.is_file() => read_json(path).unwrap_or_else(|_| {
-            println!("::warning::Ignoring an unreadable timing profile");
-            json!({})
-        }),
-        _ => empty,
-    };
-    let (order, priorities) = plan(suite, &history, workers / pools)?;
-    report_line(&format!(
-        "Duration profile covers {}/{} batches.",
-        priorities.len(),
-        suite.batches.len()
-    ));
+    let history = read_timings(o.timings.as_deref());
+    let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
+    report_line(&format!("Durations known for {covered}/{cases} cases."));
     let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
     // What the application writes to the temporary directory goes away with the run.
     let temporary = queue.path().canonicalize()?.join("t");
@@ -1933,7 +2219,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     command.stdout(log.try_clone()?).stderr(log);
     let started = Instant::now();
     let finished = std::sync::atomic::AtomicBool::new(false);
-    let status = std::thread::scope(|scope| -> Result<std::process::ExitStatus> {
+    let (status, followed, built) = std::thread::scope(|scope| {
         // Show the log as the batches finish, not only at the end of the run.
         let follower = scope.spawn(|| follow(&log_path, &finished));
         let builder = pipeline.then(|| {
@@ -1954,19 +2240,24 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         let status = command.status().context("Cannot start php");
         finished.store(true, Ordering::SeqCst);
-        follower
+        let followed = follower
             .join()
-            .map_err(|_| anyhow::anyhow!("The log thread panicked"))??;
-        let status = status?;
-        if let Some(builder) = builder {
+            .unwrap_or_else(|_| bail!("The log thread panicked"));
+        let built = builder.map_or(Ok(()), |builder| {
             builder
                 .join()
-                .map_err(|_| anyhow::anyhow!("The build thread panicked"))??;
-        }
-        Ok(status)
-    })?;
+                .unwrap_or_else(|_| bail!("The build thread panicked"))
+                .map(drop)
+        });
+        (status, followed, built)
+    });
     let elapsed = started.elapsed().as_secs_f64();
     let outcome = read_results(&log_path)?;
+    // Before anything else can end the run: the cases have already run.
+    let remembered = remember(suite, o, queue.path(), &outcome);
+    let status = status?;
+    followed?;
+    built?;
     let completed = (0..suite.batches.len())
         .filter(|i| queue.path().join(format!("{i}.time")).is_file())
         .count();
@@ -2069,36 +2360,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
-    // Learn the durations of each batch whose cases all passed; keep the
-    // previous profile of the others.
-    if completed == suite.batches.len()
-        && let Some(path) = &o.timings
-    {
-        let mut profile = history.as_object().cloned().unwrap_or_default();
-        for (index, batch) in suite.batches.iter().enumerate() {
-            let cases = read_json(&batch.join("report.json"))?;
-            let times = outcome.times.get(&index);
-            let row: Option<Vec<u64>> = cases["cases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| {
-                    c["rust"]
-                        .as_str()
-                        .and_then(|name| times.and_then(|t| t.get(name).copied()))
-                })
-                .collect();
-            if let Some(row) = row {
-                profile.insert(
-                    batch.file_name().unwrap().to_string_lossy().into(),
-                    json!([digest(&batch.join("tests.rs"))?, row]),
-                );
-            }
-        }
-        let stage = path.with_extension("tmp");
-        fs::write(&stage, serde_json::to_vec(&profile)?)?;
-        fs::rename(stage, path)?;
-    }
+    // After the results: the next run needs those files, this one does not.
+    remembered?;
     Ok(success)
 }
 
@@ -2376,19 +2639,42 @@ pub fn main(args: &[String]) -> Result<()> {
             return Ok(());
         }
         "test" => {
-            // Translate what changed, and keep binaries and durations beside the configuration.
+            // Translate what changed, and keep binaries, durations and failures beside the
+            // configuration.
+            let home = suite.base.join(".laravel-test");
+            let failures = home.join("failed.json");
+            const NONE: &str = "No failed case to run again";
+            let mut owed = Cases::new();
+            if o.failed {
+                owed = read_owed(&failures, &suite.root, &o.only)?;
+                if owed.is_empty() {
+                    println!("{NONE}");
+                    return Ok(());
+                }
+                o.only = owed.keys().cloned().collect();
+            }
             let stale = suite.stale(&o.only)?;
             if !stale.is_empty() {
                 translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
             }
-            let home = suite.base.join(".laravel-test");
+            let mut cases = Cases::new();
+            if o.failed {
+                let manifest = source::read_manifest(&suite.tests)?;
+                (o.only, cases) = to_run(owed, &manifest, &suite.excluded()?);
+                // An empty selection would be the whole suite.
+                if o.only.is_empty() {
+                    println!("{NONE}");
+                    return Ok(());
+                }
+            }
             fs::create_dir_all(&home)?;
             o.output.get_or_insert_with(|| home.join("out"));
             o.cache.get_or_insert_with(|| home.join("cache"));
             o.timings.get_or_insert_with(|| home.join("timings.json"));
-            suite.plan(&o.only)?
+            o.failures = Some(failures);
+            suite.plan(&o.only, &cases)?
         }
-        _ => suite.plan(&o.only)?,
+        _ => suite.plan(&o.only, &Cases::new())?,
     }
     let suite = suite;
     let output = o
@@ -2425,7 +2711,13 @@ pub fn main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Suite, digest, excludes_groups, options, parse_size, prune_cache, reuse};
+    use super::{
+        Cases, Owed, Ran, Suite, Timings, case_millis, digest, excludes_groups, learn, load,
+        options, parse_size, prune_cache, read_results, read_timings, replace, reuse, settle,
+        to_run,
+    };
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     #[test]
     fn lexical_paths_lose_their_dots() {
@@ -2449,6 +2741,277 @@ mod tests {
             (vec!["tests/Unit".to_string()], Some(4))
         );
         assert!(!options(&["run".to_string()]).unwrap().tia);
+    }
+
+    #[test]
+    fn failed_goes_only_with_test() {
+        let parse =
+            |args: &[&str]| options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let o = parse(&["test", "--failed", "tests/Unit"]).unwrap();
+        assert!(o.failed);
+        assert_eq!(o.only, ["tests/Unit"]);
+        assert!(parse(&["pipeline", "--failed"]).is_err());
+        assert!(parse(&["test", "--failed", "--tia"]).is_err());
+        assert!(parse(&["test", "--failed", "--tia-record"]).is_err());
+    }
+
+    fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
+        let row = |names: &[&str]| {
+            let cases: Vec<Value> = names
+                .iter()
+                .map(|name| json!(["test", name, "none"]))
+                .collect();
+            json!({ "cases": cases })
+        };
+        let rows = files
+            .iter()
+            .map(|(file, names)| (file.to_string(), row(names)));
+        rows.collect()
+    }
+
+    fn named(files: &[(&str, &[&str])]) -> Cases {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rows = files
+            .iter()
+            .map(|(file, list)| (file.to_string(), names(list)));
+        rows.collect()
+    }
+
+    // A duration belongs to its case: it serves any batch that has the case, whatever its other
+    // files, and a case without one counts as the longest.
+    #[test]
+    fn a_duration_follows_its_case_to_another_batch() {
+        let history: Timings =
+            serde_json::from_value(json!({"tests/A.php": {"one": 5, "two": 90}})).unwrap();
+        let report = |cases: Value| json!({"files": [{"path": "tests/B.php"}, {"path": "tests/A.php"}], "cases": cases});
+        let known = report(json!([
+            {"file": 0, "name": "one", "rust": "case_f0_0"},
+            {"file": 1, "name": "two", "rust": "case_f1_1"},
+            {"file": 1, "name": "one", "rust": "case_f1_0"},
+        ]));
+        assert_eq!(case_millis(&history, &known), Some((vec![90, 90, 5], 2)));
+        let new = report(json!([{"file": 0, "name": "one", "rust": "case_f0_0"}]));
+        assert_eq!(case_millis(&history, &new), None);
+    }
+
+    #[test]
+    fn learns_the_cases_that_ran_and_forgets_the_ones_that_left() {
+        let history = timings(
+            json!({"tests/A.php": {"one": 5, "gone": 7}, "tests/B.php": {"one": 1}, "tests/Gone.php": {"one": 2}}),
+        );
+        let learned = timings(json!({"tests/A.php": {"two": 9}, "tests/B.php": {"one": 3}}));
+        let manifest = manifest(&[("tests/A.php", &["one", "two"]), ("tests/B.php", &["one"])]);
+        assert_eq!(
+            learn(history, learned, &Cases::new(), &manifest),
+            timings(json!({"tests/A.php": {"one": 5, "two": 9}, "tests/B.php": {"one": 3}}))
+        );
+    }
+
+    fn timings(value: Value) -> Timings {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_skip_does_not_replace_a_duration() {
+        let manifest = manifest(&[("tests/A.php", &["one", "two"])]);
+        let skipped = named(&[("tests/A.php", &["one", "two"])]);
+        assert_eq!(
+            learn(
+                timings(json!({"tests/A.php": {"one": 900}})),
+                timings(json!({"tests/A.php": {"one": 0, "two": 1}})),
+                &skipped,
+                &manifest
+            ),
+            timings(json!({"tests/A.php": {"one": 900, "two": 1}}))
+        );
+    }
+
+    #[test]
+    fn runs_that_end_together_keep_what_each_one_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed.json");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        replace(path, || {
+                            let mut cases: Cases = load(path)?;
+                            cases.insert(format!("tests/{thread}-{n}.php"), Default::default());
+                            Ok(cases)
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(load::<Cases>(&path).unwrap().len(), 80);
+        // A change that fails leaves the file as it was.
+        assert!(replace(&path, || -> anyhow::Result<Cases> { anyhow::bail!("no") }).is_err());
+        assert_eq!(load::<Cases>(&path).unwrap().len(), 80);
+    }
+
+    #[test]
+    fn starts_over_a_timing_profile_of_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timings.json");
+        std::fs::write(&path, r#"{"Feature-1":["abc",[1,2]]}"#).unwrap();
+        assert!(read_timings(Some(&path)).is_empty());
+        std::fs::write(&path, r#"{"tests/A.php":{"one":1}}"#).unwrap();
+        assert_eq!(read_timings(Some(&path))["tests/A.php"]["one"], 1);
+        assert!(read_timings(None).is_empty());
+    }
+
+    // The log of a run with a skipped case: it has a duration as well, and a failed one has none.
+    #[test]
+    fn reads_the_durations_of_passed_and_skipped_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cases.log");
+        std::fs::write(
+            &log,
+            "BATCH 1\nPASS case_f0_0 0.012000\nSKIP case_f0_1 0.001000\nFAIL case_f0_2 0.500000\n",
+        )
+        .unwrap();
+        let outcome = read_results(&log).unwrap();
+        assert_eq!((outcome.passed, outcome.skipped), (1, 1));
+        assert_eq!(outcome.failed, [(1, "case_f0_2".to_string())]);
+        let times: Vec<_> = outcome.times[&1]
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        assert_eq!(times, [("case_f0_0", 12), ("case_f0_1", 1)]);
+        assert!(outcome.skips[&1].iter().eq(["case_f0_1"]));
+    }
+
+    // A folder with the test files of `manifest`, where cases can be owed.
+    fn application(manifest: &BTreeMap<String, Value>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tests")).unwrap();
+        for file in manifest.keys() {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        dir
+    }
+
+    fn files(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_failed_case_stays_until_it_passes() {
+        let manifest = manifest(&[
+            ("tests/A.php", &["one", "two", "new"]),
+            ("tests/B.php", &["one"]),
+        ]);
+        let dir = application(&manifest);
+        let before = Owed {
+            failed: named(&[
+                ("tests/A.php", &["one", "two", "renamed"]),
+                ("tests/B.php", &["one"]),
+                ("tests/Gone.php", &["one"]),
+            ]),
+            ..Default::default()
+        };
+        // B did not run, so its failure stays; the case A no longer has goes. A skip changes nothing.
+        let ran = Ran {
+            files: files(&["tests/A.php"]),
+            passed: named(&[("tests/A.php", &["one"])]),
+            skipped: named(&[("tests/A.php", &["two"])]),
+            owed: Owed {
+                failed: named(&[("tests/A.php", &["new"])]),
+                ..Default::default()
+            },
+        };
+        let after = settle(before, &ran, dir.path(), &manifest);
+        assert_eq!(
+            after.failed,
+            named(&[("tests/A.php", &["new", "two"]), ("tests/B.php", &["one"])])
+        );
+        let ran = Ran {
+            files: files(&["tests/A.php", "tests/B.php"]),
+            passed: named(&[("tests/A.php", &["new", "two"]), ("tests/B.php", &["one"])]),
+            ..Default::default()
+        };
+        assert_eq!(settle(after, &ran, dir.path(), &manifest), Owed::default());
+    }
+
+    #[test]
+    fn a_case_that_did_not_run_stays_until_it_passes_or_is_skipped() {
+        let manifest = manifest(&[("tests/A.php", &["one", "two", "three"])]);
+        let dir = application(&manifest);
+        let before = Owed {
+            failed: named(&[("tests/A.php", &["one"])]),
+            ..Default::default()
+        };
+        // No pool took the batch. The case that had failed is still owed as a failure.
+        let ran = Ran {
+            owed: Owed {
+                not_run: named(&[("tests/A.php", &["one", "two", "three"])]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let after = settle(before, &ran, dir.path(), &manifest);
+        assert_eq!(after.failed, named(&[("tests/A.php", &["one"])]));
+        assert_eq!(after.not_run, named(&[("tests/A.php", &["three", "two"])]));
+        let ran = Ran {
+            files: files(&["tests/A.php"]),
+            passed: named(&[("tests/A.php", &["two"])]),
+            skipped: named(&[("tests/A.php", &["one", "three"])]),
+            ..Default::default()
+        };
+        let after = settle(after, &ran, dir.path(), &manifest);
+        assert_eq!(after.failed, named(&[("tests/A.php", &["one"])]));
+        assert!(after.not_run.is_empty());
+    }
+
+    // Its only case is now skipped statically: the file ran, with no active case.
+    #[test]
+    fn a_case_its_file_no_longer_runs_is_not_owed() {
+        let manifest = manifest(&[("tests/A.php", &[])]);
+        let dir = application(&manifest);
+        let before = Owed {
+            failed: named(&[("tests/A.php", &["one"])]),
+            ..Default::default()
+        };
+        let ran = Ran {
+            files: files(&["tests/A.php"]),
+            ..Default::default()
+        };
+        assert_eq!(settle(before, &ran, dir.path(), &manifest), Owed::default());
+    }
+
+    #[test]
+    fn chooses_what_to_run_again() {
+        let manifest = manifest(&[
+            ("tests/A.php", &["one"]),
+            ("tests/B.php", &["one", "two"]),
+            ("tests/C.php", &["one", "load"]),
+            ("tests/D.php", &["load"]),
+        ]);
+        let excluded = BTreeMap::from([
+            ("tests/C.php".to_string(), vec!["load".to_string()]),
+            ("tests/D.php".to_string(), vec!["load".to_string()]),
+        ]);
+        let run = |owed: &[(&str, &[&str])]| to_run(named(owed), &manifest, &excluded);
+        // A renamed case runs its whole file; the others run alone.
+        assert_eq!(
+            run(&[("tests/A.php", &["old name"]), ("tests/B.php", &["two"])]),
+            (
+                vec!["tests/A.php".to_string(), "tests/B.php".to_string()],
+                named(&[("tests/B.php", &["two"])])
+            )
+        );
+        // An excluded case does not run, nor a file that has only excluded ones.
+        assert_eq!(
+            run(&[("tests/C.php", &["load"]), ("tests/D.php", &["old name"])]),
+            (Vec::new(), Cases::new())
+        );
+        assert_eq!(
+            run(&[("tests/C.php", &["load", "one"])]).1,
+            named(&[("tests/C.php", &["one"])])
+        );
+        assert_eq!(run(&[("tests/C.php", &["old name"])]).0, ["tests/C.php"]);
     }
 
     #[test]

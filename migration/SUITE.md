@@ -58,8 +58,22 @@ cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
 ```
 
 `test` translates the selected tests that changed, compiles them and runs them. The paths can
-leave out `tests/` and `.php`, or name the Rust file. It keeps binaries and durations in
-`.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+leave out `tests/` and `.php`, or name the Rust file. It keeps binaries, durations and the cases
+that failed in `.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+
+After a run with failures, run only the cases that failed:
+
+```bash
+cargo laravel-test suite test --failed
+```
+
+Add files or folders to run only their failures. A case that failed stays in the list until it
+passes, also when it is skipped or other tests run in between. When a run breaks, for example
+because the database is down, the cases it did not reach are in the list too, until they pass or
+are skipped. A run that cannot translate or select the tests leaves the list as it was. A file
+whose failed case has another name now runs whole, and a case in a group that `phpunit.xml`
+excludes does not run.
+`--failed` does not go with `--tia` or `--tia-record`.
 
 For the whole suite:
 
@@ -156,7 +170,11 @@ file of the Rust tests but `manifest.json`, or no common history with the base. 
 prints the selection and stops.
 
 `--timings` keeps each case's duration, so the next run
-starts the longest ones first. Use it: without it, one long case can extend the run.
+starts the longest ones first. Use it: without it, one long case can extend the run. A duration
+belongs to its test file and case, so a run of some files, as `--tia` makes, uses what the whole
+suite learned, and the other way round. A profile written by 0.4.3 or earlier is started over.
+Several runs can share the file: each one adds its durations under a lock, the file `<FILE>.lock`
+that stays beside it.
 
 The run shows each batch's results as it ends. The tests of small folders share a batch when
 they run the same way, so the build compiles and starts fewer of them. Each batch compiles as a
