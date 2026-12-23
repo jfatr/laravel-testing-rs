@@ -1,9 +1,11 @@
 <?php
 
+use App\Jobs\AccountJob;
 use App\Jobs\SyncAccount;
 use App\Mail\Welcome;
 use App\Models\User;
 use App\Notifications\AccountOpened;
+use Illuminate\Mail\Mailable;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -48,6 +50,14 @@ it('queues a unique job once', function () {
     Queue::assertCount(1);
 });
 
+it('fakes the jobs of a parent class', function () {
+    Queue::fake([AccountJob::class]);
+
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+
+    Queue::assertPushed(SyncAccount::class, 1);
+});
+
 it('dispatches a unique job once', function () {
     Bus::fake();
 
@@ -84,9 +94,22 @@ it('sends the welcome email', function () {
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
 
     Mail::assertSent(Welcome::class, 1);
+    Mail::assertSent(Mailable::class, 1);
     Mail::assertNotQueued(Welcome::class);
     Mail::assertSentCount(1);
     Mail::assertNothingQueued();
+});
+
+it('queues the welcome email', function () {
+    Mail::fake();
+    $user = User::factory()->create();
+
+    $this->postJson('/api/accounts/'.$user->id.'/welcome')->assertOk();
+
+    Mail::assertQueued(Welcome::class, 1);
+    Mail::assertQueuedCount(1);
+    Mail::assertNotSent(Welcome::class);
+    Mail::assertNothingSent();
 });
 
 it('notifies the account', function () {
@@ -96,6 +119,8 @@ it('notifies the account', function () {
     $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
 
     Notification::assertSentTo($user, AccountOpened::class);
+    Notification::assertSentToTimes($user, AccountOpened::class);
+    Notification::assertSentToOnce($user, AccountOpened::class);
     Notification::assertCount(1);
 });
 

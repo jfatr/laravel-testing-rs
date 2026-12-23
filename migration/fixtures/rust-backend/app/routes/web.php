@@ -28,5 +28,11 @@ Route::prefix('api')->group(function () {
         return ['ok' => true];
     });
 
+    Route::post('/accounts/{user}/welcome', function (User $user) {
+        Mail::to($user->email)->queue(new Welcome);
+
+        return ['ok' => true];
+    });
+
     Route::get('/rate', fn () => Http::get('https://rates.test/today')->json());
 });

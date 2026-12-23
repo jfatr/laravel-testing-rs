@@ -101,6 +101,13 @@ async fn notify(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn welcome(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::to(&user.email).queue(Welcome).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn rate() -> laravel::Result<Json<Value>> {
     Ok(Json(client::get("https://rates.test/today").await?.json()?))
 }
@@ -111,6 +118,7 @@ pub fn configure() -> ApplicationBuilder {
             route.get("/accounts", index);
             route.post("/accounts", store);
             route.post("/accounts/{user}/notify", notify);
+            route.post("/accounts/{user}/welcome", welcome);
             route.get("/rate", rate);
         });
     })

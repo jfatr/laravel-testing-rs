@@ -386,12 +386,16 @@ test application (`laravel::Application::scope`): a request step goes through
   too. laravel-rust lists what they recorded only in their `Debug` output (each record's type,
   whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
   listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
-  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`). The
-  assertions count what the fakes recorded: `assertSent`, `assertQueued`, `assertNotSent`,
-  `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`, `assertNothingOutgoing` and the
-  counts of Mail; `assertSentTo`, `assertNotSentTo`, `assertSentToTimes`, `assertNothingSentTo`,
+  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`), so two
+  classes with one short name are not told apart. A parent class or an interface names the
+  mailables and jobs of `app/` that extend it, where PHP asks for an instance: the assertions of
+  Mail, `Queue::fake([...])` and `fakeExcept([...])`. The assertions count what the fakes
+  recorded: `assertSent`, `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`,
+  `assertNothingQueued`, `assertNothingOutgoing` and the counts of Mail; `assertSentTo`,
+  `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`, `assertNothingSentTo`,
   `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
-  model matched by its `email` to the notification's mail addresses; `assertPushed`,
+  model matched by its `email` to the notification's mail addresses (after a change of its `email`
+  the notifications it had are not found, so `assertNotSentTo` passes); `assertPushed`,
   `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
   `assertNothingPushed` of Queue and Bus. `Queue::fake([...])` and `fakeExcept([...])` record every
   job, since laravel-rust selects jobs by their Rust type: a case whose application dispatched

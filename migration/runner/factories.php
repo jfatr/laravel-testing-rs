@@ -3,7 +3,8 @@ declare(strict_types=1);
 
 // Writes factories.rs for tests that run against the application in Rust (unit/backend.rs):
 // what each Eloquent model needs to insert a row (table, key, timestamps, default attributes),
-// each factory's definition and simple states in Rust, and the application's backed enums.
+// each factory's definition and simple states in Rust, the application's backed enums, and what its
+// mailables and jobs extend and implement.
 // The PHP of every column stays next to its Rust. A column whose PHP has no Rust form becomes
 // Attr::Php: the factory still works when the test gives that column.
 //
@@ -412,6 +413,7 @@ sort($classes);
 
 $models = [];
 $enums = [];
+$ancestors = [];
 foreach ($classes as $class) {
     try {
         if (enum_exists($class)) {
@@ -419,6 +421,12 @@ foreach ($classes as $class) {
                 foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
             }
             continue;
+        }
+        // What a mailable or a job is an instance of, as Mail::fake() and Queue::fake() ask.
+        if (class_exists($class) && !(new ReflectionClass($class))->isAbstract() &&
+            (is_subclass_of($class, Illuminate\Contracts\Mail\Mailable::class) || is_subclass_of($class, Illuminate\Contracts\Queue\ShouldQueue::class) ||
+                in_array(Illuminate\Foundation\Bus\Dispatchable::class, class_uses_recursive($class), true))) {
+            $ancestors[$class] = [...array_values(class_parents($class)), ...array_values(class_implements($class))];
         }
         // The public constants a class declares (TaskEvent::NOTE), whose values JSON keeps.
         if (class_exists($class) || interface_exists($class)) {
@@ -557,6 +565,8 @@ $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\S
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The application's backed enums and public class constants: class, name and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
 foreach ($enums as [$class, $case, $value]) $rust .= '    ('.rustString($class).', '.rustString($case).', '.rustString($value)."),\n";
+$rust .= "];\n\n/// The application's mailables and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
+foreach ($ancestors as $class => $of) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $of))."]),\n";
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));

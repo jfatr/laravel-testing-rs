@@ -1,7 +1,8 @@
 <?php
 
-// Each closure reads a PHP object that laravel-rust's fakes don't have: all of them pass on PHP and
-// need it on Rust.
+// What laravel-rust's fakes don't tell, such as the PHP object that a closure reads: all of them pass
+// on PHP and need it on Rust.
+use App\Jobs\AccountJob;
 use App\Jobs\SyncAccount;
 use App\Mail\Welcome;
 use App\Models\User;
@@ -34,4 +35,29 @@ it('reads a notification', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
     Notification::assertSentTo($user, AccountOpened::class, fn (AccountOpened $opened, array $channels) => $channels === ['mail']);
+});
+
+it('runs the jobs of a parent class', function () {
+    Queue::fakeExcept([AccountJob::class]);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertNotPushed(SyncAccount::class);
+});
+
+it('finds a parent class whatever its case', function () {
+    Queue::fakeExcept(['app\jobs\accountjob']);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertNotPushed(SyncAccount::class);
+});
+
+it('fakes no job of a parent class with the bus', function () {
+    Bus::fake([AccountJob::class]);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Bus::assertNotDispatched(SyncAccount::class);
+});
+
+it('runs the jobs a replaced fake left out', function () {
+    Queue::fakeExcept([AccountJob::class]);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::fake();
+    Queue::assertNothingPushed();
 });

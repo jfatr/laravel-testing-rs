@@ -400,10 +400,8 @@ pub mod rust_backend {
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).unselected_jobs() {
-                        // A job that Queue::fake([...]) leaves to run went to the fake instead.
-                        Some(jobs) if !outcome_needs_php(&outcome) => {
-                            Ok(Err(format!("needs PHP (Queue::fake() of some jobs, and the application dispatched {jobs}, which PHP runs and laravel-rust's fake records)").into()))
-                        }
+                        // A job that Queue::fake([...]) or Bus::fake([...]) leaves to run went to the fake instead.
+                        Some(reason) if !outcome_needs_php(&outcome) => Ok(Err(reason.into())),
                         _ => outcome,
                     };
                     let outcome = match outcome {
@@ -4683,18 +4681,29 @@ pub mod rust_backend {
         mail: Option<laravel::mail::MailFake>,
         notification: Option<laravel::notification::NotificationFake>,
         queue: Option<laravel::queue::QueueFake>,
+        /// Whether Bus::fake() made `queue`, and not Queue::fake().
+        bus: bool,
         /// The jobs of Queue::fake([...]) (true) or Queue::fakeExcept([...]) (false), which the
         /// fake records all the same: laravel-rust selects them by their Rust type.
         selection: Option<(bool, Vec<String>)>,
     }
 
     impl Fakes {
-        /// The jobs the fake recorded that a PHP fake with this selection would have let run.
+        /// Why the case needs PHP when the fake recorded jobs that a PHP fake with this selection
+        /// would have let run. Asked before the record goes: at the end, and when a fake replaces it.
         fn unselected_jobs(&self) -> Option<String> {
             let (only, classes) = self.selection.as_ref()?;
             let recorded = debug_strings(&format!("{:?}", self.queue.as_ref()?), "recorded_jobs").ok()?;
-            let unselected: Vec<String> = recorded.into_iter().filter(|job| classes.iter().any(|class| names_class(job, class)) != *only).collect();
-            (!unselected.is_empty()).then(|| unselected.join(", "))
+            // Queue's fake asks whether the job is an instance of a class; Bus's, whether it is of it.
+            let selected = |job: &str| {
+                let of = |class: &String| if self.bus { Some(names_class(job, class)) } else { is_a(job, class) };
+                if classes.iter().any(|class| of(class) == Some(true)) { Some(true) } else { classes.iter().all(|class| of(class).is_some()).then_some(false) }
+            };
+            let unselected: Vec<String> = recorded.into_iter().filter(|job| selected(job) != Some(*only)).collect();
+            (!unselected.is_empty()).then(|| {
+                let jobs = unselected.join(", ");
+                format!("needs PHP (Queue::fake() or Bus::fake() of some jobs, and the application dispatched {jobs}, which PHP runs and laravel-rust's fake records)")
+            })
         }
     }
 
@@ -4710,6 +4719,26 @@ pub mod rust_backend {
     /// `App\Mail\TicketCreated`.
     fn names_class(rust: &str, class: &str) -> bool {
         rust == class || rust.rsplit("::").next().and_then(|last| last.rsplit('\\').next()) == Some(short(class))
+    }
+
+    /// Whether a mailable or a job with this Rust name is an instance of the PHP class, as
+    /// `instanceof` says of its class in the application, whatever the case of the letters. None
+    /// when that can't be told.
+    fn is_a(rust: &str, class: &str) -> Option<bool> {
+        if names_class(&rust.to_ascii_lowercase(), &class.to_ascii_lowercase()) {
+            return Some(true);
+        }
+        let classes = crate::factories::ANCESTORS;
+        // By short name, as above: the steps shorten the classes their test imports.
+        let same = |name: &str| short(name).eq_ignore_ascii_case(short(class));
+        let extended = |ancestors: &[&str]| ancestors.iter().any(|ancestor| same(ancestor));
+        let mut own = classes.iter().filter(|(name, _)| names_class(rust, name)).peekable();
+        if own.peek().is_some() {
+            return Some(own.any(|(_, ancestors)| extended(ancestors)));
+        }
+        // A name of no class of the application: it isn't of a class that no other extends.
+        let known = classes.iter().any(|(name, _)| same(name));
+        (known && !classes.iter().any(|(_, ancestors)| extended(ancestors))).then_some(false)
     }
 
     // laravel-rust's fakes list what they recorded only in their `Debug`, which names each
@@ -4848,9 +4877,13 @@ pub mod rust_backend {
             ("Queue" | "Bus", "fake" | "fakeExcept", rest) if rest.len() <= 1 => {
                 let selected = classes(rest.first())?;
                 let selection = (name == "fakeExcept" || !selected.is_empty()).then_some((name == "fake", selected));
+                if let Some(reason) = FAKES.with_borrow(Fakes::unselected_jobs) {
+                    return Err(reason.into());
+                }
                 let fake = laravel::queue::fake();
                 FAKES.with_borrow_mut(|fakes| {
                     fakes.queue = Some(fake);
+                    fakes.bus = facade == "Bus";
                     fakes.selection = selection;
                 });
                 return Ok(Null);
@@ -4914,7 +4947,13 @@ pub mod rust_backend {
                 let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))??;
                 let of = |class: &Value, queued: Option<bool>| -> Result<usize> {
                     let class = string(class)?;
-                    Ok(emails.iter().filter(|email| names_class(email.mailable_name(), &class) && queued.is_none_or(|queued| email.queued() == queued)).count())
+                    let mut count = 0;
+                    for email in emails.iter().filter(|email| queued.is_none_or(|queued| email.queued() == queued)) {
+                        let mailable = email.mailable_name();
+                        let is = is_a(mailable, &class).ok_or_else(|| format!("needs PHP (Mail::{name}(): whether {mailable}, which names no class of app/, is a {class})"))?;
+                        count += usize::from(is);
+                    }
+                    Ok(count)
                 };
                 let total = |queued: bool| emails.iter().filter(|email| email.queued() == queued).count();
                 match (name, args) {
@@ -4956,6 +4995,7 @@ pub mod rust_backend {
                 // the fake recorded without a mail address can't be told apart.
                 let notifiables = |value: &Value| -> Result<Vec<String>> {
                     let models = match value {
+                        Array(items) if items.is_empty() => return Err(Box::new(Failed(format!("{facade}::{name}(): No notifiable given.")))),
                         Array(items) => items.iter().map(|(_, item)| item.clone()).collect(),
                         other => vec![other.clone()],
                     };
@@ -4984,10 +5024,11 @@ pub mod rust_backend {
                             };
                         }
                     }
-                    ("assertSentToTimes", [notifiable, class, times]) => {
+                    ("assertSentToTimes" | "assertSentToOnce", [Array(_), ..]) => return failed("it takes one notifiable".into()),
+                    ("assertSentToTimes", [notifiable, class, ..]) | ("assertSentToOnce", [notifiable, class]) if args.len() <= 3 => {
                         let class = string(class)?;
                         for address in notifiables(notifiable)? {
-                            count_of(to(&address, &class)?, times)?;
+                            count_of(to(&address, &class)?, args.get(2).unwrap_or(&Int(1)))?;
                         }
                     }
                     ("assertNotSentTo", [notifiable, class]) => {
