@@ -1118,11 +1118,15 @@ impl Build<'_> {
     // Link the libraries of a group into one binary, or take it from the cache, and give each
     // batch its `run`: a hard link to it. Then check the cases of each batch and publish it.
     fn link(&self, group: &[Compiled]) -> Result<bool> {
-        let first = &group[0];
+        // The order of the batches follows their durations, which change on every run: by name, the
+        // same batches are the same binary, and the cache has it.
+        let mut linked: Vec<&Compiled> = group.iter().collect();
+        linked.sort_by(|a, b| a.name.cmp(&b.name));
+        let first = linked[0];
         let mut main = String::from(
             "#![forbid(unsafe_code)]\n// The batches of this binary. Each runs as the `run` in its folder, a hard link to it.\nfn main() -> unit_runtime::Result<()> {\n    let exe = std::env::current_exe()?;\n    match exe.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) {\n",
         );
-        for batch in group {
+        for batch in &linked {
             main.push_str(&format!(
                 "        Some({:?}) => {}::main(),\n",
                 batch.name, batch.krate
@@ -1135,14 +1139,14 @@ impl Build<'_> {
         let command: Vec<String> = LINK_COMMAND.into_iter().map(String::from).collect();
         let mut unkeyed: Vec<std::ffi::OsString> = Vec::new();
         for (name, path) in std::iter::once(("unit_runtime", &self.runtime))
-            .chain(group.iter().map(|b| (b.krate.as_str(), &b.library)))
+            .chain(linked.iter().map(|b| (b.krate.as_str(), &b.library)))
         {
             let mut arg = std::ffi::OsString::from(format!("{name}="));
             arg.push(path);
             unkeyed.extend(["--extern".into(), arg]);
         }
         let digests: Vec<&str> = std::iter::once(self.runtime_digest.as_str())
-            .chain(group.iter().map(|b| b.digest.as_str()))
+            .chain(linked.iter().map(|b| b.digest.as_str()))
             .collect();
         let label = if group.len() == 1 {
             first.name.clone()
@@ -1150,7 +1154,7 @@ impl Build<'_> {
             format!("{} and {} more", first.name, group.len() - 1)
         };
         let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
-        for batch in &group[1..] {
+        for batch in &linked[1..] {
             let run = batch.dest.join("run");
             let _ = fs::remove_file(&run);
             if fs::hard_link(&binary, &run).is_err() {
@@ -2037,7 +2041,8 @@ fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
         if done {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The end of the run unparks this thread: the results do not wait for the next look.
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
     }
 }
 
@@ -2240,6 +2245,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         let status = command.status().context("Cannot start php");
         finished.store(true, Ordering::SeqCst);
+        follower.thread().unpark();
         let followed = follower
             .join()
             .unwrap_or_else(|_| bail!("The log thread panicked"));
