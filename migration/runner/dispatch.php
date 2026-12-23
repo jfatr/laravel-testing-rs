@@ -175,5 +175,24 @@ function waitForSlot(int $pid): bool
     do {
         $done = pcntl_waitpid($pid,$status);
     } while ($done===-1 && pcntl_get_last_error()===PCNTL_EINTR);
+    if ($done===$pid && pcntl_wifsignaled($status)) {
+        // Once for each pool: the results name every test that it stopped.
+        static $warned = false;
+        $warning = $warned ? null : crashWarning(pcntl_wtermsig($status),PHP_VERSION);
+        if ($warning) $warned = (bool)fwrite(STDERR,"$warning\n");
+    }
     return $done===$pid && pcntl_wifexited($status) && pcntl_wexitstatus($status)===0;
+}
+
+// PHP itself crashed: the test that ran is not to blame. A case that Rust gives up ends otherwise.
+function crashWarning(int $signal, string $version): ?string
+{
+    $name = [SIGSEGV=>'SIGSEGV',SIGBUS=>'SIGBUS',SIGABRT=>'SIGABRT',SIGILL=>'SIGILL'][$signal] ?? null;
+    if (!$name) return null;
+    // Processes that load the same classes at once, on an empty OPcache, can read one half
+    // written: php/php-src issue 24577.
+    $fixed = version_compare($version,'8.5.0-dev','<') ? '8.4.28' : '8.5.13';
+    $known = version_compare($version,$fixed,'<')
+        ? " PHP before $fixed has a known crash when several processes fill OPcache at the same time: update PHP." : '';
+    return "::warning::A PHP $version process crashed with $name while it ran a test. The failure can be PHP's and not the test's.$known";
 }

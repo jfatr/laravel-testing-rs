@@ -521,6 +521,28 @@ impl Suite {
         })
     }
 
+    // Whether a run of these paths has a test. False: the files are there, but their tests are
+    // skipped, in a group that phpunit.xml leaves out, or not translated.
+    fn has_tests(&self, only: &[String]) -> Result<bool> {
+        let excluded = self.excluded()?;
+        let mut files = 0;
+        for (path, row) in source::read_manifest(&self.tests)? {
+            if !source::selected(only, &path) {
+                continue;
+            }
+            files += 1;
+            let left_out = excluded.get(&path);
+            let mut cases = row["cases"].as_array().into_iter().flatten();
+            if cases.any(|case| {
+                !left_out.is_some_and(|names| names.iter().any(|name| case[1] == name.as_str()))
+            }) {
+                return Ok(true);
+            }
+        }
+        // No file at all is a mistake in the path, which the plan reports.
+        Ok(files == 0)
+    }
+
     // `cases`: the only cases to run of the files it has.
     fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
@@ -2932,6 +2954,19 @@ pub fn main(args: &[String]) -> Result<()> {
             o.cache.get_or_insert_with(|| home.join("cache"));
             o.timings.get_or_insert_with(|| home.join("timings.json"));
             o.failures = Some(failures);
+            // Without a test, the run would boot the application to say nothing.
+            if !suite.has_tests(&o.only)? {
+                let missing = untranslated(&suite, &o.only)?;
+                ensure!(
+                    missing.is_empty(),
+                    "Nothing ran: these tests could not be translated\n- {}",
+                    missing.join("\n- ")
+                );
+                println!(
+                    "Nothing to run: every test here is skipped or in a group that phpunit.xml leaves out"
+                );
+                return Ok(());
+            }
             suite.plan(&o.only, &cases)?
         }
         _ => suite.plan(&o.only, &Cases::new())?,

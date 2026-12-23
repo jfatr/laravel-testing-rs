@@ -174,6 +174,11 @@ that line. The summary lists the tests of one second or more, the longest first,
 that did not run because they could not be translated, with the reason. `--report` writes the 50
 longest under `slowest` and the others under `untranslated`.
 
+A test stops when PHP itself crashes. The run then says so with the signal, and names the PHP
+version that fixes a known crash of processes that fill OPcache at the same time (8.4.28 and
+8.5.13). `suite test` of files whose tests are all skipped, or in a group that `phpunit.xml`
+leaves out, says that there is nothing to run and ends well.
+
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration
 belongs to its test file and case, so a run of some files, as `--tia` makes, uses what the whole
