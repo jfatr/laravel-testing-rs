@@ -508,7 +508,48 @@ final class RustSource
     }
 }
 
-// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs}
+// The compiler, with the helpers and sources that every test shares already read. Reading them
+// takes most of the time of a translation of one file, and they seldom change: $index keeps the
+// result. Also returns what saves it, or null. Its key has the contents of every file read.
+function sharedCompiler(array $helpers, ?string $index): array
+{
+    if ($index===null) return [new UnitCompiler($helpers),null];
+    $hash = hash_init('sha256');
+    $add = static fn(string ...$parts)=>array_map(static fn($part)=>hash_update($hash,strlen($part).':'.$part),$parts);
+    $translator = [...glob(__DIR__.'/*.php'),...glob(__DIR__.'/unit/*.php'),(new ReflectionClass(PhpParser\ParserFactory::class))->getFileName()];
+    // Composer's list has the version of the parser.
+    $installed = getcwd().'/vendor/composer/installed.json';
+    if (is_file($installed)) $translator[] = $installed;
+    $add(PHP_VERSION,getcwd(),json_encode($helpers,JSON_THROW_ON_ERROR));
+    // Before reading any of them to build the index: a file that changes meanwhile changes the next key.
+    foreach ($helpers as $helper) {
+        $path = str_starts_with($helper,'--sources=') ? substr($helper,strlen('--sources=')) : $helper;
+        if (str_starts_with($path,'--')) continue;
+        if (!is_dir($path)) $translator[] = $path;
+        // In the order of the folder, which the compiler keeps.
+        else foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path)) as $file)
+            if ($file->isFile() && $file->getExtension()==='php') $translator[] = (string)$file;
+    }
+    foreach ($translator as $file) $add(str_replace(__DIR__,'',$file),is_link($file) ? 'link' : '',hash_file('xxh128',$file));
+    $key = hash_final($hash);
+    $saved = is_file($index) ? (string)file_get_contents($index) : '';
+    if (substr($saved,0,64)===$key) {
+        $compiler = @unserialize(substr($saved,64));
+        if ($compiler instanceof UnitCompiler) return [$compiler,null];
+    }
+    unset($saved);
+    $start = hrtime(true);
+    $compiler = new UnitCompiler($helpers);
+    // A small application reads its sources as fast as the index.
+    if (hrtime(true)-$start<150_000_000) return [$compiler,null];
+    return [$compiler,static function () use ($index,$key,$compiler): void {
+        // Two runs can save at once. The index only saves time: without it, the next run reads the sources.
+        $new = $index.'.'.getmypid();
+        if (@file_put_contents($new,$key.serialize($compiler))===false || !@rename($new,$index)) @unlink($new);
+    }];
+}
+
+// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, index}
 if (realpath($argv[0])===__FILE__) {
     $config = json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
     $root = getcwd();
@@ -523,17 +564,20 @@ if (realpath($argv[0])===__FILE__) {
         $helpers[] = "--sources=$root/$source";
     }
     if ($config['preserve_inactive']) $helpers[] = '--preserve-inactive';
-    $files = [];
-    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests",FilesystemIterator::SKIP_DOTS)) as $file) {
-        $path = substr((string)$file,strlen($root)+1);
-        if (str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/')) $files[] = $path;
-    }
     // A partial translation: files, or folders with everything in them.
-    if ($only=$config['only'] ?? []) $files = array_values(array_filter($files,static fn($path)=>
-        array_any($only,static fn($part)=>$path===$part || str_starts_with($path,rtrim($part,'/').'/'))));
+    $only = $config['only'] ?? [];
+    $isTest = static fn($path)=>str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/');
+    $files = [];
+    foreach ($only ?: ['tests'] as $part) {
+        $part = rtrim($part,'/');
+        if (!is_dir("$root/$part")) $found = is_file("$root/$part") ? ["$root/$part"] : [];
+        else $found = new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/$part",FilesystemIterator::SKIP_DOTS));
+        foreach ($found as $file) if ($isTest($path = substr((string)$file,strlen($root)+1))) $files[$path] = $path;
+    }
     if (!$files) throw new RuntimeException('No test matches '.implode(', ',$only));
+    $files = array_values($files);
     sort($files,SORT_STRING);
-    $compiler = new UnitCompiler($helpers);
+    [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null);
     $compiler->testingApi = true;
     $jobs = max(1,min((int)$config['jobs'],count($files)));
     // Largest first, so that the last process is busy for less time.
@@ -559,6 +603,7 @@ if (realpath($argv[0])===__FILE__) {
             exit(1);
         }
     }
+    if ($save) $save();
     $manifest = $enums = [];
     $failed = false;
     foreach ($children as $pid=>$rows) {

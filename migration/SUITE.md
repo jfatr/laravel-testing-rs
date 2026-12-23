@@ -179,6 +179,10 @@ version that fixes a known crash of processes that fill OPcache at the same time
 8.5.13). `suite test` of files whose tests are all skipped, or in a group that `phpunit.xml`
 leaves out, says that there is nothing to run and ends well.
 
+`suite test` also keeps what the translator reads from `helpers` and `sources` in
+`.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
+to the translator makes it anew, and it can be deleted at any time.
+
 `suite test` keeps the contexts map up to date for the files it translates, so a new test runs
 without `suite contexts`. Run `suite contexts` after a change to the `uses()` of `tests/Pest.php`
 or to `phpunit.xml`, and commit the map with the tests.

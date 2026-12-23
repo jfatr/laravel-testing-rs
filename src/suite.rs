@@ -434,14 +434,12 @@ impl Suite {
         };
         let mut stale = Vec::new();
         let translator = crate::migration::translator();
-        for path in self.test_files()? {
+        for path in self.test_files(only)? {
             let row = known.get(&path);
             let current =
                 row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
             let source = row.and_then(|row| row["sha256"].as_str());
-            if source::selected(only, &path)
-                && (!current || source != Some(digest(&self.root.join(&path))?.as_str()))
-            {
+            if !current || source != Some(digest(&self.root.join(&path))?.as_str()) {
                 stale.push(path);
             }
         }
@@ -473,22 +471,37 @@ impl Suite {
         Ok(files.into_iter().collect())
     }
 
-    fn test_files(&self) -> Result<Vec<String>> {
-        let mut files = Vec::new();
-        let mut folders = vec![self.root.join("tests")];
+    // The selected test files, or all of them. The path of a folder has everything in it.
+    fn test_files(&self, only: &[String]) -> Result<Vec<String>> {
+        let mut files = BTreeSet::new();
+        let mut folders = Vec::new();
+        let test = |path: &str| path.ends_with("Test.php") && !path.starts_with("tests/Browser/");
+        for path in only {
+            if self.root.join(path).is_dir() {
+                folders.push(self.root.join(path));
+            } else if test(path) && self.root.join(path).is_file() {
+                files.insert(path.clone());
+            }
+        }
+        if only.is_empty() {
+            folders.push(self.root.join("tests"));
+        }
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(&folder)? {
-                let path = entry?.path();
-                let relative = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
-                if path.is_dir() && relative != "tests/Browser" {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
                     folders.push(path);
-                } else if relative.ends_with("Test.php") {
-                    files.push(relative);
+                } else {
+                    let path = path.strip_prefix(&self.root)?.to_string_lossy().to_string();
+                    if test(&path) {
+                        files.insert(path);
+                    }
                 }
             }
         }
-        files.sort();
-        Ok(files)
+        Ok(files.into_iter().collect())
     }
 
     // PHP enums that changed after their translation.
@@ -572,9 +585,9 @@ impl Suite {
     fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
         let missing: Vec<String> = self
-            .test_files()?
+            .test_files(only)?
             .into_iter()
-            .filter(|path| source::selected(only, path) && !known.contains_key(path))
+            .filter(|path| !known.contains_key(path))
             .collect();
         ensure!(
             missing.is_empty(),
@@ -651,7 +664,8 @@ impl Suite {
                         "TIA: cannot list the routes; a change only routes reach runs everything"
                     );
                 }
-                let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
+                let graph =
+                    impact::Graph::build(&self.root, &self.test_files(&[])?, routes.as_ref());
                 match &map {
                     Some(map) => impact::select(map, &graph, &changes, granularity),
                     None => graph.select(
@@ -671,7 +685,7 @@ impl Suite {
             }
             impact::Selection::Files(files) => {
                 let of = self
-                    .test_files()?
+                    .test_files(&[])?
                     .iter()
                     .filter(|file| source::selected(only, file))
                     .count();
@@ -2741,11 +2755,14 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     let stage = tempfile::tempdir_in(&suite.tests)?;
     let options = suite.generated.path().join("translate.json");
     let settings = &suite.config.translate;
+    // Beside what `suite test` keeps, once it has run.
+    let home = suite.base.join(".laravel-test");
+    let index = home.is_dir().then(|| home.join("translator.index"));
     fs::write(
         &options,
         serde_json::to_vec(
             &json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
-            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only}),
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, "index": index}),
         )?,
     )?;
     let status = Command::new("php")
