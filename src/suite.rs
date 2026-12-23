@@ -2750,6 +2750,41 @@ fn manifest_row(row: &Value) -> Result<String> {
     Ok(format!("{{{}}}", fields.join(",")))
 }
 
+// One line per test file, as source.php writes them.
+fn write_manifest(tests: &Path, manifest: &BTreeMap<String, Value>) -> Result<()> {
+    let rows = manifest
+        .iter()
+        .map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?)))
+        .collect::<Result<Vec<_>>>()?;
+    fs::write(
+        tests.join("manifest.json"),
+        format!("{{\n{}\n}}\n", rows.join(",\n")),
+    )?;
+    Ok(())
+}
+
+// Remove the translation of the selected tests whose PHP file no longer exists.
+fn forget_deleted(root: &Path, tests: &Path, only: &[String]) -> Result<()> {
+    if !tests.join("manifest.json").is_file() {
+        return Ok(());
+    }
+    let mut manifest = source::read_manifest(tests)?;
+    let deleted: Vec<String> = manifest
+        .keys()
+        .filter(|path| source::selected(only, path) && !root.join(path).is_file())
+        .cloned()
+        .collect();
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    for path in &deleted {
+        let _ = fs::remove_file(source::rust_path(tests, path)?);
+        manifest.remove(path);
+        println!("Removed the translation of {path}, which no longer exists");
+    }
+    write_manifest(tests, &manifest)
+}
+
 // Translate the Pest files into a new directory, format it, and only then replace the old one.
 fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     let started = Instant::now();
@@ -2841,18 +2876,8 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         fs::create_dir_all(to.parent().context("test directory")?)?;
         fs::rename(from, to)?;
     }
-    {
-        kept.extend(manifest);
-        // One line per test file, as source.php writes them.
-        let rows = kept
-            .iter()
-            .map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?)))
-            .collect::<Result<Vec<_>>>()?;
-        fs::write(
-            suite.tests.join("manifest.json"),
-            format!("{{\n{}\n}}\n", rows.join(",\n")),
-        )?;
-    }
+    kept.extend(manifest);
+    write_manifest(&suite.tests, &kept)?;
     println!(
         "Translated {} files in {:.1} s",
         files.len(),
@@ -2992,7 +3017,9 @@ pub fn main(args: &[String]) -> Result<()> {
                 }
                 o.only = owed.keys().cloned().collect();
             }
+            // First what reads the tests: without the folder, nothing here may look deleted.
             let stale = suite.stale(&o.only)?;
+            forget_deleted(&suite.root, &suite.tests, &o.only)?;
             // A new test, or one that changed its uses(), needs its class in the contexts map too.
             // Pest answers for a few files in less time than their translation takes.
             let unmapped = suite.unmapped(&o.only, &stale, o.failed)?;
@@ -3081,6 +3108,36 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_deleted_test_leaves_no_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, tests) = (dir.path().join("app"), dir.path().join("rs"));
+        for folder in [root.join("tests/A"), tests.join("A"), tests.join("B")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let row = json!({"sha256": "x", "cases": [], "inactive": []});
+        let manifest = [
+            "tests/A/KeptTest.php",
+            "tests/A/GoneTest.php",
+            "tests/B/OtherTest.php",
+        ]
+        .map(|path| (path.to_string(), row.clone()));
+        super::write_manifest(&tests, &BTreeMap::from(manifest)).unwrap();
+        std::fs::write(root.join("tests/A/KeptTest.php"), "").unwrap();
+        for file in ["A/KeptTest.rs", "A/GoneTest.rs", "B/OtherTest.rs"] {
+            std::fs::write(tests.join(file), "").unwrap();
+        }
+        super::forget_deleted(&root, &tests, &["tests/A".to_string()]).unwrap();
+        let left: Vec<String> = super::source::read_manifest(&tests)
+            .unwrap()
+            .into_keys()
+            .collect();
+        // The run did not select the other one.
+        assert_eq!(left, ["tests/A/KeptTest.php", "tests/B/OtherTest.php"]);
+        assert!(tests.join("A/KeptTest.rs").is_file() && !tests.join("A/GoneTest.rs").exists());
+        assert!(tests.join("B/OtherTest.rs").is_file());
+    }
 
     #[test]
     fn the_contexts_map_names_its_files() {
