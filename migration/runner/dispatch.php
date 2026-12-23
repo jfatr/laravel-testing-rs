@@ -160,7 +160,9 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
                 $unused,null,['UNIT_CASE_TEMP'=>$temp]+getenv());
             if (!$task) throw new \RuntimeException('Cannot start private task');
             fwrite($out,"isolated\n");
-            exit(proc_close($task)===0 ? 0 : 1);
+            // proc_close would give the number of a signal as if it were an exit code.
+            for ($pause=1_000; ($end = proc_get_status($task))['running']; $pause = min($pause*2,10_000)) usleep($pause);
+            exit($end['signaled'] ? 128+$end['termsig'] : ($end['exitcode']===0 ? 0 : 1));
         }
         if ($private) define('UNIT_PRIVATE_TEMP',$temp);
         fwrite($out,"isolated\n");
@@ -177,10 +179,14 @@ function waitForSlot(int $pid): bool
     do {
         $done = pcntl_waitpid($pid,$status);
     } while ($done===-1 && pcntl_get_last_error()===PCNTL_EINTR);
-    if ($done===$pid && pcntl_wifsignaled($status)) {
-        // Once for each pool: the results name every test that it stopped.
+    $own = $done===$pid && pcntl_wifsignaled($status);
+    // A slot whose case had a PHP process of its own exits with 128 and the signal that ended it.
+    $signal = $own ? pcntl_wtermsig($status) : ($done===$pid && pcntl_wifexited($status) ? pcntl_wexitstatus($status)-128 : 0);
+    if ($signal>0) {
+        // Once for each pool: the results name every test that it stopped. That process of its own
+        // shares its OPcache with no other.
         static $warned = false;
-        $warning = $warned ? null : crashWarning(pcntl_wtermsig($status),PHP_VERSION,(bool)ini_get('opcache.enable_cli'));
+        $warning = $warned ? null : crashWarning($signal,PHP_VERSION,$own && ini_get('opcache.enable_cli'));
         if ($warning) $warned = (bool)fwrite(STDERR,"$warning\n");
     }
     return $done===$pid && pcntl_wifexited($status) && pcntl_wexitstatus($status)===0;

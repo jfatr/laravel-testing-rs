@@ -510,8 +510,9 @@ final class RustSource
 
 // The compiler, with the helpers and sources that every test shares already read. Reading them
 // takes most of the time of a translation of one file, and they seldom change: $index keeps the
-// result. Also returns what saves it, or null. Its key has the contents of every file read.
-function sharedCompiler(array $helpers, ?string $index): array
+// result, if reading took $slow milliseconds. Also returns what saves it, or null. Its key has the
+// contents of every file read.
+function sharedCompiler(array $helpers, ?string $index, int $slow): array
 {
     if ($index===null) return [new UnitCompiler($helpers),null];
     $hash = hash_init('sha256');
@@ -541,7 +542,7 @@ function sharedCompiler(array $helpers, ?string $index): array
     $start = hrtime(true);
     $compiler = new UnitCompiler($helpers);
     // A small application reads its sources as fast as the index.
-    if (hrtime(true)-$start<150_000_000) return [$compiler,null];
+    if (hrtime(true)-$start<$slow*1_000_000) return [$compiler,null];
     return [$compiler,static function () use ($index,$key,$compiler): void {
         // Two runs can save at once. The index only saves time: without it, the next run reads the sources.
         $new = $index.'.'.getmypid();
@@ -549,7 +550,7 @@ function sharedCompiler(array $helpers, ?string $index): array
     }];
 }
 
-// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, index}
+// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, index, index_millis}
 if (realpath($argv[0])===__FILE__) {
     $config = json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
     $root = getcwd();
@@ -577,7 +578,7 @@ if (realpath($argv[0])===__FILE__) {
     if (!$files) throw new RuntimeException('No test matches '.implode(', ',$only));
     $files = array_values($files);
     sort($files,SORT_STRING);
-    [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null);
+    [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null,$config['index_millis'] ?? 150);
     $compiler->testingApi = true;
     $jobs = max(1,min((int)$config['jobs'],count($files)));
     // Largest first, so that the last process is busy for less time.
