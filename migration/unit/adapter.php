@@ -47,6 +47,8 @@ final class Registry
         if (method_exists($value,'__destruct')) unset(self::$objects[spl_object_id($value)]);
     }
     public static mixed $context;
+    // The closures of the test that PHP still holds.
+    public static ?\WeakMap $callbacks = null;
     public static mixed $input = STDIN;
     public static mixed $output = STDOUT;
 }
@@ -2012,6 +2014,7 @@ function iteration(\Traversable $source): \Closure
 function reply(string $data): void
 {
     if (Registry::$fatal) throw new \Error('The bridge already failed: '.Registry::$fatal->getMessage(),0,Registry::$fatal);
+    if (!Registry::$output) throw new \Error('A closure of the test ran after its case ended');
     $data .= "\n";
     for ($i = 0; $i < strlen($data); $i += $written) {
         $written = fwrite(Registry::$output,substr($data,$i));
@@ -2022,7 +2025,7 @@ function reply(string $data): void
 // Service callbacks may themselves call another service before returning.
 function callback(int $id): \Closure
 {
-    return static function (...$arguments) use ($id) {
+    $callback = static function (...$arguments) use ($id) {
         $borrowed=[];
         try {
             foreach ($arguments as $argument) {
@@ -2058,6 +2061,9 @@ function callback(int $id): \Closure
             foreach ($borrowed as $key) FixtureStreams::release($key);
         }
     };
+    Registry::$callbacks ??= new \WeakMap;
+    Registry::$callbacks[$callback] = true;
+    return $callback;
 }
 
 // Run the callbacks Laravel's tearDown runs first, while Rust still serves
@@ -2351,25 +2357,37 @@ function runSession(array $streams, mixed $context, bool $octane): void
             \Mockery::close();
         }
     } finally {
-        foreach (Registry::$environment as $name=>$value) {
-            putenv($value===false ? $name : "$name=$value");
-        }
-        if (class_exists(ManualFactories::class,false)) ManualFactories::rollback();
-        FixtureEnvironment::clear();
-        Registry::$environment = [];
-        Registry::$queryCounts = [];
-        Registry::$testGlobals = [];
-        Registry::$browserSync = null;
+        releaseCase($octane);
+    }
+}
+
+// The teardown of an Octane task runs after its session, and the application can still call a closure
+// of the test there. Rust serves it until the task ends, so keep the channel and the handles it may use.
+// An object with a destructor goes now: it can need the application. serveCase() releases the rest.
+function releaseCase(bool $teardown): void
+{
+    foreach (Registry::$environment as $name=>$value) {
+        putenv($value===false ? $name : "$name=$value");
+    }
+    if (class_exists(ManualFactories::class,false)) ManualFactories::rollback();
+    FixtureEnvironment::clear();
+    Registry::$environment = [];
+    Registry::$queryCounts = [];
+    Registry::$testGlobals = [];
+    Registry::$browserSync = null;
+    if ($teardown && Registry::$callbacks?->count()) {
+        Registry::$objects = array_filter(Registry::$objects,static fn(object $value) => !method_exists($value,'__destruct'));
+    } else {
         Registry::$objects = [];
         Registry::$context = null;
-        Registry::$input = Registry::$output = null;
-        FixtureCertificates::clear();
-        FixtureJobs::$originals=[];
-        if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
-        FixtureStreams::clear();
-        TemporaryFiles::clear();
-        FixtureBuffer::finish();
     }
+    if (!$teardown) Registry::$input = Registry::$output = Registry::$callbacks = null;
+    FixtureCertificates::clear();
+    FixtureJobs::$originals=[];
+    if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
+    FixtureStreams::clear();
+    TemporaryFiles::clear();
+    FixtureBuffer::finish();
 }
 
 TemporaryFiles::observe(__DIR__);

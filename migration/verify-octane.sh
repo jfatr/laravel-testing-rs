@@ -233,3 +233,82 @@ PHP
 APP_ENV=testing php "$dest/sockets.php" "$dest" "$binary" > "$dest/sockets.log" 2>&1 || { cat "$dest/sockets.log"; exit 1; }
 test "$(grep -c '5 passed; 0 failed' "$dest/sockets.log")" -eq 4
 echo "Verified socket isolation, fresh exec, shutdown failure and recovery"
+
+# The teardown runs after the test body. The application can still call a closure of the test there,
+# and an error in one must fail the case, as in Pest. These closures write to a variable of the test,
+# read its object or assert, so that Rust runs them.
+cat > "$dest/late-context.php" <<'PHP'
+<?php
+return static function ($app) {
+    $test = new class { public array $seen = []; public ?Closure $late = null; };
+    return new PestRustUnit\OctaneCase($test,static function () use ($app,$test) {
+        $app->bind('teardown',static fn() => new stdClass);
+        $app->make('teardown');
+        $result = $test->late ? ($test->late)(20) : null;
+        $line = json_encode([$test->seen,$result])."\n";
+        file_put_contents(getenv('UNIT_LARAVEL_ROOT').'/late',$line,FILE_APPEND|LOCK_EX);
+    });
+};
+PHP
+cat > "$dest/late.php" <<'PHP'
+<?php
+test('resolving callback',function () {
+    $resolved = [];
+    app()->beforeResolving(function (string $abstract) use (&$resolved): void { $resolved[] = $abstract; });
+    app()->bind('body',fn() => new stdClass);
+    app()->make('body');
+    expect($resolved)->toBe(['body']);
+});
+test('test object and captured handle',function () {
+    $extra = new ArrayObject([22]);
+    $calls = [];
+    $this->late = function (int $n) use (&$calls,$extra): int { $calls[] = $n; return $n + $extra[0]; };
+    app()->beforeResolving('teardown',function (string $abstract) use (&$calls) {
+        $calls[] = $abstract;
+        $this->seen[] = $abstract;
+    });
+    expect($calls)->toBe([]);
+});
+PHP
+cat > "$dest/late-bad.php" <<'PHP'
+<?php
+test('exception in the teardown',function () {
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; throw new DomainException('late exception'); });
+    expect($calls)->toBe(0);
+});
+test('assertion in the teardown',function () {
+    app()->beforeResolving('teardown',function (string $abstract) { expect($abstract)->toBe('other'); });
+    expect(true)->toBeTrue();
+});
+test('assertion in the body',function () {
+    app()->beforeResolving('body',function (string $abstract) { expect($abstract)->toBe('other'); });
+    app()->bind('body',fn() => new stdClass);
+    app()->make('body');
+    expect(true)->toBeTrue();
+});
+test('clean next task',function () { expect($this->seen)->toBe([]); });
+PHP
+for suite in late late-bad; do
+    php migration/unit-batch.php "$dest/built-$suite" "$dest/$suite.php"
+    rustc --test --edition=2021 -D warnings "$dest/built-$suite/tests.rs" -o "$dest/built-$suite/run" &
+done
+wait
+export UNIT_OCTANE_CONTEXT="$dest/late-context.php"
+for mode in isolated reuse batch; do
+    case $mode in
+        isolated) run=("${runner[@]}" 1);;
+        reuse) run=("${runner[@]}" 1 --reuse);;
+        batch) run=("${batches[@]}");;
+    esac
+    : > "$dest/late"
+    "${run[@]}" "$dest/built-late/run" > "$dest/late.log" 2>&1 || { cat "$dest/late.log"; exit 1; }
+    grep -q '2 passed; 0 failed' "$dest/late.log"
+    grep -qxF '[["teardown"],42]' "$dest/late"
+    if "${run[@]}" "$dest/built-late-bad/run" > "$dest/late-bad.log" 2>&1; then exit 1; fi
+    grep -q '1 passed; 3 failed' "$dest/late-bad.log"
+    grep -q 'late exception' "$dest/late-bad.log"
+    grep -q 'toBe at PHP line 8' "$dest/late-bad.log"
+    grep -q 'toBe at PHP line 12' "$dest/late-bad.log"
+done
+echo "Verified closures of a test called by its teardown"

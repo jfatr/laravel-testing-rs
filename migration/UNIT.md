@@ -281,7 +281,9 @@ case ID and directory containing the bindings. A legacy or manual binary
 can supply an empty ID. Return a fresh test object per task. If the test
 needs teardown, return `new PestRustUnit\OctaneCase($test, $test->close(...))`.
 The launcher calls the close callback after releasing adapter handles,
-including when a case fails, before reporting success. A custom launcher bootstrap can
+including when a case fails, before reporting success. The application can
+still call a closure of the test there, as in Pest: Rust runs it, with the
+handles it captured, and an error in it fails the case. A custom launcher bootstrap can
 instead return [booted Worker, context closure or null]. Send diagnostics
 to stderr. Boot the worker in the testing environment only.
 

@@ -45,14 +45,24 @@ function serveCase(Worker $worker, $stream, string $bindings, ?\Closure $context
         }
         return true;
     });
+    // Octane resolves services after the teardown too. Only now can no closure of the test run.
+    if (function_exists(__NAMESPACE__.'\\releaseCase')) releaseCase(false);
     if (!$result instanceof TaskResult || $result->result !== true) {
         if ($result instanceof \Laravel\Octane\Exceptions\TaskExceptionResult) throw $result->getOriginal();
         throw new RuntimeException('Unexpected Octane task result');
     }
     if (!$reuse) {
-        fwrite($stream[1],"done\n");
+        acknowledge($stream);
         exit(0);
     }
+}
+
+// Rust serves closures until this frame, then closes its end. Wait for that: the supervisor opens
+// the same FIFO for the next case.
+function acknowledge(array $stream): void
+{
+    fwrite($stream[1],"done\n");
+    while (fgets($stream[0]) !== false);
 }
 
 // Only one binary owns a persistent channel. When Rust exits, EOF retires

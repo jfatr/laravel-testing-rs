@@ -103,8 +103,9 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
                 if ($keep) {
                     fwrite($out,"done\nready\n");
                 } else {
+                    acknowledge([$in,$out]);
                     fclose($in);
-                    fwrite($out,"done\nok\n");
+                    fwrite($out,"ok\n");
                     fclose($out);
                 }
                 continue;
