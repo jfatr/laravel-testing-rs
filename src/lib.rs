@@ -3,6 +3,7 @@ mod browser;
 mod download;
 mod effects;
 mod frontend;
+pub mod mobile;
 mod snapshots;
 pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
@@ -14,7 +15,7 @@ use laravel::{
     mail::{self, MailFake, Mailable},
     queue::{self, Job, QueueFake},
 };
-use laravel_browser::{Browse, Page, TestServer};
+use laravel_browser::{Browse, Mobile, MobileApp, Page, TestServer};
 pub use laravel_testing_macros::laravel_test;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -109,6 +110,19 @@ impl TestApp {
             .await
             .visit(path)
             .await
+    }
+    /// Open the app in its simulator or emulator against this test's server, whichever backend it has.
+    /// Its API must be at the port of [`MobileApp::api_port`].
+    ///
+    /// A phone runs one test at a time. Close it before opening it again.
+    ///
+    /// # Panics
+    /// Panics if the phone or the app cannot start.
+    pub async fn mobile(&self, app: &MobileApp) -> Mobile<()> {
+        match &self.case_id {
+            Some(id) => app.connect_case(&self.url, id).await,
+            None => app.connect(&self.url).await,
+        }
     }
     pub fn url(&self) -> &str {
         &self.url
@@ -236,6 +250,7 @@ async fn exercise(
     test: impl AsyncFn(TestApp),
 ) {
     let url = Browse::normalize_url(url);
+    mobile::serve(&url, case_id.as_deref());
     let browser = Arc::new(OnceCell::new());
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.

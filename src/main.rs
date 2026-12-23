@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json\nUnit: unit-check | unit-bench NEW_DIRECTORY [--helper=FILE] TEST_DIRECTORY ...\nBrowser: browser-migrate SOURCE.php tests/NEW.rs | browser-batch TEST_DIRECTORY NEW_PREFIX"
+    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json\nUnit: unit-check | unit-bench NEW_DIRECTORY [--helper=FILE] TEST_DIRECTORY ...\nBrowser: browser-migrate SOURCE.php tests/NEW.rs | browser-batch TEST_DIRECTORY NEW_PREFIX\nMobile: mobile-audit E2E_TEST_DIRECTORY NEW_REPORT.json | mobile-batch E2E_TEST_DIRECTORY NEW_PREFIX [--profile FILE]"
 )]
 struct Args {
     #[arg(long)]
@@ -88,6 +88,23 @@ fn main() -> Result<()> {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         return suite::main(&rest);
+    }
+    if let Some(mode) = args
+        .get(1)
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("mobile-"))
+        .filter(|mode| matches!(*mode, "audit" | "batch"))
+    {
+        let root = tempfile::tempdir()?;
+        migration::extract(root.path())?;
+        let status = Command::new("node")
+            .arg(root.path().join("mobile.mjs"))
+            .arg(mode)
+            .args(&args[2..])
+            .status()
+            .context("The mobile translator needs Node 22 or later")?;
+        root.close()?;
+        std::process::exit(status.code().unwrap_or(1));
     }
     if let Some(
         op @ ("migrate" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"

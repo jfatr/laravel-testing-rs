@@ -40,6 +40,8 @@ include = [
     "migration/unit-bench.php",
     "migration/unit-audit.php",
     "migration/unit-build.php",
+    "migration/mobile.mjs",
+    "migration/mobile/*.mjs",
     "migration/octane.php",
     "migration/source.php",
     "migration/runner/*.php",
@@ -60,7 +62,8 @@ path = "src/main.rs"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = "0.2.0"
+# The mobile API isn't in a release yet: https://github.com/jfatr/laravel-browser-rs/pull/10.
+laravel-browser-rs = { version = "0.2.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "6d598cfebefb3036fed6671751892f8ab0b07c07" }
 laravel-testing-macros = { path = "macros", version = "0.1.0" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
@@ -79,6 +82,8 @@ rustls = {version="0.23", default-features=false,features=["ring","std"]}
 
 [features]
 octane-lab = []
+# Compiles tests/mobile.rs, which runs in a simulator or an emulator.
+mobile-lab = []
 
 # The suite build compiles migration/unit as its own crate, which exports the macros.
 [lints.rust]
@@ -91,6 +96,10 @@ required-features = ["octane-lab"]
 [[test]]
 name = "isolated"
 required-features = ["octane-lab"]
+
+[[test]]
+name = "mobile"
+required-features = ["mobile-lab"]
 
 [[test]]
 name = "recovery"

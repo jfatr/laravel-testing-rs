@@ -1,0 +1,6 @@
+{
+  "clean_start": ["cancelShipments"],
+  "data": ["openApi", "cancelShipments"],
+  "given": {"given.e2e.ts": {"table": "An article named «Mesa»."}},
+  "needs": {"needs.e2e.ts": "the article of an earlier file"}
+}

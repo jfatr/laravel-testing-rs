@@ -15,6 +15,11 @@ $app->register(Illuminate\Bus\BusServiceProvider::class);
 $app->register(Illuminate\Queue\QueueServiceProvider::class);
 Facade::setFacadeApplication($app);
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+require_once __DIR__.'/src/Data.php';
+if (TestingBridge\Data::asks()) {
+    TestingBridge\Data::answer(__DIR__.'/mobile-data.php');
+    return;
+}
 Bridge::install($app, recordQueue: $path !== '/queue-mode');
 
 class DemoRecipient { public function getKey(): int { return 12; } }

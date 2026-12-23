@@ -1,0 +1,262 @@
+{
+  "sources": {
+    "data.e2e.ts": "628514b3a9523e2f2cfb77d042c3d90e8cf4a33af7cc83b76f1a27bcb090eb81",
+    "given.e2e.ts": "a018822c5d99ceb56c1da9c353a5ab45c58765e83ecfa3f88ee95a9896dea8b0",
+    "needs.e2e.ts": "f6bfceb9e19720f276fed1fa67825ee3853fb0e65a47e74d85d3124155797737",
+    "review.e2e.ts": "65be3a93b77f4037a8b8a4a443fc8f8b66431fadcecc2064063f81aa6a84c78a",
+    "table.e2e.ts": "fbfff5270e0d793a2e1706732adc8e78600572d363ea2c110612a0f53d04df46"
+  },
+  "by_file": true,
+  "suite": "mobile",
+  "review": 8,
+  "cases": [
+    {
+      "file": "data.e2e.ts",
+      "line": 6,
+      "source": "test('makes its data and reads what the app stored', async ({screen}) => {\n  const api = await openApi();\n  let articleId = '';\n  const created: [string, string][] = [];\n  try {\n    articleId = await api.createArticle('Silla', 12.5);\n    const {id, orderNumber} = await api.createOrder({articleId, paidBy: 'card'});\n    created.push(['orders', id]);\n    await screen.getByText(orderNumber).tap();\n    await screen.getByText('Reembolsar').tap();\n\n    expect(await api.storedOrder(id)).toEqual({status: 'refunded', lines: 1, note: null});\n    const refund = await api.refundOf(id);\n    expect(refund).toMatchObject({total: 12.5});\n    await screen.getByText(refund?.number ?? '').tap();\n    await expect.poll(() => api.hasOrdersIn(2026), {timeout: 20_000, interval: 1_000}).toBe(false);\n  } finally {\n    for (const [type, id] of created.reverse()) await api.remove(type, id).catch(() => {});\n    if (articleId) await api.remove('articles', articleId);\n    await api.close();\n  }\n})",
+      "pest_name": "makes its data and reads what the app stored",
+      "rust": "data_e2e::it_makes_its_data_and_reads_what_the_app_stored",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 29,
+      "source": "test('reads fields of unknown type', async ({screen}) => {\n  const api = await openApi();\n  await screen.getByText('Borrar').tap();\n  const names = (await api.findArticles('Silla', true))\n    .filter((article) => Number(article.attributes?.price) === 12.5)\n    .map((article) => String(article.attributes?.name ?? ''));\n  expect(names).toEqual([]);\n  const any = await api.hasOrdersIn(2026).finally(() => api.close());\n  expect(any).toBe(true);\n})",
+      "pest_name": "reads fields of unknown type",
+      "rust": "data_e2e::it_reads_fields_of_unknown_type",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 40,
+      "source": "test('cancels what it sent', async ({screen}) => {\n  try {\n    await screen.getByText('Enviar').tap();\n    expect(await cancelShipments()).toContain({status: 'sent', branch: 'new'});\n  } finally {\n    await cancelShipments();\n  }\n})",
+      "pest_name": "cancels what it sent",
+      "rust": "data_e2e::it_cancels_what_it_sent",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 49,
+      "source": "test('goes on after it removes something', async ({screen}) => {\n  const api = await openApi();\n  const id = await api.createArticle('Banco', 3);\n  try {\n    await screen.getByText('Banco').tap();\n  } finally {\n    await api.remove('articles', id);\n  }\n  await screen.getByText('Sin artículos').tap();\n})",
+      "pest_name": "goes on after it removes something",
+      "rust": "data_e2e::it_goes_on_after_it_removes_something",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "given.e2e.ts",
+      "line": 9,
+      "source": "test('opens what an earlier file made and the project makes again', async ({screen}) => {\n  await screen.getByText('Mesa').tap();\n})",
+      "pest_name": "opens what an earlier file made and the project makes again",
+      "rust": "given_e2e::it_opens_what_an_earlier_file_made_and_the_project_makes_again",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "needs.e2e.ts",
+      "line": 3,
+      "test": "needs.e2e.ts:3",
+      "reason": "needs a factory: the article of an earlier file"
+    },
+    {
+      "status": "review",
+      "file": "support/api.ts",
+      "line": 6,
+      "test": "review.e2e.ts:6",
+      "reason": "send works outside of the app, with node:https",
+      "helper": "send"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 11,
+      "test": "review.e2e.ts:10",
+      "reason": "a regular expression that looks ahead or behind"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 15,
+      "test": "review.e2e.ts:14",
+      "reason": "expect(locator).not.toBeSelected"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 19,
+      "test": "review.e2e.ts:18",
+      "reason": "getByRole('radio')"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 23,
+      "test": "review.e2e.ts:22",
+      "reason": "device.setAirplaneMode"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 27,
+      "test": "review.e2e.ts:26",
+      "reason": "test.skip"
+    },
+    {
+      "file": "review.e2e.ts",
+      "line": 32,
+      "source": "test('is made', async ({screen}) => {\n    await screen.getByText('Pedir').tap();\n  })",
+      "pest_name": "an order is made",
+      "rust": "review_e2e::it_an_order_is_made",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 35,
+      "test": "review.e2e.ts:35",
+      "reason": "goes on from what the test before it left"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 9,
+      "source": "test('finds', async ({device, screen}) => {\n  await screen.getByTestId('id').tap();\n  await screen.getByText('Guardar', {visible: true}).tap();\n  await screen.getByText(/^\\d+,\\d{2} €$/i).tap();\n  await screen.getByLabel('Cerrar').tap();\n  await screen.getByPlaceholder('Buscar').tap();\n  await screen.getByDisplayValue('ana@example.test').tap();\n  await screen.getByRole('button', {name: 'Volver'}).tap();\n  await screen.getByRole('switch').tap();\n  await device.locator('role=ScrollView').getByText('Fila').first().tap();\n  await screen.getByTestId('row').filter({hasText: /curso/i}).last().tap();\n  await screen.getByTestId('row').filter({hasText: 'Mesa'}).first().tap();\n  await screen.getByTestId('row').filter({hasText: CUSTOMER.name}).first().tap();\n  await screen.getByTestId('row').nth(2).tap();\n})",
+      "pest_name": "finds",
+      "rust": "table_e2e::it_finds",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 25,
+      "source": "test('acts', {tags: ['smoke']}, async ({app, device, screen, platform}) => {\n  await signIn({app, device, screen, platform});\n  const field = screen.getByTestId('name');\n  await field.clear();\n  await field.fill(`E2E ${suffix(4)}`, {timeout: 10_000});\n  await field.pressSequentially('12,50');\n  await field.press('Enter');\n  await endEditing({device, platform}, field);\n  await field.tap({timeout: 1_500});\n  await field.tap({position: {x: 4, y: 8.5}});\n  await field.swipe({direction: 'left'});\n  await screen.tapAt({x: 10, y: 20});\n  await screen.swipe({from: {x: 2, y: 420}, to: {x: 320, y: 420}});\n  await screen.swipe({direction: 'up'});\n  await screen.scrollUntilVisible(field, {timeout: 15_000, direction: 'up'});\n  await screen.scrollUntilVisible(field);\n  await device.dismissKeyboard();\n  await device.openLink('shop:///orders');\n  await device.setPermission('location', 'deny');\n  await app.restart();\n  await app.back();\n})",
+      "pest_name": "acts",
+      "rust": "table_e2e::it_acts",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 50,
+      "source": "test('knows its platform', {platforms: PHONES}, async ({device, screen, platform}) => {\n  if (platform === 'ios') await screen.getByRole('button', {name: 'Confirm'}).tap();\n  else await device.locator('id=android:id/button1').tap();\n  await expect(screen.getByText(platform === 'android' ? 'Atrás' : 'Volver')).toBeVisible();\n  await expect(screen.getByText(`Desde ${platform}`)).toBeVisible();\n})",
+      "pest_name": "knows its platform",
+      "rust": "table_e2e::it_knows_its_platform",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 57,
+      "source": "test('reads what iOS says', async ({screen, platform}) => {\n  test.skip(platform !== 'ios', 'only iOS joins the labels of a card');\n  await screen.getByLabel('Silla, 12,50 €').tap();\n})",
+      "pest_name": "reads what iOS says",
+      "rust": "table_e2e::it_reads_what_i_os_says",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 62,
+      "source": "test('asserts', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  await expect(row).toBeVisible();\n  await expect(row).toBeVisible({timeout: 20_000});\n  await expect(row).toBeHidden();\n  await expect(row).not.toBeVisible();\n  await expect(row).toBeEnabled();\n  await expect(row).toBeDisabled();\n  await expect(row).toBeSelected();\n  await expect(row).toHaveCount(0);\n  await expect(row).toHaveText('Efectivo');\n  await expect(row).toHaveValue(/^\\d+$/);\n  await expect(row).toContainText(methodLabel('card'));\n  await expect(row).not.toContainText('Error');\n})",
+      "pest_name": "asserts",
+      "rust": "table_e2e::it_asserts",
+      "assertions": 12,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 78,
+      "source": "test('keeps the name it made', async ({screen}) => {\n  await screen.getByTestId('name').fill(CUSTOMER.name);\n  await expect(screen.getByText(CUSTOMER.name)).toBeVisible();\n})",
+      "pest_name": "keeps the name it made",
+      "rust": "table_e2e::it_keeps_the_name_it_made",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 83,
+      "source": "test('reads', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  const text = (await row.textContent()) ?? '';\n  expect(text.trim().toLowerCase()).toBe('efectivo');\n  expect(text).toMatch(/^\\d{2}\\/\\d{2}$/);\n  expect(await row.inputValue(), `the value of ${text}`).not.toBe('');\n  expect(await row.allTextContents()).toHaveLength(2);\n  expect(await row.count()).toBeGreaterThan(1);\n  if (await row.isVisible()) await row.tap();\n  const box = await row.boundingBox();\n  if (!box) throw new Error('no box');\n  await screen.tapAt({x: box.x + box.width / 2, y: box.y - 4});\n  await expect.poll(() => row.count(), {timeout: 10_000}).toBe(3);\n  await expect.poll(async () => (await row.textContent()) ?? '').toBe(text);\n})",
+      "pest_name": "reads",
+      "rust": "table_e2e::it_reads",
+      "assertions": 7,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 99,
+      "source": "test('tries', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  const save = screen.getByText('Guardar');\n  for (let attempt = 0; attempt < 3 && (await save.isVisible()); attempt++) {\n    await save.tap();\n    try {\n      await expect(row).toBeVisible({timeout: 5_000});\n      break;\n    } catch {\n      // Once more.\n    }\n  }\n  const missing = await row.textContent().catch(() => null);\n  if (missing) await row.tap();\n  await save.tap().catch(() => {});\n  try {\n    await row.tap();\n  } finally {\n    await save.tap();\n  }\n})",
+      "pest_name": "tries",
+      "rust": "table_e2e::it_tries",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 121,
+      "source": "test('waits for the bank', {skip: 'the bank has no test card'}, async ({screen}) => {\n  await screen.getByText('Pagar').tap();\n})",
+      "pest_name": "waits for the bank",
+      "rust": "table_e2e::it_waits_for_the_bank",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 131,
+      "source": "test(`cobra ${sale.title}`, {platforms: sale.platforms}, async ({screen}) => {\n    for (const option of sale.taps) await screen.getByText(option).tap();\n    if (sale.paid) await expect(screen.getByText('Pagado')).toBeVisible();\n  })",
+      "pest_name": "`cobra ${sale.title}`",
+      "rust": "table_e2e::it_cobra_saletitle",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 131,
+      "source": "test(`cobra ${sale.title}`, {platforms: sale.platforms}, async ({screen}) => {\n    for (const option of sale.taps) await screen.getByText(option).tap();\n    if (sale.paid) await expect(screen.getByText('Pagado')).toBeVisible();\n  })",
+      "pest_name": "`cobra ${sale.title}`",
+      "rust": "table_e2e::it_cobra_saletitle_2",
+      "assertions": 1,
+      "status": "generated"
+    }
+  ],
+  "dropped": {
+    "data.e2e.ts": [
+      {
+        "file": "data.e2e.ts",
+        "line": 22,
+        "reason": "a test starts without the data that others made"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 36,
+        "reason": "a test starts without the data that others made"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 44,
+        "reason": "a test starts without the data that others made"
+      }
+    ],
+    "given.e2e.ts": [
+      {
+        "file": "given.e2e.ts",
+        "line": 4,
+        "reason": "a test starts without the data that others made"
+      }
+    ],
+    "table.e2e.ts": [
+      {
+        "file": "support/steps.ts",
+        "line": 56,
+        "reason": "the app is already installed: each test starts with it new"
+      },
+      {
+        "file": "table.e2e.ts",
+        "line": 93,
+        "reason": "the value is always there"
+      }
+    ]
+  }
+}
