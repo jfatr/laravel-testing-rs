@@ -2075,10 +2075,238 @@ pub mod rust_backend {
         }
     }
 
+    /// PHP's ucfirst(): an ASCII letter only.
     pub fn ucfirst(value: &Value) -> Result<Value> {
-        let value = string(value)?;
-        let mut chars = value.chars();
-        Ok(text(&chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()))
+        let mut value = bytes_of(value)?;
+        if let Some(first) = value.first_mut() {
+            first.make_ascii_uppercase();
+        }
+        Ok(Text(value))
+    }
+
+    /// The number at the start of a PHP string.
+    struct Number {
+        int: i64,
+        float: f64,
+        /// An integer that fits: `int` holds it.
+        exact: bool,
+        /// An integer that doesn't fit, which PHP reads as a float.
+        overflows: bool,
+        /// How many bytes it takes, with the whitespace before it.
+        end: usize,
+    }
+
+    impl Number {
+        /// As `(int)` and `(float)` read "12abc": the number before the first other byte.
+        fn prefix(bytes: &[u8]) -> Option<Self> {
+            let digits = |from: usize| {
+                bytes[from.min(bytes.len())..].iter().take_while(|b| b.is_ascii_digit()).count()
+            };
+            let start = bytes.iter().take_while(|b| matches!(b, b' ' | b'\t'..=b'\r')).count();
+            let mut end = start + usize::from(matches!(bytes.get(start), Some(b'+' | b'-')));
+            let whole = digits(end);
+            end += whole;
+            let mut integer = true;
+            if bytes.get(end) == Some(&b'.') && whole + digits(end + 1) > 0 {
+                end += 1 + digits(end + 1);
+                integer = false;
+            } else if whole == 0 {
+                return None;
+            }
+            if matches!(bytes.get(end), Some(b'e' | b'E')) {
+                let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+                let exponent = digits(end + 1 + sign);
+                if exponent > 0 {
+                    end += 1 + sign + exponent;
+                    integer = false;
+                }
+            }
+            let number = std::str::from_utf8(&bytes[start..end]).ok()?;
+            let float: f64 = number.parse().ok()?;
+            // PHP reads the smallest integer as a float too.
+            let int = number.parse::<i64>().ok().filter(|int| integer && *int != i64::MIN);
+            Some(Number {
+                // A string's float saturates, unlike a float that PHP casts, and INF is 0.
+                int: int.unwrap_or(if float.is_finite() { float as i64 } else { 0 }),
+                float,
+                exact: int.is_some(),
+                overflows: integer && int.is_none(),
+                end,
+            })
+        }
+
+        /// A numeric string: nothing but the number, and whitespace around it.
+        fn read(bytes: &[u8]) -> Option<Self> {
+            Self::prefix(bytes)
+                .filter(|n| bytes[n.end..].iter().all(|b| matches!(b, b' ' | b'\t'..=b'\r')))
+        }
+    }
+
+    /// PHP's `==`, for every value; Value::loose_equals answers fewer, where the suite has PHP to
+    /// ask. None when PHP has to compare: an operand has a handle, or too many digits.
+    fn loosely_equal(a: &Value, b: &Value) -> Option<bool> {
+        Some(match (a, b) {
+            (Callback(_) | Object(_) | Stream(_), _) | (_, Callback(_) | Object(_) | Stream(_)) => {
+                return None;
+            }
+            (Text(text), Null) | (Null, Text(text)) => text.is_empty(),
+            (Bool(_) | Null, _) | (_, Bool(_) | Null) => a.truthy() == b.truthy(),
+            (Int(a), Int(b)) => a == b,
+            (Float(a), Float(b)) => a == b,
+            (Int(a), Float(b)) | (Float(b), Int(a)) => *a as f64 == *b,
+            (Text(a), Text(b)) => match (Number::read(a), Number::read(b)) {
+                (Some(x), Some(y)) if x.exact && y.exact => x.int == y.int && x.float == y.float,
+                // Two integers too large for PHP compare as text when their floats are equal.
+                (Some(x), Some(y)) if x.overflows && y.overflows && x.float == y.float => a == b,
+                (Some(x), Some(y)) if (x.overflows && y.exact) || (x.exact && y.overflows) => false,
+                (Some(x), Some(y)) if x.float == y.float && x.float.is_infinite() => a == b,
+                // PHP tells "92233720368547758080" from "92233720368547758082.", by their digits.
+                (Some(x), Some(y)) if x.overflows != y.overflows && x.float == y.float => return None,
+                (Some(x), Some(y)) => x.float == y.float,
+                _ => a == b,
+            },
+            (Int(n), Text(text)) | (Text(text), Int(n)) => match Number::read(text) {
+                Some(number) if number.exact => number.int == *n,
+                Some(number) => number.float == *n as f64,
+                None => false,
+            },
+            (Float(n), Text(text)) | (Text(text), Float(n)) => match Number::read(text) {
+                Some(number) => number.float == *n,
+                None => n.is_infinite() && php_float(*n).as_bytes() == text,
+            },
+            (Array(items), Array(others)) => {
+                if items.len() != others.len() {
+                    return Some(false);
+                }
+                for (key, item) in items {
+                    match b.plain_entry(key) {
+                        Some(found) if loosely_equal(item, found)? => {}
+                        _ => return Some(false),
+                    }
+                }
+                true
+            }
+            (Array(_), _) | (_, Array(_)) => false,
+        })
+    }
+
+    /// A float cast to an integer: PHP wraps it around 64 bits, and INF and NAN are 0.
+    fn float_to_int(number: f64) -> i64 {
+        if !number.is_finite() {
+            return 0;
+        }
+        let range = 18_446_744_073_709_551_616.0;
+        (number.trunc() % range) as i128 as i64
+    }
+
+    /// The key PHP gives an array for a value: "7" is 7, null is "".
+    fn array_key(value: &Value) -> Result<Value> {
+        Ok(match value {
+            Int(_) => value.clone(),
+            Text(bytes) => std::str::from_utf8(bytes).map(key_of).unwrap_or_else(|_| value.clone()),
+            Null => text(""),
+            Bool(flag) => Int(i64::from(*flag)),
+            other => return Err(format!("the array key {}", shown(other)).into()),
+        })
+    }
+
+    const JSON_UNESCAPED_SLASHES: i64 = 64;
+    const JSON_UNESCAPED_UNICODE: i64 = 256;
+    const JSON_PRESERVE_ZERO_FRACTION: i64 = 1024;
+    const JSON_THROW_ON_ERROR: i64 = 4_194_304;
+
+    /// PHP's json_encode(), with the flags above. encode_json writes the JSON that the database and
+    /// the application read, where the escapes don't matter; here a test can compare or sign the text.
+    fn php_json(value: &Value, flags: i64, out: &mut String) -> Result<()> {
+        use std::fmt::Write as _;
+        match value {
+            Float(number) if number.is_finite() => out.push_str(&json_float(*number, flags & JSON_PRESERVE_ZERO_FRACTION != 0)),
+            Float(_) => return Err("json_encode() of INF or NAN".into()),
+            Text(bytes) => {
+                out.push('"');
+                for c in std::str::from_utf8(bytes).map_err(|_| "json_encode() of bytes that aren't UTF-8")?.chars() {
+                    match c {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '/' if flags & JSON_UNESCAPED_SLASHES == 0 => out.push_str("\\/"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        '\u{8}' => out.push_str("\\b"),
+                        '\u{c}' => out.push_str("\\f"),
+                        // JSON_UNESCAPED_UNICODE leaves the line separators escaped.
+                        c if c < ' ' || (!c.is_ascii() && (flags & JSON_UNESCAPED_UNICODE == 0 || matches!(c, '\u{2028}' | '\u{2029}'))) => {
+                            for unit in c.encode_utf16(&mut [0; 2]) {
+                                write!(out, "\\u{unit:04x}")?;
+                            }
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+            Array(items) => {
+                let list = value.is_list();
+                out.push(if list { '[' } else { '{' });
+                for (i, (key, item)) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !list {
+                        php_json(&Text(bytes_of(key)?), flags, out)?;
+                        out.push(':');
+                    }
+                    php_json(item, flags, out)?;
+                }
+                out.push(if list { ']' } else { '}' });
+            }
+            other => encode_json(other, out)?,
+        }
+        Ok(())
+    }
+
+    /// A float as json_encode() writes it: the shortest digits that read back as the same number.
+    fn json_float(number: f64, zero_fraction: bool) -> String {
+        let (mantissa, exponent) = format!("{number:e}").split_once('e').map(|(m, e)| (m.to_owned(), e.parse::<i32>().unwrap_or(0))).unwrap_or_default();
+        if (-4..17).contains(&exponent) {
+            let plain = number.to_string();
+            return if zero_fraction && !plain.contains('.') { plain + ".0" } else { plain };
+        }
+        let point = if mantissa.contains('.') { "" } else { ".0" };
+        format!("{mantissa}{point}e{}{}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+
+    /// The largest or smallest of some numbers, the first of the equal ones.
+    fn extreme<'a>(largest: bool, mut values: impl Iterator<Item = &'a Value>) -> Result<Value> {
+        let mut best = values.next().ok_or("no values")?;
+        best.number()?;
+        for value in values {
+            let ordering = value.number()?.partial_cmp(&best.number()?).ok_or("a comparison with NAN")?;
+            if if largest { ordering.is_gt() } else { ordering.is_lt() } {
+                best = value;
+            }
+        }
+        Ok(best.clone())
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() { Some(0) } else { haystack.windows(needle.len()).position(|part| part == needle) }
+    }
+
+    /// The parts of a string around each separator, which isn't empty.
+    fn split_bytes<'a>(mut value: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
+        let mut parts = Vec::new();
+        while let Some(at) = find_bytes(value, separator) {
+            parts.push(&value[..at]);
+            value = &value[at + separator.len()..];
+        }
+        parts.push(value);
+        parts
+    }
+
+    /// str_replace() of one search; an empty one replaces nothing.
+    fn replace_bytes(subject: Vec<u8>, search: &[u8], replacement: &[u8]) -> Vec<u8> {
+        if search.is_empty() { subject } else { split_bytes(&subject, search).join(replacement) }
     }
 
     pub fn array_items(value: Value) -> Vec<(Value, Value)> {
@@ -3135,7 +3363,7 @@ pub mod rust_backend {
                     }
                     _ if self.eat("(") => Expr::Call(name, self.arguments()?),
                     _ => match name.trim_start_matches('\\') {
-                        // json_encode's flags change nothing this evaluator encodes, but PRETTY_PRINT.
+                        // json_encode()'s flags; any other needs PHP.
                         "JSON_THROW_ON_ERROR" => Expr::Literal(Int(4_194_304)),
                         "JSON_UNESCAPED_SLASHES" => Expr::Literal(Int(64)),
                         "JSON_UNESCAPED_UNICODE" => Expr::Literal(Int(256)),
@@ -3714,8 +3942,8 @@ pub mod rust_backend {
                     let (result, written) = match name.as_str() {
                         "parse_str" => (Null, parse_query(&string(&values[0])?)),
                         _ => {
-                            let groups = preg_match(&string(&values[0])?, &string(&values[1])?)?;
-                            (Int(groups.is_some() as i64), Array(groups.unwrap_or_default().into_iter().enumerate().map(|(index, group)| (Int(index as i64), group)).collect()))
+                            let groups = preg_match(&string(&values[0])?, &bytes_of(&values[1])?)?;
+                            (Int(groups.is_some() as i64), Array(groups.unwrap_or_default()))
                         }
                     };
                     self.assign(&args[args.len() - 1], written)?;
@@ -3784,8 +4012,8 @@ pub mod rust_backend {
                         "." => Text([left.concat_bytes()?, right.concat_bytes()?].concat()),
                         "===" => Bool(left == right),
                         "!==" => Bool(left != right),
-                        "==" => Bool(left.loose_equals(&right).ok_or("a loose comparison")?),
-                        "!=" => Bool(!left.loose_equals(&right).ok_or("a loose comparison")?),
+                        "==" => Bool(loosely_equal(&left, &right).ok_or("a loose comparison")?),
+                        "!=" => Bool(!loosely_equal(&left, &right).ok_or("a loose comparison")?),
                         "&&" => Bool(left.truthy() && right.truthy()),
                         "||" => Bool(left.truthy() || right.truthy()),
                         "+" => left.binary("plus", right)?,
@@ -4127,28 +4355,32 @@ pub mod rust_backend {
                 config(&mut values)?;
                 Null
             }
-            ("(string)", [value]) => text(&string(value)?),
+            ("(string)" | "strval", [value]) => Text(bytes_of(value)?),
             // str_replace with lists: each search by the replacement at its place, or "".
             ("str_replace", [Array(searches), replace, subject]) => {
-                let mut subject = string(subject)?;
+                let mut subject = bytes_of(subject)?;
                 for (index, (_, search)) in searches.iter().enumerate() {
                     let replacement = match replace {
-                        Array(replacements) => replacements.get(index).map(|(_, value)| string(value)).transpose()?.unwrap_or_default(),
-                        other => string(other)?,
+                        Array(replacements) => replacements.get(index).map(|(_, value)| bytes_of(value)).transpose()?.unwrap_or_default(),
+                        other => bytes_of(other)?,
                     };
-                    subject = subject.replace(&string(search)?, &replacement);
+                    subject = replace_bytes(subject, &bytes_of(search)?, &replacement);
                 }
-                text(&subject)
+                Text(subject)
             }
-            ("str_replace", [search, replace, subject]) => text(&string(subject)?.replace(&string(search)?, &string(replace)?)),
+            ("str_replace", [search, replace, subject]) => Text(replace_bytes(bytes_of(subject)?, &bytes_of(search)?, &bytes_of(replace)?)),
             ("base64_encode", [value]) => text(&base64_encode(&value.clone().concat_bytes()?)),
-            ("base64_decode", [value, ..]) => match base64_decode(&string(value)?) {
+            ("base64_decode", [value, rest @ ..]) if rest.len() <= 1 => match base64_decode(&bytes_of(value)?, rest.first().is_some_and(Value::truthy)) {
                 Some(bytes) => Text(bytes),
                 None => Bool(false),
             },
+            // Byte by byte, up to the shorter list; the last of a repeated byte counts.
             ("strtr", [subject, from, to]) => {
-                let (from, to): (Vec<char>, Vec<char>) = (string(from)?.chars().collect(), string(to)?.chars().collect());
-                text(&string(subject)?.chars().map(|c| from.iter().position(|f| *f == c).and_then(|at| to.get(at)).copied().unwrap_or(c)).collect::<String>())
+                let mut table: Vec<u8> = (0..=255).collect();
+                for (from, to) in bytes_of(from)?.into_iter().zip(bytes_of(to)?) {
+                    table[usize::from(from)] = to;
+                }
+                Text(bytes_of(subject)?.into_iter().map(|byte| table[usize::from(byte)]).collect())
             }
             ("strtr", [subject, Array(pairs)]) => {
                 // The longest key first, as PHP replaces.
@@ -4173,10 +4405,14 @@ pub mod rust_backend {
                 text(&out)
             }
             ("(int)" | "(integer)", [value]) => match value {
-                Float(number) => Int(*number as i64),
+                Float(number) => Int(float_to_int(*number)),
                 Bool(flag) => Int(*flag as i64),
                 Null => Int(0),
-                Text(_) => Int(string(value)?.trim().parse::<f64>().map(|number| number as i64).unwrap_or(0)),
+                Text(bytes) => match Number::prefix(bytes) {
+                    // PHP reads "9223372036854775808e" as the smallest integer, not the largest.
+                    Some(number) if number.overflows && number.end < bytes.len() => return Err("an integer too large, with text after it".into()),
+                    number => Int(number.map_or(0, |number| number.int)),
+                },
                 other => Int(int_of(other)?),
             },
             // A number keeps its value: string() rounds a float to PHP's 14 digits.
@@ -4185,7 +4421,8 @@ pub mod rust_backend {
                 Int(number) => Float(*number as f64),
                 Bool(flag) => Float(f64::from(u8::from(*flag))),
                 Null => Float(0.0),
-                other => Float(string(other)?.trim().parse().unwrap_or(0.0)),
+                Text(bytes) => Float(Number::prefix(bytes).map_or(0.0, |number| number.float)),
+                other => return Err(format!("(float) of {}", shown(other)).into()),
             },
             ("(bool)" | "(boolean)", [value]) => Bool(value.truthy()),
             ("(array)", [value]) => match value {
@@ -4194,12 +4431,22 @@ pub mod rust_backend {
                 other => list![other.clone()],
             },
             ("urlencode" | "rawurlencode", [value]) => text(&url_encode(&string(value)?, name == "urlencode")),
-            ("json_encode", [value, ..]) if args.get(1).is_none_or(|flags| int_of(flags).is_ok_and(|flags| flags & 128 == 0)) => {
+            ("json_encode", [value, rest @ ..]) if rest.len() <= 1 => {
+                let flags = rest.first().map_or(Ok(0), int_of)?;
+                if flags & !(JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR) != 0 {
+                    return Err(format!("json_encode() with the flags {flags}").into());
+                }
                 let mut out = String::new();
-                encode_json(value, &mut out)?;
+                php_json(value, flags, &mut out)?;
                 text(&out)
             }
-            ("json_decode", [value, ..]) => parse_json(&value.clone().concat_bytes()?).unwrap_or(Null),
+            ("json_decode", [value, rest @ ..]) => match parse_json(&bytes_of(value)?) {
+                Some(found) => found,
+                None if rest.get(2).is_some_and(|flags| int_of(flags).is_ok_and(|flags| flags & JSON_THROW_ON_ERROR != 0)) => {
+                    return Err("json_decode() of invalid JSON, which throws".into());
+                }
+                None => Null,
+            },
             ("count", [Array(items)]) => Int(items.len() as i64),
             ("is_int", [value]) => Bool(matches!(value, Int(_))),
             ("is_float", [value]) => Bool(matches!(value, Float(_))),
@@ -4207,25 +4454,16 @@ pub mod rust_backend {
             ("is_bool", [value]) => Bool(matches!(value, Bool(_))),
             ("is_array", [value]) => Bool(matches!(value, Array(_))),
             ("is_numeric", [value]) => Bool(match value {
-                Int(_) | Float(_) => true,
-                Text(_) => string(value)?.trim().parse::<f64>().is_ok(),
-                _ => false,
+                Text(bytes) => Number::read(bytes).is_some(),
+                other => other.numeric(),
             }),
             ("intval", [value]) => function("(int)", vec![value.clone()])?,
-            ("strval", [value]) => text(&string(value)?),
             ("abs", [Int(number)]) => Int(number.abs()),
             ("abs", [value]) => Float(value.number()?.abs()),
-            ("max" | "min", [Array(items)]) => function(name, items.iter().map(|(_, item)| item.clone()).collect())?,
-            ("max" | "min", [first, rest @ ..]) => {
-                let mut best = first.clone();
-                for value in rest {
-                    let ordering = value.number()?.partial_cmp(&best.number()?).ok_or("a comparison with NAN")?;
-                    if (name == "max" && ordering.is_gt()) || (name == "min" && ordering.is_lt()) {
-                        best = value.clone();
-                    }
-                }
-                best
-            }
+            ("max" | "min", [Array(items)]) if !items.is_empty() => extreme(name == "max", items.iter().map(|(_, item)| item))?,
+            // Of two equal numbers, 1 and 1.0, min() gives the second since PHP 8.4.
+            ("min", [first, second]) => extreme(false, [second, first].into_iter())?,
+            ("max" | "min", [_, _, ..]) => extreme(name == "max", args.iter())?,
             ("array_sum", [Array(items)]) => {
                 let mut sum = Int(0);
                 for (_, item) in items {
@@ -4251,7 +4489,7 @@ pub mod rust_backend {
                 }
                 Array(out)
             }
-            ("array_key_exists", [key, Array(_)]) => Bool(args[1].plain_entry(key).is_some()),
+            ("array_key_exists", [key, Array(_)]) => Bool(args[1].plain_entry(&array_key(key)?).is_some()),
             ("array_column", [Array(rows), column]) => Array(
                 rows.iter()
                     .filter_map(|(_, row)| row.plain_entry(column).cloned())
@@ -4259,14 +4497,21 @@ pub mod rust_backend {
                     .map(|(index, value)| (Int(index as i64), value))
                     .collect(),
             ),
-            ("range", [from, to]) => Array((int_of(from)?..=int_of(to)?).enumerate().map(|(index, value)| (Int(index as i64), Int(value))).collect()),
+            ("range", [from, to]) => {
+                let (from, to) = (int_of(from)?, int_of(to)?);
+                let numbers: Vec<i64> = if from <= to { (from..=to).collect() } else { (to..=from).rev().collect() };
+                Array(numbers.into_iter().enumerate().map(|(index, value)| (Int(index as i64), Int(value))).collect())
+            }
             ("implode", [glue, Array(items)]) => {
-                let parts: Vec<String> = items.iter().map(|(_, item)| string(item)).collect::<Result<_>>()?;
-                text(&parts.join(&string(glue)?))
+                let parts: Vec<Vec<u8>> = items.iter().map(|(_, item)| bytes_of(item)).collect::<Result<_>>()?;
+                Text(parts.join(&bytes_of(glue)?[..]))
             }
             ("explode", [separator, value]) => {
-                let (separator, value) = (string(separator)?, string(value)?);
-                Array(value.split(separator.as_str()).enumerate().map(|(index, part)| (Int(index as i64), text(part))).collect())
+                let (separator, value) = (bytes_of(separator)?, bytes_of(value)?);
+                if separator.is_empty() {
+                    return Err("explode() with an empty separator, which throws".into());
+                }
+                Array(split_bytes(&value, &separator).into_iter().enumerate().map(|(index, part)| (Int(index as i64), Text(part.to_vec()))).collect())
             }
             ("sprintf", [format, values @ ..]) => {
                 let format = string(format)?;
@@ -4284,14 +4529,16 @@ pub mod rust_backend {
                     while let Some(digit) = chars.next_if(char::is_ascii_digit) {
                         width = width * 10 + digit.to_digit(10).unwrap_or(0) as usize;
                     }
-                    let piece = match chars.next() {
+                    let kind = chars.next();
+                    let piece = match kind {
                         Some('%') => "%".to_owned(),
                         Some('s') => string(values.next().ok_or("sprintf() needs more values")?)?,
                         Some('d') => function("(int)", vec![values.next().ok_or("sprintf() needs more values")?.clone()]).and_then(|value| string(&value))?,
                         other => return Err(format!("sprintf() with %{}", other.unwrap_or(' ')).into()),
                     };
-                    let pad = width.saturating_sub(piece.chars().count());
-                    match (zero, piece.strip_prefix('-')) {
+                    // The width counts bytes, and only a number keeps its sign before the zeros.
+                    let pad = if kind == Some('%') { 0 } else { width.saturating_sub(piece.len()) };
+                    match (zero, piece.strip_prefix('-').filter(|_| kind == Some('d'))) {
                         (true, Some(digits)) => out.push_str(&format!("-{}{digits}", "0".repeat(pad))),
                         (true, None) => out.push_str(&format!("{}{piece}", "0".repeat(pad))),
                         (false, _) => out.push_str(&format!("{}{piece}", " ".repeat(pad))),
@@ -4299,11 +4546,11 @@ pub mod rust_backend {
                 }
                 text(&out)
             }
-            ("str_contains", [haystack, needle]) => Bool(string(haystack)?.contains(&string(needle)?)),
+            ("str_contains", [haystack, needle]) => Bool(find_bytes(&bytes_of(haystack)?, &bytes_of(needle)?).is_some()),
             ("strtok", [subject, delimiters]) => {
-                let (subject, delimiters) = (string(subject)?, string(delimiters)?);
-                match subject.split(|c: char| delimiters.contains(c)).find(|token| !token.is_empty()) {
-                    Some(token) => text(token),
+                let (subject, delimiters) = (bytes_of(subject)?, bytes_of(delimiters)?);
+                match subject.split(|byte| delimiters.contains(byte)).find(|token| !token.is_empty()) {
+                    Some(token) => Text(token.to_vec()),
                     None => Bool(false),
                 }
             }
@@ -4337,44 +4584,23 @@ pub mod rust_backend {
             ("crc32", [value]) => Int(i64::from(crc32(&value.clone().concat_bytes()?))),
             // fake(): the Faker generator, whose methods the steps call.
             ("fake", []) => array!["__faker" => Null],
-            ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &string(subject)?)?.is_some() as i64),
-            ("preg_replace", [pattern, replacement, subject]) => {
-                // PHP's $1 and \1 are the regex crate's ${1}.
-                let replacement = string(replacement)?;
-                let mut out = String::new();
-                let mut chars = replacement.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if (c == '$' || c == '\\') && chars.peek().is_some_and(char::is_ascii_digit) {
-                        out.push_str("${");
-                        while let Some(digit) = chars.next_if(char::is_ascii_digit) {
-                            out.push(digit);
-                        }
-                        out.push('}');
-                    } else if c == '$' {
-                        out.push_str("$$");
-                    } else {
-                        out.push(c);
-                    }
+            ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &bytes_of(subject)?)?.is_some() as i64),
+            ("preg_replace", [pattern, replacement, subject]) => Text(preg_replace(&string(pattern)?, &bytes_of(replacement)?, &bytes_of(subject)?)?),
+            // false for a URL PHP cannot split; -1 is every component.
+            ("parse_url", [url]) | ("parse_url", [url, Int(-1)]) => match parse_url(&bytes_of(url)?) {
+                None => Bool(false),
+                Some(parts) => {
+                    let names = ["scheme", "host", "port", "user", "pass", "path", "query", "fragment"];
+                    Array(names.into_iter().zip(parts).filter_map(|(name, part)| Some((text(name), part?))).collect())
                 }
-                text(&pcre(&string(pattern)?)?.replace_all(&string(subject)?, out.as_str()))
-            }
-            ("parse_url", [url]) => {
-                let parts = parse_url(&string(url)?);
-                let mut out = Vec::new();
-                for (index, name) in ["scheme", "host", "port", "user", "pass", "path", "query", "fragment"].into_iter().enumerate() {
-                    if let Some(part) = parts[index].clone() {
-                        out.push((text(name), part));
-                    }
-                }
-                Array(out)
-            }
-            ("parse_url", [url, Int(component)]) => {
-                let parts = parse_url(&string(url)?);
-                parts.get(*component as usize).cloned().flatten().unwrap_or(Null)
-            }
-            ("str_starts_with", [haystack, needle]) => Bool(string(haystack)?.starts_with(&string(needle)?)),
-            ("str_ends_with", [haystack, needle]) => Bool(string(haystack)?.ends_with(&string(needle)?)),
-            ("strlen", [value]) => Int(string(value)?.len() as i64),
+            },
+            ("parse_url", [url, Int(component @ 0..=7)]) => match parse_url(&bytes_of(url)?) {
+                None => Bool(false),
+                Some(parts) => parts[*component as usize].clone().unwrap_or(Null),
+            },
+            ("str_starts_with", [haystack, needle]) => Bool(bytes_of(haystack)?.starts_with(&bytes_of(needle)?)),
+            ("str_ends_with", [haystack, needle]) => Bool(bytes_of(haystack)?.ends_with(&bytes_of(needle)?)),
+            ("strlen", [value]) => Int(bytes_of(value)?.len() as i64),
             // uniqid(): unique in the case, as the tests use it.
             ("uniqid", _) => {
                 let prefix = match args.first() {
@@ -4385,19 +4611,25 @@ pub mod rust_backend {
             }
             ("hash", [algorithm, data]) if string(algorithm)? == "sha256" => text(&sha256_hex(&bytes_of(data)?)),
             ("hash_hmac", [algorithm, data, key]) if string(algorithm)? == "sha256" => text(&hmac_sha256_hex(&bytes_of(key)?, &bytes_of(data)?)),
-            ("strtoupper", [value]) => text(&string(value)?.to_uppercase()),
-            ("strtolower", [value]) => text(&string(value)?.to_lowercase()),
-            ("ucfirst", [value]) => {
-                let value = string(value)?;
-                let mut chars = value.chars();
-                text(&chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default())
-            }
-            ("str_repeat", [value, Int(times)]) => text(&string(value)?.repeat((*times).max(0) as usize)),
-            ("array_merge", _) => {
+            // ASCII letters only, since PHP 8: mb_strtoupper() reads the others.
+            ("strtoupper", [value]) => Text(bytes_of(value)?.to_ascii_uppercase()),
+            ("strtolower", [value]) => Text(bytes_of(value)?.to_ascii_lowercase()),
+            ("ucfirst", [value]) => ucfirst(value)?,
+            ("str_repeat", [value, Int(times)]) => Text(bytes_of(value)?.repeat(usize::try_from(*times).map_err(|_| "str_repeat() of a negative count, which throws")?)),
+            ("array_merge", arrays) => {
+                // Integer keys start again from 0; a repeated name takes the last value.
                 let mut merged = Array(Vec::new());
-                for array in args {
-                    for (key, item) in array_items(array) {
-                        if let Int(_) = key { merged.push_item(item)? } else { merged.put(key, item)? }
+                let mut next = 0;
+                for array in arrays {
+                    let Array(items) = array else { return Err(format!("array_merge() of {}", shown(array)).into()) };
+                    for (key, item) in items {
+                        let key = if let Int(_) = key {
+                            next += 1;
+                            Int(next - 1)
+                        } else {
+                            key.clone()
+                        };
+                        merged.put(key, item.clone())?;
                     }
                 }
                 merged
@@ -4415,9 +4647,16 @@ pub mod rust_backend {
             ("collect", []) => Array(Vec::new()),
             ("array_values", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
             ("array_keys", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (key, _))| (Int(i as i64), key.clone())).collect()),
-            ("in_array", [needle, Array(items), ..]) => Bool(items.iter().any(|(_, item)| item == needle)),
+            ("in_array", [needle, Array(items), rest @ ..]) => {
+                let strict = rest.first().is_some_and(Value::truthy);
+                let mut found = false;
+                for (_, item) in items {
+                    found |= if strict { item == needle } else { loosely_equal(needle, item).ok_or("a loose comparison")? };
+                }
+                Bool(found)
+            }
             ("is_null", [value]) => Bool(*value == Null),
-            ("trim", [value]) => text(string(value)?.trim()),
+            ("ltrim" | "rtrim" | "trim", [value]) => Text(crate::trim_bytes(name, &bytes_of(value)?, b" \n\r\t\x0b\0").to_vec()),
             _ => return Err(format!("{name}()").into()),
         })
     }
@@ -4996,21 +5235,32 @@ pub mod rust_backend {
         out
     }
 
-    fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    /// base64_decode(): it skips what isn't base64, unless it is strict.
+    fn base64_decode(text: &[u8], strict: bool) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        let (mut buffer, mut bits) = (0u32, 0);
-        for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=') {
-            let value = match byte {
-                b'-' => 62,
-                b'_' => 63,
-                _ => BASE64.iter().position(|c| *c == byte)? as u32,
-            };
-            buffer = (buffer << 6) | value;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buffer >> bits) as u8);
+        let (mut buffer, mut count, mut padding) = (0u32, 0usize, 0);
+        for byte in text {
+            if *byte == b'=' {
+                padding += 1;
+                continue;
             }
+            let Some(value) = BASE64.iter().position(|c| c == byte) else {
+                if strict && !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                    return None;
+                }
+                continue;
+            };
+            if strict && padding > 0 {
+                return None;
+            }
+            buffer = (buffer << 6) | value as u32;
+            count += 1;
+            if count % 4 != 1 {
+                out.push((buffer >> (6 - 2 * ((count + 3) % 4))) as u8);
+            }
+        }
+        if strict && (count % 4 == 1 || (padding > 0 && (padding > 2 || (count + padding) % 4 != 0))) {
+            return None;
         }
         Some(out)
     }
@@ -5063,8 +5313,9 @@ pub mod rust_backend {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// A PCRE pattern of preg_match(), `~...~flags`, as the regex crate reads it.
-    fn pcre(pattern: &str) -> Result<regex::Regex> {
+    /// A PCRE pattern, `~...~flags`, as the regex crate reads it: over bytes, where \w, \d and \s are
+    /// ASCII without the flag u. What the crate would match otherwise needs PHP.
+    fn pcre(pattern: &str, subject: &[u8]) -> Result<regex::bytes::Regex> {
         let delimiter = pattern.chars().next().ok_or("an empty pattern")?;
         let closing = match delimiter {
             '(' => ')',
@@ -5075,69 +5326,263 @@ pub mod rust_backend {
         };
         let end = pattern.rfind(closing).filter(|end| *end > 0).ok_or("a pattern without its closing delimiter")?;
         let (body, flags) = (&pattern[delimiter.len_utf8()..end], &pattern[end + closing.len_utf8()..]);
-        let mut inline = String::new();
+        let unicode = flags.contains('u');
+        let mut regex = regex::bytes::RegexBuilder::new(body);
+        regex.unicode(unicode);
         for flag in flags.chars() {
             match flag {
-                'i' | 'm' | 's' | 'x' => inline.push(flag),
-                'u' | 'D' => {}
+                'i' => regex.case_insensitive(true),
+                'm' => regex.multi_line(true),
+                's' => regex.dot_matches_new_line(true),
+                'x' => regex.ignore_whitespace(true),
+                'u' | 'D' => &mut regex,
                 other => return Err(format!("the pattern flag {other}").into()),
+            };
+        }
+        // PCRE's $ also matches before a last line break.
+        if body.contains('$') && !flags.contains(['m', 'D']) && subject.ends_with(b"\n") {
+            return Err("a pattern with $ on a text that ends in a line break".into());
+        }
+        if unicode && std::str::from_utf8(subject).is_err() {
+            return Err("a pattern with the flag u on bytes that aren't UTF-8".into());
+        }
+        // Without u, PCRE reads a letter such as é as its bytes: é+ repeats only the last one.
+        if !unicode && !body.is_ascii() {
+            return Err("a pattern with letters outside ASCII and no flag u".into());
+        }
+        // Operators of the crate's character classes, which PCRE reads as characters.
+        if ["&&", "--", "~~"].iter().any(|operator| body.contains(operator)) {
+            return Err("a character class that only PCRE reads".into());
+        }
+        Ok(regex.build()?)
+    }
+
+    /// preg_match()'s groups, the whole match first, a named one also under its name. PHP leaves out
+    /// the last groups that didn't match; one before them is "".
+    fn preg_match(pattern: &str, subject: &[u8]) -> Result<Option<Vec<(Value, Value)>>> {
+        let regex = pcre(pattern, subject)?;
+        Ok(regex.captures(subject).map(|captures| {
+            let last = (0..captures.len()).rev().find(|index| captures.get(*index).is_some()).unwrap_or(0);
+            let mut groups = Vec::new();
+            for (index, name) in regex.capture_names().enumerate().take(last + 1) {
+                let group = Text(captures.get(index).map_or(Vec::new(), |group| group.as_bytes().to_vec()));
+                if let Some(name) = name {
+                    groups.push((text(name), group.clone()));
+                }
+                groups.push((Int(index as i64), group));
+            }
+            groups
+        }))
+    }
+
+    enum Piece {
+        Byte(u8),
+        Group(usize),
+    }
+
+    /// preg_replace()'s replacement: $1, \1 and ${1} are groups, up to two digits, and a backslash
+    /// before $ or \ leaves it as it is.
+    fn replacement_pieces(replacement: &[u8]) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        let mut escaping = false;
+        while at < replacement.len() {
+            let byte = replacement[at];
+            if matches!(byte, b'$' | b'\\') {
+                if escaping {
+                    pieces.pop();
+                    pieces.push(Piece::Byte(byte));
+                    escaping = false;
+                    at += 1;
+                    continue;
+                }
+                if let Some((group, end)) = group_reference(replacement, at) {
+                    pieces.push(Piece::Group(group));
+                    at = end;
+                    continue;
+                }
+            }
+            pieces.push(Piece::Byte(byte));
+            escaping = byte == b'\\';
+            at += 1;
+        }
+        pieces
+    }
+
+    /// The group that $1, \1 or ${1} names at a place, and where it ends.
+    fn group_reference(replacement: &[u8], at: usize) -> Option<(usize, usize)> {
+        let brace = replacement[at] == b'$' && replacement.get(at + 1) == Some(&b'{');
+        let start = at + 1 + usize::from(brace);
+        let digits = replacement.get(start..)?.iter().take(2).take_while(|byte| byte.is_ascii_digit()).count();
+        let group = std::str::from_utf8(&replacement[start..start + digits]).ok()?.parse().ok()?;
+        let end = start + digits;
+        if brace && replacement.get(end) != Some(&b'}') {
+            return None;
+        }
+        Some((group, end + usize::from(brace)))
+    }
+
+    fn preg_replace(pattern: &str, replacement: &[u8], subject: &[u8]) -> Result<Vec<u8>> {
+        let regex = pcre(pattern, subject)?;
+        // PCRE also takes an empty match right after another one, and tries a longer one where it
+        // found an empty one. Neither shows when the matches are only removed.
+        let alternatives = ["|", "*?", "+?", "??", "}?"].iter().any(|operator| pattern.contains(operator));
+        if !replacement.is_empty() || alternatives {
+            for found in regex.find_iter(subject) {
+                if found.is_empty() || regex.find_at(subject, found.end()).is_some_and(|next| next.is_empty() && next.start() == found.end()) {
+                    return Err("preg_replace() of a pattern that matches an empty text".into());
+                }
             }
         }
-        let body = if inline.is_empty() { body.to_owned() } else { format!("(?{inline}){body}") };
-        Ok(regex::Regex::new(&body)?)
+        let pieces = replacement_pieces(replacement);
+        Ok(regex
+            .replace_all(subject, |captures: &regex::bytes::Captures| {
+                let mut out = Vec::new();
+                for piece in &pieces {
+                    match piece {
+                        Piece::Byte(byte) => out.push(*byte),
+                        Piece::Group(group) => out.extend_from_slice(captures.get(*group).map_or(&b""[..], |group| group.as_bytes())),
+                    }
+                }
+                out
+            })
+            .into_owned())
     }
 
-    /// preg_match()'s groups, the whole match first; an unmatched group is "".
-    fn preg_match(pattern: &str, subject: &str) -> Result<Option<Vec<Value>>> {
-        Ok(pcre(pattern)?.captures(subject).map(|captures| captures.iter().map(|group| text(group.map_or("", |group| group.as_str()))).collect()))
-    }
-
-    /// The parts of a URL as PHP's parse_url() splits it: scheme, host, port, user, pass, path,
-    /// query and fragment, each absent when the URL has none.
-    fn parse_url(url: &str) -> [Option<Value>; 8] {
+    /// The parts of a URL as PHP's parse_url() splits it (php_url_parse_ex2): scheme, host, port,
+    /// user, pass, path, query and fragment. None when PHP answers false.
+    fn parse_url(url: &[u8]) -> Option<[Option<Value>; 8]> {
+        const SCHEME: usize = 0;
+        const HOST: usize = 1;
+        const PORT: usize = 2;
+        const USER: usize = 3;
+        const PASS: usize = 4;
+        const PATH: usize = 5;
+        const QUERY: usize = 6;
+        const FRAGMENT: usize = 7;
+        // Where the text goes on: at the host, at the path, or at a port after the first colon.
+        enum Next {
+            Host(usize),
+            Path(usize),
+            Port(usize),
+        }
+        // PHP writes control characters as _.
+        let part = |bytes: &[u8]| Some(Text(bytes.iter().map(|byte| if byte.is_ascii_control() { b'_' } else { *byte }).collect()));
+        // strtol(): the digits before the first other byte, after whitespace and a sign.
+        let port_of = |port: &[u8]| {
+            let port = port.trim_ascii_start();
+            let digits = port.strip_prefix(b"+").unwrap_or(port);
+            let digits = &digits[..digits.iter().take_while(|byte| byte.is_ascii_digit()).count()];
+            std::str::from_utf8(digits).ok()?.parse::<i64>().ok().filter(|port| *port <= 65535)
+        };
+        let count_digits = |from: usize, most: usize| url[from..].iter().take(most).take_while(|byte| byte.is_ascii_digit()).count();
         let mut parts: [Option<Value>; 8] = Default::default();
-        let (rest, fragment) = match url.split_once('#') {
-            Some((rest, fragment)) => (rest, Some(fragment)),
-            None => (url, None),
-        };
-        let (rest, query) = match rest.split_once('?') {
-            Some((rest, query)) => (rest, Some(query)),
-            None => (rest, None),
-        };
-        let mut path = rest;
-        if let Some((scheme, after)) = rest.split_once("://") {
-            parts[0] = Some(text(scheme));
-            let (authority, tail) = match after.find('/') {
-                Some(at) => (&after[..at], &after[at..]),
-                None => (after, ""),
-            };
-            path = tail;
-            let host = match authority.rsplit_once('@') {
-                Some((login, host)) => {
-                    let (user, pass) = match login.split_once(':') {
-                        Some((user, pass)) => (user, Some(pass)),
-                        None => (login, None),
-                    };
-                    parts[3] = Some(text(user));
-                    parts[4] = pass.map(text);
-                    host
+        let relative = url.starts_with(b"//");
+        let next = match url.iter().position(|byte| *byte == b':') {
+            Some(0) => Next::Port(0),
+            Some(colon) if !url[..colon].iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-')) => {
+                let query = url.iter().position(|byte| matches!(byte, b'?' | b'#')).unwrap_or(url.len());
+                if colon + 1 < url.len() && colon < query {
+                    Next::Port(colon)
+                } else if relative {
+                    Next::Host(2)
+                } else {
+                    Next::Path(0)
                 }
-                None => authority,
-            };
-            match host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()) {
-                Some((host, port)) => {
-                    parts[1] = Some(text(host));
-                    parts[2] = Some(Int(port.parse::<i64>().unwrap_or_default()));
+            }
+            Some(colon) if colon + 1 == url.len() => {
+                parts[SCHEME] = part(&url[..colon]);
+                return Some(parts);
+            }
+            Some(colon) if url[colon + 1] != b'/' => {
+                // a.com:80 has a port; mailto:a@b.com, a scheme.
+                let end = colon + 1 + count_digits(colon + 1, 6);
+                if end - colon < 7 && url.get(end).is_none_or(|byte| *byte == b'/') {
+                    Next::Port(colon)
+                } else {
+                    parts[SCHEME] = part(&url[..colon]);
+                    Next::Path(colon + 1)
                 }
-                None => parts[1] = Some(text(host)),
+            }
+            Some(colon) => {
+                parts[SCHEME] = part(&url[..colon]);
+                if url.get(colon + 2) != Some(&b'/') {
+                    Next::Path(colon + 1)
+                } else if url[..colon].eq_ignore_ascii_case(b"file") && url.get(colon + 3) == Some(&b'/') {
+                    // file:///c:/file.txt
+                    Next::Path(if url.get(colon + 5) == Some(&b':') { colon + 4 } else { colon + 3 })
+                } else {
+                    Next::Host(colon + 3)
+                }
+            }
+            None if relative => Next::Host(2),
+            None => Next::Path(0),
+        };
+        let next = match next {
+            Next::Port(colon) => {
+                let digits = count_digits(colon + 1, 6);
+                let end = colon + 1 + digits;
+                if (1..6).contains(&digits) && url.get(end).is_none_or(|byte| *byte == b'/') {
+                    parts[PORT] = Some(Int(port_of(&url[colon + 1..end])?));
+                    Next::Host(if relative { 2 } else { 0 })
+                } else if digits == 0 && end == url.len() {
+                    return None;
+                } else if relative {
+                    Next::Host(2)
+                } else {
+                    Next::Path(0)
+                }
+            }
+            other => other,
+        };
+        let path = match next {
+            Next::Path(at) => at,
+            Next::Port(at) | Next::Host(at) => {
+                let end = url[at..].iter().position(|byte| matches!(byte, b'/' | b'?' | b'#')).map_or(url.len(), |found| at + found);
+                let mut host = &url[at..end];
+                if let Some(login) = host.iter().rposition(|byte| *byte == b'@') {
+                    match host[..login].iter().position(|byte| *byte == b':') {
+                        Some(colon) => {
+                            parts[USER] = part(&host[..colon]);
+                            parts[PASS] = part(&host[colon + 1..login]);
+                        }
+                        None => parts[USER] = part(&host[..login]),
+                    }
+                    host = &host[login + 1..];
+                }
+                // The colons of an IPv6 address, [::1], start no port.
+                let ipv6 = host.starts_with(b"[") && host.ends_with(b"]");
+                if let Some(colon) = host.iter().rposition(|byte| *byte == b':').filter(|_| !ipv6) {
+                    let port = &host[colon + 1..];
+                    if parts[PORT].is_none() && !port.is_empty() {
+                        if port.len() > 5 {
+                            return None;
+                        }
+                        parts[PORT] = Some(Int(port_of(port)?));
+                    }
+                    host = &host[..colon];
+                }
+                if host.is_empty() {
+                    return None;
+                }
+                parts[HOST] = part(host);
+                if end == url.len() {
+                    return Some(parts);
+                }
+                end
+            }
+        };
+        let mut rest = &url[path..];
+        for (index, mark) in [(FRAGMENT, b'#'), (QUERY, b'?')] {
+            if let Some(at) = rest.iter().position(|byte| *byte == mark) {
+                parts[index] = part(&rest[at + 1..]);
+                rest = &rest[..at];
             }
         }
-        if !path.is_empty() {
-            parts[5] = Some(text(path));
+        if !rest.is_empty() || path == url.len() {
+            parts[PATH] = part(rest);
         }
-        parts[6] = query.map(text);
-        parts[7] = fragment.map(text);
-        parts
+        Some(parts)
     }
 
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".

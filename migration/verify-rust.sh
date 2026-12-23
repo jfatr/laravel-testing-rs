@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run one Pest suite against a Laravel application and against its port to laravel-rust, both on
-# PostgreSQL: the only check that compiles migration/unit/backend.rs.
+# PostgreSQL. tests/php_functions.rs compares the PHP functions of migration/unit/backend.rs with PHP.
 # Usage: PATH="/path/to/postgresql/bin:$PATH" bash migration/verify-rust.sh
 # It needs initdb, pg_ctl, psql and pg_dump, PHP 8.4 or later with pdo_pgsql, Composer, cargo and
 # rustfmt. The PostgreSQL server is its own and goes with it. KEEP=1 keeps the folder.

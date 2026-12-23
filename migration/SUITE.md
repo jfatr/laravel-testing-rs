@@ -333,6 +333,8 @@ test application (`laravel::Application::scope`): a request step goes through
   `array_unique()`, `base64_encode()`/`base64_decode()`, `str_replace()` with lists and the
   public constants of the application's classes (`TaskEvent::NOTE`), which `factories.php` lists
   with its enums.
+  Those functions give what PHP 8.4 gives, or need PHP: `cargo test --test php_functions` compares
+  them with the `php` on PATH over random values.
 - **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
   (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
   are the helpers `Class->method`. `new` of another class needs PHP.
