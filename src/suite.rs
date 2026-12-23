@@ -2505,8 +2505,8 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cases, Timings, case_millis, digest, excludes_groups, known_cases, learn, merge_failed,
-        options, parse_size, prune_cache, read_results, read_timings, reuse,
+        Cases, Suite, Timings, case_millis, digest, excludes_groups, known_cases, learn,
+        merge_failed, options, parse_size, prune_cache, read_results, read_timings, reuse,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2890,6 +2890,95 @@ echo implode(' ',$out);
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             "home@one.test home@two.test one.test one.test solo"
+        );
+    }
+
+    // The laravel_tia extension reports the application's functions, never those of its vendor/ or of
+    // another folder, and tells apart code that PHP compiles at the address of code it just freed.
+    #[test]
+    fn the_tia_extension_records_the_functions_of_the_application() {
+        // The build takes php-config from PHP_CONFIG or PATH, and only the PHP it belongs to can load
+        // the extension. CI has both: there a difference is an error.
+        let version = |program: std::ffi::OsString, args: &[&str]| {
+            let output = std::process::Command::new(program).args(args).output();
+            output.map_or(String::new(), |output| {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            })
+        };
+        let config = std::env::var_os("PHP_CONFIG").unwrap_or_else(|| "php-config".into());
+        let (headers, php) = (
+            version(config, &["--version"]),
+            version("php".into(), &["-r", "echo PHP_VERSION;"]),
+        );
+        if headers != php {
+            let reason = format!("php-config is {headers:?} and php is {php:?}");
+            assert!(std::env::var_os("CI").is_none(), "{reason}");
+            eprintln!("Not tested: {reason}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("app/bootstrap/app.php", "<?php\n");
+        write("app/app/a.php", "<?php\nfunction ours() {\n}\n");
+        write("app/vendor/b.php", "<?php\nfunction package() {\n}\n");
+        write("app/vendor-local/c.php", "<?php\nfunction near() {\n}\n");
+        write("app-other/d.php", "<?php\nfunction outside() {\n}\n");
+        for n in 1..=8 {
+            let text = format!("<?php\n{}", "$n = strlen('x');\n".repeat(20));
+            write(&format!("app/storage/{n}.php"), &text);
+        }
+        write(
+            "laravel-testing.toml",
+            "root = \"app\"\ndatabase = \"app_test\"\n",
+        );
+        write(
+            "check.php",
+            r#"<?php
+$root = $argv[1];
+foreach (["$root/app/a.php","$root/vendor/b.php","$root/vendor-local/c.php","$root-other/d.php"] as $file) require $file;
+$take = static function () use ($root): array {
+    $lines = array_map(static fn($line)=>str_replace(["$root/","\t"],['',' '],preg_replace('/^\d+/','#',$line)),laravel_tia_take());
+    sort($lines);
+    return $lines;
+};
+laravel_tia_reset();
+ours(); package(); near(); outside();
+$out = [$take()];
+package(); ours(); ours();
+$out[] = $take();
+ours();
+laravel_tia_reset();
+$out[] = $take();
+// Without opcache PHP frees the code of each file, and compiles the next one at the same address.
+foreach (range(1,8) as $n) include "$root/storage/$n.php";
+$out[] = count($take());
+echo json_encode($out,JSON_UNESCAPED_SLASHES);
+"#,
+        );
+        let suite = Suite::load(&dir.path().join("laravel-testing.toml")).unwrap();
+        let library = suite.tia_extension(&dir.path().join("cache")).unwrap();
+        let output = std::process::Command::new("php")
+            .arg("-n")
+            .arg("-d")
+            .arg(format!("extension={}", library.display()))
+            .arg(dir.path().join("check.php"))
+            .arg(&suite.root)
+            .env("LARAVEL_TIA_ROOT", &suite.root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],8]"##
         );
     }
 }
