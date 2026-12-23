@@ -386,17 +386,38 @@ test application (`laravel::Application::scope`): a request step goes through
   too. laravel-rust lists what they recorded only in their `Debug` output (each record's type,
   whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
   listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
-  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`). The
-  assertions count what the fakes recorded: `assertSent`, `assertQueued`, `assertNotSent`,
-  `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`, `assertNothingOutgoing` and the
-  counts of Mail; `assertSentTo`, `assertNotSentTo`, `assertSentToTimes`, `assertNothingSentTo`,
+  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`), so two
+  jobs, two mailables or two notifications of `app/` with one short name need PHP, and so does
+  asking `Mail` or a selection of `Queue` for a name that no mailable or job of `app/` has or
+  extends, such as an alias. The class that a test names is read in full, by the imports of its
+  file. Not told apart are a class outside `app/` and a `#[job(name = "...")]` that ends like
+  another class or is one of laravel-rust's own names. A parent class or an interface names the
+  mailables and jobs of `app/` that extend it, where PHP asks for an instance: the assertions of
+  Mail, `Queue::fake([...])` and `fakeExcept([...])`. The assertions count what the fakes recorded:
+  `assertSent`, `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`,
+  `assertNothingQueued`, `assertNothingOutgoing` and the counts of Mail; `assertSentTo`,
+  `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`, `assertNothingSentTo`,
   `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
-  model matched by its `email` to the notification's mail addresses; `assertPushed`,
+  model matched by its `email` to the notification's mail addresses (after a change of its `email`
+  the notifications it had are not found, so `assertNotSentTo` passes); `assertPushed`,
   `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
-  `assertNothingPushed` of Queue and Bus. `Queue::fake([...])` and `fakeExcept([...])` record every
-  job, since laravel-rust selects jobs by their Rust type: a case whose application dispatched
-  a job that PHP would have let run needs PHP. A closure in an assertion needs PHP: it reads the
-  PHP mailable or notification, or a job's fields, which the fake doesn't list.
+  `assertNothingPushed` of Queue and Bus. Each recorded job counts for the fake that PHP would have
+  it in: Bus's when both are faked, and Queue's for the jobs of a batch, which Bus's keeps apart.
+  laravel-rust's fake records every job, also those that `Queue::fake([...])` and
+  `fakeExcept([...])` leave out, and names them without saying what they are, so a case needs PHP
+  when its application dispatched a job that PHP would have run (one the selection leaves out or,
+  with `Queue::fake()`, one that isn't `ShouldQueue`); one whose `#[job(name = "...")]` isn't its
+  class, or a listener that is neither its PHP class nor that in snake case (`send_receipt` of
+  `SendReceipt`); mail, a notification or a listener to the queue with `Bus::fake()` alone; or a
+  unique job before another `Bus::fake()`; and when one of the two is faked after a dispatch. With
+  mail, a notification or a listener in the queue, or a chain that starts with a batch, what asks
+  for every job or for a class that isn't a job of `app/` needs PHP. Two differences aren't seen: a
+  job that the PHP application gives to `Queue::push()` itself, which `Bus::fake()` doesn't have,
+  and one dispatched in a transaction that rolls back, which PHP's fakes have and laravel-rust's
+  don't. A closure in an assertion needs PHP: it reads the PHP mailable or notification, or a job's
+  fields, which the fake doesn't list. `Queue::pushed(Job::class)->count()`,
+  `Mail::sent(...)->count()` and `Mail::queued(...)->count()`, which the translation counts with,
+  are read in a test too; anything else of what those list needs PHP.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -476,4 +497,4 @@ tests expect another than English, and translate laravel-rust's messages in the 
 `lang/<locale>.json`.
 
 `bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
-of its own.
+of its own, and checks that the cases with a wrong count of a fake fail on both.
