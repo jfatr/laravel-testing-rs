@@ -239,19 +239,53 @@ echo "Verified socket isolation, fresh exec, shutdown failure and recovery"
 # read its object or assert, so that Rust runs them.
 cat > "$dest/late-context.php" <<'PHP'
 <?php
-return static function ($app) {
-    $test = new class { public array $seen = []; public ?Closure $late = null; };
-    return new PestRustUnit\OctaneCase($test,static function () use ($app,$test) {
-        $app->bind('teardown',static fn() => new stdClass);
+namespace App;
+// Its destructor changes the current application, as a fixture that restores state does.
+final class Guard {
+    public function __construct(public int $value) {}
+    public function __destruct() { config(['guard'=>$this->value]); }
+}
+final class Holder {
+    public function __construct(private \Illuminate\Foundation\Application $app) {}
+    public function __destruct() { $this->app['config']['guard'] = 3; }
+}
+final class Fragile { public function __destruct() { throw new \DomainException('failed service'); } }
+final class FragileFacade extends \Illuminate\Support\Facades\Facade {
+    protected static function getFacadeAccessor(): string { return Fragile::class; }
+}
+final class FragileUser {
+    public function __construct(private bool $facade) {}
+    public function __destruct() { $this->facade ? FragileFacade::getFacadeRoot() : app(Fragile::class); }
+}
+$worker->application()->singleton(Fragile::class);
+// A service of the worker that follows the configuration. The end of a case must not reload it.
+$reloads = 0;
+$worker->application()->rebinding('config',static function () use (&$reloads) { ++$reloads; });
+$worker->application()['events']->listen(\Laravel\Octane\Events\TaskTerminated::class,static function () {
+    file_put_contents(getenv('UNIT_LARAVEL_ROOT').'/late',"ended\n",FILE_APPEND|LOCK_EX);
+});
+return static function ($app) use (&$reloads) {
+    static $usual = null;
+    $usual ??= $reloads;
+    if ($reloads !== $usual) throw new \LogicException("Configuration reloads: $reloads, expected $usual");
+    $reloads = 0;
+    $test = new class { public array $seen = []; public ?\Closure $late = null; public ?object $kept = null; public bool $fail = false; };
+    return new \PestRustUnit\OctaneCase($test,static function () use ($app,$test) {
+        $app->bind('teardown',static fn() => new \stdClass);
         $app->make('teardown');
+        $guard = config('guard');
+        if ($test->fail) throw new \DomainException('failed teardown');
         $result = $test->late ? ($test->late)(20) : null;
-        $line = json_encode([$test->seen,$result])."\n";
+        $line = json_encode([$test->seen,$result,$guard])."\n";
         file_put_contents(getenv('UNIT_LARAVEL_ROOT').'/late',$line,FILE_APPEND|LOCK_EX);
     });
 };
 PHP
 cat > "$dest/late.php" <<'PHP'
 <?php
+use App\Guard;
+use App\Holder;
+use Illuminate\Support\Facades\Event;
 test('resolving callback',function () {
     $resolved = [];
     app()->beforeResolving(function (string $abstract) use (&$resolved): void { $resolved[] = $abstract; });
@@ -269,9 +303,122 @@ test('test object and captured handle',function () {
     });
     expect($calls)->toBe([]);
 });
+test('captured stream',function () {
+    $stream = fopen('php://memory','w+');
+    fwrite($stream,'text');
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls,$stream): int {
+        ++$calls;
+        rewind($stream);
+        return $n + strlen(stream_get_contents($stream));
+    };
+    expect($calls)->toBe(0);
+});
+test('captured object with a destructor that the test object keeps',function () {
+    expect(config('guard'))->toBeNull();
+    $guard = new Guard(5);
+    $this->kept = $guard;
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls,$guard): int { ++$calls; return $n + $guard->value; };
+    expect($calls)->toBe(0);
+});
+test('destructor before the teardown',function () {
+    expect(config('guard'))->toBeNull();
+    $guard = new Guard(7);
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls): int { ++$calls; return $n; };
+    expect($guard->value)->toBe(7);
+});
+test('destructor inside the teardown',function () {
+    expect(config('guard'))->toBeNull();
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls): int {
+        ++$calls;
+        $guard = new Guard(8);
+        unset($guard);
+        return $n + config('guard');
+    };
+    expect($calls)->toBe(0);
+});
+test('object left by a closure of the teardown',function () {
+    expect(config('guard'))->toBeNull();
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls): int { ++$calls; $guard = new Guard(9); return $n + $guard->value; };
+    expect($calls)->toBe(0);
+});
+final class ClosingStream {
+    public $context;
+    public function stream_open(string $path,string $mode,int $options,?string &$opened): bool { return true; }
+    public function stream_read(int $count): string { return ''; }
+    public function stream_eof(): bool { return true; }
+    public function stream_close(): void { config(['guard'=>4]); event('closed'); }
+}
+test('stream open until the end',function () {
+    stream_wrapper_register('closing',ClosingStream::class);
+    $stream = fopen('closing://sample','rb');
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; });
+    expect($calls)->toBe(0);
+});
+test('object that the test object keeps until the end',function () {
+    expect(config('guard'))->toBeNull();
+    $this->kept = new Guard(6);
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; });
+    expect($calls)->toBe(0);
+});
+test('object that keeps the application it was given',function () {
+    $this->kept = new Holder(app());
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; });
+    expect($calls)->toBe(0);
+});
+test('strict callback that only the test may call',function () {
+    app()->bind('body',fn() => new stdClass);
+    app()->beforeResolving(function (string $abstract) { expect($abstract)->toBeIn(['body','teardown','config']); });
+    app()->make('body');
+    expect(true)->toBeTrue();
+});
+test('listener of every event',function () {
+    $events = [];
+    Event::listen('*',function (string $name) use (&$events) { $events[] = $name; });
+    event('sample');
+    expect($events)->toBe(['sample']);
+});
+test('filter of the fake events',function () {
+    $names = [];
+    Event::fake([function (string $name) use (&$names): bool { $names[] = $name; return $name === 'sample'; }]);
+    event('sample');
+    expect($names)->toBe(['sample']);
+});
+test('listener with a captured object that a fixture reaches when it closes',function () {
+    stream_wrapper_register('closing',ClosingStream::class);
+    $stream = fopen('closing://sample','rb');
+    $extra = new ArrayObject([22]);
+    $calls = 0;
+    Event::listen('closed',function () use (&$calls,$extra) {
+        ++$calls;
+        if ($extra[0] !== 22) throw new DomainException('Unexpected object');
+    });
+    expect($calls)->toBe(0);
+});
+test('native listener and callback',function () {
+    Event::listen('*',static function () { throw new DomainException('native listener'); });
+    app()->beforeResolving(static function (string $abstract) {
+        if (!in_array($abstract,['teardown','config'],true)) throw new DomainException('native callback');
+    });
+    expect(true)->toBeTrue();
+});
+test('clean application',function () { expect(config('guard'))->toBeNull(); });
 PHP
+# The code of a strict file is generated apart.
+{ printf '<?php\ndeclare(strict_types=1);\n'; tail -n +2 "$dest/late.php"; } > "$dest/late-strict.php"
 cat > "$dest/late-bad.php" <<'PHP'
 <?php
+use App\Fragile;
+use App\FragileUser;
+use App\Guard;
+use Illuminate\Support\Facades\Event;
 test('exception in the teardown',function () {
     $calls = 0;
     app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; throw new DomainException('late exception'); });
@@ -287,9 +434,96 @@ test('assertion in the body',function () {
     app()->make('body');
     expect(true)->toBeTrue();
 });
+test('object destroyed before its use',function () {
+    $guard = null;
+    app()->beforeResolving('teardown',function () use (&$guard) { $guard = new Guard(1); });
+    $this->late = function (int $n) use (&$guard): int { $other = new Guard(2); return $guard->value; };
+    expect($guard)->toBeNull();
+});
+test('failed teardown and failed cleanup',function () {
+    ob_start();
+    $this->fail = true;
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; });
+    expect($calls)->toBe(0);
+});
+test('failed teardown and failed service of the cleanup',function (bool $facade) {
+    $this->fail = true;
+    $this->kept = new FragileUser($facade);
+    $calls = 0;
+    app()->beforeResolving('teardown',function () use (&$calls) { ++$calls; });
+    expect($calls)->toBe(0);
+})->with([false,true]);
+final class ClosingStream {
+    public $context;
+    public function stream_open(string $path,string $mode,int $options,?string &$opened): bool { return true; }
+    public function stream_read(int $count): string { return ''; }
+    public function stream_eof(): bool { return true; }
+    public function stream_close(): void { event('closed'); }
+}
+test('listener that a fixture reaches when it closes',function () {
+    stream_wrapper_register('closing',ClosingStream::class);
+    $stream = fopen('closing://sample','rb');
+    $calls = 0;
+    Event::listen('closed',function () use (&$calls) { ++$calls; throw new DomainException('closing listener'); });
+    expect($calls)->toBe(0);
+});
+test('failed teardown and failed release without closures of the test',function () {
+    $this->fail = true;
+    $this->kept = new Fragile;
+    expect(true)->toBeTrue();
+});
+test('failed release without closures of the test',function () {
+    ob_start();
+    $item = new Fragile;
+    expect($item)->toBeInstanceOf(Fragile::class);
+});
+test('clean next task',function () { expect($this->seen)->toBe([])->and(config('guard'))->toBeNull(); });
+PHP
+cat > "$dest/late-mock.php" <<'PHP'
+<?php
+use Illuminate\Support\Facades\Event;
+final class ClosingStream {
+    public $context;
+    public function stream_open(string $path,string $mode,int $options,?string &$opened): bool { return true; }
+    public function stream_read(int $count): string { return ''; }
+    public function stream_eof(): bool { return true; }
+    public function stream_close(): void { event('closed'); }
+}
+test('mock called by a fixture that closes',function () {
+    stream_wrapper_register('closing',ClosingStream::class);
+    $stream = fopen('closing://sample','rb');
+    $counter = Mockery::mock();
+    $counter->shouldReceive('next')->once()->andReturn(3);
+    $calls = 0;
+    Event::listen('closed',function () use (&$calls,$counter) { ++$calls; $counter->next(); });
+    expect($calls)->toBe(0);
+});
+test('mock called by the teardown',function () {
+    $counter = Mockery::mock();
+    $counter->shouldReceive('next')->once()->andReturn(3);
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls,$counter): int { ++$calls; return $n + $counter->next(); };
+    expect($calls)->toBe(0);
+});
+PHP
+cat > "$dest/late-mock-bad.php" <<'PHP'
+<?php
+test('unmet mock of the teardown',function () {
+    $calls = 0;
+    $this->late = function (int $n) use (&$calls): int {
+        ++$calls;
+        $counter = Mockery::mock();
+        $counter->shouldReceive('next')->once();
+        return $n;
+    };
+    expect($calls)->toBe(0);
+});
 test('clean next task',function () { expect($this->seen)->toBe([]); });
 PHP
-for suite in late late-bad; do
+suites=(late late-strict late-bad)
+if [[ $mockery == 1 ]]; then suites+=(late-mock late-mock-bad); fi
+for suite in "${suites[@]}"; do
     php migration/unit-batch.php "$dest/built-$suite" "$dest/$suite.php"
     rustc --test --edition=2021 -D warnings "$dest/built-$suite/tests.rs" -o "$dest/built-$suite/run" &
 done
@@ -301,14 +535,31 @@ for mode in isolated reuse batch; do
         reuse) run=("${runner[@]}" 1 --reuse);;
         batch) run=("${batches[@]}");;
     esac
-    : > "$dest/late"
-    "${run[@]}" "$dest/built-late/run" > "$dest/late.log" 2>&1 || { cat "$dest/late.log"; exit 1; }
-    grep -q '2 passed; 0 failed' "$dest/late.log"
-    grep -qxF '[["teardown"],42]' "$dest/late"
+    for suite in late late-strict; do
+        : > "$dest/late"
+        "${run[@]}" "$dest/built-$suite/run" > "$dest/$suite.log" 2>&1 || { cat "$dest/$suite.log"; exit 1; }
+        grep -q '16 passed; 0 failed' "$dest/$suite.log"
+        for line in '[["teardown"],42,null]' '[[],24,null]' '[[],25,null]' '[[],20,7]' '[[],28,null]' '[[],29,null]'; do
+            grep -qxF "$line" "$dest/late"
+        done
+        test "$(grep -cx ended "$dest/late")" -eq 16
+    done
     if "${run[@]}" "$dest/built-late-bad/run" > "$dest/late-bad.log" 2>&1; then exit 1; fi
-    grep -q '1 passed; 3 failed' "$dest/late-bad.log"
+    grep -q '1 passed; 10 failed' "$dest/late-bad.log"
     grep -q 'late exception' "$dest/late-bad.log"
-    grep -q 'toBe at PHP line 8' "$dest/late-bad.log"
     grep -q 'toBe at PHP line 12' "$dest/late-bad.log"
+    grep -q 'toBe at PHP line 16' "$dest/late-bad.log"
+    grep -q 'destroyed before the teardown used it' "$dest/late-bad.log"
+    grep -q 'DomainException: closing listener$' "$dest/late-bad.log"
+    test "$(grep -c 'DomainException: failed teardown$' "$dest/late-bad.log")" -eq 4
+    grep -q 'failed too. Error: Unclosed fixture buffer$' "$dest/late-bad.log"
+    test "$(grep -c 'failed too. DomainException: failed service$' "$dest/late-bad.log")" -eq 3
+    test "$(grep 'DomainException: failed service$' "$dest/late-bad.log" | grep -vc 'failed too')" -eq 1
+    if [[ $mockery == 0 ]]; then continue; fi
+    "${run[@]}" "$dest/built-late-mock/run" > "$dest/late-mock.log" 2>&1 || { cat "$dest/late-mock.log"; exit 1; }
+    grep -qxF '[[],23,null]' "$dest/late"
+    if "${run[@]}" "$dest/built-late-mock-bad/run" > "$dest/late-mock-bad.log" 2>&1; then exit 1; fi
+    grep -q '1 passed; 1 failed' "$dest/late-mock-bad.log"
+    grep -q InvalidCountException "$dest/late-mock-bad.log"
 done
 echo "Verified closures of a test called by its teardown"

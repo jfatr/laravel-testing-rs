@@ -283,7 +283,15 @@ needs teardown, return `new PestRustUnit\OctaneCase($test, $test->close(...))`.
 The launcher calls the close callback after releasing adapter handles,
 including when a case fails, before reporting success. The application can
 still call a closure of the test there, as in Pest: Rust runs it, with the
-handles it captured, and an error in it fails the case. A custom launcher bootstrap can
+handles it captured, and an error in it fails the case. An object with a
+destructor that nothing in PHP still holds is destroyed when the test body
+ends, so a closure that uses it in the teardown fails with a message that says
+so. While PHP holds a closure of the test, Mockery is closed, and the streams,
+temporary files and environment of the test are released, after the teardown.
+The case ends there, inside the task: the closures written in the test are
+removed from the container callbacks and the event listeners, so what Octane
+does afterwards does not call them. A closure of the test that it reaches in another way fails the case. A
+custom launcher bootstrap can
 instead return [booted Worker, context closure or null]. Send diagnostics
 to stderr. Boot the worker in the testing environment only.
 

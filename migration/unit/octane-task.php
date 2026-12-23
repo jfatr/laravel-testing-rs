@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+use Illuminate\Container\Container;
+use Illuminate\Support\Facades\Facade;
 use Laravel\Octane\Worker;
 use Laravel\Octane\Swoole\TaskResult;
 use RuntimeException;
@@ -19,7 +21,8 @@ final class OctaneCase
 // --reuse is for audited cases that can safely share application statics.
 function serveCase(Worker $worker, $stream, string $bindings, ?\Closure $context, bool $reuse, string $case): void
 {
-    $result = $worker->handleTask(static function () use ($stream,$bindings,$context,$reuse,$case) {
+    $scope = null;
+    $run = static function () use ($stream,$bindings,$context,$reuse,$case,&$scope) {
         if ($reuse && app()->bound('config')) app()->instance('config',clone app('config'));
         $octaneStream = $stream;
         $profile = $case!=='' && getenv('UNIT_PROFILE_CASES')==='1';
@@ -43,10 +46,41 @@ function serveCase(Worker $worker, $stream, string $bindings, ?\Closure $context
                 fprintf(STDERR,"PROFILE %s %d %d %d\n",$case,$ready-$start,$done-$ready,hrtime(true)-$done);
             }
         }
-        return true;
-    });
-    // Octane resolves services after the teardown too. Only now can no closure of the test run.
-    if (function_exists(__NAMESPACE__.'\\releaseCase')) releaseCase(false);
+    };
+    $first = null;
+    try {
+        $result = $worker->handleTask(static function () use ($worker,$run,&$scope,&$first) {
+            $sandbox = app();
+            // The end of a case can still run code of the test: a destructor, a stream wrapper. It belongs
+            // to the task, whose application Octane drops. The teardown can leave another one current.
+            $steps = (static function () use ($worker,$run,$sandbox,&$scope,&$first): \Generator {
+                yield $run;
+                yield static function () use ($sandbox): void {
+                    Container::setInstance($sandbox);
+                    Facade::setFacadeApplication($sandbox);
+                    Facade::clearResolvedInstances();
+                };
+                yield static function () use (&$scope): void { $scope = null; };
+                if (function_exists(__NAMESPACE__.'\endSteps')) yield from endSteps(!$first,$sandbox,$worker->application());
+                yield Facade::clearResolvedInstances(...);
+            })();
+            foreach ($steps as $step) {
+                try {
+                    $step();
+                } catch (\Throwable $error) {
+                    if ($first) secondary($error);
+                    else $first = $error;
+                }
+            }
+            if ($first) throw $first;
+            return true;
+        });
+    } catch (\Throwable $error) {
+        // Octane drops the application of the task out of its own error handling.
+        if (!$first) throw $error;
+        secondary($error);
+        throw $first;
+    }
     if (!$result instanceof TaskResult || $result->result !== true) {
         if ($result instanceof \Laravel\Octane\Exceptions\TaskExceptionResult) throw $result->getOriginal();
         throw new RuntimeException('Unexpected Octane task result');
@@ -55,6 +89,12 @@ function serveCase(Worker $worker, $stream, string $bindings, ?\Closure $context
         acknowledge($stream);
         exit(0);
     }
+}
+
+// A case has one error: the first. What fails after it is printed, and does not hide it.
+function secondary(\Throwable $error): void
+{
+    fwrite(STDERR,'The cleanup of the failed case failed too. '.$error::class.': '.$error->getMessage().PHP_EOL);
 }
 
 // Rust serves closures until this frame, then closes its end. Wait for that: the supervisor opens

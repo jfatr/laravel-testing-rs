@@ -25,7 +25,7 @@ final class Registry
 
     public static function iterating(\Closure $pull,object $source): \Closure
     {
-        self::$iterations[] = [spl_object_id($pull),spl_object_id($source)];
+        self::$iterations[] = [self::handle($pull),self::handle($source)];
         return $pull;
     }
 
@@ -44,7 +44,38 @@ final class Registry
 
     public static function discard(object $value): void
     {
-        if (method_exists($value,'__destruct')) unset(self::$objects[spl_object_id($value)]);
+        if (method_exists($value,'__destruct')) unset(self::$objects[self::handle($value)]);
+    }
+
+    // Objects with a destructor, by handle, once the test body ended.
+    public static array $weak = [];
+    // How many closures of the test run now, once its body ended.
+    public static ?int $late = null;
+
+    // PHP gives the id of a destroyed object to a new one. The old handle must not reach it.
+    public static function handle(object $value): int
+    {
+        $id = spl_object_id($value);
+        while (isset(self::$weak[$id]) && self::$weak[$id]->get()!==$value) $id += 1<<40;
+        return $id;
+    }
+
+    public static function held(int $id): object
+    {
+        return self::$objects[$id] ?? (isset(self::$weak[$id])
+            ? self::$weak[$id]->get() ?? throw new \RuntimeException('An object with a destructor was destroyed before the teardown used it')
+            : throw new \RuntimeException('Unknown handle'));
+    }
+
+    // PHP destroys a local that nothing else holds when the function returns, with the application alive.
+    public static function weaken(): void
+    {
+        self::$late = 0;
+        foreach (self::$objects as $id=>$value) {
+            if (!method_exists($value,'__destruct')) continue;
+            self::$weak[$id] = \WeakReference::create($value);
+            unset(self::$objects[$id]);
+        }
     }
     public static mixed $context;
     // The closures of the test that PHP still holds.
@@ -1915,7 +1946,7 @@ function token(array $words, int &$index, int $depth = 0): mixed
     return match ($word[0]) {
         'c'=>callback((int)$data),
         'r'=>FixtureStreams::get((int)$data),
-        'o'=>FixtureEnvironment::resolve(Registry::$objects[(int)$data] ?? throw new \RuntimeException('Unknown handle')),
+        'o'=>FixtureEnvironment::resolve(Registry::held((int)$data)),
         'n'=>null, 't'=>true, 'f'=>false, 'i'=>(int)$data,
         'd'=>unpack('E',hex2bin($data))[1], 's'=>hex2bin($data),
         default=>throw new \RuntimeException('Unknown type'),
@@ -1939,7 +1970,7 @@ function encode(mixed $value, int $depth = 0): string
         return 'r'.get_resource_id(FixtureStreams::adopt($value)).' ';
     }
     if (is_object($value)) {
-        $id = spl_object_id($value);
+        $id = Registry::handle($value);
         Registry::$objects[$id] = $value;
         if ($value::class===\PhpToken::class) {
             return "k$id i$value->id ".encode($value->text)."i$value->line i$value->pos ".($value->isIgnorable() ? 't ' : 'f ');
@@ -2027,6 +2058,8 @@ function callback(int $id): \Closure
 {
     $callback = static function (...$arguments) use ($id) {
         $borrowed=[];
+        $late = Registry::$late!==null;
+        if ($late) ++Registry::$late;
         try {
             foreach ($arguments as $argument) {
                 if (is_resource($argument) && ($key=FixtureStreams::borrow($argument))!==null) $borrowed[]=$key;
@@ -2059,6 +2092,7 @@ function callback(int $id): \Closure
             throw new \Error('Rust callback disconnected');
         } finally {
             foreach ($borrowed as $key) FixtureStreams::release($key);
+            if ($late && --Registry::$late===0) Registry::weaken();
         }
     };
     Registry::$callbacks ??= new \WeakMap;
@@ -2354,17 +2388,90 @@ function runSession(array $streams, mixed $context, bool $octane): void
             if (getenv('UNIT_REPORT_MOCKERY')==='1' && ($container = \Mockery::getContainer())) {
                 fwrite(STDERR,'Mockery expectations: '.$container->mockery_getExpectationCount().PHP_EOL);
             }
-            \Mockery::close();
+            if (!closuresRemain($octane)) \Mockery::close();
         }
     } finally {
-        releaseCase($octane);
+        if (closuresRemain($octane)) {
+            // What needs the application of the test cannot wait for endSteps().
+            if (class_exists(ManualFactories::class,false)) ManualFactories::rollback();
+            Registry::$browserSync = null;
+            Registry::weaken();
+        } else {
+            releaseCase();
+        }
     }
 }
 
 // The teardown of an Octane task runs after its session, and the application can still call a closure
-// of the test there. Rust serves it until the task ends, so keep the channel and the handles it may use.
-// An object with a destructor goes now: it can need the application. serveCase() releases the rest.
-function releaseCase(bool $teardown): void
+// of the test there. Rust serves it, so what it may use has to wait for endSteps().
+function closuresRemain(bool $octane): bool
+{
+    return $octane && (Registry::$callbacks?->count() ?? 0) > 0;
+}
+
+// What serveCase() runs after the teardown, one step at a time, with the applications that outlive it.
+function endSteps(bool $passed, \Illuminate\Container\Container ...$apps): array
+{
+    return [
+        // First: a stream that closes can call a listener, which may use anything else of the test.
+        FixtureStreams::clear(...),
+        // The teardown can call a mock or make one. After an error, an unmet one would hide it.
+        static function () use ($passed): void { if ($passed && class_exists(\Mockery::class,false)) \Mockery::close(); },
+        releaseCase(...),
+        static function () use ($apps): void { foreach ($apps as $app) forgetClosures($app); },
+        static function (): void {
+            Registry::$input = Registry::$output = Registry::$callbacks = Registry::$late = null;
+            Registry::$weak = [];
+        },
+    ];
+}
+
+// In Pest the application ends with the teardown. In a task Octane still resolves services and
+// dispatches events afterwards: that must not reach a callback or a listener of the test.
+function forgetClosures(\Illuminate\Container\Container $app): void
+{
+    // A closure the test registers is one that Rust runs, or one written in the generated code. Not one of
+    // a class declared there: Eloquent registers the hooks of a model once per process.
+    $own = static function (mixed $value): bool {
+        if (!$value instanceof \Closure) return false;
+        if (isset(Registry::$callbacks[$value])) return true;
+        $closure = new \ReflectionFunction($value);
+        return in_array($closure->getFileName(),[__DIR__.'/bindings.php',__DIR__.'/strict.php'],true) &&
+            !str_contains($closure->getName(),'::');
+    };
+    $prune = static function (array $list) use (&$prune,$own): array {
+        foreach ($list as $key=>$value) {
+            if (is_array($value)) {
+                $list[$key] = $prune($value);
+                if ($value && !$list[$key]) unset($list[$key]);
+            } elseif ($own($value)) {
+                unset($list[$key]);
+            }
+        }
+        return $list;
+    };
+    $events = (function () use ($prune): mixed {
+        foreach (['reboundCallbacks','globalBeforeResolvingCallbacks','globalResolvingCallbacks','globalAfterResolvingCallbacks',
+            'beforeResolvingCallbacks','resolvingCallbacks','afterResolvingCallbacks','afterResolvingAttributeCallbacks'] as $name)
+            if (!empty($this->$name)) $this->$name = $prune($this->$name);
+        return $this->instances['events'] ?? null;
+    })->call($app);
+    while ($events instanceof \Illuminate\Support\Testing\Fakes\EventFake) {
+        (function () use ($prune): void {
+            // An empty list would fake every event, those of Octane too.
+            if ($this->eventsToFake) $this->eventsToFake = $prune($this->eventsToFake) ?: [static fn() => false];
+            $this->eventsToDispatch = $prune($this->eventsToDispatch);
+        })->call($events);
+        $events = $events->dispatcher;
+    }
+    if ($events instanceof \Illuminate\Events\Dispatcher) (function () use ($prune): void {
+        $this->listeners = $prune($this->listeners);
+        $this->wildcards = $prune($this->wildcards);
+        $this->wildcardsCache = [];
+    })->call($events);
+}
+
+function releaseCase(): void
 {
     foreach (Registry::$environment as $name=>$value) {
         putenv($value===false ? $name : "$name=$value");
@@ -2375,13 +2482,8 @@ function releaseCase(bool $teardown): void
     Registry::$queryCounts = [];
     Registry::$testGlobals = [];
     Registry::$browserSync = null;
-    if ($teardown && Registry::$callbacks?->count()) {
-        Registry::$objects = array_filter(Registry::$objects,static fn(object $value) => !method_exists($value,'__destruct'));
-    } else {
-        Registry::$objects = [];
-        Registry::$context = null;
-    }
-    if (!$teardown) Registry::$input = Registry::$output = Registry::$callbacks = null;
+    Registry::$objects = [];
+    Registry::$context = null;
     FixtureCertificates::clear();
     FixtureJobs::$originals=[];
     if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
