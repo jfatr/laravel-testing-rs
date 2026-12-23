@@ -5,6 +5,7 @@ declare(strict_types=1);
 // the suite runner reads (cargo laravel-test suite contexts). From the application root:
 //   APP_ENV=testing php contexts.php PREFIX MAP.php
 // A file without a test case runs without Laravel: the map holds null for it.
+// CONTEXTS_ONLY, the path of a JSON list of test files: ask for those and keep the rest of the map.
 use Pest\TestSuite;
 
 [,$prefix,$target,$project]=$argv+[1=>null,null,null];
@@ -17,9 +18,15 @@ $suite=TestSuite::getInstance($root,'tests');
 $kernel=Pest\Kernel::boot($suite,new Symfony\Component\Console\Input\ArrayInput([]),new Symfony\Component\Console\Output\NullOutput);
 (new PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',$root.'/phpunit.xml']);
 
-$files=[];
+$only=getenv('CONTEXTS_ONLY') ? json_decode(file_get_contents(getenv('CONTEXTS_ONLY')),true,flags:JSON_THROW_ON_ERROR) : [];
+$skipped=dirname($target).'/feature-excluded.json';
+$kept=$only && is_file($skipped) ? keptMap($target) : null;
+// The trait of a test file goes in the map with its source: that part has no names to replace.
+foreach ($only as $file) if (preg_match('/^\s*trait\s/m',file_get_contents($root.'/'.$file))) $kept=null;
+
+$files=$kept ? $only : [];
 // Browser tests run in their own runner.
-foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests',FilesystemIterator::SKIP_DOTS)) as $file)
+if (!$kept) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests',FilesystemIterator::SKIP_DOTS)) as $file)
     if (str_ends_with((string)$file,'Test.php') && !str_starts_with((string)$file,$root.'/tests/Browser/'))
         $files[]=substr((string)$file,strlen($root)+1);
 sort($files,SORT_STRING);
@@ -36,6 +43,14 @@ $uses=(new ReflectionProperty($suite->tests,'uses'))->getValue($suite->tests);
 $ignored=array_map(static fn($group)=>$group->textContent,
     iterator_to_array((new Dom\XPath(Dom\XMLDocument::createFromFile($root.'/phpunit.xml')))->query('/phpunit/groups/exclude/group'),false));
 $classes=$contexts=$excluded=$preambles=[];
+
+// The parts of a map that this file wrote before, or null if it does not look like one.
+function keptMap(string $target): ?array
+{
+    if (!is_file($target) || !preg_match('/^(<\?php\n.*?)namespace \{\n((?:class .*?^\}\n)*)return (array \(\n.*\n\));\n\}\n$/Dms',file_get_contents($target),$parts)) return null;
+    preg_match_all('/^class (\S+) .*?^\}\n/ms',$parts[2],$classes);
+    return [$parts[1],array_combine($classes[1],$classes[0]),eval("return $parts[3];")];
+}
 
 function typeName(ReflectionType $type): string
 {
@@ -99,7 +114,21 @@ foreach ($files as $file) {
         implode('',array_map(static fn($trait)=>"    use \\$trait;\n",$traits)).$properties."}\n";
     $contexts[$file]=$name;
 }
+$head="<?php\n";
+if ($kept) {
+    [$head,$old,$map]=$kept;
+    $classes+=$old;
+    $contexts+=$map;
+    ksort($contexts,SORT_STRING);
+    $excluded+=array_diff_key(json_decode(file_get_contents($skipped),true,flags:JSON_THROW_ON_ERROR),array_flip($only));
+    ksort($excluded,SORT_STRING);
+}
 ksort($classes,SORT_STRING);
 ksort($preambles,SORT_STRING);
-file_put_contents($target,"<?php\n".implode('',$preambles)."namespace {\n".implode("",$classes)."return ".var_export($contexts,true).";\n}\n");
-file_put_contents(dirname($target).'/feature-excluded.json',json_encode((object)$excluded,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
+$new=[$target=>$head.implode('',$preambles)."namespace {\n".implode("",$classes)."return ".var_export($contexts,true).";\n}\n",
+    $skipped=>json_encode((object)$excluded,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n"];
+foreach ($new as $path=>$text) {
+    if (is_file($path) && file_get_contents($path)===$text) continue;
+    file_put_contents($path,$text);
+    echo "Wrote $path\n";
+}

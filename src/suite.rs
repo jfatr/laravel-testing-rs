@@ -448,6 +448,31 @@ impl Suite {
         Ok(stale)
     }
 
+    // The selected test files whose entry of the contexts map can be missing or old: the ones to
+    // translate, and those that the map does not have. `ran`: they all ran before, with an entry.
+    fn unmapped(&self, only: &[String], stale: &[String], ran: bool) -> Result<Vec<String>> {
+        let Some(map) = &self.config.contexts else {
+            return Ok(Vec::new());
+        };
+        if ran {
+            return Ok(stale.to_vec());
+        }
+        let map = fs::read_to_string(self.resolve(map)).unwrap_or_default();
+        let mapped = mapped(&map);
+        let mut files: BTreeSet<String> = stale.iter().cloned().collect();
+        if self.tests.join("manifest.json").is_file() {
+            for path in source::read_manifest(&self.tests)?.into_keys() {
+                if source::selected(only, &path)
+                    && !mapped.contains(path.as_str())
+                    && self.root.join(&path).is_file()
+                {
+                    files.insert(path);
+                }
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
     fn test_files(&self) -> Result<Vec<String>> {
         let mut files = Vec::new();
         let mut folders = vec![self.root.join("tests")];
@@ -2647,7 +2672,16 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     Ok(success)
 }
 
-fn contexts(suite: &Suite) -> Result<()> {
+// The test files of the map that `suite contexts` writes. Each has its line, such as
+// `  'tests/Feature/HomeTest.php' => 'Context_1f…',`.
+fn mapped(map: &str) -> BTreeSet<&str> {
+    map.lines()
+        .filter_map(|line| Some(line.strip_prefix("  '")?.split_once("' =>")?.0))
+        .collect()
+}
+
+// `only`: ask Pest for these files and keep the rest of the map. Empty: ask for all.
+fn contexts(suite: &Suite, only: &[String]) -> Result<()> {
     let target = suite.resolve(
         suite
             .config
@@ -2655,7 +2689,13 @@ fn contexts(suite: &Suite) -> Result<()> {
             .as_ref()
             .context("Set contexts in the configuration")?,
     );
-    let status = Command::new("php")
+    let mut command = Command::new("php");
+    if !only.is_empty() {
+        let list = suite.generated.path().join("contexts.json");
+        fs::write(&list, serde_json::to_vec(only)?)?;
+        command.env("CONTEXTS_ONLY", list);
+    }
+    let status = command
         .current_dir(&suite.root)
         .env("APP_ENV", "testing")
         .env("PULSE_ENABLED", "false")
@@ -2668,7 +2708,6 @@ fn contexts(suite: &Suite) -> Result<()> {
         .stdin(Stdio::null())
         .status()?;
     ensure!(status.success(), "Cannot build the contexts map");
-    println!("Wrote {}", target.display());
     Ok(())
 }
 
@@ -2890,7 +2929,7 @@ pub fn main(args: &[String]) -> Result<()> {
         }
     }
     match o.phase.as_str() {
-        "contexts" => return contexts(&suite),
+        "contexts" => return contexts(&suite, &[]),
         "translate" => return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only),
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
@@ -2936,9 +2975,20 @@ pub fn main(args: &[String]) -> Result<()> {
                 o.only = owed.keys().cloned().collect();
             }
             let stale = suite.stale(&o.only)?;
-            if !stale.is_empty() {
-                translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
-            }
+            // A new test, or one that changed its uses(), needs its class in the contexts map too.
+            // Pest answers for a few files in less time than their translation takes.
+            let unmapped = suite.unmapped(&o.only, &stale, o.failed)?;
+            std::thread::scope(|scope| -> Result<()> {
+                let map =
+                    (!unmapped.is_empty()).then(|| scope.spawn(|| contexts(&suite, &unmapped)));
+                if !stale.is_empty() {
+                    translate(&suite, o.jobs.unwrap_or_else(workers), &stale)?;
+                }
+                map.map_or(Ok(()), |map| {
+                    map.join()
+                        .unwrap_or_else(|_| bail!("The contexts thread panicked"))
+                })
+            })?;
             let mut cases = Cases::new();
             if o.failed {
                 let manifest = source::read_manifest(&suite.tests)?;
@@ -3013,6 +3063,13 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_contexts_map_names_its_files() {
+        let map = "namespace {\nclass C_1 extends \\Tests\\TestCase {\n    use \\A;\n}\nreturn array (\n  'tests/ATest.php' => 'C_1',\n  'tests/BTest.php' => NULL,\n);\n}\n";
+        let files: Vec<&str> = super::mapped(map).into_iter().collect();
+        assert_eq!(files, ["tests/ATest.php", "tests/BTest.php"]);
+    }
 
     #[test]
     fn a_line_of_rust_leads_to_its_line_of_php() {

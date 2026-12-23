@@ -105,6 +105,39 @@ fn a_generated_class_opens_the_application_of_laravels_test_case() {
         ],
     );
     assert_eq!(printed, r#"[true,"app",null]"#);
+
+    // A new test joins the map alone, and the map ends as if it had been asked for whole.
+    fs::write(root.join("tests/Feature/NewTest.php"), "<?php\n").unwrap();
+    fs::write(root.join("only.json"), r#"["tests/Feature/NewTest.php"]"#).unwrap();
+    let full = root.join("full/contexts.php");
+    fs::create_dir(root.join("full")).unwrap();
+    let write = |target: &Path, only: &str| {
+        let output = Command::new("php")
+            .current_dir(&root)
+            .arg(runner.join("contexts.php"))
+            .arg("Context")
+            .arg(target)
+            .env(
+                "BRIDGE_AUTOLOAD",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("php/vendor/autoload.php"),
+            )
+            .env("CONTEXTS_ONLY", only)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    // It would ask for every file if it could not read the map: this one it leaves as it was.
+    fs::write(root.join("tests/Unit/OtherTest.php"), "<?php\n").unwrap();
+    write(&map, "only.json");
+    let partial = fs::read_to_string(&map).unwrap();
+    assert!(partial.contains("NewTest.php") && !partial.contains("OtherTest.php"));
+    fs::remove_file(root.join("tests/Unit/OtherTest.php")).unwrap();
+    write(&full, "");
+    assert_eq!(partial, fs::read_to_string(&full).unwrap());
 }
 
 // The function alone: the rest of the file needs a pool.
