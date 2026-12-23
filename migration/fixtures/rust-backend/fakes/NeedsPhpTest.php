@@ -8,8 +8,8 @@ use App\Jobs\AuditAccount;
 use App\Jobs\ExportAccount;
 use App\Jobs\SyncAccount;
 use App\Listeners\RecordSync;
-use App\Mail\Archive\AccountMail;
 use App\Mail\Archive\Goodbye;
+use App\Mail\OldWelcome;
 use App\Mail\Welcome;
 use App\Models\User;
 use App\Notifications\AccountOpened;
@@ -143,10 +143,10 @@ it('sends the other email of one short name', function () {
     Mail::assertNotSent(Goodbye::class);
 });
 
-it('sends an email of the other parent of one short name', function () {
+it('sends an email by an alias of its class', function () {
     Mail::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
-    Mail::assertNotSent(AccountMail::class);
+    Mail::assertSent(OldWelcome::class);
 });
 
 it('sends the other notification of one short name', function () {

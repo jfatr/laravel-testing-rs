@@ -388,17 +388,19 @@ test application (`laravel::Application::scope`): a request step goes through
   listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
   type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`), so two
   jobs, two mailables or two notifications of `app/` with one short name need PHP, and so does
-  asking for one of two parents or interfaces that share theirs. Not told apart are a class outside
-  `app/` and a `#[job(name = "...")]` that ends like another class or is one of laravel-rust's own
-  names. A parent class or an interface names the mailables and jobs of `app/` that extend it, where
-  PHP asks for an instance: the assertions of Mail, `Queue::fake([...])` and `fakeExcept([...])`.
-  The assertions count what the fakes recorded: `assertSent`, `assertQueued`, `assertNotSent`,
-  `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`, `assertNothingOutgoing` and the
-  counts of Mail; `assertSentTo`, `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`,
-  `assertNothingSentTo`, `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification,
-  whose notifiable is a model matched by its `email` to the notification's mail addresses (after a
-  change of its `email` the notifications it had are not found, so `assertNotSentTo` passes);
-  `assertPushed`, `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
+  asking `Mail` or a selection of `Queue` for a name that no mailable or job of `app/` has or
+  extends, such as an alias. The class that a test names is read in full, by the imports of its
+  file. Not told apart are a class outside `app/` and a `#[job(name = "...")]` that ends like
+  another class or is one of laravel-rust's own names. A parent class or an interface names the
+  mailables and jobs of `app/` that extend it, where PHP asks for an instance: the assertions of
+  Mail, `Queue::fake([...])` and `fakeExcept([...])`. The assertions count what the fakes recorded:
+  `assertSent`, `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`,
+  `assertNothingQueued`, `assertNothingOutgoing` and the counts of Mail; `assertSentTo`,
+  `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`, `assertNothingSentTo`,
+  `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
+  model matched by its `email` to the notification's mail addresses (after a change of its `email`
+  the notifications it had are not found, so `assertNotSentTo` passes); `assertPushed`,
+  `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
   `assertNothingPushed` of Queue and Bus. Each recorded job counts for the fake that PHP would have
   it in: Bus's when both are faked, and Queue's for the jobs of a batch, which Bus's keeps apart.
   laravel-rust's fake records every job, also those that `Queue::fake([...])` and

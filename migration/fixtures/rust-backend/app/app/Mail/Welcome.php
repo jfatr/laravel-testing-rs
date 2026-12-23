@@ -9,3 +9,5 @@ class Welcome extends AccountMail
         return $this->subject('Welcome')->html('Hello');
     }
 }
+
+class_alias(Welcome::class, 'App\Mail\OldWelcome');

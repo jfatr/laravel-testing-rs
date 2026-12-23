@@ -2,6 +2,7 @@
 
 use App\Jobs\AccountJob;
 use App\Jobs\SyncAccount;
+use App\Mail\Archive\AccountMail;
 use App\Mail\Welcome;
 use App\Models\User;
 use App\Notifications\AccountOpened;
@@ -129,6 +130,12 @@ it('sends the welcome email', function () {
     Mail::assertNotQueued(Welcome::class);
     Mail::assertSentCount(1);
     Mail::assertNothingQueued();
+});
+
+it('tells two parents of one short name', function () {
+    Mail::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Mail::assertNotSent(AccountMail::class);
 });
 
 it('queues the welcome email', function () {

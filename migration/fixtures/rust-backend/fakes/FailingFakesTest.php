@@ -50,6 +50,13 @@ it('leaves to the queue a class with a leading backslash', function () {
     Queue::assertNothingPushed();
 });
 
+it('leaves to the queue a class with other letter case', function () {
+    Queue::fake();
+    Bus::fake(['app\jobs\SyncAccount']);
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Queue::assertNothingPushed();
+});
+
 it('counts the dispatched jobs', function () {
     Bus::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
@@ -124,4 +131,11 @@ it('finds no notification', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
     Notification::assertNothingSent();
+});
+
+it('finds no notification of the class of an email', function () {
+    Notification::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
+    Notification::assertSentTo($user, 'App\Mail\AccountOpened');
 });

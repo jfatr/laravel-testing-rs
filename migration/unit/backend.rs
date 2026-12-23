@@ -16,14 +16,15 @@ pub mod rust_backend {
 
     // --- Cases ----------------------------------------------------------------
 
-    /// Run one case inside the application, as `#[laravel::test]` runs a test.
-    pub fn run(name: &'static str, application: fn(&[(String, Value)]) -> laravel::Application, case: fn() -> Result<()>) {
+    /// Run one case inside the application, as `#[laravel::test]` runs a test. `uses`: the PHP
+    /// classes its file imports.
+    pub fn run(name: &'static str, application: fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: fn() -> Result<()>) {
         let runtime = &*RUNTIME;
         // config([...]) runs the case again in an application created with those values: the
         // application in Rust reads its configuration once. The case's rows roll back between runs.
         let mut overrides: Vec<(String, Value)> = Vec::new();
         let outcome = loop {
-            let outcome = attempt(runtime, name, application, case, &overrides);
+            let outcome = attempt(runtime, name, application, uses, case, &overrides);
             match outcome {
                 Ok(Err(error)) if error.is::<Restart>() => {
                     let Ok(restart) = error.downcast::<Restart>() else { unreachable!() };
@@ -356,6 +357,7 @@ pub mod rust_backend {
         runtime: &tokio::runtime::Runtime,
         name: &'static str,
         application: fn(&[(String, Value)]) -> laravel::Application,
+        uses: &'static [&'static str],
         case: fn() -> Result<()>,
         overrides: &[(String, Value)],
     ) -> Outcome {
@@ -374,7 +376,7 @@ pub mod rust_backend {
                     CASE.set(name);
                     ASSERTED.set(0);
                     RESPONSES.with_borrow_mut(HashMap::clear);
-                    STATE.with_borrow_mut(|state| *state = State { config: applied, ..State::default() });
+                    STATE.with_borrow_mut(|state| *state = State { uses, config: applied, ..State::default() });
                     // The helper `TestCase::setUp` does what the PHP test case's setUp does
                     // (`$this->user`...), before each case.
                     let set_up = || -> Result<()> {
@@ -610,6 +612,8 @@ pub mod rust_backend {
     /// What PHP's test case would hold: its models, `$this->...` and who it acts as.
     #[derive(Default)]
     pub struct State {
+        /// The PHP classes the case's file imports, which its steps name by their last segment.
+        pub uses: &'static [&'static str],
         pub models: Vec<Model>,
         pub this: Vec<(String, Value)>,
         pub actor: Option<(Value, Value)>,
@@ -4754,7 +4758,7 @@ pub mod rust_backend {
             }
             one_class(&job, Kind::Job)?;
             // Bus's fake asks whether the job is of a class; Queue's, whether it is an instance.
-            if !batched && self.bus.as_ref().is_some_and(|bus| bus.takes(|class| Some(names_class(&job, class))) == Some(true)) {
+            if !batched && self.bus.as_ref().is_some_and(|bus| bus.takes(|class| Some(is_class(&job, class, Kind::Job))) == Some(true)) {
                 return Ok(Caught::Bus(job));
             }
             // PHP runs a job that isn't ShouldQueue at once, except in a batch.
@@ -4853,6 +4857,15 @@ pub mod rust_backend {
         if classes.len() > 1 { Err(format!("needs PHP (the application's {rust} may be any of {}, which have one short name)", classes.join(", ")).into()) } else { Ok(()) }
     }
 
+    /// Whether what has this Rust name is of the class that a test names, and not of one that
+    /// extends it. A full name, as `imported` gives, is compared whole, as PHP does.
+    fn is_class(rust: &str, class: &str, kind: Kind) -> bool {
+        match classes_of(rust, kind).as_slice() {
+            [(own, _)] if class.contains('\\') => *own == class,
+            _ => names_class(rust, class),
+        }
+    }
+
     /// Whether a mailable or a job with this Rust name is an instance of the PHP class, as
     /// `instanceof` says of its class in the application, whatever the case of the letters. None
     /// when that can't be told.
@@ -4867,16 +4880,13 @@ pub mod rust_backend {
             let known = classes.iter().any(|(name, _)| same(name)) && !classes.iter().any(|(_, ancestors)| ancestors.iter().any(|ancestor| same(ancestor)));
             return if named { Some(true) } else { known.then_some(false) };
         }
-        // The steps shorten the classes their test imports: a short name may be of several classes,
-        // and the answer is the one they all give.
-        let asked: Vec<&str> = if class.contains('\\') {
-            vec![class]
-        } else {
-            let of_kind = classes.iter().filter(|(_, ancestors)| kind_of(ancestors) == kind);
-            of_kind.flat_map(|(name, ancestors)| std::iter::once(name).chain(ancestors.iter())).copied().filter(|name| same(name)).collect()
-        };
+        // The classes the name may be of: several for a short name, and the answer is the one they
+        // all give; none for a name unknown here, which may be an alias of one of them.
+        let of_kind = classes.iter().filter(|(_, ancestors)| kind_of(ancestors) == kind);
+        let names = of_kind.flat_map(|(name, ancestors)| std::iter::once(name).chain(ancestors.iter())).copied();
+        let asked: Vec<&str> = names.filter(|name| if class.contains('\\') { name.eq_ignore_ascii_case(class) } else { same(name) }).collect();
         let mut answers = own.iter().flat_map(|(name, ancestors)| asked.iter().map(move |asked| name.eq_ignore_ascii_case(asked) || ancestors.iter().any(|ancestor| ancestor.eq_ignore_ascii_case(asked))));
-        let is = answers.next().unwrap_or(false);
+        let is = answers.next()?;
         answers.all(|answer| answer == is).then_some(is)
     }
 
@@ -5003,11 +5013,25 @@ pub mod rust_backend {
             .collect()
     }
 
+    /// What a step gives a fake, with the full name of each class that the case's file imports.
+    fn imported(value: &Value) -> Value {
+        match value {
+            Text(name) => {
+                let uses = STATE.with_borrow(|state| state.uses);
+                uses.iter().find(|class| short(class).as_bytes() == name.as_slice()).map_or_else(|| value.clone(), |class| text(class))
+            }
+            Array(items) => Array(items.iter().map(|(key, item)| (key.clone(), imported(item))).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
     /// share the application's one queue fake, which `dispatch_sync` records too: `Caught` tells
     /// which of PHP's two fakes has each job. The names that end
     /// in `()->count` are the counts of `translated_fake`.
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
+        let args: Vec<Value> = args.iter().map(imported).collect();
+        let args = args.as_slice();
         let classes = |value: Option<&Value>| -> Result<Vec<String>> {
             match value {
                 None => Ok(Vec::new()),
@@ -5074,7 +5098,7 @@ pub mod rust_backend {
                     if !unnamed.is_empty() && !is_job(&class) {
                         return Err(untold.clone().into());
                     }
-                    Ok(jobs.iter().filter(|job| names_class(job, &class)).count())
+                    Ok(jobs.iter().filter(|job| is_class(job, &class, Kind::Job)).count())
                 };
                 if matches!(name, "assertNothingPushed" | "assertNothingDispatched" | "assertCount" | "pushedJobs") && !unnamed.is_empty() {
                     return Err(untold.into());
@@ -5118,7 +5142,7 @@ pub mod rust_backend {
                     let mut count = 0;
                     for email in emails.iter().filter(|email| queued.is_none_or(|queued| email.queued() == queued)) {
                         let mailable = email.mailable_name();
-                        let is = is_a(mailable, &class, Kind::Mailable).ok_or_else(|| format!("needs PHP (Mail::{name}(): whether {mailable} is a {class}, which their short names don't tell)"))?;
+                        let is = is_a(mailable, &class, Kind::Mailable).ok_or_else(|| format!("needs PHP (Mail::{name}(): whether {mailable} is a {class}, which their names don't tell)"))?;
                         count += usize::from(is);
                     }
                     Ok(count)
@@ -5170,7 +5194,7 @@ pub mod rust_backend {
                     models.iter().map(|model| string(&attribute(model, "email")?)).collect()
                 };
                 let of = |class: &str| -> Result<Vec<&RecordedNotification>> {
-                    let sent: Vec<&RecordedNotification> = recorded.iter().filter(|sent| names_class(&sent.name, class)).collect();
+                    let sent: Vec<&RecordedNotification> = recorded.iter().filter(|sent| is_class(&sent.name, class, Kind::Notification)).collect();
                     sent.iter().try_for_each(|sent| one_class(&sent.name, Kind::Notification))?;
                     Ok(sent)
                 };
