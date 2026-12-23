@@ -57,6 +57,8 @@ struct Config {
     /// The prepare hook may copy the worker databases at the same time.
     #[serde(default)]
     parallel_prepare: bool,
+    /// Build the suite database once and copy it for each worker, without hooks (PostgreSQL).
+    template: Option<Template>,
     /// Send queries without server-side prepared statements.
     #[serde(default = "yes")]
     unprepared: bool,
@@ -87,6 +89,20 @@ struct Config {
     tia_granularity: String,
     /// The application in Rust that the tests of `tests` also run against (`suite rust`).
     rust: Option<rust::Backend>,
+}
+
+/// How `migrate:fresh` fills the suite database that the workers copy.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template {
+    /// Run the default seeder.
+    #[serde(default)]
+    seed: bool,
+    /// Run this seeder class instead.
+    seeder: Option<String>,
+    /// More files and folders that the database is built from, relative to the application.
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 /// What the translator reads besides the test files, relative to the application.
@@ -759,7 +775,8 @@ impl Suite {
             });
         // prune_cache removes the builds no run has used for two weeks.
         let mark = || fs::write(dir.join("used"), b"");
-        if library.is_file() {
+        // One that PHP cannot load is built again: the headers it was built with may be fixed by now.
+        if library.is_file() && loads(&library)? {
             let _ = mark();
             return Ok(library);
         }
@@ -778,6 +795,12 @@ impl Suite {
             .current_dir(&source)
             .args(["build", "--release", "--locked", "--quiet"])
             .env("CARGO_TARGET_DIR", dir.join("target"));
+        // The headers of this PHP: the first php-config on PATH can be of another version.
+        if std::env::var_os("PHP_CONFIG").is_none()
+            && let Some(php_config) = php_config()?
+        {
+            command.env("PHP_CONFIG", php_config);
+        }
         if cfg!(target_os = "macos") {
             // PHP resolves the engine's symbols when it loads the extension.
             command.env(
@@ -790,6 +813,13 @@ impl Suite {
             command.status().context("Cannot start cargo")?.success(),
             "Cannot build the laravel_tia extension (it needs php-config and libclang)"
         );
+        // PHP only warns about an extension it cannot load, and the run would record nothing.
+        if !loads(&library)? {
+            fs::remove_file(&library)?;
+            bail!(
+                "php cannot load the laravel_tia extension: set PHP_CONFIG to the php-config of the php on PATH"
+            );
+        }
         println!(
             "TIA: built the laravel_tia extension in {:.1} s",
             started.elapsed().as_secs_f64()
@@ -805,6 +835,34 @@ impl Suite {
     fn resolve(&self, path: &Path) -> PathBuf {
         self.base.join(path)
     }
+}
+
+/// The php-config installed beside the php on PATH.
+fn php_config() -> Result<Option<PathBuf>> {
+    let php = Command::new("php")
+        .args(["-r", "echo realpath(PHP_BINARY);"])
+        .output()?;
+    let binary = PathBuf::from(String::from_utf8_lossy(&php.stdout).into_owned());
+    // php8.4 goes with php-config8.4.
+    let suffix = binary
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("php"))
+        .unwrap_or_default();
+    Ok(Some(binary.with_file_name(format!("php-config{suffix}"))).filter(|path| path.is_file()))
+}
+
+/// Whether the php on PATH runs with the extension.
+fn loads(extension: &Path) -> Result<bool> {
+    let php = Command::new("php")
+        .arg("-d")
+        .arg(format!("extension={}", extension.display()))
+        .args([
+            "-r",
+            "echo function_exists('laravel_tia_take') ? 'loaded' : '';",
+        ])
+        .output()?;
+    Ok(php.status.success() && String::from_utf8_lossy(&php.stdout).ends_with("loaded"))
 }
 
 // The path without its `.` and `..`, as written: `/a/b/../c` is `/a/c`.
@@ -1811,6 +1869,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "ini": ini_with,
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
+        // The environment is part of what the database is built from.
+        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": config.env})),
         "unprepared": config.unprepared,
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
@@ -1832,6 +1892,11 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         if std::env::var_os(&name).is_none() {
             command.env(name, value);
         }
+    }
+    // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
+    // system services that a forked process cannot use, and a case can wait there forever.
+    if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {
+        command.env("PGGSSENCMODE", "disable");
     }
     command
         .envs(&config.env)
@@ -1957,8 +2022,13 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .unwrap_or_default();
         let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit);
-        // Another run may be reading the map: Map::save replaces it whole.
-        map.save(path)?;
+        if recorded == 0 {
+            // Saved, it would claim this commit with what the tests ran on an earlier one.
+            println!("::warning::TIA: no case reported its functions, so the map stays as it was");
+        } else {
+            // Another run may be reading the map: Map::save replaces it whole.
+            map.save(path)?;
+        }
         let (processes, bytes) = fs::read_dir(&tia_dir).into_iter().flatten().flatten().fold(
             (0, 0),
             |(count, bytes), entry| {
@@ -2507,7 +2577,8 @@ mod tests {
         std::fs::create_dir(dir.path().join("temporary")).unwrap();
         let settings = serde_json::json!({"root": base, "database": "app_test", "databases": ["app_test"], "workers": 1,
             "pools": 1, "memory": "512M", "ini": {}, "reuse_postgres": false, "parallel_prepare": false, "cached_boot": true,
-            "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork"});
+            "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork",
+            "template": null});
         std::fs::write(dir.path().join("suite.json"), settings.to_string()).unwrap();
         let script = r#"<?php
 use Illuminate\Events\EventServiceProvider;
@@ -2593,6 +2664,109 @@ echo implode(' ',$out);
             String::from_utf8_lossy(&output.stdout),
             "home@one.test home@two.test one.test one.test solo"
         );
+    }
+
+    // The fingerprint of [template] covers what the build loaded: a change there builds again, and
+    // nothing else does.
+    #[test]
+    fn the_template_is_kept_until_what_built_it_changes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let base = dir.join("repo/app");
+        for folder in ["database/migrations", "app", "module/migrations", "vendor"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("repo/package")).unwrap();
+        std::fs::create_dir(dir.join("temporary")).unwrap();
+        for file in [
+            "app/Seeded.php",
+            "app/Other.php",
+            "vendor/lib.php",
+            "../package/Shared.php",
+            "database/migrations/a's.php",
+        ] {
+            std::fs::write(base.join(file), "<?php // 1").unwrap();
+        }
+        let settings = serde_json::json!({"root": base, "database": "app_test", "databases": ["app_test"], "workers": 1,
+            "pools": 1, "memory": "512M", "ini": {}, "reuse_postgres": false, "parallel_prepare": false, "cached_boot": true,
+            "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork",
+            "template": {"seed": false, "seeder": null, "paths": [], "env": {}}});
+        std::fs::write(dir.join("suite.json"), settings.to_string()).unwrap();
+        // A connection that only keeps the comment of the database, as PostgreSQL does.
+        let script = r#"<?php
+require $argv[1];
+require $argv[2];
+$base = $argv[3];
+$connection = new class {
+    public ?string $comment = null;
+    public function getDatabaseName() { return 'app_test'; }
+    public function getDriverName() { return 'pgsql'; }
+    public function scalar() { return $this->comment; }
+    public function statement(string $sql) {
+        if (!preg_match('/^comment on database "app_test" is (null|\'(.*)\')$/D',$sql,$m)) throw new LogicException($sql);
+        $this->comment = isset($m[2]) ? str_replace("''","'",$m[2]) : null;
+    }
+};
+$app = new Illuminate\Foundation\Application($base);
+$app->instance('db',new class($connection) { public function __construct(private $c) {} public function connection() { return $this->c; } });
+$app->instance('migrator',new class($base) { public function __construct(private $b) {} public function paths() { return [$this->b.'/module/migrations']; } });
+$run = static function (string $key='') use ($app,$base): string {
+    $build = static function () use ($base): void { foreach (['/app/Seeded.php','/vendor/lib.php','/../package/Shared.php'] as $file) require_once $base.$file; };
+    return PestRustUnit\Suite::freshTemplate($app,$build,null,$key,['extra.json']) ? 'built' : 'kept';
+};
+$out = [$run(),$run()];
+foreach (['app/Other.php','vendor/lib.php','app/Seeded.php','../package/Shared.php','database/migrations/b.php','module/migrations/c.php','extra.json','.env.testing'] as $file) {
+    file_put_contents("$base/$file",'<?php // 2');
+    $out[] = $file.' '.$run().' '.$run();
+}
+$out[] = 'key '.$run('other').' '.$run('other');
+echo implode("\n",$out);
+"#;
+        std::fs::write(dir.join("check.php"), script).unwrap();
+        let output = std::process::Command::new("php")
+            .arg(dir.join("check.php"))
+            .arg(root.join("php/vendor/autoload.php"))
+            .arg(root.join("migration/runner/suite.php"))
+            .arg(&base)
+            .env("UNIT_SUITE", dir.join("suite.json"))
+            .env("UNIT_SUITE_TEMP", dir.join("temporary"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "built\nkept\napp/Other.php kept kept\nvendor/lib.php kept kept\napp/Seeded.php built kept\n\
+             ../package/Shared.php built kept\ndatabase/migrations/b.php built kept\nmodule/migrations/c.php built kept\n\
+             extra.json built kept\n.env.testing built kept\nkey built kept"
+        );
+    }
+
+    // The extension is built for the PHP that runs the suite and is not taken when it cannot load.
+    #[test]
+    fn php_takes_only_an_extension_it_can_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("liblaravel_tia.so");
+        std::fs::write(&file, "not a library").unwrap();
+        assert!(!super::loads(&file).unwrap());
+        if let Some(php_config) = super::php_config().unwrap() {
+            let version = |program: &std::path::Path, args: &[&str]| {
+                let output = std::process::Command::new(program)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            assert_eq!(
+                version(&php_config, &["--version"]),
+                version(std::path::Path::new("php"), &["-r", "echo PHP_VERSION;"])
+            );
+        }
     }
 
     // The laravel_tia extension reports the application's functions, never those of its vendor/ or of
