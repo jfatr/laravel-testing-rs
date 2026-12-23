@@ -38,7 +38,8 @@ pub(super) struct Backend {
     #[serde(default)]
     env: BTreeMap<String, String>,
     /// The schema of its test database as SQL. By default, `pg_dump --schema-only` of the suite's
-    /// PHP test database, with the connection of the application's .env.testing or .env.
+    /// PHP test database without Laravel's `migrations` table, with the connection of the
+    /// application's .env.testing or .env. A file is loaded as it is.
     schema: Option<PathBuf>,
 }
 
@@ -780,8 +781,10 @@ fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
 }
 
 // pg_dump's psql commands, settings and comments go; they come only between statements, so a
-// line inside one (a function's body, a string of several lines) stays as it is.
+// line inside one (a function's body, a string of several lines) stays as it is. Laravel's
+// `migrations` table goes too.
 fn clean_schema(dump: &str) -> String {
+    let mut statements = Vec::new();
     let mut sql = String::new();
     let mut open = false;
     let mut dollar: Option<String> = None;
@@ -799,8 +802,45 @@ fn clean_schema(dump: &str) -> String {
         sql.push('\n');
         dollar_quotes(line, &mut dollar);
         open = dollar.is_some() || !line.trim_end().ends_with(';');
+        if !open {
+            statements.push(std::mem::take(&mut sql));
+        }
     }
-    sql
+    statements.push(sql);
+    without_migrations(statements).concat()
+}
+
+// laravel-rust creates `migrations` before it runs a migration, whatever name config/database.php
+// gives Laravel's: only that name collides, with its sequence and constraints. A table with other
+// columns is the application's own, and leaving it out would hide that laravel-rust cannot have it.
+fn without_migrations(mut statements: Vec<String>) -> Vec<String> {
+    let laravels = statements.iter().any(|sql| {
+        sql.strip_prefix("CREATE TABLE public.migrations (\n")
+            .is_some_and(|body| {
+                body.lines()
+                    .take_while(|line| line.starts_with(' '))
+                    .filter_map(|line| line.split_whitespace().next())
+                    .eq(["id", "migration", "batch"])
+            })
+    });
+    if laravels {
+        statements.retain(|sql| {
+            ![
+                "CREATE TABLE public.migrations",
+                "ALTER TABLE public.migrations",
+                "ALTER TABLE ONLY public.migrations",
+                "CREATE SEQUENCE public.migrations_id_seq",
+                "ALTER SEQUENCE public.migrations_id_seq",
+            ]
+            .iter()
+            // The name ends there: pg_dump goes on with a space or on another line.
+            .any(|start| {
+                sql.strip_prefix(start)
+                    .is_some_and(|rest| rest.starts_with([' ', '\n']))
+            })
+        });
+    }
+    statements
 }
 
 // The dollar quote ($$ or $tag$) a line leaves open, after the one it was in.
@@ -1064,6 +1104,30 @@ mod tests {
             clean_schema(dump),
             "CREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\nSET LOCAL search_path TO reporting;\n-- inside\n\nEND;\n$body$ LANGUAGE plpgsql;\nCREATE TABLE t (\n    note text DEFAULT '\n-- kept'\n);\n"
         );
+    }
+
+    #[test]
+    fn schema_leaves_out_laravels_migrations_table() {
+        // As pg_dump 18 writes them.
+        let table = |name: &str, columns: &str| {
+            format!(
+                "CREATE TABLE public.{name} (\n    id integer NOT NULL,\n{columns}\n);\nCREATE SEQUENCE public.{name}_id_seq\n    AS integer\n    START WITH 1\n    CACHE 1;\nALTER SEQUENCE public.{name}_id_seq OWNED BY public.{name}.id;\nALTER TABLE ONLY public.{name} ALTER COLUMN id SET DEFAULT nextval('public.{name}_id_seq'::regclass);\nALTER TABLE ONLY public.{name}\n    ADD CONSTRAINT {name}_pkey PRIMARY KEY (id);\n"
+            )
+        };
+        let laravels = "    migration character varying(255) NOT NULL,\n    batch integer NOT NULL";
+        let kept = format!(
+            "{}CREATE FUNCTION public.f() RETURNS void AS $$\nBEGIN\nALTER TABLE public.migrations DISABLE TRIGGER ALL;\nEND;\n$$ LANGUAGE plpgsql;\n{}",
+            table("data_migrations", laravels),
+            table("migrations_log", laravels)
+        );
+        assert_eq!(
+            clean_schema(&format!("{}{kept}", table("migrations", laravels))),
+            kept
+        );
+
+        // The application's own table: the case fails with PostgreSQL's error, not without a table.
+        let own = table("migrations", "    species text NOT NULL");
+        assert_eq!(clean_schema(&own), own);
     }
 
     #[test]
