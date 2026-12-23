@@ -169,14 +169,44 @@ fn shared() -> Vec<String> {
     vec!["tests/".into()]
 }
 
-// Tracing JIT: "function" can hang a worker. A project's [ini] replaces either value.
-fn ini(config: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+// Tracing JIT: "function" can hang a worker. A project's [ini] replaces either value. A run of a
+// few seconds of cases ends before the JIT saves what compiling for it costs.
+fn ini(config: &BTreeMap<String, String>, millis: u64) -> BTreeMap<String, String> {
+    let jit = if millis < JIT_MILLIS {
+        "disable"
+    } else {
+        "tracing"
+    };
     let mut ini = BTreeMap::from([
-        ("opcache.jit".to_string(), "tracing".to_string()),
+        ("opcache.jit".to_string(), jit.to_string()),
         ("opcache.jit_buffer_size".to_string(), "128M".to_string()),
     ]);
     ini.extend(config.clone());
     ini
+}
+
+/// The JIT starts to pay at about 30 s of cases.
+const JIT_MILLIS: u64 = 15_000;
+/// What one more process costs a run: the copy of its databases and the first case it runs cold.
+const PROCESS_MILLIS: u64 = 150;
+/// A case that never ran counts as this long.
+const UNKNOWN_MILLIS: u64 = 1_000;
+
+// The processes that end the soonest a run of these cases: each one shares the work and adds its
+// own cost. A run of long cases takes all the configured ones.
+fn processes(millis: u64, cases: usize, most: usize) -> usize {
+    let best = (millis as f64 / PROCESS_MILLIS as f64).sqrt().round() as usize;
+    best.clamp(1, most.max(1)).min(cases.max(1))
+}
+
+// A pool takes whole batches: one without a batch only boots the application for nothing.
+fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
+    let pools = configured.min(batches).max(1);
+    if workers.is_multiple_of(pools) {
+        pools
+    } else {
+        1
+    }
 }
 
 struct Options {
@@ -1780,6 +1810,14 @@ fn case_millis(history: &Timings, report: &Value) -> Option<(Vec<u64>, usize)> {
     Some((millis.collect(), count))
 }
 
+// How many cases a batch has and the milliseconds they take, as far as the profile knows them.
+fn case_work(history: &Timings, report: &Value) -> (usize, u64) {
+    cases(report).fold((0, 0), |(count, millis), (file, name, _)| {
+        let known = history.get(file).and_then(|times| times.get(name));
+        (count + 1, millis + known.copied().unwrap_or(UNKNOWN_MILLIS))
+    })
+}
+
 // The test file, the name and the Rust name of each case in a batch's report.json.
 fn cases(report: &Value) -> impl Iterator<Item = (&str, &str, &str)> {
     report["cases"]
@@ -2037,7 +2075,8 @@ fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
         if done {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // run() unparks this thread when the run ends.
+        std::thread::park_timeout(std::time::Duration::from_millis(200));
     }
 }
 
@@ -2087,20 +2126,20 @@ fn excludes_groups(root: &Path) -> bool {
 
 fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
     let config = &suite.config;
-    // A small selection needs no more processes, each with its databases, than it has cases.
-    let mut cases = 0;
-    for batch in &suite.batches {
-        cases += read_json(&batch.join("report.json"))?["cases"]
-            .as_array()
-            .map_or(0, Vec::len);
-    }
-    let workers = o.workers.unwrap_or(config.workers).min(cases.max(1));
-    let pools = if workers.is_multiple_of(config.pools) {
-        config.pools
-    } else {
-        1
-    };
     let history = read_timings(o.timings.as_deref());
+    // How many cases, and how long they take one after another.
+    let (mut cases, mut millis) = (0, 0);
+    for batch in &suite.batches {
+        let (count, known) = case_work(&history, &read_json(&batch.join("report.json"))?);
+        cases += count;
+        millis += known;
+    }
+    // A small selection needs no more processes, each with its databases, than its cases fill.
+    let workers = match o.workers {
+        Some(workers) => workers.min(cases.max(1)),
+        None => processes(millis, cases, config.workers),
+    };
+    let pools = pools_for(workers, suite.batches.len(), config.pools);
     let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
     report_line(&format!("Durations known for {covered}/{cases} cases."));
     let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
@@ -2126,7 +2165,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     fs::write(queue.path().join("files"), serde_json::to_vec(&files)?)?;
     // --tia-record: each case writes the files it ran to this directory.
     let tia_dir = queue.path().join("tia");
-    let mut ini_with = ini(&config.ini);
+    let mut ini_with = ini(&config.ini, millis);
     // Without the extension the run goes on and records nothing.
     let recording = o.tia_record && {
         let cache = o
@@ -2240,6 +2279,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         });
         let status = command.status().context("Cannot start php");
         finished.store(true, Ordering::SeqCst);
+        follower.thread().unpark();
         let followed = follower
             .join()
             .unwrap_or_else(|_| bail!("The log thread panicked"));
@@ -2712,9 +2752,9 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cases, Owed, Ran, Suite, Timings, case_millis, digest, excludes_groups, learn, load,
-        options, parse_size, prune_cache, read_results, read_timings, replace, reuse, settle,
-        to_run,
+        Cases, Owed, Ran, Suite, Timings, case_millis, case_work, digest, excludes_groups, ini,
+        learn, load, options, parse_size, pools_for, processes, prune_cache, read_results,
+        read_timings, replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2753,6 +2793,37 @@ mod tests {
         assert!(parse(&["pipeline", "--failed"]).is_err());
         assert!(parse(&["test", "--failed", "--tia"]).is_err());
         assert!(parse(&["test", "--failed", "--tia-record"]).is_err());
+    }
+
+    #[test]
+    fn a_small_run_takes_only_the_processes_it_fills() {
+        // Eight cases of 40 ms do not pay for eight copies of the databases.
+        assert_eq!(processes(320, 8, 8), 1);
+        assert_eq!(processes(900, 8, 8), 2);
+        assert_eq!(processes(60_000, 400, 8), 8);
+        assert_eq!(processes(60_000, 3, 8), 3);
+        assert_eq!(processes(0, 0, 8), 1);
+        // Cases without a duration are not taken for short ones.
+        let report = json!({"files": [{"path": "tests/ATest.php"}], "cases": [
+            {"file": 0, "name": "a", "rust": "case_f0_0"}, {"file": 0, "name": "b", "rust": "case_f0_1"}]});
+        let history = Timings::from([(
+            "tests/ATest.php".to_string(),
+            BTreeMap::from([("a".to_string(), 40)]),
+        )]);
+        assert_eq!(case_work(&history, &report), (2, 1_040));
+        // One batch goes to one pool, which then has all the processes.
+        assert_eq!(pools_for(8, 1, 2), 1);
+        assert_eq!(pools_for(8, 5, 2), 2);
+        assert_eq!(pools_for(7, 5, 2), 1);
+    }
+
+    #[test]
+    fn a_short_run_leaves_the_jit_off_unless_the_project_sets_it() {
+        let none = BTreeMap::new();
+        assert_eq!(ini(&none, 2_000)["opcache.jit"], "disable");
+        assert_eq!(ini(&none, 60_000)["opcache.jit"], "tracing");
+        let set = BTreeMap::from([("opcache.jit".to_string(), "tracing".to_string())]);
+        assert_eq!(ini(&set, 2_000)["opcache.jit"], "tracing");
     }
 
     fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {

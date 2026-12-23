@@ -190,8 +190,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `tests` | `.` | The folder of the Rust tests. |
 | `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
-| `workers` | CPU cores | PHP processes that run cases at the same time. |
-| `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
@@ -204,7 +204,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
-`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than
+15 s of cases leaves the JIT off, which costs it more than it saves. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
