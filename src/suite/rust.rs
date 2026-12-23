@@ -787,9 +787,9 @@ fn clean_schema(dump: &str) -> String {
     let mut statements = Vec::new();
     let mut sql = String::new();
     let mut open = false;
-    let mut dollar: Option<String> = None;
+    let mut quote: Option<String> = None;
     for line in dump.lines() {
-        let between = !open && dollar.is_none();
+        let between = !open && quote.is_none();
         let skip = line.starts_with("--")
             || line.starts_with('\\')
             || line.starts_with("SET ")
@@ -800,8 +800,8 @@ fn clean_schema(dump: &str) -> String {
         }
         sql.push_str(line);
         sql.push('\n');
-        dollar_quotes(line, &mut dollar);
-        open = dollar.is_some() || !line.trim_end().ends_with(';');
+        quotes(line, &mut quote);
+        open = quote.is_some() || !line.trim_end().ends_with(';');
         if !open {
             statements.push(std::mem::take(&mut sql));
         }
@@ -843,8 +843,9 @@ fn without_migrations(mut statements: Vec<String>) -> Vec<String> {
     statements
 }
 
-// The dollar quote ($$ or $tag$) a line leaves open, after the one it was in.
-fn dollar_quotes(line: &str, open: &mut Option<String>) {
+// The quote (', ", $$ or $tag$) a line leaves open, after the one it was in. pg_dump doubles a
+// quote inside its own kind, which closes it and opens it again.
+fn quotes(line: &str, open: &mut Option<String>) {
     let bytes = line.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -864,6 +865,13 @@ fn dollar_quotes(line: &str, open: &mut Option<String>) {
                 }
                 at = end + 1;
                 continue;
+            }
+        }
+        if let quote @ (b'\'' | b'"') = bytes[at] {
+            match open {
+                Some(current) if current.as_bytes() == [quote] => *open = None,
+                Some(_) => {}
+                None => *open = Some(char::from(quote).to_string()),
             }
         }
         at += 1;
@@ -1128,6 +1136,14 @@ mod tests {
         // The application's own table: the case fails with PostgreSQL's error, not without a table.
         let own = table("migrations", "    species text NOT NULL");
         assert_eq!(clean_schema(&own), own);
+    }
+
+    #[test]
+    fn schema_keeps_a_string_of_several_lines_that_names_the_migrations_table() {
+        let notes = "CREATE TABLE public.notes (\n    id integer,\n    note text DEFAULT 'it''s $$ before;\nALTER TABLE public.migrations DISABLE TRIGGER ALL;\n\n-- after'::text,\n    \"odd'name\" text\n);\n";
+        let laravels = "CREATE TABLE public.migrations (\n    id integer NOT NULL,\n    migration character varying(255) NOT NULL,\n    batch integer NOT NULL\n);\n";
+        let key = "\n-- Name: migrations_pkey\n\nALTER TABLE ONLY public.migrations\n    ADD CONSTRAINT migrations_pkey PRIMARY KEY (id);\n";
+        assert_eq!(clean_schema(&format!("{laravels}{notes}{key}")), notes);
     }
 
     #[test]
