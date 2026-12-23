@@ -229,6 +229,14 @@ The copies are made at the same time and replace Laravel's parallel testing call
 folder that those prepare goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two
 runs at the same time need a different `database`: the second one on this machine stops.
 
+The first case of each worker finds its copy as it was made, so `RefreshDatabase` and
+`LazilyRefreshDatabase` do not run `migrate:fresh` on it again: the case starts with the template's
+tables and rows. Laravel migrates as always when that could build something else: another seeder,
+`$dropViews` or `$dropTypes`, a method of the trait that the project replaces, another connection or
+a listener of the migration events. It also migrates in the later processes of a worker, since the
+cases before them may have left rows. `bash migration/verify-template.sh` checks it on a PostgreSQL
+server of its own.
+
 On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
 Kerberos at each connection, which can hang a forked process.
 

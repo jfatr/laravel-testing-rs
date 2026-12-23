@@ -65,6 +65,7 @@ trait FeatureLifecycle
         if ($cached) BootScans::finish($app);
         Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
+        Suite::useTemplateCopy($this,$app);
         return $app;
     }
 
@@ -83,7 +84,10 @@ trait FeatureLifecycle
     public function open(string $path, ?object $app = null): void
     {
         $this->featurePath = $path;
-        if ($app) $this->app = $app;
+        if ($app) {
+            $this->app = $app;
+            Suite::useTemplateCopy($this,$app);
+        }
         TestSuite::getInstance()->test = $this;
         $this->setUp();
         $this->pestHooks(1);

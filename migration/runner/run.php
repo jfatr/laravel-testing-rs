@@ -124,13 +124,14 @@ function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepar
             }
             exit($code);
         }
-        $children[] = $pid;
+        $children[$token] = $pid;
     }
     $failed = false;
-    foreach ($children as $pid) {
+    // Each slot starts when its own databases are ready, as when they are prepared in order.
+    foreach ($children as $token=>$pid) {
         pcntl_waitpid($pid,$status);
-        $failed = $failed || !pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0;
+        if (pcntl_wifexited($status) && pcntl_wexitstatus($status)===0) $ready($token);
+        else $failed = true;
     }
     if ($failed) throw new \RuntimeException('Cannot prepare the worker databases');
-    foreach ($tokens as $token) $ready($token);
 }

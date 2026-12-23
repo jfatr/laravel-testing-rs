@@ -49,7 +49,8 @@ $record = static function (string $path) use ($tia): void {
     $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take()],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
 };
-$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
+$context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record,$slot): object {
+    Suite::claimDatabases($slot);
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();

@@ -4,11 +4,18 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 use Illuminate\Database\Connectors\PostgresConnector;
+use Illuminate\Database\Events\DatabaseRefreshed;
+use Illuminate\Database\Events\MigrationEnded;
+use Illuminate\Database\Events\MigrationsEnded;
+use Illuminate\Database\Events\MigrationsStarted;
+use Illuminate\Database\Events\MigrationStarted;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Foundation\Bootstrap\RegisterProviders;
 use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
 use Illuminate\Foundation\Testing\CachedState;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.
@@ -197,6 +204,50 @@ final class Suite
     {
         $pdo = self::maintenance($app);
         foreach (self::config()['databases'] as $database) self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
+    }
+
+    // Whether the case that starts is the first one on this worker's databases, in any process.
+    private static bool $untouched = false;
+
+    public static function claimDatabases(int|string $slot): void
+    {
+        static $claimed = false;
+        $file = $claimed ? false : @fopen(getenv('UNIT_SUITE_QUEUE')."/used-$slot",'x');
+        $claimed = true;
+        self::$untouched = $file!==false;
+        if ($file) fclose($file);
+    }
+
+    // [template]: the first case of a worker finds the copy as it was made. RefreshDatabase would drop its
+    // tables and migrate them again: skip that when it would build what the template already holds. In any
+    // doubt Laravel migrates, as it does for the later processes of the worker, whose cases may have left rows.
+    public static function useTemplateCopy(object $test, Application $app): void
+    {
+        $untouched = self::$untouched;
+        self::$untouched = false;
+        $template = self::config()['template'];
+        if (!$untouched || $template===null || self::hook('prepare')!==null || !self::$worker ||
+            !isset(class_uses_recursive($test)[RefreshDatabase::class])) return;
+        // Laravel's own methods, but for the ones that every case runs whether it migrates or not.
+        $trait = new \ReflectionClass(RefreshDatabase::class);
+        foreach ($trait->getMethods() as $method) {
+            if (in_array($method->name,['afterRefreshingDatabase','beginDatabaseTransaction','connectionsToTransact'],true)) continue;
+            if (!str_starts_with((string)(new \ReflectionMethod($test,$method->name))->getFileName(),dirname($trait->getFileName()).'/')) return;
+        }
+        // The same connection as the pool's application, which points to the copy.
+        $name = $app['config']['database.default'];
+        $connection = $app['config']["database.connections.$name"];
+        if (($connection['database'] ?? null)!==self::workerDatabase(self::config()['database'],(string)getenv('TEST_TOKEN')) ||
+            $name!==self::$worker->application()['config']['database.default'] ||
+            $connection!=self::$worker->application()['config']["database.connections.$name"]) return;
+        foreach ([MigrationsStarted::class,MigrationsEnded::class,MigrationStarted::class,MigrationEnded::class,DatabaseRefreshed::class] as $event) {
+            if ($app['events']->hasListeners($event)) return;
+        }
+        $options = (new \ReflectionMethod($test,'migrateFreshUsing'))->invoke($test);
+        $seeder = static fn(mixed $class, mixed $seed): ?string => $class ? ltrim((string)$class,'\\') : ($seed ? 'Database\Seeders\DatabaseSeeder' : null);
+        if (array_diff_key(array_filter($options),['--seed'=>1,'--seeder'=>1]) ||
+            $seeder($options['--seeder'] ?? null,$options['--seed'] ?? false)!==$seeder($template['seeder'],$template['seed'])) return;
+        RefreshDatabaseState::$migrated = true;
     }
 
     // A session of its own in the server's maintenance database.
