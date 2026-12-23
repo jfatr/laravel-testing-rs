@@ -1059,6 +1059,8 @@ pub struct Raised(u64);
 thread_local! {
     static RAISED: std::cell::RefCell<Vec<(u64, Box<dyn std::error::Error>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Where the case raised its last error or failed its assertion, for the batch runner's report.
+    pub static PLACE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
 
 impl Raised {
@@ -1084,7 +1086,9 @@ impl Drop for Raised {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 pub fn raise(error: Box<dyn std::error::Error>) -> ! {
+    PLACE.set(Some(std::panic::Location::caller()));
     let id = NEXT_RAISED.get();
     NEXT_RAISED.set(id + 1);
     RAISED.with_borrow_mut(|raised| raised.push((id, error)));
@@ -1092,11 +1096,13 @@ pub fn raise(error: Box<dyn std::error::Error>) -> ! {
 }
 
 pub trait OrRaise<T> {
+    #[track_caller]
     fn or_raise(self) -> T;
 }
 
 impl<T, E: Into<Box<dyn std::error::Error>>> OrRaise<T> for std::result::Result<T, E> {
     #[inline]
+    #[track_caller]
     fn or_raise(self) -> T {
         match self {
             Ok(value) => value,
@@ -1116,7 +1122,10 @@ fn catch_raised(body: &mut dyn FnMut()) -> Result<()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(()) => Ok(()),
         Err(payload) => match raised(payload) {
-            Ok(error) => Err(error),
+            Ok(error) => {
+                PLACE.set(None);
+                Err(error)
+            }
             Err(panic) => std::panic::resume_unwind(panic),
         },
     }

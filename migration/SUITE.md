@@ -169,6 +169,11 @@ translations, a deleted PHP file, a changed file neither the map nor the graph r
 file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
 prints the selection and stops.
 
+The log names each test as Pest does. A failure shows its line of the test file and the PHP of
+that line. The summary lists the tests of one second or more, the longest first, and the tests
+that did not run because they could not be translated, with the reason. `--report` writes the 50
+longest under `slowest` and the others under `untranslated`.
+
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration
 belongs to its test file and case, so a run of some files, as `--tia` makes, uses what the whole

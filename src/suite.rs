@@ -1920,6 +1920,8 @@ struct Outcome {
     times: BTreeMap<usize, BTreeMap<String, u64>>,
     // Per batch index: the cases of the SKIP lines.
     skips: BTreeMap<usize, BTreeSet<String>>,
+    // Batch index and case: the file and line of the generated Rust where it failed.
+    places: BTreeMap<(usize, String), (PathBuf, usize)>,
 }
 
 fn read_results(log: &Path) -> Result<Outcome> {
@@ -1953,6 +1955,11 @@ fn read_results(log: &Path) -> Result<Outcome> {
             ["FAIL", case, ..] if case.starts_with("case_") => outcome
                 .failed
                 .push((batch.context("A case outside a batch")?, case.to_string())),
+            ["AT", ..] => {
+                if let (Some(place), Some(failed)) = (failed_at(&line), outcome.failed.last()) {
+                    outcome.places.insert(failed.clone(), place);
+                }
+            }
             _ => {}
         }
     }
@@ -2022,30 +2029,212 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
     kept.and(timed)
 }
 
-// tests/UserTest.php: it saves a user
-fn failed_tests(suite: &Suite, failed: &[(usize, String)]) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for (index, case) in failed {
+// `AT <file>:<line>`, which a batch writes after the FAIL line of a case.
+fn failed_at(line: &str) -> Option<(PathBuf, usize)> {
+    let (file, number) = line.strip_prefix("AT ")?.rsplit_once(':')?;
+    Some((file.into(), number.parse().ok()?))
+}
+
+// The line of the test file, and its PHP, that a line of the generated Rust comes from: the
+// translator writes `// L11: expect($total)->toBe(4);` above each step, and above each test
+// `// it adds (SumTest.php:9)`. The other functions, such as the setup, have neither.
+fn php_place(rust: &str, line: usize, file: &str) -> Option<(usize, String)> {
+    let own = format!("({}:", file.rsplit('/').next()?);
+    let mut step = None;
+    let mut started = false;
+    let above: Vec<&str> = rust.lines().take(line).collect();
+    for text in above.iter().rev().map(|text| text.trim()) {
+        let comment = text.strip_prefix("// ");
+        if let Some((name, end)) = comment.and_then(|text| text.split_once(&own)) {
+            let number = end.strip_suffix(')')?.parse().ok()?;
+            return Some(step.unwrap_or((number, name.trim().to_string())));
+        } else if started && !text.starts_with("#[") {
+            // The function that has the line is not a test.
+            return None;
+        } else if text.starts_with("fn ") || text.starts_with("pub fn ") {
+            started = true;
+        } else if step.is_none()
+            && let Some((number, php)) = comment
+                .and_then(|text| text.strip_prefix('L'))
+                .and_then(|text| text.split_once(": "))
+            && let Ok(number) = number.parse()
+        {
+            step = Some((number, php.to_string()));
+        }
+    }
+    None
+}
+
+// Where a case of this test file failed, as people read it.
+fn shown_place(place: &(PathBuf, usize), file: &str) -> String {
+    let (path, number) = place;
+    let rust = fs::read_to_string(path).unwrap_or_default();
+    match php_place(&rust, *number, file) {
+        Some((number, php)) => format!("  at {file}:{number}: {php}"),
+        None => {
+            let text = rust.lines().nth(number.saturating_sub(1)).unwrap_or("?");
+            format!("  at {}:{number}: {}", path.display(), text.trim())
+        }
+    }
+}
+
+/// The run's log as people read it: each case by its test's name, a failure at its line of PHP.
+struct Readable {
+    // Per batch: the test file and the name of each case.
+    names: Vec<BTreeMap<String, (String, String)>>,
+    root: String,
+    batch: usize,
+    failed: String,
+}
+
+impl Readable {
+    fn new(suite: &Suite) -> Result<Self> {
+        let names = suite.batches.iter().map(|batch| {
+            let report = read_json(&batch.join("report.json"))?;
+            Ok(cases(&report)
+                .map(|(file, name, rust)| (rust.into(), (file.into(), name.into())))
+                .collect())
+        });
+        Ok(Self {
+            names: names.collect::<Result<_>>()?,
+            root: format!("{}/", suite.root.display()),
+            batch: 0,
+            failed: String::new(),
+        })
+    }
+
+    fn case(&self, rust: &str) -> Option<&(String, String)> {
+        self.names.get(self.batch)?.get(rust)
+    }
+
+    // None: the line says nothing to people. A line it does not know stays as it is.
+    fn line(&mut self, line: &str) -> Option<String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["BATCH", index] if index.parse::<usize>().is_ok() => {
+                self.batch = index.parse().unwrap_or_default();
+                return None;
+            }
+            [state @ ("PASS" | "SKIP" | "FAIL"), rust, seconds] => {
+                self.failed = rust.to_string();
+                if let (Some((file, name)), Ok(seconds)) = (self.case(rust), seconds.parse::<f64>())
+                {
+                    return Some(format!("{state} {seconds:7.3} s  {file}: {name}"));
+                }
+            }
+            ["AT", ..] => {
+                if let (Some(place), Some((file, _))) = (failed_at(line), self.case(&self.failed)) {
+                    return Some(shown_place(&place, file));
+                }
+            }
+            // A case that fails leaves its PHP process at half a test. Its FAIL line says why.
+            ["Error:", "\"batch", "failed\""] | [_, "Incomplete", "Octane", "task"] => return None,
+            _ if line.starts_with(THROWABLE) && line.contains(r#""Incomplete Octane task""#) => {
+                return None;
+            }
+            _ => {}
+        }
+        if let Some(message) = line
+            .strip_prefix(&self.failed)
+            .and_then(|rest| rest.strip_prefix(": "))
+            && !self.failed.is_empty()
+        {
+            return Some(format!("  {message}"));
+        }
+        Some(throwable(line, &self.root).unwrap_or_else(|| line.to_string()))
+    }
+}
+
+// Octane writes a PHP error as one line of JSON, with the arguments of every call: whole models
+// and requests. Its class, its message and where it happened are enough.
+const THROWABLE: &str = r#"{"type":"throwable""#;
+
+fn throwable(line: &str, root: &str) -> Option<String> {
+    if !line.starts_with(THROWABLE) {
+        return None;
+    }
+    let error: Value = serde_json::from_str(line).ok()?;
+    let place = |at: &Value| {
+        let file = at["file"].as_str()?;
+        Some(format!(
+            "{}:{}",
+            file.strip_prefix(root).unwrap_or(file),
+            at["line"]
+        ))
+    };
+    let mut text = format!(
+        "PHP: {}: {}",
+        error["class"].as_str()?,
+        error["message"].as_str()?
+    );
+    let trace = error["trace"].as_array().into_iter().flatten();
+    for at in std::iter::once(&error)
+        .chain(trace)
+        .filter_map(place)
+        .take(20)
+    {
+        text.push_str(&format!("\n    at {at}"));
+    }
+    Some(text)
+}
+
+/// The cases of a second or more are worth a look. The summary lists the longest.
+const SLOW_MILLIS: u64 = 1_000;
+
+// The slowest cases of the run, the longest first, with the milliseconds of all of them.
+fn slowest(suite: &Suite, outcome: &Outcome) -> Result<(Vec<(u64, String)>, u64)> {
+    let mut slow = Vec::new();
+    let mut total = 0;
+    for (index, times) in &outcome.times {
         let report = read_json(&suite.batches[*index].join("report.json"))?;
-        let found = report["cases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|c| c["rust"].as_str() == Some(case));
-        let file =
-            found.and_then(|c| report["files"][c["file"].as_u64()? as usize]["path"].as_str());
-        names.push(format!(
-            "{}: {}",
-            file.unwrap_or("?"),
-            found.and_then(|c| c["name"].as_str()).unwrap_or(case)
-        ));
+        for (file, name, rust) in cases(&report) {
+            if let Some(&ms) = times.get(rust) {
+                total += ms;
+                slow.push((ms, format!("{file}: {name}")));
+            }
+        }
+    }
+    slow.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((slow, total))
+}
+
+// Each failed case, as `tests/UserTest.php: it saves a user`, and where it failed.
+fn failed_tests(suite: &Suite, outcome: &Outcome) -> Result<Vec<(String, Option<String>)>> {
+    let mut names = Vec::new();
+    for key in &outcome.failed {
+        let (index, case) = key;
+        let report = read_json(&suite.batches[*index].join("report.json"))?;
+        let found = cases(&report).find(|(_, _, rust)| rust == case);
+        let (file, name) = found.map_or(("?", case.as_str()), |(file, name, _)| (file, name));
+        let place = outcome.places.get(key).map(|at| shown_place(at, file));
+        names.push((format!("{file}: {name}"), place));
     }
     names.sort();
     Ok(names)
 }
 
+// The tests that the translator could not write in Rust: no run has them.
+fn untranslated(suite: &Suite, only: &[String]) -> Result<Vec<String>> {
+    let excluded = suite.excluded()?;
+    let mut found = Vec::new();
+    for (path, row) in source::read_manifest(&suite.tests)? {
+        if !source::selected(only, &path) || excluded.contains_key(&path) {
+            continue;
+        }
+        for test in row["review"].as_array().into_iter().flatten() {
+            let reason = test["reason"].as_str().unwrap_or("unknown reason");
+            found.push(format!("{path}:{}: {reason}", test["line"]));
+        }
+    }
+    Ok(found)
+}
+
 // Print each complete line of the run's log as it arrives, until the run ends.
-fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
+fn follow(
+    path: &Path,
+    finished: &std::sync::atomic::AtomicBool,
+    mut readable: Readable,
+) -> Result<()> {
     let mut log = fs::File::open(path)?;
     let mut pending = Vec::new();
     let mut chunk = vec![0; 1 << 16];
@@ -2068,7 +2257,10 @@ fn follow(path: &Path, finished: &std::sync::atomic::AtomicBool) -> Result<()> {
         };
         if complete > 0 {
             let mut out = std::io::stdout().lock();
-            out.write_all(&pending[..complete])?;
+            let text = String::from_utf8_lossy(&pending[..complete]);
+            for line in text.lines().filter_map(|line| readable.line(line)) {
+                writeln!(out, "{line}")?;
+            }
             out.flush()?;
             pending.drain(..complete);
         }
@@ -2256,11 +2448,12 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .append(true)
         .open(&log_path)?;
     command.stdout(log.try_clone()?).stderr(log);
+    let readable = Readable::new(suite)?;
     let started = Instant::now();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let (status, followed, built) = std::thread::scope(|scope| {
         // Show the log as the batches finish, not only at the end of the run.
-        let follower = scope.spawn(|| follow(&log_path, &finished));
+        let follower = scope.spawn(|| follow(&log_path, &finished, readable));
         let builder = pipeline.then(|| {
             // Leave CPU for PHP and the database while rustc runs.
             let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
@@ -2378,10 +2571,35 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             bytes / 1_000_000
         ));
     }
-    let failed = failed_tests(suite, &outcome.failed)?;
-    for name in failed.iter().take(200) {
-        println!("Failed: {name}");
+    let (slow, millis) = slowest(suite, &outcome)?;
+    let long = slow.iter().filter(|(ms, _)| *ms >= SLOW_MILLIS);
+    let (count, taken) = long.fold((0, 0), |(count, sum), (ms, _)| (count + 1, sum + ms));
+    if count > 0 {
+        let mut text = format!(
+            "Tests of 1 s or more: {count}, {} % of the time of all. The slowest:",
+            taken * 100 / millis.max(1)
+        );
+        for (ms, name) in slow.iter().take(count.min(10)) {
+            text.push_str(&format!("\n- {:.1} s  {name}", *ms as f64 / 1000.0));
+        }
+        report_line(&text);
     }
+    let untranslated = untranslated(suite, &o.only)?;
+    if !untranslated.is_empty() {
+        report_line(&format!(
+            "Tests that did not run, as they could not be translated: {}\n- {}",
+            untranslated.len(),
+            untranslated[..untranslated.len().min(20)].join("\n- ")
+        ));
+    }
+    let failed = failed_tests(suite, &outcome)?;
+    for (name, place) in failed.iter().take(200) {
+        println!("Failed: {name}");
+        if let Some(place) = place {
+            println!("{place}");
+        }
+    }
+    let failed: Vec<&String> = failed.iter().map(|(name, _)| name).collect();
     if let Some(path) = &o.report {
         let report = json!({
             "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
@@ -2394,6 +2612,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             "passed": outcome.passed,
             "skipped": outcome.skipped,
             "failed": failed,
+            "slowest": slow.iter().take(50).map(|(ms, name)| json!({"test": name, "seconds": *ms as f64 / 1000.0})).collect::<Vec<_>>(),
+            "untranslated": untranslated,
             "completed_batches": completed,
             "batches": suite.batches.len(),
             "success": success,
@@ -2758,6 +2978,59 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_line_of_rust_leads_to_its_line_of_php() {
+        let rust = "mod users {\n    // it adds (SumTest.php:9)\n    pub fn it_adds() {\n        // L11: $total = 4;\n        let total = 4;\n        // L12: expect($total)->toBe(5);\n        checks\n            .to_be(5);\n    }\n    fn setup_0() {\n        php!(app);\n        ready();\n    }\n";
+        let place = |line| super::php_place(rust, line, "tests/Unit/SumTest.php");
+        assert_eq!(place(8), Some((12, "expect($total)->toBe(5);".to_string())));
+        assert_eq!(place(5), Some((11, "$total = 4;".to_string())));
+        assert_eq!(place(3), Some((9, "it adds".to_string())));
+        assert_eq!(place(1), None);
+        assert_eq!(place(13), None);
+    }
+
+    #[test]
+    fn the_shown_log_names_the_tests_and_shortens_the_errors_of_php() {
+        let name = ("tests/SumTest.php".to_string(), "it adds".to_string());
+        let mut readable = super::Readable {
+            names: vec![BTreeMap::from([("case_f0_0".to_string(), name)])],
+            root: "/app/".into(),
+            batch: 7,
+            failed: String::new(),
+        };
+        let mut line = |text: &str| readable.line(text);
+        assert_eq!(line("BATCH 0"), None);
+        let shown = "FAIL   0.250 s  tests/SumTest.php: it adds";
+        assert_eq!(line("FAIL case_f0_0 0.250000").as_deref(), Some(shown));
+        assert_eq!(
+            line("AT /none/tests.rs:27").as_deref(),
+            Some("  at /none/tests.rs:27: ?")
+        );
+        assert_eq!(line("case_f0_0: got 4: no").as_deref(), Some("  got 4: no"));
+        assert_eq!(line("Error: \"batch failed\""), None);
+        assert_eq!(
+            line("PASS case_f9_0 0.1").as_deref(),
+            Some("PASS case_f9_0 0.1")
+        );
+        assert_eq!(line("anything else").as_deref(), Some("anything else"));
+        let error = |message: &str| {
+            json!({"type": "throwable", "class": "Error", "message": message, "file": "/app/a.php",
+                "line": 3, "trace": [{"file": "/lib/b.php", "line": 4, "args": ["long"]}, {"class": "C"}]})
+        };
+        // The order of the keys that Octane writes.
+        let text = |message| {
+            error(message)
+                .to_string()
+                .replace(r#","type":"throwable""#, "")
+        };
+        let octane = |message| text(message).replacen('{', r#"{"type":"throwable","#, 1);
+        assert_eq!(
+            line(&octane("No")).as_deref(),
+            Some("PHP: Error: No\n    at a.php:3\n    at /lib/b.php:4")
+        );
+        assert_eq!(line(&octane("Incomplete Octane task")), None);
+    }
 
     #[test]
     fn lexical_paths_lose_their_dots() {
