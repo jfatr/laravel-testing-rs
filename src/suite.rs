@@ -395,7 +395,8 @@ impl Suite {
         Ok(found)
     }
 
-    // The selected tests that have no translation or that changed after it.
+    // The selected tests that have no translation or that changed after it, themselves or a source
+    // they took something from, such as the value of a constant.
     fn stale(&self, only: &[String]) -> Result<Vec<String>> {
         let known = if self.tests.join("manifest.json").is_file() {
             source::read_manifest(&self.tests)?
@@ -404,13 +405,25 @@ impl Suite {
         };
         let mut stale = Vec::new();
         let translator = crate::migration::translator();
+        // Many tests share a source: each one is read once.
+        let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
         for path in self.test_files()? {
             let row = known.get(&path);
             let current =
                 row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
             let source = row.and_then(|row| row["sha256"].as_str());
-            if source::selected(only, &path)
-                && (!current || source != Some(digest(&self.root.join(&path))?.as_str()))
+            if !source::selected(only, &path) {
+                continue;
+            }
+            let used = row.and_then(|row| row["sources"].as_object());
+            if !current
+                || source != Some(digest(&self.root.join(&path))?.as_str())
+                || used.into_iter().flatten().any(|(name, hash)| {
+                    let found = sources
+                        .entry(name)
+                        .or_insert_with(|| source_digest(&self.root, name));
+                    found.as_deref() != hash.as_str()
+                })
             {
                 stale.push(path);
             }
@@ -909,6 +922,31 @@ fn digest(path: &Path) -> Result<String> {
     Ok(hex(&Sha256::digest(fs::read(path).with_context(|| {
         format!("Cannot read {}", path.display())
     })?)))
+}
+
+// The digest of a source as the translation records it (usedSources in migration/unit/sources.php):
+// of a file, or of all the PHP files of a folder, whose name ends in a slash. None: it is gone.
+fn source_digest(root: &Path, name: &str) -> Option<String> {
+    let path = root.join(name);
+    if !name.ends_with('/') {
+        return digest(&path).ok();
+    }
+    let mut lines = Vec::new();
+    let mut folders = vec![path.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).ok()? {
+            let entry = entry.ok()?;
+            let (kind, file) = (entry.file_type().ok()?, entry.path());
+            if kind.is_dir() {
+                folders.push(file);
+            } else if kind.is_file() && entry.file_name().as_encoded_bytes().ends_with(b".php") {
+                let relative = file.strip_prefix(&path).ok()?.to_str()?;
+                lines.push(format!("{relative}\0{}\n", digest(&file).ok()?));
+            }
+        }
+    }
+    lines.sort();
+    Some(hex(&Sha256::digest(lines.concat())))
 }
 
 fn report_line(line: &str) {

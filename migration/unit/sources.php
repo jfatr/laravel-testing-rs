@@ -38,7 +38,7 @@ trait UnitSources
             $this->applicationMethods[$key]=null;
             $path=$this->applicationRoot.'/app/'.str_replace('\\','/',substr($owner,4)).'.php';
             if (is_file($path)) {
-                $source=file_get_contents($path);
+                $source=$this->readSource($path,$path);
                 $tree=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($this->sourceTree($source,$path));
                 $node=(new PhpParser\NodeFinder)->findFirst($tree,static fn($n)=>$n instanceof T\ClassLike &&
                     (string)($n->namespacedName ?? '')===$owner);
@@ -57,12 +57,17 @@ trait UnitSources
         foreach ($node->getTraitUses() as $use) $parents=[...$parents,...$use->traits];
         if ($node instanceof T\Class_ && $node->extends) $parents[]=$node->extends;
         foreach ($parents as $parent) if (str_starts_with((string)$parent,'App\\') &&
-            ($signature=$this->applicationMethod((string)$parent,$method))) return $signature;
+            ($signature=$this->applicationMethod((string)$parent,$method))) {
+            // The signature is of both files: the caller records the owner's.
+            $this->sourceHashes[(string)$parent]=$signature['hash'];
+            return ['hash'=>$hash]+$signature;
+        }
         return null;
     }
     private array $enumSources = [];
     private array $datasetModels = [];
     private array $indexedTrees = [];
+    private array $treeNames = []; // their folders, as configured
     private array $dataFactories = [];
     private array $valueTraits = [];
     private array $fakeSources = [];
@@ -102,6 +107,35 @@ trait UnitSources
     }
 
     private array $sourceHashes = [];
+    private array $sourcePaths = []; // SHA-256 => the source files with that content
+    private array $listedSources = []; // the folders whose files are rows of a dataset
+
+    private function readSource(string $path, string $name): string
+    {
+        $source = file_get_contents($path);
+        $this->sourcePaths[hash('sha256',$source)][$name] = true;
+        return $source;
+    }
+
+    // The sources that the last file compiled took something from, relative to the application, with
+    // their SHA-256. A folder ends in a slash and stands for all its PHP files: src/suite.rs hashes
+    // it in the same way.
+    public function usedSources(string $root): array
+    {
+        $files = [];
+        foreach ($this->sourceHashes as $hash) $files += array_fill_keys(array_keys($this->sourcePaths[$hash] ?? []),$hash);
+        foreach ($this->listedSources as $name=>$paths) {
+            $lines = [];
+            foreach ($paths as $path) $lines[] = substr($path,strlen(realpath($name))+1)."\0".hash_file('sha256',$path)."\n";
+            sort($lines,SORT_STRING);
+            $files[$name.'/'] = hash('sha256',implode('',$lines));
+        }
+        ksort($files,SORT_STRING);
+        $used = [];
+        foreach ($files as $name=>$hash) $used[str_starts_with($name,$root.'/') ? substr($name,strlen($root)+1) : $name] = $hash;
+        return $used;
+    }
+
     private array $publicFixtureProperties = [];
     private array $concurrencyProbes = [];
 
@@ -111,7 +145,7 @@ trait UnitSources
     // Only inspect declarations, including the usual function_exists guard.
     private function indexFunctions(string $path): void
     {
-        $source = file_get_contents($path);
+        $source = $this->readSource($path,$path);
         $hash = hash('sha256',$source);
         foreach ($this->sourceTree($source,$path) as $stmt) {
             if ($stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && count($stmt->stmts)===1 &&
@@ -130,7 +164,7 @@ trait UnitSources
     private function indexSources(string $directory): void
     {
         if (is_file($directory) && !is_link($directory) && str_ends_with($directory,'.json')) {
-            $source = file_get_contents($directory);
+            $source = $this->readSource($directory,$directory);
             $table = json_decode($source,true,512,JSON_THROW_ON_ERROR);
             if (!is_array($table)) throw new InvalidArgumentException('Expected JSON dataset');
             $this->jsonSources[realpath($directory)] = [hash('sha256',$source),$table];
@@ -145,10 +179,12 @@ trait UnitSources
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory)) as $path) {
             if ($path->isFile() && !$path->isLink() && $path->getExtension()==='php') $paths[] = $path->getRealPath();
         }
-        $this->indexedTrees[realpath($directory)]=$paths;
+        $base = realpath($directory);
+        $this->indexedTrees[$base]=$paths;
+        $this->treeNames[$base]=rtrim($directory,'/');
         sort($paths,SORT_STRING);
         foreach ($paths as $path) {
-            $source = file_get_contents($path);
+            $source = $this->readSource($path,rtrim($directory,'/').substr($path,strlen($base)));
             if (preg_match('~/(tests/Support/[A-Za-z0-9_/]+/concurrency_probe\.php)$~D',$path,$m) &&
                 !preg_match('/\b(?:Pest|PHPUnit|test|describe|it)\s*[\\\\(]/i',$source))
                 $this->concurrencyProbes[$m[1]]=hash('sha256',$source);

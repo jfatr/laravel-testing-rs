@@ -57,7 +57,10 @@ cargo laravel-test suite test tests/Feature/Invoices
 cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
 ```
 
-`test` translates the selected tests that changed, compiles them and runs them. The paths can
+`test` translates the selected tests that changed, compiles them and runs them. A test also changed
+when one of the `[translate]` `sources` that its translation used did: a constant or an enum whose
+value it copied, for example. `manifest.json` keeps their digests; a change to another source
+translates nothing. A change to a file of `helpers` is not seen: run `suite translate`. The paths can
 leave out `tests/` and `.php`, or name the Rust file. It keeps binaries, durations and the cases
 that failed in `.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
 
