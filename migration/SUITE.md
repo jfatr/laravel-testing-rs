@@ -20,7 +20,7 @@ machine or cannot be reached. A file with another checksum stops the installatio
 ```bash
 (
   set -euo pipefail
-  version=0.4.3
+  version=0.5.0
   root="$HOME/.cargo"
   archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
   url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"
@@ -383,7 +383,7 @@ test application (`laravel::Application::scope`): a request step goes through
   throws `ConnectionException`; what it cannot answer fails the case.
 - **Mail, notifications and jobs.** `Mail::fake()`, `Notification::fake()`, `Queue::fake()` and
   `Bus::fake()` use laravel-rust's fakes, which Bus and Queue share, and `dispatch_sync` records
-  too. laravel-rust 0.4 lists what they recorded only in their `Debug` output (each record's type,
+  too. laravel-rust lists what they recorded only in their `Debug` output (each record's type,
   whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
   listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
   type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`). The
@@ -394,9 +394,9 @@ test application (`laravel::Application::scope`): a request step goes through
   model matched by its `email` to the notification's mail addresses; `assertPushed`,
   `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
   `assertNothingPushed` of Queue and Bus. `Queue::fake([...])` and `fakeExcept([...])` record every
-  job, since laravel-rust 0.4 selects jobs by their Rust type: a case whose application dispatched
+  job, since laravel-rust selects jobs by their Rust type: a case whose application dispatched
   a job that PHP would have let run needs PHP. A closure in an assertion needs PHP: it reads the
-  PHP mailable or notification, or a job's fields, which 0.4 doesn't list.
+  PHP mailable or notification, or a job's fields, which the fake doesn't list.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -457,3 +457,15 @@ when a case's application closes its connection, the relay rolls the session bac
 ALL` and keeps it for the next connection to the same database, so a case does not start a server
 process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
 Only PostgreSQL is supported.
+
+A case's rows are in a transaction, so they go when the server closes its connection. laravel-rust
+opens another one and, since 0.5, repeats the query that was running, so the application goes on
+with empty tables and no error. The relay sees the server close it, and the case fails instead of
+passing without its rows. With `LARAVEL_TEST_NO_RELAY=1` nothing notices.
+
+The application in Rust answers in its own language: give `APP_LOCALE` in `[rust.env]` when the PHP
+tests expect another than English, and translate laravel-rust's messages in the crate's
+`lang/<locale>.json`.
+
+`bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
+of its own.

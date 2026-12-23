@@ -105,6 +105,35 @@ pub mod rust_backend {
         static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
         /// The relays started, by the server they front: their local ports.
         static RELAYS: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        /// The databases whose session the server closed while an application held it.
+        static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// Whether the server closed a session, of any case, since each was [`take_lost`].
+        pub fn any_lost() -> bool {
+            !LOST.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+        }
+
+        /// Whether the server closed a session of this database, which it then forgets.
+        pub fn take_lost(database: &str) -> bool {
+            let mut lost = LOST.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = lost.len();
+            lost.retain(|name| name != database);
+            lost.len() < before
+        }
+
+        /// Note the session of this startup message as lost: its `database`, or else its `user`.
+        fn note_lost(startup: &[u8]) {
+            let fields: Vec<&[u8]> = startup.get(8..).unwrap_or_default().split(|byte| *byte == 0).collect();
+            let field = |name: &[u8]| fields.chunks_exact(2).find(|pair| pair[0] == name).map(|pair| String::from_utf8_lossy(pair[1]).into_owned());
+            if let Some(database) = field(b"database").or_else(|| field(b"user")) {
+                LOST.lock().unwrap_or_else(PoisonError::into_inner).push(database);
+            }
+        }
+
+        /// An error that ends the session, such as an administrator's or a shutdown's.
+        fn is_fatal(message: &[u8]) -> bool {
+            message[0] == b'E' && message[5..].split(|byte| *byte == 0).any(|field| matches!(field, b"VFATAL" | b"VPANIC"))
+        }
 
         /// The URL with its host and port replaced by the relay's; the URL as it was when it isn't
         /// `postgres://` or the relay can't start.
@@ -224,12 +253,22 @@ pub mod rust_backend {
                 tokio::select! {
                     message = client.next() => match message? {
                         Some(message) if message[0] == b'X' => break,
-                        Some(message) => server.stream.write_all(&message).await?,
+                        Some(message) => if let Err(error) = server.stream.write_all(&message).await {
+                            note_lost(&startup);
+                            return Err(error);
+                        },
                         None => break,
                     },
-                    message = server.next() => match message? {
-                        Some(message) => client.stream.write_all(&message).await?,
-                        None => return Ok(()),
+                    // Noted before the application can see it, and so before its case ends.
+                    message = server.next() => match message {
+                        Ok(Some(message)) if !is_fatal(&message) => client.stream.write_all(&message).await?,
+                        ended => {
+                            note_lost(&startup);
+                            if let Some(message) = ended? {
+                                client.stream.write_all(&message).await?;
+                            }
+                            return Ok(());
+                        }
                     },
                 }
             }
@@ -363,8 +402,12 @@ pub mod rust_backend {
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).unselected_jobs() {
                         // A job that Queue::fake([...]) leaves to run went to the fake instead.
                         Some(jobs) if !outcome_needs_php(&outcome) => {
-                            Ok(Err(format!("needs PHP (Queue::fake() of some jobs, and the application dispatched {jobs}, which PHP runs and laravel-rust 0.4's fake records)").into()))
+                            Ok(Err(format!("needs PHP (Queue::fake() of some jobs, and the application dispatched {jobs}, which PHP runs and laravel-rust's fake records)").into()))
                         }
+                        _ => outcome,
+                    };
+                    let outcome = match outcome {
+                        Ok(Ok(())) if lost_connection() => Ok(Err("the PostgreSQL server closed the case's connection: the application went on with another one, without the rows of the case".into())),
                         _ => outcome,
                     };
                     APP.with_borrow_mut(|current| *current = None);
@@ -373,6 +416,17 @@ pub mod rust_backend {
             })
             .await
         })
+    }
+
+    /// Whether the server closed the case's connection. Its rows are in a transaction that went with
+    /// it, and laravel-rust opens another connection, and since 0.5 repeats the query that was
+    /// running: an assertion that finds no rows passes. Each case has a database of its own.
+    fn lost_connection() -> bool {
+        relay::any_lost()
+            && match query_json("SELECT to_json(current_database())::text", Vec::new()).as_deref() {
+                Ok([Text(database)]) => relay::take_lost(&String::from_utf8_lossy(database)),
+                _ => true,
+            }
     }
 
     /// Http::fake(): the client fake of the case's application, made on the first call.
@@ -4588,7 +4642,7 @@ pub mod rust_backend {
         notification: Option<laravel::notification::NotificationFake>,
         queue: Option<laravel::queue::QueueFake>,
         /// The jobs of Queue::fake([...]) (true) or Queue::fakeExcept([...]) (false), which the
-        /// fake records all the same: laravel-rust 0.4 selects them by their Rust type.
+        /// fake records all the same: laravel-rust selects them by their Rust type.
         selection: Option<(bool, Vec<String>)>,
     }
 
@@ -4616,7 +4670,7 @@ pub mod rust_backend {
         rust == class || rust.rsplit("::").next().and_then(|last| last.rsplit('\\').next()) == Some(short(class))
     }
 
-    // laravel-rust 0.4's fakes list what they recorded only in their `Debug`, which names each
+    // laravel-rust's fakes list what they recorded only in their `Debug`, which names each
     // record's type, how it went and to whom; their typed views need the Rust type, which a PHP
     // class doesn't give. The views below read that list.
 
@@ -4746,7 +4800,7 @@ pub mod rust_backend {
                 FAKES.with_borrow_mut(|fakes| fakes.notification = Some(fake));
                 return Ok(Null);
             }
-            // laravel-rust 0.4 selects the jobs a fake records by their Rust type only: the fake
+            // laravel-rust selects the jobs a fake records by their Rust type only: the fake
             // records them all, and a case whose application dispatched another job needs PHP.
             ("Queue" | "Bus", "fake" | "fakeExcept", rest) if rest.len() <= 1 => {
                 let selected = classes(rest.first())?;
@@ -4770,9 +4824,9 @@ pub mod rust_backend {
                 // The job as the callback of an assertion reads it: its fields, as the queue keeps them.
                 let jobs = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| debug_strings(&format!("{fake:?}"), "recorded_jobs")));
                 let jobs = jobs.ok_or_else(|| format!("{facade}::{name}() without {facade}::fake()"))??;
-                // laravel-rust 0.4's fake names the jobs it recorded, without their fields.
+                // laravel-rust's fake names the jobs it recorded, without their fields.
                 if matches!(args.last(), Some(Callback(_))) {
-                    return Err(format!("needs PHP ({facade}::{name}() with a callback: laravel-rust 0.4 doesn't list a recorded job's fields)").into());
+                    return Err(format!("needs PHP ({facade}::{name}() with a callback: laravel-rust doesn't list a recorded job's fields)").into());
                 }
                 let matching = |class: &Value, _filter: Option<&Value>| -> Result<usize> {
                     let class = string(class)?;
@@ -4780,7 +4834,7 @@ pub mod rust_backend {
                 };
                 match (name, args) {
                     ("assertDispatchedSync" | "assertNotDispatchedSync", _) => {
-                        return Err(format!("needs PHP ({facade}::{name}(): laravel-rust 0.4's fake doesn't record whether a job ran synchronously)").into());
+                        return Err(format!("needs PHP ({facade}::{name}(): laravel-rust's fake doesn't record whether a job ran synchronously)").into());
                     }
                     ("assertPushed" | "assertDispatched", [class]) | ("assertPushed" | "assertDispatched", [class, Callback(_)]) => {
                         if matching(class, args.get(1))? == 0 {

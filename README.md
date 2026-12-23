@@ -19,7 +19,7 @@ LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
 The runner embeds the translator and uses laravel-browser-rs from crates.io.
 
 ```sh
-cargo install laravel-testing-rs --version 0.4.3 --locked
+cargo install laravel-testing-rs --version 0.5.0 --locked
 cargo laravel-test unit-check /tmp/new-inventory tests/Unit tests/Feature
 cargo laravel-test unit-bench /tmp/new-benchmark tests/Unit tests/Feature
 ```
@@ -81,6 +81,10 @@ cargo laravel-test --suite recovery --server octane --redis --workers 1
 
 The runner invokes Cargo to discover libtest entries. The contract, recovery and isolated examples require the octane-lab Cargo feature, enabled automatically by the runner. For standard browser cases use the laravel_test attribute on a function accepting TestApp. Select a single backend with the only argument. See tests/parity.rs, tests/contract.rs and tests/isolated.rs. When using --report, seconds includes server setup and teardown. pool_start_s is part of seconds. Build time is separate.
 
+The application in Rust must use laravel-rust 0.5, whose types are in this crate's API. If it uses
+`refresh_database` and the database server closes a test's connection, laravel-rust opens another
+one without the rows the test wrote, and nothing is reported.
+
 ## Server lifecycle
 
 Rust holds a directory and an exclusive file lock for each slot. A round starts a PHP CLI process to own temporary databases and one FrankenPHP process for each selected PHP slot. Octane processes boot concurrently. Each handles one request at a time. The server validates the Stancl dev-master reference against composer.lock and checks the active lease. The browser and HTTP client carry the same case header. The leased browser uses a loopback HTTP proxy that injects the identifier on each same-origin request and rejects other origins. Keep fixture assets local. The context closes before a successful test releases its slot.
@@ -117,7 +121,7 @@ LAB_SEED_MODE=worker FIXTURES_ONLY=1 bash tenancy/local.sh
 
 Use --database pgsql or --database mysql with explicit LAB_PG_PORT and LAB_PG_USER or LAB_MY_PORT and LAB_MY_USER. Password variables LAB_PG_PASSWORD and LAB_MY_PASSWORD are optional. Use only a disposable local database server with CREATE DATABASE privileges. The coordinator creates randomly named databases and removes its own creations after workers exit. PostgreSQL requires support for DROP DATABASE WITH (FORCE). Hard kills and host crashes can leave processes or databases behind. Normal shutdown and unwinding are covered. Do not expose the fixture routes on a public server.
 
-To run all three drivers with temporary clusters, put initdb, createdb and pg_ctl on PATH. Set MYSQL_BASE to the installation directory containing bin/mysqld or sbin/mysqld. Set TENANCY_RS to a local checkout of laravel-tenancy-rs 0.5.0 with its Cargo.lock. Use a single-user environment. The temporary servers bind to loopback without passwords. The upstream tests use migrate:fresh in these disposable clusters. The environment also needs Python 3 for the shell script to pick ports.
+To run all three drivers with temporary clusters, put initdb, createdb and pg_ctl on PATH. Set MYSQL_BASE to the installation directory containing bin/mysqld or sbin/mysqld. Set TENANCY_RS to a local checkout of laravel-tenancy-rs 0.7.0 with its Cargo.lock. Use a single-user environment. The temporary servers bind to loopback without passwords. The upstream tests use migrate:fresh in these disposable clusters. The environment also needs Python 3 for the shell script to pick ports.
 
 ```bash
 R8=1 bash tenancy/local.sh

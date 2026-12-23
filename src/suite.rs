@@ -43,7 +43,7 @@ struct Config {
     project_trait: Option<String>,
     /// DB_DATABASE of the run. It must end with _testing or _test.
     database: String,
-    /// Every database each worker gets its own copy of. Default: [database].
+    /// Every database each worker gets its own copy of. Default: `[database]`.
     #[serde(default)]
     databases: Vec<String>,
     #[serde(default = "workers")]
