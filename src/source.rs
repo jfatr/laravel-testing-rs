@@ -68,8 +68,10 @@ pub fn generate(
         if !selected(only, &path) {
             continue;
         }
-        if let (Some(left_out), Some(cases)) = (excluded.get(&path), row["cases"].as_array_mut()) {
-            cases.retain(|case| !excluded_case(case[1].as_str().unwrap_or(""), left_out));
+        if let Some(left_out) = excluded.get(&path)
+            && !leave_out(&mut row, left_out)
+        {
+            continue;
         }
         if let (Some(names), Some(all)) = (cases.get(&path), row["cases"].as_array_mut()) {
             all.retain(|case| case[1].as_str().is_some_and(|name| names.contains(name)));
@@ -79,13 +81,6 @@ pub fn generate(
             || cases
                 .iter()
                 .any(|case| case[2].as_str() == Some("isolated"));
-        // Every test is in a group that phpunit.xml leaves out.
-        if cases.is_empty()
-            && excluded.contains_key(&path)
-            && row["inactive"].as_array().is_none_or(Vec::is_empty)
-        {
-            continue;
-        }
         let folders: Vec<&str> = path.split('/').skip(1).collect();
         let group = folders[..folders.len().saturating_sub(1).min(2)].join("-");
         let source = if cases.is_empty() {
@@ -378,6 +373,19 @@ fn write_shared<'a>(
         fs::write(dir.join(SHARED_FILES[mode]), php)?;
     }
     Ok(())
+}
+
+/// Drops the excluded tests of a file's row in the manifest. False when phpunit.xml leaves out every
+/// test it had, so that the file is not in the suite.
+pub fn leave_out(row: &mut Value, left_out: &[String]) -> bool {
+    let Some(cases) = row["cases"].as_array_mut() else {
+        return true;
+    };
+    cases.retain(|case| !excluded_case(case[1].as_str().unwrap_or(""), left_out));
+    !cases.is_empty()
+        || row["inactive"]
+            .as_array()
+            .is_some_and(|all| !all.is_empty())
 }
 
 /// Whether a case is one of the tests phpunit.xml leaves out: a dataset adds its row to the name.
@@ -1046,6 +1054,74 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The names of the cases in the batches, and the Rust that runs them.
+    fn generated(cases: &[(&str, &[&str])], excluded: &[(&str, &[&str])]) -> (Vec<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let tests = dir.path().join("tests");
+        fs::create_dir(&tests).unwrap();
+        for file in ["A", "B", "C"] {
+            let code =
+                "pub fn one() -> Result<()> { Ok(()) }\npub fn two() -> Result<()> { Ok(()) }\n";
+            fs::write(tests.join(format!("{file}.rs")), code).unwrap();
+        }
+        let row = json!({"cases": [["one", "it is one", "none"], ["two", "it is two", "none"]]});
+        fs::write(
+            tests.join("manifest.json"),
+            json!({"tests/A.php": row, "tests/B.php": row, "tests/C.php": row}).to_string(),
+        )
+        .unwrap();
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let batches = generate(
+            &tests,
+            &dir.path().join("out"),
+            &[],
+            &cases
+                .iter()
+                .map(|(file, all)| (file.to_string(), names(all).into_iter().collect()))
+                .collect(),
+            &excluded
+                .iter()
+                .map(|(file, all)| (file.to_string(), names(all)))
+                .collect(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (mut found, mut code) = (Vec::new(), String::new());
+        for batch in batches {
+            let report: Value =
+                serde_json::from_slice(&fs::read(batch.join("report.json")).unwrap()).unwrap();
+            for case in report["cases"].as_array().unwrap() {
+                let file = &report["files"][case["file"].as_u64().unwrap() as usize]["path"];
+                found.push(format!(
+                    "{} {}",
+                    file.as_str().unwrap(),
+                    case["name"].as_str().unwrap()
+                ));
+            }
+            code += &fs::read_to_string(batch.join("tests.rs")).unwrap();
+        }
+        found.sort();
+        (found, code)
+    }
+
+    #[test]
+    fn generates_only_the_chosen_cases_of_a_file() {
+        let (cases, code) = generated(
+            &[("tests/A.php", &["it is two"])],
+            &[
+                ("tests/B.php", &["it is one"]),
+                ("tests/C.php", &["it is one", "it is two"]),
+            ],
+        );
+        assert_eq!(cases, ["tests/A.php it is two", "tests/B.php it is two"]);
+        // The binary runs what the report lists.
+        assert_eq!(code.matches("::two())").count(), 2);
+        assert_eq!(code.matches("::one())").count(), 0);
+        assert_eq!(generated(&[], &[]).0.len(), 6);
+    }
 
     #[test]
     fn php_literals_keep_their_dollars() {
