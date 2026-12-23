@@ -49,6 +49,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "runner/connection.php",
     "runner/factories.php",
     "runner/contexts.php",
+    "runner/crash.php",
     "runner/dispatch.php",
     "runner/functions.php",
     "runner/lifecycle.php",

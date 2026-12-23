@@ -174,10 +174,11 @@ that line. The summary lists the tests of one second or more, the longest first,
 that did not run because they could not be translated, with the reason. `--report` writes the 50
 longest under `slowest` and the others under `untranslated`.
 
-A test stops when PHP itself crashes. The run then says so with the signal, and names the PHP
-version that fixes a known crash of processes that fill OPcache at the same time (8.4.28 and
-8.5.13). `suite test` of files whose tests are all skipped, or in a group that `phpunit.xml`
-leaves out, says that there is nothing to run and ends well.
+PHP before 8.4.29, 8.5.14 and 8.6.1 can crash, above all on ARM, when several processes fill
+OPcache at the same time: update it. If PHP crashes, the run says so with the signal.
+
+`suite test` of files whose tests are all skipped, or in a group that `phpunit.xml` leaves out,
+says that there is nothing to run and ends well.
 
 `suite test` also keeps what the translator reads from `helpers` and `sources` in
 `.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
@@ -223,7 +224,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
 `[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than
-15 s of cases leaves the JIT off, which costs it more than it saves. Do not use the `function`
+15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`

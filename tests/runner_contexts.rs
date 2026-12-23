@@ -140,24 +140,29 @@ fn a_generated_class_opens_the_application_of_laravels_test_case() {
     assert_eq!(partial, fs::read_to_string(&full).unwrap());
 }
 
-// The function alone: the rest of the file needs a pool.
 #[test]
-fn a_crash_of_php_names_the_version_that_fixes_the_known_one() {
-    let dispatch = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner/dispatch.php");
+fn the_runner_avoids_the_known_crash_of_php_and_names_its_fix() {
+    let crash = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner/crash.php");
     let dir = tempfile::tempdir().unwrap();
     let check = dir.path().join("check.php");
     fs::write(
         &check,
         r#"<?php
 require $argv[1];
-$known = static fn(int $signal, string $version) => preg_match('/PHP before (\S+) has/',(string)PestRustUnit\crashWarning($signal,$version),$match) ? $match[1] : null;
+use function PestRustUnit\{crashFix, crashSettings, crashWarning};
 echo json_encode([
-    $known(SIGSEGV,'8.5.10'),$known(SIGSEGV,'8.4.25'),$known(SIGBUS,'8.5.13'),$known(SIGSEGV,'8.6.1'),
-    str_contains((string)PestRustUnit\crashWarning(SIGSEGV,'8.6.1'),'SIGSEGV'),PestRustUnit\crashWarning(SIGTERM,'8.5.10'),
+    crashFix('8.5.13'),crashFix('8.5.14'),crashFix('8.3.6'),crashFix('8.4.29'),crashFix('8.6.0'),crashFix('8.6.1'),
+    count(crashSettings('8.5.10')),count(crashSettings('8.5.14')),
+    str_contains(crashWarning(SIGSEGV,'8.5.10',true),'before 8.5.14'),
+    str_contains(crashWarning(SIGSEGV,'8.5.10',false),'before'),
+    crashWarning(SIGTERM,'8.5.10',true),
 ]);
 "#,
     )
     .unwrap();
-    let printed = php(dir.path(), &[&check, &dispatch]);
-    assert_eq!(printed, r#"["8.5.13","8.4.28",null,null,true,null]"#);
+    let printed = php(dir.path(), &[&check, &crash]);
+    assert_eq!(
+        printed,
+        r#"["8.5.14",null,"8.4.29",null,"8.6.1",null,1,0,true,false,null]"#
+    );
 }

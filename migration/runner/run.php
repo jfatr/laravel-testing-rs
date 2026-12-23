@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\ParallelTesting;
 // The controller of one suite run: php run.php QUEUE BINARY...
 // It prepares one database per worker, then starts the pools.
 require_once __DIR__.'/suite.php';
+require_once __DIR__.'/crash.php';
 $config = Suite::config();
 $root = $config['root'];
 if ($argc<3 || !is_dir($argv[1]) || getenv('APP_ENV')!=='testing' || getenv('DB_DATABASE')!==$config['database'] ||
@@ -22,7 +23,7 @@ $pools = $config['pools'];
 if ($workers<1 || $workers>64 || $pools<1 || $workers%$pools!==0) throw new \InvalidArgumentException('Invalid worker or pool count');
 $width = intdiv($workers,$pools);
 $ini = [];
-foreach (Suite::config()['ini'] as $name=>$value) array_push($ini,'-d',"$name=$value");
+foreach (Suite::config()['ini']+crashSettings(PHP_VERSION) as $name=>$value) array_push($ini,'-d',"$name=$value");
 $runs = [];
 foreach (array_slice($argv,2) as $path) {
     // With a pipelined build, pool.php checks each binary once it is published.

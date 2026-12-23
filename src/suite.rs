@@ -169,24 +169,25 @@ fn shared() -> Vec<String> {
     vec!["tests/".into()]
 }
 
-// Tracing JIT: "function" can hang a worker. A project's [ini] replaces either value. A run of a
-// few seconds of cases ends before the JIT saves what compiling for it costs.
+// What the pools run with; a project's [ini] replaces any value. A run of a few seconds of cases
+// starts with an empty OPcache and ends before it, or the JIT, saves what filling it costs. The
+// processes of a pool fill it at the same time, which crashes PHP on ARM now and then (see
+// crash.php). Tracing JIT: "function" can hang a worker.
 fn ini(config: &BTreeMap<String, String>, millis: u64) -> BTreeMap<String, String> {
-    let jit = if millis < JIT_MILLIS {
-        "disable"
+    let mut ini = if millis < SHORT_MILLIS {
+        BTreeMap::from([("opcache.enable_cli".to_string(), "0".to_string())])
     } else {
-        "tracing"
+        BTreeMap::from([
+            ("opcache.jit".to_string(), "tracing".to_string()),
+            ("opcache.jit_buffer_size".to_string(), "128M".to_string()),
+        ])
     };
-    let mut ini = BTreeMap::from([
-        ("opcache.jit".to_string(), jit.to_string()),
-        ("opcache.jit_buffer_size".to_string(), "128M".to_string()),
-    ]);
     ini.extend(config.clone());
     ini
 }
 
-/// The JIT starts to pay at about 30 s of cases.
-const JIT_MILLIS: u64 = 15_000;
+/// OPcache starts to pay between 10 and 30 s of cases, and its JIT at about 30 s.
+const SHORT_MILLIS: u64 = 15_000;
 /// What one more process costs a run: the copy of its databases and the first case it runs cold.
 const PROCESS_MILLIS: u64 = 150;
 /// A case that never ran counts as this long.
@@ -3200,12 +3201,13 @@ mod tests {
     }
 
     #[test]
-    fn a_short_run_leaves_the_jit_off_unless_the_project_sets_it() {
+    fn a_short_run_leaves_opcache_off_unless_the_project_sets_it() {
         let none = BTreeMap::new();
-        assert_eq!(ini(&none, 2_000)["opcache.jit"], "disable");
+        assert_eq!(ini(&none, 2_000)["opcache.enable_cli"], "0");
         assert_eq!(ini(&none, 60_000)["opcache.jit"], "tracing");
-        let set = BTreeMap::from([("opcache.jit".to_string(), "tracing".to_string())]);
-        assert_eq!(ini(&set, 2_000)["opcache.jit"], "tracing");
+        assert!(!ini(&none, 60_000).contains_key("opcache.enable_cli"));
+        let set = BTreeMap::from([("opcache.enable_cli".to_string(), "1".to_string())]);
+        assert_eq!(ini(&set, 2_000)["opcache.enable_cli"], "1");
     }
 
     fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {
