@@ -43,15 +43,18 @@ $note = static fn(string $what)=>fwrite(STDERR,sprintf("START %6.2f %s\n",microt
 $note('application booted');
 $files = json_decode(file_get_contents("$queue/files"),true,flags:JSON_THROW_ON_ERROR);
 Suite::hook('boot')?->__invoke($app,$files);
+$template = Suite::config()['template']!==null;
+if ($template) Suite::buildTemplate($app);
 $note('template ready');
 $_SERVER['LARAVEL_PARALLEL_TESTING'] = 1;
 // The worker checks Laravel's parallel token before it fakes a disk.
 putenv('UNIT_OCTANE_DISKS=token');
-$parallel = Suite::hook('prepare')!==null && Suite::config()['parallel_prepare'];
-$prepare = Suite::hook('prepare') ?? static function (int $token): void {
+// Copies of [template] lock nothing of the application: they are always made at the same time.
+$parallel = Suite::hook('prepare')!==null ? Suite::config()['parallel_prepare'] : $template;
+$prepare = Suite::hook('prepare') ?? ($template ? static fn(int $token) => Suite::copyTemplate($app,$token) : static function (int $token): void {
     ParallelTesting::resolveTokenUsing(static fn()=>$token);
     ParallelTesting::callSetUpProcessCallbacks();
-};
+});
 $children = [];
 $status = 0;
 // The pools boot while the databases are prepared. Each slot starts once its own
@@ -93,7 +96,7 @@ try {
 }
 exit($status);
 
-// With parallel_prepare, the project's own prepare hook copies each worker's databases at the same
+// With parallel_prepare or [template], each worker's databases are copied at the same
 // time, one child process per token. Otherwise they stay in order: an application may lock its
 // database while it prepares.
 // The parent closes its connections first, so no child shares a socket that it would close on exit.

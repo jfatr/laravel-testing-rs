@@ -110,7 +110,8 @@ a user function of the application (not of its `vendor/`) through the Zend Obser
 function an id the first time the process runs it, and reports the ids each case ran, with the file, lines and name the first time,
 so a call costs a few nanoseconds. The runner builds it for
 the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
-cache; when it cannot, the run goes on and records nothing. A run with `--tia-record` replaces what
+cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or PHP
+cannot load the extension, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
 the map knew of the test files it ran and keeps the others; the map records the commit it ran on.
 The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
 whose tests are the test files.
@@ -196,6 +197,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
 | `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing or fails, the batches compile with the `rustc` on PATH, as with `"llvm"`. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. `LARAVEL_TESTING_CODEGEN` overrides it. |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
+| `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
 | `unprepared` | `true` | Send queries without server-side prepared statements. |
 | `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
@@ -208,6 +210,27 @@ mode, which can hang PHP 8.5 on ARM.
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
+
+With `[template]`, the runner does both without hooks: it builds the PostgreSQL suite database once
+and copies it for each worker.
+
+```toml
+[template]
+seeder = "Database\\Seeders\\RolesSeeder"
+```
+
+It creates the database when it is missing and runs `migrate:fresh` on it: with that seeder, with
+the default one (`seed = true`) or with none. Everything in `database` is dropped first, and the
+other `databases` are created again. The next runs keep it while nothing that built it changed: the
+folders of migrations and `database/`, the PHP files loaded by the end of the build, `.env`,
+`.env.testing`, `composer.lock`, `[env]` and the PHP version. Name in `paths` what a seeder reads
+elsewhere, such as a JSON file. Dates that a seeder takes from the clock stay as they were built.
+The copies are made at the same time and replace Laravel's parallel testing callbacks: a variable or
+folder that those prepare goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two
+runs at the same time need a different `database`: the second one on this machine stops.
+
+On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
+Kerberos at each connection, which can hang a forked process.
 
 Cases of one file can run at the same time. Limit the ones that share a fixed file or database:
 
