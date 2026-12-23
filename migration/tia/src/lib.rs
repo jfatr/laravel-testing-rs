@@ -11,10 +11,19 @@
 //!
 //! A file's own code (what `include` runs) is reported with lines 0-0: a class file runs it once per
 //! process, when it is autoloaded, so its lines say nothing about the test that happened to load it.
+//!
+//! It also records the files the code reads or asks about and the folders it lists, under
+//! LARAVEL_TIA_REPOSITORY: PHP opens them through its plain files wrapper, whose operations `startup`
+//! replaces with ones that take note and go on. The functions that do not go through the wrapper, such
+//! as glob(), are observed by name. The code `include` runs is not a read: its functions tell more.
+//! Each read carries the functions of the application that made it: what one test read and a static
+//! property kept, a later test of the process uses without reading it, but it runs those functions.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{CStr, c_char, c_int};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 use ext_php_rs::ffi;
 use ext_php_rs::prelude::*;
@@ -55,7 +64,12 @@ struct Seen {
     stamp: Vec<u32>,
     reported: Vec<bool>,
     ran: Vec<u32>,
+    /// The files read, the folders listed (with a slash at the end) and PROCESS, by the functions that did.
+    reads: BTreeMap<String, BTreeSet<u32>>,
 }
+
+/// Stands for every file: a process the test starts can read any, and nothing here sees it.
+const PROCESS: &str = "*";
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::new(Seen {
@@ -67,6 +81,7 @@ thread_local! {
         stamp: Vec::new(),
         reported: Vec::new(),
         ran: Vec::with_capacity(4096),
+        reads: BTreeMap::new(),
     });
 }
 
@@ -79,7 +94,7 @@ unsafe fn text(name: *const ffi::zend_string) -> Option<String> {
 /// The application's root with a slash, from LARAVEL_TIA_ROOT: functions outside it, or under its
 /// vendor/, are not observed.
 fn root() -> &'static Option<(String, String)> {
-    static ROOT: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    static ROOT: OnceLock<Option<(String, String)>> = OnceLock::new();
     ROOT.get_or_init(|| {
         let root = std::env::var("LARAVEL_TIA_ROOT").ok().filter(|root| !root.is_empty())?;
         let root = format!("{}/", root.trim_end_matches('/'));
@@ -108,6 +123,252 @@ unsafe fn describe(op_array: &ffi::zend_op_array) -> Option<String> {
     Some(format!("{file}\t{}\t{}\t{name}", op_array.line_start, op_array.line_end))
 }
 
+fn key(op_array: &ffi::zend_op_array) -> Key {
+    (op_array.opcodes as usize, op_array.filename as usize, op_array.line_start, op_array.line_end)
+}
+
+/// The path without its `.`, `..` and repeated slashes, absolute; None when it is not one of the
+/// repository, or is in the application's vendor/.
+fn tracked(path: &str) -> Option<String> {
+    static REPOSITORY: OnceLock<Option<String>> = OnceLock::new();
+    let repository = REPOSITORY
+        .get_or_init(|| {
+            let path = std::env::var("LARAVEL_TIA_REPOSITORY").ok().filter(|path| !path.is_empty())?;
+            Some(format!("{}/", path.trim_end_matches('/')))
+        })
+        .as_ref()?;
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    let absolute = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{}/{path}", std::env::current_dir().ok()?.display())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in absolute.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let path = format!("/{}", parts.join("/"));
+    let vendor = root().as_ref().is_some_and(|(_, vendor)| path.starts_with(vendor));
+    (!vendor && format!("{path}/").starts_with(repository)).then_some(path)
+}
+
+/// The functions of the application that are reading: the innermost one, with those of its file that
+/// called it, directly or through a package.
+unsafe fn readers(seen: &Seen) -> BTreeSet<u32> {
+    let mut readers = BTreeSet::new();
+    let mut file: *mut ffi::zend_string = std::ptr::null_mut();
+    let mut frame = unsafe { ffi::ext_php_rs_executor_globals().as_ref() }
+        .map_or(std::ptr::null_mut(), |globals| globals.current_execute_data);
+    while let Some(ex) = unsafe { frame.as_ref() } {
+        frame = ex.prev_execute_data;
+        if ex.func.is_null() || u32::from(unsafe { (*ex.func).common.type_ }) != ffi::ZEND_USER_FUNCTION {
+            continue;
+        }
+        let op_array = unsafe { &(*ex.func).op_array };
+        if !unsafe { observed(op_array) } {
+            continue;
+        }
+        if file.is_null() {
+            file = op_array.filename;
+        }
+        if op_array.filename != file {
+            break;
+        }
+        readers.extend(seen.ids.get(&key(op_array)));
+    }
+    readers
+}
+
+fn note(path: String) {
+    SEEN.with(|seen| {
+        // PHP can open a file while it runs this extension's own code: that is no read of a test.
+        let Ok(mut seen) = seen.try_borrow_mut() else { return };
+        let readers = unsafe { readers(&seen) };
+        seen.reads.entry(path).or_default().extend(readers);
+    });
+}
+
+fn note_file(path: &str) {
+    if let Some(path) = tracked(path) {
+        note(path);
+    }
+}
+
+fn note_folder(path: &str) {
+    if let Some(path) = tracked(path) {
+        note(format!("{path}/"));
+    }
+}
+
+unsafe fn noted(path: *const c_char, note: fn(&str)) {
+    if !path.is_null() {
+        note(&unsafe { CStr::from_ptr(path) }.to_string_lossy());
+    }
+}
+
+/// A file opened to read it, but for the PHP code that `include` runs.
+unsafe fn opened(path: *const c_char, mode: *const c_char, options: c_int) {
+    const FOR_INCLUDE: c_int = 0x80;
+    let mode = if mode.is_null() { &[] } else { unsafe { CStr::from_ptr(mode) }.to_bytes() };
+    let reads = mode.first() == Some(&b'r') || (mode.contains(&b'+') && !mode.starts_with(b"w") && !mode.starts_with(b"x"));
+    let code = options & FOR_INCLUDE != 0 && !path.is_null() && unsafe { CStr::from_ptr(path) }.to_bytes().ends_with(b".php");
+    if reads && !code {
+        unsafe { noted(path, note_file) };
+    }
+}
+
+/// The wrapper's operation that opens files, or folders, taking note of them. A debug build of PHP
+/// passes five arguments more, so there is one for each of its two types.
+trait Open: Copy {
+    fn noting(self, folders: bool) -> Self;
+}
+
+macro_rules! open {
+    ($($extra:ident: $type:ty),*) => {
+        const _: () = {
+            type Operation = unsafe extern "C" fn(
+                *mut ffi::php_stream_wrapper, *const c_char, *const c_char, c_int,
+                *mut *mut ffi::zend_string, *mut ffi::php_stream_context $(, $type)*
+            ) -> *mut ffi::php_stream;
+            static FILES: OnceLock<Operation> = OnceLock::new();
+            static FOLDERS: OnceLock<Operation> = OnceLock::new();
+
+            unsafe extern "C" fn file(
+                wrapper: *mut ffi::php_stream_wrapper, path: *const c_char, mode: *const c_char, options: c_int,
+                opened_path: *mut *mut ffi::zend_string, context: *mut ffi::php_stream_context $(, $extra: $type)*
+            ) -> *mut ffi::php_stream {
+                unsafe { opened(path, mode, options) };
+                let Some(open) = FILES.get() else { return std::ptr::null_mut() };
+                unsafe { open(wrapper, path, mode, options, opened_path, context $(, $extra)*) }
+            }
+
+            unsafe extern "C" fn folder(
+                wrapper: *mut ffi::php_stream_wrapper, path: *const c_char, mode: *const c_char, options: c_int,
+                opened_path: *mut *mut ffi::zend_string, context: *mut ffi::php_stream_context $(, $extra: $type)*
+            ) -> *mut ffi::php_stream {
+                unsafe { noted(path, note_folder) };
+                let Some(open) = FOLDERS.get() else { return std::ptr::null_mut() };
+                unsafe { open(wrapper, path, mode, options, opened_path, context $(, $extra)*) }
+            }
+
+            impl Open for Operation {
+                fn noting(self, folders: bool) -> Self {
+                    if folders {
+                        FOLDERS.get_or_init(|| self);
+                        folder
+                    } else {
+                        FILES.get_or_init(|| self);
+                        file
+                    }
+                }
+            }
+        };
+    };
+}
+open!();
+open!(depth: c_int, file: *const c_char, line: u32, original_file: *const c_char, original_line: u32);
+
+type Stat = unsafe extern "C" fn(
+    *mut ffi::php_stream_wrapper,
+    *const c_char,
+    c_int,
+    *mut ffi::php_stream_statbuf,
+    *mut ffi::php_stream_context,
+) -> c_int;
+static STAT: OnceLock<Stat> = OnceLock::new();
+
+unsafe extern "C" fn stat(
+    wrapper: *mut ffi::php_stream_wrapper,
+    path: *const c_char,
+    flags: c_int,
+    buffer: *mut ffi::php_stream_statbuf,
+    context: *mut ffi::php_stream_context,
+) -> c_int {
+    unsafe { noted(path, note_file) };
+    STAT.get().map_or(-1, |stat| unsafe { stat(wrapper, path, flags, buffer, context) })
+}
+
+unsafe extern "C" {
+    /// PHP leaves it writable for the extensions that replace its operations.
+    static mut php_plain_files_wrapper: ffi::php_stream_wrapper;
+}
+
+unsafe fn watch_files() {
+    static OPERATIONS: OnceLock<usize> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
+        let wrapper = &raw mut php_plain_files_wrapper;
+        let mut operations = unsafe { std::ptr::read((*wrapper).wops) };
+        operations.stream_opener = operations.stream_opener.map(|open| open.noting(false));
+        operations.dir_opener = operations.dir_opener.map(|open| open.noting(true));
+        operations.url_stat = operations.url_stat.map(|original| {
+            STAT.get_or_init(|| original);
+            stat as Stat
+        });
+        let operations: &'static ffi::php_stream_wrapper_ops = Box::leak(Box::new(operations));
+        unsafe { (*wrapper).wops = operations };
+        std::ptr::from_ref(operations) as usize
+    });
+}
+
+/// What PHP's own functions that do not open files through the wrapper do.
+#[derive(Clone, Copy, PartialEq)]
+enum Internal {
+    File,
+    Glob,
+    Process,
+}
+
+unsafe fn internal(function: &ffi::zend_function) -> Option<Internal> {
+    let common = unsafe { &function.common };
+    let name = unsafe { text(common.function_name) }?;
+    match (unsafe { common.scope.as_ref() }, name.as_str()) {
+        (None, "file_exists" | "is_readable" | "is_writable" | "is_writeable" | "is_executable" | "realpath" | "php_strip_whitespace" | "highlight_file" | "show_source") => Some(Internal::File),
+        (None, "glob") => Some(Internal::Glob),
+        (None, "proc_open" | "popen" | "exec" | "shell_exec" | "system" | "passthru" | "pcntl_exec") => Some(Internal::Process),
+        (Some(class), "open") if unsafe { text(class.name) }.as_deref() == Some("ZipArchive") => Some(Internal::File),
+        _ => None,
+    }
+}
+
+/// The first argument of a call, when it is a string.
+unsafe fn argument(ex: &ffi::zend_execute_data) -> Option<String> {
+    let slots = size_of::<ffi::zend_execute_data>().div_ceil(size_of::<ffi::zval>());
+    let value = unsafe { &*std::ptr::from_ref(ex).cast::<ffi::zval>().add(slots) };
+    let given = unsafe { ex.This.u2.num_args } > 0 && u32::from(unsafe { value.u1.v.type_ }) == ffi::IS_STRING;
+    given.then(|| unsafe { text(value.value.str_) }).flatten()
+}
+
+unsafe extern "C" fn begin_internal(execute_data: *mut ffi::zend_execute_data) {
+    let Some(ex) = (unsafe { execute_data.as_ref() }) else { return };
+    let Some(kind) = (unsafe { ex.func.as_ref() }).and_then(|function| unsafe { internal(function) }) else { return };
+    let argument = unsafe { argument(ex) };
+    match (kind, argument) {
+        // Composer looks for the file of a class before it includes it.
+        (Internal::File, Some(path)) => {
+            let caller = unsafe { ex.prev_execute_data.as_ref() }.and_then(|caller| unsafe { caller.func.as_ref() });
+            let class = caller.and_then(|function| unsafe { function.common.scope.as_ref() }).and_then(|class| unsafe { text(class.name) });
+            if class.as_deref() != Some("Composer\\Autoload\\ClassLoader") {
+                note_file(&path);
+            }
+        }
+        // The folder before the first wildcard.
+        (Internal::Glob, Some(pattern)) => {
+            let fixed = &pattern[..pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len())];
+            note_folder(fixed.rsplit_once('/').map_or(".", |(folder, _)| if folder.is_empty() { "/" } else { folder }));
+        }
+        // Symfony's console asks stty for the terminal's size.
+        (Internal::Process, Some(command)) if command.trim_start().starts_with("stty") => {}
+        (Internal::Process, _) => note(PROCESS.into()),
+        _ => {}
+    }
+}
+
 unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
     let Some(ex) = (unsafe { execute_data.as_ref() }) else { return };
     if ex.func.is_null() {
@@ -121,7 +382,7 @@ unsafe extern "C" fn begin(execute_data: *mut ffi::zend_execute_data) {
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         let op_array = unsafe { &(*ex.func).op_array };
-        let key = (address, op_array.filename as usize, op_array.line_start, op_array.line_end);
+        let key = key(op_array);
         if seen.last == key {
             return;
         }
@@ -146,16 +407,23 @@ unsafe extern "C" fn init(execute_data: *mut ffi::zend_execute_data) -> ffi::zen
     let mut handlers = ffi::zend_observer_fcall_handlers { begin: None, end: None };
     if let Some(ex) = unsafe { execute_data.as_ref() }
         && !ex.func.is_null()
-        && u32::from(unsafe { (*ex.func).common.type_ }) == ffi::ZEND_USER_FUNCTION
-        && unsafe { observed(&(*ex.func).op_array) }
     {
-        handlers.begin = Some(begin);
+        if u32::from(unsafe { (*ex.func).common.type_ }) == ffi::ZEND_USER_FUNCTION {
+            if unsafe { observed(&(*ex.func).op_array) } {
+                handlers.begin = Some(begin);
+            }
+        } else if unsafe { internal(&*ex.func) }.is_some() {
+            handlers.begin = Some(begin_internal);
+        }
     }
     handlers
 }
 
 extern "C" fn startup(_ty: i32, _module: i32) -> i32 {
-    unsafe { ffi::zend_observer_fcall_register(Some(init)) };
+    unsafe {
+        ffi::zend_observer_fcall_register(Some(init));
+        watch_files();
+    }
     0
 }
 
@@ -188,6 +456,20 @@ pub fn laravel_tia_take() -> Vec<String> {
     })
 }
 
+/// The files read since the last call, the folders listed, which end with a slash, and `*` when a
+/// process was started: `path\tid,id`, with the ids of the functions that did. The next call starts from none.
+#[php_function]
+pub fn laravel_tia_reads() -> Vec<String> {
+    let reads = SEEN.with(|seen| std::mem::take(&mut seen.borrow_mut().reads));
+    reads
+        .into_iter()
+        .map(|(path, functions)| {
+            let functions: Vec<String> = functions.iter().map(u32::to_string).collect();
+            format!("{path}\t{}", functions.join(","))
+        })
+        .collect()
+}
+
 /// Forgets the functions run since the last call, without reporting them.
 #[php_function]
 pub fn laravel_tia_reset() {
@@ -201,5 +483,5 @@ pub fn laravel_tia_reset() {
 
 #[php_module]
 pub fn module(module: ModuleBuilder) -> ModuleBuilder {
-    module.startup_function(startup).function(wrap_function!(laravel_tia_take)).function(wrap_function!(laravel_tia_reset))
+    module.startup_function(startup).function(wrap_function!(laravel_tia_take)).function(wrap_function!(laravel_tia_reads)).function(wrap_function!(laravel_tia_reset))
 }

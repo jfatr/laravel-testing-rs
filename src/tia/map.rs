@@ -47,12 +47,15 @@ pub struct Test {
     pub millis: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub js_gaps: Vec<String>,
+    /// What the test read, as indexes of [`Map::reads`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<u32>,
 }
 
 /// The test name that stands for a whole binary whose harness cannot list or filter tests.
 pub const OPAQUE_BINARY_TEST: &str = "*";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Map {
     pub format: u32,
     pub commit: String,
@@ -65,6 +68,13 @@ pub struct Map {
     pub units: Vec<Unit>,
     pub tests: Vec<Test>,
     pub ignored: Vec<(u32, String)>,
+    /// In a map of `suite test --tia-record`: the files its tests read, the folders they listed, which
+    /// end with a slash, and `*` for any file. None: recorded before the map had them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<String>>,
+    /// The files, other than PHP code, that the application reads when it boots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot: Vec<String>,
 }
 
 pub struct Index<'a> {
