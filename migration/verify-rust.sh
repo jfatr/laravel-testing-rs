@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run one Pest suite against a Laravel application and against its port to laravel-rust, both on
+# PostgreSQL: the only check that compiles migration/unit/backend.rs.
+# Usage: PATH="/path/to/postgresql/bin:$PATH" bash migration/verify-rust.sh
+# It needs initdb, pg_ctl, psql and pg_dump, PHP 8.4 or later with pdo_pgsql, Composer, cargo and
+# rustfmt. The PostgreSQL server is its own and goes with it. KEEP=1 keeps the folder.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+cleanup() {
+    if [[ -f $work/pg/postmaster.pid ]]; then pg_ctl -D "$work/pg" -m immediate stop >/dev/null || true; fi
+    if [[ "${KEEP:-0}" == 1 ]]; then echo "Kept $work"; else rm -rf -- "$work"; fi
+}
+trap cleanup EXIT
+
+fixtures=$PWD/migration/fixtures/rust-backend
+port=$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s,false),":"),1);')
+
+skeleton() (
+    set -e
+    cd "$work"
+    composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
+    cd app
+    rm -rf tests/Unit/* tests/Feature/*
+    composer remove --dev phpunit/phpunit --no-interaction --quiet
+    composer config allow-plugins.pestphp/pest-plugin true
+    composer require laravel/octane:^2 --no-interaction --quiet
+    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
+)
+skeleton &
+skeleton=$!
+initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 >/dev/null
+pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port" -w start >/dev/null || { cat "$work/pg.log"; exit 1; }
+cargo build --locked --bin cargo-laravel-test
+bin=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')/debug/cargo-laravel-test
+wait "$skeleton"
+
+cd "$work"
+cp -R "$fixtures/." .
+mkdir translated
+# The runner and `suite rust` read the connection here; the tests' process gets it from [env].
+cat >> app/.env <<ENV
+
+DB_CONNECTION=pgsql
+DB_HOST=127.0.0.1
+DB_PORT=$port
+DB_USERNAME=suite
+DB_PASSWORD=
+ENV
+cp app/.env app/.env.testing
+
+suite() { "$bin" laravel-test suite "$@"; }
+suite translate
+suite contexts
+suite pipeline --output out | tee php.log
+grep -q '8 passed, 0 skipped, 0 failed of 8 cases' php.log
+# Its build goes with the folder, wherever the caller keeps the others.
+rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
+rust | tee rust.log
+grep -q 'test result: ok. 8 passed; 0 failed; 0 ignored' rust.log
+
+# A case whose connection the server closes has lost its rows: it fails, though it finds none.
+cp lost/ClosedConnectionTest.php app/tests/Feature/
+suite translate
+export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
+if rust tests/Feature/ClosedConnectionTest.php > lost.log 2>&1; then cat lost.log; exit 1; fi
+grep -q "the PostgreSQL server closed the case's connection" lost.log || { cat lost.log; exit 1; }
+echo 'Verified 8 cases on PHP and on laravel-rust with PostgreSQL, and that a lost connection fails its case'
