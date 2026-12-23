@@ -218,15 +218,41 @@ final class Suite
         if ($file) fclose($file);
     }
 
-    // [template]: the first case of a worker finds the copy as it was made. RefreshDatabase would drop its
-    // tables and migrate them again: skip that when it would build what the template already holds. In any
-    // doubt Laravel migrates, as it does for the later processes of the worker, whose cases may have left rows.
+    // [template]: whether this worker's database is still what the template holds. The first process that asks
+    // reads the template for all of them, once the copies are made: PostgreSQL copies a database only while
+    // nobody is connected to it.
+    private static function matchesTemplate(Application $app): bool
+    {
+        $queue = getenv('UNIT_SUITE_QUEUE');
+        if (!is_file("$queue/copied")) return false;
+        require_once __DIR__.'/template.php';
+        try {
+            $file = fopen("$queue/template-state",'c+');
+            if (!$file || !flock($file,LOCK_EX)) return false;
+            $state = json_decode((string)stream_get_contents($file),true);
+            if ($state===null) {
+                // False when it cannot be read: the others do not try again.
+                fwrite($file,'false');
+                $state = TemplateState::capture(self::session($app,self::config()['database']));
+                rewind($file);
+                fwrite($file,json_encode($state,JSON_THROW_ON_ERROR));
+            }
+            fclose($file);
+            return $state && TemplateState::restore(self::session($app),$state);
+        } catch (\PDOException) {
+            return false;
+        }
+    }
+
+    // [template]: the first case of a worker finds the copy as it was made, and a later process often finds it
+    // the same, since its cases rolled back. RefreshDatabase would drop the tables and migrate them again: skip
+    // that when it would build what the database already holds. In any doubt Laravel migrates.
     public static function useTemplateCopy(object $test, Application $app): void
     {
         $untouched = self::$untouched;
         self::$untouched = false;
         $template = self::config()['template'];
-        if (!$untouched || $template===null || self::hook('prepare')!==null || !self::$worker ||
+        if (RefreshDatabaseState::$migrated || $template===null || self::hook('prepare')!==null || !self::$worker ||
             !isset(class_uses_recursive($test)[RefreshDatabase::class])) return;
         // Laravel's own methods, but for the ones that every case runs whether it migrates or not.
         $trait = new \ReflectionClass(RefreshDatabase::class);
@@ -247,14 +273,20 @@ final class Suite
         $seeder = static fn(mixed $class, mixed $seed): ?string => $class ? ltrim((string)$class,'\\') : ($seed ? 'Database\Seeders\DatabaseSeeder' : null);
         if (array_diff_key(array_filter($options),['--seed'=>1,'--seeder'=>1]) ||
             $seeder($options['--seeder'] ?? null,$options['--seed'] ?? false)!==$seeder($template['seeder'],$template['seed'])) return;
-        RefreshDatabaseState::$migrated = true;
+        if ($untouched || self::matchesTemplate($app)) RefreshDatabaseState::$migrated = true;
     }
 
     // A session of its own in the server's maintenance database.
     private static function maintenance(Application $app): \PDO
     {
+        return self::session($app,'postgres');
+    }
+
+    // A session of its own in a database of the default connection's server: its own one, or another.
+    private static function session(Application $app, ?string $database = null): \PDO
+    {
         $config = $app['db']->connection()->getConfig();
-        return $app['db.factory']->make(['database'=>'postgres']+$config,'laravel-testing')->getPdo();
+        return $app['db.factory']->make(($database===null ? [] : ['database'=>$database])+$config,'laravel-testing')->getPdo();
     }
 
     // For a prepare hook: copy a PostgreSQL template into a worker database. The previous copy is only

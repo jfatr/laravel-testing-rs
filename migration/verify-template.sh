@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run a Pest suite with [template] on PostgreSQL and count its migrations: the first case of a worker
-# uses the copy of the template as it is, and Laravel migrates whenever that is not the same.
+# Run a Pest suite with [template] on PostgreSQL and count its migrations: a worker uses its copy of
+# the template while no case has changed it, and Laravel migrates whenever that is not the same.
 # Usage: PATH="/path/to/postgresql/bin:$PATH" bash migration/verify-template.sh
 # It needs initdb and pg_ctl, PHP 8.4 or later with pdo_pgsql, Composer, cargo and rustfmt. The
 # PostgreSQL server is its own and goes with it. KEEP=1 keeps the folder.
@@ -115,7 +115,7 @@ cat > app/tests/Pest.php <<'PHP'
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 
-uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Feature/Mixed/SecondTest.php', 'Feature/Later');
+uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Feature/Ids', 'Feature/Mixed/SecondTest.php', 'Feature/Later');
 uses(Tests\TestCase::class, LazilyRefreshDatabase::class)->in('Feature/Lazy');
 uses(Tests\SeededTestCase::class, RefreshDatabase::class)->in('Feature/Seeded');
 uses(Tests\CustomTestCase::class)->in('Feature/Custom');
@@ -142,6 +142,17 @@ counts Seeded/SeededTest.php "'Seeded'"
 counts Custom/CustomTest.php "'Custom'"
 counts Mixed/SecondTest.php ''
 counts Later/LaterTest.php ''
+# Rows that roll back use up ids: the next process starts from the template's.
+mkdir -p app/tests/Feature/Ids
+cat > app/tests/Feature/Ids/IdsTest.php <<'PHP'
+<?php
+
+use Illuminate\Support\Facades\DB;
+
+it('starts the ids again', function (int $row) {
+    expect(DB::table('users')->insertGetId(['name' => 'First', 'email' => 'first@example.org', 'password' => 'x']))->toBe(1);
+})->with([1, 2, 3]);
+PHP
 # These cases have no transaction: their rows stay in the worker's database.
 for file in Mixed/FirstTest Own/OwnTest; do
     mkdir -p "app/tests/Feature/$(dirname $file)"
@@ -165,6 +176,7 @@ tests = "translated"
 contexts = "translated/contexts.php"
 database = "$1_testing"
 codegen = "llvm"
+$3
 
 [translate]
 helpers = ["tests/Pest.php"]
@@ -180,9 +192,12 @@ DB_CONNECTION = "pgsql"
 MIGRATIONS_LOG = "$work/$1.migrations"
 TOML
 }
-config plain ''
-config seeded 'seed = true'
-"$bin" laravel-test suite translate --config plain.toml
+config plain '' ''
+config seeded 'seed = true' ''
+# Without shared folders each case runs in a process of its own, forked from the pool.
+config forked '' 'shared = []'
+"$bin" laravel-test suite translate --config plain.toml | tee translate.log
+grep -q ' 0 incomplete files' translate.log
 "$bin" laravel-test suite contexts --config plain.toml
 
 # expect CONFIG MIGRATIONS ARGUMENTS...: the run passes and migrates that many times.
@@ -211,3 +226,70 @@ expect plain 1 --workers 1 tests/Feature/Mixed
 expect plain 1 --workers 1 tests/Feature/Own tests/Feature/Later
 [[ $(grep -m1 '^test result' run.log) == *' 1 passed'* ]] || { cat run.log; exit 1; }
 echo 'Verified that the rows a case commits do not reach the next process or test case'
+expect forked 1 --workers 1 tests/Feature/Plain # The template.
+expect forked 0 --workers 1 tests/Feature/Plain tests/Feature/Ids
+# The first case commits a row, and the database that Laravel migrates then is no longer the copy.
+expect forked 2 --workers 1 tests/Feature/Mixed
+echo 'Verified that a later process uses the database again only when no case changed it'
+
+# Every change that commits, on a copy of the seeded template.
+cat > changes.php <<'PHP'
+<?php
+require $argv[1];
+use PestRustUnit\TemplateState;
+$connect = static fn (string $database) => new PDO("pgsql:host=127.0.0.1;port=$argv[2];dbname=$database", 'suite', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$server = $connect('postgres');
+$template = $connect('seeded_testing');
+$template->exec('create table if not exists notes (id serial primary key, body text)');
+$template->exec("insert into notes (body) select 'note '||n from generate_series(1,500) n");
+$template->exec('create materialized view if not exists totals as select count(*) from notes');
+$template->exec('create or replace function one() returns int language sql as $$ select 1 $$');
+$state = json_decode(json_encode(TemplateState::capture($template)), true);
+$template = null;
+$user = "insert into users (name,email,password) values ('x','x@example.org','x')";
+$same = [
+    'nothing' => '', 'rows that roll back' => "begin; $user; update notes set body = 'x'; delete from notes; rollback",
+    'schema that rolls back' => 'begin; create table t (id int); alter table notes add extra int; truncate notes; drop table users cascade; rollback',
+    'ids' => "select nextval('users_id_seq'), nextval('notes_id_seq'); select setval('users_id_seq', 900)",
+    'statistics' => 'analyze', 'a vacuum' => 'vacuum', 'a vacuum after a rollback' => ["begin; $user; delete from notes; rollback", 'vacuum'],
+    'a temporary table' => 'create temporary table scratch (id int); insert into scratch values (1); drop table scratch',
+];
+$other = [
+    'a row' => $user, 'an update' => "update notes set body = 'x' where id = 7", 'an update to the same value' => 'update notes set body = body where id = 7',
+    'a deletion' => 'delete from notes where id = 7', 'the last row deleted' => 'delete from notes where id = 500',
+    'a deletion and a row like it' => ['delete from notes where id = 500', "insert into notes values (500,'note 500')"],
+    'the same after a vacuum' => ['delete from notes where id = 500', 'vacuum notes', "insert into notes values (500,'note 500')"],
+    'an empty table truncated' => 'truncate sessions', 'a truncated table' => 'truncate notes', 'a table' => 'create table t (id int)', 'a dropped table' => 'drop table sessions',
+    'a column' => 'alter table notes add extra int', 'a dropped column' => 'alter table notes drop body', 'a default' => "alter table notes alter body set default 'x'",
+    'an index' => 'create index on notes (body)', 'a constraint' => 'alter table notes add check (id > 0)', 'a view' => 'create view v as select 1', 'a type' => "create type mood as enum ('ok')",
+    'a function' => 'create or replace function one() returns int language sql as $$ select 2 $$', 'a schema' => 'create schema s',
+    'a trigger' => 'create trigger t before update on notes for each row execute function suppress_redundant_updates_trigger()',
+    'a refreshed view' => 'refresh materialized view totals', 'a sequence' => 'create sequence s', 'a dropped sequence' => 'drop sequence notes_id_seq cascade',
+];
+$sequences = static fn (PDO $pdo) => json_encode($pdo->query('select (select row(last_value,is_called) from users_id_seq), (select row(last_value,is_called) from notes_id_seq), (select row(last_value,is_called) from jobs_id_seq)')->fetch(PDO::FETCH_NUM));
+$first = null;
+$failed = 0;
+foreach ([[$same, true], [$other, false]] as [$changes, $expected]) {
+    foreach ($changes as $name => $statements) {
+        $server->exec('drop database if exists changes_test');
+        $server->exec('create database changes_test template seeded_testing strategy file_copy');
+        $pdo = $connect('changes_test');
+        $first ??= $sequences($pdo);
+        foreach (array_filter((array) $statements) as $statement) $pdo->exec($statement);
+        $pdo = null;
+        $pdo = $connect('changes_test');
+        try { $kept = TemplateState::restore($pdo, $state); } catch (PDOException) { $kept = false; }
+        if ($kept !== $expected || $kept && $sequences($pdo) !== $first) { echo "Wrong answer after $name\n"; ++$failed; }
+        $pdo = null;
+    }
+}
+// A session that has not ended its transaction may still commit it.
+$server->exec('drop database if exists changes_test');
+$server->exec('create database changes_test template seeded_testing strategy file_copy');
+$open = $connect('changes_test');
+$open->exec("begin; $user");
+if (TemplateState::restore($connect('changes_test'), $state)) { echo "Wrong answer with an open transaction\n"; ++$failed; }
+exit($failed ? 1 : 0);
+PHP
+php changes.php "$OLDPWD/migration/runner/template.php" "$port"
+echo 'Verified that every committed change is found, and that what rolls back is not one'
