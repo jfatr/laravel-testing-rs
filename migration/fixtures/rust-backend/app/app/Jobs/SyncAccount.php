@@ -2,13 +2,12 @@
 
 namespace App\Jobs;
 
+use Illuminate\Bus\Batchable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
-use Illuminate\Contracts\Queue\ShouldQueue;
-use Illuminate\Foundation\Queue\Queueable;
 
-class SyncAccount implements ShouldBeUnique, ShouldQueue
+class SyncAccount extends AccountJob implements ShouldBeUnique
 {
-    use Queueable;
+    use Batchable;
 
     public function __construct(public int $id) {}
 
