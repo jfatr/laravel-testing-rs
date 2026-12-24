@@ -131,6 +131,12 @@ test('local read failure',function(){
     stream_wrapper_unregister('brokenfixture');
 });
 PHP
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -days 1 -subj /CN=committed.invalid -out "$dest/public.pem" 2> /dev/null
+{
+    printf "test('a public certificate in PEM text',function(){\n    \$pem = <<<'PEM'\n"
+    cat "$dest/public.pem"
+    printf "PEM;\n    expect(openssl_x509_parse(\$pem.\"\\\\n\")['subject']['CN'])->toBe('committed.invalid');\n});\n"
+} >> "$dest/specs/fixtures.php"
 compile_fixture fixtures
 "$dest/fixtures/run"
 cat > "$dest/specs/reject.php" <<'PHP'
@@ -146,6 +152,9 @@ test('unregistered pair',function(){
 test('unregistered certificate bundle',function(){
     expect(openssl_pkcs12_read('outside',$parts,'fixture'))->toBeFalse();
 });
+test('certificate by its path',function(){
+    expect(openssl_x509_parse('file:///outside.pem'))->toBeFalse();
+});
 test('unregistered protocol',function(){
     expect(fopen('outsidefixture://sample','rb'))->toBeFalse();
 });
@@ -156,6 +165,7 @@ grep -q 'Expected a certificate fixture from this case' "$dest/errors"
 
 grep -q 'Expected a local signing pair' "$dest/errors"
 grep -q 'Expected a local test bundle' "$dest/errors"
+grep -q 'Expected a case-local certificate' "$dest/errors"
 grep -q 'Not a fixture protocol' "$dest/errors"
 
 cat > "$dest/jobs.php" <<'PHP'
