@@ -353,17 +353,28 @@ and the report says so.
 | Through relations, polymorphic many to many | A method that returns the query |
 | Scopes made of `where` | Functions that return a `Condition` |
 | Factories and their states | `#[factory]` and its methods |
+| A state that runs queries or creates rows | An `async` method that returns `laravel::Result<Self>` |
+| `afterCreating` in a state | `after_creating` |
+| Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
+| Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
 | `creating` closures that fill columns | `Hooks::creating` |
 
-`report.json` lists what has no translation, each with its reason: observers, accessors, casts to
-classes, `afterCreating`, and factory values that read other attributes or run queries. Nothing is
-left out without a line there. `difference` marks what is translated and behaves otherwise, such as
+`report.json` lists what has no translation, each with its reason: observers, casts to classes,
+accessors and factory values that need a service, the configuration or the session, `afterMaking`,
+and states that read what earlier states gave. Nothing is left out without a line there. `difference` marks what is translated and behaves otherwise, such as
 a relation without its order.
 
 Eloquent stores dates in `app.timezone`, and laravel-rust reads and writes UTC. The models hold the
 stored text, `Hooks` writes `created_at` and `updated_at` in that timezone, and `dates.rs` converts.
 An `insert`, an `upsert` or an update of a query runs no hooks: give them `dates::now_as_stored()`. A
 column whose default is `CURRENT_TIMESTAMP` takes the timezone of the connection.
+
+When a factory computes a column from another one, overriding only the second stops with
+`... is computed from its ...: give both`: laravel-rust does not say what a value was overridden with.
+`with_subscription_id(id)` on the factory gives such a column and computes the others again.
+`afterCreating` changes the row and not the model that `create` returned: call `refresh()` to see them.
+A factory whose `configure()` completes the model is written without that step, and the report has it
+as the state `configure`: give those columns yourself.
 
 ## Against the application in Rust
 

@@ -46,6 +46,12 @@ pub fn start_of_day(at: ZonedDateTime) -> ZonedDateTime {
     at.start_of_day().expect("a date within range")
 }
 
+/// Carbon's `startOfWeek()`: a week starts on Monday.
+pub fn start_of_week(at: ZonedDateTime) -> ZonedDateTime {
+    let passed = i64::from(at.weekday().to_monday_zero_offset());
+    start_of_day(at.minus(passed.days()))
+}
+
 /// Carbon's `addMonths()`: a month after January 31 is March 3.
 pub fn overflowing(at: ZonedDateTime, months: i64) -> ZonedDateTime {
     let day = i64::from(at.day());
@@ -61,6 +67,17 @@ pub fn between(fake: &mut Faker, from: ZonedDateTime, to: ZonedDateTime) -> Zone
 /// A date that PHP writes as text, which the column stores as it is.
 pub fn read(text: &str) -> Timestamp {
     let text = text.trim().replacen(' ', "T", 1);
+    // A clock with its offset keeps the clock, as Eloquent does.
+    let day = text.find('T').unwrap_or(text.len());
+    let text = match text[day..].find(['+', '-', 'Z']) {
+        Some(offset) => &text[..day + offset],
+        None => &text,
+    };
     let full = if text.contains('T') { format!("{text}Z") } else { format!("{text}T00:00:00Z") };
     full.parse().expect("a date")
+}
+
+/// `Carbon::parse()` of a date without its timezone.
+pub fn parse(text: &str) -> ZonedDateTime {
+    zone().to_ambiguous_zoned_datetime(TimeZone::UTC.to_datetime(read(text))).compatible().expect("a date within range")
 }
