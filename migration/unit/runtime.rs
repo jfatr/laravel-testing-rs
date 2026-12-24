@@ -1313,9 +1313,32 @@ impl Drop for CaseDirectory {
     }
 }
 
+/// A variable that a test and its closures change: each clone is the same one.
+#[derive(Clone)]
+pub struct Shared(std::rc::Rc<std::cell::RefCell<Value>>);
+#[allow(dead_code)]
+impl Shared {
+    pub fn new(value: impl Into<Value>) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(value.into())))
+    }
+    pub fn get(&self) -> Value {
+        self.0.borrow().clone()
+    }
+    pub fn set(&self, value: impl Into<Value>) {
+        // PHP can call back while it answers, so this borrows only after that.
+        let value = value.into();
+        self.0.replace(value);
+    }
+}
+impl std::ops::Deref for Shared {
+    type Target = std::cell::RefCell<Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub struct Application {
-    pub helper_locals:
-        std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Value>>>,
+    pub helper_locals: std::collections::HashMap<&'static str, Shared>,
     // Factories reach the application of their case without naming it, as Laravel's do.
     pub shared: std::rc::Rc<std::cell::RefCell<Connection>>,
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__.'/unit.php';
 require_once __DIR__.'/unit/tidy.php';
 require_once __DIR__.'/unit/native-steps.php';
+require_once __DIR__.'/unit/closures.php';
 
 // Writes one readable Rust file per Pest file. The PHP that each step runs stays
 // next to it, as php!(app, "$issue->update($arg1)", issue, arg1 = array!["title" => "X"]).
@@ -490,6 +491,7 @@ final class RustSource
         },$this->isEnumCase ?? static fn()=>false);
         [$code,$declarations] = $steps->finish($steps->apply($code),$this->classItem(...),$this->enumItem(...));
         $code = $this->datasets(self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code)));
+        $code = RustClosures::apply($code);
         // A class that only the Rust steps name needs no import in PHP.
         preg_match_all(self::TOKENS,$code,$snippets);
         $php = implode("\n",array_filter($snippets[0],static fn($token)=>$token[0]==='"' || $token[0]==='r')).$this->items[0].$this->items[1];

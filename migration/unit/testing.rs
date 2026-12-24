@@ -445,8 +445,8 @@ impl Php {
         Php::new(format!("\\{class}::{name}"), Vec::new())._arguments(args)
     }
 
-    pub fn closure_of(start: &str, parameters: &[String], body: Php) -> Php {
-        let mut php = Php::new(format!("{start}{}) => ", parameters.join(", ")), Vec::new());
+    pub fn closure_of(start: &str, parameters: &[String], kind: &str, body: Php) -> Php {
+        let mut php = Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new());
         php._add("", body);
         php._then(")")
     }
@@ -978,6 +978,11 @@ pub trait Subject {
         php._add("", self.as_php());
         php._then(&format!(" instanceof {})", class.type_name()))
     }
+    /// Whether PHP takes it as true in a condition.
+    #[track_caller]
+    fn truthy(&self) -> bool {
+        self.as_php().now().truthy()
+    }
     /// The value, which must be of this type: `user.typed(User)`, `total.typed("?int")`.
     fn typed(&self, kind: impl TypeName) -> Php
     where
@@ -1075,7 +1080,7 @@ macro_rules! php_fn {
     (@ $static:literal ($($parameters:tt)*) => $body:expr) => {{
         let mut parameters: Vec<String> = Vec::new();
         php_parameters!(@ parameters [] $($parameters)*);
-        Php::closure_of(concat!("(", $static, "fn("), &parameters, Php::from($body))
+        Php::closure_of(concat!("(", $static, "fn("), &parameters, "", Php::from($body))
     }};
     (@ $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> ? $kind:tt { $($body:tt)* }) => {
         php_fn!(@@ $static [$($parameters)*] [$($($used)*)?] format!(": ?{}", php_type!($kind)), $($body)*)
@@ -1095,6 +1100,116 @@ macro_rules! php_fn {
         php_body!(@ body $($body)*);
         Php::function_of($static, &parameters, used, $kind, body)
     }};
+}
+/// A closure of Rust that PHP calls, with the signature that PHP sees:
+/// `DB::listen(rust_fn!((query) use (&count) { count += 1; }))`. It takes a copy of each value
+/// after `use`, by another name after `as`; `&` is a `Shared` variable, which it changes for the test too. A first `app,` gives
+/// it the application.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_fn {
+    (@ $app:ident static $($rest:tt)*) => { rust_fn!(@@ $app "static " $($rest)*) };
+    (@ $app:ident $($rest:tt)*) => { rust_fn!(@@ $app "" $($rest)*) };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> ? $kind:tt $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] format!(": ?{}", php_type!($kind)), $body)
+    };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> $kind:tt $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] format!(": {}", php_type!($kind)), $body)
+    };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] String::new(), $body)
+    };
+    (@@@ $app:ident $static:literal [$($parameters:tt)*] [$($used:tt)*] $kind:expr, $body:block) => {{
+        rust_uses!(@ $($used)*);
+        #[allow(unused_variables)]
+        let callback = Application::current().or_raise().register(move |$app, args| {
+            rust_uses!(& $($used)*);
+            rust_parameters!(args 0, $($parameters)*);
+            Returned::returned($body)
+        });
+        let (mut parameters, mut values): (Vec<String>, Vec<(&str, Php)>) = Default::default();
+        php_parameters!(@ parameters [] $($parameters)*);
+        rust_values!(values $($parameters)*);
+        Php::closure_of(concat!("(", $static, "fn("), &parameters, &$kind, callback.apply(values))
+    }};
+    ($app:ident, $($rest:tt)*) => { rust_fn!(@ $app $($rest)*) };
+    ($($rest:tt)*) => { rust_fn!(@ app $($rest)*) };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_uses {
+    (@) => {};
+    (@ & $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(@@ $name [$($local)?] $name.clone()); rust_uses!(@ $($($rest)*)?); };
+    (@ $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(@@ $name [$($local)?] $name.taken()); rust_uses!(@ $($($rest)*)?); };
+    (@@ $name:ident [] $value:expr) => { let $name = $value; };
+    (@@ $name:ident [$local:ident] $value:expr) => { let $local = $value; };
+    (&) => {};
+    // `count += 1` needs its own `mut` one in each call.
+    (& & $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(&& $name [$($local)?]); rust_uses!(& $($($rest)*)?); };
+    (& $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(& $($($rest)*)?); };
+    (&& $name:ident []) => { #[allow(unused_mut, unused_variables)] let mut $name = $name.clone(); };
+    (&& $name:ident [$local:ident]) => { #[allow(unused_mut, unused_variables)] let mut $local = $local.clone(); };
+}
+/// The variables of the parameters: the values that PHP gave, in order.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_parameters {
+    ($args:ident $index:expr, ) => {};
+    ($args:ident $index:expr, & $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, & $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, & $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_values {
+    ($list:ident) => {};
+    ($list:ident & $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident & $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident & $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
 }
 /// What a function takes from the closure around it: `rate`, or `&total` to change it there.
 #[cfg_attr(unit_runtime, macro_export)]
@@ -1381,6 +1496,78 @@ macro_rules! php_variable {
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_text {
     ($format:literal $(, $value:expr)* $(,)?) => { Php::text($format, vec![$(Php::from($value)),*]) };
+}
+
+/// What a closure takes without `&`: the value that a `Shared` one has now.
+pub trait Taken {
+    type Own;
+    fn taken(&self) -> Self::Own;
+}
+impl Taken for Shared {
+    type Own = Value;
+    fn taken(&self) -> Value {
+        self.get()
+    }
+}
+macro_rules! taken {
+    ($($kind:ty),*) => { $(impl Taken for $kind {
+        type Own = Self;
+        fn taken(&self) -> Self {
+            self.clone()
+        }
+    })* };
+}
+taken!(Value, Reference, Checks, Php);
+
+/// What a closure of Rust gives to PHP: nothing is `null`.
+pub trait Returned {
+    fn returned(self) -> Result<Value>;
+}
+impl Returned for () {
+    fn returned(self) -> Result<Value> {
+        Ok(Null)
+    }
+}
+impl Returned for Result<Value> {
+    fn returned(self) -> Result<Value> {
+        self
+    }
+}
+
+/// A parameter that PHP takes by reference: `set` changes the variable of who called.
+#[derive(Clone)]
+pub struct Reference(pub Value);
+impl Reference {
+    pub fn get(&self) -> Value {
+        self.0.attr("value").now()
+    }
+    pub fn set(&self, value: impl Into<Php>) {
+        self.0.set_attr("value", value).now();
+    }
+}
+
+// `count += 1` and `count -= 1`, as `$count++` and `$count--`.
+impl std::ops::AddAssign<i64> for Shared {
+    #[track_caller]
+    fn add_assign(&mut self, step: i64) {
+        self.set(self.get().after(step).or_raise());
+    }
+}
+impl std::ops::SubAssign<i64> for Shared {
+    #[track_caller]
+    fn sub_assign(&mut self, step: i64) {
+        self.set(self.get().after(-step).or_raise());
+    }
+}
+
+/// `str_contains()`, which needs PHP only for what is not text.
+#[track_caller]
+pub fn text_contains(text: impl Into<Php>, part: impl Into<Php>) -> bool {
+    let (text, part) = (text.into().now(), part.into().now());
+    match (&text, &part) {
+        (Text(_), Text(_)) => text.check("toContain", &part).or_raise(),
+        _ => Php::function("\\str_contains", vec![("", Php::from(text)), ("", Php::from(part))]).now().truthy(),
+    }
 }
 
 /// What PHP gives to a closure of Rust.

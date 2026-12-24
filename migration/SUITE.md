@@ -363,7 +363,7 @@ for its value. An exception of PHP fails the test there, and `.result()` returns
 | `$this->user` | `app.attr("user")` |
 | `$total + 1`, `(string) $id` | `total.op("+", 1)`, `id.cast("string")` |
 | `fn (User $user) => $user->name` | `php_fn!((user: User) => user.attr("name"))` |
-| `function () use (&$total) { ... }` | `php_fn!(() use (&total) { ... })`, with statements |
+| `function () use (&$total) { ... }` | `rust_fn!(() use (&total) { ... })`, whose body is Rust |
 | `new class($user) extends Catalog { ... }` | `php_class!((&user) extends Catalog { ... })` |
 | `$_SERVER['HOME']` | `Php::constant("$_SERVER").entry("HOME")` |
 | `match ($role) { 'a', 'b' => 1, default => 2 }` | `php_match!(role; ["a", "b"] => 1, _ => 2)` |
@@ -404,8 +404,31 @@ when it can be null. The literal after a name is its name in PHP, when camelCase
 A condition and a list have parentheses. `let`, `=`, `+=`, `if`, `else if`, `while`, `for`, `try`,
 `catch (error: Type)`, `finally`, `return`, `continue`, `break` and `unset(...)` are PHP's.
 
-The same statements are the body of a function that is not one expression, or that takes a variable
-by reference: `php_fn!((&items: "array") use (&total) { total += count(&items); })`.
+A function with statements is a closure of Rust that PHP calls. Its signature is what PHP sees, and
+its body has the variables of the test:
+
+```rust
+let count = Shared::new(0);
+DB::listen(rust_fn!((query) use (&count) {
+    if text_contains(query.attr("sql"), "\"permissions\"") {
+        count += 1;
+    }
+})).now();
+```
+
+`use (&count)` shares the variable, which is a `Shared`: `count.get()`, `count.set(...)`, `+=` and
+`-=`. Without `&` the closure has its value of that moment, and `use (row as other)` gives it another
+name. A body that ends in `()` returns null, and any other ends in `Ok(value)`. A body that uses the
+test takes it first, `rust_fn!(app, (id: "int") { ... })`, and one with expectations has
+`use (checks)`. A parameter `&items` changes the variable of the caller with `items.set(...)`.
+
+PHP runs these functions, which `php_fn!` writes:
+
+- One expression, `php_fn!((user: User) => user.attr("name"))`: it goes to PHP once, and not back to
+  Rust for each row.
+- One that calls `once()`, which remembers its result by the function that calls it.
+- One that uses `unset` or `echo`, or the `$this` of the object that PHP binds to it.
+- The methods of `php_class!`, whose statements a `php_fn!((...) { ... })` can also have.
 
 What has no form in Rust stays in `php!(app, "...")`: `[$first, $second] = $pair` inside a function
 that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it.

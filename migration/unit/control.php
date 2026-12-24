@@ -1943,8 +1943,8 @@ PHP;
         $before = $this->prefersRust() ? $this->state() : null;
         $copy = $before ? $this->cloned($callback) : null;
         if (($native=$this->nativeClosure($callback))!==null) {
-            if (!$before || RustSteps::expresses(...$this->nativePhp)) return $native;
-            // Rust has no words for the closure, but it can be one of Rust that PHP calls.
+            if (!$before || (!self::hasStatements($copy) && RustSteps::expresses(...$this->nativePhp))) return $native;
+            // The statements of a test are of Rust, with its variables: PHP calls the closure.
             $after = $this->state();
             $this->restore($before);
             $rust = $this->attempt(fn()=>$this->rustCallback($copy,$ignoreExpectationResult,$outputParameters));
@@ -1952,6 +1952,15 @@ PHP;
             return $rust ?? $native;
         }
         return $this->rustCallback($callback,$ignoreExpectationResult,$outputParameters);
+    }
+
+    // Whether it, or a closure in it, does more than one thing. once() is about the function of PHP
+    // that calls it, so that one stays there.
+    private static function hasStatements(E\ArrowFunction|E\Closure $callback): bool
+    {
+        $finder = new PhpParser\NodeFinder;
+        return !$finder->findFirst([$callback],static fn($node)=>$node instanceof E\FuncCall && called($node,['once'])) && $finder->findFirst([$callback],static fn($node)=>$node instanceof E\Closure &&
+            (count($node->stmts)>1 || ($node->stmts && !$node->stmts[0] instanceof T\Return_ && !$node->stmts[0] instanceof T\Expression)))!==null;
     }
 
     private function rustCallback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult, bool $outputParameters): string
@@ -1999,7 +2008,7 @@ PHP;
                         $decl,'closure static initializer');
                     $initial = $decl->default ? $this->value($decl->default) : 'Null';
                     $slot = '_static_'.count($this->lines);
-                    $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+                    $this->lines[] = "let $slot = Shared::new($initial);";
                     $shared[$key] = $this->variables[$key] = $slot;
                 }
             }

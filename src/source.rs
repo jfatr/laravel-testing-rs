@@ -1076,40 +1076,112 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
     bail!("Unclosed macro")
 }
 
-/// rustfmt does not know where the body of `php_class!` and `php_fn!` goes. This gives it the
-/// depth of the line that opens it.
+/// rustfmt does not know where the body of `php_class!` and `php_fn!` goes, nor formats a line that it
+/// cannot make shorter. This gives each line the depth of its brackets.
 pub fn indented(code: &str) -> Option<String> {
+    let signed = signed(code);
+    let code = signed.as_deref().unwrap_or(code);
+    aligned(code).or(signed)
+}
+
+/// `rust_fn!((query) { ... })` from the block that rustfmt read, which has the signature in a comment.
+fn signed(code: &str) -> Option<String> {
+    let mut parts = code.split("rust_fn!({");
+    let mut out = parts.next()?.to_owned();
+    let mut found = false;
+    for part in parts {
+        out += "rust_fn!(";
+        match part.trim_start().strip_prefix("//~ ") {
+            Some(rest) => {
+                let (signature, body) = rest.split_once('\n').unwrap_or((rest, ""));
+                out += signature.trim_end();
+                out += " {\n";
+                out += body;
+                found = true;
+            }
+            None => {
+                out += "{";
+                out += part;
+            }
+        }
+    }
+    found.then_some(out)
+}
+
+fn aligned(code: &str) -> Option<String> {
     let opens = |line: &str| {
-        line.ends_with('{') && (line.contains("php_class!(") || line.contains("php_fn!("))
+        line.ends_with('{')
+            && ["php_class!(", "php_fn!(", "rust_fn!("]
+                .iter()
+                .any(|name| line.contains(name))
     };
     if !code.lines().any(opens) {
         return None;
     }
+    // For each line: whether a literal goes on in it, and the lines of the brackets that are open
+    // before it and after it.
+    let lines: Vec<&str> = code.lines().collect();
+    let mut open: Vec<usize> = Vec::new();
+    let mut state = vec![(false, Vec::new())];
+    let (mut at, mut line) = (0, 0);
+    while at < code.len() {
+        if let Some(end) = skip(code, at).ok()? {
+            for _ in 0..code[at..end].matches('\n').count() {
+                line += 1;
+                state.push((!code[at..].starts_with("//"), open.clone()));
+            }
+            at = end;
+            continue;
+        }
+        let c = code[at..].chars().next()?;
+        match c {
+            '(' | '[' | '{' => open.push(line),
+            ')' | ']' | '}' => {
+                open.pop()?;
+            }
+            '\n' => {
+                line += 1;
+                state.push((false, open.clone()));
+            }
+            _ => {}
+        }
+        at += c.len_utf8();
+    }
     let depth = |line: &str| line.len() - line.trim_start().len();
-    let mut out: Vec<String> = Vec::new();
-    let mut lines = code.lines().peekable();
-    while let Some(line) = lines.next() {
-        out.push(line.to_owned());
-        let mut head = line.to_owned();
-        while opens(&head) {
-            let Some(inner) = lines.peek().map(|line| depth(line)) else {
-                break;
-            };
-            let mut body = Vec::new();
-            for line in lines.by_ref() {
-                body.push(line);
-                if line.trim_start().starts_with('}') && depth(line) < inner {
-                    break;
-                }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    for (first, text) in lines.iter().enumerate() {
+        if !opens(text) {
+            continue;
+        }
+        let inside = state[first + 1].1.len();
+        let last = (first + 1..lines.len()).find(|line| {
+            state
+                .get(line + 1)
+                .is_none_or(|(_, open)| open.len() < inside)
+        })?;
+        let start = depth(&out[first]);
+        // rustfmt did it, or an outer one of these.
+        if depth(&out[first + 1]) == start + 4
+            && depth(&out[last]) == start
+            && lines[last].trim_start().starts_with('}')
+        {
+            continue;
+        }
+        for line in first + 1..=last {
+            let (literal, open) = &state[line];
+            let text = lines[line].trim_start();
+            if *literal || text.is_empty() {
+                continue;
             }
-            let end = body.last().copied().unwrap_or_default();
-            let (now, want) = (depth(end), depth(&head));
-            for line in &body {
-                let at = (depth(line) + want).saturating_sub(now);
-                out.push(format!("{}{}", " ".repeat(at), line.trim_start()));
-            }
-            // One can close where another opens.
-            head = out.last().cloned().unwrap_or_default();
+            let closes = text.chars().take_while(|c| ")]}".contains(*c)).count();
+            let mut open: Vec<usize> = open[..open.len() - closes]
+                .iter()
+                .copied()
+                .filter(|line| *line >= first)
+                .collect();
+            open.dedup();
+            let level = open.len() + usize::from(text.starts_with('.'));
+            out[line] = format!("{}{text}", " ".repeat(start + 4 * level));
         }
     }
     Some(out.join("\n") + "\n")
@@ -1125,6 +1197,9 @@ mod tests {
         let want = "fn a() {\n    let x = php_class!(() {\n        pub fn b(this) {\n            1\n        }\n    }).now();\n    x\n}\n";
         assert_eq!(super::indented(code).as_deref(), Some(want));
         assert_eq!(super::indented("fn a() {}\n"), None);
+        let code = "    f(rust_fn!({\n        //~ (n) use (&total)\n        total += 1;\n    }));\n    g(rust_fn!({ //~ ()\n    }));\n  {\n  }\n";
+        let want = "    f(rust_fn!((n) use (&total) {\n        total += 1;\n    }));\n    g(rust_fn!(() {\n    }));\n  {\n  }\n";
+        assert_eq!(super::indented(code).as_deref(), Some(want));
     }
 
     #[test]

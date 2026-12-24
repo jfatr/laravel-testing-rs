@@ -326,6 +326,19 @@ it('reads the last one', function () {
     }
     expect($tag->name)->toBe('x');
 });
+it('counts', function () {
+    $count = 0;
+    Tag::saved(function (Tag $saved) use (&$count): void {
+        if (str_contains($saved->name, 'x')) {
+            $count++;
+        }
+    });
+    $this->remembered = function () {
+        $first = Tag::query()->first();
+        return once(fn () => $first);
+    };
+    expect($count)->toBe(0);
+});
 "#,
     );
     let files = translate(&dir.path().canonicalize().unwrap(), None);
@@ -342,8 +355,15 @@ it('reads the last one', function () {
         "checks.expect(&position).to_be_less_than(3)?;",
         r#"php_match!(tag.attr("kind"); ["a", "b"] => "first", _ => "other")"#,
         r#"Php::callable("is_string")"#,
-        r#"php_fn!((prices: "array", type_ "type": "int" = 1) -> "int" {"#,
-        "for price in (&prices) {",
+        r#"rust_fn!({ //~ (prices: "array", type_ "type": "int" = 1)"#,
+        "for price in prices.iter() {",
+        // The closure shares the counter of the test.
+        "let count = Shared::new(0);",
+        r#"rust_fn!({ //~ (saved: Tag) use (&count)"#,
+        r#"if text_contains(saved.attr("name"), "x") {"#,
+        "count += 1;",
+        // `once()` remembers by the function that calls it, so PHP runs this one.
+        "php_fn!(() => php_do! { let first = Tag::query().first(); once(php_fn!(() => &first)) })",
         // PHP declares an anonymous class.
         "php_class!((3) extends Tag implements Countable {",
         "use HasLabel {",

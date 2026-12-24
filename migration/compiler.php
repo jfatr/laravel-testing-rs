@@ -2330,6 +2330,10 @@ final class PestCompiler
             $id = count($this->lines);
             $left = $this->value($haystack);
             $right = $this->value($needle);
+            if ($this->testingApi) {
+                $this->lines[] = "let _contains_$id = Bool(text_contains($left, $right));";
+                return "_contains_$id";
+            }
             $this->lines[] = "let _contains_$id = match ($left, $right) {";
             $this->lines[] = '(a @ Text(_), b @ Text(_)) => Bool(a.check("toContain", &b)?),';
             $this->lines[] = '(a, b) => {';
@@ -3214,7 +3218,7 @@ final class PestCompiler
                 $key = 'fixtures_'.hash('sha256',$var->name);
                 $cell = '_fixture_list_'.count($this->lines);
                 $this->lines[] = "let $cell = app.helper_locals.entry(\"$key\")".
-                    '.or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])))).clone();';
+                    '.or_insert_with(|| Shared::new(Array(vec![]))).clone();';
                 $this->references[$var->name] = $this->variables[$var->name] = $cell;
             }
             return;
@@ -5355,7 +5359,7 @@ final class PestCompiler
             $slot='_cleanup_'.count($sharedCleanup);
             $sharedCleanup[$name]=$this->variables[$name]=$this->references[$name]=$slot;
             $initialized[$name]=true;
-            $cleanupStartup[]="let $slot = std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])));";
+            $cleanupStartup[]="let $slot = Shared::new(Array(vec![]));";
         }
         $initialize=function($name) use (&$initialize,&$initialized,$locals) {
             if (isset($initialized[$name])) return;
