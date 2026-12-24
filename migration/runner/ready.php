@@ -12,7 +12,9 @@ function readyBatches(array $order, array $runs, string $queue): \Generator
         yield from $order;
         return;
     }
-    $deadline = hrtime(true) + 1_800_000_000_000;
+    // Half an hour without a new binary, not for the whole build: a cold one on a busy machine takes longer.
+    $patience = 1_800_000_000_000;
+    $deadline = hrtime(true) + $patience;
     while ($order) {
         if (is_file("$queue/build.failed")) throw new \RuntimeException('Rust build failed');
         if (hrtime(true)>$deadline) throw new \RuntimeException('Timed out waiting for the Rust build');
@@ -22,6 +24,7 @@ function readyBatches(array $order, array $runs, string $queue): \Generator
             if (!is_file($binary) || !is_executable($binary)) throw new \RuntimeException("Invalid binary: $binary");
             unset($order[$key]);
             yield $index;
+            $deadline = hrtime(true) + $patience;
         }
         if ($order) yield null;
     }
