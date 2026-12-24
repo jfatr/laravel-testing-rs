@@ -1,6 +1,7 @@
 // Each equivalence between `e2e` and `Mobile`, once.
 import {test} from '@e2e-dev/mobile';
 import {expect} from 'e2e';
+import 'untyped-lib';
 import {endEditing, methodLabel, signIn, suffix} from './support/steps.ts';
 
 /** Worked out once, so both uses are the same customer. */
@@ -32,10 +33,13 @@ test('acts', {tags: ['smoke']}, async ({app, device, screen, platform}) => {
   await endEditing({device, platform}, field);
   await field.tap({timeout: 1_500});
   await field.tap({position: {x: 4, y: 8.5}});
+  await field.tap({position: {x: 4, y: 8.5}, timeout: 2_000});
   await field.swipe({direction: 'left'});
+  await field.swipe({direction: 'down', momentum: 'slow'});
   await screen.tapAt({x: 10, y: 20});
   await screen.swipe({from: {x: 2, y: 420}, to: {x: 320, y: 420}});
   await screen.swipe({direction: 'up'});
+  await screen.swipe({direction: 'down', momentum: 'fast'});
   await screen.scrollUntilVisible(field, {timeout: 15_000, direction: 'up'});
   await screen.scrollUntilVisible(field);
   await device.dismissKeyboard();
@@ -92,7 +96,7 @@ test('reads', async ({screen}) => {
   const box = await row.boundingBox();
   if (!box) throw new Error('no box');
   await screen.tapAt({x: box.x + box.width / 2, y: box.y - 4});
-  await expect.poll(() => row.count(), {timeout: 10_000}).toBe(3);
+  await expect.poll(() => row.count(), {timeout: 10_000, interval: 250, message: 'the rows'}).toBe(3);
   await expect.poll(async () => (await row.textContent()) ?? '').toBe(text);
 });
 

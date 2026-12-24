@@ -20,12 +20,39 @@ export function snake(name) {
 
 /** What the runtime gives to generated code, and the names that code uses for itself. */
 export const RUNTIME = [
-  'attempt', 'capture', 'direction', 'dismiss_keyboard', 'given', 'json_number', 'json_text', 'ms', 'now', 'now_iso', 'number', 'open_link', 'pad_start', 'parse_int', 'part', 'pause',
-  'poll', 'regex', 'runs_on', 'scroll', 'scroll_inside', 'slice', 'swipe', 'tap_at', 'tap_inside', 'texts', 'within'
+  'at', 'attempt', 'capture', 'direction', 'dismiss_keyboard', 'given', 'greatest', 'includes', 'json_number', 'json_or', 'json_text', 'least', 'ms', 'now', 'now_iso', 'number', 'open_link', 'pad_start', 'parse_int', 'part', 'pause',
+  'poll', 'position', 'regex', 'runs_on', 'same', 'scroll', 'scroll_inside', 'slice', 'swipe', 'tap_at', 'tap_inside', 'texts', 'to_fixed', 'within'
 ];
 const TAKEN = new Set([...RUNTIME, 'app', 'credentials', 'data', 'failure', 'mobile', 'outcome', 'session']);
 
-/** The name of a variable or a function, which can't hide what the code around it calls. */
+/** The types of the runtime that generated code names. */
+export const TYPES = ['Credentials', 'Day', 'Direction', 'Failure', 'Flow', 'Frame', 'Mobile', 'MobileLocator', 'Platform', 'Regex', 'TextPattern', 'Value'];
+/** What a type of the suite can't be called: those, and the others that generated code writes. */
+export const RESERVED_TYPES = [
+  ...TYPES, 'AsyncFn', 'Box', 'Clone', 'Data', 'Debug', 'Default', 'Duration', 'Err', 'Fn', 'FnMut', 'Into', 'None', 'Ok', 'Option', 'Result', 'S', 'Self',
+  'Some', 'String', 'TestApp', 'Vec'
+];
+/** What a module of the suite can't be called: the others of the generated file, and the crates. */
+export const RESERVED_MODULES = ['alloc', 'core', 'data', 'laravel', 'laravel_browser', 'laravel_testing', 'std', 'types'];
+
+/** `base`, or with the next number when its scope has it already. It takes the name. */
+export function unique(base, taken, join = '') {
+  let name = base;
+  for (let i = 2; taken.has(name); i++) name = `${base}${join}${i}`;
+  taken.add(name);
+  return name;
+}
+
+/** A comment, a raw text, which ends with the hashes it began with, and any other text. */
+const TEXTS = /\/\/.*|\br(#*)"[\s\S]*?"\1|"(?:[^"\\]|\\[\s\S])*"/g;
+/** The Rust in `code` without its comments and what its texts say, to look for something in it. */
+export const unquoted = (code) => code.replace(TEXTS, (one) => (one.startsWith('/') ? '' : '""'));
+
+/**
+ * The name of a variable or a function, which can't hide what the code around it calls. It only ends
+ * in `_` when it is one of `TAKEN` or a keyword: the names that the translation makes up end in it
+ * too, as `one_`, so that a variable of the suite is never one of them.
+ */
 export function local(name) {
   const plain = snake(name);
   return TAKEN.has(plain) ? `${plain}_` : plain;

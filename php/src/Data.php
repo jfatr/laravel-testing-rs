@@ -37,11 +37,16 @@ final class Data
             $args = array_values($call['args']);
             // An argument the test doesn't give takes the method's default, as in JavaScript.
             foreach ((new \ReflectionMethod($data, $call['method']))->getParameters() as $index => $parameter) {
-                if (($args[$index] ?? null) === null && !$parameter->isVariadic() && $parameter->isDefaultValueAvailable()) {
+                if ($parameter->isVariadic()) {
+                    break;
+                }
+                if (!isset($args[$index]) && $parameter->isDefaultValueAvailable()) {
                     $args[$index] = $parameter->getDefaultValue();
+                } elseif (!array_key_exists($index, $args)) {
+                    // PHP says which one is missing.
+                    break;
                 }
             }
-            ksort($args);
             $value = $data->{$call['method']}(...$args);
             $body = json_encode(['value' => $value], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         } catch (\Throwable $error) {

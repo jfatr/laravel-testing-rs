@@ -3,6 +3,7 @@ import {openApi} from './support/api.ts';
 
 test.afterEach(async () => {
   const api = await openApi();
+  if (await api.hasOrdersIn(2026)) return;
   await api.remove('articles', '1');
 });
 

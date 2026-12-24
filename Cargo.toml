@@ -64,7 +64,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, features = ["database-sqlite"] }
 # The mobile API isn't in a release yet: https://github.com/jfatr/laravel-browser-rs/pull/10.
 laravel-browser-rs = { version = "0.2.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "6d598cfebefb3036fed6671751892f8ab0b07c07" }
-laravel-testing-macros = { path = "macros", version = "0.1.0" }
+laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
@@ -79,6 +79,10 @@ anyhow = "1"
 axum = "0.8"
 reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
 rustls = {version="0.23", default-features=false,features=["ring","std"]}
+
+[dev-dependencies]
+# Stops the clock in the tests that wait.
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 octane-lab = []

@@ -14,8 +14,20 @@ export async function openApi() {
     storedOrder: async (id: string): Promise<Order> => send(`/orders/${id}`),
     refundOf: async (id: string): Promise<{number: string; total: number} | null> => send(`/refunds/${id}`),
     hasOrdersIn: async (year: number): Promise<boolean> => send(`/orders?${year}`),
+    noteOrder: async (id: string, note: string | null = 'draft'): Promise<void> => send(`/orders/${id}/${note}`),
+    tagOrder: async (id: string, tag: string | null): Promise<void> => send(`/orders/${id}/tags/${tag}`),
+    moveOrder: async (id: string, place: string | null | undefined): Promise<void> => send(`/orders/${id}/places/${place}`),
+    open: async (name: string): Promise<void> => send(`/open/${name}`),
     remove: async (type: string, id: string): Promise<void> => send(`/${type}/${id}`),
-    close: async () => {}
+    close: async (till?: string): Promise<void> => (till ? send(`/tills/${till}`) : undefined)
+  };
+}
+
+/** Another client, of one of the accounts. */
+export async function openStock(account = 'main') {
+  return {
+    countIn: async (place: string): Promise<number> => send(`/${account}/stock/${place}`),
+    findArticles: async (search: string): Promise<Resource[]> => send(`/${account}/stock?${search}`)
   };
 }
 

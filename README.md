@@ -1005,8 +1005,8 @@ which calls stop the others, with how many files each one stops alone. The batch
 the helpers they reach, and a manifest beside them with the source line of each test and of each
 item in review. A test is only generated when everything it reaches translates; nothing is left out
 in silence. The manifest's `dropped` lists what a test can go without: steps that run only with an
-environment variable or with Metro, installing the app, which every test starts with new, and removing
-what the test made. A test with `skip` in its options becomes one with `#[ignore]` and its reason.
+environment variable or with Metro, installing the app, which every test starts with new, the
+`momentum` of a scroll of the whole screen, and the blocks that only remove data. A test with `skip` in its options becomes one with `#[ignore]` and its reason.
 
 The generated suite includes `tests/support/mobile.rs`, yours to write: `application()` for the Rust
 backend, with its `BrowserServiceProvider`, `mobile_app()`, `platform()` and `credentials(account)`. This repository's own is an
@@ -1032,9 +1032,13 @@ of the API, or that call it:
 
 `await api.createArticle('Silla', 12.5)` becomes `api.create_article("Silla", 12.5).await`, with the
 types of the TypeScript method. `given` is for a test that goes on from what an earlier file left: it
-starts with `given("draftOrder").await`. Calls in a `finally` or an `afterEach` that only remove data are
-dropped, so run the tests against a database of their own. A server given with `PHP_BASE_URL` keeps the
-data of one test for the next.
+starts with `given("draftOrder").await`.
+
+A `finally` or an `afterEach` that only removes data is dropped, with what it reads to do it. The first
+word of a method says what it does: `remove`, `delete`, `cancel` or `reset`, among others, remove, and
+`find`, `get` or `count` read. `clean_start` names the rest of those that remove. A block that does
+anything else stays whole. So your project must give each test a clean database, with both backends:
+the PHP server is new for each test, but the database it reads isn't.
 
 Each call is a `POST /api/laravel-testing/data` to the server of the test, with the method and its
 arguments, and the test fails with the name of any method that the project lacks. With PHP,
@@ -1053,7 +1057,9 @@ return new class {
 ```
 
 A router of your own calls `TestingBridge\Data::asks()` and `answer($file)` once Laravel has booted. An
-argument the test leaves out takes the default of the method. In Rust, `application()` has the same
+argument the test leaves out takes the default of the method: it travels as `null`, or not at all in an
+object, so a `null` that the test gives goes to review where the argument could also be left out, or
+inside an object. In Rust, `application()` has the same
 methods:
 
 ```rust
@@ -1073,9 +1079,11 @@ methods:
 
 #### What stays in review
 
-- Data over HTTP that the profile doesn't name.
+- Data over HTTP that the profile doesn't name, a client of the API opened with arguments, and two
+  clients with a method of the same name: the project answers by the name of the method alone.
 - What Node does outside the app: files, processes, proxies.
 - Tests that go on from another one in a `serial` group, or in an earlier file without its `given`.
+- A helper called with a platform that isn't the phone's, and a list that a helper changes for its caller.
 - `test.skip` on what the screen shows, `not.toBeSelected`, `not.toHaveText`, the role `radio`, the
   network of the device, and regular expressions that look ahead or behind.
 

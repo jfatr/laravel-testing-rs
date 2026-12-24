@@ -3,6 +3,7 @@ type Text = string | RegExp;
 type Timeout = {timeout?: number};
 type Point = {x: number; y: number};
 type Side = 'up' | 'down' | 'left' | 'right';
+type Momentum = 'none' | 'slow' | 'fast';
 export interface Queries {
   getByTestId(id: Text): Locator;
   getByText(text: Text, options?: {visible?: boolean}): Locator;
@@ -21,7 +22,7 @@ export interface Locator extends Queries {
   clear(options?: Timeout): Promise<void>;
   pressSequentially(text: string): Promise<void>;
   press(key: string): Promise<void>;
-  swipe(options: {direction: Side}): Promise<void>;
+  swipe(options: Timeout & {direction: Side; momentum?: Momentum}): Promise<void>;
   textContent(): Promise<string | null>;
   inputValue(): Promise<string>;
   allTextContents(): Promise<string[]>;
@@ -31,8 +32,8 @@ export interface Locator extends Queries {
 }
 export interface Screen extends Queries {
   tapAt(point: Point): Promise<void>;
-  swipe(options: {from: Point; to: Point} | {direction: Side}): Promise<void>;
-  scrollUntilVisible(locator: Locator, options?: Timeout & {direction?: Side}): Promise<void>;
+  swipe(options: {from: Point; to: Point} | {direction: Side; momentum?: Momentum}): Promise<void>;
+  scrollUntilVisible(locator: Locator, options?: Timeout & {direction?: Side; momentum?: Momentum}): Promise<void>;
 }
 export interface App {
   open(): Promise<void>;
@@ -60,15 +61,22 @@ interface Values {
   toContain(value: unknown): void;
   toHaveLength(length: number): void;
   toBeGreaterThan(value: number): void;
+  toBeDefined(): void;
+  toBeNull(): void;
 }
 interface Polled {
+  not: Polled;
   toBe(value: unknown): Promise<void>;
+  toEqual(value: unknown): Promise<void>;
+  toBeDefined(): Promise<void>;
+  toBeNull(): Promise<void>;
+  toMatchObject(value: object): Promise<void>;
   toBeGreaterThan(value: number): Promise<void>;
 }
 export const expect: {
   (locator: Locator): Matchers;
   (value: string | number | boolean | object | null | undefined, message?: string): Values;
-  poll(read: () => unknown, options?: Timeout & {interval?: number}): Polled;
+  poll(read: () => unknown, options?: Timeout & {interval?: number; message?: string}): Polled;
 };
 export interface Secret extends String {}
 export interface Credential {

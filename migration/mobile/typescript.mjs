@@ -45,10 +45,12 @@ export async function open(root, files, given) {
     isStringLiteralLike: (node) => syntax.isStringLiteral(node) || syntax.isNoSubstitutionTemplateLiteral(node),
     isFunctionLike: (node) => syntax.isFunctionDeclaration(node) || syntax.isFunctionExpression(node) || syntax.isArrowFunction(node),
     forEachChild: (node, visit) => node.forEachChild(visit),
-    /** Where a symbol is declared. */
+    /** Where a symbol is declared: the one with the body, when a function has several. */
     declaration: (symbol) => {
       const handle = symbol.valueDeclaration ?? symbol.declarations?.[0];
-      return handle && resolve(handle);
+      const node = handle && resolve(handle);
+      if (!node || !syntax.isFunctionDeclaration(node) || node.body) return node;
+      return symbol.declarations.map(resolve).find((one) => syntax.isFunctionDeclaration(one) && one.body) ?? node;
     },
     version: JSON.parse(readFileSync(join(path, 'package.json'), 'utf8')).version
   };
