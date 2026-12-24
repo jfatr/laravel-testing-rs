@@ -636,6 +636,8 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
 {
     [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
     $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
+    // `suite test` translates the file again when one of them changes.
+    if ($sources = $compiler->usedSources($root,(bool)($report['incomplete'] ?? []))) $row['sources'] = $sources;
     // Dataset names can contain truncated absolute paths.
     $clean = static fn($name)=>str_replace([$root.'/',getenv('HOME').'/'],['','~/'],$name);
     if ($report['incomplete'] ?? []) $row['review'] = json_decode(str_replace($root.'/','',json_encode($report['incomplete'][0]['review'],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR)),true);
@@ -643,6 +645,8 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     if (!$report['cases']) return $row;
     $code = preg_replace_callback('~text\("'.preg_quote($root,'~').'/([^"]+)"\)~',
         static fn($m)=>'text(&std::env::current_dir()?.join("'.$m[1].'").to_string_lossy())',$code);
+    // The comment above each case has the name too, with the whole path when it is short.
+    $code = preg_replace_callback('~^// .*$~m',static fn($m)=>$clean($m[0]),$code);
     if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
     $labels = [];
     foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);

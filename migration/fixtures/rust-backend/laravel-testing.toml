@@ -1,0 +1,27 @@
+root = "app"
+tests = "translated"
+contexts = "translated/contexts.php"
+database = "port_testing"
+workers = 2
+codegen = "llvm"
+
+[translate]
+helpers = ["tests/Pest.php"]
+
+[template]
+
+[env]
+DB_CONNECTION = "pgsql"
+APP_LOCALE = "es"
+CACHE_STORE = "array"
+SESSION_DRIVER = "array"
+QUEUE_CONNECTION = "sync"
+MAIL_MAILER = "array"
+
+[rust]
+crate = "api"
+helpers = "helpers.rs"
+tests = ["tests/Feature"]
+
+[rust.env]
+APP_LOCALE = "es"

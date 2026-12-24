@@ -41,7 +41,7 @@ fn project(base: &Path) {
     );
     write(
         &base.join("api/Cargo.toml"),
-        "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = \"0.4\"\n",
+        "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = \"0.5\"\n",
     );
     write(&base.join("schema.sql"), "");
     write(

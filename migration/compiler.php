@@ -5564,7 +5564,7 @@ final class PestCompiler
     private function compileFile(string $source, string $prefix, ?string $path, ?array $tree = null): array
     {
         global $parser;
-        $this->sourceHashes = [];
+        $this->sourceHashes = $this->listedSources = [];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
         $readable = [];
