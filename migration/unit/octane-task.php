@@ -98,11 +98,19 @@ function secondary(\Throwable $error): void
 }
 
 // Rust serves closures until this frame, then closes its end. Wait for that: the supervisor opens
-// the same FIFO for the next case.
+// the same FIFO for the next case. macOS can miss that end in a blocked read, so look again.
 function acknowledge(array $stream): void
 {
-    fwrite($stream[1],"done\n");
-    while (fgets($stream[0]) !== false);
+    [$in,$out] = $stream;
+    stream_set_blocking($in,false);
+    fwrite($out,"done\n");
+    while (true) {
+        while (fgets($in) !== false);
+        if (feof($in)) return;
+        $read = [$in];
+        $write = $except = null;
+        @stream_select($read,$write,$except,0,5000);
+    }
 }
 
 // Only one binary owns a persistent channel. When Rust exits, EOF retires
