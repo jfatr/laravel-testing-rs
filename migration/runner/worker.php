@@ -83,7 +83,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     static $limits = null;
     $limits ??= json_decode(getenv('UNIT_CASE_LIMITS') ?: '[]',true,flags:JSON_THROW_ON_ERROR);
     $permit = isset($limits[$case]) ? permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]) : null;
-    $test = new $class('scenario');
+    $test = new (Suite::templateClass($class))('scenario');
     try {
         $test->open($path,$shared ? null : $worker->application());
     } catch (\Throwable $error) {

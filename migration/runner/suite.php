@@ -3,12 +3,26 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+use Dotenv\Exception\InvalidFileException;
 use Illuminate\Database\Connectors\PostgresConnector;
+use Illuminate\Database\Events\DatabaseRefreshed;
+use Illuminate\Database\Events\MigrationEnded;
+use Illuminate\Database\Events\MigrationsEnded;
+use Illuminate\Database\Events\MigrationSkipped;
+use Illuminate\Database\Events\MigrationsStarted;
+use Illuminate\Database\Events\MigrationStarted;
+use Illuminate\Database\Events\NoPendingMigrations;
+use Illuminate\Database\Events\SchemaLoaded;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\LoadConfiguration;
 use Illuminate\Foundation\Bootstrap\RegisterProviders;
 use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
 use Illuminate\Foundation\Testing\CachedState;
+use Illuminate\Foundation\Testing\Concerns\InteractsWithConsole;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
+use Illuminate\Support\ConfigurationUrlParser;
+use Illuminate\Support\Env;
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.
@@ -177,6 +191,9 @@ final class Suite
         if (in_array($main,$missing,true)) $pdo->exec('create database '.$quote($main));
         // The mark is on the main database: without the others, it no longer tells what they hold.
         elseif ($missing) $pdo->exec('comment on database '.$quote($main).' is null');
+        // The role owns what it builds, wherever its name comes from.
+        $role = $connection->scalar('select current_user',[],false);
+        file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs',self::migrationInputs($app));
         $options = ['--force'=>true];
         if ($template['seed'] || $template['seeder']!==null) $options['--seed'] = true;
         if ($template['seeder']!==null) $options['--seeder'] = $template['seeder'];
@@ -188,9 +205,36 @@ final class Suite
             }
             $kernel = $app->make(\Illuminate\Contracts\Console\Kernel::class);
             if ($kernel->call('migrate:fresh',$options)!==0) throw new \RuntimeException("Cannot migrate the suite database:\n".$kernel->output());
-        },null,json_encode($template,JSON_THROW_ON_ERROR),$template['paths']);
+        },null,serialize([$template,$role,self::declaredVariables($app)]),$template['paths']);
+        if (self::hook('prepare')===null) file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-state',serialize(self::templateStates($app)));
         // PostgreSQL copies a database only while nobody is connected to it.
         foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    }
+
+    // The variables that the application's environment files name, with the values that they have: the shell's
+    // win over the files'. Not what only says how to reach the server.
+    private static function declaredVariables(Application $app): array
+    {
+        $names = [];
+        // Laravel loads one of them, but the application can read a name of the other from the shell.
+        foreach (array_unique(['.env','.env.testing',$app->environmentFile()]) as $file) {
+            // A named pipe, as some secret managers make, could wait for a writer.
+            if (!is_file($app->environmentPath().'/'.$file)) continue;
+            try {
+                $names += \Dotenv\Dotenv::createArrayBacked($app->environmentPath(),$file)->safeLoad();
+            } catch (InvalidFileException) {
+                // Not the one that Laravel loaded.
+            }
+        }
+        // Each run has a temporary directory of its own. The command gives its path as the system does, with links.
+        $temporary = [self::temporaryDirectory(),(string)getenv('UNIT_SUITE_TEMP')];
+        $values = [];
+        foreach (array_diff_key($names,['DB_HOST'=>1,'DB_PORT'=>1,'DB_SOCKET'=>1,'DB_DATABASE'=>1,'DB_PASSWORD'=>1]) as $name=>$_) {
+            $value = Env::getRepository()->get((string)$name);
+            $values[$name] = $value===null ? null : str_replace($temporary,'',$value);
+        }
+        ksort($values);
+        return $values;
     }
 
     // [template]: one worker's copy of every suite database.
@@ -200,11 +244,146 @@ final class Suite
         foreach (self::config()['databases'] as $database) self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
     }
 
+    // [template]: whether this worker's databases still are what the template held when it was copied.
+    private static function matchesTemplate(Application $app): bool
+    {
+        // False when it could not be read.
+        $states = unserialize((string)@file_get_contents(getenv('UNIT_SUITE_QUEUE').'/template-state'),['allowed_classes'=>false]);
+        if (!$states) return false;
+        require_once __DIR__.'/template.php';
+        try {
+            foreach ($states as [$database,$state]) {
+                if (!TemplateState::restore(self::session($app,self::workerDatabase($database,(string)getenv('TEST_TOKEN'))),$state)) return false;
+            }
+            return true;
+        } catch (\PDOException) {
+            return false;
+        }
+    }
+
+    // What TemplateState compares, of every suite database, or false when one of them cannot be compared.
+    private static function templateStates(Application $app): array|false
+    {
+        require_once __DIR__.'/template.php';
+        $states = [];
+        try {
+            foreach (self::config()['databases'] as $database) {
+                $state = TemplateState::capture(self::session($app,$database));
+                if ($state===null) return false;
+                $states[] = [$database,$state];
+            }
+        } catch (\PDOException) {
+            return false;
+        }
+        return $states;
+    }
+
+    // [template]: what migrate:fresh builds from that the mark of the template does not cover: the folders of
+    // migrations and the configuration of the application that runs it. It is the same for the one that built
+    // the template and for a case's, unless the project changes something for its cases.
+    private static function migrationInputs(Application $app): string
+    {
+        $token = (string)getenv('TEST_TOKEN');
+        $names = [];
+        if ($token!=='') foreach (self::config()['databases'] as $name) $names[self::workerDatabase($name,$token)] = $name;
+        $config = \Illuminate\Support\Arr::dot($app['config']->all());
+        // Laravel's parallel testing gives each worker its own, before each case.
+        unset($config['cache.prefix'],$config['view.compiled']);
+        foreach ($config as &$value) {
+            // A slot's temporary directory is inside the run's.
+            if (is_string($value)) $value = $names[$value] ?? preg_replace('~/unit-[a-f0-9]{24}(?=/|$)~D','',$value);
+            elseif (is_object($value)) {
+                try {
+                    $value = serialize($value);
+                } catch (\Throwable) {
+                    $value = $value::class;
+                }
+            }
+        }
+        unset($value);
+        ksort($config);
+        // In their order: of two migrations with one name, Laravel keeps the last.
+        return hash('xxh128',serialize([$config,$app->databasePath(),$app['migrator']->paths()]));
+    }
+
+    // [template]: the class of a case that refreshes its database, with the trait that asks holdsTemplate().
+    // A test case with its own artisan(), or with private members in its traits, stays as it is and migrates.
+    public static function templateClass(string $class): string
+    {
+        static $classes = [];
+        if (isset($classes[$class])) return $classes[$class];
+        if (self::config()['template']===null || !self::$worker || !isset(class_uses_recursive($class)[RefreshDatabase::class]) ||
+            (new \ReflectionMethod($class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) {
+            return $classes[$class] = $class;
+        }
+        // Pest's hooks run with the scope of the test's class: in a subclass they do not reach its private
+        // members, which are those of its traits.
+        $private = static function (string $name): array {
+            $type = new \ReflectionClass($name);
+            $own = [];
+            foreach ([...$type->getReflectionConstants(),...$type->getProperties(),...$type->getMethods()] as $member) {
+                if ($member->isPrivate() && $member->getDeclaringClass()->getName()===$name) $own[] = $member::class.' '.$member->getName();
+            }
+            return $own;
+        };
+        if (array_diff($private($class),$private(FeatureLifecycle::class))) return $classes[$class] = $class;
+        $name = 'Template'.hash('xxh64',$class);
+        eval('namespace '.__NAMESPACE__."; final class $name extends \\$class { use UsesTemplateCopy; }");
+        return $classes[$class] = __NAMESPACE__.'\\'.$name;
+    }
+
+    // [template]: whether this worker's databases are what migrate:fresh would build with these options. The
+    // copies are, until a case commits a change: most only roll back. In any doubt Laravel migrates.
+    public static function holdsTemplate(Application $app, array $options): bool
+    {
+        $template = self::config()['template'];
+        if ($template===null || self::hook('prepare')!==null || !self::$worker) return false;
+        // --tia-record: the case is recorded with what its migrations and seeders run.
+        if (getenv('UNIT_TIA_DIR')) return false;
+        $connection = $app['config']['database.default'];
+        if ($app['config']["database.connections.$connection.database"]!==self::workerDatabase(self::config()['database'],(string)getenv('TEST_TOKEN'))) return false;
+        // A connection that names a suite database itself, also in its URL, does not use this worker's copy.
+        $copies = true;
+        try {
+            foreach ($app['config']['database.connections'] as $settings) {
+                $settings = (new ConfigurationUrlParser)->parseConfiguration($settings);
+                array_walk_recursive($settings,static function (mixed $value, int|string $key) use (&$copies): void {
+                    if ($key==='database' && in_array($value,self::config()['databases'],true)) $copies = false;
+                });
+            }
+        } catch (\Throwable) {
+            // Laravel reads a connection only when somebody uses it: one that cannot be read is not this case's error.
+            return false;
+        }
+        if (!$copies) return false;
+        foreach ([MigrationsStarted::class,MigrationsEnded::class,MigrationStarted::class,MigrationEnded::class,MigrationSkipped::class,
+            NoPendingMigrations::class,SchemaLoaded::class,DatabaseRefreshed::class] as $event) {
+            if ($app['events']->hasListeners($event)) return false;
+        }
+        $seeder = static fn(mixed $class, mixed $seed): ?string => $class ? ltrim((string)$class,'\\') : ($seed ? 'Database\Seeders\DatabaseSeeder' : null);
+        if (array_diff_key(array_filter($options),['--seed'=>1,'--seeder'=>1]) ||
+            $seeder($options['--seeder'] ?? null,$options['--seed'] ?? false)!==$seeder($template['seeder'],$template['seed'])) return false;
+        if (self::migrationInputs($app)!==@file_get_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs')) return false;
+        return self::matchesTemplate($app);
+    }
+
     // A session of its own in the server's maintenance database.
     private static function maintenance(Application $app): \PDO
     {
+        return self::session($app,'postgres');
+    }
+
+    // A session of its own in a database of the default connection's server.
+    private static function session(Application $app, string $database): \PDO
+    {
         $config = $app['db']->connection()->getConfig();
-        return $app['db.factory']->make(['database'=>'postgres']+$config,'laravel-testing')->getPdo();
+        // The runner reads the errors as exceptions, whatever the application's connection does.
+        $options = [\PDO::ATTR_ERRMODE=>\PDO::ERRMODE_EXCEPTION,\PDO::ATTR_PERSISTENT=>false]+($config['options'] ?? []);
+        $connection = $app['db.factory']->make(['database'=>$database,'options'=>$options]+$config,'laravel-testing');
+        $pdo = $connection->getPdo();
+        // The connection is in a cycle with its grammar: without this, the session would last until PHP collects it.
+        $connection->disconnect();
+        return $pdo;
     }
 
     // For a prepare hook: copy a PostgreSQL template into a worker database. The previous copy is only

@@ -1338,11 +1338,15 @@ impl Build<'_> {
     // Link the libraries of a group into one binary, or take it from the cache, and give each
     // batch its `run`: a hard link to it. Then check the cases of each batch and publish it.
     fn link(&self, group: &[Compiled]) -> Result<bool> {
-        let first = &group[0];
+        // The order of the batches follows their durations, which change on every run: by name, the
+        // same batches are the same binary, and the cache has it.
+        let mut linked: Vec<&Compiled> = group.iter().collect();
+        linked.sort_by(|a, b| a.name.cmp(&b.name));
+        let first = linked[0];
         let mut main = String::from(
             "#![forbid(unsafe_code)]\n// The batches of this binary. Each runs as the `run` in its folder, a hard link to it.\nfn main() -> unit_runtime::Result<()> {\n    let exe = std::env::current_exe()?;\n    match exe.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()) {\n",
         );
-        for batch in group {
+        for batch in &linked {
             main.push_str(&format!(
                 "        Some({:?}) => {}::main(),\n",
                 batch.name, batch.krate
@@ -1355,14 +1359,14 @@ impl Build<'_> {
         let command: Vec<String> = LINK_COMMAND.into_iter().map(String::from).collect();
         let mut unkeyed: Vec<std::ffi::OsString> = Vec::new();
         for (name, path) in std::iter::once(("unit_runtime", &self.runtime))
-            .chain(group.iter().map(|b| (b.krate.as_str(), &b.library)))
+            .chain(linked.iter().map(|b| (b.krate.as_str(), &b.library)))
         {
             let mut arg = std::ffi::OsString::from(format!("{name}="));
             arg.push(path);
             unkeyed.extend(["--extern".into(), arg]);
         }
         let digests: Vec<&str> = std::iter::once(self.runtime_digest.as_str())
-            .chain(group.iter().map(|b| b.digest.as_str()))
+            .chain(linked.iter().map(|b| b.digest.as_str()))
             .collect();
         let label = if group.len() == 1 {
             first.name.clone()
@@ -1370,7 +1374,7 @@ impl Build<'_> {
             format!("{} and {} more", first.name, group.len() - 1)
         };
         let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
-        for batch in &group[1..] {
+        for batch in &linked[1..] {
             let run = batch.dest.join("run");
             let _ = fs::remove_file(&run);
             if fs::hard_link(&binary, &run).is_err() {
@@ -2636,6 +2640,33 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             }
         }
     };
+    // phpunit.xml's variables, unless the shell sets them.
+    let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
+        .into_iter()
+        .map(|(name, value)| {
+            let value = std::env::var_os(&name).unwrap_or(value.into());
+            (name, value)
+        })
+        .collect();
+    // The environment is part of what the database is built from, but not how to reach it: a copy on
+    // another server or under another name stays valid. The command below fixes the last two.
+    let mut template_env: BTreeMap<String, String> = phpunit
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "DB_HOST"
+                    | "DB_PORT"
+                    | "DB_DATABASE"
+                    | "DB_PASSWORD"
+                    | "DB_SOCKET"
+                    | "APP_ENV"
+                    | "PULSE_ENABLED"
+            )
+        })
+        .map(|(name, value)| (name.clone(), value.to_string_lossy().into_owned()))
+        .collect();
+    template_env.extend(config.env.clone());
     let settings = json!({
         "root": suite.root,
         "database": config.database,
@@ -2646,8 +2677,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "ini": ini_with,
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
-        // The environment is part of what the database is built from.
-        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": config.env})),
+        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": template_env})),
         "unprepared": config.unprepared,
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
@@ -2666,11 +2696,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .map(|b| in_output(b, output).join("run"))
         .collect();
     let mut command = Command::new("php");
-    for (name, value) in phpunit_env(&suite.root)? {
-        if std::env::var_os(&name).is_none() {
-            command.env(name, value);
-        }
-    }
+    command.envs(phpunit);
     // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
     // system services that a forked process cannot use, and a case can wait there forever.
     if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {
