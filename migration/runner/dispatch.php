@@ -53,7 +53,11 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     unset($batches[$i]);
                 } elseif ($kind==='child') {
                     $ok = waitForSlot($children[$i]['pid']);
-                    if (!$ok) $success = false;
+                    if (!$ok) {
+                        $success = false;
+                        // The results of the cases do not tell this: the summary names the batch.
+                        if ($children[$i]['record']) touch($children[$i]['record'].'.broken');
+                    }
                     fclose($stream);
                     if ($children[$i]['output']) {
                         if ($ok) @fwrite($children[$i]['output'],"ok\n");
@@ -77,7 +81,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     // Only the child knows which case it got. One that runs alone ends with this process's ok.
                     $shared = $batch['reuse'] && empty($batch['alone']);
                     if ($shared) fclose($out);
-                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$shared ? null : $out];
+                    $children[$i] = ['pid'=>$pid,'record'=>$batch['record'] ?? null,'notify'=>$watch,'output'=>$shared ? null : $out];
                 }
             }
         }
