@@ -198,3 +198,38 @@ fn a_file_with_a_static_hook_is_not_translated() {
         "{manifest}"
     );
 }
+
+#[test]
+fn json_api_requests_and_assertions_are_rust() {
+    let dir = application(
+        r#"<?php
+it('shows', function () {
+    $response = $this->jsonApi()->expects('tags')->includePaths('author', 'posts')->get('/tags/1');
+    $response->assertFetchedOne(['type' => 'tags', 'id' => '1'])->assertIsIncluded('authors', '7');
+});
+it('creates', function () {
+    $data = ['type' => 'tags'];
+    $this->jsonApi('tags')->withData($data)->filter(['name' => 'x'])->post('/tags', ['X-Team' => '1'])
+        ->assertCreatedWithServerId('/tags', $data);
+});
+it('has another builder', function () {
+    $this->jsonApi()->expects('tags')->asFormUrlEncoded()->get('/tags')->assertStatus(200);
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    for line in [
+        r#"let response = app.json_api("tags").include_paths(["author", "posts"]).get("/tags/1").now();"#,
+        r#"response.assert_fetched_one(json!({ "type": "tags", "id": "1" })).assert_is_included("authors", "7");"#,
+        r#"app.json_api("tags").data(&data_2).filter(json!({ "name": "x" })).headers(json!({ "X-Team": "1" })).post("/tags").now().assert_created_with_server_id("/tags", &data_2);"#,
+        // What the API does not have is still PHP.
+        "asFormUrlEncoded()",
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}

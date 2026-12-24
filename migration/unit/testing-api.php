@@ -26,6 +26,15 @@ trait UnitTestingApi
         'withUnencryptedCookie','withServerVariables','withCredentials','withoutMiddleware','withoutExceptionHandling','withExceptionHandling',
         'followingRedirects','from','fromRoute','flushHeaders','withoutToken','withoutVite'];
 
+    private const array JSON_API = ['query'=>'query','filter'=>'filter','page'=>'page','withData'=>'data','withJson'=>'json',
+        'withPayload'=>'payload','withHeaders'=>'headers','accept'=>'accept','contentType'=>'content_type'];
+    // laravel-json-api's assertions: the most arguments that Rust's have.
+    private const array DOCUMENT_CHECKS = ['assertFetchedOne'=>1,'assertFetchedOneExact'=>1,'assertFetchedMany'=>1,'assertFetchedManyExact'=>1,
+        'assertFetchedManyInOrder'=>1,'assertFetchedNone'=>0,'assertFetchedNull'=>0,'assertFetchedToOne'=>1,'assertFetchedToMany'=>1,
+        'assertFetchedToManyInOrder'=>1,'assertCreatedWithServerId'=>2,'assertCreatedWithClientId'=>2,'assertError'=>2,'assertHasError'=>2,
+        'assertErrorStatus'=>1,'assertIsIncluded'=>2,'assertIncluded'=>1,'assertDoesntHaveIncluded'=>0,'assertMeta'=>1,
+        'assertExactMeta'=>1,'assertDoesntHaveMeta'=>0];
+
     private static function plainArguments($call): ?array
     {
         $args = [];
@@ -91,6 +100,61 @@ trait UnitTestingApi
         $temp = '_result_'.$this->calls++;
         $this->resultHints[$temp] = 'response';
         $this->lines[] = "let $temp = app.$verb($uri)$steps.await;";
+        return $temp;
+    }
+
+    // $this->jsonApi()->expects('tags')->...->get($uri)
+    private function nativeJsonApi(E\MethodCall $x): ?string
+    {
+        $verb = (string)$x->name;
+        $last = self::plainArguments($x);
+        if (!in_array($verb,['get','post','put','patch','delete'],true) || !$last || count($last)>2) return null;
+        $parts = [];
+        for ($base=$x->var;;$base=$base->var) {
+            if (!$base instanceof E\MethodCall || !$base->name instanceof Identifier || ($args=self::plainArguments($base))===null) return null;
+            $name = (string)$base->name;
+            if ($name==='jsonApi') break;
+            $count = count($args);
+            $fits = match ($name) {
+                'expects'=>$count===1,
+                'includePaths','sort'=>$count>0,
+                'withHeader','sparseFields'=>$count===2,
+                default=>isset(self::JSON_API[$name]) && $count===1,
+            };
+            if (!$fits) return null;
+            array_unshift($parts,[$name,$args]);
+        }
+        if (count($args)>1 || isset($this->activeTraitMethods['jsonApi'])) return null;
+        $resource = $args[0] ?? null;
+        $actor = null;
+        for ($case=$base->var;$case instanceof E\MethodCall;$case=$case->var) {
+            if ($actor || !$case->name instanceof Identifier || (string)$case->name!=='actingAs' || isset($this->activeTraitMethods['actingAs']) ||
+                !in_array(count($actor=self::plainArguments($case) ?? []),[1,2],true)) return null;
+        }
+        if (!self::isTestCase($case)) return null;
+        $this->context = true;
+        $steps = '';
+        if ($actor) {
+            $steps .= '.acting_as('.$this->borrowed($actor[0]).')';
+            if (isset($actor[1])) $steps .= '.guard('.$this->arg($actor[1]).')';
+        }
+        $type = $resource ? $this->arg($resource) : 'Null';
+        foreach ($parts as [$name,$args]) {
+            if ($name==='expects') $type = $this->arg($args[0]);
+            elseif ($name==='includePaths' || $name==='sort') {
+                $literal = !array_filter($args,static fn($arg)=>!$arg instanceof S\String_);
+                $list = array_map(fn($arg)=>$literal ? quoteRs($arg->value) : $this->arg($arg),$args);
+                $steps .= ($name==='sort' ? '.sort(' : '.include_paths(').($literal ? '[' : 'list![').implode(', ',$list).'])';
+            } elseif ($name==='withHeader') $steps .= '.header('.$this->arg($args[0]).', '.$this->arg($args[1]).')';
+            elseif ($name==='sparseFields') $steps .= '.sparse_fields('.$this->arg($args[0]).', '.$this->arg($args[1]).')';
+            else $steps .= '.'.self::JSON_API[$name].'(json_arg!('.$this->value($args[0]).'))';
+        }
+        $uri = $this->arg($last[0]);
+        // The headers of the request itself replace the others.
+        if (isset($last[1])) $steps .= '.headers(json_arg!('.$this->value($last[1]).'))';
+        $temp = '_result_'.$this->calls++;
+        $this->resultHints[$temp] = 'response';
+        $this->lines[] = "let $temp = app.json_api($type)$steps.$verb($uri).await;";
         return $temp;
     }
 
@@ -177,7 +241,10 @@ trait UnitTestingApi
         foreach ($args as $arg) {
             if ($arg instanceof E\Closure || $arg instanceof E\ArrowFunction || ($arg instanceof E\ClassConstFetch && $method!=='assertStatus') || $arg instanceof E\New_) return false;
         }
-        if (in_array($method,self::STATUS_CHECKS,true)) {
+        if (isset(self::DOCUMENT_CHECKS[$method])) {
+            if ($count!==self::DOCUMENT_CHECKS[$method]) return false;
+            $values = array_map(fn($arg)=>$arg instanceof E\Array_ ? 'json_arg!('.$this->value($arg).')' : $this->arg($arg),$args);
+        } elseif (in_array($method,self::STATUS_CHECKS,true)) {
             if ($count) return false;
             $values = [];
         } elseif (in_array($method,['assertStatus','assertHeaderMissing','assertJsonMissingPath','assertSee','assertDontSee'],true)) {

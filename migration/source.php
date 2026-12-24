@@ -217,7 +217,7 @@ final class RustSource
         krsort($edits);
         foreach ($edits as $at=>[$length,$text]) $code = substr_replace($code,$text,$at,$length);
         // A response that only its checks read needs no name.
-        return preg_replace_callback('~let (\w+) = (app\.(?:get|post|put|patch|delete)\([^;]*\.now\(\));\n\s*\1(\.assert_[^\n]*;)\n(?=(.*?)(?:^\}$|\z))~ms',
+        return preg_replace_callback('~let (\w+) = (app\.(?:get|post|put|patch|delete|json_api)\([^;]*\.now\(\));\n\s*\1(\.assert_[^\n]*;)\n(?=(.*?)(?:^\}$|\z))~ms',
             static fn($m)=>preg_match('~\b'.$m[1].'\b~',self::mask($m[3].$m[4])) ? $m[0] : $m[2].$m[3]."\n",$code);
     }
 

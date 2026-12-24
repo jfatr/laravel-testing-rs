@@ -822,6 +822,24 @@ pub mod rust_backend {
                 let info = info(&found.class)?;
                 Ok(Bool(count_rows(info.table, &[(text(key_name(info)?), key(&model)?)])? > 0))
             }
+            6 => {
+                let [resource, parts, method, uri, user, guard] = <[Value; 6]>::try_from(args).map_err(|_| "invalid JSON:API step")?;
+                if user != Null {
+                    acting_as(user, list!["*"], &guard)?;
+                }
+                let mut builder = array!["__jsonapi" => list![list![], list![], Null, Null, resource]];
+                for (_, part) in array_items(parts) {
+                    let part: Vec<Value> = array_items(part).into_iter().map(|(_, value)| value).collect();
+                    let [name, values] = part.as_slice() else { return Err("invalid JSON:API step".into()) };
+                    let values: Vec<Value> = array_items(values.clone()).into_iter().map(|(_, value)| value).collect();
+                    builder = json_api_method(&builder, &string(name)?, &values).map_err(|error| format!("needs PHP ({error})"))?;
+                }
+                json_api_method(&builder, &string(&method)?.to_ascii_lowercase(), &[uri])
+            }
+            7 => {
+                let [response, method, values] = <[Value; 3]>::try_from(args).map_err(|_| "invalid JSON:API step")?;
+                self::method(&response, &Expr::Literal(Null), &string(&method)?, array_items(values).into_iter().map(|(_, value)| value).collect())
+            }
             _ => Err(format!("step {step} needs PHP").into()),
         }
     }

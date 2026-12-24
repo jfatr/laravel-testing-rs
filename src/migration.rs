@@ -33,6 +33,9 @@ const FILES: &[(&str, &[u8])] = assets![
     "mobile/suite.mjs",
     "mobile/types.mjs",
     "mobile/typescript.mjs",
+    "models.php",
+    "models/dates.rs",
+    "models/fake.rs",
     "octane.php",
     "page-amount.php",
     "page-blobs.php",
@@ -98,14 +101,14 @@ const FILES: &[(&str, &[u8])] = assets![
 ];
 
 /// The translator's own PHP: a test translated by another one is translated again. The runner's
-/// PHP only runs the binaries and never reaches the translation, so a change to it keeps them.
+/// PHP only runs the binaries and never reaches the translation, and models.php writes no test, so a change to them
+/// keeps the tests.
 pub fn translator() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for (name, body) in FILES
-        .iter()
-        .filter(|(name, _)| name.ends_with(".php") && !name.starts_with("runner/"))
-    {
+    for (name, body) in FILES.iter().filter(|(name, _)| {
+        name.ends_with(".php") && !name.starts_with("runner/") && *name != "models.php"
+    }) {
         hash.update(name.as_bytes());
         hash.update((body.len() as u64).to_le_bytes());
         hash.update(body);

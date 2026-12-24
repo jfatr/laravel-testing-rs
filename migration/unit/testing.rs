@@ -157,6 +157,187 @@ impl<'a> std::future::IntoFuture for TestRequest<'a> {
     }
 }
 
+// --- JSON:API --------------------------------------------------------------
+
+/// `["author", "tags"]` where a list of values goes.
+impl<const N: usize> From<[&str; N]> for Value {
+    fn from(items: [&str; N]) -> Self {
+        Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect())
+    }
+}
+
+impl Application {
+    /// `app.json_api("tags").include_paths(["author"]).get("/api/v1/tags").now()`: a JSON:API
+    /// request that expects this resource type, or any with null. The backend sends it: the
+    /// application in PHP with laravel-json-api's test builder, the one in Rust by itself.
+    pub fn json_api(&mut self, resource: impl Into<Value>) -> JsonApi<'_> {
+        JsonApi { app: self, resource: resource.into(), steps: Vec::new(), user: Null, guard: Null }
+    }
+}
+
+pub struct JsonApi<'a> {
+    pub app: &'a mut Application,
+    pub resource: Value,
+    // What the request has: laravel-json-api's name of each part, and its arguments.
+    pub steps: Vec<Value>,
+    pub user: Value,
+    pub guard: Value,
+}
+
+impl<'a> JsonApi<'a> {
+    pub fn with(mut self, name: &str, args: Value) -> Self {
+        self.steps.push(list![name, args]);
+        self
+    }
+
+    pub fn include_paths(self, paths: impl Into<Value>) -> Self {
+        self.with("includePaths", paths.into())
+    }
+    pub fn sort(self, fields: impl Into<Value>) -> Self {
+        self.with("sort", fields.into())
+    }
+    pub fn sparse_fields(self, resource: impl Into<Value>, fields: impl Into<Value>) -> Self {
+        self.with("sparseFields", list![resource.into(), fields.into()])
+    }
+    pub fn filter(self, filter: impl Into<Value>) -> Self {
+        self.with("filter", list![filter.into()])
+    }
+    pub fn page(self, page: impl Into<Value>) -> Self {
+        self.with("page", list![page.into()])
+    }
+    pub fn query(self, query: impl Into<Value>) -> Self {
+        self.with("query", list![query.into()])
+    }
+    /// The `data` member of the document.
+    pub fn data(self, data: impl Into<Value>) -> Self {
+        self.with("withData", list![data.into()])
+    }
+    /// The whole document.
+    pub fn json(self, document: impl Into<Value>) -> Self {
+        self.with("withJson", list![document.into()])
+    }
+    /// The body of a request that is not JSON:API.
+    pub fn payload(self, payload: impl Into<Value>) -> Self {
+        self.with("withPayload", list![payload.into()])
+    }
+    pub fn header(self, name: impl Into<Value>, value: impl Into<Value>) -> Self {
+        self.with("withHeader", list![name.into(), value.into()])
+    }
+    pub fn headers(self, headers: impl Into<Value>) -> Self {
+        self.with("withHeaders", list![headers.into()])
+    }
+    pub fn accept(self, media: impl Into<Value>) -> Self {
+        self.with("accept", list![media.into()])
+    }
+    pub fn content_type(self, media: impl Into<Value>) -> Self {
+        self.with("contentType", list![media.into()])
+    }
+
+    /// Send the request as this user. PHP's tests stay logged in for the requests after it.
+    pub fn acting_as(mut self, user: &Value) -> Self {
+        self.user = user.clone();
+        self
+    }
+    pub fn guard(mut self, name: impl Into<Value>) -> Self {
+        self.guard = name.into();
+        self
+    }
+
+    pub fn get(self, uri: impl Into<Value>) -> JsonApiRequest<'a> {
+        JsonApiRequest { request: self, method: "GET", uri: uri.into() }
+    }
+    pub fn post(self, uri: impl Into<Value>) -> JsonApiRequest<'a> {
+        JsonApiRequest { request: self, method: "POST", uri: uri.into() }
+    }
+    pub fn put(self, uri: impl Into<Value>) -> JsonApiRequest<'a> {
+        JsonApiRequest { request: self, method: "PUT", uri: uri.into() }
+    }
+    pub fn patch(self, uri: impl Into<Value>) -> JsonApiRequest<'a> {
+        JsonApiRequest { request: self, method: "PATCH", uri: uri.into() }
+    }
+    pub fn delete(self, uri: impl Into<Value>) -> JsonApiRequest<'a> {
+        JsonApiRequest { request: self, method: "DELETE", uri: uri.into() }
+    }
+}
+
+pub struct JsonApiRequest<'a> {
+    pub request: JsonApi<'a>,
+    pub method: &'static str,
+    pub uri: Value,
+}
+
+impl JsonApiRequest<'_> {
+    pub fn wait(self) -> Result<Value> {
+        let JsonApi { app, resource, steps, user, guard } = self.request;
+        let steps = Array(steps.into_iter().enumerate().map(|(index, step)| (Int(index as i64), step)).collect());
+        app.step(6, "the JSON:API request", vec![resource, steps, text(self.method), self.uri, user, guard])
+    }
+}
+
+impl std::future::IntoFuture for JsonApiRequest<'_> {
+    type Output = Value;
+    type IntoFuture = std::future::Ready<Value>;
+
+    #[track_caller]
+    fn into_future(self) -> Self::IntoFuture {
+        let name = format!("{} {}", self.method, shown(&self.uri));
+        match self.wait() {
+            Ok(response) => std::future::ready(response),
+            Err(error) => panic!("{name} threw: {error}"),
+        }
+    }
+}
+
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! assert_documents {
+    ($($name:ident $method:literal $status:literal ($($arg:ident),*);)*) => {
+        $(#[track_caller]
+        pub fn $name(&self, $($arg: impl Into<Value>),*) -> &Self {
+            self.assert_document($method, $status, vec![$($arg.into()),*])
+        })*
+    };
+}
+
+// The JSON:API assertions compare whole documents and know the application's models, so the
+// backend makes them: laravel-json-api in PHP.
+impl Value {
+    #[track_caller]
+    pub fn assert_document(&self, method: &str, status: i64, args: Vec<Value>) -> &Self {
+        let response = self.response();
+        let args = Array(args.into_iter().enumerate().map(|(index, arg)| (Int(index as i64), arg)).collect());
+        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), args]));
+        if let Err(error) = checked {
+            panic!("{method}: {error}\n\n{}", response.excerpt());
+        }
+        assert!(status == 0 || response.status == status, "{method}: expected the status {status}\n\n{}", response.excerpt());
+        self
+    }
+
+    assert_documents! {
+        assert_fetched_one "assertFetchedOne" 200 (expected);
+        assert_fetched_one_exact "assertFetchedOneExact" 200 (expected);
+        assert_fetched_many "assertFetchedMany" 200 (expected);
+        assert_fetched_many_exact "assertFetchedManyExact" 200 (expected);
+        assert_fetched_many_in_order "assertFetchedManyInOrder" 200 (expected);
+        assert_fetched_none "assertFetchedNone" 200 ();
+        assert_fetched_null "assertFetchedNull" 200 ();
+        assert_fetched_to_one "assertFetchedToOne" 200 (expected);
+        assert_fetched_to_many "assertFetchedToMany" 200 (expected);
+        assert_fetched_to_many_in_order "assertFetchedToManyInOrder" 200 (expected);
+        assert_created_with_server_id "assertCreatedWithServerId" 201 (location, expected);
+        assert_created_with_client_id "assertCreatedWithClientId" 201 (location, expected);
+        assert_error "assertError" 0 (status, error);
+        assert_has_error "assertHasError" 0 (status, error);
+        assert_error_status "assertErrorStatus" 0 (error);
+        assert_is_included "assertIsIncluded" 0 (resource, expected);
+        assert_included "assertIncluded" 0 (expected);
+        assert_doesnt_have_included "assertDoesntHaveIncluded" 0 ();
+        assert_meta "assertMeta" 0 (expected);
+        assert_exact_meta "assertExactMeta" 0 (expected);
+        assert_doesnt_have_meta "assertDoesntHaveMeta" 0 ();
+    }
+}
+
 // --- Models ----------------------------------------------------------------
 
 /// `models! { App::Models::Issue; App::Models::User; }`

@@ -2023,6 +2023,23 @@ function testingStep(int $step, array $args): mixed
         case 3: return databaseQuery(...$args)->count();
         case 4: return databaseHas($args[0],[],null);
         case 5: return (string)$args[0];
+        case 6:
+            [$resource,$parts,$method,$uri,$user,$guard] = $args;
+            if ($user!==null) $test->actingAs($user,$guard);
+            // The builder is protected in laravel-json-api's trait.
+            $request = (fn()=>$this->jsonApi())->call($test);
+            // Its text parameters accept what a test file without strict types gives them.
+            $plain = static fn($value)=>is_scalar($value) || $value instanceof \Stringable ? (string)$value : $value;
+            if ($resource!==null) $request->expects($plain($resource));
+            foreach ($parts as [$name,$values]) {
+                if (in_array($name,['includePaths','sort','withHeader','accept','contentType'],true)) $values = array_map($plain,$values);
+                $request->$name(...$values);
+            }
+            return $request->{strtolower($method)}($plain($uri));
+        case 7:
+            [$response,$method,$values] = $args;
+            apiResponse($response)->$method(...$values);
+            return null;
     }
     throw new \Error('Unknown testing step');
 }

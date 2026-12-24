@@ -83,7 +83,7 @@ final class RustTidy
         foreach ($this->items as $i=>$item) {
             $next = $this->items[$i+1] ?? null;
             if (!is_array($item) || !isset($item['parts']) || $item['let']==='' || !is_string($next)) continue;
-            if (preg_match('~\A\s*(?:let \w+ = )?app\.\w+\('.$item['let'].'(?:\.clone\(\))?\)~',$next,$m)===1 &&
+            if (preg_match('~\A\s*(?:let \w+ = )?app\.(?:json_api\([^;]*\)\.)?\w+\('.$item['let'].'(?:\.clone\(\))?\)~',$next,$m)===1 &&
                 !$taken) {
                 $rest = substr($next,strlen($m[0]));
                 $this->items[$i+1] = $rest;
@@ -102,7 +102,7 @@ final class RustTidy
             if ($item['let']!=='') $this->responses[array_key_last($this->responses)][$item['let']] = false;
             return;
         }
-        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete)\([^;]*\.(?:await|now\(\));)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
+        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete|json_api)\([^;]*\.(?:await|now\(\));)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
         foreach ($found as $m) {
             if ($m[0]==='{') $this->responses[] = [];
             elseif ($m[0]==='}') array_pop($this->responses);

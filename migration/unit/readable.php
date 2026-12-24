@@ -174,7 +174,7 @@ trait UnitReadable
             }
         }
         // A call whose value is never read needs no name.
-        $code = preg_replace_callback('/^([ \t]*)let (_result_[0-9]+) = (app\.(?:call|scalar|get|post|put|patch|delete)\(|create!\(|model!\()/m',
+        $code = preg_replace_callback('/^([ \t]*)let (_result_[0-9]+) = (app\.(?:call|scalar|get|post|put|patch|delete|json_api)\(|create!\(|model!\()/m',
             static fn($m)=>self::countIdentifier($code,$m[2])===1 ? $m[1].$m[3] : $m[0],$code);
         $masked = self::masked($code);
         preg_match_all('/\b'.$id.'\b/',$masked,$all,PREG_OFFSET_CAPTURE);

@@ -33,6 +33,8 @@ include = [
     "migration/junit.php",
     "migration/known.txt",
     "migration/migrate.php",
+    "migration/models.php",
+    "migration/models/*.rs",
     "migration/pages.php",
     "migration/unit.php",
     "migration/unit-batch.php",

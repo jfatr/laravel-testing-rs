@@ -1790,7 +1790,7 @@ final class PestCompiler
                 }
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
-            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeModel($x))!==null) return $native;
+            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeJsonApi($x) ?? $this->nativeModel($x))!==null) return $native;
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && isset($this->activeTraitMethods[$member]) &&
                 $x->var instanceof E\Variable && $x->var->name==='this') {

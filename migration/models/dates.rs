@@ -1,0 +1,66 @@
+//! The application's clock. Eloquent stores dates as the clocks of `app.timezone` show them, without
+//! saying so in the column, and laravel-rust reads such a column as if it were in UTC. A `Timestamp`
+//! of a model therefore holds the stored text: `now_as_stored` writes one, and `moment_of` reads one.
+use laravel::model::Faker;
+use laravel::time::civil::{Date, Time};
+use laravel::time::tz::TimeZone;
+use laravel::time::{Dates, Timestamp, ToSpan, ZonedDateTime};
+
+const APP_TIMEZONE: &str = "APP_TIMEZONE_NAME";
+
+fn zone() -> TimeZone {
+    TimeZone::get(APP_TIMEZONE).unwrap_or(TimeZone::UTC)
+}
+
+/// `now()`: the current time in the application's timezone.
+pub fn now() -> ZonedDateTime {
+    laravel::now().timestamp().to_zoned_datetime(zone())
+}
+
+/// A date as Eloquent stores it.
+pub fn stored(at: &ZonedDateTime) -> Timestamp {
+    TimeZone::UTC.to_timestamp(at.datetime()).unwrap_or(at.timestamp())
+}
+
+/// The current time as Eloquent stores it.
+pub fn now_as_stored() -> Timestamp {
+    stored(&now())
+}
+
+/// The moment that a stored date names.
+pub fn moment_of(stored: Timestamp) -> Option<Timestamp> {
+    zone().to_ambiguous_timestamp(TimeZone::UTC.to_datetime(stored)).later().ok()
+}
+
+/// A date for a column that has a timezone.
+pub fn instant(at: &ZonedDateTime) -> Timestamp {
+    at.timestamp()
+}
+
+/// A day as Eloquent stores it in a column with a time.
+pub fn midnight(day: Date) -> Timestamp {
+    TimeZone::UTC.to_timestamp(day.to_datetime(Time::midnight())).expect("a date within range")
+}
+
+pub fn start_of_day(at: ZonedDateTime) -> ZonedDateTime {
+    at.start_of_day().expect("a date within range")
+}
+
+/// Carbon's `addMonths()`: a month after January 31 is March 3.
+pub fn overflowing(at: ZonedDateTime, months: i64) -> ZonedDateTime {
+    let day = i64::from(at.day());
+    let first = at.first_of_month().expect("a date within range");
+    first.plus(months.months()).plus((day - 1).days())
+}
+
+/// `fake()->dateTimeBetween()`.
+pub fn between(fake: &mut Faker, from: ZonedDateTime, to: ZonedDateTime) -> ZonedDateTime {
+    fake.between(from.timestamp(), to.timestamp()).to_zoned_datetime(zone())
+}
+
+/// A date that PHP writes as text, which the column stores as it is.
+pub fn read(text: &str) -> Timestamp {
+    let text = text.trim().replacen(' ', "T", 1);
+    let full = if text.contains('T') { format!("{text}Z") } else { format!("{text}T00:00:00Z") };
+    full.parse().expect("a date")
+}
