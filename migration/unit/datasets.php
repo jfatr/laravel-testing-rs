@@ -554,6 +554,7 @@ trait UnitDatasetExpressions
             if (!$class instanceof E\Variable || $class->name!==$fq->expr->var->name ||
                 !$prefix instanceof S\String_ || $prefix->value==='') continue;
             $rows=[];
+            $this->listedSources[$this->treeNames[$root]]=$this->indexedTrees[$root];
             foreach ($this->indexedTrees[$root] as $file) {
                 $text=file_get_contents($file);
                 if (!preg_match('/^namespace\s+(.+);/m',$text,$ns) || !preg_match('/^enum\s+(\w+)/m',$text,$ident)) continue;

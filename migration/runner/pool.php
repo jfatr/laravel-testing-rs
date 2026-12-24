@@ -95,8 +95,10 @@ try {
             throw new \RuntimeException('Expected a complete generated batch');
         }
         $report = json_decode(file_get_contents($batch.'/report.json'),true,flags:JSON_THROW_ON_ERROR);
-        // Cases share the pool's boot only in the configured directories.
-        $reuse = empty($report['isolated']) && array_all($report['files'],static fn($file)=>
+        // Cases share the pool's boot only in the configured directories. With split_isolated, a case
+        // that needs its own process no longer takes the other cases of its batch with it.
+        $alone = array_fill_keys($report['isolated'] ?? [],true);
+        $reuse = (!$alone || ($config['split_isolated'] ?? false)) && array_all($report['files'],static fn($file)=>
             !Suite::freshFile(substr($file['path'],strlen($root)+1)) &&
             array_any($config['shared'],static fn($prefix)=>str_starts_with($file['path'],$root.'/'.$prefix)));
         if ($reuse && $config['cached_boot']) {
@@ -104,7 +106,7 @@ try {
             gc_collect_cycles();
             gc_mem_caches();
         }
-        return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'record'=>"$queue/$index.time",
+        return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'alone'=>$reuse ? $alone : [],'record'=>"$queue/$index.time",
             'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null];
     };
     if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll)) $exit = 1;

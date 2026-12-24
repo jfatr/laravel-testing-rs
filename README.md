@@ -972,6 +972,140 @@ use Octane.
 Compare runs Pest once per source file and the Rust runner once for both backends. It checks the source hash, exact JUnit labels and per-backend identities. Regenerate manifests created before the pest_name field. The PHP CLI requires SimpleXML. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.
 
 
+## Mobile tests
+
+`TestApp::mobile` opens the app in the iOS simulator or the Android emulator against the server of
+the test, so the same steps run with `--backend php` and with `--backend rust`:
+
+```rust
+#[laravel_test]
+async fn shows_the_order(app: TestApp) {
+    let mobile = app.mobile(&IPHONE).await;
+    mobile.get_by_text("Pedidos").click().await;
+    mobile.get_by_text("Silla").assert_visible().await;
+    mobile.close().await;
+}
+```
+
+`laravel-browser-rs` documents `Mobile`, the simulator or emulator it needs and `agent-device`. The
+app must have its API at `http://localhost:9898`, and on iOS each test erases the simulator's
+keychain: give the tests a simulator of their own.
+
+### Migration from TypeScript
+
+`mobile-audit` and `mobile-batch` read a suite of `*.e2e.ts` files written for `e2e` and
+`@e2e-dev/mobile`. They need Node 22 and the suite's own packages installed: its TypeScript, 7.1 or
+later, gives the syntax and the types. `LARAVEL_TEST_TYPESCRIPT` points to another one. Nothing of
+the suite runs.
+
+```sh
+cargo laravel-test mobile-audit ../app/e2e/tests inventory.json --profile mobile.json
+cargo laravel-test mobile-batch ../app/e2e/tests tests/mobile --profile mobile.json
+cargo laravel-test --suite mobile --backend php --workers 1
+```
+
+Both exit with 2 while something is in review. The audit prints how many files translate whole and
+which calls stop the others, with how many files each one stops alone. The batch writes the tests,
+the helpers they reach, and a manifest beside them with the source line of each test and of each
+item in review. A test is only generated when everything it reaches translates; nothing is left out
+in silence. The manifest's `dropped` lists what a test can go without: steps that run only with an
+environment variable or with Metro, installing the app, which every test starts with new, the
+`momentum` of a scroll of the whole screen, and the blocks that only remove data. A test with `skip` in its options becomes one with `#[ignore]` and its reason.
+
+The generated suite includes `tests/support/mobile.rs`, yours to write: `application()` for the Rust
+backend, with its `BrowserServiceProvider`, `mobile_app()`, `platform()` and `credentials(account)`. This repository's own is an
+example: `MOBILE_APP` is the app, an `.apk` for Android and a `.app` for iOS, and
+`LARAVEL_BROWSER_EMULATOR` or `LARAVEL_BROWSER_SIMULATOR` the phone.
+
+One run uses one platform. What compares `platform` in TypeScript asks `platform()` in Rust. A test
+with `platforms`, or with a `test.skip` on the platform, returns at once on the others and says so
+with `--nocapture`: Rust counts it as passed.
+
+#### Data
+
+Suites like these make and check their data through the HTTP API of a shared account. In Rust your
+project does it, with its factories and its models. Name in the profile the helpers that give a client
+of the API, or that call it:
+
+```json
+{
+  "data": ["openApi"],
+  "given": {"orders/02-edit.e2e.ts": {"draftOrder": "An order in draft named «Mesa»."}}
+}
+```
+
+`await api.createArticle('Silla', 12.5)` becomes `api.create_article("Silla", 12.5).await`, with the
+types of the TypeScript method. `given` is for a test that goes on from what an earlier file left: it
+starts with `given("draftOrder").await`.
+
+A `finally` or an `afterEach` that only removes data is dropped, with what it reads to do it. The first
+word of a method says what it does: `remove`, `delete`, `cancel` or `reset`, among others, remove, and
+`find`, `get` or `count` read. `clean_start` names the rest of those that remove. A block that does
+anything else stays whole. So your project must give each test a clean database, with both backends:
+the PHP server is new for each test, but the database it reads isn't.
+
+Each call is a `POST /api/laravel-testing/data` to the server of the test, with the method and its
+arguments, and the test fails with the name of any method that the project lacks. With PHP,
+`php/laravel-router.php` answers it, only in the `testing` environment, with the object that
+`tests/mobile-data.php` returns (`LARAVEL_TEST_DATA` points to another file):
+
+```php
+return new class {
+    public function createArticle(string $name, float $price, array $taxIds = []): string
+    {
+        return (string) Item::factory()->create(['name' => $name, 'price' => $price])->id;
+    }
+
+    public function draftOrder(): void { /* the scene */ }
+};
+```
+
+A router of your own calls `TestingBridge\Data::asks()` and `answer($file)` once Laravel has booted. An
+argument the test leaves out takes the default of the method: it travels as `null`, or not at all in an
+object, so a `null` that the test gives goes to review where the argument could also be left out, or
+inside an object. In Rust, `application()` has the same
+methods:
+
+```rust
+.with_routing(|routing, _| {
+    routing.api(|route| {
+        answer_data(route, |method, args| async move {
+            Ok(Some(match method.as_str() {
+                "createArticle" => json!(create_article(&args).await?),
+                _ => return Ok(None),
+            }))
+        });
+    });
+})
+```
+
+`tests/mobile_data.rs` runs both.
+
+#### What stays in review
+
+- Data over HTTP that the profile doesn't name, a client of the API opened with arguments, and two
+  clients with a method of the same name: the project answers by the name of the method alone.
+- What Node does outside the app: files, processes, proxies.
+- Tests that go on from another one in a `serial` group, or in an earlier file without its `given`.
+- A helper called with a platform that isn't the phone's, and a list that a helper changes for its caller.
+- `test.skip` on what the screen shows, `not.toBeSelected`, `not.toHaveText`, the role `radio`, the
+  network of the device, and regular expressions that look ahead or behind.
+
+The optional profile says the rest of what the code can't:
+
+```json
+{
+  "clean_start": ["cancelRequests"],
+  "needs": {"orders/02-edit.e2e.ts": "the order of 01-create"}
+}
+```
+
+`clean_start` names helpers that only remove what earlier runs left, and `needs` the files that
+depend on data of another and have to wait for it. An action waits 10 seconds here and 30 in `e2e` when the test gives no
+timeout.
+
+`migration/verify-mobile.sh` checks the translation of the fixtures and compiles it.
+
 ## Inventory and compare existing projects
 
 Pass project directories explicitly. Inventory only counts files and checks

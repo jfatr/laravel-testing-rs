@@ -14,6 +14,7 @@ pub fn run<T>(future: impl std::future::Future<Output = T>) -> T {
 /// Finish at once a request, a model or a database check, as a test that could await it would.
 pub trait Now {
     type Output;
+    #[track_caller]
     fn now(self) -> Self::Output;
 }
 
@@ -149,7 +150,10 @@ impl<'a> std::future::IntoFuture for TestRequest<'a> {
     #[track_caller]
     fn into_future(self) -> Self::IntoFuture {
         let name = format!("{} {}", self.method, shown(&self.uri));
-        std::future::ready(self.wait().unwrap_or_else(|error| panic!("{name} threw: {error}")))
+        match self.wait() {
+            Ok(response) => std::future::ready(response),
+            Err(error) => panic!("{name} threw: {error}"),
+        }
     }
 }
 
@@ -283,7 +287,10 @@ impl std::future::IntoFuture for DatabaseAssertion<'_> {
 
     #[track_caller]
     fn into_future(self) -> Self::IntoFuture {
-        std::future::ready(self.check().unwrap_or_else(|error| panic!("the database assertion threw: {error}")))
+        match self.check() {
+            Ok(checked) => std::future::ready(checked),
+            Err(error) => panic!("the database assertion threw: {error}"),
+        }
     }
 }
 
@@ -346,7 +353,10 @@ impl Response {
 
     #[track_caller]
     pub fn json(&self) -> &Value {
-        self.body_json().unwrap_or_else(|| panic!("expected a JSON response\n\n{}", self.excerpt()))
+        match self.body_json() {
+            Some(body) => body,
+            None => panic!("expected a JSON response\n\n{}", self.excerpt()),
+        }
     }
 }
 
@@ -777,8 +787,15 @@ impl Json<'_> {
                 let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')).unwrap_or(rest.len());
                 let number = std::str::from_utf8(&rest[..end]).ok()?;
                 self.at += end;
+                // JSON writes no leading zeros, and digits on both sides of the point.
+                let digits = number.strip_prefix('-').unwrap_or(number);
+                let whole = digits.bytes().take_while(u8::is_ascii_digit).count();
+                let decimals = digits[whole..].strip_prefix('.');
+                if whole == 0 || (whole > 1 && digits.starts_with('0')) || decimals.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())) {
+                    return None;
+                }
                 // PHP reads an integer that doesn't fit as a float.
-                number.parse().map(Int).ok().filter(|_| number != "-0").or_else(|| number.parse().ok().map(Float))
+                number.parse().map(Int).ok().or_else(|| number.parse().ok().map(Float))
             }
         }
     }
@@ -828,6 +845,10 @@ impl Json<'_> {
         loop {
             let rest = &self.body[self.at..];
             let plain = rest.iter().position(|b| matches!(b, b'"' | b'\\'))?;
+            // PHP answers null for a control character or bytes that aren't UTF-8.
+            if rest[..plain].iter().any(|b| *b < 0x20) || std::str::from_utf8(&rest[..plain]).is_err() {
+                return None;
+            }
             out.extend_from_slice(&rest[..plain]);
             self.at += plain + 1;
             if rest[plain] == b'"' {
@@ -850,7 +871,8 @@ impl Json<'_> {
                     out.extend_from_slice(char::from_u32(code)?.encode_utf8(&mut buffer).as_bytes());
                     continue;
                 }
-                other => other,
+                b'"' | b'\\' | b'/' => escape,
+                _ => return None,
             });
         }
     }

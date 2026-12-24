@@ -5564,7 +5564,7 @@ final class PestCompiler
     private function compileFile(string $source, string $prefix, ?string $path, ?array $tree = null): array
     {
         global $parser;
-        $this->sourceHashes = [];
+        $this->sourceHashes = $this->listedSources = [];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
         $readable = [];
@@ -5674,15 +5674,12 @@ final class PestCompiler
                     continue;
                 }
                 if (called($base,['arch','todo'])) {
-                    $report['review'][] = ['line'=>$base->getStartLine(),'reason'=>(string)$base->name];
+                    array_push($report['review'],...$this->reviewRows($x,$parents,$hooks,$locals,(string)$base->name));
                     continue;
                 }
                 if (called($base,['describe']) && $x instanceof E\MethodCall &&
                     $x->name instanceof Identifier && (string)$x->name==='skip') {
-                    $nested = new PestInventory;
-                    (new PhpParser\NodeTraverser($nested))->traverse([$base]);
-                    foreach ($nested->declarations as $entry)
-                        $report['review'][] = ['line'=>$entry['line'],'reason'=>'skipped group'];
+                    array_push($report['review'],...$this->reviewRows($x,$parents,$hooks,$locals,'skipped group'));
                     continue;
                 }
                 must(called($base,['it','test']),$stmt,'file setup or helper');
@@ -5769,7 +5766,9 @@ final class PestCompiler
                 } catch (DomainException $error) {
                     $this->sharedFunctions=$savedFunctions;
                     $this->bindings = $saved;
-                    $report['review'][] = ['line'=>$case->getStartLine(),'reason'=>$error->getMessage()];
+                    // As it was read: before after() and the preloaded classes.
+                    [$declared,$parents,$locals,$hooks] = $cases[$i];
+                    array_push($report['review'],...$this->reviewRows($declared,$parents,$hooks,$locals,$error->getMessage()));
                 }
             }
             self::shareSetup($code,$groups,$prefix,$readable);

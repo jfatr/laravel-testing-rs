@@ -40,6 +40,8 @@ include = [
     "migration/unit-bench.php",
     "migration/unit-audit.php",
     "migration/unit-build.php",
+    "migration/mobile.mjs",
+    "migration/mobile/*.mjs",
     "migration/octane.php",
     "migration/source.php",
     "migration/runner/*.php",
@@ -60,8 +62,8 @@ path = "src/main.rs"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = "0.3"
-laravel-testing-macros = { path = "macros", version = "0.1.0" }
+laravel-browser-rs = "0.3.1"
+laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
@@ -77,8 +79,15 @@ axum = "0.8"
 reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
 rustls = {version="0.23", default-features=false,features=["ring","std"]}
 
+[dev-dependencies]
+# Stops the clock in the tests that wait.
+tokio = { version = "1", features = ["test-util"] }
+regex = "1"
+
 [features]
 octane-lab = []
+# Compiles tests/mobile.rs, which runs in a simulator or an emulator.
+mobile-lab = []
 
 # The suite build compiles migration/unit as its own crate, which exports the macros.
 [lints.rust]
@@ -91,6 +100,10 @@ required-features = ["octane-lab"]
 [[test]]
 name = "isolated"
 required-features = ["octane-lab"]
+
+[[test]]
+name = "mobile"
+required-features = ["mobile-lab"]
 
 [[test]]
 name = "recovery"

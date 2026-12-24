@@ -3,6 +3,7 @@ mod browser;
 mod download;
 mod effects;
 mod frontend;
+pub mod mobile;
 mod snapshots;
 pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
@@ -14,7 +15,7 @@ use laravel::{
     mail::{self, MailFake, Mailable},
     queue::{self, Job, QueueFake},
 };
-use laravel_browser::{Browse, Page, TestServer};
+use laravel_browser::{Browse, Mobile, MobileApp, Page, TestServer};
 pub use laravel_testing_macros::laravel_test;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -72,7 +73,12 @@ enum Effects {
     Php(Box<Mutex<Recorder>>),
     External,
 }
-fn http_client() -> reqwest::Client {
+/// Whether a request to this application can need the certificates of the system.
+/// The client follows no redirects, so it never leaves the scheme of the application.
+fn needs_system_roots(url: &str) -> bool {
+    !url.starts_with("http://")
+}
+fn http_client(url: &str) -> reqwest::Client {
     // PHP-only tests can run before Laravel Rust initializes the process.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         #[allow(
@@ -81,7 +87,12 @@ fn http_client() -> reqwest::Client {
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder();
+    if !needs_system_roots(url) {
+        // Linux reads and parses every system certificate for each new client.
+        builder = builder.tls_certs_only(std::iter::empty());
+    }
+    builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -110,6 +121,19 @@ impl TestApp {
             .visit(path)
             .await
     }
+    /// Open the app in its simulator or emulator against this test's server, whichever backend it has.
+    /// Its API must be at the port of [`MobileApp::api_port`].
+    ///
+    /// A phone runs one test at a time. Close it before opening it again.
+    ///
+    /// # Panics
+    /// Panics if the phone or the app cannot start.
+    pub async fn mobile(&self, app: &MobileApp) -> Mobile<()> {
+        match &self.case_id {
+            Some(id) => app.connect_case(&self.url, id).await,
+            None => app.connect(&self.url).await,
+        }
+    }
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -121,7 +145,7 @@ impl TestApp {
         );
         let request = self
             .http
-            .get_or_init(http_client)
+            .get_or_init(|| http_client(&self.url))
             .request(method, format!("{}{path}", self.url));
         match &self.case_id {
             Some(id) => request.header("x-laravel-test-case", id),
@@ -236,6 +260,7 @@ async fn exercise(
     test: impl AsyncFn(TestApp),
 ) {
     let url = Browse::normalize_url(url);
+    mobile::serve(&url, case_id.as_deref());
     let browser = Arc::new(OnceCell::new());
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
@@ -384,5 +409,35 @@ impl Drop for Timer {
                 let _ = writeln!(file, "{}", serde_json::json!([name, elapsed]));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_http_skips_the_system_certificates() {
+        assert!(!needs_system_roots("http://127.0.0.1:8000"));
+        for url in ["https://app.test", "HTTP://app.test", "app.test"] {
+            assert!(needs_system_roots(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_https_needs_no_certificates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await.unwrap();
+            let reply =
+                b"HTTP/1.1 302 Found\r\nLocation: https://app.test/\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(reply).await.unwrap();
+        });
+        // A redirect to https comes back as it is, without a TLS connection.
+        let response = http_client(&url).get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 302);
     }
 }

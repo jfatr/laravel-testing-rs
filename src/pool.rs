@@ -186,7 +186,7 @@ mod tests {
         .unwrap();
         let root = pool.root.path().to_owned();
         let pid = pool.workers[0].0.id();
-        let client = crate::http_client();
+        let client = crate::http_client("http://127.0.0.1");
         let first = Lease::from_root(root.clone()).await.unwrap();
         let mut log = Recorder::create(&first.dir.path().join("effects.jsonl"));
         let target = format!("{}/api/issue", first.url);

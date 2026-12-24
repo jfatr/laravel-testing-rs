@@ -83,7 +83,8 @@ final class Suite
 
     // The project's hook file returns an array of optional closures:
     //   boot(Application, array $files): once in the controller, before the worker databases are prepared;
-    //     Suite::loadContexts() gives it the context classes
+    //     Suite::loadContexts() gives it the context classes, each one declared when it is used:
+    //     PHP stops at one whose test case or trait is gone, so use only those of $files
     //   prepare(int $token): prepare one worker database (default: copy it with [template], or else run
     //     Laravel's ParallelTesting callbacks);
     //     with parallel_prepare, in a child process per token at the same time
@@ -595,6 +596,22 @@ final class Suite
         });
     }
 
+    // With --tia-record, what the laravel_tia extension saw read: by the case, and before it or while
+    // its application booted, which every case repeats and says nothing of this one.
+    private static array $reads = [[],[]];
+
+    public static function noteReads(bool $boot): void
+    {
+        if (function_exists('laravel_tia_reads')) array_push(self::$reads[(int)$boot],...laravel_tia_reads());
+    }
+
+    public static function takeReads(): array
+    {
+        self::noteReads(false);
+        [$reads,self::$reads] = [self::$reads,[[],[]]];
+        return $reads;
+    }
+
     private static ?array $contexts = null;
 
     // Once per process that runs cases: PHPUnit's configuration, Pest's own
@@ -603,7 +620,10 @@ final class Suite
     public static function initialize(Application $app, array $files): void
     {
         if (self::$contexts!==null) return;
-        self::loadContexts();
+        $contexts = self::loadContexts();
+        // The map declares a class when it is needed: here, so that the forks inherit it.
+        foreach ($files as $file)
+            if ($class = $contexts[substr($file,strlen(self::root())+1)] ?? null) class_exists($class);
         self::hook('pool')?->__invoke($app,$files);
     }
 

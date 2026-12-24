@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run one Pest suite against a Laravel application and against its port to laravel-rust, both on
-# PostgreSQL: the only check that compiles migration/unit/backend.rs.
+# PostgreSQL. tests/php_functions.rs compares the PHP functions of migration/unit/backend.rs with PHP.
 # Usage: PATH="/path/to/postgresql/bin:$PATH" bash migration/verify-rust.sh
 # It needs initdb, pg_ctl, psql and pg_dump, PHP 8.4 or later with pdo_pgsql, Composer, cargo and
 # rustfmt. The PostgreSQL server is its own and goes with it. KEEP=1 keeps the folder.
@@ -53,16 +53,33 @@ suite() { "$bin" laravel-test suite "$@"; }
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
-grep -q '8 passed, 0 skipped, 0 failed of 8 cases' php.log
+grep -q '16 passed, 0 skipped, 0 failed of 16 cases' php.log
 # Its build goes with the folder, wherever the caller keeps the others.
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
-grep -q 'test result: ok. 8 passed; 0 failed; 0 ignored' rust.log
+grep -q 'test result: ok. 16 passed; 0 failed; 0 ignored' rust.log
+
+# Cases that expect of a fake what the application didn't do fail on both. Those that ask what
+# laravel-rust's fakes don't tell pass on PHP and need it on Rust.
+cp fakes/*.php app/tests/Feature/
+suite translate
+suite contexts
+if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
+grep -q '20 passed, 0 skipped, 22 failed of 42 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # A case whose connection the server closes has lost its rows: it fails, though it finds none.
 cp lost/ClosedConnectionTest.php app/tests/Feature/
 suite translate
 export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
-if rust tests/Feature/ClosedConnectionTest.php > lost.log 2>&1; then cat lost.log; exit 1; fi
-grep -q "the PostgreSQL server closed the case's connection" lost.log || { cat lost.log; exit 1; }
-echo 'Verified 8 cases on PHP and on laravel-rust with PostgreSQL, and that a lost connection fails its case'
+# In one run, which compiles the four files once.
+if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
+found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
+found 1 'test result: FAILED\. 0 passed; 43 failed; 0 ignored'
+found 1 "^it .*: the PostgreSQL server closed the case's connection"
+found 22 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+found 4 '^it .*: needs PHP \(.* with a callback'
+found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
+found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
+found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
+found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
+echo 'Verified 16 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

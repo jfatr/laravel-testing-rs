@@ -57,9 +57,13 @@ cargo laravel-test suite test tests/Feature/Invoices
 cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
 ```
 
-`test` translates the selected tests that changed, compiles them and runs them. The paths can
-leave out `tests/` and `.php`, or name the Rust file. It keeps binaries, durations and the cases
-that failed in `.laravel-test/`, next to the configuration. Add that folder to `.gitignore`.
+`test` translates the selected tests that changed, compiles them and runs them. A test also changed
+when one of the `[translate]` `sources` or `helpers` that its translation used did: a constant or an
+enum whose value it copied, or the file of a function it calls, for example. `manifest.json` keeps
+their digests; a change to another of these files translates nothing. A test with cases that could
+not be translated depends on all the `helpers`. The paths can leave out `tests/` and `.php`, or name
+the Rust file. It keeps binaries, durations and the cases that failed in `.laravel-test/`, next to
+the configuration. Add that folder to `.gitignore`.
 
 After a run with failures, run only the cases that failed:
 
@@ -110,11 +114,22 @@ a user function of the application (not of its `vendor/`) through the Zend Obser
 function an id the first time the process runs it, and reports the ids each case ran, with the file, lines and name the first time,
 so a call costs a few nanoseconds. The runner builds it for
 the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
-cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or PHP
-cannot load the extension, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
-the map knew of the test files it ran and keeps the others; the map records the commit it ran on.
+cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or that
+`php-config` is of another PHP version, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
+the map knew of the test files it ran and keeps the others; the map records the commit it ran on. Of the
+others, it forgets those that ran or read a file that changed since the commit the map had: they run,
+and are recorded, the next time.
 The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
 whose tests are the test files.
+
+The extension also records the files each test reads or asks about (`file_get_contents`, `is_file`, a
+`SplFileInfo`, a view Laravel compiles) and the folders it lists (Finder, `scandir`, `glob`), anywhere
+in the repository but `vendor/` and what git ignores. This is how a test that scans the source as text
+is linked to it. The PHP code that `include` loads is not a read: its functions are recorded. Nor
+is what Composer looks for, or the lines Sentry copies around each call of a stack. The files
+the application opens while it boots are kept apart, since every test repeats it. A test that runs a
+function also depends on what that function read for another test, which a static property can keep
+for the rest of the process.
 
 `--tia --tia-map FILE` selects with the map, by line as `cargo laravel-test tia` does: a changed
 line inside a function selects the test files that ran that function (the innermost one: a closure
@@ -122,8 +137,15 @@ inside a method only selects the tests that ran the closure); a line outside eve
 constant, a property, an import) selects the test files that ran any code of the file. The test
 files that name the file's class themselves run as well, since reading a constant runs no code of
 its file. Lines that are blank, comments or namespace imports (`use` at the start of the line; a
-trait's indented `use` counts) change nothing: the code that starts using an import changes too. A
-test file the map does not know runs.
+trait's indented `use` counts) run nothing: the code that starts using an import changes too. In a file
+with a string of several lines they count, since they may be part of it.
+
+Whatever the changed lines are, comments included, these test files run too:
+
+- those that read the changed file, inside the application or elsewhere in the repository;
+- when the file is new or deleted, those that listed a folder above it;
+- on any change, those that started a process (`grep`, `git`), which can read any file unseen;
+- those the map does not know, and those with a case that failed or did not run when it was recorded.
 
 `tia_granularity = "file"` in `laravel-testing.toml`, or `--tia-granularity file`, selects by file
 instead, as Pest does: any change to a file the map knows selects every test file that ran code of
@@ -145,8 +167,11 @@ source, read in Rust:
 - A test that calls `artisan('records:purge')` reaches that command; a file under `tests/` or
   `resources/` that is not PHP reaches the files whose strings name it.
 
-The graph never misses a test it should run, but it reaches far more than the map does: use it as
-the fallback, not as the selection.
+The graph does not know which files a test reads. Without a map, the tests whose code, or a helper
+under `tests/` that they name, reads files, lists folders or starts processes run on any change; what
+`tests/TestCase.php` or the application itself reads is not seen. The graph also reaches far more than
+the map does: use it as the fallback, not as the selection. A map of version 0.5.0 or earlier has no
+reads and counts as no map, with a warning: record it again.
 
 ### What changed
 
@@ -160,14 +185,45 @@ each changed on every line.
 ```text
 TIA: 37 of 4027 test files to run (1.9 s)
 TIA: full suite — the change touches the application's wiring (config/queue.php) (0.1 s)
+TIA: full suite — no recorded test reads production.Dockerfile (0.1 s)
 TIA: the change affects no test; nothing to run
 ```
 
 The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
 routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
 translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
-file of the Rust tests but `manifest.json`, or no common history with the base. `suite impact`
-prints the selection and stops.
+file of the application's folder that no recorded test reads (a Dockerfile, a guide), one the
+application reads when it boots, this configuration and its hooks, any other
+file of the Rust tests but `manifest.json` and the answers of Pest, or no common history with the base. The line says which
+file it was. A changed file of the repository outside the application's folder that no recorded test
+reads selects nothing. `suite impact` prints the selection and stops.
+
+The log names each test as Pest does. A failure shows its line of the test file and the PHP of
+that line. The summary lists the tests of one second or more, the longest first, and the tests
+that did not run because they could not be translated, with the reason, but not those that PHP
+would not run either: a `todo()`, a `skip()` without a condition or a group that `phpunit.xml` leaves
+out. A test that is skipped another way, such as from a helper, is in the list. `--report` writes the 50 longest under `slowest` and the others under `untranslated`.
+
+PHP before 8.4.29, 8.5.14 and 8.6.1 can crash, above all on ARM, when several processes fill
+OPcache at the same time: update it. If PHP crashes, the run says so with the signal.
+
+`suite test` of files whose tests are all skipped, or in a group that `phpunit.xml` leaves out,
+says that there is nothing to run and ends well.
+
+`suite test` also keeps what the translator reads from `helpers` and `sources` in
+`.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
+to the translator makes it anew, and it can be deleted at any time.
+
+`suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
+(its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name
+and `.answers.json`. A run asks again for the tests that changed and writes the map from all the answers, so a
+new test runs without `suite contexts`. Commit both with the tests. Without the answers, as in the first
+run or after an update of the tool that changes the question, the run asks for all the test files, so
+all of them must load.
+
+The answers do not say when something that the tests share changes. After a change to
+`tests/Pest.php`, to `phpunit.xml` or to a base test class, such as the type of one of its properties,
+run `suite contexts` before the next run, also when a merge brings it.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration
@@ -190,11 +246,12 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `tests` | `.` | The folder of the Rust tests. |
 | `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
-| `workers` | CPU cores | PHP processes that run cases at the same time. |
-| `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
+| `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
 | `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing or fails, the batches compile with the `rustc` on PATH, as with `"llvm"`. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. `LARAVEL_TESTING_CODEGEN` overrides it. |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
@@ -204,7 +261,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
-`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than
+15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
@@ -362,6 +420,8 @@ test application (`laravel::Application::scope`): a request step goes through
   `array_unique()`, `base64_encode()`/`base64_decode()`, `str_replace()` with lists and the
   public constants of the application's classes (`TaskEvent::NOTE`), which `factories.php` lists
   with its enums.
+  Those functions give what PHP 8.4 gives, or need PHP: `cargo test --test php_functions` compares
+  them with the `php` on PATH over random values.
 - **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
   (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
   are the helpers `Class->method`. `new` of another class needs PHP.
@@ -415,17 +475,38 @@ test application (`laravel::Application::scope`): a request step goes through
   too. laravel-rust lists what they recorded only in their `Debug` output (each record's type,
   whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
   listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
-  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`). The
-  assertions count what the fakes recorded: `assertSent`, `assertQueued`, `assertNotSent`,
-  `assertNotQueued`, `assertNothingSent`, `assertNothingQueued`, `assertNothingOutgoing` and the
-  counts of Mail; `assertSentTo`, `assertNotSentTo`, `assertSentToTimes`, `assertNothingSentTo`,
+  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`), so two
+  jobs, two mailables or two notifications of `app/` with one short name need PHP, and so does
+  asking `Mail` or a selection of `Queue` for a name that no mailable or job of `app/` has or
+  extends, such as an alias. The class that a test names is read in full, by the imports of its
+  file. Not told apart are a class outside `app/` and a `#[job(name = "...")]` that ends like
+  another class or is one of laravel-rust's own names. A parent class or an interface names the
+  mailables and jobs of `app/` that extend it, where PHP asks for an instance: the assertions of
+  Mail, `Queue::fake([...])` and `fakeExcept([...])`. The assertions count what the fakes recorded:
+  `assertSent`, `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`,
+  `assertNothingQueued`, `assertNothingOutgoing` and the counts of Mail; `assertSentTo`,
+  `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`, `assertNothingSentTo`,
   `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
-  model matched by its `email` to the notification's mail addresses; `assertPushed`,
+  model matched by its `email` to the notification's mail addresses (after a change of its `email`
+  the notifications it had are not found, so `assertNotSentTo` passes); `assertPushed`,
   `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
-  `assertNothingPushed` of Queue and Bus. `Queue::fake([...])` and `fakeExcept([...])` record every
-  job, since laravel-rust selects jobs by their Rust type: a case whose application dispatched
-  a job that PHP would have let run needs PHP. A closure in an assertion needs PHP: it reads the
-  PHP mailable or notification, or a job's fields, which the fake doesn't list.
+  `assertNothingPushed` of Queue and Bus. Each recorded job counts for the fake that PHP would have
+  it in: Bus's when both are faked, and Queue's for the jobs of a batch, which Bus's keeps apart.
+  laravel-rust's fake records every job, also those that `Queue::fake([...])` and
+  `fakeExcept([...])` leave out, and names them without saying what they are, so a case needs PHP
+  when its application dispatched a job that PHP would have run (one the selection leaves out or,
+  with `Queue::fake()`, one that isn't `ShouldQueue`); one whose `#[job(name = "...")]` isn't its
+  class, or a listener that is neither its PHP class nor that in snake case (`send_receipt` of
+  `SendReceipt`); mail, a notification or a listener to the queue with `Bus::fake()` alone; or a
+  unique job before another `Bus::fake()`; and when one of the two is faked after a dispatch. With
+  mail, a notification or a listener in the queue, or a chain that starts with a batch, what asks
+  for every job or for a class that isn't a job of `app/` needs PHP. Two differences aren't seen: a
+  job that the PHP application gives to `Queue::push()` itself, which `Bus::fake()` doesn't have,
+  and one dispatched in a transaction that rolls back, which PHP's fakes have and laravel-rust's
+  don't. A closure in an assertion needs PHP: it reads the PHP mailable or notification, or a job's
+  fields, which the fake doesn't list. `Queue::pushed(Job::class)->count()`,
+  `Mail::sent(...)->count()` and `Mail::queued(...)->count()`, which the translation counts with,
+  are read in a test too; anything else of what those list needs PHP.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -505,4 +586,4 @@ tests expect another than English, and translate laravel-rust's messages in the 
 `lang/<locale>.json`.
 
 `bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
-of its own.
+of its own, and checks that the cases with a wrong count of a fake fail on both.

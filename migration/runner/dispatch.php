@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+require_once __DIR__.'/crash.php';
+
 // One parent watches idle sockets. An active child owns the only reader for
 // its slot. A notification socket reaches EOF on both normal and fatal exits.
 //
@@ -72,8 +74,10 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                         serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
                     }
                     fclose($notify);
-                    if ($batch['reuse']) fclose($out);
-                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$batch['reuse'] ? null : $out];
+                    // Only the child knows which case it got. One that runs alone ends with this process's ok.
+                    $shared = $batch['reuse'] && empty($batch['alone']);
+                    if ($shared) fclose($out);
+                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$shared ? null : $out];
                 }
             }
         }
@@ -105,6 +109,7 @@ function startBatch(string $dir, int $slots, array $batch): array
     putenv('UNIT_OCTANE_SUITE='.$batch['index']);
     putenv('UNIT_OCTANE_CHANNELS=1');
     putenv('UNIT_OCTANE_SHARED=1');
+    putenv(empty($batch['alone']) ? 'UNIT_OCTANE_MIXED' : 'UNIT_OCTANE_MIXED=1');
     putenv(isset($batch['millis']) ? 'UNIT_CASE_MILLIS='.$batch['millis'] : 'UNIT_CASE_MILLIS');
     // Two binaries can run at once. Keep the output of each together for the result reader.
     $log = tmpfile();
@@ -145,11 +150,17 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         if (!preg_match("/^keep $index (case_[a-z0-9_]+)\\n$/D",(string)$command,$match)) {
             throw new \RuntimeException('Expected a named test case');
         }
+        $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;
         putenv("UNIT_OCTANE_SLOT=$slot");
         putenv('UNIT_CASE_LIMITS='.($batch['limits'] ?? '[]'));
         [$worker,$context,$spawn] = (static fn()=>require $bootstrap)();
+        // A binary that sent such a case here would let it change the process of the cases after it.
+        if ($reuse && !empty($batch['alone'])) $context = static function ($app, string $case, string $directory) use ($context,$batch) {
+            if (isset($batch['alone'][$case])) throw new \LogicException("$case needs a process of its own");
+            return $context ? $context($app,$case,$directory) : null;
+        };
         if ($reuse) serveBatch($worker,[$in,$out],$bindings,$context,(string)$index,$match[1]);
         $private = $spawn && $spawn($match[1],dirname($bindings));
         if ($private && (Suite::config()['isolated']!=='fork' || Suite::fresh($match[1],dirname($bindings)))) {
@@ -158,7 +169,9 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
                 $unused,null,['UNIT_CASE_TEMP'=>$temp]+getenv());
             if (!$task) throw new \RuntimeException('Cannot start private task');
             fwrite($out,"isolated\n");
-            exit(proc_close($task)===0 ? 0 : 1);
+            // proc_close would give the number of a signal as if it were an exit code.
+            for ($pause=1_000; ($end = proc_get_status($task))['running']; $pause = min($pause*2,10_000)) usleep($pause);
+            exit($end['signaled'] ? 128+$end['termsig'] : ($end['exitcode']===0 ? 0 : 1));
         }
         if ($private) define('UNIT_PRIVATE_TEMP',$temp);
         fwrite($out,"isolated\n");
@@ -175,5 +188,15 @@ function waitForSlot(int $pid): bool
     do {
         $done = pcntl_waitpid($pid,$status);
     } while ($done===-1 && pcntl_get_last_error()===PCNTL_EINTR);
+    $own = $done===$pid && pcntl_wifsignaled($status);
+    // A slot whose case had a PHP process of its own exits with 128 and the signal that ended it.
+    $signal = $own ? pcntl_wtermsig($status) : ($done===$pid && pcntl_wifexited($status) ? pcntl_wexitstatus($status)-128 : 0);
+    if ($signal>0) {
+        // Once for each pool: the results name every test that it stopped. That process of its own
+        // shares its OPcache with no other.
+        static $warned = false;
+        $warning = $warned ? null : crashWarning($signal,PHP_VERSION,$own && ini_get('opcache.enable_cli'));
+        if ($warning) $warned = (bool)fwrite(STDERR,"$warning\n");
+    }
     return $done===$pid && pcntl_wifexited($status) && pcntl_wexitstatus($status)===0;
 }

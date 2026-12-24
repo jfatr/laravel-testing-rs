@@ -392,7 +392,7 @@ pub fn leave_out(row: &mut Value, left_out: &[String]) -> bool {
 pub fn excluded_case(name: &str, left_out: &[String]) -> bool {
     left_out.iter().any(|test| {
         name.strip_prefix(test.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with "))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with data set \""))
     })
 }
 
@@ -458,6 +458,21 @@ pub fn file_php_functions(code: &str) -> Result<Vec<String>> {
         rest = after;
     }
     Ok(functions)
+}
+
+/// The PHP classes a translated file imports in its `php_use!`: its steps name them by their last
+/// segment.
+pub fn file_php_uses(code: &str) -> Result<Vec<String>> {
+    let mut php = Php::default();
+    collect(
+        code,
+        0,
+        &mut php,
+        &mut Default::default(),
+        &mut Default::default(),
+    )?;
+    let [uses, _] = php.uses;
+    Ok(uses)
 }
 
 // The shared functions that this code names, and those that they name in turn.
@@ -1054,6 +1069,14 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_that_continues_an_excluded_one_is_another_test() {
+        let left_out = ["it loads".to_string()];
+        assert!(excluded_case("it loads", &left_out));
+        assert!(excluded_case("it loads with data set \"(1)\"", &left_out));
+        assert!(!excluded_case("it loads with retries", &left_out));
+    }
 
     // The names of the cases in the batches, and the Rust that runs them.
     fn generated(cases: &[(&str, &[&str])], excluded: &[(&str, &[&str])]) -> (Vec<String>, String) {

@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Ins
 #[derive(Parser)]
 #[command(
     name = "cargo laravel-test",
-    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json\nUnit: unit-check | unit-bench NEW_DIRECTORY [--helper=FILE] TEST_DIRECTORY ...\nBrowser: browser-migrate SOURCE.php tests/NEW.rs | browser-batch TEST_DIRECTORY NEW_PREFIX"
+    after_help = "Audit: audit TEST_DIRECTORY NEW_REPORT.json\nMigration: migrate SOURCE.php tests/NEW.rs\nBatch: batch TEST_DIRECTORY NEW_PREFIX [--combined PEST_ROOT [--reuse]]\nVerification: compare PEST_ROOT SOURCE.php SUITE NEW_REPORT.json\nUnit: unit-check | unit-bench NEW_DIRECTORY [--helper=FILE] TEST_DIRECTORY ...\nBrowser: browser-migrate SOURCE.php tests/NEW.rs | browser-batch TEST_DIRECTORY NEW_PREFIX\nMobile: mobile-audit E2E_TEST_DIRECTORY NEW_REPORT.json | mobile-batch E2E_TEST_DIRECTORY NEW_PREFIX [--profile FILE]"
 )]
 struct Args {
     #[arg(long)]
@@ -88,6 +88,23 @@ fn main() -> Result<()> {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         return suite::main(&rest);
+    }
+    if let Some(mode) = args
+        .get(1)
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("mobile-"))
+        .filter(|mode| matches!(*mode, "audit" | "batch"))
+    {
+        let root = tempfile::tempdir()?;
+        migration::extract(root.path())?;
+        let status = Command::new("node")
+            .arg(root.path().join("mobile.mjs"))
+            .arg(mode)
+            .args(&args[2..])
+            .status()
+            .context("The mobile translator needs Node 22 or later")?;
+        root.close()?;
+        std::process::exit(status.code().unwrap_or(1));
     }
     if let Some(
         op @ ("migrate" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"
@@ -214,24 +231,20 @@ fn main() -> Result<()> {
     let listing = Command::new(&exe).arg("--list").output()?;
     ensure!(listing.status.success(), "test listing failed");
     let names = String::from_utf8(listing.stdout)?;
-    let mut selected = vec![];
-    let mut listed = BTreeSet::new();
-    for name in names.lines().filter_map(|s| s.strip_suffix(": test")) {
-        let (scenario, side) = name
-            .rsplit_once("::")
-            .context("expected scenario::backend")?;
-        ensure!(
-            matches!(side, "php" | "rust"),
-            "unknown test backend {side}"
-        );
-        listed.insert(name);
-        if (backend == "both" || backend == side)
-            && a.filter.as_ref().is_none_or(|f| scenario.contains(f))
-        {
-            selected.push(name)
-        }
+    let listing = Command::new(&exe).args(["--list", "--ignored"]).output()?;
+    ensure!(
+        listing.status.success(),
+        "listing of the ignored tests failed"
+    );
+    let ignored = String::from_utf8(listing.stdout)?;
+    let Selection {
+        listed,
+        mut selected,
+        ignored,
+    } = select(&names, &ignored, &backend, a.filter.as_deref())?;
+    if !ignored.is_empty() {
+        eprintln!("{} ignored: {}", ignored.len(), ignored.join(", "));
     }
-    ensure!(!selected.is_empty(), "no matching test for {backend}");
     if let Some(plan) = &impact {
         let affected = plan::validate(plan, &cfg.suite, &listed)?;
         selected.retain(|name| affected.contains(*name));
@@ -455,4 +468,100 @@ fn main() -> Result<()> {
     }
     ensure!(success, "failed or incomplete run");
     Ok(())
+}
+
+/// The tests of a suite, from what its binary lists.
+struct Selection<'a> {
+    /// The ones that aren't ignored, for any backend and filter: those a TIA plan has.
+    listed: BTreeSet<&'a str>,
+    /// The ones to run.
+    selected: Vec<&'a str>,
+    /// The ones that would run without their `#[ignore]`.
+    ignored: Vec<&'a str>,
+}
+
+fn select<'a>(
+    names: &'a str,
+    ignored: &str,
+    backend: &str,
+    filter: Option<&str>,
+) -> Result<Selection<'a>> {
+    let left_out: BTreeSet<_> = ignored
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    let mut selection = Selection {
+        listed: BTreeSet::new(),
+        selected: vec![],
+        ignored: vec![],
+    };
+    for name in names.lines().filter_map(|line| line.strip_suffix(": test")) {
+        let (scenario, side) = name
+            .rsplit_once("::")
+            .context("expected scenario::backend")?;
+        ensure!(
+            matches!(side, "php" | "rust"),
+            "unknown test backend {side}"
+        );
+        let runs = !left_out.contains(name);
+        if runs {
+            selection.listed.insert(name);
+        }
+        if (backend == "both" || backend == side) && filter.is_none_or(|f| scenario.contains(f)) {
+            if runs {
+                selection.selected.push(name);
+            } else {
+                selection.ignored.push(name);
+            }
+        }
+    }
+    ensure!(
+        !selection.selected.is_empty() || selection.ignored.is_empty(),
+        "every matching test for {backend} is ignored"
+    );
+    ensure!(
+        !selection.selected.is_empty(),
+        "no matching test for {backend}"
+    );
+    Ok(selection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMES: &str =
+        "pays::php: test\npays::rust: test\nwaits::php: test\n\n3 tests, 0 benchmarks\n";
+
+    #[test]
+    fn ignored_tests_are_told_but_not_run() {
+        let chosen = select(NAMES, "waits::php: test\n", "php", None).unwrap();
+        assert_eq!(chosen.selected, ["pays::php"]);
+        assert_eq!(chosen.ignored, ["waits::php"]);
+        assert_eq!(chosen.listed, BTreeSet::from(["pays::php", "pays::rust"]));
+        let chosen = select(NAMES, "", "both", Some("pays")).unwrap();
+        assert_eq!(chosen.selected, ["pays::php", "pays::rust"]);
+    }
+
+    #[test]
+    fn a_tia_plan_leaves_out_the_ignored_tests_too() {
+        let chosen = select(NAMES, "waits::php: test\n", "php", None).unwrap();
+        let plan = json!({"version": 1, "full_reason": null, "targets": {"app::suite": {
+            "listed": ["pays::php", "pays::rust"], "selected": ["pays::php"], "all": false,
+        }}});
+        let affected = plan::validate(&plan, "suite", &chosen.listed).unwrap();
+        assert_eq!(affected, BTreeSet::from(["pays::php".to_owned()]));
+    }
+
+    #[test]
+    fn a_selection_without_tests_says_why() {
+        let reason = |filter| {
+            select(NAMES, "waits::php: test\n", "php", Some(filter))
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(reason("waits"), "every matching test for php is ignored");
+        assert_eq!(reason("sells"), "no matching test for php");
+    }
 }

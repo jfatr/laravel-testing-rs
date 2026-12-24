@@ -143,6 +143,59 @@ trait UnitHelpers
     }
 
     private array $declarationFiles=[];
+    private array $helperFiles = []; // path => SHA-256
+    private array $declarations = []; // of the helper files: [words of the name, file, words of the code]
+
+    // The names, strings and numbers of some PHP code, without its variables and comments.
+    private static function words(string $code): array
+    {
+        $words = [];
+        foreach (PhpToken::tokenize($code) as $token) {
+            if (!$token->is([T_VARIABLE,T_COMMENT,T_DOC_COMMENT]) && preg_match_all('/[\w\x80-\xff]+/',$token->text,$found))
+                $words += array_fill_keys($found[0],true);
+        }
+        return $words;
+    }
+
+    // Everything of a helper file that a test can use by its name.
+    private function indexDeclarations(array $tree, string $source, string $path): void
+    {
+        $add = function (string $name, PhpParser\Node $node) use ($source,$path): void {
+            preg_match_all('/[\w\x80-\xff]+/',$name,$words);
+            $this->declarations[] = [$words[0],$path,self::words('<?php '.substr($source,$node->getStartFilePos(),
+                $node->getEndFilePos()-$node->getStartFilePos()+1))];
+        };
+        foreach ($tree as $stmt) {
+            $stmt = $this->unwrapGuardedHelper($stmt);
+            if ($stmt instanceof T\Namespace_) $this->indexDeclarations($stmt->stmts,$source,$path);
+            elseif ($stmt instanceof T\Function_) $add((string)$stmt->name,$stmt);
+            elseif ($stmt instanceof T\Const_) foreach ($stmt->consts as $constant) $add((string)$constant->name,$constant);
+            elseif ($stmt instanceof T\ClassLike) {
+                $add((string)$stmt->name,$stmt);
+                // A test calls the method of a fake without the name of its class.
+                foreach ($stmt->getMethods() as $method) if (str_starts_with((string)$method->name,'assert')) $add((string)$method->name,$stmt);
+            } elseif ($stmt instanceof T\Expression && ($stmt->expr instanceof E\FuncCall || $stmt->expr instanceof E\MethodCall) &&
+                (called($stmt->expr,['dataset']) || ($stmt->expr->name instanceof Identifier && (string)$stmt->expr->name==='extend')) &&
+                ($stmt->expr->args[0]->value ?? null) instanceof S\String_) $add($stmt->expr->args[0]->value->value,$stmt);
+        }
+    }
+
+    // The helper files whose declarations some PHP code names, by itself or through other helpers.
+    private function namedHelpers(array $words): array
+    {
+        $files = [];
+        $left = $this->declarations;
+        do {
+            $before = count($left);
+            foreach ($left as $i=>[$name,$path,$code]) {
+                if (array_diff_key(array_flip($name),$words)) continue;
+                $files[$path] = $this->helperFiles[$path];
+                $words += $code;
+                unset($left[$i]);
+            }
+        } while (count($left)<$before);
+        return $files;
+    }
 
     public function __construct(array $paths = [])
     {
@@ -156,8 +209,9 @@ trait UnitHelpers
             }
             if (!is_file($path)) throw new InvalidArgumentException('Missing helper source');
             $source = file_get_contents($path);
-            $this->fixtureHashes[] = hash('sha256',$source);
+            $this->fixtureHashes[] = $this->helperFiles[$path] = hash('sha256',$source);
             $tree = $this->sourceTree($source,$path);
+            $this->indexDeclarations($tree,$source,$path);
             foreach ($tree as $entry) {
                 if (!$entry instanceof T\Use_ || $entry->type!==T\Use_::TYPE_FUNCTION) continue;
                 foreach ($entry->uses as $use) if ((string)$use->name==='Pest\\Laravel\\assertDatabaseHas') {

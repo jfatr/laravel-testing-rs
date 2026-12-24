@@ -27,6 +27,12 @@ const FILES: &[(&str, &[u8])] = assets![
     "junit.php",
     "known.txt",
     "migrate.php",
+    "mobile.mjs",
+    "mobile/compiler.mjs",
+    "mobile/names.mjs",
+    "mobile/suite.mjs",
+    "mobile/types.mjs",
+    "mobile/typescript.mjs",
     "octane.php",
     "page-amount.php",
     "page-blobs.php",
@@ -49,6 +55,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "runner/connection.php",
     "runner/factories.php",
     "runner/contexts.php",
+    "runner/crash.php",
     "runner/dispatch.php",
     "runner/functions.php",
     "runner/lifecycle.php",
@@ -169,5 +176,19 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "not packaged: {missing:#?}");
+    }
+
+    #[test]
+    fn packaged_modules_only_import_packaged_files() {
+        let names: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".mjs")) {
+            let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
+            for part in String::from_utf8_lossy(body).split("from './").skip(1) {
+                let target = part.split('\'').next().expect("an import ends");
+                let target = format!("{folder}/{target}");
+                let target = target.trim_start_matches('/');
+                assert!(names.contains(&target), "{name} imports {target}");
+            }
+        }
     }
 }
