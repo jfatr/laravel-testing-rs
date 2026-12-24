@@ -2091,6 +2091,12 @@ PHP;
         if ($outputs) {
             // Alias each output slot on the application side. A Rust
             // assignment updates the same property even across callbacks.
+            if ($this->testingApi) {
+                foreach ($outputs as $index=>$arg) $arguments[$index]="sharedValue($arg)";
+                $target='$callback';
+                while (in_array($target,array_map(static fn($param)=>'$'.$param->var->name,$callback->params),true)) $target.='_';
+                return $this->invoke("(static fn($target) => static fn(".implode(',',$parameters).") => $target(".implode(',',$arguments).'))($args[0])',[$name]);
+            }
             $target='$__callback';
             while (in_array($target,$arguments,true)) $target.='_';
             $setup='';

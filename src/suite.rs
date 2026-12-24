@@ -3324,6 +3324,12 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
             "rustfmt rejected the translation; the previous files are unchanged"
         );
     }
+    for (file, _) in &files {
+        let code = fs::read_to_string(file)?;
+        if let Some(code) = source::indented(&code) {
+            fs::write(file, code)?;
+        }
+    }
     let _lock = lock(&suite.tests)?;
     let mut kept = self::manifest(&suite.tests)?;
     if !only.is_empty() {

@@ -1076,9 +1076,56 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
     bail!("Unclosed macro")
 }
 
+/// rustfmt does not know where the body of `php_class!` and `php_fn!` goes. This gives it the
+/// depth of the line that opens it.
+pub fn indented(code: &str) -> Option<String> {
+    let opens = |line: &str| {
+        line.ends_with('{') && (line.contains("php_class!(") || line.contains("php_fn!("))
+    };
+    if !code.lines().any(opens) {
+        return None;
+    }
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let mut out: Vec<String> = Vec::new();
+    let mut lines = code.lines().peekable();
+    while let Some(line) = lines.next() {
+        out.push(line.to_owned());
+        let mut head = line.to_owned();
+        while opens(&head) {
+            let Some(inner) = lines.peek().map(|line| depth(line)) else {
+                break;
+            };
+            let mut body = Vec::new();
+            for line in lines.by_ref() {
+                body.push(line);
+                if line.trim_start().starts_with('}') && depth(line) < inner {
+                    break;
+                }
+            }
+            let end = body.last().copied().unwrap_or_default();
+            let (now, want) = (depth(end), depth(&head));
+            for line in &body {
+                let at = (depth(line) + want).saturating_sub(now);
+                out.push(format!("{}{}", " ".repeat(at), line.trim_start()));
+            }
+            // One can close where another opens.
+            head = out.last().cloned().unwrap_or_default();
+        }
+    }
+    Some(out.join("\n") + "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_has_the_depth_of_its_line() {
+        let code = "fn a() {\n    let x = php_class!(() {\n    pub fn b(this) {\n        1\n    }\n}).now();\n    x\n}\n";
+        let want = "fn a() {\n    let x = php_class!(() {\n        pub fn b(this) {\n            1\n        }\n    }).now();\n    x\n}\n";
+        assert_eq!(super::indented(code).as_deref(), Some(want));
+        assert_eq!(super::indented("fn a() {}\n"), None);
+    }
 
     #[test]
     fn a_title_that_continues_an_excluded_one_is_another_test() {

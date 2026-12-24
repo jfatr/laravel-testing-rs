@@ -363,6 +363,9 @@ for its value. An exception of PHP fails the test there, and `.result()` returns
 | `$this->user` | `app.attr("user")` |
 | `$total + 1`, `(string) $id` | `total.op("+", 1)`, `id.cast("string")` |
 | `fn (User $user) => $user->name` | `php_fn!((user: User) => user.attr("name"))` |
+| `function () use (&$total) { ... }` | `php_fn!(() use (&total) { ... })`, with statements |
+| `new class($user) extends Catalog { ... }` | `php_class!((&user) extends Catalog { ... })` |
+| `$_SERVER['HOME']` | `Php::constant("$_SERVER").entry("HOME")` |
 | `match ($role) { 'a', 'b' => 1, default => 2 }` | `php_match!(role; ["a", "b"] => 1, _ => 2)` |
 | `is_string(...)` | `Php::callable("is_string")` |
 | `foreach ($rows as $key => $row)` | `for (key, row) in rows.entries()` |
@@ -372,8 +375,40 @@ for its value. An exception of PHP fails the test there, and `.result()` returns
 `create();` calls `create()` and `with_company(company);` calls `withCompany()`. When two forms of a
 call need two names, the second one says which it is: `owned_by_with(company, value) = "ownedBy";`.
 
-What has no form in Rust stays in `php!(app, "...")`: anonymous classes, which only PHP can declare,
-arguments by reference of an unknown method, and a loop whose variable the test reads after it.
+### Classes that only the test has
+
+PHP declares an anonymous class, and the test writes it in Rust:
+
+```rust
+let client = php_class!((&answer) extends Client implements Countable {
+    use FormatsRows { format_row as pub };
+    const LIMIT: "int" = 3;
+    pub calls: "array" = list![];
+    pub fn new(this, private answer: ?"string") {}
+    pub fn send(this, message: Message, max_tokens "maxTokens": "int" = 100) -> "array" {
+        this.attr("calls").append(&message);
+        if (this.attr("answer").op("===", Null)) {
+            RuntimeException::new("no answer").throw();
+        }
+        for (index, line) in (message.attr("lines")) {
+            this.attr("calls").append(&line);
+        }
+        list![]
+    }
+}).now();
+```
+
+Its methods run in PHP. They have their parameters and `this`, and no variable of the test: give the
+class what it needs, as `&answer` here. A type is a class or the text of any other, with `?` before it
+when it can be null. The literal after a name is its name in PHP, when camelCase does not give it.
+A condition and a list have parentheses. `let`, `=`, `+=`, `if`, `else if`, `while`, `for`, `try`,
+`catch (error: Type)`, `finally`, `return`, `continue`, `break` and `unset(...)` are PHP's.
+
+The same statements are the body of a function that is not one expression, or that takes a variable
+by reference: `php_fn!((&items: "array") use (&total) { total += count(&items); })`.
+
+What has no form in Rust stays in `php!(app, "...")`: `[$first, $second] = $pair` inside a function
+that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it.
 
 ## Models in Rust
 

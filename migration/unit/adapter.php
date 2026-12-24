@@ -2044,6 +2044,33 @@ function testingStep(int $step, array $args): mixed
     throw new \Error('Unknown testing step');
 }
 
+// The parameter that a closure of Rust changes: PHP and Rust see the same `value`.
+function sharedValue(mixed &$value): \stdClass
+{
+    $slot = new \stdClass;
+    $slot->value = &$value;
+    return $slot;
+}
+
+// What a method returns, and its arguments as it left them, since it can take them by reference.
+function invokeWith(\ReflectionMethod $method, ?object $object, array $values): array
+{
+    $all = [];
+    foreach ($values as &$value) $all[] = &$value;
+    unset($value);
+    $result = $method->invokeArgs($object,$all);
+    return [$result,$values];
+}
+
+function callWith(object $object, string $method, array $values): array
+{
+    $all = [];
+    foreach ($values as &$value) $all[] = &$value;
+    unset($value);
+    $result = $object->$method(...$all);
+    return [$result,$values];
+}
+
 // An expression of a test, as testing.rs's Php writes it: the byte 1 is each argument in turn and
 // the byte 2 the test. A test repeats few of them, so each one compiles once per process.
 function expression(string $code, bool $strict): \Closure
@@ -2054,8 +2081,11 @@ function expression(string $code, bool $strict): \Closure
         // that the closure uses: each value has its own. Mockery's ->once() does not matter.
         $once = \preg_match('/(?<![>:\w$])once\(/',$code)===1;
         $argument = 0;
-        $php = \preg_replace_callback("/[\1\2]/",static function ($m) use (&$argument,$once): string {
+        $count = \substr_count($code,"\1");
+        $php = \preg_replace_callback("/[\1-\3]/",static function ($m) use (&$argument,$once,$count): string {
             if ($m[0]==="\2") return 'context()';
+            // A function takes the values that it uses.
+            if ($m[0]==="\3") return $once ? \implode(',',\array_map(static fn($i)=>"\$_arg_$i",\range(0,$count-1))) : '$args';
             return $once ? '$_arg_'.$argument++ : '$args['.$argument++.']';
         },$code);
         $values = $once ? "\\extract(\$args,EXTR_PREFIX_ALL,'_arg'); " : '';
@@ -2094,8 +2124,9 @@ function withEntry(mixed $items, array $keys, mixed $value): mixed
 
 function withItem(mixed $items, array $keys, mixed $value): mixed
 {
-    if ($keys) $items[$keys[0]][] = $value;
-    else $items[] = $value;
+    $entry = &$items;
+    foreach ($keys as $key) $entry = &$entry[$key];
+    $entry[] = $value;
     return $items;
 }
 
@@ -2107,7 +2138,14 @@ function withoutEntry(mixed $items, array $keys): mixed
         case 3: unset($items[$keys[0]][$keys[1]][$keys[2]]); return $items;
         case 4: unset($items[$keys[0]][$keys[1]][$keys[2]][$keys[3]]); return $items;
     }
-    throw new \Error('Unsupported depth');
+    $last = \array_pop($keys);
+    $entry = &$items;
+    foreach ($keys as $key) {
+        if (!isset($entry[$key])) return $items;
+        $entry = &$entry[$key];
+    }
+    unset($entry[$last]);
+    return $items;
 }
 
 // The matchers of Pest that need PHP for these operands. $want is a list for those with two.

@@ -5,6 +5,7 @@ use PhpParser\Node\{Arg, Identifier, Name};
 use PhpParser\Node\Expr as E;
 use PhpParser\Node\Scalar as S;
 use PhpParser\Node\Stmt as T;
+use PhpParser\Modifiers;
 
 // Writes the PHP of a step as Rust with testing.rs's expressions: a call, a property, a class or
 // an operator has the same place in both. It reads the steps that RustTidy joined, so each one is
@@ -29,6 +30,14 @@ final class RustSteps
     private bool $own = false;
     // Parameters and variables of the PHP closures around what is being written.
     private array $locals = [];
+    // A function of PHP cannot have the name of a variable around its call.
+    private array $bound = [];
+    // In a method, `$this` is its first parameter.
+    private bool $method = false;
+    // Whether what is being written is a statement of a function of PHP, and not one expression.
+    private bool $statements = false;
+    // The body of each anonymous class => its places in the file.
+    private array $sites = [];
     // What the file declares, by a number that the text has until every use is known.
     private array $methods = [];
     private array $functions = [];
@@ -86,6 +95,7 @@ final class RustSteps
         // `$this` is that of the closures of the step, and not the test's.
         $this->own = str_starts_with($php,'/* own $this */ ');
         if ($this->own) $php = substr($php,16);
+        $php = preg_replace('~/\* double (\d+) \*/ new ~','new #[Site($1)] ',$php);
         if (str_contains($php,'/*') && array_filter(PhpToken::tokenize("<?php $php"),static fn($token)=>$token->is([T_COMMENT,T_DOC_COMMENT]))) return null;
         if (($tree=self::parsed($php))===null) return null;
         $args = [];
@@ -119,6 +129,7 @@ final class RustSteps
     {
         $this->args = $args;
         $this->read = $this->locals = [];
+        $this->method = $this->statements = false;
         if (!array_key_exists('args',$args) && self::reads($x,'args')) {
             $x = self::renamed($x);
             // The compiler joins the parts of a text.
@@ -156,6 +167,10 @@ final class RustSteps
     {
         return (new PhpParser\NodeTraverser(new class($values) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private array $values) {}
+            // A method has its own variables.
+            public function enterNode(PhpParser\Node $node) {
+                return $node instanceof T\ClassLike ? PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN : null;
+            }
             public function leaveNode(PhpParser\Node $node) {
                 return $node instanceof E\Variable && is_string($node->name) ? $this->values[$node->name] ?? null : null;
             }
@@ -328,12 +343,16 @@ final class RustSteps
             return $method==='attr' && ($name=$this->argument($x->name))!==null ? $this->on($x->var,'attr_named',$name) : null;
         }
         if ($x instanceof E\StaticPropertyFetch) {
+            if ($x->class instanceof Name && $x->class->isSpecialClassName() && $x->name instanceof PhpParser\Node\VarLikeIdentifier)
+                return ['php','Php::constant('.self::quote($x->class.'::$'.$x->name).')'];
+            if (!$x->class instanceof Name && $x->name instanceof PhpParser\Node\VarLikeIdentifier) return $this->on($x->class,'static_attr',self::quote((string)$x->name));
             if (!$x->class instanceof Name || !$x->name instanceof PhpParser\Node\VarLikeIdentifier || ($class=$this->classOf($x->class))===null) return null;
             return ['php',$this->classItem($class).'::property('.self::quote((string)$x->name).')'];
         }
         if ($x instanceof E\ArrayDimFetch) return $x->dim && ($key=$this->argument($x->dim))!==null ? $this->on($x->var,'entry',$key) : null;
         if ($x instanceof E\Assign) {
-            if (!$x->var instanceof E\PropertyFetch && !$x->var instanceof E\ArrayDimFetch && !$x->var instanceof E\StaticPropertyFetch) return null;
+            $local = $x->var instanceof E\Variable && isset($this->locals[$x->var->name]);
+            if (!$local && !$x->var instanceof E\PropertyFetch && !$x->var instanceof E\ArrayDimFetch && !$x->var instanceof E\StaticPropertyFetch) return null;
             if ($x->var instanceof E\ArrayDimFetch && !$x->var->dim) return ($value=$this->argument($x->expr))===null ? null : $this->on($x->var->var,'append',$value);
             if ($x->var instanceof E\PropertyFetch && $x->var->name instanceof Identifier) {
                 $on = $this->value($x->var->var);
@@ -346,10 +365,12 @@ final class RustSteps
         if ($x instanceof E\MethodCall || $x instanceof E\NullsafeMethodCall) return $this->method($x);
         if ($x instanceof E\StaticCall) return $this->staticMethod($x);
         if ($x instanceof E\New_) {
+            if ($x->class instanceof T\Class_) return $this->object($x);
             if (!$x->class instanceof Name) {
-                if ($x->class instanceof T\Class_ || ($args=$this->plainArguments($x->args))===null) return null;
+                if (($args=$this->plainArguments($x->args))===null) return null;
                 return $this->on($x->class,'construct',$args);
             }
+            if ($x->class->isSpecialClassName()) return ($args=$this->plainArguments($x->args))===null ? null : ['php','Php::scoped('.self::quote((string)$x->class).", \"new\", $args)"];
             $class = $this->classOf($x->class);
             $args = $class===null ? null : $this->arguments($x->args);
             return $args===null ? null : ['php',$this->classItem($class).'::'.$this->staticName($class,'new',$args).'('.$args['list'].')'];
@@ -370,6 +391,8 @@ final class RustSteps
             return ['php',$all];
         }
         if ($x instanceof E\Empty_) return $this->on($x->expr,'is_blank');
+        $step = match (true) { $x instanceof E\PostInc=>'add_after', $x instanceof E\PreInc=>'add_before', $x instanceof E\PostDec=>'subtract_after', $x instanceof E\PreDec=>'subtract_before', default=>null };
+        if ($step) return $x->var instanceof E\Variable && !isset($this->locals[$x->var->name]) ? null : $this->on($x->var,$step);
         if ($x instanceof E\UnaryMinus) return $this->on($x->expr,'negated');
         if ($x instanceof E\BooleanNot) return $this->on($x->expr,'is_not');
         if ($x instanceof E\Clone_) return $this->on($x->expr,'cloned');
@@ -382,7 +405,8 @@ final class RustSteps
             return ['php',$this->receiver($if).".choose($then, $else)"];
         }
         if ($x instanceof E\BinaryOp || $x instanceof E\AssignOp) {
-            if ($x instanceof E\AssignOp && !$x->var instanceof E\PropertyFetch && !$x->var instanceof E\StaticPropertyFetch && !$x->var instanceof E\ArrayDimFetch) return null;
+            if ($x instanceof E\AssignOp && !$x->var instanceof E\PropertyFetch && !$x->var instanceof E\StaticPropertyFetch && !$x->var instanceof E\ArrayDimFetch &&
+                (!$x->var instanceof E\Variable || !isset($this->locals[$x->var->name]))) return null;
             $left = $this->value($x instanceof E\AssignOp ? $x->var : $x->left);
             $right = $left===null ? null : $this->argument($x instanceof E\AssignOp ? $x->expr : $x->right);
             if ($right===null) return null;
@@ -428,6 +452,8 @@ final class RustSteps
         if (!is_string($x->name)) return null;
         if (isset($this->locals[$x->name])) return ['local',$this->locals[$x->name]];
         // In (fn() => $this->total())->call($invoice) it is the invoice.
+        if (in_array($x->name,['_SERVER','_ENV','GLOBALS'],true)) return ['php','Php::constant("$'.$x->name.'")'];
+        if ($x->name==='this' && $this->method) return ['local','this'];
         if ($x->name==='this') return $this->own ? ['php','Php::this()'] : ['app','app'];
         if (!array_key_exists($x->name,$this->args)) return null;
         $this->read[$x->name] = ($this->read[$x->name] ?? 0)+1;
@@ -574,14 +600,14 @@ final class RustSteps
             $x->args[0] instanceof Arg && !$x->args[0]->unpack && !$x->args[0]->name && $x->var->expr instanceof E\PropertyFetch && $x->var->expr->name instanceof Identifier &&
             $x->var->expr->var instanceof E\Variable && $x->var->expr->var->name==='this')
             return $this->on($x->args[0]->value,'hidden_attr',self::quote((string)$x->var->expr->name));
-        $own = $this->own;
+        [$own,$method] = [$this->own,$this->method];
         // call() gives the closure another `$this`.
         $closure = $x->var;
         if ((string)$x->name==='call' && $closure instanceof E\FuncCall && $closure->name instanceof Name && (string)$closure->name==='bindContext' &&
             count($closure->args)===1 && $closure->args[0] instanceof Arg && $closure->args[0]->value instanceof PhpParser\Node\FunctionLike) $closure = $closure->args[0]->value;
-        if ((string)$x->name==='call' && ($closure instanceof E\ArrowFunction || $closure instanceof E\Closure)) $this->own = true;
+        if ((string)$x->name==='call' && ($closure instanceof E\ArrowFunction || $closure instanceof E\Closure)) [$this->own,$this->method] = [true,false];
         $on = $this->value($closure);
-        $this->own = $own;
+        [$this->own,$this->method] = [$own,$method];
         if ($on===null) return null;
         $name = (string)$x->name;
         if ($x instanceof E\NullsafeMethodCall) {
@@ -627,11 +653,14 @@ final class RustSteps
             return $on===null || ($args=$this->plainArguments($x->args))===null ? null
                 : ['php',$this->receiver($on).'.call_static('.self::quote((string)$x->name).", $args)"];
         }
+        // parent::total()
+        if ($x->class->isSpecialClassName()) return ($args=$this->plainArguments($x->args))===null ? null
+            : ['php','Php::scoped('.self::quote((string)$x->class).', '.self::quote((string)$x->name).", $args)"];
         $class = $this->classOf($x->class);
-        $own = $this->own;
-        if ($class==='Closure' && (string)$x->name==='bind') $this->own = true;
+        [$own,$method] = [$this->own,$this->method];
+        if ($class==='Closure' && (string)$x->name==='bind') [$this->own,$this->method] = [true,false];
         $args = $class===null ? null : $this->arguments($x->args);
-        $this->own = $own;
+        [$this->own,$this->method] = [$own,$method];
         return $args===null ? null : ['php',$this->classItem($class).'::'.$this->staticName($class,(string)$x->name,$args)."($args[list])"];
     }
 
@@ -656,15 +685,16 @@ final class RustSteps
             return $on===null || ($args=$this->plainArguments($x->args))===null ? null : ['php',$this->receiver($on).".apply($args)"];
         }
         $name = $x->name->toCodeString();
-        if (in_array(strtolower(ltrim($name,'\\')),self::SCOPED,true)) return null;
+        // In a function with statements of its own they are about it.
+        if (in_array(strtolower(ltrim($name,'\\')),$this->statements ? ['native_check'] : self::SCOPED,true)) return null;
         // asClosure($callback)(...) calls what the test keeps in a variable.
         if ($name==='asClosure' && count($x->args)===1) return $this->on($x->args[0]->value,'closure');
         if ($name==='bindContext' && count($x->args)===1 && $x->args[0] instanceof Arg && !$x->args[0]->unpack) {
             // In this closure `$this` is the test, with access to what is private to it.
-            $own = $this->own;
-            $this->own = false;
+            [$own,$method] = [$this->own,$this->method];
+            $this->own = $this->method = false;
             $closure = $this->argument($x->args[0]->value);
-            $this->own = $own;
+            [$this->own,$this->method] = [$own,$method];
             return $closure===null ? null : ['php',"app.bound($closure)"];
         }
         if (($args=$this->arguments($x->args))===null) return null;
@@ -676,6 +706,7 @@ final class RustSteps
         if (!$x->name instanceof Identifier) return null;
         $name = (string)$x->name;
         if (!$x->class instanceof Name) return $name==='class' ? $this->on($x->class,'class_of') : null;
+        if ($x->class->isSpecialClassName()) return ['const','Php::constant('.self::quote($x->class.'::'.$name).')'];
         if (($class=$this->classOf($x->class))===null) return null;
         if ($name==='class') return ['text',$this->classItem($class).'::class()'];
         if (in_array($name,self::KEYWORDS,true)) return null;
@@ -691,33 +722,377 @@ final class RustSteps
     private function closure(E\ArrowFunction|E\Closure $x): ?array
     {
         if ($x->byRef || $x->attrGroups) return null;
-        if ($x instanceof E\Closure && array_filter($x->uses,static fn($use)=>$use->byRef)) return null;
+        [$outer,$read] = [$this->locals,$this->read];
+        if ($x instanceof E\ArrowFunction || !array_filter($x->uses,static fn($use)=>$use->byRef)) {
+            $list = $this->parameters($x->params);
+            $rust = $list===null ? null : ($x instanceof E\ArrowFunction ? $this->argument($x->expr) : $this->block($x->stmts));
+            if ($rust!==null && $x->returnType && !in_array($type=$this->type($x->returnType),['"void"','"never"'],true)) {
+                $rust = $type===null || in_array($type,['"static"','"self"'],true) ? null : "Php::from($rust).typed($type)";
+            }
+            $this->locals = $outer;
+            if ($rust!==null) return ['php','php_fn!('.($x->static ? 'static ' : '')."($list) => $rust)"];
+            $this->read = $read;
+        }
+        return $x instanceof E\Closure ? $this->native($x) : null;
+    }
+
+    // A closure whose statements are not one expression.
+    private function native(E\Closure $x): ?array
+    {
         $outer = $this->locals;
-        $list = [];
-        foreach ($x->params as $param) {
-            if ($param->byRef || $param->flags || $param->attrGroups || $param->hooks || !is_string($param->var->name ?? null) ||
-                !preg_match('/^[a-z][A-Za-z0-9_]*$/D',$php=$param->var->name)) return null;
-            if ($param->type && ($type=$this->type($param->type))===null) return null;
+        $uses = $inner = [];
+        foreach ($x->uses as $use) {
+            $php = $use->var->name;
+            if (isset($outer[$php])) {
+                $uses[] = ($use->byRef ? '&' : '').$outer[$php];
+                $inner[$php] = $outer[$php];
+            } elseif ($use->byRef || !array_key_exists($php,$this->args)) return null;
+        }
+        $this->locals = $inner;
+        $list = $this->parameters($x->params);
+        $body = $list===null || !$this->declares($x->stmts,array_filter(array_keys($this->args),is_string(...))) ? null : $this->body($x->stmts);
+        $type = $x->returnType ? $this->signature($x->returnType) : '';
+        $this->locals = $outer;
+        return $body===null || $type===null ? null : ['php','php_fn!('.($x->static ? 'static ' : '')."($list) ".($uses ? 'use ('.implode(', ',$uses).') ' : '').
+            ($type==='' ? '' : "-> $type ").$body.')'];
+    }
+
+    // A value of the step is not a variable of the function: it cannot change it.
+    private function declares(array $stmts, array $values): bool
+    {
+        foreach ([E\Assign::class,E\AssignOp::class,E\AssignRef::class,E\PreInc::class,E\PostInc::class,E\PreDec::class,E\PostDec::class] as $kind) {
+            foreach ((new PhpParser\NodeFinder)->findInstanceOf($stmts,$kind) as $change) {
+                for ($target=$change->var;$target instanceof E\ArrayDimFetch;$target=$target->var);
+                if ($target instanceof E\Variable && in_array($target->name,$values,true) && !isset($this->locals[$target->name])) return false;
+            }
+        }
+        return true;
+    }
+
+    // `user: User, &total, limit "maxItems": ?"int" = Null`
+    private function parameters(array $params, bool $method = false): ?string
+    {
+        $list = $method ? ['this'] : [];
+        foreach ($params as $param) {
+            if ($param->attrGroups || $param->hooks || !is_string($param->var->name ?? null) || !preg_match('/^_*[a-z][A-Za-z0-9_]*$/D',$php=$param->var->name)) return null;
+            if ($param->type && ($type=$this->signature($param->type))===null) return null;
             $local = $this->local($php);
             if (!in_array(array_search($local,$this->locals,true),[false,$php],true)) return null;
             $default = '';
-            if ($param->default) {
-                $value = $this->value($param->default);
-                if ($value===null || !in_array($value[0],['text','const','enum'],true)) return null;
-                $default = " => $value[1]";
-            }
+            if ($param->default && ($default=$this->fixed($param->default))===null) return null;
+            if (($flags=self::flags($param->flags))===null) return null;
             // `$args` holds what the step was given.
-            $as = $php==='args' ? 'own_args' : $php;
-            $list[] = $local.($param->variadic ? ' '.self::quote('...'.$as) : ($local===$as ? '' : ' '.self::quote($as))).
-                ($param->type || $default!=='' ? ': '.($param->type ? $type : '""') : '').$default;
+            $as = $php==='args' && !$method ? 'own_args' : $php;
+            $list[] = $flags.($param->byRef ? '&' : '').$local.($param->variadic ? ' '.self::quote('...'.$as) : ($local===$as ? '' : ' '.self::quote($as))).
+                ($param->type ? ": $type" : '').($default==='' ? '' : " = $default");
             $this->locals[$php] = $local;
         }
-        $rust = $x instanceof E\ArrowFunction ? $this->argument($x->expr) : $this->block($x->stmts);
-        if ($rust!==null && $x->returnType && !in_array($type=$this->type($x->returnType),['"void"','"never"'],true)) {
-            $rust = $type===null || in_array($type,['"static"','"self"'],true) ? null : "Php::from($rust).typed($type)";
+        return implode(', ',$list);
+    }
+
+    // A value that a declaration can have.
+    private function fixed(E $x): ?string
+    {
+        $args = $this->args;
+        $locals = $this->locals;
+        $this->args = $this->locals = [];
+        $value = $this->value($x);
+        [$this->args,$this->locals] = [$args,$locals];
+        return $value===null ? null : self::given($value);
+    }
+
+    private static function flags(int $flags): ?string
+    {
+        $known = [Modifiers::PUBLIC=>'pub',Modifiers::PROTECTED=>'protected',Modifiers::PRIVATE=>'private',Modifiers::STATIC=>'static',Modifiers::READONLY=>'readonly'];
+        return $flags & ~array_sum(array_keys($known)) ? null : implode('',array_map(static fn($word)=>"$word ",array_filter($known,static fn($flag)=>(bool)($flags & $flag),ARRAY_FILTER_USE_KEY)));
+    }
+
+    // A type in a signature is one word: User, ?User, "int" or ?"int".
+    private function signature($type): ?string
+    {
+        if (!$type instanceof PhpParser\Node\NullableType) return $this->type($type);
+        return ($inner=$this->type($type->type))===null ? null : "?$inner";
+    }
+
+    // new class($user) extends Catalog { ... }
+    private function object(E\New_ $x): ?array
+    {
+        $class = $x->class;
+        if (($args=$this->plainArguments($x->args))===null) return null;
+        $flags = self::flags($class->flags);
+        if ($flags===null) return null;
+        $site = null;
+        foreach ($class->attrGroups as $group) foreach ($group->attrs as $attribute) {
+            if ((string)$attribute->name!=='Site') return null;
+            $site = $attribute->args[0]->value->value;
         }
+        $head = '';
+        if ($class->extends) {
+            if (($parent=$this->classOf($class->extends))===null) return null;
+            $head .= ' extends '.$this->classItem($parent);
+        }
+        foreach ($class->implements as $i=>$name) {
+            if (($contract=$this->classOf($name))===null) return null;
+            $head .= ($i ? ', ' : ' implements ').$this->classItem($contract);
+        }
+        $state = [$this->args,$this->locals,$this->own,$this->method];
+        $this->args = $this->locals = [];
+        [$this->own,$this->method] = [true,true];
+        $members = [];
+        foreach ($class->stmts as $stmt) {
+            $member = $this->classMember($stmt);
+            if ($member===null) break;
+            $members[] = $member;
+        }
+        [$this->args,$this->locals,$this->own,$this->method] = $state;
+        if (count($members)!==count($class->stmts)) return null;
+        $body = self::lines($members);
+        // Two classes with the same body are two classes for PHP.
+        $places = &$this->sites[$head.$body];
+        $places[$site ?? -1] ??= count($places ?? []);
+        $place = $places[$site ?? -1];
+        return ['php','php_class!('.($place ? '#'.($place+1).' ' : '').$flags.'('.substr($args,6,-1).")$head $body)"];
+    }
+
+    private function classMember(T $stmt): ?string
+    {
+        if ($stmt instanceof T\TraitUse) {
+            $names = [];
+            foreach ($stmt->traits as $trait) {
+                if (($name=$this->classOf($trait))===null) return null;
+                $names[] = $this->classItem($name);
+            }
+            $aliases = [];
+            foreach ($stmt->adaptations as $rule) {
+                if (!$rule instanceof T\TraitUseAdaptation\Alias || $rule->trait) return null;
+                $words = [];
+                if ($rule->newModifier) $words[] = trim(self::flags($rule->newModifier) ?? '');
+                if ($rule->newName) $words[] = self::snake((string)$rule->newName);
+                $method = self::snake((string)$rule->method);
+                if (in_array('',$words,true) || self::camel($method)!==(string)$rule->method || ($rule->newName && self::camel(end($words))!==(string)$rule->newName)) return null;
+                $aliases[] = "$method as ".implode(' ',$words).',';
+            }
+            return 'use '.implode(', ',$names).($aliases ? ' '.self::lines($aliases) : '').';';
+        }
+        if ($stmt instanceof T\Property) {
+            if ($stmt->attrGroups || $stmt->hooks || ($flags=self::flags($stmt->flags))===null) return null;
+            $type = $stmt->type ? $this->signature($stmt->type) : '';
+            if ($type===null) return null;
+            $all = [];
+            foreach ($stmt->props as $prop) {
+                $value = $prop->default ? $this->fixed($prop->default) : '';
+                if ($value===null || ($name=$this->named((string)$prop->name))===null) return null;
+                $all[] = $flags.$name.($type==='' ? '' : ": $type").($value==='' ? '' : " = $value").';';
+            }
+            return implode("\n",$all);
+        }
+        if ($stmt instanceof T\ClassConst) {
+            $type = $stmt->type ? $this->signature($stmt->type) : '';
+            if ($stmt->attrGroups || $type===null || ($flags=self::flags($stmt->flags))===null) return null;
+            $all = [];
+            foreach ($stmt->consts as $const) {
+                if (($value=$this->fixed($const->value))===null) return null;
+                $all[] = "{$flags}const $const->name".($type==='' ? '' : ": $type")." = $value;";
+            }
+            return implode("\n",$all);
+        }
+        if (!$stmt instanceof T\ClassMethod || $stmt->byRef || $stmt->attrGroups || $stmt->stmts===null || ($flags=self::flags($stmt->flags))===null) return null;
+        $php = (string)$stmt->name;
+        $name = strtolower($php)==='__construct' ? 'new' : ($php==='new' ? null : $this->named($php));
+        if ($name===null) return null;
+        $this->locals = [];
+        $this->method = !$stmt->isStatic();
+        $list = $this->parameters($stmt->params,$this->method);
+        $body = $list===null ? null : $this->body($stmt->stmts);
+        $type = $stmt->returnType ? $this->signature($stmt->returnType) : '';
+        $this->locals = [];
+        $this->method = true;
+        return $body===null || $type===null ? null : "{$flags}fn $name($list)".($type==='' ? '' : " -> $type")." $body";
+    }
+
+    // The name of a member in Rust, with PHP's after it when it says something else.
+    private function named(string $php): ?string
+    {
+        if (!preg_match('/^\w+$/D',$php)) return null;
+        $name = self::snake($php);
+        if (in_array($name,self::KEYWORDS,true) || in_array($name,['protected','private','readonly','_'],true)) $name .= '_';
+        return $name.(self::camel($name)===$php ? '' : ' '.self::quote($php));
+    }
+
+    // Braces around lines that have their own depth.
+    private static function lines(array $lines): string
+    {
+        return $lines ? "{\n    ".implode("\n    ",array_map(static fn($line)=>str_replace("\n","\n    ",$line),$lines))."\n}" : '{}';
+    }
+
+    // The statements of a function or a method, each one in Rust.
+    private function body(array $stmts, bool $last = true): ?string
+    {
+        $outer = $this->statements;
+        $this->statements = true;
+        $body = $this->written($stmts,$last);
+        $this->statements = $outer;
+        return $body;
+    }
+
+    private function written(array $stmts, bool $last): ?string
+    {
+        // for ($i = 0; $i < 3; $i++) { ... } is a while when nothing in it goes to the next turn.
+        for ($i=0;$i<count($stmts);++$i) {
+            if (!$stmts[$i] instanceof T\For_ || !$stmts[$i]->cond || (new PhpParser\NodeFinder)->findFirst($stmts[$i]->stmts,static fn($node)=>$node instanceof T\Continue_)) continue;
+            $for = $stmts[$i];
+            $each = static fn(array $all)=>array_map(static fn($x)=>new T\Expression($x),$all);
+            if (count($for->cond)!==1) return null;
+            array_splice($stmts,$i,1,[...$each($for->init),new T\While_($for->cond[0],[...$for->stmts,...$each($for->loop)])]);
+        }
+        $lines = [];
+        foreach ($stmts as $i=>$stmt) {
+            if ($stmt instanceof T\Nop) continue;
+            // PHP keeps a variable that only a block sets, or a part of an expression.
+            $parts = match (true) {
+                $stmt instanceof T\Expression=>[$stmt->expr instanceof E\Assign && $stmt->expr->var instanceof E\Variable ? $stmt->expr->expr : $stmt->expr],
+                $stmt instanceof T\If_ || $stmt instanceof T\While_=>[$stmt->cond], $stmt instanceof T\Return_=>array_filter([$stmt->expr]), default=>[] };
+            $needed = $this->assigned($parts);
+            if (!$stmt instanceof T\Expression || $needed) {
+                foreach ($this->assigned([$stmt]) as $php) {
+                    if (isset($this->locals[$php]) || (!in_array($php,$needed,true) && !self::reads(array_slice($stmts,$i+1),$php)) || ($name=$this->variableOf($php))===null) continue;
+                    $lines[] = "let $name;";
+                }
+            }
+            $line = $this->line($stmt,$last && $i===array_key_last($stmts));
+            if ($line===null) return null;
+            $lines[] = $line;
+        }
+        return self::lines($lines);
+    }
+
+    // The variables that the statements set, but for those of a closure.
+    private function assigned(array $stmts): array
+    {
+        $names = [];
+        $visitor = new class($names) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(public array &$names) {}
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                foreach ([$node instanceof E\Assign ? $node->var : null,...($node instanceof T\Foreach_ ? [$node->keyVar,$node->valueVar] : [])] as $var)
+                    if ($var instanceof E\Variable && is_string($var->name)) $this->names[$var->name] = $var->name;
+                return null;
+            }
+        };
+        (new PhpParser\NodeTraverser($visitor))->traverse($stmts);
+        return array_values($names);
+    }
+
+    // A new variable: its name in Rust, with PHP's.
+    private function variableOf(string $php): ?string
+    {
+        if (!preg_match('/^_*[a-z][A-Za-z0-9_]*$/D',$php) || $php==='this' || $php==='args' ||
+            !in_array(array_search($name=$this->local($php),$this->locals,true),[false,$php],true)) return null;
+        $this->locals[$php] = $name;
+        return $name.($name===$php ? '' : ' '.self::quote($php));
+    }
+
+    // A block with the variables of the statements around it.
+    private function inside(array $stmts, array $names = []): ?array
+    {
+        $outer = $this->locals;
+        $declared = [];
+        foreach ($names as $php) {
+            // PHP gives the value to the same variable.
+            if (($declared[]=$this->variableOf($php))===null) return null;
+        }
+        $body = $this->body($stmts,false);
         $this->locals = $outer;
-        return $rust===null ? null : ['php','php_fn!('.($x->static ? 'static ' : '').'('.implode(', ',$list).") => $rust)"];
+        return $body===null ? null : [$body,...$declared];
+    }
+
+    private function line(T $stmt, bool $last): ?string
+    {
+        if ($stmt instanceof T\Return_) {
+            if (!$stmt->expr) return 'return;';
+            $value = $this->argument($stmt->expr);
+            return $value===null ? null : ($last ? $value : "return $value;");
+        }
+        if ($stmt instanceof T\Continue_ || $stmt instanceof T\Break_) return $stmt->num ? null : ($stmt instanceof T\Break_ ? 'break;' : 'continue;');
+        if ($stmt instanceof T\If_) {
+            if (($test=$this->argument($stmt->cond))===null || ($body=$this->inside($stmt->stmts))===null) return null;
+            $line = "if ($test) $body[0]";
+            foreach ($stmt->elseifs as $else) {
+                if (($test=$this->argument($else->cond))===null || ($body=$this->inside($else->stmts))===null) return null;
+                $line .= " else if ($test) $body[0]";
+            }
+            if (!$stmt->else) return $line;
+            return ($body=$this->inside($stmt->else->stmts))===null ? null : "$line else $body[0]";
+        }
+        if ($stmt instanceof T\While_) {
+            return ($test=$this->argument($stmt->cond))===null || ($body=$this->inside($stmt->stmts))===null ? null : "while ($test) $body[0]";
+        }
+        if ($stmt instanceof T\Foreach_) {
+            if ($stmt->byRef || !$stmt->valueVar instanceof E\Variable || !is_string($stmt->valueVar->name) || ($list=$this->argument($stmt->expr))===null) return null;
+            if ($stmt->keyVar && (!$stmt->keyVar instanceof E\Variable || !is_string($stmt->keyVar->name))) return null;
+            $names = [...($stmt->keyVar ? [$stmt->keyVar->name] : []),$stmt->valueVar->name];
+            if (($body=$this->inside($stmt->stmts,$names))===null) return null;
+            $as = count($body)>2 ? "($body[1], $body[2])" : $body[1];
+            return "for $as in ($list) $body[0]";
+        }
+        if ($stmt instanceof T\TryCatch) {
+            if (($body=$this->inside($stmt->stmts))===null) return null;
+            $line = "try $body[0]";
+            foreach ($stmt->catches as $catch) {
+                $type = count($catch->types)===1 ? $this->type($catch->types[0]) : $this->type(new PhpParser\Node\UnionType($catch->types));
+                $php = $catch->var->name ?? 'error';
+                if ($type===null || !is_string($php) || ($body=$this->inside($catch->stmts,[$php]))===null) return null;
+                $line .= " catch ($body[1]: $type) $body[0]";
+            }
+            if (!$stmt->finally) return $line;
+            return ($body=$this->inside($stmt->finally->stmts))===null ? null : "$line finally $body[0]";
+        }
+        if ($stmt instanceof T\Unset_) {
+            $lines = [];
+            foreach ($stmt->vars as $var) {
+                if (($value=$this->value($var))===null || !in_array($value[0],['php','local'],true)) return null;
+                $lines[] = "unset($value[1]);";
+            }
+            return implode("\n",$lines);
+        }
+        if ($stmt instanceof T\Echo_) {
+            return count($stmt->exprs)!==1 || ($value=$this->argument($stmt->exprs[0]))===null ? null : "echo $value;";
+        }
+        if ($stmt instanceof T\Static_) {
+            $lines = [];
+            foreach ($stmt->vars as $var) {
+                if (!is_string($var->var->name) || ($value=$var->default ? $this->fixed($var->default) : 'Null')===null || ($name=$this->variableOf($var->var->name))===null) return null;
+                $lines[] = "static $name = $value;";
+            }
+            return implode("\n",$lines);
+        }
+        if (!$stmt instanceof T\Expression) return null;
+        $x = $stmt->expr;
+        if ($x instanceof E\PostInc || $x instanceof E\PreInc) $x = new E\AssignOp\Plus($x->var,new S\Int_(1));
+        if ($x instanceof E\PostDec || $x instanceof E\PreDec) $x = new E\AssignOp\Minus($x->var,new S\Int_(1));
+        if ($x instanceof E\Assign && $x->var instanceof E\Variable) {
+            if (!is_string($php=$x->var->name) || ($value=$this->argument($x->expr))===null) return null;
+            if (isset($this->locals[$php])) return $this->locals[$php]." = $value;";
+            return ($name=$this->variableOf($php))===null ? null : "let $name = $value;";
+        }
+        if (($x instanceof E\AssignOp\Plus || $x instanceof E\AssignOp\Minus) && $x->var instanceof E\Variable) {
+            if (!isset($this->locals[$x->var->name]) || ($value=$this->argument($x->expr))===null) return null;
+            return $this->locals[$x->var->name].' '.self::assignment($x)." $value;";
+        }
+        // preg_match($pattern,$text,$found) gives a value to a variable that had none.
+        $lines = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($x,E\FuncCall::class) as $call) {
+            if (!$call->name instanceof Name || !RustTidy::byReference((string)$call->name)) continue;
+            foreach ($call->args as $arg) {
+                $php = $arg instanceof Arg && $arg->value instanceof E\Variable ? $arg->value->name : null;
+                if (!is_string($php) || isset($this->locals[$php]) || array_key_exists($php,$this->args)) continue;
+                if (($name=$this->variableOf($php))===null) return null;
+                $lines[] = "let $name;";
+            }
+        }
+        if (($value=$this->argument($x))===null) return null;
+        $lines[] = "$value;";
+        return implode("\n",$lines);
     }
 
     // The statements of a closure as one expression: php_do! { let user = find(&id); user.save(); user }
@@ -805,6 +1180,7 @@ final class RustSteps
     private function local(string $php): string
     {
         $name = self::snake($php);
+        $this->bound[$name] = true;
         $given = array_map(static fn($value,$name)=>$value===null ? $name : (preg_match('~\A&?([a-z_]\w*)\b~',$value,$m) ? $m[1] : ''),$this->args,array_keys($this->args));
         return in_array($name,[...self::KEYWORDS,'app','checks',...$given],true) ? $name.'_' : $name;
     }
@@ -914,8 +1290,10 @@ final class RustSteps
 
     private static function camel(string $name): string
     {
-        $words = explode('_',$name);
-        return array_shift($words).implode('',array_map(ucfirst(...),$words));
+        // __call() keeps its underscores.
+        $start = strspn($name,'_');
+        $words = explode('_',substr($name,$start));
+        return substr($name,0,$start).array_shift($words).implode('',array_map(ucfirst(...),$words));
     }
 
     private static function declaration(string $name, array $item, bool $same): string
@@ -933,7 +1311,7 @@ final class RustSteps
         preg_match_all('~\bfn (\w+)|\blet (?:mut )?(\w+)|\bfor (\w+) in\b|\b(\w+): (?:&|Value)|[|(,] *(?:mut )?([a-z_]\w*) *(?=[|,)])~',$mask,$found);
         $bound = array_filter(array_merge(...array_slice($found,1)));
         $methods = self::names($this->methods,[...$taken['Php'],...$taken['Subject']]);
-        $functions = self::names($this->functions,[...$taken['items'],...$bound,'app','checks'],true);
+        $functions = self::names($this->functions,[...$taken['items'],...$bound,...array_keys($this->bound),'app','checks'],true);
         // The enums first: a class of the same name gives way.
         ksort($this->enums,SORT_STRING);
         ksort($this->classes,SORT_STRING);

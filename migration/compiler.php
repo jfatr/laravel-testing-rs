@@ -435,7 +435,8 @@ final class PestCompiler
             '$items'.$path(1,$last-1).' = $args['.$last.'];'=>$last>1 ? "$base.with_entry(".$keys(array_slice($args,1,-1)).", $value)" : null,
             '$items[] = $args[1];'=>"$base.with_item($value)",
             '$items[$args[1]][] = $args[2];'=>"$base.with_item_at(arg!($args[1]), $value)",
-            'unset($items'.$path(1,$last).');'=>$last<5 ? "$base.without_entry(".$keys(array_slice($args,1)).')' : null,
+            '$items'.$path(1,$last-1).'[] = $args['.$last.'];'=>"$base.with_item_in(".$keys(array_slice($args,1,-1)).", $value)",
+            'unset($items'.$path(1,$last).');'=>"$base.without_entry(".$keys(array_slice($args,1)).')',
             default=>null,
         };
     }
@@ -1531,7 +1532,8 @@ final class PestCompiler
                 $slots[] = ($item->byRef ? '&' : '').'$values['.$index.']';
                 $values[] = $this->value($target);
             }
-            $pair = $this->invoke('(static function(\\ReflectionMethod $method,$object,...$values) {'.
+            $pair = $this->testingApi ? $this->invoke('invokeWith($args[0],$args[1],['.implode(',',array_map(static fn($i)=>"\$args[$i]",range(2,count($values)-1))).'])',$values) :
+                $this->invoke('(static function(\\ReflectionMethod $method,$object,...$values) {'.
                 ' $result = $method->invokeArgs($object,['.implode(',',$slots).']); return [$result,$values]; })(...$args)',$values);
             foreach ($writes as $name=>$index) {
                 $this->assignLocal($name,$this->invoke('$args[0][1]['.$index.']',[$pair.'.clone()']));
@@ -1952,9 +1954,9 @@ final class PestCompiler
                         $writes[$i]=$arg->name;
                     }
                 }
-                $pair=$this->invoke('(static function($args){$out=$args[0]->'.$member.'('.implode(',',$slots).');return [$out,$args];})($args)',$values);
+                $pair=$this->testingApi ? $this->invoke('callWith($args[0],'.var_export($member,true).',['.implode(',',$slots).'])',$values) : $this->invoke('(static function($args){$out=$args[0]->'.$member.'('.implode(',',$slots).');return [$out,$args];})($args)',$values);
                 foreach ($writes ?? [] as $i=>$name)
-                    $this->assignLocal($name,$this->invoke('$args[0][1]['.($i+1).']',[$pair.'.clone()']));
+                    $this->assignLocal($name,$this->invoke('$args[0][1]['.($i+($this->testingApi ? 0 : 1)).']',[$pair.'.clone()']));
                 return $pair.'.get(&Int(0))?';
             }
             if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))

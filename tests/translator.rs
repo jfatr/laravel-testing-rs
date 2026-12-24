@@ -303,8 +303,22 @@ it('loops', function () {
     expect(($this->total)([1, 2]))->toBe(3);
 });
 it('keeps the class', function () {
-    app()->instance('tag', new class { public function name(): string { return 'x'; } });
-    expect(app('tag')->name())->toBe('x');
+    app()->instance('tag', new class(3) extends Tag implements Countable {
+        use \App\Models\HasLabel { label as public; }
+        protected const int LIMIT = 0;
+        public array $namesSeen = [];
+        public function __construct(private ?int $size = null) {}
+        public function name(string $of, ?Tag &$tag = null): string {
+            $total = 0;
+            foreach ($this->namesSeen as $key => $name) {
+                if ($name === $of) { $total++; continue; }
+                $total += $this->size;
+            }
+            $this->namesSeen[] = $of;
+            return parent::name($total);
+        }
+    });
+    expect(app('tag')->name('x'))->toBe('x');
 });
 it('reads the last one', function () {
     foreach (Tag::query()->get() as $tag) {
@@ -328,10 +342,20 @@ it('reads the last one', function () {
         "checks.expect(&position).to_be_less_than(3)?;",
         r#"php_match!(tag.attr("kind"); ["a", "b"] => "first", _ => "other")"#,
         r#"Php::callable("is_string")"#,
-        "let prices = args.value(0);",
-        "for price in prices.iter() {",
-        // An anonymous class is of PHP.
-        "new class",
+        r#"php_fn!((prices: "array", type_ "type": "int" = 1) -> "int" {"#,
+        "for price in (&prices) {",
+        // PHP declares an anonymous class.
+        "php_class!((3) extends Tag implements Countable {",
+        "use HasLabel {",
+        "label as pub,",
+        r#"protected const LIMIT: "int" = 0;"#,
+        r#"pub names_seen: "array" = list![];"#,
+        r#"pub fn new(this, private size: ?"int" = Null) {}"#,
+        r#"pub fn name(this, of: "string", &tag: ?Tag = Null) -> "string" {"#,
+        r#"for (key, name) in (this.attr("namesSeen")) {"#,
+        "total += 1;",
+        "continue;",
+        r#"Php::scoped("parent", "name", args![&total])"#,
         // PHP leaves the last item in the variable of the loop, so this one is of PHP too.
         "foreach (",
     ] {
