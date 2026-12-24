@@ -223,7 +223,7 @@ final class PestCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
         return '\\'.$name;
     }
 
@@ -4464,8 +4464,10 @@ final class PestCompiler
         // A keyed row is built inside its case, where the test classes and the application are loaded.
         if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
             str_starts_with($this->name($value->class,true),'\\Tests\\')) {
-            foreach (argsOf($value,count($value->args)) as $arg) if (!$this->literalValue($arg) && !$this->datasetBuilder($arg)) return false;
-            return true;
+            $built = true;
+            foreach ($value->args as $arg) $built = $built && $arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->unpack &&
+                !$arg->byRef && ($this->literalValue($arg->value) || $this->datasetBuilder($arg->value));
+            if ($built) return true;
         }
         if ($value instanceof E\MethodCall && !$value->args && $value->name instanceof Identifier && (string)$value->name==='getFileName' &&
             $value->var instanceof E\New_ && $value->var->class instanceof Name && $this->name($value->var->class,true)==='\\ReflectionClass')

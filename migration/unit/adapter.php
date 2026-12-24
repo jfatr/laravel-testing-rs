@@ -1412,6 +1412,18 @@ final class TemporaryFiles
             (!file_exists($path) || (is_file($path) && stat($path)['nlink']===1));
     }
 
+    // A file that the application has made in its own storage/app since this process started.
+    // It asks for the birth time, which PHP does not know: the ctime of an older file renews.
+    private static function stored(string $path): bool
+    {
+        $root = function_exists('storage_path') ? realpath(\storage_path('app')) : false;
+        if (!$root || str_contains($path,"\0") || is_link($path) || !is_file($path)) return false;
+        $path = realpath(dirname($path)).'/'.basename($path);
+        if (!str_starts_with($path,$root.'/') || stat($path)['nlink']!==1 || fileowner($path)!==posix_geteuid()) return false;
+        $birth = (int)shell_exec((PHP_OS_FAMILY==='Darwin' ? '/usr/bin/stat -f %B ' : 'stat -c %W ').escapeshellarg($path));
+        return $birth>=($_SERVER['REQUEST_TIME'] ?? PHP_INT_MAX);
+    }
+
     public static function check(string $path): void
     {
         $dir = self::$directory;
@@ -1430,6 +1442,7 @@ final class TemporaryFiles
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
+            if (self::stored($path)) return;
             throw new \Error("Expected a case-local temporary file, not $path");
         }
     }
