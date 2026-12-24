@@ -101,6 +101,7 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                     let (name, test) = cases[index];
                     CASE.set(name);
                     ASSERTED.set(0);
+                    STRICT.set(false);
                     RESPONSES.with_borrow_mut(std::collections::HashMap::clear);
                     SOURCE_TOKENS.with_borrow_mut(std::collections::HashMap::clear);
                     WAITED.set(std::time::Duration::ZERO);

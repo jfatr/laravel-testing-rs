@@ -262,18 +262,78 @@ it('stays', function () {
         .unwrap()
         .1;
     for line in [
-        "models! {\n    App::Models::Company;\n    App::Models::Tag;\n}\nstates! {\n    item();\n    owned_by(company, value);\n    with_company(company);\n}\n",
-        r#"app.set_attr("tag", Tag::factory().item().with_company(&company).count(2).create().now()?)?;"#,
-        r#"create!(Tag::factory().for_(&company).state(json!({ "name": "x", "meta": { "a": null } })) { kind: company.attr("kind")? })"#,
-        // A state has one form in Rust: the other one keeps its PHP name.
-        r#"Tag::factory().count(3).owned_by(&company, "me").call("ownedBy", list![php!(app, "answer_"#,
-        r#"]).state(tag.attr("options")?).make().now()?;"#,
-        "tag.route_key()?",
-        r#"app.attr("tag")?.attr("company")?.fresh()?.attr("id")?"#,
-        "tag.refresh()?;",
-        // What the API does not have is still PHP.
-        "Tag::factory()->withCompany(...",
-        "$tag->publish()",
+        "classes! {\n    App::Models::Company { factory(); }\n    App::Models::Tag { factory(); factory_with(value) = \"factory\"; }\n}\n",
+        "    owned_by(value);\n    owned_by_with(company, value) = \"ownedBy\";\n",
+        r#"app.set_attr("tag", Tag::factory().item().with_company(&company).count(2).create()).now();"#,
+        r#"create!(Tag::factory().for_(&company).state(json!({ "name": "x", "meta": { "a": null } })) { kind: company.attr("kind") }).now();"#,
+        r#"Tag::factory_with(3).owned_by_with(&company, "me").owned_by(answer()).make(tag.attr("options")).now();"#,
+        "tag.route_key().now()",
+        r#"app.attr("tag").attr("company").fresh().attr("id").now();"#,
+        "tag.refresh().now();",
+        // PHP spreads a list over the parameters.
+        r#"with_company_with(values: "...") = "withCompany";"#,
+        "Tag::factory().with_company_with(answer()).create().now();",
+        "tag.publish().now();",
+        r#"checks.expect(tag.attr("company").attr_if_any("name")).to_be("x")?;"#,
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}
+
+#[test]
+fn loops_and_closures_are_rust() {
+    let dir = application(
+        r#"<?php
+use App\Models\Tag;
+it('loops', function () {
+    $names = [];
+    foreach (Tag::query()->get() as $position => $tag) {
+        $names[] = $tag->name;
+        expect($position)->toBeLessThan(3);
+    }
+    $kinds = array_map(fn (Tag $tag): string => match ($tag->kind) { 'a', 'b' => 'first', default => 'other' }, Tag::all()->all());
+    $texts = array_filter($kinds, is_string(...));
+    $this->total = function (array $prices, int $type = 1): int {
+        $total = 0;
+        foreach ($prices as $price) {
+            $total += $price * $type;
+        }
+        return $total;
+    };
+    expect(($this->total)([1, 2]))->toBe(3);
+});
+it('keeps the class', function () {
+    app()->instance('tag', new class { public function name(): string { return 'x'; } });
+    expect(app('tag')->name())->toBe('x');
+});
+it('reads the last one', function () {
+    foreach (Tag::query()->get() as $tag) {
+        $tag->publish();
+    }
+    expect($tag->name)->toBe('x');
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    println!("{code}");
+    for line in [
+        "let get_2 = Tag::query().get().now();",
+        "for (position, tag) in get_2.entries() {",
+        "names.push_next(value_2)?;",
+        "checks.expect(&position).to_be_less_than(3)?;",
+        r#"php_match!(tag.attr("kind"); ["a", "b"] => "first", _ => "other")"#,
+        r#"Php::callable("is_string")"#,
+        "let prices = args.value(0);",
+        "for price in prices.iter() {",
+        // An anonymous class is of PHP.
+        "new class",
+        // PHP leaves the last item in the variable of the loop, so this one is of PHP too.
+        "foreach (",
     ] {
         assert!(code.contains(line), "{line}\n\n{code}");
     }

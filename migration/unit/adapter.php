@@ -2015,12 +2015,6 @@ function testingStep(int $step, array $args): mixed
             if ($user!==null) $test->actingAs($user,$guard);
             return $kind==='json' ? $test->json($method,$uri,$data,$headers)
                 : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
-        case 1:
-            [$class,$calls,$method,$attributes] = $args;
-            $factory = $class::factory();
-            // Called by PHP itself, a state takes what a test file without strict types gives it.
-            foreach ($calls as [$name,$values]) $factory = \call_user_func_array([$factory,$name],$values);
-            return $factory->$method($attributes);
         case 2: return databaseHas(...$args);
         case 3: return databaseQuery(...$args)->count();
         case 4: return databaseHas($args[0],[],null);
@@ -2042,17 +2036,93 @@ function testingStep(int $step, array $args): mixed
             [$response,$method,$values] = $args;
             apiResponse($response)->$method(...$values);
             return null;
-        case 8: return $args[0]->{$args[1]};
-        case 9: return $args[0]->{$args[1]}();
-        case 10: return $test->{$args[0]};
-        case 11:
-            [$name,$value] = $args;
-            // Reflection converts a value to the property's type as a test file without strict types does.
-            if (\property_exists($test,$name)) (new \ReflectionProperty($test,$name))->setValue($test,$value);
-            else $test->$name = $value;
-            return $value;
+        case 20: return expression($args[0],$args[1])(\array_slice($args,2));
+        case 21: return holds(...$args);
     }
     throw new \Error('Unknown testing step');
+}
+
+// An expression of a test, as testing.rs's Php writes it: the byte 1 is each argument in turn and
+// the byte 2 the test. A test repeats few of them, so each one compiles once per process.
+function expression(string $code, bool $strict): \Closure
+{
+    static $known = [];
+    return $known[$strict][$code] ??= (static function () use ($code,$strict): \Closure {
+        $argument = 0;
+        $php = \preg_replace_callback("/[\1\2]/",static function ($m) use (&$argument): string {
+            return $m[0]==="\2" ? 'context()' : '$args['.$argument++.']';
+        },$code);
+        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (array $args): mixed { return '.$php.'; };';
+        // The application can open the file where an exception starts, and evaluated code has none.
+        return \preg_match('/\(throw |Exception|Error/',$php) ? expressionFile($php) : eval($php);
+    })();
+}
+
+function expressionFile(string $php): \Closure
+{
+    $file = __DIR__.'/expressions/'.\hash('xxh128',$php).'.php';
+    if (!\is_file($file)) {
+        @\mkdir(\dirname($file));
+        // Another process can be writing the same one.
+        $new = $file.'.'.\getmypid();
+        \file_put_contents($new,"<?php\n".$php);
+        \rename($new,$file);
+    }
+    return require $file;
+}
+
+// What an assignment to an array in a variable of Rust leaves in it.
+function withEntry(mixed $items, array $keys, mixed $value): mixed
+{
+    switch (\count($keys)) {
+        case 1: $items[$keys[0]] = $value; return $items;
+        case 2: $items[$keys[0]][$keys[1]] = $value; return $items;
+        case 3: $items[$keys[0]][$keys[1]][$keys[2]] = $value; return $items;
+    }
+    $entry = &$items;
+    foreach ($keys as $key) $entry = &$entry[$key];
+    $entry = $value;
+    return $items;
+}
+
+function withItem(mixed $items, array $keys, mixed $value): mixed
+{
+    if ($keys) $items[$keys[0]][] = $value;
+    else $items[] = $value;
+    return $items;
+}
+
+function withoutEntry(mixed $items, array $keys): mixed
+{
+    switch (\count($keys)) {
+        case 1: unset($items[$keys[0]]); return $items;
+        case 2: unset($items[$keys[0]][$keys[1]]); return $items;
+        case 3: unset($items[$keys[0]][$keys[1]][$keys[2]]); return $items;
+        case 4: unset($items[$keys[0]][$keys[1]][$keys[2]][$keys[3]]); return $items;
+    }
+    throw new \Error('Unsupported depth');
+}
+
+// The matchers of Pest that need PHP for these operands. $want is a list for those with two.
+function holds(mixed $subject, string $method, mixed $want): bool
+{
+    switch ($method) {
+        case 'toContain': return containsValue($subject,$want);
+        case 'toHaveCount': return \count($subject)===$want;
+        case 'toBeEmpty': return $subject instanceof \EmptyIterator || (\is_countable($subject) && \count($subject)===0);
+        case 'toBeIterable': return \is_iterable($subject);
+        case 'toMatch': return regexMatches($subject,$want);
+        case 'toBeInstanceOf': return instanceMatches($subject,$want);
+        case 'toEqual': return (new \PHPUnit\Framework\Constraint\IsEqual($want))->evaluate($subject,'',true);
+        case 'toEqualCanonicalizing': return (new \PHPUnit\Framework\Constraint\IsEqualCanonicalizing($want))->evaluate($subject,'',true);
+        case 'toEqualWithDelta': return (new \PHPUnit\Framework\Constraint\IsEqualWithDelta(...$want))->evaluate($subject,'',true);
+        case 'toHaveKeyWith': return keyEquals($subject,...$want);
+        case 'toBeGreaterThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>$b)($want);
+        case 'toBeLessThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<$b)($want);
+        case 'toBeGreaterThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>=$b)($want);
+        case 'toBeLessThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<=$b)($want);
+        default: return formatPredicate($method,$subject);
+    }
 }
 
 // Pull one entry at a time so the loop body runs before the next yield.

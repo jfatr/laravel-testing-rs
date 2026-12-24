@@ -494,6 +494,11 @@ fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]
     }
 }
 
+/// Whether the PHP file of this translation declares strict types.
+fn strict_types(code: &str) -> bool {
+    code.lines().any(|line| line == "strict_types!();")
+}
+
 fn write_batch(
     dest: &Path,
     files: &[TestFile],
@@ -532,6 +537,11 @@ fn write_batch(
                 writeln!(
                     active,
                     "        (\"{id}\", || run(f{index}::{function}())),"
+                )?;
+            } else if code.as_deref().is_some_and(strict_types) {
+                writeln!(
+                    active,
+                    "        (\"{id}\", || {{ STRICT.set(true); f{index}::{function}() }}),"
                 )?;
             } else {
                 writeln!(active, "        (\"{id}\", || f{index}::{function}()),")?;

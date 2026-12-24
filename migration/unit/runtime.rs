@@ -954,10 +954,42 @@ macro_rules! text {
     }};
 }
 /// An enum of the application, with PHP's case names:
-/// `php_enum! { pub enum Status: &'static str { ACTIVE = "active" } }`
+/// `php_enum! { pub enum Status: &'static str = App::Enums::Status { ACTIVE = "active" } }`
 #[allow(unused_macros)]
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_enum {
+    (pub enum $name:ident = $($part:ident)::+ { $($case:ident),* $(,)? }) => {
+        php_enum! { pub enum $name { $($case),* } }
+        php_enum! { @class $name $($part)::+ }
+    };
+    (pub enum $name:ident: $type:ty = $($part:ident)::+ { $($case:ident = $value:expr),* $(,)? }) => {
+        php_enum! { pub enum $name: $type { $($case = $value),* } }
+        php_enum! { @class $name $($part)::+ }
+    };
+    // The case itself, which PHP has as an object.
+    (@class $name:ident $($part:ident)::+) => {
+        impl From<$name> for $crate::Constant {
+            fn from(case: $name) -> Self {
+                $crate::Constant { class: stringify!($($part)::+), name: case.name() }
+            }
+        }
+        impl From<$name> for $crate::Php {
+            fn from(case: $name) -> Self {
+                $crate::Constant::from(case).into()
+            }
+        }
+        impl From<$name> for $crate::Value {
+            #[track_caller]
+            fn from(case: $name) -> Self {
+                $crate::Constant::from(case).into()
+            }
+        }
+        impl $crate::Subject for $name {
+            fn as_php(&self) -> $crate::Php {
+                (*self).into()
+            }
+        }
+    };
     (pub enum $name:ident { $($case:ident),* $(,)? }) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1308,7 +1340,6 @@ pub trait RecordChecks {
     fn record(&self, count: usize);
     fn report(&self);
     fn finish(&self, setup: usize) -> Result<()>;
-    fn expect(&self, value: impl Into<Value>) -> Expectation;
 }
 impl RecordChecks for Checks {
     fn record(&self, count: usize) {
@@ -1320,74 +1351,6 @@ impl RecordChecks for Checks {
     }
     fn finish(&self, setup: usize) -> Result<()> {
         finish_checks(CASE.get(), self, setup)
-    }
-    fn expect(&self, value: impl Into<Value>) -> Expectation {
-        self.record(1);
-        Expectation {
-            value: value.into(),
-            negated: false,
-        }
-    }
-}
-/// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
-/// itself fails, such as one that PHP rejects.
-pub struct Expectation {
-    pub value: Value,
-    pub negated: bool,
-}
-#[cfg_attr(unit_runtime, macro_export)]
-macro_rules! expectations {
-    ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),*) => {
-        // The names are those of Pest, which end a chain.
-        #[allow(dead_code, clippy::wrong_self_convention)]
-        impl Expectation {
-            $(#[track_caller]
-            pub fn $name(self) -> Result<()> {
-                self.matches($php, Null)
-            })*
-            $(#[track_caller]
-            pub fn $with(self, want: impl Into<Value>) -> Result<()> {
-                self.matches($php_with, want.into())
-            })*
-        }
-    };
-}
-expectations! {
-    to_be_null "toBeNull", to_be_true "toBeTrue", to_be_false "toBeFalse", to_be_empty "toBeEmpty", to_be_string "toBeString",
-    to_be_array "toBeArray", to_be_int "toBeInt", to_be_bool "toBeBool", to_be_float "toBeFloat", to_be_falsy "toBeFalsy",
-    to_be_truthy "toBeTruthy";
-    to_be "toBe", to_contain "toContain", to_have_count "toHaveCount", to_have_key "toHaveKey", to_start_with "toStartWith",
-    to_end_with "toEndWith", to_be_greater_than "toBeGreaterThan", to_be_less_than "toBeLessThan",
-    to_be_greater_than_or_equal "toBeGreaterThanOrEqual", to_be_less_than_or_equal "toBeLessThanOrEqual"
-}
-#[allow(dead_code)]
-impl Expectation {
-    pub fn not(mut self) -> Self {
-        self.negated = !self.negated;
-        self
-    }
-    #[track_caller]
-    pub fn matches(self, matcher: &str, want: Value) -> Result<()> {
-        if self.value.check(matcher, &want)? == self.negated {
-            let short = |value: &Value| {
-                let text = match value {
-                    Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
-                    other => format!("{other:?}"),
-                };
-                if text.chars().count() > 400 {
-                    text.chars().take(400).chain("...".chars()).collect()
-                } else {
-                    text
-                }
-            };
-            let not = if self.negated { "not " } else { "" };
-            panic!(
-                "{not}{matcher}: got {}, expected {}",
-                short(&self.value),
-                short(&want)
-            );
-        }
-        Ok(())
     }
 }
 thread_local! {

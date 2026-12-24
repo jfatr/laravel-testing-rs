@@ -5,12 +5,51 @@ use PhpParser\Node\{Arg, Identifier, Name};
 use PhpParser\Node\Expr as E;
 use PhpParser\Node\Scalar as S;
 
-// Writes requests, response and database assertions, and models with Laravel Rust's
+// Writes requests, response and database assertions with Laravel Rust's
 // testing API (unit/testing.rs) instead of PHP. What has no equivalent returns null.
-// arg!(...), json_arg!(...) and model!(...) are for RustSource, which writes the final form.
+// arg!(...) and json_arg!(...) are for RustSource, which writes the final form.
 trait UnitTestingApi
 {
     public bool $testingApi = false;
+    // Whether a loop or a closure is tried in Rust before PHP.
+    private bool $rustFirst = true;
+    // The last closure given to PHP: its code, how many values it takes and whether it has a `$this` of its own.
+    private array $nativePhp = ['',0,false];
+
+    private function prefersRust(): bool
+    {
+        return $this->testingApi && $this->rustFirst && !$this->browser;
+    }
+
+    // What Rust gives, or null with nothing changed when it has no form for it.
+    private function attempt(Closure $rust): mixed
+    {
+        $before = $this->state();
+        try {
+            return $rust();
+        } catch (DomainException) {
+            $this->restore($before);
+            return null;
+        }
+    }
+
+    private function state(): array
+    {
+        static $names = null;
+        $names ??= array_flip(array_map(static fn($property)=>$property->name,array_filter((new ReflectionClass(self::class))->getProperties(),
+            static fn($property)=>!$property->isStatic() && !$property->isReadOnly())));
+        return array_intersect_key(get_object_vars($this),$names);
+    }
+
+    private function restore(array $state): void
+    {
+        foreach ($state as $name=>$value) $this->$name = $value;
+    }
+
+    private function cloned(PhpParser\Node $node): PhpParser\Node
+    {
+        return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$node])[0];
+    }
     private array $responseVariables = [];
 
     private const array STATUS_CHECKS = ['assertOk','assertCreated','assertAccepted','assertMovedPermanently','assertFound',
@@ -155,41 +194,6 @@ trait UnitTestingApi
         $temp = '_result_'.$this->calls++;
         $this->resultHints[$temp] = 'response';
         $this->lines[] = "let $temp = app.json_api($type)$steps.$verb($uri).await;";
-        return $temp;
-    }
-
-    private function nativeModel(E\MethodCall $x): ?string
-    {
-        if ((string)$x->name!=='create' || ($args=self::plainArguments($x))===null || count($args)>1) return null;
-        $factory = $x->var;
-        $count = null;
-        if ($factory instanceof E\MethodCall && $factory->name instanceof Identifier && (string)$factory->name==='count' &&
-            count($found=self::plainArguments($factory) ?? [])===1) {
-            [$count] = $found;
-            $factory = $factory->var;
-        }
-        if (!$factory instanceof E\StaticCall || $factory->args || !$factory->class instanceof Name || !$factory->name instanceof Identifier ||
-            (string)$factory->name!=='factory' || in_array(strtolower((string)$factory->class),['self','static','parent'],true)) return null;
-        $attributes = $args[0] ?? null;
-        $columns = [];
-        if ($attributes) {
-            if (!$attributes instanceof E\Array_ || $count) return null;
-            foreach ($attributes->items as $item) {
-                if (!$item || $item->unpack || $item->byRef || !$item->key instanceof S\String_ ||
-                    !preg_match('/^[a-z_][a-z0-9_]*$/D',$item->key->value) || isset($columns[$item->key->value])) return null;
-                $columns[$item->key->value] = $item->value;
-            }
-        }
-        $class = ltrim($this->name($factory->class,true),'\\');
-        $count = $count ? '.count('.$this->arg($count).')' : '';
-        foreach ($columns as $column=>$value) {
-            $columns[$column] = (in_array($column,self::RUST_KEYWORDS,true) && !in_array($column,['app','outcome','union'],true) ? 'r#' : '').
-                $column.': '.$this->arg($value);
-        }
-        $temp = '_result_'.$this->calls++;
-        $this->resultHints[$temp] = substr(strrchr('\\'.$class,'\\'),1);
-        $model = 'model!("'.str_replace('\\','::',$class).'")::factory()';
-        $this->lines[] = $columns ? "let $temp = create!($model { ".implode(', ',$columns).' }).await?;' : "let $temp = $model$count.create().await?;";
         return $temp;
     }
 

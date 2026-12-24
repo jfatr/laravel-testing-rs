@@ -784,21 +784,6 @@ pub mod rust_backend {
     pub fn step(step: usize, args: Vec<Value>) -> Result<Value> {
         match step {
             0 => request(args),
-            1 => {
-                let [class, calls, method, attributes] = <[Value; 4]>::try_from(args).map_err(|_| "invalid factory step")?;
-                let mut factory = array!["__factory" => list![class, list![], list![], Null]];
-                for (_, call) in array_items(calls) {
-                    let call: Vec<Value> = array_items(call).into_iter().map(|(_, part)| part).collect();
-                    let [name, values] = call.as_slice() else { return Err("invalid factory step".into()) };
-                    let values: Vec<Value> = array_items(values.clone()).into_iter().map(|(_, value)| value).collect();
-                    // count(null) is one model, not a list.
-                    if *name == text("count") && values == [Null] {
-                        continue;
-                    }
-                    factory = factory_method(&factory, &string(name)?, &values).map_err(|error| format!("needs PHP ({error})"))?;
-                }
-                factory_method(&factory, &string(&method)?, &[attributes])
-            }
             2 => {
                 let [table, Array(columns), connection] = <[Value; 3]>::try_from(args).map_err(|_| "invalid database step")? else {
                     return Err("expected the columns of the rows".into());
@@ -836,20 +821,55 @@ pub mod rust_backend {
                 let [response, method, values] = <[Value; 3]>::try_from(args).map_err(|_| "invalid JSON:API step")?;
                 self::method(&response, &Expr::Literal(Null), &string(&method)?, array_items(values).into_iter().map(|(_, value)| value).collect())
             }
-            // The evaluator reads these as the PHP that they are.
-            8..=11 => {
-                let mut args = args;
-                let name = string(&args.remove(usize::from(step < 10)))?;
-                if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
-                    return Err(format!("an attribute named {name}").into());
-                }
-                let code = match step {
-                    8 => format!("$value->{name}\0value"),
-                    9 => format!("$value->{name}()\0value"),
-                    10 => format!("$this->{name}"),
-                    _ => format!("$this->{name} = $value\0value"),
+            20 => {
+                let [Text(code), Array(args)] = <[Value; 2]>::try_from(args).map_err(|_| "invalid expression step")? else {
+                    return Err("invalid expression step".into());
                 };
-                php(&code, args)
+                // The evaluator reads an expression as the PHP that it is.
+                let mut php = String::new();
+                // One value given twice is one variable, as in Bus::dispatched($job)->count() + Bus::dispatchedSync($job)->count().
+                let mut values: Vec<Value> = Vec::new();
+                let mut args = args.into_iter().map(|(_, value)| value);
+                for letter in String::from_utf8(code)?.chars() {
+                    match letter {
+                        THIS => php.push_str("$this"),
+                        VALUE => {
+                            let value = args.next().ok_or("invalid expression step")?;
+                            let index = values.iter().position(|known| *known == value).unwrap_or(values.len());
+                            if index == values.len() {
+                                values.push(value);
+                            }
+                            php.push_str(&format!("$value{index}"));
+                        }
+                        letter => php.push(letter),
+                    }
+                }
+                for index in 0..values.len() {
+                    php.push_str(&format!("\0value{index}"));
+                }
+                self::php(&php, values)
+            }
+            21 => {
+                let [subject, matcher, want] = <[Value; 3]>::try_from(args).map_err(|_| "invalid expectation step")?;
+                let code = match string(&matcher)?.as_str() {
+                    "toContain" => "containsValue($subject,$want)".to_owned(),
+                    "toHaveCount" => "count($subject) === $want".to_owned(),
+                    "toBeEmpty" => "count($subject) === 0".to_owned(),
+                    "toBeIterable" => "is_iterable($subject)".to_owned(),
+                    "toMatch" => "regexMatches($subject,$want)".to_owned(),
+                    "toBeInstanceOf" => "instanceMatches($subject,$want)".to_owned(),
+                    "toHaveKeyWith" => "keyEquals($subject,$want[0],$want[1])".to_owned(),
+                    "toEqual" => "(new \\PHPUnit\\Framework\\Constraint\\IsEqual($want))->evaluate($subject,'',true)".to_owned(),
+                    "toEqualCanonicalizing" => "(new \\PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing($want))->evaluate($subject,'',true)".to_owned(),
+                    "toEqualWithDelta" => "(new \\PHPUnit\\Framework\\Constraint\\IsEqualWithDelta($want[0],$want[1]))->evaluate($subject,'',true)".to_owned(),
+                    "toBeGreaterThan" => "$subject > $want".to_owned(),
+                    "toBeLessThan" => "$subject < $want".to_owned(),
+                    "toBeGreaterThanOrEqual" => "$subject >= $want".to_owned(),
+                    "toBeLessThanOrEqual" => "$subject <= $want".to_owned(),
+                    format => format!("formatPredicate('{format}',$subject)"),
+                };
+                let given = if code.contains("$want") { vec![subject, want] } else { vec![subject] };
+                self::php(&format!("{code}\0subject{}", if given.len() == 2 { "\0want" } else { "" }), given)
             }
             _ => Err(format!("step {step} needs PHP").into()),
         }
@@ -3111,7 +3131,7 @@ pub mod rust_backend {
                     }
                     Ok(Stmt::If(branches, otherwise))
                 }
-                "for" | "while" | "do" | "switch" | "try" | "throw" | "unset" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
+                "for" | "while" | "do" | "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
                 _ => {
                     let expression = self.assignment()?;
                     if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {

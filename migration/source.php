@@ -20,7 +20,7 @@ final class RustSource
     private array $taken = [];
     private static ?array $adapterFunctions = null;
 
-    public function __construct(private string $code, string $bindings, string $strict, private ?Closure $enumName = null)
+    public function __construct(private string $code, string $bindings, string $strict, private ?Closure $enumName = null, private ?Closure $isEnumCase = null)
     {
         $items = [];
         foreach ([$bindings,$strict] as $mode=>$php) $items[$mode] = $php==='' ? '' : $this->read($php,$mode);
@@ -101,7 +101,7 @@ final class RustSource
         $mask = self::mask($code);
         $out = '';
         $at = 0;
-        while (preg_match('~\bapp\.(call|scalar)\(|\b(arg|json_arg|model|app_enum)!\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
+        while (preg_match('~\bapp\.(call|scalar)\(|\b(arg|json_arg|app_enum)!\(|\bArray\(vec!\[~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
             $start = $m[0][1];
             $open = strpos($mask,'(',$start);
             $end = self::close($mask,$open);
@@ -111,8 +111,7 @@ final class RustSource
                 ($m[2][1] ?? -1)<0 => $this->arrayOf($inner),
                 $m[2][0]==='arg' => $this->value($inner),
                 $m[2][0]==='app_enum' => $this->enumCase($inner),
-                $m[2][0]==='json_arg' => $this->json($inner) ?? $this->value($inner),
-                default => $this->model(substr($inner,1,-1)),
+                default => $this->json($inner) ?? $this->value($inner),
             };
             $out .= substr($code,$at,$start-$at).($new ?? substr($code,$start,$open+1-$start).$this->transform($inner).')');
             $at = $end+1;
@@ -172,27 +171,26 @@ final class RustSource
         return '{ '.implode(', ',array_map(static fn($k,$v)=>"$k: $v",$keys,$values)).' }';
     }
 
-    // The short name of a model in this file.
-    private function model(string $path): string
+    // The short name of a class in this file, with its parents' when an enum or another class has it.
+    private function classItem(string $class): string
     {
         static $runtime = null;
         $runtime ??= self::rustItems();
-        if (isset($this->models[$path])) return $this->models[$path];
-        $parts = explode('::',$path);
+        $parts = explode('\\',$class);
         for ($name='',$i=count($parts)-1;$i>=0;--$i) {
             $name = $parts[$i].$name;
-            if (!isset($runtime[$name]) && !in_array($name,$this->models,true)) return $this->models[$path] = $name;
+            if (!isset($runtime[$name]) && !in_array($name,$this->models,true) && !in_array($name,$this->enums,true)) return $this->models[$class] = $name;
         }
-        throw new RuntimeException("No name for the model $path");
+        return $this->models[$class] = $name.'Class';
     }
 
-    // The model for a factory of a step, unless the name is an enum's of this file.
-    private function nativeModel(string $class): ?string
+    private function enumItem(string $class): string
     {
-        if (!preg_match('~\A[A-Za-z_]\w*(?:\\\\[A-Za-z_]\w*)+\z~',$class)) return null;
-        $path = str_replace('\\','::',$class);
-        if (!isset($this->models[$path]) && in_array(substr(strrchr($class,'\\'),1),$this->enums,true)) return null;
-        return $this->model($path);
+        static $runtime = null;
+        $runtime ??= self::rustItems();
+        $this->enums[$class] = $name = ($this->enumName)($class);
+        // A model or an item of the runtime can have the name already.
+        return isset($runtime[$name]) ? "enums::$name" : $name;
     }
 
     private static function rustItems(): array
@@ -244,15 +242,8 @@ final class RustSource
 
     private function enumCase(string $inner): string
     {
-        static $runtime = null;
-        $runtime ??= self::rustItems();
         [$class,$case,$read] = self::split($inner);
-        $class = str_replace('::','\\',trim($class,'"'));
-        $name = ($this->enumName)($class);
-        $this->enums[$class] = $name;
-        // A model or an item of the runtime can have the name already.
-        $name = isset($runtime[$name]) ? "enums::$name" : $name;
-        return "$name::$case.$read()";
+        return $this->enumItem(str_replace('::','\\',trim($class,'"')))."::$case.$read()";
     }
 
     // The rows of a dataset run the same test: write it once, with the row's values as parameters.
@@ -492,30 +483,19 @@ final class RustSource
         $code = preg_replace('~\bsetup_f0_~','setup_',$code);
         $code = RustTidy::apply($this->transform($code),$this->alias(...));
         if (preg_match('~^.*(?<![\w-])case_f\d+_\d.*$~m',$code,$m)) throw new RuntimeException("A case id remains: ".substr(trim($m[0]),0,200));
-        $steps = new RustSteps($this->nativeModel(...),function (string $name): string {
-            $class = array_search(ltrim($name,'\\'),$this->uses,true);
-            return $class===false ? ltrim($name,'\\') : $class;
-        });
-        $code = $steps->apply($code);
+        $steps = new RustSteps(function (string $name): string {
+            $class = array_search($name,$this->uses,true);
+            // A name without a namespace or an import is a class of the adapter, where the steps run.
+            return $class!==false ? $class : (str_contains($name,'\\') ? ltrim($name,'\\') : 'PestRustUnit\\'.$name);
+        },$this->isEnumCase ?? static fn()=>false);
+        [$code,$declarations] = $steps->finish($steps->apply($code),$this->classItem(...),$this->enumItem(...));
         $code = $this->datasets(self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code)));
-        $this->models = array_filter($this->models,static fn($name)=>str_contains($code,$name.'::factory('));
         // A class that only the Rust steps name needs no import in PHP.
         preg_match_all(self::TOKENS,$code,$snippets);
         $php = implode("\n",array_filter($snippets[0],static fn($token)=>$token[0]==='"' || $token[0]==='r')).$this->items[0].$this->items[1];
         $this->uses = array_filter($this->uses,static fn($alias)=>preg_match('~\b'.$alias.'\b~',$php)===1);
         $head = "// $path\n";
-        if ($this->models) {
-            ksort($this->models,SORT_STRING|SORT_FLAG_CASE);
-            $head .= "models! {\n";
-            foreach ($this->models as $model=>$name) $head .= "    $model".(str_ends_with("::$model","::$name") ? '' : " as $name").";\n";
-            $head .= "}\n";
-        }
-        if ($steps->states) {
-            ksort($steps->states,SORT_STRING);
-            $head .= "states! {\n";
-            foreach ($steps->states as $state=>$parameters) $head .= "    $state(".implode(', ',$parameters).");\n";
-            $head .= "}\n";
-        }
+        $head .= $declarations;
         if ($this->enums) {
             $short = array_diff($this->enums,array_keys(self::rustItems()));
             sort($short,SORT_STRING|SORT_FLAG_CASE);
@@ -676,8 +656,10 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
     $labels = [];
     foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);
-    $rust = new RustSource($code,$bindings,$strict,$compiler->enumName(...));
+    $rust = new RustSource($code,$bindings,$strict,$compiler->enumName(...),$compiler->isEnumCase(...));
     [$source,$names] = $rust->render($labels,$path);
+    // The steps in Rust can name enums that the compiler left to PHP.
+    if ($sources = $compiler->usedSources($root,(bool)($report['incomplete'] ?? []))) $row['sources'] = $sources;
     $enums += $rust->enums;
     foreach ($labels as $id=>$label) {
         $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];

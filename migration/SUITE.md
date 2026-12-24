@@ -328,32 +328,52 @@ response.assert_fetched_one(&tag).assert_is_included("companies", &company);
 ```
 
 `suite test` sends them to the PHP application, through its own `$this->jsonApi()` builder and
-`assertFetchedOne()`; `suite rust` sends them to the one in Rust. What this API does not have, such as
-the helpers of the tests, stays in `php!(...)`.
+`assertFetchedOne()`; `suite rust` sends them to the one in Rust.
 
-Factories, with their states, and the models that they make are the same:
+The rest of the test is Rust too. Each file declares at its start the classes, methods and functions
+of PHP that it uses, and the test calls them with their names in Rust:
 
 ```rust
-models! {
-    App::Models::Tag;
+classes! {
+    App::Models::Company { factory(); }
+    App::Models::Tag { factory(); }
 }
-states! {
-    item();
+methods! {
+    create();
+    label();
     with_company(company);
 }
 
-let company = app.attr("company")?; // $this->company
-let tag = Tag::factory().item().with_company(&company).create().now()?;
-let other = create!(Tag::factory().item() { name: "Urgent", company_id: company.key()? }).now()?;
-let uri = text!(app, "/tags/{}", tag.route_key()?)?;
+let company = Company::factory().create().now();
+app.set_attr("tag", Tag::factory().with_company(&company).create()).now(); // $this->tag
+let other = create!(Tag::factory().with_company(&company) { name: "Urgent" }).now();
+checks.expect(other.attr("company").attr("name")).to_be(company.attr("name"))?;
+for tag in company.attr("tags").now().iter() {
+    checks.expect(tag.label()).not().to_be_empty()?;
+}
 ```
 
-`states!` lists the states that the file uses: `with_company` calls `withCompany()` of the
-application's factory. `.state(...)`, `.count(...)`, `.for_(...)` and `.make()` are Laravel's, and
-`.call("withCompany", list![...])` calls any other method by its name in PHP. A model has `attr(name)`,
-for a column, an accessor or a relation, and `route_key()`, `key()`, `fresh()`, `refresh()`, `save()`
-and `delete()`. `app.attr(name)` and `app.set_attr(name, value)` read and write what the test keeps in
-`$this`.
+A chain of calls runs nothing by itself: it is one PHP expression, which PHP runs when `.now()` asks
+for its value. An exception of PHP fails the test there, and `.result()` returns it instead.
+
+| In PHP | In Rust |
+| --- | --- |
+| `$user->name`, `$user->name = 'Ana'` | `user.attr("name")`, `user.set_attr("name", "Ana")` |
+| `$user->team?->name`, `$user->team ?? 'none'` | `.attr_if_any("name")`, `.or("none")` |
+| `$this->user` | `app.attr("user")` |
+| `$total + 1`, `(string) $id` | `total.op("+", 1)`, `id.cast("string")` |
+| `fn (User $user) => $user->name` | `php_fn!((user: User) => user.attr("name"))` |
+| `match ($role) { 'a', 'b' => 1, default => 2 }` | `php_match!(role; ["a", "b"] => 1, _ => 2)` |
+| `is_string(...)` | `Php::callable("is_string")` |
+| `foreach ($rows as $key => $row)` | `for (key, row) in rows.entries()` |
+| A closure with loops | A closure of Rust, `app.register(...)`, that PHP calls |
+| `expect($name)->toBe('x')` | `checks.expect(&name).to_be("x")?` |
+
+`create();` calls `create()` and `with_company(company);` calls `withCompany()`. When two forms of a
+call need two names, the second one says which it is: `owned_by_with(company, value) = "ownedBy";`.
+
+What has no form in Rust stays in `php!(app, "...")`: anonymous classes, which only PHP can declare,
+arguments by reference of an unknown method, and a loop whose variable the test reads after it.
 
 ## Models in Rust
 
