@@ -525,7 +525,7 @@ trait UnitObjects
                 $node instanceof T\Return_ || $node instanceof T\Expression || $node instanceof T\If_ ||
                 $node instanceof T\For_ || $node instanceof T\Else_ || $node instanceof T\ElseIf_ || $node instanceof T\Foreach_ ||
                 $node instanceof T\TryCatch || $node instanceof T\Catch_ || $node instanceof T\Finally_ ||
-                $node instanceof T\While_ || $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
+                $node instanceof T\Continue_ || $node instanceof T\Break_ || $node instanceof T\While_ || $node instanceof T\Unset_ || $node instanceof T\Nop,$node,'unsupported statement in double');
         }
         must(!($node instanceof S\MagicConst || $node instanceof E\Eval_ || $node instanceof E\Include_ ||
             $node instanceof E\Exit_ || $node instanceof E\ShellExec || $node instanceof E\Print_ ||

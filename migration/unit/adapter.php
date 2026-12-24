@@ -1391,6 +1391,8 @@ final class TemporaryFiles
             if ($text===false) { $code = null; break; }
             $code .= $text;
         }
+        // The Rust of the batch writes the same calls, as `TemporaryFiles::remove(…)`.
+        if ($code!==null) $code .= (string)@file_get_contents($batch.'/tests.rs');
         if ($code!==null && !preg_match('/\b(?:TemporaryFiles|FixtureStreams|FixtureEnvironment|FixtureChild)::/',$code)) return;
         // Names only: a stat per entry costs ten times more. A name that existed before
         // stays refused, even if the application replaces it.
@@ -2047,16 +2049,157 @@ function testingStep(int $step, array $args): mixed
             if ($user!==null) $test->actingAs($user,$guard);
             return $kind==='json' ? $test->json($method,$uri,$data,$headers)
                 : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
-        case 1:
-            [$class,$count,$attributes] = $args;
-            $factory = $class::factory();
-            return ($count===null ? $factory : $factory->count($count))->create($attributes);
         case 2: return databaseHas(...$args);
         case 3: return databaseQuery(...$args)->count();
         case 4: return databaseHas($args[0],[],null);
         case 5: return (string)$args[0];
+        case 6:
+            [$resource,$parts,$method,$uri,$user,$guard] = $args;
+            if ($user!==null) $test->actingAs($user,$guard);
+            // The builder is protected in laravel-json-api's trait.
+            $request = (fn()=>$this->jsonApi())->call($test);
+            // Its text parameters accept what a test file without strict types gives them.
+            $plain = static fn($value)=>is_scalar($value) || $value instanceof \Stringable ? (string)$value : $value;
+            if ($resource!==null) $request->expects($plain($resource));
+            foreach ($parts as [$name,$values]) {
+                if (in_array($name,['includePaths','sort','withHeader','accept','contentType'],true)) $values = array_map($plain,$values);
+                $request->$name(...$values);
+            }
+            return $request->{strtolower($method)}($plain($uri));
+        case 7:
+            [$response,$method,$values] = $args;
+            apiResponse($response)->$method(...$values);
+            return null;
+        case 20: return expression($args[0],$args[1])(\array_slice($args,2));
+        case 21: return holds(...$args);
     }
     throw new \Error('Unknown testing step');
+}
+
+// The parameter that a closure of Rust changes: PHP and Rust see the same `value`.
+function sharedValue(mixed &$value): \stdClass
+{
+    $slot = new \stdClass;
+    $slot->value = &$value;
+    return $slot;
+}
+
+// What a method returns, and its arguments as it left them, since it can take them by reference.
+function invokeWith(\ReflectionMethod $method, ?object $object, array $values): array
+{
+    $all = [];
+    foreach ($values as &$value) $all[] = &$value;
+    unset($value);
+    $result = $method->invokeArgs($object,$all);
+    return [$result,$values];
+}
+
+function callWith(object $object, string $method, array $values): array
+{
+    $all = [];
+    foreach ($values as &$value) $all[] = &$value;
+    unset($value);
+    $result = $object->$method(...$all);
+    return [$result,$values];
+}
+
+// An expression of a test, as testing.rs's Php writes it: the byte 1 is each argument in turn and
+// the byte 2 the test. A test repeats few of them, so each one compiles once per process.
+function expression(string $code, bool $strict): \Closure
+{
+    static $known = [];
+    return $known[$strict][$code] ??= (static function () use ($code,$strict): \Closure {
+        // Laravel's once() remembers nothing for evaluated code, and tells calls apart by the variables
+        // that the closure uses: each value has its own. Mockery's ->once() does not matter.
+        $once = \preg_match('/(?<![>:\w$])once\(/',$code)===1;
+        $argument = 0;
+        $count = \substr_count($code,"\1");
+        $php = \preg_replace_callback("/[\1-\3]/",static function ($m) use (&$argument,$once,$count): string {
+            if ($m[0]==="\2") return 'context()';
+            // A function takes the values that it uses.
+            if ($m[0]==="\3") return $once ? \implode(',',\array_map(static fn($i)=>"\$_arg_$i",\range(0,$count-1))) : '$args';
+            return $once ? '$_arg_'.$argument++ : '$args['.$argument++.']';
+        },$code);
+        $values = $once ? "\\extract(\$args,EXTR_PREFIX_ALL,'_arg'); " : '';
+        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (array $args): mixed { '.$values.'return '.$php.'; };';
+        // The application can open the file where an exception starts, and evaluated code has none.
+        return $once || \preg_match('/\(throw |Exception|Error/',$php) ? expressionFile($php) : eval($php);
+    })();
+}
+
+function expressionFile(string $php): \Closure
+{
+    $file = __DIR__.'/expressions/'.\hash('xxh128',$php).'.php';
+    if (!\is_file($file)) {
+        @\mkdir(\dirname($file));
+        // Another process can be writing the same one.
+        $new = $file.'.'.\getmypid();
+        \file_put_contents($new,"<?php\n".$php);
+        \rename($new,$file);
+    }
+    return require $file;
+}
+
+// What an assignment to an array in a variable of Rust leaves in it.
+function withEntry(mixed $items, array $keys, mixed $value): mixed
+{
+    switch (\count($keys)) {
+        case 1: $items[$keys[0]] = $value; return $items;
+        case 2: $items[$keys[0]][$keys[1]] = $value; return $items;
+        case 3: $items[$keys[0]][$keys[1]][$keys[2]] = $value; return $items;
+    }
+    $entry = &$items;
+    foreach ($keys as $key) $entry = &$entry[$key];
+    $entry = $value;
+    return $items;
+}
+
+function withItem(mixed $items, array $keys, mixed $value): mixed
+{
+    $entry = &$items;
+    foreach ($keys as $key) $entry = &$entry[$key];
+    $entry[] = $value;
+    return $items;
+}
+
+function withoutEntry(mixed $items, array $keys): mixed
+{
+    switch (\count($keys)) {
+        case 1: unset($items[$keys[0]]); return $items;
+        case 2: unset($items[$keys[0]][$keys[1]]); return $items;
+        case 3: unset($items[$keys[0]][$keys[1]][$keys[2]]); return $items;
+        case 4: unset($items[$keys[0]][$keys[1]][$keys[2]][$keys[3]]); return $items;
+    }
+    $last = \array_pop($keys);
+    $entry = &$items;
+    foreach ($keys as $key) {
+        if (!isset($entry[$key])) return $items;
+        $entry = &$entry[$key];
+    }
+    unset($entry[$last]);
+    return $items;
+}
+
+// The matchers of Pest that need PHP for these operands. $want is a list for those with two.
+function holds(mixed $subject, string $method, mixed $want): bool
+{
+    switch ($method) {
+        case 'toContain': return containsValue($subject,$want);
+        case 'toHaveCount': return \count($subject)===$want;
+        case 'toBeEmpty': return $subject instanceof \EmptyIterator || (\is_countable($subject) && \count($subject)===0);
+        case 'toBeIterable': return \is_iterable($subject);
+        case 'toMatch': return regexMatches($subject,$want);
+        case 'toBeInstanceOf': return instanceMatches($subject,$want);
+        case 'toEqual': return (new \PHPUnit\Framework\Constraint\IsEqual($want))->evaluate($subject,'',true);
+        case 'toEqualCanonicalizing': return (new \PHPUnit\Framework\Constraint\IsEqualCanonicalizing($want))->evaluate($subject,'',true);
+        case 'toEqualWithDelta': return (new \PHPUnit\Framework\Constraint\IsEqualWithDelta(...$want))->evaluate($subject,'',true);
+        case 'toHaveKeyWith': return keyEquals($subject,...$want);
+        case 'toBeGreaterThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>$b)($want);
+        case 'toBeLessThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<$b)($want);
+        case 'toBeGreaterThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>=$b)($want);
+        case 'toBeLessThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<=$b)($want);
+        default: return formatPredicate($method,$subject);
+    }
 }
 
 // Pull one entry at a time so the loop body runs before the next yield.

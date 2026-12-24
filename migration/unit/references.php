@@ -319,7 +319,7 @@ trait UnitReferences
                 $this->variables[$name] = $slot;
             }
             // Allocation alone must not make an uninitialized local available.
-            $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+            $this->lines[] = "let $slot = Shared::new($initial);";
             $this->references[$name] = $slot;
         }
     }

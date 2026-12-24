@@ -28,11 +28,16 @@ impl<F: std::future::IntoFuture> Now for F {
 pub const STEP: usize = 1 << 62;
 
 impl Application {
-    pub fn step(&mut self, step: usize, name: &'static str, args: Vec<Value>) -> Result<Value> {
+    // Another handle of the application of this case: a request keeps its own.
+    pub fn same(&self) -> Self {
+        Self { helper_locals: Default::default(), shared: self.shared.clone() }
+    }
+
+    pub fn step(&self, step: usize, name: &'static str, args: Vec<Value>) -> Result<Value> {
         #[cfg(rust_backend)]
         return rust_backend::step(step, args);
         #[cfg(not(rust_backend))]
-        self.php(STEP + step, name, args)
+        self.same().php(STEP + step, name, args)
     }
 }
 
@@ -67,25 +72,25 @@ macro_rules! json {
 // --- Requests --------------------------------------------------------------
 
 impl Application {
-    pub fn get(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
-        TestRequest::new(self, "GET", uri.into())
+    pub fn get(&self, uri: impl Into<Value>) -> TestRequest {
+        TestRequest::new(self.same(), "GET", uri.into())
     }
-    pub fn post(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
-        TestRequest::new(self, "POST", uri.into())
+    pub fn post(&self, uri: impl Into<Value>) -> TestRequest {
+        TestRequest::new(self.same(), "POST", uri.into())
     }
-    pub fn put(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
-        TestRequest::new(self, "PUT", uri.into())
+    pub fn put(&self, uri: impl Into<Value>) -> TestRequest {
+        TestRequest::new(self.same(), "PUT", uri.into())
     }
-    pub fn patch(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
-        TestRequest::new(self, "PATCH", uri.into())
+    pub fn patch(&self, uri: impl Into<Value>) -> TestRequest {
+        TestRequest::new(self.same(), "PATCH", uri.into())
     }
-    pub fn delete(&mut self, uri: impl Into<Value>) -> TestRequest<'_> {
-        TestRequest::new(self, "DELETE", uri.into())
+    pub fn delete(&self, uri: impl Into<Value>) -> TestRequest {
+        TestRequest::new(self.same(), "DELETE", uri.into())
     }
 }
 
-pub struct TestRequest<'a> {
-    pub app: &'a mut Application,
+pub struct TestRequest {
+    pub app: Application,
     pub method: &'static str,
     pub uri: Value,
     pub json: bool,
@@ -95,8 +100,8 @@ pub struct TestRequest<'a> {
     pub guard: Value,
 }
 
-impl<'a> TestRequest<'a> {
-    pub fn new(app: &'a mut Application, method: &'static str, uri: Value) -> Self {
+impl TestRequest {
+    pub fn new(app: Application, method: &'static str, uri: Value) -> Self {
         let empty = || Array(Vec::new());
         Self { app, method, uri, json: false, body: empty(), headers: empty(), user: Null, guard: Null }
     }
@@ -143,7 +148,7 @@ impl<'a> TestRequest<'a> {
     }
 }
 
-impl<'a> std::future::IntoFuture for TestRequest<'a> {
+impl std::future::IntoFuture for TestRequest {
     type Output = Value;
     type IntoFuture = std::future::Ready<Value>;
 
@@ -157,98 +162,1773 @@ impl<'a> std::future::IntoFuture for TestRequest<'a> {
     }
 }
 
-// --- Models ----------------------------------------------------------------
+// --- JSON:API --------------------------------------------------------------
 
-/// `models! { App::Models::Issue; App::Models::User; }`
+/// `["author", "tags"]` where a list of values goes.
+impl<const N: usize> From<[&str; N]> for Value {
+    fn from(items: [&str; N]) -> Self {
+        Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect())
+    }
+}
+
+impl Application {
+    /// `app.json_api("tags").include_paths(["author"]).get("/api/v1/tags").now()`: a JSON:API
+    /// request that expects this resource type, or any with null. The backend sends it: the
+    /// application in PHP with laravel-json-api's test builder, the one in Rust by itself.
+    pub fn json_api(&self, resource: impl Into<Value>) -> JsonApi {
+        JsonApi { app: self.same(), resource: resource.into(), steps: Vec::new(), user: Null, guard: Null }
+    }
+}
+
+pub struct JsonApi {
+    pub app: Application,
+    pub resource: Value,
+    // What the request has: laravel-json-api's name of each part, and its arguments.
+    pub steps: Vec<Value>,
+    pub user: Value,
+    pub guard: Value,
+}
+
+impl JsonApi {
+    pub fn with(mut self, name: &str, args: Value) -> Self {
+        self.steps.push(list![name, args]);
+        self
+    }
+
+    pub fn include_paths(self, paths: impl Into<Value>) -> Self {
+        self.with("includePaths", paths.into())
+    }
+    pub fn sort(self, fields: impl Into<Value>) -> Self {
+        self.with("sort", fields.into())
+    }
+    pub fn sparse_fields(self, resource: impl Into<Value>, fields: impl Into<Value>) -> Self {
+        self.with("sparseFields", list![resource.into(), fields.into()])
+    }
+    pub fn filter(self, filter: impl Into<Value>) -> Self {
+        self.with("filter", list![filter.into()])
+    }
+    pub fn page(self, page: impl Into<Value>) -> Self {
+        self.with("page", list![page.into()])
+    }
+    pub fn query(self, query: impl Into<Value>) -> Self {
+        self.with("query", list![query.into()])
+    }
+    /// The `data` member of the document.
+    pub fn data(self, data: impl Into<Value>) -> Self {
+        self.with("withData", list![data.into()])
+    }
+    /// The whole document.
+    pub fn json(self, document: impl Into<Value>) -> Self {
+        self.with("withJson", list![document.into()])
+    }
+    /// The body of a request that is not JSON:API.
+    pub fn payload(self, payload: impl Into<Value>) -> Self {
+        self.with("withPayload", list![payload.into()])
+    }
+    pub fn header(self, name: impl Into<Value>, value: impl Into<Value>) -> Self {
+        self.with("withHeader", list![name.into(), value.into()])
+    }
+    pub fn headers(self, headers: impl Into<Value>) -> Self {
+        self.with("withHeaders", list![headers.into()])
+    }
+    pub fn accept(self, media: impl Into<Value>) -> Self {
+        self.with("accept", list![media.into()])
+    }
+    pub fn content_type(self, media: impl Into<Value>) -> Self {
+        self.with("contentType", list![media.into()])
+    }
+
+    /// Send the request as this user. PHP's tests stay logged in for the requests after it.
+    pub fn acting_as(mut self, user: &Value) -> Self {
+        self.user = user.clone();
+        self
+    }
+    pub fn guard(mut self, name: impl Into<Value>) -> Self {
+        self.guard = name.into();
+        self
+    }
+
+    pub fn get(self, uri: impl Into<Value>) -> JsonApiRequest {
+        JsonApiRequest { request: self, method: "GET", uri: uri.into() }
+    }
+    pub fn post(self, uri: impl Into<Value>) -> JsonApiRequest {
+        JsonApiRequest { request: self, method: "POST", uri: uri.into() }
+    }
+    pub fn put(self, uri: impl Into<Value>) -> JsonApiRequest {
+        JsonApiRequest { request: self, method: "PUT", uri: uri.into() }
+    }
+    pub fn patch(self, uri: impl Into<Value>) -> JsonApiRequest {
+        JsonApiRequest { request: self, method: "PATCH", uri: uri.into() }
+    }
+    pub fn delete(self, uri: impl Into<Value>) -> JsonApiRequest {
+        JsonApiRequest { request: self, method: "DELETE", uri: uri.into() }
+    }
+}
+
+pub struct JsonApiRequest {
+    pub request: JsonApi,
+    pub method: &'static str,
+    pub uri: Value,
+}
+
+impl JsonApiRequest {
+    pub fn wait(self) -> Result<Value> {
+        let JsonApi { app, resource, steps, user, guard } = self.request;
+        let steps = Array(steps.into_iter().enumerate().map(|(index, step)| (Int(index as i64), step)).collect());
+        app.step(6, "the JSON:API request", vec![resource, steps, text(self.method), self.uri, user, guard])
+    }
+}
+
+impl std::future::IntoFuture for JsonApiRequest {
+    type Output = Value;
+    type IntoFuture = std::future::Ready<Value>;
+
+    #[track_caller]
+    fn into_future(self) -> Self::IntoFuture {
+        let name = format!("{} {}", self.method, shown(&self.uri));
+        match self.wait() {
+            Ok(response) => std::future::ready(response),
+            Err(error) => panic!("{name} threw: {error}"),
+        }
+    }
+}
+
 #[cfg_attr(unit_runtime, macro_export)]
-macro_rules! models {
-    ($($($part:ident)::+ $(as $alias:ident)?;)*) => { $(models!(@ [$($alias)?] [stringify!($($part)::+)] $($part)::+);)* };
-    (@ [] [$name:expr] $model:ident) => { models!(@struct $model $name); };
-    (@ [] [$name:expr] $first:ident :: $($rest:ident)::+) => { models!(@ [] [$name] $($rest)::+); };
-    (@ [$alias:ident] [$name:expr] $($part:ident)::+) => { models!(@struct $alias $name); };
-    (@struct $model:ident $name:expr) => {
-        struct $model;
-        impl $model {
-            fn factory() -> Factory { Factory { model: $name, count: Null } }
+macro_rules! assert_documents {
+    ($($name:ident $method:literal $status:literal ($($arg:ident),*);)*) => {
+        $(#[track_caller]
+        pub fn $name(&self, $($arg: impl Into<Value>),*) -> &Self {
+            self.assert_document($method, $status, vec![$($arg.into()),*])
+        })*
+    };
+}
+
+// The JSON:API assertions compare whole documents and know the application's models, so the
+// backend makes them: laravel-json-api in PHP.
+impl Value {
+    #[track_caller]
+    pub fn assert_document(&self, method: &str, status: i64, args: Vec<Value>) -> &Self {
+        let response = self.response();
+        let args = Array(args.into_iter().enumerate().map(|(index, arg)| (Int(index as i64), arg)).collect());
+        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), args]));
+        if let Err(error) = checked {
+            panic!("{method}: {error}\n\n{}", response.excerpt());
+        }
+        assert!(status == 0 || response.status == status, "{method}: expected the status {status}\n\n{}", response.excerpt());
+        self
+    }
+
+    assert_documents! {
+        assert_fetched_one "assertFetchedOne" 200 (expected);
+        assert_fetched_one_exact "assertFetchedOneExact" 200 (expected);
+        assert_fetched_many "assertFetchedMany" 200 (expected);
+        assert_fetched_many_exact "assertFetchedManyExact" 200 (expected);
+        assert_fetched_many_in_order "assertFetchedManyInOrder" 200 (expected);
+        assert_fetched_none "assertFetchedNone" 200 ();
+        assert_fetched_null "assertFetchedNull" 200 ();
+        assert_fetched_to_one "assertFetchedToOne" 200 (expected);
+        assert_fetched_to_many "assertFetchedToMany" 200 (expected);
+        assert_fetched_to_many_in_order "assertFetchedToManyInOrder" 200 (expected);
+        assert_created_with_server_id "assertCreatedWithServerId" 201 (location, expected);
+        assert_created_with_client_id "assertCreatedWithClientId" 201 (location, expected);
+        assert_error "assertError" 0 (status, error);
+        assert_has_error "assertHasError" 0 (status, error);
+        assert_error_status "assertErrorStatus" 0 (error);
+        assert_is_included "assertIsIncluded" 0 (resource, expected);
+        assert_included "assertIncluded" 0 (expected);
+        assert_doesnt_have_included "assertDoesntHaveIncluded" 0 ();
+        assert_meta "assertMeta" 0 (expected);
+        assert_exact_meta "assertExactMeta" 0 (expected);
+        assert_doesnt_have_meta "assertDoesntHaveMeta" 0 ();
+    }
+}
+
+// --- Expressions -----------------------------------------------------------
+
+/// What the application evaluates, written in Rust: `Tag::factory().with_company(&company).create()`.
+/// The backend of the run evaluates the whole expression in one step, when `now()` or an
+/// assertion asks for its value.
+#[derive(Clone)]
+#[must_use = "an expression does nothing until now()"]
+pub struct Php {
+    /// The expression in PHP. VALUE is each of the arguments in turn, and THIS is the test.
+    pub code: String,
+    pub args: Vec<Value>,
+    // Whether PHP runs it with strict types, when that is not what the file of the case declares.
+    pub strict: Option<bool>,
+}
+
+pub const VALUE: char = '\u{1}';
+pub const THIS: char = '\u{2}';
+// The values of the step, in what a function takes from outside.
+pub const USED: char = '\u{3}';
+
+impl Php {
+    pub fn new(code: impl Into<String>, args: Vec<Value>) -> Self {
+        Php { code: code.into(), args, strict: None }
+    }
+
+    fn _add(&mut self, code: &str, other: Php) {
+        self.code.push_str(code);
+        self.code.push_str(&other.code);
+        self.args.extend(other.args);
+    }
+
+    fn _then(mut self, code: &str) -> Php {
+        self.code.push_str(code);
+        self
+    }
+
+    fn _operator_of(mut self, value: Php, end: &str) -> Php {
+        self._add("", value);
+        self._then(end)
+    }
+
+    // (left operator right)
+    fn _operator(self, operator: &str, right: Php) -> Php {
+        let mut php = Php::new("(", Vec::new());
+        php._add("", self);
+        php._add(operator, right);
+        php._then(")")
+    }
+
+    // The arguments of a call: a name before a value is PHP's named argument.
+    fn _arguments(mut self, args: Vec<(&str, Php)>) -> Php {
+        self.code.push('(');
+        for (index, (name, value)) in args.into_iter().enumerate() {
+            let comma = if index > 0 { ", " } else { "" };
+            let name = match name {
+                "" | "..." => name.to_owned(),
+                name => format!("{name}: "),
+            };
+            self._add(&format!("{comma}{name}"), value);
+        }
+        self._then(")")
+    }
+
+    /// Its value now. An error of PHP ends the case, unless the test expects it.
+    #[track_caller]
+    pub fn now(self) -> Value {
+        self.result().or_raise()
+    }
+
+    pub fn result(self) -> Result<Value> {
+        evaluate(self)
+    }
+
+    /// Without the strict types that the file of the case declares, or with the ones that it doesn't.
+    pub fn weak_types(self) -> Php {
+        Php { strict: Some(false), ..self }
+    }
+    pub fn strict_types(self) -> Php {
+        Php { strict: Some(true), ..self }
+    }
+
+    pub fn _method(self, name: &str, args: Vec<(&str, Php)>) -> Php {
+        self._then("->")._then(name)._arguments(args)
+    }
+
+    pub fn function(name: &str, args: Vec<(&str, Php)>) -> Php {
+        Php::new(name, Vec::new())._arguments(args)
+    }
+
+    /// A constant of PHP or of an extension: `JSON_THROW_ON_ERROR`.
+    pub fn constant(name: &str) -> Php {
+        Php::new(name, Vec::new())
+    }
+
+    /// A static method of a class, or `new` for its constructor.
+    pub fn of_class(class: &str, name: &str, args: Vec<(&str, Php)>) -> Php {
+        if name == "new" {
+            return Php::new(format!("(new \\{class}"), Vec::new())._arguments(args)._then(")");
+        }
+        Php::new(format!("\\{class}::{name}"), Vec::new())._arguments(args)
+    }
+
+    pub fn closure_of(start: &str, parameters: &[String], kind: &str, body: Php) -> Php {
+        let mut php = Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new());
+        php._add("", body);
+        php._then(")")
+    }
+
+    /// A function with statements. USED is what it takes from the step: the values of its placeholders.
+    pub fn function_of(start: &str, parameters: &[String], mut used: Vec<String>, kind: String, body: Php) -> Php {
+        if body.code.contains([VALUE, USED]) {
+            used.push(USED.to_string());
+        }
+        let used = if used.is_empty() { String::new() } else { format!(" use ({})", used.join(", ")) };
+        let mut php = Php::new(format!("({start}function({}){used}{kind} {{ ", parameters.join(", ")), Vec::new());
+        php._add("", body);
+        php._then("})")
+    }
+
+    /// The object of an anonymous class, whose code has every value in it.
+    pub fn class_of(start: &str, args: Vec<(&str, Php)>, class: Php) -> Php {
+        let mut php = Php::new(format!("(new {start}class"), Vec::new())._arguments(args);
+        php.code.push_str(&class.code);
+        php._then("})")
+    }
+
+    pub fn variable(name: &str) -> Php {
+        Php::new(format!("${}", name.trim_start_matches('.')), Vec::new())
+    }
+
+    /// `parent::total()`, `self::rows()`: a method of the class around it.
+    pub fn scoped(class: &str, name: &str, args: Vec<(&str, Php)>) -> Php {
+        if name == "new" {
+            return Php::new(format!("(new {class}"), Vec::new())._arguments(args)._then(")");
+        }
+        Php::new(format!("{class}::{name}"), Vec::new())._arguments(args)
+    }
+
+    pub fn statement(&mut self, start: &str, value: Php) {
+        self.head(start, value, "; ");
+    }
+
+    pub fn head(&mut self, start: &str, value: Php, end: &str) {
+        self._add(start, value);
+        self.code.push_str(end);
+    }
+
+    pub fn constant_of(&mut self, start: &str, value: Php) {
+        self.code.push_str(&format!("{start} = {}; ", value.literal()));
+    }
+
+    pub fn property(&mut self, flags: &str, kind: String, name: &str, value: Option<Php>) {
+        let value = value.map_or(String::new(), |value| format!(" = {}", value.literal()));
+        self.code.push_str(&format!("{flags}{kind}${name}{value}; "));
+    }
+
+    pub fn method(&mut self, flags: &str, name: &str, parameters: &[String], kind: String, body: Php) {
+        let name = if name == "new" { "__construct" } else { name };
+        self.code.push_str(&format!("{flags}function {name}({}){kind} {{ {}}} ", parameters.join(", "), body.literal()));
+    }
+
+    /// The code with its values in it, where PHP can take nothing from the step.
+    fn literal(self) -> String {
+        let mut args = self.args.iter();
+        let mut code = String::with_capacity(self.code.len());
+        for letter in self.code.replace(&format!(" use ({USED})"), "").replace(&format!(", {USED}"), "").chars() {
+            match letter {
+                VALUE => code += &args.next().map_or(String::new(), php_literal),
+                THIS => code += "context()",
+                letter => code.push(letter),
+            }
+        }
+        code
+    }
+
+    /// A function as a value: `is_array(...)`.
+    pub fn callable(name: &str) -> Php {
+        Php::new(format!("{name}(...)"), Vec::new())
+    }
+
+    /// A static method as a value: `Str::upper(...)`.
+    pub fn callable_of(class: String, name: &str) -> Php {
+        Php::new(format!("\\{class}::{name}(...)"), Vec::new())
+    }
+
+    /// `$this` in a closure that `call()` or `Closure::bind()` gives to an object.
+    pub fn this() -> Php {
+        Php::new("$this", Vec::new())
+    }
+
+    /// What a PHP file returns.
+    pub fn required(file: impl Into<Php>) -> Php {
+        let mut php = Php::new("(require ", Vec::new());
+        php._add("", file.into());
+        php._then(")")
+    }
+
+    /// `php_match!(role; ["admin", "owner"] => 1, _ => 2)`: the value of the first equal case. PHP raises without one.
+    pub fn matching(subject: Php, arms: Vec<(Vec<Php>, Php)>) -> Php {
+        let mut php = Php::new("(match (", Vec::new());
+        php._add("", subject);
+        let mut before = ") { ".to_owned();
+        for (cases, value) in arms {
+            if cases.is_empty() {
+                before += "default";
+            }
+            for (index, case) in cases.into_iter().enumerate() {
+                php._add(if index > 0 { ", " } else { &before }, case);
+                before.clear();
+            }
+            php._add(&format!("{before} => "), value);
+            before = ", ".to_owned();
+        }
+        php._then(" })")
+    }
+
+    // PHP evaluates each one in turn, and keeps the last.
+    pub fn last_of(statements: Vec<Php>) -> Php {
+        let last = statements.len().saturating_sub(1);
+        Php::list(statements)._then(&format!("[{last}]"))
+    }
+
+    pub fn list(items: Vec<Php>) -> Php {
+        Php::array(items.into_iter().map(|item| (None, item)).collect())
+    }
+
+    pub fn array(items: Vec<(Option<Php>, Php)>) -> Php {
+        Php::items(items.into_iter().map(|(key, item)| ("", key, item)).collect())
+    }
+
+    pub fn items(items: Vec<(&str, Option<Php>, Php)>) -> Php {
+        let mut php = Php::new("[", Vec::new());
+        for (index, (spread, key, item)) in items.into_iter().enumerate() {
+            let comma = if index > 0 { ", " } else { "" };
+            match key {
+                Some(key) => {
+                    php._add(comma, key);
+                    php._add(" => ", item);
+                }
+                None => php._add(&format!("{comma}{spread}"), item),
+            }
+        }
+        php._then("]")
+    }
+
+    /// The format with a value in place of each {}.
+    pub fn text(format: &str, values: Vec<Php>) -> Php {
+        let mut parts = Vec::new();
+        let mut plain = String::new();
+        let mut values = values.into_iter();
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if (c == '{' || c == '}') && chars.peek() == Some(&c) {
+                chars.next();
+                plain.push(c);
+            } else if c == '{' && chars.peek() == Some(&'}') {
+                chars.next();
+                if !plain.is_empty() {
+                    parts.push(Php::from(std::mem::take(&mut plain)));
+                }
+                parts.push(values.next().expect("a value for each {}"));
+            } else {
+                plain.push(c);
+            }
+        }
+        if !plain.is_empty() {
+            parts.push(Php::from(plain));
+        }
+        let mut php = Php::new("(", Vec::new());
+        for (index, part) in parts.into_iter().enumerate() {
+            php._add(if index > 0 { " . " } else { "" }, part);
+        }
+        php._then(")")
+    }
+}
+
+macro_rules! plain_expressions {
+    ($($type:ty),*) => {
+        $(impl From<$type> for Php {
+            fn from(value: $type) -> Self {
+                Php::new(VALUE, vec![value.into()])
+            }
+        })*
+    };
+}
+plain_expressions!(Value, &Value, &str, String, i64, bool, f64);
+impl From<&&Value> for Php {
+    fn from(value: &&Value) -> Self {
+        Php::from(*value)
+    }
+}
+impl From<&String> for Php {
+    fn from(value: &String) -> Self {
+        Php::from(value.as_str())
+    }
+}
+impl<const N: usize> From<[&str; N]> for Php {
+    fn from(items: [&str; N]) -> Self {
+        Php::from(Value::from(items))
+    }
+}
+impl From<&Php> for Php {
+    fn from(php: &Php) -> Self {
+        php.clone()
+    }
+}
+impl From<Php> for Value {
+    #[track_caller]
+    fn from(php: Php) -> Self {
+        php.now()
+    }
+}
+
+const EVALUATE: usize = 20;
+
+/// Runs an expression: in Rust when it only reads what Rust has already, and in the backend otherwise.
+fn evaluate(php: Php) -> Result<Value> {
+    let Php { code, args, strict } = php;
+    let mut app = Application::current()?;
+    #[cfg(rust_backend)]
+    return app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
+    #[cfg(not(rust_backend))]
+    {
+        if code.len() == 1 && code.starts_with(THIS) {
+            if let test @ Object(_) = app.test_object()? {
+                return Ok(test);
+            }
+        }
+        if let Some(value) = answered(&code, &args) {
+            return Ok(value);
+        }
+        // The same constant of a class for the whole process, except a handle of this case.
+        let id = php_id(1 << 13, false, &code);
+        let constant = args.is_empty() && class_constant(&code);
+        if constant {
+            if let Some(value) = CONSTANTS.lock().ok().and_then(|all| all.get(&id).cloned()) {
+                return Ok(value);
+            }
+            if let Some(value) = app.shared.borrow().tokens.get(&id) {
+                return Ok(value.clone());
+            }
+        }
+        let mut input = format!("{} ", STEP + EVALUATE);
+        Text(code.clone().into_bytes()).encode(&mut input);
+        Bool(strict.unwrap_or(STRICT.get())).encode(&mut input);
+        for arg in &args {
+            arg.encode(&mut input);
+        }
+        input.push('\n');
+        let value = app.request(Some(STEP + EVALUATE), &input).map_err(|error| {
+            // Kept only for the case that fails or expects it.
+            if error.is::<ServiceException>() { located(error, STEP + EVALUATE, readable(&code, &args).leak()) } else { error }
+        })?;
+        if constant {
+            if value.has_handles() {
+                app.shared.borrow_mut().tokens.insert(id, value.clone());
+            } else if let Ok(mut all) = CONSTANTS.lock() {
+                all.insert(id, value.clone());
+            }
+        }
+        Ok(value)
+    }
+}
+
+/// The expression with its values in place, for an error.
+fn readable(code: &str, args: &[Value]) -> String {
+    let mut args = args.iter();
+    let mut out = String::with_capacity(code.len());
+    for letter in code.chars() {
+        match letter {
+            THIS => out.push_str("$this"),
+            VALUE => match args.next() {
+                Some(Text(text)) if text.len() <= 80 => out.push_str(&format!("'{}'", String::from_utf8_lossy(text))),
+                Some(Int(number)) => out.push_str(&number.to_string()),
+                Some(Bool(value)) => out.push_str(&value.to_string()),
+                Some(Null) => out.push_str("null"),
+                Some(Array(_)) => out.push_str("[...]"),
+                _ => out.push_str("$value"),
+            },
+            letter => out.push(letter),
+        }
+    }
+    out
+}
+
+// What Rust answers exactly for these operands.
+fn answered(code: &str, args: &[Value]) -> Option<Value> {
+    if let [value] = args {
+        if let Some((kind, "\u{1}")) = typed_parameter(code) {
+            return typed_value(kind, value);
+        }
+        if code == "((string)\u{1})" {
+            return Application::native("cast_string", args);
+        }
+    }
+    if let Some(Object(response)) = args.first() {
+        return RESPONSES.with_borrow(|all| all.get(response)?.answer_expression(code, args));
+    }
+    None
+}
+
+/// A constant of a class, or a case of an enum.
+#[derive(Clone, Copy)]
+pub struct Constant {
+    pub class: &'static str,
+    pub name: &'static str,
+}
+impl From<Constant> for Php {
+    fn from(constant: Constant) -> Self {
+        Php::new(format!("\\{}::{}", class_path(constant.class), constant.name), Vec::new())
+    }
+}
+impl From<Constant> for Value {
+    #[track_caller]
+    fn from(constant: Constant) -> Self {
+        Php::from(constant).now()
+    }
+}
+
+/// `App::Models::Tag`, as a macro writes it, in PHP's form.
+pub fn class_path(path: &str) -> String {
+    path.split("::").map(str::trim).collect::<Vec<_>>().join("\\")
+}
+
+/// A type of PHP: a class of `classes!`, or the text of any other.
+pub trait TypeName {
+    fn type_name(&self) -> String;
+}
+impl TypeName for &str {
+    fn type_name(&self) -> String {
+        (*self).to_owned()
+    }
+}
+/// A class or null.
+pub struct Nullable<T>(pub T);
+impl<T: TypeName> TypeName for Nullable<T> {
+    fn type_name(&self) -> String {
+        format!("?{}", self.0.type_name())
+    }
+}
+
+/// What an expression can start with: a value, another expression, a constant or the test.
+pub trait Subject {
+    fn as_php(&self) -> Php;
+
+    /// `tag.attr("name")`: a property, or a column, an accessor or a relation of a model.
+    fn attr(&self, name: &str) -> Php {
+        self.as_php()._then("->")._then(name)
+    }
+    /// The same for a subject that can be null.
+    fn attr_if_any(&self, name: &str) -> Php {
+        self.as_php()._then("?->")._then(name)
+    }
+    fn set_attr(&self, name: &str, value: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        self.attr(name)._operator(" = ", value.into())
+    }
+    /// A method by its name in PHP.
+    fn call(&self, name: &str, args: Vec<(&str, Php)>) -> Php {
+        self.as_php()._method(name, args)
+    }
+    fn call_if_any(&self, name: &str, args: Vec<(&str, Php)>) -> Php {
+        self.as_php()._then("?->")._then(name)._arguments(args)
+    }
+    /// What the test keeps in a variable to call it: a closure, or an object or pair that is callable.
+    fn closure(&self) -> Php {
+        Php::function("asClosure", vec![("", self.as_php())])
+    }
+    fn apply(&self, args: Vec<(&str, Php)>) -> Php {
+        let mut php = Php::new("(", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")._arguments(args)
+    }
+    /// A method whose name is a value.
+    fn call_named(&self, name: impl Into<Php>, args: Vec<(&str, Php)>) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = self.as_php()._then("->{");
+        php._add("", name.into());
+        php._then("}")._arguments(args)
+    }
+    /// A property whose name is a value.
+    fn attr_named(&self, name: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = self.as_php();
+        php._add("->{", name.into());
+        php._then("}")
+    }
+    fn assign(&self, value: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        self.as_php()._operator(" = ", value.into())
+    }
+    /// An entry of an array, or of an object that answers as one.
+    fn entry(&self, key: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = self.as_php();
+        php._add("[", key.into());
+        php._then("]")
+    }
+    /// This, or the other value when it is null or missing.
+    fn or(&self, other: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        self.as_php()._operator(" ?? ", other.into())
+    }
+    /// Throws this exception.
+    /// A method as a value: `$this->sync(...)`.
+    fn callable(&self, method: &str) -> Php {
+        self.as_php()._then(&format!("->{method}(...)"))
+    }
+    /// Adds an item at the end: `$rows[] = $row`.
+    fn append(&self, item: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = Php::new("(", Vec::new());
+        php._add("", self.as_php());
+        php._add("[] = ", item.into());
+        php._then(")")
+    }
+    /// The value before `$this->calls++`, which adds one to it.
+    fn add_after(&self) -> Php {
+        Php::new("(", Vec::new())._operator_of(self.as_php(), "++)")
+    }
+    /// The value after `++$this->calls`.
+    fn add_before(&self) -> Php {
+        Php::new("(++", Vec::new())._operator_of(self.as_php(), ")")
+    }
+    fn subtract_after(&self) -> Php {
+        Php::new("(", Vec::new())._operator_of(self.as_php(), "--)")
+    }
+    fn subtract_before(&self) -> Php {
+        Php::new("(--", Vec::new())._operator_of(self.as_php(), ")")
+    }
+    /// A static property of the class that this names or is an object of.
+    fn static_attr(&self, name: &str) -> Php {
+        self.as_php()._then("::$")._then(name)
+    }
+    fn negated(&self) -> Php {
+        let mut php = Php::new("(-", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    /// Without the warnings that PHP gives: `@unlink($path)`.
+    fn quietly(&self) -> Php {
+        let mut php = Php::new("(@", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    fn throw(&self) -> Php {
+        let mut php = Php::new("(throw ", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    /// A property that only the object itself can read.
+    fn hidden_attr(&self, name: &str) -> Php {
+        let mut php = Php::new(format!("(fn() => $this->{name})->call("), Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    fn is_set(&self) -> Php {
+        let mut php = Php::new("isset(", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    fn is_blank(&self) -> Php {
+        let mut php = Php::new("empty(", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    fn is_not(&self) -> Php {
+        let mut php = Php::new("(!", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    fn cloned(&self) -> Php {
+        let mut php = Php::new("(clone ", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    /// `(string) $value`, and the same for int, float, bool, array and object.
+    fn cast(&self, kind: &str) -> Php {
+        let mut php = Php::new(format!("(({kind})"), Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    /// The two values with an operator of PHP: `total.op("+", 1)`.
+    fn op(&self, operator: &str, other: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        self.as_php()._operator(&format!(" {operator} "), other.into())
+    }
+    fn choose(&self, yes: impl Into<Php>, no: impl Into<Php>) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = Php::new("(", Vec::new());
+        php._add("", self.as_php());
+        php._add(" ? ", yes.into());
+        php._add(" : ", no.into());
+        php._then(")")
+    }
+    /// A static method of the class that this names or is an object of.
+    fn call_static(&self, name: &str, args: Vec<(&str, Php)>) -> Php {
+        self.as_php()._then("::")._then(name)._arguments(args)
+    }
+    /// An object of the class that this names.
+    fn construct(&self, args: Vec<(&str, Php)>) -> Php {
+        let mut php = Php::new("(new (", Vec::new());
+        php._add("", self.as_php());
+        php._then(")")._arguments(args)._then(")")
+    }
+    /// The name of its class: `$user::class`.
+    fn class_of(&self) -> Php {
+        self.as_php()._then("::class")
+    }
+    fn instance_of(&self, class: impl TypeName) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = Php::new("(", Vec::new());
+        php._add("", self.as_php());
+        php._then(&format!(" instanceof {})", class.type_name()))
+    }
+    /// Whether PHP takes it as true in a condition.
+    #[track_caller]
+    fn truthy(&self) -> bool {
+        self.as_php().now().truthy()
+    }
+    /// The value, which must be of this type: `user.typed(User)`, `total.typed("?int")`.
+    fn typed(&self, kind: impl TypeName) -> Php
+    where
+        Self: Sized,
+    {
+        let mut php = Php::new(format!("(static fn({} $v) => $v)(", kind.type_name()), Vec::new());
+        php._add("", self.as_php());
+        php._then(")")
+    }
+    /// What a URL has for the model.
+    fn route_key(&self) -> Php {
+        self.as_php()._method("getRouteKey", Vec::new())
+    }
+    /// The columns of a new row, for `create!`.
+    fn create_row(&self, columns: Vec<(&str, Php)>) -> Php {
+        let columns = columns.into_iter().map(|(name, value)| (Some(Php::from(name.strip_prefix("r#").unwrap_or(name))), value)).collect();
+        self.as_php()._method("create", vec![("", Php::array(columns))])
+    }
+}
+
+impl Subject for Value {
+    fn as_php(&self) -> Php {
+        Php::from(self)
+    }
+}
+impl Subject for Php {
+    fn as_php(&self) -> Php {
+        self.clone()
+    }
+}
+impl Subject for Constant {
+    fn as_php(&self) -> Php {
+        Php::from(*self)
+    }
+}
+impl Subject for Application {
+    fn as_php(&self) -> Php {
+        Php::new(THIS, Vec::new())
+    }
+}
+impl Application {
+    /// A closure that has the test as its `$this`.
+    pub fn bound(&self, closure: impl Into<Php>) -> Php {
+        Php::function("bindContext", vec![("", closure.into())])
+    }
+    /// The test itself: `$this`.
+    pub fn this(&self) -> Php {
+        self.as_php()
+    }
+}
+
+/// The PHP file declares strict types: the suite build gives them to the expressions of its cases.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! strict_types {
+    () => {};
+}
+
+/// Arguments for `call` and `apply`, whose methods this file does not declare. `"name" => value` is PHP's named
+/// argument, and `"..." => values` spreads them.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! args {
+    ($($value:expr $(=> $named:expr)?),* $(,)?) => { vec![$(php_argument!($value $(, $named)?)),*] };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_argument {
+    ($value:expr) => { ("", Php::from($value)) };
+    ($name:expr, $value:expr) => { ($name, Php::from($value)) };
+}
+/// A list and an array with expressions: PHP evaluates them where they are.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_list {
+    ($($value:expr),* $(,)?) => { Php::list(vec![$(Php::from($value)),*]) };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_array {
+    ($($key:expr => $value:expr),* $(,)?) => { Php::array(vec![$((Some(Php::from($key)), Php::from($value))),*]) };
+}
+/// An array with the entries of others in it, as `[...$defaults, "id" => $id]`: `php_merge![..&defaults, "id" => &id]`.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_merge {
+    (@ [$($done:tt)*]) => { Php::items(vec![$($done)*]) };
+    (@ [$($done:tt)*] ..$value:expr $(, $($rest:tt)*)?) => { php_merge!(@ [$($done)* ("...", None, Php::from($value)),] $($($rest)*)?) };
+    (@ [$($done:tt)*] $key:expr => $value:expr $(, $($rest:tt)*)?) => { php_merge!(@ [$($done)* ("", Some(Php::from($key)), Php::from($value)),] $($($rest)*)?) };
+    (@ [$($done:tt)*] $value:expr $(, $($rest:tt)*)?) => { php_merge!(@ [$($done)* ("", None, Php::from($value)),] $($($rest)*)?) };
+    ($($items:tt)*) => { php_merge!(@ [] $($items)*) };
+}
+/// A closure that PHP runs, written in Rust: `php_fn!((user: User) => user.attr("id").op("===", &id))`.
+/// Its parameters are PHP's: the expression says what to do with them, once, when the test runs.
+/// With statements it is a function, which says what it takes from the closure around it:
+/// `php_fn!((items: "array", &total) use (rate) { for item in (items) { total += item; } })`.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_fn {
+    (static $($rest:tt)*) => { php_fn!(@ "static " $($rest)*) };
+    (($($rest:tt)*) $($body:tt)*) => { php_fn!(@ "" ($($rest)*) $($body)*) };
+    (@ $static:literal ($($parameters:tt)*) => $body:expr) => {{
+        let mut parameters: Vec<String> = Vec::new();
+        php_parameters!(@ parameters [] $($parameters)*);
+        Php::closure_of(concat!("(", $static, "fn("), &parameters, "", Php::from($body))
+    }};
+    (@ $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> ? $kind:tt { $($body:tt)* }) => {
+        php_fn!(@@ $static [$($parameters)*] [$($($used)*)?] format!(": ?{}", php_type!($kind)), $($body)*)
+    };
+    (@ $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> $kind:tt { $($body:tt)* }) => {
+        php_fn!(@@ $static [$($parameters)*] [$($($used)*)?] format!(": {}", php_type!($kind)), $($body)*)
+    };
+    (@ $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? { $($body:tt)* }) => {
+        php_fn!(@@ $static [$($parameters)*] [$($($used)*)?] String::new(), $($body)*)
+    };
+    (@@ $static:literal [$($parameters:tt)*] [$($used:tt)*] $kind:expr, $($body:tt)*) => {{
+        let mut used: Vec<String> = Vec::new();
+        php_uses!(used $($used)*);
+        let mut parameters: Vec<String> = Vec::new();
+        php_parameters!(@ parameters [] $($parameters)*);
+        let mut body = Php::new("", Vec::new());
+        php_body!(@ body $($body)*);
+        Php::function_of($static, &parameters, used, $kind, body)
+    }};
+}
+/// A closure of Rust that PHP calls, with the signature that PHP sees:
+/// `DB::listen(rust_fn!((query) use (&count) { count += 1; }))`. It takes a copy of each value
+/// after `use`, by another name after `as`; `&` is a `Shared` variable, which it changes for the test too. A first `app,` gives
+/// it the application.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_fn {
+    (@ $app:ident static $($rest:tt)*) => { rust_fn!(@@ $app "static " $($rest)*) };
+    (@ $app:ident $($rest:tt)*) => { rust_fn!(@@ $app "" $($rest)*) };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> ? $kind:tt $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] format!(": ?{}", php_type!($kind)), $body)
+    };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? -> $kind:tt $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] format!(": {}", php_type!($kind)), $body)
+    };
+    (@@ $app:ident $static:literal ($($parameters:tt)*) $(use ($($used:tt)*))? $body:block) => {
+        rust_fn!(@@@ $app $static [$($parameters)*] [$($($used)*)?] String::new(), $body)
+    };
+    (@@@ $app:ident $static:literal [$($parameters:tt)*] [$($used:tt)*] $kind:expr, $body:block) => {{
+        rust_uses!(@ $($used)*);
+        #[allow(unused_variables)]
+        let callback = Application::current().or_raise().register(move |$app, args| {
+            rust_uses!(& $($used)*);
+            rust_parameters!(args 0, $($parameters)*);
+            Returned::returned($body)
+        });
+        let (mut parameters, mut values): (Vec<String>, Vec<(&str, Php)>) = Default::default();
+        php_parameters!(@ parameters [] $($parameters)*);
+        rust_values!(values $($parameters)*);
+        Php::closure_of(concat!("(", $static, "fn("), &parameters, &$kind, callback.apply(values))
+    }};
+    ($app:ident, $($rest:tt)*) => { rust_fn!(@ $app $($rest)*) };
+    ($($rest:tt)*) => { rust_fn!(@ app $($rest)*) };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_uses {
+    (@) => {};
+    (@ & $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(@@ $name [$($local)?] $name.clone()); rust_uses!(@ $($($rest)*)?); };
+    (@ $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(@@ $name [$($local)?] $name.taken()); rust_uses!(@ $($($rest)*)?); };
+    (@@ $name:ident [] $value:expr) => { let $name = $value; };
+    (@@ $name:ident [$local:ident] $value:expr) => { let $local = $value; };
+    (&) => {};
+    // `count += 1` needs its own `mut` one in each call.
+    (& & $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(&& $name [$($local)?]); rust_uses!(& $($($rest)*)?); };
+    (& $name:ident $(as $local:ident)? $(, $($rest:tt)*)?) => { rust_uses!(& $($($rest)*)?); };
+    (&& $name:ident []) => { #[allow(unused_mut, unused_variables)] let mut $name = $name.clone(); };
+    (&& $name:ident [$local:ident]) => { #[allow(unused_mut, unused_variables)] let mut $local = $local.clone(); };
+}
+/// The variables of the parameters: the values that PHP gave, in order.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_parameters {
+    ($args:ident $index:expr, ) => {};
+    ($args:ident $index:expr, & $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, & $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, & $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = Reference($args.value($index));
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+    ($args:ident $index:expr, $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        #[allow(unused_variables)]
+        let $name = $args.value($index);
+        rust_parameters!($args $index + 1, $($($rest)*)?);
+    };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! rust_values {
+    ($list:ident) => {};
+    ($list:ident & $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident & $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident & $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", Php::function("sharedValue", vec![("", $name)])));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
+    ($list:ident $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        $list.push(("", $name));
+        rust_values!($list $($($rest)*)?);
+    };
+}
+/// What a function takes from the closure around it: `rate`, or `&total` to change it there.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_uses {
+    ($list:ident) => {};
+    ($list:ident & $name:ident $(, $($rest:tt)*)?) => { $list.push(format!("&{}", $name.code)); php_uses!($list $($($rest)*)?); };
+    ($list:ident $name:ident $(, $($rest:tt)*)?) => { $list.push($name.code.clone()); php_uses!($list $($($rest)*)?); };
+}
+/// A type of PHP as a signature has it: a class, or the text of any other.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_type {
+    ($kind:tt) => { TypeName::type_name(&$kind) };
+}
+/// `(user: User, &total, limit "maxItems": ?"int" = Null)`: the literal is the name in PHP, when it is another.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_parameters {
+    (@ $list:ident []) => {};
+    (@ $list:ident [$($flag:literal)*] pub $($rest:tt)*) => { php_parameters!(@ $list [$($flag)* "public "] $($rest)*); };
+    (@ $list:ident [$($flag:literal)*] protected $($rest:tt)*) => { php_parameters!(@ $list [$($flag)* "protected "] $($rest)*); };
+    (@ $list:ident [$($flag:literal)*] private $($rest:tt)*) => { php_parameters!(@ $list [$($flag)* "private "] $($rest)*); };
+    (@ $list:ident [$($flag:literal)*] readonly $($rest:tt)*) => { php_parameters!(@ $list [$($flag)* "readonly "] $($rest)*); };
+    (@ $list:ident [$($flag:literal)*] & $($rest:tt)*) => { php_parameters!(@ $list [$($flag)* "&"] $($rest)*); };
+    (@ $list:ident [$($flag:literal)*] $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        php_parameters!(@@ $list $name $($php)?, concat!($($flag),*), format!("?{}", php_type!($kind)) $(, $default)?);
+        php_parameters!(@ $list [] $($($rest)*)?);
+    };
+    (@ $list:ident [$($flag:literal)*] $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        php_parameters!(@@ $list $name $($php)?, concat!($($flag),*), php_type!($kind) $(, $default)?);
+        php_parameters!(@ $list [] $($($rest)*)?);
+    };
+    (@ $list:ident [$($flag:literal)*] $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
+        php_parameters!(@@ $list $name $($php)?, concat!($($flag),*), String::new() $(, $default)?);
+        php_parameters!(@ $list [] $($($rest)*)?);
+    };
+    (@@ $list:ident $name:ident $($php:literal)?, $flags:expr, $kind:expr $(, $default:expr)?) => {
+        php_parameter(&mut $list, $flags, php_variable!($name $($php)?), $kind, None $(.or(Some(Php::from($default))))?);
+        let $name = Php::variable(php_variable!($name $($php)?));
+    };
+}
+/// The statements of a function or method of PHP, in Rust. A condition and a list have parentheses:
+/// `let total = 0; for (key, item) in (items) { if (item.op(">", 1)) { total += item; } } total`.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_body {
+    (@ $done:ident) => {};
+    (@ $done:ident let $name:ident $($php:literal)? = $value:expr; $($rest:tt)*) => {
+        let value = Php::from($value);
+        let $name = Php::variable(php_variable!($name $($php)?));
+        $done.statement("", $name.assign(value));
+        php_body!(@ $done $($rest)*);
+    };
+    // A variable that only the blocks after it set.
+    (@ $done:ident let $name:ident $($php:literal)?; $($rest:tt)*) => {
+        let $name = Php::variable(php_variable!($name $($php)?));
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident return; $($rest:tt)*) => { $done.code.push_str("return; "); php_body!(@ $done $($rest)*); };
+    (@ $done:ident return $value:expr; $($rest:tt)*) => { $done.statement("return ", Php::from($value)); php_body!(@ $done $($rest)*); };
+    (@ $done:ident continue; $($rest:tt)*) => { $done.code.push_str("continue; "); php_body!(@ $done $($rest)*); };
+    (@ $done:ident break; $($rest:tt)*) => { $done.code.push_str("break; "); php_body!(@ $done $($rest)*); };
+    (@ $done:ident unset($value:expr); $($rest:tt)*) => { $done.head("unset(", Php::from($value), "); "); php_body!(@ $done $($rest)*); };
+    (@ $done:ident echo $value:expr; $($rest:tt)*) => { $done.statement("echo ", Php::from($value)); php_body!(@ $done $($rest)*); };
+    (@ $done:ident static $name:ident $($php:literal)? = $value:expr; $($rest:tt)*) => {
+        let $name = Php::variable(php_variable!($name $($php)?));
+        $done.statement(&format!("static {} = ", $name.code), Php::from($value));
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident if ($test:expr) { $($body:tt)* } $($rest:tt)*) => {
+        $done.head("if (", Php::from($test), ") { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident else if ($test:expr) { $($body:tt)* } $($rest:tt)*) => {
+        $done.head("elseif (", Php::from($test), ") { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident else { $($body:tt)* } $($rest:tt)*) => {
+        $done.code.push_str("else { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident while ($test:expr) { $($body:tt)* } $($rest:tt)*) => {
+        $done.head("while (", Php::from($test), ") { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident for ($key:ident $($php_key:literal)?, $item:ident $($php:literal)?) in ($list:expr) { $($body:tt)* } $($rest:tt)*) => {
+        $done.head("foreach (", Php::from($list), concat!(" as $", php_variable!($key $($php_key)?), " => $", php_variable!($item $($php)?), ") { "));
+        php_body!(@@ $done { let $key $($php_key)?; let $item $($php)?; $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident for $item:ident $($php:literal)? in ($list:expr) { $($body:tt)* } $($rest:tt)*) => {
+        $done.head("foreach (", Php::from($list), concat!(" as $", php_variable!($item $($php)?), ") { "));
+        php_body!(@@ $done { let $item $($php)?; $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident try { $($body:tt)* } $($rest:tt)*) => {
+        $done.code.push_str("try { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident catch ($error:ident $($php:literal)? : $kind:tt) { $($body:tt)* } $($rest:tt)*) => {
+        $done.code.push_str(&format!("catch ({} ${}) {{ ", php_type!($kind), php_variable!($error $($php)?)));
+        php_body!(@@ $done { let $error $($php)?; $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident finally { $($body:tt)* } $($rest:tt)*) => {
+        $done.code.push_str("finally { ");
+        php_body!(@@ $done { $($body)* });
+        php_body!(@ $done $($rest)*);
+    };
+    (@ $done:ident $name:ident = $value:expr; $($rest:tt)*) => { $done.statement("", $name.assign(Php::from($value))); php_body!(@ $done $($rest)*); };
+    (@ $done:ident $name:ident += $value:expr; $($rest:tt)*) => { $done.statement("", $name.op("+=", Php::from($value))); php_body!(@ $done $($rest)*); };
+    (@ $done:ident $name:ident -= $value:expr; $($rest:tt)*) => { $done.statement("", $name.op("-=", Php::from($value))); php_body!(@ $done $($rest)*); };
+    (@ $done:ident $value:expr; $($rest:tt)*) => { $done.statement("", Php::from($value)); php_body!(@ $done $($rest)*); };
+    // The value of the function.
+    (@ $done:ident $value:expr) => { $done.statement("return ", Php::from($value)); };
+    (@@ $done:ident { $($body:tt)* }) => {{
+        php_body!(@ $done $($body)*);
+        $done.code.push_str("} ");
+    }};
+}
+/// An object of a class that only the test has, which PHP declares:
+/// ```text
+/// php_class!((&actor) extends Catalog implements Countable {
+///     use FormatsRows { format_row as pub };
+///     pub calls: "array" = list![];
+///     fn new(this, private actor: Actor) {}
+///     pub fn tables(this, database: "string" = "main") -> "array" {
+///         this.attr("calls").append(&database);
+///         list![]
+///     }
+/// })
+/// ```
+/// Its methods run in PHP, so they only have their parameters: give the class what it needs from the test.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_class {
+    // Classes with the same body in two places of a file are two classes.
+    (# $site:literal $($rest:tt)*) => { php_class!(@ concat!("/* ", $site, " */ "), $($rest)*) };
+    (readonly $($rest:tt)*) => { php_class!(@ "", readonly $($rest)*) };
+    (($($args:tt)*) $($rest:tt)*) => { php_class!(@ "", ($($args)*) $($rest)*) };
+    (@ $site:expr, readonly $($rest:tt)*) => { php_class!(@@ $site, "readonly ", $($rest)*) };
+    (@ $site:expr, $($rest:tt)*) => { php_class!(@@ $site, "", $($rest)*) };
+    (@@ $site:expr, $kind:literal, ($($args:tt)*) $(extends $parent:ident)? $(implements $($contract:ident),+)? { $($members:tt)* }) => {{
+        let args = args![$($args)*];
+        let mut class = Php::new("", Vec::new());
+        $(class.code.push_str(&format!(" extends {}", php_type!($parent)));)?
+        $(class.code.push_str(&format!(" implements {}", [$(php_type!($contract)),+].join(", ")));)?
+        class.code.push_str(" { ");
+        php_members!(class [] $($members)*);
+        Php::class_of(concat!($site, $kind), args, class)
+    }};
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_members {
+    ($class:ident []) => {};
+    ($class:ident [] use $($used:ident),+; $($rest:tt)*) => {
+        $class.code.push_str(&format!("use {}; ", [$(php_type!($used)),+].join(", ")));
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [] use $($used:ident),+ { $($method:ident as $($word:ident)+),* $(,)? }; $($rest:tt)*) => {
+        $class.code.push_str(&format!("use {} {{ ", [$(php_type!($used)),+].join(", ")));
+        $($class.code.push_str(&trait_alias(stringify!($method), &[$(stringify!($word)),+]));)*
+        $class.code.push_str("} ");
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] pub $($rest:tt)*) => { php_members!($class [$($flag)* "public "] $($rest)*); };
+    ($class:ident [$($flag:literal)*] protected $($rest:tt)*) => { php_members!($class [$($flag)* "protected "] $($rest)*); };
+    ($class:ident [$($flag:literal)*] private $($rest:tt)*) => { php_members!($class [$($flag)* "private "] $($rest)*); };
+    ($class:ident [$($flag:literal)*] static $($rest:tt)*) => { php_members!($class [$($flag)* "static "] $($rest)*); };
+    ($class:ident [$($flag:literal)*] readonly $($rest:tt)*) => { php_members!($class [$($flag)* "readonly "] $($rest)*); };
+    ($class:ident [$($flag:literal)*] const $name:ident : $kind:tt = $value:expr; $($rest:tt)*) => {
+        $class.constant_of(&format!(concat!($($flag,)* "const {} ", stringify!($name)), php_type!($kind)), Php::from($value));
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] const $name:ident = $value:expr; $($rest:tt)*) => {
+        $class.constant_of(concat!($($flag,)* "const ", stringify!($name)), Php::from($value));
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] fn $name:ident $($php:literal)? ($($parameters:tt)*) -> ? $kind:tt { $($body:tt)* } $($rest:tt)*) => {
+        php_members!(@ $class [$($flag)*] php_name!($name $($php)?), format!(": ?{}", php_type!($kind)), ($($parameters)*) { $($body)* });
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] fn $name:ident $($php:literal)? ($($parameters:tt)*) -> $kind:tt { $($body:tt)* } $($rest:tt)*) => {
+        php_members!(@ $class [$($flag)*] php_name!($name $($php)?), format!(": {}", php_type!($kind)), ($($parameters)*) { $($body)* });
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] fn $name:ident $($php:literal)? ($($parameters:tt)*) { $($body:tt)* } $($rest:tt)*) => {
+        php_members!(@ $class [$($flag)*] php_name!($name $($php)?), String::new(), ($($parameters)*) { $($body)* });
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] $name:ident $($php:literal)? : ? $kind:tt $(= $value:expr)?; $($rest:tt)*) => {
+        $class.property(concat!($($flag),*), format!("?{} ", php_type!($kind)), php_name!($name $($php)?), None $(.or(Some(Php::from($value))))?);
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] $name:ident $($php:literal)? : $kind:tt $(= $value:expr)?; $($rest:tt)*) => {
+        $class.property(concat!($($flag),*), php_type!($kind) + " ", php_name!($name $($php)?), None $(.or(Some(Php::from($value))))?);
+        php_members!($class [] $($rest)*);
+    };
+    ($class:ident [$($flag:literal)*] $name:ident $($php:literal)? $(= $value:expr)?; $($rest:tt)*) => {
+        $class.property(concat!($($flag),*), String::new(), php_name!($name $($php)?), None $(.or(Some(Php::from($value))))?);
+        php_members!($class [] $($rest)*);
+    };
+    (@ $class:ident [$($flag:literal)*] $name:expr, $kind:expr, ($($parameters:tt)*) { $($body:tt)* }) => {{
+        let mut parameters: Vec<String> = Vec::new();
+        php_parameters!(@ parameters [] $($parameters)*);
+        let mut body = Php::new("", Vec::new());
+        php_body!(@ body $($body)*);
+        $class.method(concat!($($flag),*), $name, &parameters, $kind, body);
+    }};
+}
+/// `format_row as pub`, `rows as protected own_rows`.
+pub fn trait_alias(method: &str, words: &[&str]) -> String {
+    let words: Vec<String> = words.iter().map(|word| if *word == "pub" { "public".to_owned() } else { camel(word) }).collect();
+    format!("{} as {}; ", camel(method), words.join(" "))
+}
+/// The value of the first case equal to the subject, in PHP: `php_match!(role; ["admin", "owner"] => 1, _ => 2)`
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_match {
+    ($subject:expr; $($case:tt => $value:expr),* $(,)?) => {
+        Php::matching(Php::from($subject), vec![$((php_match!(@ $case), Php::from($value))),*])
+    };
+    (@ [$($case:expr),*]) => { vec![$(Php::from($case)),*] };
+    (@ _) => { Vec::new() };
+}
+/// The statements of a closure that PHP runs, whose value is the last one:
+/// `php_do! { let user = find(&id); user.save(); user.attr("name") }`
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_do {
+    (@ $done:ident let $name:ident $($php:literal)? = $value:expr; $($rest:tt)*) => {
+        let value = Php::from($value);
+        let $name = Php::variable(php_variable!($name $($php)?));
+        $done.push($name.assign(value));
+        php_do!(@ $done $($rest)*)
+    };
+    (@ $done:ident $value:expr; $($rest:tt)*) => {
+        $done.push(Php::from($value));
+        php_do!(@ $done $($rest)*)
+    };
+    (@ $done:ident $value:expr) => { $done.push(Php::from($value)); };
+    ($($statements:tt)*) => {{
+        let mut done: Vec<Php> = Vec::new();
+        php_do!(@ done $($statements)*);
+        Php::last_of(done)
+    }};
+}
+/// A parameter of a closure or a method. PHP takes only a constant for its default value.
+/// The name of a variadic one starts with three dots, and `this` is not one of them in PHP.
+pub fn php_parameter(list: &mut Vec<String>, flags: &str, name: &str, kind: String, default: Option<Php>) {
+    if name == "this" {
+        return;
+    }
+    let (flags, by) = flags.strip_suffix('&').map_or((flags, ""), |flags| (flags, "&"));
+    let kind = if kind.is_empty() { kind } else { kind + " " };
+    let default = default.map_or(String::new(), |default| format!(" = {}", default.literal()));
+    let spread = if name.starts_with("...") { "..." } else { "" };
+    list.push(format!("{flags}{kind}{by}{spread}${}{default}", name.trim_start_matches('.')));
+}
+fn php_literal(value: &Value) -> String {
+    match value {
+        Null => "null".to_owned(),
+        Bool(value) => value.to_string(),
+        Int(number) => number.to_string(),
+        Float(number) if number.is_nan() => "NAN".to_owned(),
+        Float(number) if number.is_infinite() => if *number > 0.0 { "INF" } else { "-INF" }.to_owned(),
+        Float(number) => {
+            let digits = php_float(*number);
+            if digits.contains(['.', 'e', 'E']) { digits } else { digits + ".0" }
+        }
+        Text(text) => match std::str::from_utf8(text) {
+            Ok(text) if !text.chars().any(|c| c < ' ' && c != '\n') => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
+            _ => format!("\"{}\"", text.iter().map(|byte| format!("\\x{byte:02x}")).collect::<String>()),
+        },
+        Array(items) => format!("[{}]", items.iter().map(|(key, item)| format!("{} => {}", php_literal(key), php_literal(item))).collect::<Vec<_>>().join(", ")),
+        _ => panic!("PHP needs a constant here: give the class or the function what it needs from the test"),
+    }
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_variable {
+    ($name:ident) => { stringify!($name) };
+    ($name:ident $php:literal) => { $php };
+}
+/// `php_text!("/users/{}", user.route_key())`
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_text {
+    ($format:literal $(, $value:expr)* $(,)?) => { Php::text($format, vec![$(Php::from($value)),*]) };
+}
+
+/// What a closure takes without `&`: the value that a `Shared` one has now.
+pub trait Taken {
+    type Own;
+    fn taken(&self) -> Self::Own;
+}
+impl Taken for Shared {
+    type Own = Value;
+    fn taken(&self) -> Value {
+        self.get()
+    }
+}
+macro_rules! taken {
+    ($($kind:ty),*) => { $(impl Taken for $kind {
+        type Own = Self;
+        fn taken(&self) -> Self {
+            self.clone()
+        }
+    })* };
+}
+taken!(Value, Reference, Checks, Php);
+
+/// What a closure of Rust gives to PHP: nothing is `null`.
+pub trait Returned {
+    fn returned(self) -> Result<Value>;
+}
+impl Returned for () {
+    fn returned(self) -> Result<Value> {
+        Ok(Null)
+    }
+}
+impl Returned for Result<Value> {
+    fn returned(self) -> Result<Value> {
+        self
+    }
+}
+
+/// A parameter that PHP takes by reference: `set` changes the variable of who called.
+#[derive(Clone)]
+pub struct Reference(pub Value);
+impl Reference {
+    pub fn get(&self) -> Value {
+        self.0.attr("value").now()
+    }
+    pub fn set(&self, value: impl Into<Php>) {
+        self.0.set_attr("value", value).now();
+    }
+}
+
+// `count += 1` and `count -= 1`, as `$count++` and `$count--`.
+impl std::ops::AddAssign<i64> for Shared {
+    #[track_caller]
+    fn add_assign(&mut self, step: i64) {
+        self.set(self.get().after(step).or_raise());
+    }
+}
+impl std::ops::SubAssign<i64> for Shared {
+    #[track_caller]
+    fn sub_assign(&mut self, step: i64) {
+        self.set(self.get().after(-step).or_raise());
+    }
+}
+
+/// `str_contains()`, which needs PHP only for what is not text.
+#[track_caller]
+pub fn text_contains(text: impl Into<Php>, part: impl Into<Php>) -> bool {
+    let (text, part) = (text.into().now(), part.into().now());
+    match (&text, &part) {
+        (Text(_), Text(_)) => text.check("toContain", &part).or_raise(),
+        _ => Php::function("\\str_contains", vec![("", Php::from(text)), ("", Php::from(part))]).now().truthy(),
+    }
+}
+
+/// What PHP gives to a closure of Rust.
+pub trait Arguments {
+    fn value(&self, index: usize) -> Value;
+}
+impl Arguments for Vec<Value> {
+    fn value(&self, index: usize) -> Value {
+        self.get(index).cloned().unwrap_or_else(|| raise("missing callback argument".into()))
+    }
+}
+
+/// `with_company` is `withCompany` in PHP.
+pub fn camel(name: &str) -> String {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    let mut out = String::with_capacity(name.len());
+    let mut upper = false;
+    for letter in name.chars() {
+        if letter == '_' && out.contains(|c| c != '_') {
+            upper = true;
+        } else if std::mem::take(&mut upper) {
+            out.push(letter.to_ascii_uppercase());
+        } else {
+            out.push(letter);
+        }
+    }
+    out
+}
+
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_name {
+    ($name:ident) => { &camel(stringify!($name)) };
+    ($name:ident $php:literal) => { $php };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! php_arguments {
+    ($($value:ident $($named:literal)?),*) => { vec![$((concat!("" $(, $named)?), $value.into())),*] };
+}
+/// The methods of PHP that a file calls, with their names in Rust's form:
+/// `methods! { with_company(company); }` lets it write `factory.with_company(&company)`.
+/// `create_user(email: "ownerEmail")` gives PHP a named argument, and `= "name"` another method's name.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! methods {
+    ($($name:ident($($value:ident $(: $named:literal)?),* $(,)?) $(= $php:literal)?;)*) => {
+        trait Methods: Subject {
+            $(fn $name(&self $(, $value: impl Into<Php>)*) -> Php {
+                self.as_php()._method(php_name!($name $($php)?), php_arguments!($($value $($named)?),*))
+            })*
+        }
+        impl<T: Subject> Methods for T {}
+    };
+}
+/// The functions of PHP that a file calls.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! functions {
+    ($($name:ident($($value:ident $(: $named:literal)?),* $(,)?) $(= $php:literal)?;)*) => {
+        $(fn $name($($value: impl Into<Php>),*) -> Php {
+            Php::function(function_name!($name $($php)?), php_arguments!($($value $($named)?),*))
+        })*
+    };
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! function_name {
+    ($name:ident) => { stringify!($name) };
+    ($name:ident $php:literal) => { $php };
+}
+/// The classes of PHP that a file names, with the static methods, constructors and constants it
+/// uses: `classes! { App::Models::Tag { const LIMIT; factory(); } }`.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! classes {
+    ($($($part:ident)::+ $(as $alias:ident)? { $($body:tt)* })*) => { $(classes!(@ [$($alias)?] [stringify!($($part)::+)] { $($body)* } $($part)::+);)* };
+    (@ [] [$path:expr] $body:tt $class:ident) => { classes!(@struct $class $path, $body); };
+    (@ [] [$path:expr] $body:tt $first:ident :: $($rest:ident)::+) => { classes!(@ [] [$path] $body $($rest)::+); };
+    (@ [$alias:ident] [$path:expr] $body:tt $($part:ident)::+) => { classes!(@struct $alias $path, $body); };
+    (@struct $class:ident $path:expr, { const $($constant:ident),*; $($methods:tt)* }) => {
+        classes!(@struct $class $path, { $($methods)* });
+        #[allow(non_upper_case_globals)]
+        impl $class {
+            $(const $constant: Constant = Constant { class: $path, name: stringify!($constant) };)*
+        }
+    };
+    (@struct $class:ident $path:expr, { $($name:ident($($value:ident $(: $named:literal)?),* $(,)?) $(= $php:literal)?;)* }) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy)]
+        struct $class;
+        #[allow(clippy::new_ret_no_self)]
+        impl $class {
+            $(fn $name($($value: impl Into<Php>),*) -> Php {
+                Php::of_class(&class_path($path), php_name!($name $($php)?), php_arguments!($($value $($named)?),*))
+            })*
+            fn class() -> String {
+                class_path($path)
+            }
+            fn property(name: &str) -> Php {
+                Php::new(format!("\\{}::${name}", class_path($path)), Vec::new())
+            }
+        }
+        impl TypeName for $class {
+            fn type_name(&self) -> String {
+                format!("\\{}", class_path($path))
+            }
         }
     };
 }
-
-pub struct Factory {
-    pub model: &'static str,
-    pub count: Value,
-}
-
-impl Factory {
-    pub fn count(mut self, count: impl Into<Value>) -> Self {
-        self.count = count.into();
-        self
-    }
-
-    pub fn create(self) -> Create {
-        Create { factory: self, attributes: Vec::new() }
-    }
-}
-
-/// `create!(Issue::factory() { title: "X" }).await?`
+/// `create!(Issue::factory().closed() { title: "X" }).now()`
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! create {
-    ($model:ident :: factory() { $($column:ident : $value:expr),* $(,)? }) => {
-        $model::factory().create()$(.set(stringify!($column), $value))*
+    ($class:ident :: $factory:ident() $(.$state:ident($($value:expr),* $(,)?))* { $($column:ident : $given:expr),* $(,)? }) => {
+        $class::$factory()$(.$state($($value),*))*.create_row(vec![$((stringify!($column), Php::from($given))),*])
     };
 }
 
-pub struct Create {
-    pub factory: Factory,
-    pub attributes: Vec<(Value, Value)>,
-}
+// --- Expectations ----------------------------------------------------------
 
-impl Create {
-    pub fn set(mut self, column: &str, value: impl Into<Value>) -> Self {
-        self.attributes.push((text(column.strip_prefix("r#").unwrap_or(column)), value.into()));
+/// `checks.expect(issue.attr("title")).to_be("X")`
+pub trait Expect {
+    fn expect(&self, value: impl Into<Value>) -> Expectation;
+}
+impl Expect for Checks {
+    #[track_caller]
+    fn expect(&self, value: impl Into<Value>) -> Expectation {
+        self.record(1);
+        Expectation { value: value.into(), negated: false }
+    }
+}
+/// The value of `checks.expect(value)`. A mismatch fails the test; `?` is for a comparison that
+/// itself fails, such as one that PHP rejects.
+pub struct Expectation {
+    pub value: Value,
+    pub negated: bool,
+}
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! expectations {
+    ($($name:ident $php:literal),* ; $($with:ident $php_with:literal),* ; $($two:ident $php_two:literal),*) => {
+        // The names are those of Pest, which end a chain.
+        #[allow(dead_code, clippy::wrong_self_convention)]
+        impl Expectation {
+            $(#[track_caller]
+            pub fn $name(self) -> Result<()> {
+                self.matches($php, Null)
+            })*
+            $(#[track_caller]
+            pub fn $with(self, want: impl Into<Value>) -> Result<()> {
+                self.matches($php_with, want.into())
+            })*
+            $(#[track_caller]
+            pub fn $two(self, first: impl Into<Value>, second: impl Into<Value>) -> Result<()> {
+                let first = first.into();
+                self.matches($php_two, list![first, second.into()])
+            })*
+        }
+    };
+}
+expectations! {
+    to_be_null "toBeNull", to_be_true "toBeTrue", to_be_false "toBeFalse", to_be_empty "toBeEmpty", to_be_string "toBeString",
+    to_be_array "toBeArray", to_be_int "toBeInt", to_be_bool "toBeBool", to_be_float "toBeFloat", to_be_falsy "toBeFalsy",
+    to_be_truthy "toBeTruthy", to_be_numeric "toBeNumeric", to_be_scalar "toBeScalar", to_be_object "toBeObject",
+    to_be_iterable "toBeIterable", to_be_digits "toBeDigits", to_be_alpha "toBeAlpha", to_be_alpha_numeric "toBeAlphaNumeric",
+    to_be_lowercase "toBeLowercase", to_be_uppercase "toBeUppercase", to_be_snake_case "toBeSnakeCase",
+    to_be_kebab_case "toBeKebabCase", to_be_camel_case "toBeCamelCase", to_be_studly_case "toBeStudlyCase", to_be_uuid "toBeUuid",
+    to_be_ulid "toBeUlid", to_be_email "toBeEmail", to_be_url "toBeUrl", to_be_slug "toBeSlug", to_be_ip_address "toBeIpAddress",
+    to_be_mac_address "toBeMacAddress", to_be_hostname "toBeHostname", to_be_domain "toBeDomain", to_be_base64 "toBeBase64",
+    to_be_hexadecimal "toBeHexadecimal";
+    to_be "toBe", to_contain "toContain", to_have_count "toHaveCount", to_have_key "toHaveKey", to_start_with "toStartWith",
+    to_end_with "toEndWith", to_be_greater_than "toBeGreaterThan", to_be_less_than "toBeLessThan",
+    to_be_greater_than_or_equal "toBeGreaterThanOrEqual", to_be_less_than_or_equal "toBeLessThanOrEqual", to_match "toMatch",
+    to_be_instance_of "toBeInstanceOf", to_equal "toEqual", to_equal_canonicalizing "toEqualCanonicalizing", to_be_in "toBeIn";
+    to_have_key_with "toHaveKeyWith", to_equal_with_delta "toEqualWithDelta"
+}
+#[allow(dead_code)]
+impl Expectation {
+    pub fn not(mut self) -> Self {
+        self.negated = !self.negated;
         self
     }
-
-    pub fn wait(self) -> Result<Value> {
-        let class: String = self.factory.model.split("::").map(str::trim).collect::<Vec<_>>().join("\\");
-        Application::current()?.step(1, "the factory", vec![class.into(), self.factory.count, Array(self.attributes)])
+    #[track_caller]
+    pub fn matches(self, matcher: &str, want: Value) -> Result<()> {
+        // Pest counts these as two assertions.
+        if matches!(matcher, "toBeGreaterThanOrEqual" | "toBeLessThanOrEqual") {
+            asserted();
+        }
+        if self.value.holds(matcher, &want)? == self.negated {
+            let not = if self.negated { "not " } else { "" };
+            panic!("{not}{matcher}: got {}, expected {}", brief(&self.value), brief(&want));
+        }
+        Ok(())
     }
 }
+fn brief(value: &Value) -> String {
+    let text = match value {
+        Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
+        other => format!("{other:?}"),
+    };
+    if text.chars().count() > 400 { text.chars().take(400).chain("...".chars()).collect() } else { text }
+}
 
-impl std::future::IntoFuture for Create {
-    type Output = Result<Value>;
-    type IntoFuture = std::future::Ready<Result<Value>>;
+impl Value {
+    /// Whether a matcher of Pest holds. PHP decides on its objects, and on what it compares its own way.
+    pub fn holds(&self, matcher: &str, want: &Value) -> Result<bool> {
+        let in_php = match matcher {
+            "toContain" => matches!((self, want), (Object(_), _) | (Text(_), Null | Bool(_) | Int(_) | Float(_) | Array(_) | Object(_))),
+            "toHaveKey" if !matches!(self, Array(_)) => {
+                return Php::function("keySubject", vec![("", Php::from(self))]).result()?.check(matcher, want);
+            }
+            "toHaveCount" | "toBeEmpty" | "toBeIterable" => matches!(self, Object(_)),
+            "toBeGreaterThan" | "toBeLessThan" | "toBeGreaterThanOrEqual" | "toBeLessThanOrEqual" => !matches!((self, want), (Int(_), Int(_))),
+            // The same value is equal, whatever its type: NaN is not the same as itself.
+            "toEqual" if self == want && !self.has_handles() => return Ok(true),
+            "toBeIn" => {
+                if !matches!(want, Array(_) | Object(_)) {
+                    return Err("expected iterable for toBeIn".into());
+                }
+                return want.holds("toContain", self);
+            }
+            "toHaveKey" | "toBe" | "toBeNull" | "toBeTrue" | "toBeFalse" | "toBeString" | "toBeNumeric" | "toBeFloat" | "toBeScalar" | "toBeObject" | "toBeTruthy"
+            | "toBeFalsy" | "toBeInt" | "toBeArray" | "toBeBool" | "toStartWith" | "toEndWith" => false,
+            _ => true,
+        };
+        if in_php {
+            return Ok(Application::current()?.step(21, "the expectation", vec![self.clone(), text(matcher), want.clone()])? == Bool(true));
+        }
+        self.check(matcher, want)
+    }
 
-    fn into_future(self) -> Self::IntoFuture {
-        std::future::ready(self.wait())
+    /// `rows.at("name")?`: an entry of an array, a byte of a string, or what an object of PHP answers for the key.
+    #[track_caller]
+    pub fn at(&self, key: impl Into<Value>) -> Result<Value> {
+        let key = key.into();
+        match self {
+            Object(_) => Php::function("offsetValue", vec![("", Php::from(self)), ("", Php::from(key))]).result(),
+            _ => self.get(&key),
+        }
+    }
+    /// The items of an array or of a PHP iterator, in turn: `for issue in issues.iter() { ... }`
+    pub fn iter(&self) -> impl Iterator<Item = Value> + use<> {
+        self.entries().map(|(_, item)| item)
+    }
+    /// The keys with their items: `for (name, value) in columns.entries() { ... }`
+    pub fn entries(&self) -> impl Iterator<Item = (Value, Value)> + use<> {
+        let (items, pull) = match self {
+            Array(items) => (items.clone(), None),
+            Object(_) => (Vec::new(), Some(Php::function("iteration", vec![("", Php::from(self))]).now())),
+            _ => raise("expected iterable for foreach".into()),
+        };
+        let mut items = items.into_iter();
+        std::iter::from_fn(move || match &pull {
+            None => items.next(),
+            Some(pull) => match pull.apply(Vec::new()).now() {
+                Array(pair) => {
+                    let mut pair = pair.into_iter().map(|(_, part)| part);
+                    pair.next().zip(pair.next())
+                }
+                _ => None,
+            },
+        })
+    }
+    /// The entry of a path of keys, or null without one: `rows.lookup(list![0, "name"])?`
+    pub fn lookup(&self, keys: impl Into<Value>) -> Result<Value> {
+        self.nested("lookup", keys.into())
+    }
+    /// Whether the entry of a path of keys is there and is not null.
+    pub fn has(&self, keys: impl Into<Value>) -> Result<bool> {
+        Ok(self.nested("isset", keys.into())?.truthy())
+    }
+    /// How many entries an array or a countable object has.
+    pub fn len(&self) -> Result<Value> {
+        self.nested("count", list![])
+    }
+    /// The value after `++`, or `--` with -1.
+    pub fn after(&self, step: i64) -> Result<Value> {
+        match self {
+            Int(number) if number.checked_add(step).is_some() => Ok(Int(number + step)),
+            _ => Php::new(if step > 0 { "(++\u{1})" } else { "(--\u{1})" }, vec![self.clone()]).result(),
+        }
+    }
+    /// This array with an entry at a path of keys, as `$rows[0]["name"] = $value` leaves it.
+    pub fn with_entry(&self, keys: impl Into<Value>, value: impl Into<Value>) -> Result<Value> {
+        let (keys, value) = (keys.into(), value.into());
+        if let (Array(_), Array(path)) = (self, &keys) {
+            let path: Vec<Value> = path.iter().map(|(_, key)| key.clone()).collect();
+            let mut changed = self.clone();
+            if path.iter().all(Value::plain_offset) && changed.set_path(&path, &value, false) {
+                return Ok(changed);
+            }
+        }
+        Php::function("withEntry", vec![("", Php::from(self)), ("", Php::from(keys)), ("", Php::from(value))]).result()
+    }
+    /// The same for an array at a path of keys: `$rows[0]["tags"][] = $value`.
+    pub fn with_item_in(&self, keys: impl Into<Value>, value: impl Into<Value>) -> Result<Value> {
+        Php::function("withItem", vec![("", Php::from(self)), ("", Php::from(keys.into())), ("", Php::from(value.into()))]).result()
+    }
+    /// This array without the entry at a path of keys.
+    pub fn without_entry(&self, keys: impl Into<Value>) -> Result<Value> {
+        Php::function("withoutEntry", vec![("", Php::from(self)), ("", Php::from(keys.into()))]).result()
+    }
+    /// This array with one more item, as `$rows[] = $value` leaves it.
+    pub fn with_item(&self, value: impl Into<Value>) -> Result<Value> {
+        self.grown("append", vec![self.clone(), value.into()], list![])
+    }
+    /// The same in place: `names.push_next(tag.attr("name"))?`
+    pub fn push_next(&mut self, value: impl Into<Value>) -> Result<()> {
+        let value = value.into();
+        if self.is_list() {
+            return self.push_item(value);
+        }
+        *self = self.with_item(value)?;
+        Ok(())
+    }
+    /// The same for the array at a key: `$rows[$key][] = $value`.
+    pub fn with_item_at(&self, key: impl Into<Value>, value: impl Into<Value>) -> Result<Value> {
+        let key = key.into();
+        self.grown("append_nested", vec![self.clone(), key.clone(), value.into()], list![key])
+    }
+    fn grown(&self, op: &str, args: Vec<Value>, keys: Value) -> Result<Value> {
+        if let Some(value) = Application::native(op, &args) {
+            return Ok(value);
+        }
+        let value = args.last().cloned().unwrap_or(Null);
+        Php::function("withItem", vec![("", Php::from(self)), ("", Php::from(keys)), ("", Php::from(value))]).result()
+    }
+    fn nested(&self, op: &str, keys: Value) -> Result<Value> {
+        let Array(keys) = keys else { return Err("expected a list of keys".into()) };
+        let keys: Vec<Value> = keys.into_iter().map(|(_, key)| key).collect();
+        if let Some(value) = self.peek(op, &keys) {
+            return Ok(value);
+        }
+        let entry = keys.into_iter().fold(Php::from(self), |php, key| php.entry(key));
+        match op {
+            "lookup" => entry.or(Null),
+            "isset" => entry.is_set(),
+            _ => Php::function("\\count", vec![("", entry)]),
+        }
+        .result()
     }
 }
 
 // --- Database --------------------------------------------------------------
 
 impl Application {
-    pub fn assert_database_has(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
-        DatabaseAssertion { app: self, step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(true), connection: Null }
+    pub fn assert_database_has(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(true), connection: Null }
     }
-    pub fn assert_database_missing(&mut self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion<'_> {
-        DatabaseAssertion { app: self, step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(false), connection: Null }
+    pub fn assert_database_missing(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(false), connection: Null }
     }
-    pub fn assert_database_count(&mut self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion<'_> {
-        DatabaseAssertion { app: self, step: 3, table: table.into(), columns: None, expected: count.into(), connection: Null }
+    pub fn assert_database_count(&self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step: 3, table: table.into(), columns: None, expected: count.into(), connection: Null }
     }
-    pub fn assert_database_empty(&mut self, table: impl Into<Value>) -> DatabaseAssertion<'_> {
+    pub fn assert_database_empty(&self, table: impl Into<Value>) -> DatabaseAssertion {
         self.assert_database_count(table, 0)
     }
-    pub fn assert_model_exists(&mut self, model: &Value) -> DatabaseAssertion<'_> {
-        DatabaseAssertion { app: self, step: 4, table: model.clone(), columns: None, expected: Bool(true), connection: Null }
+    pub fn assert_model_exists(&self, model: &Value) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(true), connection: Null }
     }
-    pub fn assert_model_missing(&mut self, model: &Value) -> DatabaseAssertion<'_> {
-        DatabaseAssertion { app: self, step: 4, table: model.clone(), columns: None, expected: Bool(false), connection: Null }
+    pub fn assert_model_missing(&self, model: &Value) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(false), connection: Null }
     }
 }
 
-pub struct DatabaseAssertion<'a> {
-    pub app: &'a mut Application,
+pub struct DatabaseAssertion {
+    pub app: Application,
     pub step: usize,
     pub table: Value,
     pub columns: Option<Value>,
@@ -256,7 +1936,7 @@ pub struct DatabaseAssertion<'a> {
     pub connection: Value,
 }
 
-impl DatabaseAssertion<'_> {
+impl DatabaseAssertion {
     pub fn connection(mut self, name: impl Into<Value>) -> Self {
         self.connection = name.into();
         self
@@ -281,7 +1961,7 @@ impl DatabaseAssertion<'_> {
     }
 }
 
-impl std::future::IntoFuture for DatabaseAssertion<'_> {
+impl std::future::IntoFuture for DatabaseAssertion {
     type Output = ();
     type IntoFuture = std::future::Ready<()>;
 
@@ -452,6 +2132,25 @@ impl Response {
         let name = response.strip_prefix('$')?;
         let plain = name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) && !path.contains(['\'', '\\']);
         plain.then(|| self.body_json().map(|json| descend(json, path)))?
+    }
+
+    // The same for an expression, whose literals are arguments.
+    pub fn answer_expression(&self, code: &str, args: &[Value]) -> Option<Value> {
+        match (code, args) {
+            ("responseStatus(\u{1})", [_]) => return Some(Int(self.status)),
+            ("responseOk(\u{1})", [_]) => return Some(Bool(self.status == 200)),
+            _ => {}
+        }
+        let read = code.strip_prefix("(static fn(\\Illuminate\\Testing\\TestResponse $v) => $v)(").map_or(code.to_owned(), |rest| rest.replacen(')', "", 1));
+        match (read.strip_prefix(VALUE)?, args) {
+            ("->status()" | "->getStatusCode()", [_]) => Some(Int(self.status)),
+            ("->json()", [_]) => self.body_json().cloned(),
+            ("->json(\u{1})", [_, Text(path)]) => {
+                let path = std::str::from_utf8(path).ok().filter(|path| !path.contains(['\'', '\\']))?;
+                self.body_json().map(|json| descend(json, path))
+            }
+            _ => None,
+        }
     }
 
     pub fn body_json(&self) -> Option<&Value> {

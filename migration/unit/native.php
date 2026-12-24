@@ -124,7 +124,10 @@ trait UnitNative
             $this->context=true;
             $code='bindContext('.$code.')';
         }
-        return $this->invoke($captured ? '(static function(array $args) { '.$setup.'return '.$code.'; })($args)' : '('.$code.')',$values);
+        $php = $captured ? '(static function(array $args) { '.$setup.'return '.$code.'; })($args)' : '('.$code.')';
+        $result = $this->invoke($php,$values);
+        $this->nativePhp = [$php,count($values),(bool)$self];
+        return $result;
     }
 
     // A loop that builds fixtures makes a round trip per step. Run the whole loop in PHP

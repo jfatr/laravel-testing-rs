@@ -107,7 +107,7 @@ fn main() -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
     if let Some(
-        op @ ("migrate" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"
+        op @ ("migrate" | "models" | "compare" | "batch" | "audit" | "unit-check" | "unit-bench"
         | "unit-batch" | "unit-audit" | "unit-build" | "browser-migrate" | "browser-batch"),
     ) = args.get(1).and_then(|s| s.to_str())
     {
@@ -116,7 +116,8 @@ fn main() -> Result<()> {
         // Browser suites share the unified Pest translator.
         let script = op.strip_prefix("browser-").unwrap_or(op);
         let mut php = Command::new("php");
-        if env::var_os("LARAVEL_TEST_PARSER_AUTOLOAD").is_none() {
+        // `models` boots the application, which usually brings the parser itself.
+        if op != "models" && env::var_os("LARAVEL_TEST_PARSER_AUTOLOAD").is_none() {
             let autoload = ["vendor/autoload.php", "tenancy/vendor/autoload.php"]
                 .into_iter()
                 .map(PathBuf::from)

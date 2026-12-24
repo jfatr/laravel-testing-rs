@@ -33,6 +33,10 @@ const FILES: &[(&str, &[u8])] = assets![
     "mobile/suite.mjs",
     "mobile/types.mjs",
     "mobile/typescript.mjs",
+    "models.php",
+    "models/dates.rs",
+    "models/deeds.php",
+    "models/fake.rs",
     "octane.php",
     "page-amount.php",
     "page-blobs.php",
@@ -75,6 +79,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/backend.rs",
     "unit/batch.rs",
     "unit/catalogues.php",
+    "unit/closures.php",
     "unit/control.php",
     "unit/datasets.php",
     "unit/fakes.php",
@@ -86,6 +91,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/octane-bootstrap.php",
     "unit/octane-task.php",
     "unit/page.cjs",
+    "unit/native-steps.php",
     "unit/native.php",
     "unit/page.php",
     "unit/readable.php",
@@ -99,14 +105,14 @@ const FILES: &[(&str, &[u8])] = assets![
 ];
 
 /// The translator's own PHP: a test translated by another one is translated again. The runner's
-/// PHP only runs the binaries and never reaches the translation, so a change to it keeps them.
+/// PHP only runs the binaries and never reaches the translation, and models.php writes no test, so a change to them
+/// keeps the tests.
 pub fn translator() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for (name, body) in FILES
-        .iter()
-        .filter(|(name, _)| name.ends_with(".php") && !name.starts_with("runner/"))
-    {
+    for (name, body) in FILES.iter().filter(|(name, _)| {
+        name.ends_with(".php") && !name.starts_with("runner/") && !name.starts_with("models")
+    }) {
         hash.update(name.as_bytes());
         hash.update((body.len() as u64).to_le_bytes());
         hash.update(body);

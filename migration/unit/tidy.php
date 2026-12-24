@@ -15,7 +15,11 @@ final class RustTidy
         'data_set','data_fill','data_forget'];
     private const array MATCHERS = ['toBe'=>1,'toBeNull'=>0,'toBeTrue'=>0,'toBeFalse'=>0,'toContain'=>1,'toHaveCount'=>1,'toHaveKey'=>1,
         'toBeEmpty'=>0,'toBeGreaterThan'=>1,'toBeLessThan'=>1,'toBeGreaterThanOrEqual'=>1,'toBeLessThanOrEqual'=>1,'toStartWith'=>1,
-        'toEndWith'=>1,'toBeString'=>0,'toBeArray'=>0,'toBeInt'=>0,'toBeBool'=>0,'toBeFloat'=>0,'toBeFalsy'=>0,'toBeTruthy'=>0];
+        'toEndWith'=>1,'toMatch'=>1,'toBeInstanceOf'=>1,'toEqual'=>1,'toEqualCanonicalizing'=>1,'toBeIn'=>1,'toHaveKeyWith'=>2,'toEqualWithDelta'=>2,
+        'toBeNumeric'=>0,'toBeScalar'=>0,'toBeObject'=>0,'toBeIterable'=>0,'toBeDigits'=>0,'toBeAlpha'=>0,'toBeAlphaNumeric'=>0,
+        'toBeLowercase'=>0,'toBeUppercase'=>0,'toBeSnakeCase'=>0,'toBeKebabCase'=>0,'toBeCamelCase'=>0,'toBeStudlyCase'=>0,'toBeUuid'=>0,
+        'toBeUlid'=>0,'toBeEmail'=>0,'toBeUrl'=>0,'toBeSlug'=>0,'toBeIpAddress'=>0,'toBeMacAddress'=>0,'toBeHostname'=>0,'toBeDomain'=>0,
+        'toBeBase64'=>0,'toBeHexadecimal'=>0,'toBeString'=>0,'toBeArray'=>0,'toBeInt'=>0,'toBeBool'=>0,'toBeFloat'=>0,'toBeFalsy'=>0,'toBeTruthy'=>0];
     private const int WIDTH = 100;
     private const int LONGEST = 1600;
 
@@ -83,7 +87,7 @@ final class RustTidy
         foreach ($this->items as $i=>$item) {
             $next = $this->items[$i+1] ?? null;
             if (!is_array($item) || !isset($item['parts']) || $item['let']==='' || !is_string($next)) continue;
-            if (preg_match('~\A\s*(?:let \w+ = )?app\.\w+\('.$item['let'].'(?:\.clone\(\))?\)~',$next,$m)===1 &&
+            if (preg_match('~\A\s*(?:let \w+ = )?app\.(?:json_api\([^;]*\)\.)?\w+\('.$item['let'].'(?:\.clone\(\))?\)~',$next,$m)===1 &&
                 !$taken) {
                 $rest = substr($next,strlen($m[0]));
                 $this->items[$i+1] = $rest;
@@ -102,7 +106,7 @@ final class RustTidy
             if ($item['let']!=='') $this->responses[array_key_last($this->responses)][$item['let']] = false;
             return;
         }
-        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete)\([^;]*\.(?:await|now\(\));)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
+        preg_match_all('~[{}]|\blet (?:mut )?(\w+)\b( = \1;)?( = app\.(?:get|post|put|patch|delete|json_api)\([^;]*\.(?:await|now\(\));)?|\|(\w+)\|~',RustSource::mask($item),$found,PREG_SET_ORDER);
         foreach ($found as $m) {
             if ($m[0]==='{') $this->responses[] = [];
             elseif ($m[0]==='}') array_pop($this->responses);
@@ -197,6 +201,7 @@ final class RustTidy
             $float = unpack('E',hex2bin($m[1]))[1];
             return is_finite($float) && !($float===0.0 && $m[1][0]==='8') ? var_export($float,true) : null;
         }
+        if (preg_match('~\AFloat\((-?\d+\.\d+(?:E[+-]\d+)?)\)\z~',$code,$m)) return $m[1];
         if (preg_match('~\A&?([a-z_]\w*)(?:\.clone\(\))?\z~',$code,$m)) {
             $names[$m[1]] = null;
             return '$'.$m[1];
@@ -329,7 +334,7 @@ final class RustTidy
         return '';
     }
 
-    private static function byReference(string $function): bool
+    public static function byReference(string $function): bool
     {
         static $known = [];
         return $known[$function] ??= in_array(strtolower($function),self::REFERENCES,true) || function_exists($function) &&
@@ -535,7 +540,7 @@ final class RustTidy
         $mask = RustSource::mask($code);
         $edits = [];
         $at = 0;
-        while (preg_match('~\b(_?checks)\.record\(1\);\s*assert!\((!?)(\w+)\.check\(~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
+        while (preg_match('~\b(_?checks)\.record\(([12])\);\s*assert!\((!?)(\w+)\.(?:check|holds)\(~',$mask,$m,PREG_OFFSET_CAPTURE,$at)) {
             $start = $m[0][1];
             $open = $start+strlen($m[0][0])-1;
             $at = $open;
@@ -544,16 +549,19 @@ final class RustTidy
             [$matcher,$want] = RustSource::split(substr($code,$open+1,$close-$open-1))+[1=>''];
             $matcher = trim($matcher,'"');
             if (substr($mask,$close,2)!==')?' || $mask[$end+1]!==';' || !isset(self::MATCHERS[$matcher]) || $want==='') continue;
-            $name = $m[3][0];
+            if (($m[2][0]==='2')!==str_ends_with($matcher,'OrEqual')) continue;
+            $name = $m[4][0];
             $want = preg_replace('~\A&~','',$want);
             if (preg_match('~\A(\w+)\.clone\(\)\z~',$want,$clone)) $want = $clone[1];
             $value = match (true) {
                 self::MATCHERS[$matcher]===0 => '',
+                self::MATCHERS[$matcher]===2 => preg_match('~\Alist!\[(.*)\]\z~s',$want,$v)===1 && count($pair=RustSource::split($v[1]))===2 ? implode(', ',$pair) : null,
                 preg_match('~\Atext\(("(?:\\\\.|[^"\\\\])*"|r(#*)".*?"\2)\)\z~s',$want,$v)===1 => $v[1],
                 preg_match('~\A(?:Int|Bool)\((-?\d+|true|false)\)\z~',$want,$v)===1 => $v[1],
                 preg_match('~\A[a-z_]\w*\z~',$want)===1 => '&'.$want,
                 default => $want,
             };
+            if ($value===null) continue;
             $later = substr($mask,$end);
             $from = $start;
             $subject = '&'.$name;
@@ -581,7 +589,7 @@ final class RustTidy
             }
             $method = strtolower(preg_replace('~(?<!^)[A-Z]~','_$0',$matcher));
             while ($from>0 && strpbrk($code[$from-1]," \t")) --$from;
-            $edits[] = [$from,$end+2-$from,(substr($code,$from-1,1)==="\n" ? '' : "\n")."{$m[1][0]}.expect($subject)".($m[2][0]==='!' ? '.not()' : '').".$method($value)?;"];
+            $edits[] = [$from,$end+2-$from,(substr($code,$from-1,1)==="\n" ? '' : "\n")."{$m[1][0]}.expect($subject)".($m[3][0]==='!' ? '.not()' : '').".$method($value)?;"];
         }
         foreach (array_reverse($edits) as [$from,$length,$text]) $code = substr_replace($code,$text,$from,$length);
         return $code;

@@ -71,6 +71,7 @@ trait UnitControl
         }
         if (!isset($split)) return null;
         $first = $path[$split];
+        if ($this->testingApi && ($chain=$this->nullableCall($path,$split))!==null) return $chain;
         $value = $this->value($first->var);
         $id = count($this->lines);
         $receiver = new E\Variable('receiver',['rustReceiver'=>"_receiver_$id"]);
@@ -86,6 +87,37 @@ trait UnitControl
         $result = $this->value($tail);
         $this->lines[] = $result.' } };';
         return "_optional_$id";
+    }
+
+    // The same as one expression of PHP, when what the calls take can be read before them.
+    private function nullableCall(array $path, int $split): ?string
+    {
+        $plain = static fn($x): bool => $x instanceof E\Variable ? is_string($x->name) && !$x->getAttribute('rustReceiver') : $x instanceof S\Int_ || $x instanceof S\String_ || $x instanceof S\Float_;
+        $code = '$args[0]';
+        $given = [];
+        for ($i=$split;$i>=0;--$i) {
+            $node = $path[$i];
+            if ($node instanceof E\ArrayDimFetch) {
+                if (!$node->dim || !$plain($node->dim)) return null;
+                $given[] = $node->dim;
+                $code .= '[$args['.count($given).']]';
+                continue;
+            }
+            if (!$node->name instanceof Identifier) return null;
+            $code .= ($node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch ? '?->' : '->').$node->name;
+            if ($node instanceof E\PropertyFetch || $node instanceof E\NullsafePropertyFetch) continue;
+            if ($node->isFirstClassCallable() || preg_match('/^(?:assert|should|expect|and$)/i',(string)$node->name)) return null;
+            $list = [];
+            foreach ($node->args as $arg) {
+                if ($arg->unpack || $arg->name || $arg->byRef || !$plain($arg->value)) return null;
+                $given[] = $arg->value;
+                $list[] = '$args['.count($given).']';
+            }
+            $code .= '('.implode(',',$list).')';
+        }
+        $values = [$this->value($path[$split]->var)];
+        foreach ($given as $value) $values[] = $this->value($value);
+        return $this->invoke($code,$values);
     }
 
     private function returnsCommand($type, array $imports): bool
@@ -728,6 +760,10 @@ trait UnitControl
             ($this->variables[$root->name] ?? null)===$state) {
             $this->appendedSlots[$state] = true;
             $item = '_append_'.count($this->lines);
+            if ($this->testingApi) {
+                $this->lines[] = "$state.push_next(".$values[1].')?;';
+                return;
+            }
             $this->lines[] = "let $item = ".$values[1].';';
             $this->lines[] = "if $state.is_list() { $state.push_item($item)?; } else {";
             $fallback = $this->invoke($binding,[$state.'.clone()',$item]);
@@ -780,6 +816,10 @@ trait UnitControl
     {
         if (!$this->calls) return $base.'.get(&'.$key.')?';
         $id = count($this->lines);
+        if ($this->testingApi) {
+            $this->lines[] = "let _offset_$id = $base.at(arg!($key))?;";
+            return "_offset_$id";
+        }
         $this->lines[] = "let _index_$id = $key;";
         $this->lines[] = "let _offset_$id = match &($base) { _object_$id @ Object(_) => {";
         $item = $this->invoke('offsetValue($args[0],$args[1])',["_object_$id.clone()","_index_$id"]);
@@ -867,6 +907,24 @@ for ($v2 = 0; $v2 < SIZE; $v2++) {
 PHP;
         if ($pattern!==$code || substr_count($printer->prettyPrint([$loop]),$bound)!==2) return null;
         return [array_keys($names),$size,$threshold];
+    }
+
+    private function loop(T\For_|T\Foreach_|T\While_|T\Do_ $stmt, $owner): void
+    {
+        if ($stmt instanceof T\For_) {
+            $this->countedLoop($stmt,$owner);
+            return;
+        }
+        if ($stmt instanceof T\Foreach_) {
+            $this->eachArray($stmt,$owner);
+            return;
+        }
+        $outer = $this->variables;
+        $this->forgetWrites($stmt);
+        $start = count($this->lines);
+        $this->lines[] = 'loop {';
+        $this->loopBody($stmt->stmts,$outer,[],$start,$owner,dynamic:$stmt);
+        $this->lines[] = '}';
     }
 
     private function countedLoop(T\For_ $loop, $owner): void
@@ -1622,7 +1680,7 @@ PHP;
         if ($required!==null) {
             $value=$this->invoke('tokenCandidates($args[0],$args[1])',[$value,$this->value(new S\String_($required))]);
         }
-        $indexed=$this->guardedRow($loop);
+        $indexed=$this->testingApi ? null : $this->guardedRow($loop);
         $outer = $this->variables;
         $this->forgetWrites($loop);
         $id = count($this->lines);
@@ -1634,7 +1692,16 @@ PHP;
             $targets[$target->name] = true;
             $this->variables[$target->name] = '_'.$role.'_'.$id;
         }
-        $start = $this->beginIteration($value,$id,!$this->calls || $loop->expr instanceof E\Array_);
+        if ($this->testingApi) {
+            foreach (['key'=>$loop->keyVar,'value'=>$loop->valueVar] as $role=>$target) {
+                if ($target instanceof E\Variable) $this->rememberName("_{$role}_$id",$target->name);
+            }
+            // The loop goes over a copy of its own.
+            $value = preg_replace('/\A(\w+)\.clone\(\)\z/','$1',$value);
+            if (!preg_match('/\A(?!match\b|if\b|unsafe\b)\w/',$value)) $value = "($value)";
+            $start = count($this->lines);
+            $this->lines[] = $loop->keyVar ? "for (_key_$id, _value_$id) in $value.entries() {" : "for _value_$id in $value.iter() {";
+        } else $start = $this->beginIteration($value,$id,!$this->calls || $loop->expr instanceof E\Array_);
         if ($loop->valueVar instanceof E\List_) {
             $before = $this->variables;
             $this->unpackList($loop->valueVar,"_value_$id");
@@ -1873,7 +1940,31 @@ PHP;
     private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false,bool $outputParameters = false): string
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
-        if (($native=$this->nativeClosure($callback))!==null) return $native;
+        $before = $this->prefersRust() ? $this->state() : null;
+        $copy = $before ? $this->cloned($callback) : null;
+        if (($native=$this->nativeClosure($callback))!==null) {
+            if (!$before || (!self::hasStatements($copy) && RustSteps::expresses(...$this->nativePhp))) return $native;
+            // The statements of a test are of Rust, with its variables: PHP calls the closure.
+            $after = $this->state();
+            $this->restore($before);
+            $rust = $this->attempt(fn()=>$this->rustCallback($copy,$ignoreExpectationResult,$outputParameters));
+            if ($rust===null) $this->restore($after);
+            return $rust ?? $native;
+        }
+        return $this->rustCallback($callback,$ignoreExpectationResult,$outputParameters);
+    }
+
+    // Whether it, or a closure in it, does more than one thing. once() is about the function of PHP
+    // that calls it, so that one stays there.
+    private static function hasStatements(E\ArrowFunction|E\Closure $callback): bool
+    {
+        $finder = new PhpParser\NodeFinder;
+        return !$finder->findFirst([$callback],static fn($node)=>$node instanceof E\FuncCall && called($node,['once'])) && $finder->findFirst([$callback],static fn($node)=>$node instanceof E\Closure &&
+            (count($node->stmts)>1 || ($node->stmts && !$node->stmts[0] instanceof T\Return_ && !$node->stmts[0] instanceof T\Expression)))!==null;
+    }
+
+    private function rustCallback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult, bool $outputParameters): string
+    {
         $outer = $this->variables;
         $outerRefs = $this->references;
         $outerOutputs=$this->callbackOutputs;
@@ -1900,6 +1991,7 @@ PHP;
             $local = (isset($shared[$var]) && str_starts_with($id,'_promoted_') ? '_promoted_' : '_capture_').count($this->lines);
             $value = isset($shared[$var]) ? $id.'.clone()' : $this->localValue($var);
             $this->lines[] = "let $local = $value;";
+            if ($this->testingApi && is_string($var)) $this->rememberName($local,$var);
             $inner[$var] = $local;
             if (isset($shared[$var])) $shared[$var] = $local;
         }
@@ -1916,14 +2008,13 @@ PHP;
                         $decl,'closure static initializer');
                     $initial = $decl->default ? $this->value($decl->default) : 'Null';
                     $slot = '_static_'.count($this->lines);
-                    $this->lines[] = "let $slot = std::rc::Rc::new(std::cell::RefCell::new($initial));";
+                    $this->lines[] = "let $slot = Shared::new($initial);";
                     $shared[$key] = $this->variables[$key] = $slot;
                 }
             }
         }
         $this->lines[] = 'let _checks = _checks.clone();';
-        $this->lines[] = 'app.register(move |app, _args| {';
-        $this->lines[] = 'let _ = &app;';
+        $this->lines[] = $this->testingApi ? 'app.register(move |app, args| {' : "app.register(move |app, _args| {\nlet _ = &app;";
         foreach ($callback->params as $i=>$param) {
             must((!$param->byRef || ($outputParameters && !$param->variadic)) && !$param->attrGroups,$param,'callback parameter');
             $default = '';
@@ -1954,8 +2045,9 @@ PHP;
             $parameters[] = $prefix.$arg.$default;
             $arguments[] = $arg;
             // The PHP signature of the wrapper below already checked the declared type.
-            $value = '_args.get('.$i.').ok_or("missing callback argument")?.clone()';
+            $value = $this->testingApi ? "args.value($i)" : '_args.get('.$i.').ok_or("missing callback argument")?.clone()';
             $local = ($param->byRef ? '_promoted_' : '_arg_').count($this->lines);
+            if ($this->testingApi) $this->rememberName($local,$param->var->name);
             $this->lines[] = "let $local = $value;";
             $this->variables[$param->var->name] = $local;
             if ($param->byRef) $shared[$param->var->name]=$local;
@@ -2008,6 +2100,12 @@ PHP;
         if ($outputs) {
             // Alias each output slot on the application side. A Rust
             // assignment updates the same property even across callbacks.
+            if ($this->testingApi) {
+                foreach ($outputs as $index=>$arg) $arguments[$index]="sharedValue($arg)";
+                $target='$callback';
+                while (in_array($target,array_map(static fn($param)=>'$'.$param->var->name,$callback->params),true)) $target.='_';
+                return $this->invoke("(static fn($target) => static fn(".implode(',',$parameters).") => $target(".implode(',',$arguments).'))($args[0])',[$name]);
+            }
             $target='$__callback';
             while (in_array($target,$arguments,true)) $target.='_';
             $setup='';

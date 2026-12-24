@@ -198,3 +198,187 @@ fn a_file_with_a_static_hook_is_not_translated() {
         "{manifest}"
     );
 }
+
+#[test]
+fn json_api_requests_and_assertions_are_rust() {
+    let dir = application(
+        r#"<?php
+it('shows', function () {
+    $response = $this->jsonApi()->expects('tags')->includePaths('author', 'posts')->get('/tags/1');
+    $response->assertFetchedOne(['type' => 'tags', 'id' => '1'])->assertIsIncluded('authors', '7');
+});
+it('creates', function () {
+    $data = ['type' => 'tags'];
+    $this->jsonApi('tags')->withData($data)->filter(['name' => 'x'])->post('/tags', ['X-Team' => '1'])
+        ->assertCreatedWithServerId('/tags', $data);
+});
+it('has another builder', function () {
+    $this->jsonApi()->expects('tags')->asFormUrlEncoded()->get('/tags')->assertStatus(200);
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    for line in [
+        r#"let response = app.json_api("tags").include_paths(["author", "posts"]).get("/tags/1").now();"#,
+        r#"response.assert_fetched_one(json!({ "type": "tags", "id": "1" })).assert_is_included("authors", "7");"#,
+        r#"app.json_api("tags").data(&data_2).filter(json!({ "name": "x" })).headers(json!({ "X-Team": "1" })).post("/tags").now().assert_created_with_server_id("/tags", &data_2);"#,
+        // What the API does not have is still PHP.
+        "asFormUrlEncoded()",
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}
+
+#[test]
+fn factories_and_models_are_rust() {
+    let dir = application(
+        r#"<?php
+use App\Models\{Company, Tag};
+it('makes', function () {
+    $company = Company::factory()->create();
+    $this->tag = Tag::factory()->item()->withCompany($company)->count(2)->create();
+    $tag = Tag::factory()->for($company)->state(['name' => 'x', 'meta' => ['a' => null]])->create(['kind' => $company->kind]);
+    $made = Tag::factory(3)->ownedBy($company, 'me')->ownedBy(answer())->make($tag->options);
+    $this->getJson('/tags/'.$tag->getRouteKey())->assertJsonPath('company', $this->tag->company->fresh()->id);
+    $tag->refresh();
+    $made->first();
+});
+it('stays', function () {
+    $tag = Tag::factory()->withCompany(...answer())->create();
+    $tag->publish();
+    expect($tag->company?->name)->toBe('x');
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    for line in [
+        "classes! {\n    App::Models::Company { factory(); }\n    App::Models::Tag { factory(); factory_with(value) = \"factory\"; }\n}\n",
+        "    owned_by(value);\n    owned_by_with(company, value) = \"ownedBy\";\n",
+        r#"app.set_attr("tag", Tag::factory().item().with_company(&company).count(2).create()).now();"#,
+        r#"create!(Tag::factory().for_(&company).state(json!({ "name": "x", "meta": { "a": null } })) { kind: company.attr("kind") }).now();"#,
+        r#"Tag::factory_with(3).owned_by_with(&company, "me").owned_by(answer()).make(tag.attr("options")).now();"#,
+        "tag.route_key().now()",
+        r#"app.attr("tag").attr("company").fresh().attr("id").now();"#,
+        "tag.refresh().now();",
+        // PHP spreads a list over the parameters.
+        r#"with_company_with(values: "...") = "withCompany";"#,
+        "Tag::factory().with_company_with(answer()).create().now();",
+        "tag.publish().now();",
+        r#"checks.expect(tag.attr("company").attr_if_any("name")).to_be("x")?;"#,
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}
+
+#[test]
+fn loops_and_closures_are_rust() {
+    let dir = application(
+        r#"<?php
+use App\Models\Tag;
+it('loops', function () {
+    $names = [];
+    foreach (Tag::query()->get() as $position => $tag) {
+        $names[] = $tag->name;
+        expect($position)->toBeLessThan(3);
+    }
+    $kinds = array_map(fn (Tag $tag): string => match ($tag->kind) { 'a', 'b' => 'first', default => 'other' }, Tag::all()->all());
+    $texts = array_filter($kinds, is_string(...));
+    $this->total = function (array $prices, int $type = 1): int {
+        $total = 0;
+        foreach ($prices as $price) {
+            $total += $price * $type;
+        }
+        return $total;
+    };
+    expect(($this->total)([1, 2]))->toBe(3);
+});
+it('keeps the class', function () {
+    app()->instance('tag', new class(3) extends Tag implements Countable {
+        use \App\Models\HasLabel { label as public; }
+        protected const int LIMIT = 0;
+        public array $namesSeen = [];
+        public function __construct(private ?int $size = null) {}
+        public function name(string $of, ?Tag &$tag = null): string {
+            $total = 0;
+            foreach ($this->namesSeen as $key => $name) {
+                if ($name === $of) { $total++; continue; }
+                $total += $this->size;
+            }
+            $this->namesSeen[] = $of;
+            return parent::name($total);
+        }
+    });
+    expect(app('tag')->name('x'))->toBe('x');
+});
+it('reads the last one', function () {
+    foreach (Tag::query()->get() as $tag) {
+        $tag->publish();
+    }
+    expect($tag->name)->toBe('x');
+});
+it('counts', function () {
+    $count = 0;
+    Tag::saved(function (Tag $saved) use (&$count): void {
+        if (str_contains($saved->name, 'x')) {
+            $count++;
+        }
+    });
+    $this->remembered = function () {
+        $first = Tag::query()->first();
+        return once(fn () => $first);
+    };
+    expect($count)->toBe(0);
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    println!("{code}");
+    for line in [
+        "let get_2 = Tag::query().get().now();",
+        "for (position, tag) in get_2.entries() {",
+        "names.push_next(value_2)?;",
+        "checks.expect(&position).to_be_less_than(3)?;",
+        r#"php_match!(tag.attr("kind"); ["a", "b"] => "first", _ => "other")"#,
+        r#"Php::callable("is_string")"#,
+        r#"rust_fn!({ //~ (prices: "array", type_ "type": "int" = 1)"#,
+        "for price in prices.iter() {",
+        // The closure shares the counter of the test.
+        "let count = Shared::new(0);",
+        r#"rust_fn!({ //~ (saved: Tag) use (&count)"#,
+        r#"if text_contains(saved.attr("name"), "x") {"#,
+        "count += 1;",
+        // `once()` remembers by the function that calls it, so PHP runs this one.
+        "php_fn!(() => php_do! { let first = Tag::query().first(); once(php_fn!(() => &first)) })",
+        // PHP declares an anonymous class.
+        "php_class!((3) extends Tag implements Countable {",
+        "use HasLabel {",
+        "label as pub,",
+        r#"protected const LIMIT: "int" = 0;"#,
+        r#"pub names_seen: "array" = list![];"#,
+        r#"pub fn new(this, private size: ?"int" = Null) {}"#,
+        r#"pub fn name(this, of: "string", &tag: ?Tag = Null) -> "string" {"#,
+        r#"for (key, name) in (this.attr("namesSeen")) {"#,
+        "total += 1;",
+        "continue;",
+        r#"Php::scoped("parent", "name", args![&total])"#,
+        // PHP leaves the last item in the variable of the loop, so this one is of PHP too.
+        "foreach (",
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}

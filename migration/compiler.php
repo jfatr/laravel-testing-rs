@@ -257,12 +257,20 @@ final class PestCompiler
         return $this->enumCaseValues[$class] = $cases;
     }
 
+    // Whether Rust has this case of an enum. The file that uses it then depends on the enum's source.
+    public function isEnumCase(string $class, string $case): bool
+    {
+        if (!array_key_exists($case,$this->enumCases($class))) return false;
+        $this->sourceHashes[$class] = $this->enumSources[$class][0];
+        return true;
+    }
+
     // The Rust enum of a PHP enum. The comment lets the build notice a changed enum.
     public function rustEnum(string $class): string
     {
         $cases = $this->enumCases($class);
         $type = match (true) { is_int(reset($cases))=>': i64', is_string(reset($cases))=>": &'static str", default=>'' };
-        $code = "// enum $class {$this->enumSources[$class][0]}\nphp_enum! {\n    pub enum ".$this->enumName($class)."$type {\n";
+        $code = "// enum $class {$this->enumSources[$class][0]}\nphp_enum! {\n    pub enum ".$this->enumName($class).$type.' = '.str_replace('\\','::',$class)." {\n";
         foreach ($cases as $name=>$value) $code .= "        $name".match (true) {
             is_int($value)=>" = $value", is_string($value)=>' = '.quoteRs($value), default=>'' }.",\n";
         return $code."    }\n}\n";
@@ -346,6 +354,11 @@ final class PestCompiler
             '($args[0] >= $args[1])' => 'ge',
             default => preg_match('/^\\\\T_[A-Z_]+$/D',$symbol) && !$args ? 'token' : null,
         };
+        if ($this->testingApi && ($written=$this->arrayWrite($symbol,$args))!==null) {
+            $temp = '_result_'.$this->calls++;
+            $this->lines[] = "let $temp = $written?;";
+            return $temp;
+        }
         // A literal already has the declared type of the parameter that receives it.
         if (in_array($operation,['string','int','bool','typed_array'],true) && count($args)===1 && self::literalOf($operation,$args[0])) return $args[0];
         // [...$a, $b, ...$c]: the op names which operands are spread.
@@ -386,6 +399,13 @@ final class PestCompiler
             $symbol===(int)$this->strict.'isset($args[0][$args[1]])' => 'isset',
             default => null,
         };
+        if ($peek && $this->testingApi) {
+            $base = preg_replace('/^(_[a-z]+(?:_[0-9]+)+)\.clone\(\)$/D','$1',$args[0]);
+            $keys = 'list!['.implode(', ',array_map(static fn($key)=>"arg!($key)",array_slice($args,1))).']';
+            $read = match ($peek) { 'lookup'=>"lookup($keys)?", 'isset'=>"has($keys)?", default=>'len()?' };
+            $this->lines[] = "let $temp = ".($peek==='isset' ? "Bool($base.$read);" : "$base.$read;");
+            return $temp;
+        }
         if ($peek && preg_match('/^(_[a-z]+(?:_[0-9]+)+)\.clone\(\)$/D',$args[0],$match)) {
             // Borrow the local instead of copying the whole array for one read.
             $this->lines[] = "let $temp = { let keys = [".implode(', ',array_slice($args,1))."]; match ".$match[1].".peek(\"$peek\", &keys) { Some(found) => found,";
@@ -395,6 +415,30 @@ final class PestCompiler
         $this->lines[] = $line = 'let '.$temp.' = '.$invoke.$id.', vec!['.implode(', ',$args).'])?;';
         if ($operation===null) $this->issued = [$temp=>[$symbol,$args,$line,$fresh]]+array_slice($this->issued,0,12,true);
         return $temp;
+    }
+
+    // An assignment to an entry of an array that Rust holds, or null for any other step.
+    private function arrayWrite(string $symbol, array $args): ?string
+    {
+        if (!$args) return null;
+        $base = preg_replace('/^(_?[a-z]\w*)\.clone\(\)$/D','$1',$args[0]);
+        if ($symbol==='(++$args[0])') return "$base.after(1)";
+        if ($symbol==='(--$args[0])') return "$base.after(-1)";
+        if (count($args)<2) return null;
+        $value = 'arg!('.end($args).')';
+        $keys = static fn($keys)=>'list!['.implode(', ',array_map(static fn($key)=>"arg!($key)",$keys)).']';
+        if ($symbol==='(static function($a,$k,$v){$a[$k]=$v;return $a;})(...$args)') return "$base.with_entry(".$keys([$args[1]]).", $value)";
+        if (!preg_match('/^\(static function\(array\|\\\\ArrayAccess\|null \$items,array \$args\) \{ (.*) return \$items; \}\)\(\$args\[0\],\$args\)$/D',$symbol,$m)) return null;
+        $path = static fn($from,$to)=>implode('',array_map(static fn($i)=>"[\$args[$i]]",$from<=$to ? range($from,$to) : []));
+        $last = count($args)-1;
+        return match ($m[1]) {
+            '$items'.$path(1,$last-1).' = $args['.$last.'];'=>$last>1 ? "$base.with_entry(".$keys(array_slice($args,1,-1)).", $value)" : null,
+            '$items[] = $args[1];'=>"$base.with_item($value)",
+            '$items[$args[1]][] = $args[2];'=>"$base.with_item_at(arg!($args[1]), $value)",
+            '$items'.$path(1,$last-1).'[] = $args['.$last.'];'=>"$base.with_item_in(".$keys(array_slice($args,1,-1)).", $value)",
+            'unset($items'.$path(1,$last).');'=>"$base.without_entry(".$keys(array_slice($args,1)).')',
+            default=>null,
+        };
     }
 
     // Whether $code is one Rust literal of this parameter type.
@@ -756,8 +800,15 @@ final class PestCompiler
         return $response;
     }
 
+    // The matcher, which asks PHP itself about what Rust cannot decide.
+    private function holds(string $actual, string $method, string $expected): string
+    {
+        return $actual.'.holds("'.$method.'", &'.$expected.')?';
+    }
+
     private function membership(string $actual, string $method, string $expected): string
     {
+        if ($this->testingApi) return $this->holds($actual,$method,$expected);
         $native = $actual.'.check("'.$method.'", &'.$expected.')?';
         if (!$this->calls) return $native;
         $id = count($this->lines);
@@ -1495,7 +1546,8 @@ final class PestCompiler
                 $slots[] = ($item->byRef ? '&' : '').'$values['.$index.']';
                 $values[] = $this->value($target);
             }
-            $pair = $this->invoke('(static function(\\ReflectionMethod $method,$object,...$values) {'.
+            $pair = $this->testingApi ? $this->invoke('invokeWith($args[0],$args[1],['.implode(',',array_map(static fn($i)=>"\$args[$i]",range(2,count($values)-1))).'])',$values) :
+                $this->invoke('(static function(\\ReflectionMethod $method,$object,...$values) {'.
                 ' $result = $method->invokeArgs($object,['.implode(',',$slots).']); return [$result,$values]; })(...$args)',$values);
             foreach ($writes as $name=>$index) {
                 $this->assignLocal($name,$this->invoke('$args[0][1]['.$index.']',[$pair.'.clone()']));
@@ -1809,7 +1861,7 @@ final class PestCompiler
                 }
             }
             must($x->name instanceof Identifier,$x,'dynamic member');
-            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeModel($x))!==null) return $native;
+            if ($this->testingApi && $x instanceof E\MethodCall && ($native=$this->nativeRequest($x) ?? $this->nativeJsonApi($x))!==null) return $native;
             $member = (string)$x->name;
             if ($x instanceof E\MethodCall && isset($this->activeTraitMethods[$member]) &&
                 $x->var instanceof E\Variable && $x->var->name==='this') {
@@ -1921,9 +1973,9 @@ final class PestCompiler
                         $writes[$i]=$arg->name;
                     }
                 }
-                $pair=$this->invoke('(static function($args){$out=$args[0]->'.$member.'('.implode(',',$slots).');return [$out,$args];})($args)',$values);
+                $pair=$this->testingApi ? $this->invoke('callWith($args[0],'.var_export($member,true).',['.implode(',',$slots).'])',$values) : $this->invoke('(static function($args){$out=$args[0]->'.$member.'('.implode(',',$slots).');return [$out,$args];})($args)',$values);
                 foreach ($writes ?? [] as $i=>$name)
-                    $this->assignLocal($name,$this->invoke('$args[0][1]['.($i+1).']',[$pair.'.clone()']));
+                    $this->assignLocal($name,$this->invoke('$args[0][1]['.($i+($this->testingApi ? 0 : 1)).']',[$pair.'.clone()']));
                 return $pair.'.get(&Int(0))?';
             }
             if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))
@@ -2297,6 +2349,10 @@ final class PestCompiler
             $id = count($this->lines);
             $left = $this->value($haystack);
             $right = $this->value($needle);
+            if ($this->testingApi) {
+                $this->lines[] = "let _contains_$id = Bool(text_contains($left, $right));";
+                return "_contains_$id";
+            }
             $this->lines[] = "let _contains_$id = match ($left, $right) {";
             $this->lines[] = '(a @ Text(_), b @ Text(_)) => Bool(a.check("toContain", &b)?),';
             $this->lines[] = '(a, b) => {';
@@ -2739,6 +2795,7 @@ final class PestCompiler
         if ($x instanceof E\UnaryMinus && $x->expr instanceof S\Int_) return 'Int(-'.$x->expr->value.')';
         if ($x instanceof S\Float_ || ($x instanceof E\UnaryMinus && $x->expr instanceof S\Float_)) {
             $v = $x instanceof S\Float_ ? $x->value : -$x->expr->value;
+            if ($this->testingApi && is_finite($v) && !($v===0.0 && fdiv(1,$v)<0)) return 'Float('.var_export($v,true).')';
             return 'Float(f64::from_bits(0x'.bin2hex(pack('E',$v)).'))';
         }
         if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
@@ -3180,7 +3237,7 @@ final class PestCompiler
                 $key = 'fixtures_'.hash('sha256',$var->name);
                 $cell = '_fixture_list_'.count($this->lines);
                 $this->lines[] = "let $cell = app.helper_locals.entry(\"$key\")".
-                    '.or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])))).clone();';
+                    '.or_insert_with(|| Shared::new(Array(vec![]))).clone();';
                 $this->references[$var->name] = $this->variables[$var->name] = $cell;
             }
             return;
@@ -3277,22 +3334,20 @@ final class PestCompiler
             $this->value($stmt->expr);
             return;
         }
-        if (($stmt instanceof T\For_ || $stmt instanceof T\Foreach_ || $stmt instanceof T\While_ || $stmt instanceof T\Block) && $this->nativeLoop($stmt)) return;
+        if ($stmt instanceof T\For_ || $stmt instanceof T\Foreach_ || $stmt instanceof T\While_) {
+            // A translated suite is there to be read: its loops are of Rust, although each step goes to PHP.
+            $copy = $this->prefersRust() ? $this->cloned($stmt) : null;
+            if ($copy && $this->attempt(function () use ($stmt,$owner): true { $this->loop($stmt,$owner); return true; })) return;
+            if (!$this->nativeLoop($copy ?? $stmt)) $this->loop($copy ?? $stmt,$owner);
+            return;
+        }
         if ($stmt instanceof T\Block) {
+            if ($this->nativeLoop($stmt)) return;
             foreach ($stmt->stmts as $inner) $this->statement($inner,$owner);
             return;
         }
-        if ($stmt instanceof T\While_ || $stmt instanceof T\Do_) {
-            $outer = $this->variables;
-            $this->forgetWrites($stmt);
-            $start = count($this->lines);
-            $this->lines[] = 'loop {';
-            $this->loopBody($stmt->stmts,$outer,[],$start,$owner,dynamic:$stmt);
-            $this->lines[] = '}';
-            return;
-        }
-        if ($stmt instanceof T\For_) {
-            $this->countedLoop($stmt,$owner);
+        if ($stmt instanceof T\Do_) {
+            $this->loop($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\TryCatch) {
@@ -3316,10 +3371,6 @@ final class PestCompiler
                     $this->invoke('(static function($o){unset($o->'.$target->name.');})($args[0])',[$this->value($target->var)]);
                 else throw new DomainException('unsupported unset target');
             }
-            return;
-        }
-        if ($stmt instanceof T\Foreach_) {
-            $this->eachArray($stmt,$owner);
             return;
         }
         if ($stmt instanceof T\If_) {
@@ -4050,6 +4101,21 @@ final class PestCompiler
                 'toContainEqual'=>count($call->args),
                 default=>$format ? 0 : null,
             };
+            if ($this->testingApi && ($format || in_array($method,['toMatch','toBeInstanceOf','toEqual','toEqualCanonicalizing','toEqualWithDelta','toBeIn'],true) ||
+                ($method==='toHaveKey' && count($call->args)>1 && (string)$call->args[1]->name!=='message'))) {
+                $count = $format ? 0 : ($method==='toEqualWithDelta' || $method==='toHaveKey' ? 2 : 1);
+                $args = argsOf($call,count($call->args)===$count+1 ? $count+1 : $count);
+                $message = count($args)>$count ? array_pop($args) : null;
+                $values = array_map(fn($arg)=>$arg instanceof E\ClassConstFetch && $arg->class instanceof E\Variable &&
+                    $arg->name instanceof Identifier && (string)$arg->name==='class'
+                    ? $this->invoke('get_class($args[0])',[$this->value($arg->class)]) : $this->value($arg),$args);
+                $want = match ($count) { 0=>'Null', 1=>$values[0], default=>"Array(vec![(Int(0), $values[0]), (Int(1), $values[1])])" };
+                $detail = $this->assertionDetail($call,$method,$message);
+                $this->recordCheck();
+                $this->emitPredicate($call,$this->holds($actual,$method==='toHaveKey' ? 'toHaveKeyWith' : $method,$want),$detail,$negated);
+                $negated = false;
+                continue;
+            }
             if ($arity!==null) {
                 must($arity || !in_array($method,['toHaveProperty','toContainEqual'],true),$call,'missing argument');
                 $args = argsOf($call,count($call->args)===$arity+1 ? $arity+1 : $arity);
@@ -4343,6 +4409,13 @@ final class PestCompiler
             $predicate = $actual.'.check("'.$method.'", &'.$expected.')?';
             if (in_array($method,['toHaveKey','toContain'],true)) {
                 $predicate = $this->membership($actual,$method,$expected);
+            }
+            if ($this->testingApi) {
+                $inclusive = in_array($method,['toBeGreaterThanOrEqual','toBeLessThanOrEqual'],true);
+                $this->recordCheck($inclusive ? 2 : 1);
+                $this->emitPredicate($call,$this->holds($actual,$method,$expected),$detail,$negated);
+                $negated = false;
+                continue;
             }
             if ($method==='toBeIterable' && $this->calls) {
                 // Object handles can implement Traversable without being arrays.
@@ -5316,7 +5389,7 @@ final class PestCompiler
             $slot='_cleanup_'.count($sharedCleanup);
             $sharedCleanup[$name]=$this->variables[$name]=$this->references[$name]=$slot;
             $initialized[$name]=true;
-            $cleanupStartup[]="let $slot = std::rc::Rc::new(std::cell::RefCell::new(Array(vec![])));";
+            $cleanupStartup[]="let $slot = Shared::new(Array(vec![]));";
         }
         $initialize=function($name) use (&$initialize,&$initialized,$locals) {
             if (isset($initialized[$name])) return;
@@ -5751,6 +5824,8 @@ final class PestCompiler
             $this->activateTraits();
             $groups = [];
             foreach ($cases as $i=>[$case,$parents,$locals,$hooks,$cleanup]) {
+                $this->rustFirst = true;
+                retry:
                 $this->datasetLocals = $locals;
                 $savedFunctions=$this->sharedFunctions;
                 $saved = $this->bindings;
@@ -5797,6 +5872,12 @@ final class PestCompiler
                     $this->sharedFunctions=$savedFunctions;
                     $this->bindings = $saved;
                     // As it was read: before after() and the preloaded classes.
+                    if ($this->prefersRust()) {
+                        // A loop in Rust does not leave the last value of its variables, and one in PHP does.
+                        $this->rustFirst = false;
+                        [$case,$parents,$locals,$hooks,$cleanup] = $cases[$i];
+                        goto retry;
+                    }
                     [$declared,$parents,$locals,$hooks] = $cases[$i];
                     array_push($report['review'],...$this->reviewRows($declared,$parents,$hooks,$locals,$error->getMessage()));
                 }

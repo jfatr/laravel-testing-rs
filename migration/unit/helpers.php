@@ -1227,7 +1227,7 @@ trait UnitHelpers
                 if ($param->byRef) {
                     if (!isset($aliases[$i])) {
                         $aliases[$i] = '_default_ref_'.count($this->lines);
-                        $this->lines[] = 'let '.$aliases[$i]." = std::rc::Rc::new(std::cell::RefCell::new($id));";
+                        $this->lines[] = 'let '.$aliases[$i]." = Shared::new($id);";
                     }
                     $id = $aliases[$i];
                 }
@@ -1261,7 +1261,7 @@ trait UnitHelpers
                 $initial = $this->value($decl->default);
                 $slot = '_counter_'.count($this->lines);
                 $this->lines[] = "let $slot = app.helper_locals.entry(\"$key\")"
-                    .".or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new($initial))).clone();";
+                    .".or_insert_with(|| Shared::new($initial)).clone();";
                 $cells[$counter] = $this->variables[$counter] = $slot;
                 array_shift($stmts);
             }

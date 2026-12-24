@@ -5,12 +5,51 @@ use PhpParser\Node\{Arg, Identifier, Name};
 use PhpParser\Node\Expr as E;
 use PhpParser\Node\Scalar as S;
 
-// Writes requests, response and database assertions, and models with Laravel Rust's
+// Writes requests, response and database assertions with Laravel Rust's
 // testing API (unit/testing.rs) instead of PHP. What has no equivalent returns null.
-// arg!(...), json_arg!(...) and model!(...) are for RustSource, which writes the final form.
+// arg!(...) and json_arg!(...) are for RustSource, which writes the final form.
 trait UnitTestingApi
 {
     public bool $testingApi = false;
+    // Whether a loop or a closure is tried in Rust before PHP.
+    private bool $rustFirst = true;
+    // The last closure given to PHP: its code, how many values it takes and whether it has a `$this` of its own.
+    private array $nativePhp = ['',0,false];
+
+    private function prefersRust(): bool
+    {
+        return $this->testingApi && $this->rustFirst && !$this->browser;
+    }
+
+    // What Rust gives, or null with nothing changed when it has no form for it.
+    private function attempt(Closure $rust): mixed
+    {
+        $before = $this->state();
+        try {
+            return $rust();
+        } catch (DomainException) {
+            $this->restore($before);
+            return null;
+        }
+    }
+
+    private function state(): array
+    {
+        static $names = null;
+        $names ??= array_flip(array_map(static fn($property)=>$property->name,array_filter((new ReflectionClass(self::class))->getProperties(),
+            static fn($property)=>!$property->isStatic() && !$property->isReadOnly())));
+        return array_intersect_key(get_object_vars($this),$names);
+    }
+
+    private function restore(array $state): void
+    {
+        foreach ($state as $name=>$value) $this->$name = $value;
+    }
+
+    private function cloned(PhpParser\Node $node): PhpParser\Node
+    {
+        return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$node])[0];
+    }
     private array $responseVariables = [];
 
     private const array STATUS_CHECKS = ['assertOk','assertCreated','assertAccepted','assertMovedPermanently','assertFound',
@@ -25,6 +64,15 @@ trait UnitTestingApi
     private const array PREPARES = ['withHeader','withHeaders','withToken','withBasicAuth','withSession','withCookie','withCookies',
         'withUnencryptedCookie','withServerVariables','withCredentials','withoutMiddleware','withoutExceptionHandling','withExceptionHandling',
         'followingRedirects','from','fromRoute','flushHeaders','withoutToken','withoutVite'];
+
+    private const array JSON_API = ['query'=>'query','filter'=>'filter','page'=>'page','withData'=>'data','withJson'=>'json',
+        'withPayload'=>'payload','withHeaders'=>'headers','accept'=>'accept','contentType'=>'content_type'];
+    // laravel-json-api's assertions: the most arguments that Rust's have.
+    private const array DOCUMENT_CHECKS = ['assertFetchedOne'=>1,'assertFetchedOneExact'=>1,'assertFetchedMany'=>1,'assertFetchedManyExact'=>1,
+        'assertFetchedManyInOrder'=>1,'assertFetchedNone'=>0,'assertFetchedNull'=>0,'assertFetchedToOne'=>1,'assertFetchedToMany'=>1,
+        'assertFetchedToManyInOrder'=>1,'assertCreatedWithServerId'=>2,'assertCreatedWithClientId'=>2,'assertError'=>2,'assertHasError'=>2,
+        'assertErrorStatus'=>1,'assertIsIncluded'=>2,'assertIncluded'=>1,'assertDoesntHaveIncluded'=>0,'assertMeta'=>1,
+        'assertExactMeta'=>1,'assertDoesntHaveMeta'=>0];
 
     private static function plainArguments($call): ?array
     {
@@ -94,38 +142,58 @@ trait UnitTestingApi
         return $temp;
     }
 
-    private function nativeModel(E\MethodCall $x): ?string
+    // $this->jsonApi()->expects('tags')->...->get($uri)
+    private function nativeJsonApi(E\MethodCall $x): ?string
     {
-        if ((string)$x->name!=='create' || ($args=self::plainArguments($x))===null || count($args)>1) return null;
-        $factory = $x->var;
-        $count = null;
-        if ($factory instanceof E\MethodCall && $factory->name instanceof Identifier && (string)$factory->name==='count' &&
-            count($found=self::plainArguments($factory) ?? [])===1) {
-            [$count] = $found;
-            $factory = $factory->var;
+        $verb = (string)$x->name;
+        $last = self::plainArguments($x);
+        if (!in_array($verb,['get','post','put','patch','delete'],true) || !$last || count($last)>2) return null;
+        $parts = [];
+        for ($base=$x->var;;$base=$base->var) {
+            if (!$base instanceof E\MethodCall || !$base->name instanceof Identifier || ($args=self::plainArguments($base))===null) return null;
+            $name = (string)$base->name;
+            if ($name==='jsonApi') break;
+            $count = count($args);
+            $fits = match ($name) {
+                'expects'=>$count===1,
+                'includePaths','sort'=>$count>0,
+                'withHeader','sparseFields'=>$count===2,
+                default=>isset(self::JSON_API[$name]) && $count===1,
+            };
+            if (!$fits) return null;
+            array_unshift($parts,[$name,$args]);
         }
-        if (!$factory instanceof E\StaticCall || $factory->args || !$factory->class instanceof Name || !$factory->name instanceof Identifier ||
-            (string)$factory->name!=='factory' || in_array(strtolower((string)$factory->class),['self','static','parent'],true)) return null;
-        $attributes = $args[0] ?? null;
-        $columns = [];
-        if ($attributes) {
-            if (!$attributes instanceof E\Array_ || $count) return null;
-            foreach ($attributes->items as $item) {
-                if (!$item || $item->unpack || $item->byRef || !$item->key instanceof S\String_ ||
-                    !preg_match('/^[a-z_][a-z0-9_]*$/D',$item->key->value) || isset($columns[$item->key->value])) return null;
-                $columns[$item->key->value] = $item->value;
-            }
+        if (count($args)>1 || isset($this->activeTraitMethods['jsonApi'])) return null;
+        $resource = $args[0] ?? null;
+        $actor = null;
+        for ($case=$base->var;$case instanceof E\MethodCall;$case=$case->var) {
+            if ($actor || !$case->name instanceof Identifier || (string)$case->name!=='actingAs' || isset($this->activeTraitMethods['actingAs']) ||
+                !in_array(count($actor=self::plainArguments($case) ?? []),[1,2],true)) return null;
         }
-        $class = ltrim($this->name($factory->class,true),'\\');
-        $count = $count ? '.count('.$this->arg($count).')' : '';
-        foreach ($columns as $column=>$value) {
-            $columns[$column] = (in_array($column,self::RUST_KEYWORDS,true) && !in_array($column,['app','outcome','union'],true) ? 'r#' : '').
-                $column.': '.$this->arg($value);
+        if (!self::isTestCase($case)) return null;
+        $this->context = true;
+        $steps = '';
+        if ($actor) {
+            $steps .= '.acting_as('.$this->borrowed($actor[0]).')';
+            if (isset($actor[1])) $steps .= '.guard('.$this->arg($actor[1]).')';
         }
+        $type = $resource ? $this->arg($resource) : 'Null';
+        foreach ($parts as [$name,$args]) {
+            if ($name==='expects') $type = $this->arg($args[0]);
+            elseif ($name==='includePaths' || $name==='sort') {
+                $literal = !array_filter($args,static fn($arg)=>!$arg instanceof S\String_);
+                $list = array_map(fn($arg)=>$literal ? quoteRs($arg->value) : $this->arg($arg),$args);
+                $steps .= ($name==='sort' ? '.sort(' : '.include_paths(').($literal ? '[' : 'list![').implode(', ',$list).'])';
+            } elseif ($name==='withHeader') $steps .= '.header('.$this->arg($args[0]).', '.$this->arg($args[1]).')';
+            elseif ($name==='sparseFields') $steps .= '.sparse_fields('.$this->arg($args[0]).', '.$this->arg($args[1]).')';
+            else $steps .= '.'.self::JSON_API[$name].'(json_arg!('.$this->value($args[0]).'))';
+        }
+        $uri = $this->arg($last[0]);
+        // The headers of the request itself replace the others.
+        if (isset($last[1])) $steps .= '.headers(json_arg!('.$this->value($last[1]).'))';
         $temp = '_result_'.$this->calls++;
-        $this->resultHints[$temp] = substr(strrchr('\\'.$class,'\\'),1);
-        $model = 'model!("'.str_replace('\\','::',$class).'")::factory()';
-        $this->lines[] = $columns ? "let $temp = create!($model { ".implode(', ',$columns).' }).await?;' : "let $temp = $model$count.create().await?;";
+        $this->resultHints[$temp] = 'response';
+        $this->lines[] = "let $temp = app.json_api($type)$steps.$verb($uri).await;";
         return $temp;
     }
 
@@ -177,7 +245,10 @@ trait UnitTestingApi
         foreach ($args as $arg) {
             if ($arg instanceof E\Closure || $arg instanceof E\ArrowFunction || ($arg instanceof E\ClassConstFetch && $method!=='assertStatus') || $arg instanceof E\New_) return false;
         }
-        if (in_array($method,self::STATUS_CHECKS,true)) {
+        if (isset(self::DOCUMENT_CHECKS[$method])) {
+            if ($count!==self::DOCUMENT_CHECKS[$method]) return false;
+            $values = array_map(fn($arg)=>$arg instanceof E\Array_ ? 'json_arg!('.$this->value($arg).')' : $this->arg($arg),$args);
+        } elseif (in_array($method,self::STATUS_CHECKS,true)) {
             if ($count) return false;
             $values = [];
         } elseif (in_array($method,['assertStatus','assertHeaderMissing','assertJsonMissingPath','assertSee','assertDontSee'],true)) {

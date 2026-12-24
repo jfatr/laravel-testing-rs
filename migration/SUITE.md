@@ -20,7 +20,7 @@ machine or cannot be reached. A file with another checksum stops the installatio
 ```bash
 (
   set -euo pipefail
-  version=0.5.2
+  version=0.6.0
   root="$HOME/.cargo"
   archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
   url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"
@@ -347,6 +347,173 @@ pools' own boot.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
+
+## Requests are Rust
+
+A translated test says what it asks in Rust, and the backend decides who answers. HTTP requests are
+`app.get(...)`, `app.post(...)`..., and those of laravel-json-api are `app.json_api(resource)`:
+
+```rust
+let response = app.json_api("tags").include_paths(["entityable"]).get(&uri).now();
+response.assert_fetched_one(&tag).assert_is_included("companies", &company);
+```
+
+`suite test` sends them to the PHP application, through its own `$this->jsonApi()` builder and
+`assertFetchedOne()`; `suite rust` sends them to the one in Rust.
+
+The rest of the test is Rust too. Each file declares at its start the classes, methods and functions
+of PHP that it uses, and the test calls them with their names in Rust:
+
+```rust
+classes! {
+    App::Models::Company { factory(); }
+    App::Models::Tag { factory(); }
+}
+methods! {
+    create();
+    label();
+    with_company(company);
+}
+
+let company = Company::factory().create().now();
+app.set_attr("tag", Tag::factory().with_company(&company).create()).now(); // $this->tag
+let other = create!(Tag::factory().with_company(&company) { name: "Urgent" }).now();
+checks.expect(other.attr("company").attr("name")).to_be(company.attr("name"))?;
+for tag in company.attr("tags").now().iter() {
+    checks.expect(tag.label()).not().to_be_empty()?;
+}
+```
+
+A chain of calls runs nothing by itself: it is one PHP expression, which PHP runs when `.now()` asks
+for its value. An exception of PHP fails the test there, and `.result()` returns it instead.
+
+| In PHP | In Rust |
+| --- | --- |
+| `$user->name`, `$user->name = 'Ana'` | `user.attr("name")`, `user.set_attr("name", "Ana")` |
+| `$user->team?->name`, `$user->team ?? 'none'` | `.attr_if_any("name")`, `.or("none")` |
+| `$this->user` | `app.attr("user")` |
+| `$total + 1`, `(string) $id` | `total.op("+", 1)`, `id.cast("string")` |
+| `fn (User $user) => $user->name` | `php_fn!((user: User) => user.attr("name"))` |
+| `function () use (&$total) { ... }` | `rust_fn!(() use (&total) { ... })`, whose body is Rust |
+| `new class($user) extends Catalog { ... }` | `php_class!((&user) extends Catalog { ... })` |
+| `$_SERVER['HOME']` | `Php::constant("$_SERVER").entry("HOME")` |
+| `match ($role) { 'a', 'b' => 1, default => 2 }` | `php_match!(role; ["a", "b"] => 1, _ => 2)` |
+| `is_string(...)` | `Php::callable("is_string")` |
+| `foreach ($rows as $key => $row)` | `for (key, row) in rows.entries()` |
+| A closure with loops | A closure of Rust, `app.register(...)`, that PHP calls |
+| `expect($name)->toBe('x')` | `checks.expect(&name).to_be("x")?` |
+
+`create();` calls `create()` and `with_company(company);` calls `withCompany()`. When two forms of a
+call need two names, the second one says which it is: `owned_by_with(company, value) = "ownedBy";`.
+
+### Classes that only the test has
+
+PHP declares an anonymous class, and the test writes it in Rust:
+
+```rust
+let client = php_class!((&answer) extends Client implements Countable {
+    use FormatsRows { format_row as pub };
+    const LIMIT: "int" = 3;
+    pub calls: "array" = list![];
+    pub fn new(this, private answer: ?"string") {}
+    pub fn send(this, message: Message, max_tokens "maxTokens": "int" = 100) -> "array" {
+        this.attr("calls").append(&message);
+        if (this.attr("answer").op("===", Null)) {
+            RuntimeException::new("no answer").throw();
+        }
+        for (index, line) in (message.attr("lines")) {
+            this.attr("calls").append(&line);
+        }
+        list![]
+    }
+}).now();
+```
+
+Its methods run in PHP. They have their parameters and `this`, and no variable of the test: give the
+class what it needs, as `&answer` here. A type is a class or the text of any other, with `?` before it
+when it can be null. The literal after a name is its name in PHP, when camelCase does not give it.
+A condition and a list have parentheses. `let`, `=`, `+=`, `if`, `else if`, `while`, `for`, `try`,
+`catch (error: Type)`, `finally`, `return`, `continue`, `break` and `unset(...)` are PHP's.
+
+A function with statements is a closure of Rust that PHP calls. Its signature is what PHP sees, and
+its body has the variables of the test:
+
+```rust
+let count = Shared::new(0);
+DB::listen(rust_fn!((query) use (&count) {
+    if text_contains(query.attr("sql"), "\"permissions\"") {
+        count += 1;
+    }
+})).now();
+```
+
+`use (&count)` shares the variable, which is a `Shared`: `count.get()`, `count.set(...)`, `+=` and
+`-=`. Without `&` the closure has its value of that moment, and `use (row as other)` gives it another
+name. A body that ends in `()` returns null, and any other ends in `Ok(value)`. A body that uses the
+test takes it first, `rust_fn!(app, (id: "int") { ... })`, and one with expectations has
+`use (checks)`. A parameter `&items` changes the variable of the caller with `items.set(...)`.
+
+PHP runs these functions, which `php_fn!` writes:
+
+- One expression, `php_fn!((user: User) => user.attr("name"))`: it goes to PHP once, and not back to
+  Rust for each row.
+- One that calls `once()`, which remembers its result by the function that calls it.
+- One that uses `unset` or `echo`, or the `$this` of the object that PHP binds to it.
+- The methods of `php_class!`, whose statements a `php_fn!((...) { ... })` can also have.
+
+What has no form in Rust stays in `php!(app, "...")`: `[$first, $second] = $pair` inside a function
+that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it.
+
+## Models in Rust
+
+`models` writes the application's Eloquent models as models of laravel-rust:
+
+```bash
+cargo laravel-test models ../backend ../backend-rust/src
+```
+
+It boots the application, so its environment must name a database that is already migrated; it only
+reads from it. It writes `models/`, `enums.rs`, `dates.rs`, `fake.rs` and `report.json`, and adds no
+`mod` lines to your crate. A file without its first line, `// Generated by ...`, is yours: it stays,
+and the report says so.
+
+| From PHP | In Rust |
+| --- | --- |
+| Columns, casts, enums, `$hidden`, `$attributes` | Typed fields, enums and `Hooks::creating` |
+| `belongsTo`, `hasOne`, `hasMany`, `belongsToMany` | Relationship fields, with their filters |
+| `morphMany`, `morphOne` | `#[has_many]` and `#[has_one]` filtered by the type, by any key |
+| `morphTo` | A method that returns a `Morphable`, the enum of the morph map |
+| Through relations, polymorphic many to many | A method that returns the query |
+| Scopes made of `where` | Functions that return a `Condition` |
+| Factories and their states | `#[factory]` and its methods |
+| A state that runs queries or creates rows | An `async` method that returns `laravel::Result<Self>` |
+| `afterCreating` in a state | `after_creating` |
+| Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
+| Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
+| `creating`, `saving` and `updating`, in closures and observers | `Hooks::creating` and `Hooks::updating`, with the methods and services that they call |
+| `afterMaking` in `configure()` | `Hooks::creating`, for the rows of the factory alone |
+
+`report.json` lists what has no translation, each with its reason: observers, casts to classes,
+accessors and factory values that need a service, the configuration or the session, observers of
+what happens after a write, and states that read what earlier states gave. Nothing is left out without a line there. `difference` marks what is translated and behaves otherwise, such as
+a relation without its order.
+
+Eloquent stores dates in `app.timezone`, and laravel-rust reads and writes UTC. The models hold the
+stored text, `Hooks` writes `created_at` and `updated_at` in that timezone, and `dates.rs` converts.
+An `insert`, an `upsert` or an update of a query runs no hooks: give them `dates::now_as_stored()`. A
+column whose default is `CURRENT_TIMESTAMP` takes the timezone of the connection.
+
+When a factory computes a column from another one, overriding only the second stops with
+`... is computed from its ...: give both`: laravel-rust does not say what a value was overridden with.
+`with_subscription_id(id)` on the factory gives such a column and computes the others again.
+`afterCreating` changes the row and not the model that `create` returned: call `refresh()` to see them.
+A factory with `afterMaking` marks its rows with a date that no row has, `dates::MARK`, in
+`created_at`, `updated_at` and `deleted_at`. The hook of the model takes the mark away and completes
+the row. `insert()` runs no hooks, so it fails with such a factory, and a test that gives the three
+dates turns `afterMaking` off.
+
+An observer is translated whole or not at all. In a hook nobody is logged in, so what it takes from
+`Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
 
 ## Against the application in Rust
 
