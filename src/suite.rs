@@ -2116,6 +2116,18 @@ struct Outcome {
     places: BTreeMap<(usize, String), (PathBuf, usize)>,
 }
 
+// The batches whose PHP ended with an error that no failed case explains.
+fn broken_batches(batches: &[PathBuf], queue: &Path, outcome: &Outcome) -> Vec<String> {
+    let name = |batch: &PathBuf| batch.file_name().map(|n| n.to_string_lossy().into_owned());
+    batches
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| queue.join(format!("{index}.time.broken")).is_file())
+        .filter(|(index, _)| !outcome.failed.iter().any(|(failed, _)| failed == index))
+        .filter_map(|(_, batch)| name(batch))
+        .collect()
+}
+
 fn read_results(log: &Path) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     let mut batch: Option<usize> = None;
@@ -2768,6 +2780,13 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         pools,
         env!("CARGO_PKG_VERSION")
     ));
+    let broken = broken_batches(&suite.batches, queue.path(), &outcome);
+    if !broken.is_empty() {
+        report_line(&format!(
+            "The run failed because PHP ended with an error in batches where no case failed: {}",
+            broken.join(", ")
+        ));
+    }
     if recording && let Some(path) = &o.tia_map {
         // A map of another kind or version is started over.
         let mut map = recorded_map(path).unwrap_or_default();
@@ -3571,9 +3590,9 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cases, Owed, Ran, Suite, Timings, case_millis, case_work, digest, excludes_groups, ini,
-        learn, load, options, parse_size, pools_for, processes, prune_cache, read_results,
-        read_timings, replace, reuse, settle, to_run,
+        Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_millis, case_work, digest,
+        excludes_groups, ini, learn, load, options, parse_size, pools_for, processes, prune_cache,
+        read_results, read_timings, replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -3810,6 +3829,20 @@ mod tests {
 
     fn timings(value: Value) -> Timings {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn names_the_batches_whose_php_broke_without_a_failed_case() {
+        let queue = tempfile::tempdir().unwrap();
+        for index in [0, 2] {
+            std::fs::write(queue.path().join(format!("{index}.time.broken")), "").unwrap();
+        }
+        let batches = ["out/A-1", "out/B-1", "out/C-1"].map(std::path::PathBuf::from);
+        let outcome = Outcome {
+            failed: vec![(0, "case_f0_0".into())],
+            ..Outcome::default()
+        };
+        assert_eq!(broken_batches(&batches, queue.path(), &outcome), ["C-1"]);
     }
 
     #[test]

@@ -1144,7 +1144,21 @@ pub fn skip_case(reason: Value) -> Result<()> {
     let Text(bytes) = reason else {
         return Err("skip reason must be text".into());
     };
-    Err(Box::new(Skipped(String::from_utf8(bytes)?)))
+    let skipped = Skipped(String::from_utf8(bytes)?);
+    // The test can still catch this. Keep its application until the end of the case tells.
+    SKIPPED.set(Application::current().ok());
+    Err(Box::new(skipped))
+}
+
+thread_local! {
+    static SKIPPED: std::cell::RefCell<Option<Application>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the application of a skipped case as that of one that passed: with its teardown. PHP would
+/// take a connection that only closes for a case that broke, and its process would end with an error.
+#[allow(dead_code)]
+pub fn end_skipped() -> Result<()> {
+    SKIPPED.take().map_or(Ok(()), Application::finish)
 }
 
 pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
@@ -1703,6 +1717,8 @@ impl Application {
 
     // `alone`: the case never runs in a process that another case used or will use.
     fn open_slot(bindings: Option<&std::path::Path>, name: &str, alone: bool) -> Result<Self> {
+        // Outside a batch, nobody ended the previous case if it was skipped. It holds its slot until now.
+        SKIPPED.take();
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
