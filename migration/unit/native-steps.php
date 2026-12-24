@@ -930,7 +930,7 @@ final class RustSteps
     {
         $taken = self::taken();
         $mask = RustSource::mask($code);
-        preg_match_all('~\bfn (\w+)|\blet (?:mut )?(\w+)|\b(\w+): (?:&|Value)|[|(,] *(?:mut )?([a-z_]\w*) *(?=[|,)])~',$mask,$found);
+        preg_match_all('~\bfn (\w+)|\blet (?:mut )?(\w+)|\bfor (\w+) in\b|\b(\w+): (?:&|Value)|[|(,] *(?:mut )?([a-z_]\w*) *(?=[|,)])~',$mask,$found);
         $bound = array_filter(array_merge(...array_slice($found,1)));
         $methods = self::names($this->methods,[...$taken['Php'],...$taken['Subject']]);
         $functions = self::names($this->functions,[...$taken['items'],...$bound,'app','checks'],true);

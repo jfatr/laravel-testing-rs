@@ -1356,6 +1356,8 @@ impl RecordChecks for Checks {
 thread_local! {
     // The case this thread runs. The batch runner sets it before each one.
     pub static CASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    // Whether the file of this case declares strict types. The batch runner sets it before each one.
+    pub static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // How long the case waited for a PHP process. It is not part of its duration.
     pub static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     pub static CURRENT: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<Connection>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };

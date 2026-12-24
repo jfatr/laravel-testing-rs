@@ -582,10 +582,6 @@ impl From<Php> for Value {
     }
 }
 
-thread_local! {
-    /// Whether the file of this case declares strict types. The batch sets it before each case.
-    pub static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 const EVALUATE: usize = 20;
 
 /// Runs an expression: in Rust when it only reads what Rust has already, and in the backend otherwise.
@@ -874,9 +870,9 @@ pub trait Subject {
     }
     /// An object of the class that this names.
     fn construct(&self, args: Vec<(&str, Php)>) -> Php {
-        let mut php = Php::new("(new ", Vec::new());
+        let mut php = Php::new("(new (", Vec::new());
         php._add("", self.as_php());
-        php._arguments(args)._then(")")
+        php._then(")")._arguments(args)._then(")")
     }
     /// The name of its class: `$user::class`.
     fn class_of(&self) -> Php {

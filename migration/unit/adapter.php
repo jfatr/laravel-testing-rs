@@ -1389,6 +1389,8 @@ final class TemporaryFiles
             if ($text===false) { $code = null; break; }
             $code .= $text;
         }
+        // The Rust of the batch writes the same calls, as `TemporaryFiles::remove(…)`.
+        if ($code!==null) $code .= (string)@file_get_contents($batch.'/tests.rs');
         if ($code!==null && !preg_match('/\b(?:TemporaryFiles|FixtureStreams|FixtureEnvironment|FixtureChild)::/',$code)) return;
         // Names only: a stat per entry costs ten times more. A name that existed before
         // stays refused, even if the application replaces it.
@@ -2048,13 +2050,18 @@ function expression(string $code, bool $strict): \Closure
 {
     static $known = [];
     return $known[$strict][$code] ??= (static function () use ($code,$strict): \Closure {
+        // Laravel's once() remembers nothing for evaluated code, and tells calls apart by the variables
+        // that the closure uses: each value has its own. Mockery's ->once() does not matter.
+        $once = \preg_match('/(?<![>:\w$])once\(/',$code)===1;
         $argument = 0;
-        $php = \preg_replace_callback("/[\1\2]/",static function ($m) use (&$argument): string {
-            return $m[0]==="\2" ? 'context()' : '$args['.$argument++.']';
+        $php = \preg_replace_callback("/[\1\2]/",static function ($m) use (&$argument,$once): string {
+            if ($m[0]==="\2") return 'context()';
+            return $once ? '$_arg_'.$argument++ : '$args['.$argument++.']';
         },$code);
-        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (array $args): mixed { return '.$php.'; };';
+        $values = $once ? "\\extract(\$args,EXTR_PREFIX_ALL,'_arg'); " : '';
+        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (array $args): mixed { '.$values.'return '.$php.'; };';
         // The application can open the file where an exception starts, and evaluated code has none.
-        return \preg_match('/\(throw |Exception|Error/',$php) ? expressionFile($php) : eval($php);
+        return $once || \preg_match('/\(throw |Exception|Error/',$php) ? expressionFile($php) : eval($php);
     })();
 }
 
