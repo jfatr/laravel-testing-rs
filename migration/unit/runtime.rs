@@ -1680,7 +1680,7 @@ impl Application {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some()
             && std::env::var_os("UNIT_OCTANE_CHANNELS").is_some()
         {
-            return Self::start_case(name);
+            return Self::open_slot(None, name, true);
         }
         Self::isolated()
     }
@@ -1698,6 +1698,11 @@ impl Application {
     }
 
     pub fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
+        Self::open_slot(bindings, name, false)
+    }
+
+    // `alone`: the case never runs in a process that another case used or will use.
+    fn open_slot(bindings: Option<&std::path::Path>, name: &str, alone: bool) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -1713,9 +1718,14 @@ impl Application {
             // Two binaries can share the slots. Wait for one that the other gives back.
             let shared = std::env::var_os("UNIT_OCTANE_SHARED").is_some();
             let asked = std::time::Instant::now();
+            // Such a case ends the process that this thread kept for shared cases, and takes its slot.
+            let alone = alone && std::env::var_os("UNIT_OCTANE_MIXED").is_some();
             loop {
                 let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-                let available = if reuse { idle.pop() } else { None };
+                let mut available = if reuse { idle.pop() } else { None };
+                if alone {
+                    available = None;
+                }
                 if let Some(mut channel) = available {
                     drop(idle);
                     WAITED.set(asked.elapsed());
