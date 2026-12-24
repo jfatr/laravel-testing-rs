@@ -20,6 +20,8 @@ mod factories {
     pub static MODELS: &[super::rust_backend::ModelInfo] = &[];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[];
+    pub static ANCESTORS: &[(&str, &[&str])] = &[];
+    pub static QUEUED_LISTENERS: &[&str] = &[];
 }
 mod signatures {
     pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[];
