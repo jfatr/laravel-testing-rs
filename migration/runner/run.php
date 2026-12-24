@@ -87,8 +87,6 @@ try {
         touch("$queue/prepare.failed");
         throw $error;
     }
-    // From now on a case can read the template.
-    touch("$queue/copied");
     gc_collect_cycles();
     gc_mem_caches();
     Suite::dropOldDatabases($app);

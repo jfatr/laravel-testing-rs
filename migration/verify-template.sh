@@ -183,9 +183,35 @@ PHP
 }
 changes Path "\$app['migrator']->path(\$app->basePath('more-migrations'));"
 changes Reversed "(function () { \$this->paths = array_reverse(\$this->paths); })->call(\$app['migrator']);"
+# As in a run with --tia-record, which records what each case runs.
+changes Recorded "putenv('UNIT_TIA_DIR='.sys_get_temp_dir());"
 changes Config "\$app['config']->set('app.name', 'Another');"
 changes Listener "\$app['events']->listen(\\Illuminate\\Database\\Events\\SchemaLoaded::class, fn () => null);"
 changes Connected "\$app['db']->select('select 1');"
+cat > app/tests/BeforeTestCase.php <<'PHP'
+<?php
+
+namespace Tests;
+
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
+use Illuminate\Support\Facades\DB;
+
+abstract class BeforeTestCase extends TestCase
+{
+    use RefreshDatabase;
+
+    // It commits a row that migrate:fresh drops, and leaves no connection that tells it.
+    protected function beforeRefreshingDatabase()
+    {
+        if (RefreshDatabaseState::$migrated) {
+            return;
+        }
+        DB::table('users')->insert(['name' => 'Before', 'email' => 'before@example.org', 'password' => 'x']);
+        DB::purge();
+    }
+}
+PHP
 cat > app/tests/OwnArtisanTestCase.php <<'PHP'
 <?php
 
@@ -242,9 +268,11 @@ uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Featur
 uses(Tests\TestCase::class, LazilyRefreshDatabase::class)->in('Feature/Lazy', 'Feature/Order/FirstTest.php');
 uses(Tests\SeededTestCase::class, RefreshDatabase::class)->in('Feature/Seeded');
 uses(Tests\CustomTestCase::class)->in('Feature/Custom');
+uses(Tests\BeforeTestCase::class)->in('Feature/Before');
 uses(Tests\TestCase::class)->in('Feature/Mixed/FirstTest.php', 'Feature/Order/SecondTest.php', 'Feature/Own');
 uses(Tests\PathTestCase::class, RefreshDatabase::class)->in('Feature/Path');
 uses(Tests\ReversedTestCase::class, RefreshDatabase::class)->in('Feature/Reversed');
+uses(Tests\RecordedTestCase::class, RefreshDatabase::class)->in('Feature/Recorded');
 uses(Tests\ConfigTestCase::class, RefreshDatabase::class)->in('Feature/Config');
 uses(Tests\ListenerTestCase::class, RefreshDatabase::class)->in('Feature/Listener');
 uses(Tests\ConnectedTestCase::class, RefreshDatabase::class)->in('Feature/Connected');
@@ -278,7 +306,7 @@ counts Custom/CustomTest.php "'Custom'"
 counts Mixed/SecondTest.php ''
 counts Later/LaterTest.php ''
 counts Order/ThirdTest.php ''
-for name in Path Reversed Config Listener Connected OwnArtisan LateSeed Hooks; do counts "$name/${name}Test.php" ''; done
+for name in Path Reversed Recorded Config Listener Before Connected OwnArtisan LateSeed Hooks; do counts "$name/${name}Test.php" ''; done
 cat > app/tests/Feature/Order/FirstTest.php <<'PHP'
 <?php
 
@@ -326,6 +354,9 @@ it('commits a row', function () {
 });
 PHP
 done
+# By far the longest, also on a busy machine: the next run starts it first.
+sed -i.bak 's/usleep(300000)/usleep(2000000)/' app/tests/Feature/Own/OwnTest.php
+rm app/tests/Feature/Own/OwnTest.php.bak
 
 config() {
     cat > "$1.toml" <<TOML
@@ -392,7 +423,7 @@ expect plain 1 --workers 1 tests/Feature/Seeded
 expect plain 1 --workers 1 tests/Feature/Custom
 expect seeded 2 --workers 1 tests/Feature/Plain
 expect seeded 0 --workers 1 tests/Feature/Seeded
-for name in Path Reversed Config Listener OwnArtisan Hooks; do expect plain 1 --workers 1 "tests/Feature/$name"; done
+for name in Path Reversed Recorded Config Listener Before OwnArtisan Hooks; do expect plain 1 --workers 1 "tests/Feature/$name"; done
 sed -i.bak 's|<env name="APP_ENV"|<env name="BUILT_WITH" value="1"/><env name="APP_ENV"|' app/phpunit.xml
 expect plain 1 --workers 1 tests/Feature/Plain # The template.
 # Another role builds it again, though only the shell names it.
@@ -409,6 +440,8 @@ BUILT_FOR=two expect plain 1 --workers 1 tests/Feature/Plain
 echo 'ONLY_HERE=one' >> app/.env
 expect plain 1 --workers 1 tests/Feature/Plain # The file changed.
 ONLY_HERE=two expect plain 1 --workers 1 tests/Feature/Plain
+expect plain 1 --workers 1 tests/Feature/Plain
+ONLY_HERE= expect plain 1 --workers 1 tests/Feature/Plain # Empty is a value too.
 # A named pipe that nobody writes to: reading it would not end.
 mv app/.env app/.env.file
 mkfifo app/.env
@@ -436,7 +469,7 @@ expect direct 1 --workers 1 tests/Feature/Direct # The row is not in the copies,
 expect linked 2 --workers 1 tests/Feature/Direct
 expect linked 1 --workers 1 tests/Feature/Direct
 expect broken 3 --workers 1 tests/Feature/Plain # The template and both cases.
-expect silent 2 --workers 1 tests/Feature/Plain # The same.
+expect silent 3 --workers 1 tests/Feature/Plain # The same.
 echo 'Verified that a later process uses the database again only when no case changed it'
 
 # Every change that commits, on a copy of the seeded template.

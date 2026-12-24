@@ -293,11 +293,11 @@ same time and replace Laravel's parallel testing callbacks: a variable or folder
 goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two runs at the same time need a
 different `database`: the second one on this machine stops.
 
-`RefreshDatabase` and `LazilyRefreshDatabase` do not run `migrate:fresh` on a copy that is still what
-the template holds: the case starts with the template's tables and rows. The first process of a
-worker finds it as it was made. A later one compares every table and the catalogs of each database
-with the template, row version by row version (some milliseconds), and sets the sequences to their
-first values: cases that rolled back changed nothing else. Laravel migrates as always when a case
+`RefreshDatabase` and `LazilyRefreshDatabase` do not run `migrate:fresh` on a copy that is still
+what the template held: the case starts with the template's tables and rows. When Laravel is about
+to migrate, once per process, the runner compares every table and the catalogs of each database with
+the template, row version by row version (some milliseconds), and sets the sequences to their first
+values: cases that rolled back changed nothing else. Laravel migrates as always when a case
 committed a change, or when `migrate:fresh` could build something else:
 
 - another seeder, `$dropViews` or `$dropTypes`
@@ -309,7 +309,9 @@ committed a change, or when `migrate:fresh` could build something else:
 - a connection that names one of the `databases` itself, such as in its `url`, and not this
   worker's copy
 - a listener of the migration events
-- large objects in a database whose role is not a superuser, which cannot compare them
+- a run with `--tia-record`, whose map links each case to what its seeders run
+- large objects, or tables with forced row security, in a database whose role is not a superuser and
+  cannot compare them
 
 The `[[fresh]]` files always migrate. Put there a file whose test case changes, before Laravel
 migrates, something else that a migration or a seeder reads, such as a static property: the runner
