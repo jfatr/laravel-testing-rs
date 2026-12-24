@@ -523,6 +523,42 @@ if TMPDIR="$dest/tmp" "$dest/files/run" --nocapture > "$dest/files.log" 2>&1; th
   test "$(cat "$dest/keep")" = unchanged &&
   test -z "$(find "$dest/tmp" -mindepth 1 -print)"; } || { cat "$dest/files.log"; find "$dest/tmp" -mindepth 1; exit 1; }
 
+# In storage/app a test may delete what the application made in this process, and nothing older.
+mkdir -p "$dest/storage/app"
+printf 'unchanged' > "$dest/storage/app/older.txt"
+cat > "$dest/stored-boot.php" <<'PHP'
+<?php
+namespace {
+    function storage_path(string $path = ''): string { return __DIR__.'/storage/'.$path; }
+}
+namespace App {
+    final class Report {
+        public static function write(string $name): string {
+            $path = \storage_path('app/'.$name);
+            file_put_contents($path,'report');
+            return $path;
+        }
+    }
+}
+PHP
+cat > "$dest/stored.php" <<'PHP'
+<?php
+test('deletes the file that the application made',function(){
+    $path = \App\Report::write('new.txt');
+    @unlink($path);
+    expect(file_exists($path))->toBeFalse();
+});
+PHP
+sed 's/new.txt/older.txt/' "$dest/stored.php" > "$dest/stored-older.php"
+for name in stored stored-older; do
+    php migration/unit.php "$dest/$name.php" "$dest/$name"
+    rustc --edition 2021 --test -D warnings "$dest/$name/tests.rs" -o "$dest/$name/run"
+done
+UNIT_BOOTSTRAP="$dest/stored-boot.php" "$dest/stored/run"
+if UNIT_BOOTSTRAP="$dest/stored-boot.php" "$dest/stored-older/run" > "$dest/stored.log" 2>&1; then exit 1; fi
+grep -q 'Expected a case-local temporary file' "$dest/stored.log"
+test -f "$dest/storage/app/older.txt"
+
 cat > "$dest/private-stream.php" <<'PHP'
 <?php
 const ERROR_TEXT = 'example';

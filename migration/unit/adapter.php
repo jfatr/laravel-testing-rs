@@ -202,7 +202,9 @@ final class FixtureCertificates
                     !isset(self::$publicKeys[hash('sha256',$args[2])])) throw new \Error('Expected a case-local public key');
                 return openssl_verify($args[0],$args[1],$args[2],OPENSSL_ALGO_SHA256);
             case 'openssl_x509_parse':
-                if (!is_string($args[0]) || !isset(self::$certificates[hash('sha256',$args[0])]))
+                // A certificate in PEM text is public. A path, or anything else, still has to be a fixture.
+                if (!is_string($args[0]) || (!str_starts_with($args[0],"-----BEGIN CERTIFICATE-----\n") &&
+                    !isset(self::$certificates[hash('sha256',$args[0])])))
                     throw new \Error('Expected a case-local certificate');
                 return openssl_x509_parse($args[0],$args[1] ?? true);
             case 'openssl_pkey_export':
@@ -1412,6 +1414,18 @@ final class TemporaryFiles
             (!file_exists($path) || (is_file($path) && stat($path)['nlink']===1));
     }
 
+    // A file that the application has made in its own storage/app since this process started.
+    // It asks for the birth time, which PHP does not know: the ctime of an older file renews.
+    private static function stored(string $path): bool
+    {
+        $root = function_exists('storage_path') ? realpath(\storage_path('app')) : false;
+        if (!$root || str_contains($path,"\0") || is_link($path) || !is_file($path)) return false;
+        $path = realpath(dirname($path)).'/'.basename($path);
+        if (!str_starts_with($path,$root.'/') || stat($path)['nlink']!==1 || fileowner($path)!==posix_geteuid()) return false;
+        $birth = (int)shell_exec((PHP_OS_FAMILY==='Darwin' ? '/usr/bin/stat -f %B ' : 'stat -c %W ').escapeshellarg($path));
+        return $birth>=($_SERVER['REQUEST_TIME'] ?? PHP_INT_MAX);
+    }
+
     public static function check(string $path): void
     {
         $dir = self::$directory;
@@ -1430,6 +1444,7 @@ final class TemporaryFiles
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
             (file_exists($path) && (!is_file($path) || stat($path)['nlink'] !== 1))) {
+            if (self::stored($path)) return;
             throw new \Error("Expected a case-local temporary file, not $path");
         }
     }
@@ -1615,9 +1630,21 @@ function testDiskPath(string $file): string
     return $file;
 }
 
+// A file at the root of a local disk of the application, under a name only this case knows: a UUID.
+function mintedDiskFile(string $file): bool
+{
+    if (!preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:[.][a-z0-9]+)?$/D',basename($file))) return false;
+    $folder = realpath(dirname($file));
+    foreach (\config('filesystems.disks') ?? [] as $disk) {
+        if ($folder && ($disk['driver'] ?? null)==='local' && realpath($disk['root'] ?? '')===$folder) return true;
+    }
+    return false;
+}
+
 function removeFakeDiskFile(string $file): bool
 {
-    $file = testDiskPath($file);
+    if (mintedDiskFile($file)) $file = realpath(dirname($file)).'/'.basename($file);
+    else $file = testDiskPath($file);
     if (!is_file($file) || realpath($file)!==$file || stat($file)['nlink']!==1)
         throw new \LogicException('Expected regular file on testing disk');
     return unlink($file);
@@ -1635,6 +1662,11 @@ function decodeBrowserBlob(string $encoded): string
     $bytes=base64_decode($encoded,true);
     if ($bytes===false) throw new \RuntimeException('Invalid recorded browser file');
     return $bytes;
+}
+
+function throwingFile(string $file, string $test): string
+{
+    return dirname($file)===__DIR__ && in_array(basename($file),['bindings.php','strict.php'],true) ? $test : $file;
 }
 
 function localSha256(string $path): string|false

@@ -21,6 +21,11 @@ class TelescopeUpdate {
     public static function make(string $uuid): self { return new self($uuid); }
 }
 class_alias(TelescopeUpdate::class,'Laravel\\Telescope\\EntryUpdate');
+class RecordedProcess {
+    public string $line;
+    public function __construct(array $command, string $folder) { $this->line = $folder.': '.implode(' ',$command); }
+}
+class_alias(RecordedProcess::class,'Symfony\\Component\\Process\\Process');
 return new class {
     private string $actor;
     public function seed(): void { $this->actor = 'seed:'; }
@@ -673,3 +678,35 @@ compile_suite trees
 grep -qE 'matchingPhpPaths|native_sourceMap' "$dest/trees/bindings.php"
 grep -qE 'foreach \(\$__files as|ArchInspector::phpFilesIn' "$dest/trees/bindings.php"
 UNIT_BOOTSTRAP="$dest/trees-context.php" "$dest/trees/run"
+
+cat > "$dest/forms.php" <<'PHP'
+<?php
+use Symfony\Component\Process\Process;
+test('finds a key and quotes an argument',function(){
+    expect(array_find_key(['a'=>1,'b'=>2],fn(int $n)=>$n===2))->toBe('b');
+    expect(escapeshellarg("it's"))->toBe("'it'\\''s'");
+    expect(constant('App\Grid::SIZE'))->toBe(3);
+});
+test('a ternary can throw',function(){
+    expect(fn()=>\App\Grid::SIZE===3 ? throw new DomainException('three') : null)->toThrow(DomainException::class,'three');
+});
+test('a dataset names the file of a class',function(string $file){
+    expect(is_file($file))->toBeTrue();
+})->with(['context'=>[(new ReflectionClass(\App\Grid::class))->getFileName()]]);
+test('an error names the file that threw it',function(string $file){
+    $caught = null;
+    try { throw new DomainException('here'); } catch (DomainException $error) { $caught = $error; }
+    expect($caught->getFile())->toBe($file);
+})->with(['this test'=>[__FILE__]]);
+test('asks git which files it ignores',function(){
+    $process = new Process(['git','check-ignore','kept.txt'],'/work');
+    expect($process->line)->toBe('/work: git check-ignore kept.txt');
+});
+PHP
+compile_suite forms
+"$dest/forms/run"
+sed -e "s/toBe('b')/toBe('a')/" -e "s/'three')/'four')/" -e 's/toBeTrue()/toBeFalse()/' -e "s/toBe('\/work/toBe('\/other/" \
+    -e "s/'this test'=>\[__FILE__\]/'this test'=>['other.php']/" "$dest/forms.php" > "$dest/forms-mutant.php"
+compile_suite forms-mutant
+if "$dest/forms-mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 5 failed' "$dest/errors"

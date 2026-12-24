@@ -42,7 +42,7 @@ final class PestCompiler
         'T_DOUBLE_ARROW','T_DOUBLE_COLON','T_ELSEIF','T_FINAL','T_FN','T_FUNCTION','T_IF','T_LNUMBER',
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
-        'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1',
+        'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1','OPENSSL_CMS_DETACHED','OPENSSL_CMS_BINARY','OPENSSL_ENCODING_DER',
         'IMAGETYPE_JPEG','FILTER_VALIDATE_BOOL','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
@@ -57,7 +57,7 @@ final class PestCompiler
     private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
-        'array_find','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
+        'array_find','array_find_key','constant','escapeshellarg','openssl_x509_export_to_file','openssl_cms_sign','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
         'pack','substr_replace','preg_replace_callback','getimagesizefromstring','get_declared_classes',
         'ord','report','once','class_implements','iterator_count','class_uses','rescue','memory_reset_peak_usage','memory_get_usage','memory_get_peak_usage','getcwd',
         'token_get_all','crc32','e','glob','is_resource','ctype_alpha','ctype_upper','ctype_digit','version_compare',
@@ -223,7 +223,7 @@ final class PestCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
         return '\\'.$name;
     }
 
@@ -645,7 +645,9 @@ final class PestCompiler
         foreach ($checks as $check) {
             $method = (string)$check->name;
             if ($this->testingApi && $this->nativeCheck($check,$response,$http)) continue;
-            if (count($checks)===1 && preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method)) {
+            if (count($checks)===1 && (preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method) ||
+                (called($x,['app','resolve']) && count($x->args)===1 && ($service=$x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
+                    $service->class instanceof Name && str_starts_with($this->name($service->class,true),'\\App\\')))) {
                 // An application precondition is not a test assertion.
                 return $this->call('applicationGuard($args[0],'.var_export($method,true).')',$check,[$response]);
             }
@@ -1015,6 +1017,10 @@ final class PestCompiler
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
         }
+        // An error thrown by the test itself comes from the generated file: name the test, as PHP does.
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='getFile' && !$x->args &&
+            $x->var instanceof E\Variable && $this->sourcePath && ($source=realpath($this->sourcePath)))
+            return $this->invoke('throwingFile($args[0]->getFile(),$args[1])',[$this->value($x->var),$this->value(new S\String_($source))]);
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
             in_array((string)$x->name,['getData','getDataFields','saveAs'],true)) {
             $save = (string)$x->name==='saveAs';
@@ -1136,6 +1142,12 @@ final class PestCompiler
         }
         if ($x instanceof E\New_ && $x->class instanceof Name &&
             ($this->imports[strtolower((string)$x->class)] ?? null)==='Symfony\\Component\\Process\\Process') {
+            // Asking git about the repository changes nothing: it runs as in PHP.
+            if (count($x->args)===2 && ($command=$x->args[0]->value ?? null) instanceof E\Array_ && count($command->items)>2 &&
+                ($command->items[0]?->value->value ?? null)==='git' && ($command->items[1]?->value->value ?? null)==='check-ignore' &&
+                !array_filter($command->items,static fn($item)=>!$item || $item->unpack || $item->key || $item->byRef)) {
+                return $this->invoke('new \\Symfony\\Component\\Process\\Process($args[0],$args[1])',array_map($this->value(...),argsOf($x,2)));
+            }
             [$command] = argsOf($x,1);
             if ($command instanceof E\StaticCall && $command->class instanceof Name &&
                 str_starts_with($this->name($command->class),'\\App\\') && $command->name instanceof Identifier &&
@@ -1194,7 +1206,7 @@ final class PestCompiler
             if ($key instanceof S\String_ && (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$key->value) ||
                 in_array($key->value,['CODEX_HOME','ALL_PROXY'],true)) && $key->getAttribute('restoreOnly'))
                 return $this->invoke('FixtureEnvironment::reserve($args[0])',[$this->value($key)]);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && (str_starts_with($key->value,'ARCH_') || preg_match('/^[A-Z]+_EVAL_(ENABLED|ITERATIONS|SCENARIO|MODEL|VERBOSE|NO_CACHE)$/D',$key->value) || in_array($key->value,['HOME','USER','PATH','QUEUE_FAILED_DRIVER'],true))),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*$/D',$key->value)),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -1330,7 +1342,7 @@ final class PestCompiler
             }
             return $this->checkedType($fn->returnType,$raw);
         }
-        if (called($x,['throw_unless','function_exists'])) return $this->call('\\'.$x->name,$x);
+        if (called($x,['throw_if','throw_unless','function_exists'])) return $this->call('\\'.$x->name,$x);
         if (called($x,['serialize']) && count($x->args)===1 && ($new=$x->args[0]->value ?? null) instanceof E\New_ &&
             $new->class instanceof Name && str_starts_with($this->name($new->class,true),'\\App\\Jobs\\')) {
             argsOf($x,1);
@@ -1644,8 +1656,10 @@ final class PestCompiler
             if ($path instanceof E\ConstFetch) $path=$this->constants[(string)$path->name] ?? $path;
             $base=called($x->expr,['base_path']);
             if ($base) {
-                must($path instanceof S\String_ && str_starts_with($path->value,'database/'),$x,'literal database path');
-                $path=new S\String_(substr($path->value,9));
+                $start=$path instanceof E\BinaryOp\Concat ? $path->left : $path;
+                must($start instanceof S\String_ && str_starts_with($start->value,'database/'),$x,'literal database path');
+                $start=new S\String_(substr($start->value,9));
+                $path=$path instanceof E\BinaryOp\Concat ? new E\BinaryOp\Concat($start,$path->right) : $start;
             }
             if (($path instanceof S\String_ && preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) ||
                 ($path instanceof S\InterpolatedString && count($path->parts)===2 &&
@@ -1656,7 +1670,8 @@ final class PestCompiler
                 return $this->invoke('loadMigration($args[0],'.($base?'true':'false').')',[$this->value($path)]);
             }
             must(($path instanceof S\String_ && preg_match('~^operations/[a-zA-Z0-9_-]+[.]php$~D',$path->value)) ||
-                ($path instanceof S\InterpolatedString && count($path->parts)===2 &&
+                ($path instanceof S\InterpolatedString &&
+                    (count($path->parts)===2 || (count($path->parts)===3 && ($path->parts[2]->value ?? null)==='.php')) &&
                     ($path->parts[0]->value ?? null)==='operations/' && $path->parts[1] instanceof E\Variable) ||
                 ($path instanceof E\BinaryOp\Concat && $path->left instanceof S\String_ &&
                     $path->left->value==='operations/' && $path->right instanceof E\Variable),
@@ -3918,7 +3933,7 @@ final class PestCompiler
                 must(($subject instanceof E\ArrowFunction || $subject instanceof E\Closure) && !$subject->params && !$subject->attrGroups &&
                     !$subject->byRef && ($subject instanceof E\ArrowFunction || !$subject->returnType || ($subject->returnType instanceof Identifier && in_array((string)$subject->returnType,['mixed','void'],true))) &&
                     ($subject instanceof E\Closure || $subject->expr instanceof E\MethodCall ||
-                        $subject->expr instanceof E\NullsafeMethodCall || $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ ||
+                        $subject->expr instanceof E\NullsafeMethodCall || $subject->expr instanceof E\PropertyFetch || $subject->expr instanceof E\Match_ || $subject->expr instanceof E\Ternary ||
                         $subject->expr instanceof E\Array_ || $subject->expr instanceof E\Throw_ || $subject->expr instanceof E\StaticCall || $subject->expr instanceof E\New_ || $subject->expr instanceof E\FuncCall),
                     $subject,'unsupported exception callback');
                 $inspect = null;
@@ -4450,6 +4465,17 @@ final class PestCompiler
             [$length] = argsOf($value,1);
             return $length instanceof S\Int_ && $length->value>0 && $length->value<=1024;
         }
+        // A keyed row is built inside its case, where the test classes and the application are loaded.
+        if ($value instanceof E\StaticCall && $value->class instanceof Name && $value->name instanceof Identifier &&
+            str_starts_with($this->name($value->class,true),'\\Tests\\')) {
+            $built = true;
+            foreach ($value->args as $arg) $built = $built && $arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->unpack &&
+                !$arg->byRef && ($this->literalValue($arg->value) || $this->datasetBuilder($arg->value));
+            if ($built) return true;
+        }
+        if ($value instanceof E\MethodCall && !$value->args && $value->name instanceof Identifier && (string)$value->name==='getFileName' &&
+            $value->var instanceof E\New_ && $value->var->class instanceof Name && $this->name($value->var->class,true)==='\\ReflectionClass')
+            return count($value->var->args)===1 && $value->var->args[0]->value instanceof E\ClassConstFetch;
         if (called($value,['uniqid']) && !$value->args) return true;
         if (called($value,['now','today']) && !$value->args) return true;
         if ($value instanceof E\FuncCall && $value->name instanceof Name && $value->name->isUnqualified() &&
