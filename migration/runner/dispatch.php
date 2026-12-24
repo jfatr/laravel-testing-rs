@@ -74,8 +74,10 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                         serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
                     }
                     fclose($notify);
-                    if ($batch['reuse']) fclose($out);
-                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$batch['reuse'] ? null : $out];
+                    // Only the child knows which case it got. One that runs alone ends with this process's ok.
+                    $shared = $batch['reuse'] && empty($batch['alone']);
+                    if ($shared) fclose($out);
+                    $children[$i] = ['pid'=>$pid,'notify'=>$watch,'output'=>$shared ? null : $out];
                 }
             }
         }
@@ -107,6 +109,7 @@ function startBatch(string $dir, int $slots, array $batch): array
     putenv('UNIT_OCTANE_SUITE='.$batch['index']);
     putenv('UNIT_OCTANE_CHANNELS=1');
     putenv('UNIT_OCTANE_SHARED=1');
+    putenv(empty($batch['alone']) ? 'UNIT_OCTANE_MIXED' : 'UNIT_OCTANE_MIXED=1');
     putenv(isset($batch['millis']) ? 'UNIT_CASE_MILLIS='.$batch['millis'] : 'UNIT_CASE_MILLIS');
     // Two binaries can run at once. Keep the output of each together for the result reader.
     $log = tmpfile();
@@ -147,11 +150,17 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         if (!preg_match("/^keep $index (case_[a-z0-9_]+)\\n$/D",(string)$command,$match)) {
             throw new \RuntimeException('Expected a named test case');
         }
+        $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;
         putenv("UNIT_OCTANE_SLOT=$slot");
         putenv('UNIT_CASE_LIMITS='.($batch['limits'] ?? '[]'));
         [$worker,$context,$spawn] = (static fn()=>require $bootstrap)();
+        // A binary that sent such a case here would let it change the process of the cases after it.
+        if ($reuse && !empty($batch['alone'])) $context = static function ($app, string $case, string $directory) use ($context,$batch) {
+            if (isset($batch['alone'][$case])) throw new \LogicException("$case needs a process of its own");
+            return $context ? $context($app,$case,$directory) : null;
+        };
         if ($reuse) serveBatch($worker,[$in,$out],$bindings,$context,(string)$index,$match[1]);
         $private = $spawn && $spawn($match[1],dirname($bindings));
         if ($private && (Suite::config()['isolated']!=='fork' || Suite::fresh($match[1],dirname($bindings)))) {

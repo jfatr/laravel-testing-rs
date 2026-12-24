@@ -68,6 +68,9 @@ struct Config {
     isolated: String,
     #[serde(default = "yes")]
     cached_boot: bool,
+    /// A case that needs its own PHP process leaves the other cases of its batch in the shared one.
+    #[serde(default)]
+    split_isolated: bool,
     /// The code generator of the compiled tests: "forge", where a release of it is known, or "llvm".
     #[serde(default = "forge")]
     codegen: String,
@@ -2636,6 +2639,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "unprepared": config.unprepared,
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
+        "split_isolated": config.split_isolated,
         "shared": config.shared,
         "fresh": config.fresh,
         "limits": config.limits,
