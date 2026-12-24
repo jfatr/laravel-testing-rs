@@ -63,7 +63,8 @@ base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database-sqlite"] }
 # The 0.3.0 of crates.io came before the mobile API, which is only in the repository:
-# https://github.com/jfatr/laravel-browser-rs/pull/10. Use a release that has it before publishing.
+# https://github.com/jfatr/laravel-browser-rs/pull/10. Use a release that has it before
+# publishing, and take the patch for applications out of README.md.
 laravel-browser-rs = { version = "0.3.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "f7a9fa8dac922177762eb9653b96e76477d13f61" }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
