@@ -619,11 +619,12 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
         if !file.compiled(compile) {
             continue;
         }
+        let uses = source::file_php_uses(&code)?;
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
         writeln!(
             rust,
-            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}"
+            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\npub const PHP_USES: &[&str] = &{uses:?};\n{code}\n}}"
         )?;
         for (function, name, test) in &file.cases {
             let call = if code.contains(&format!("pub async fn {function}(")) {
@@ -633,7 +634,7 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
             };
             writeln!(
                 rust,
-                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}"
+                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, f{index}::PHP_USES, {call});\n}}"
             )?;
         }
     }
@@ -1002,7 +1003,11 @@ mod tests {
     fn modules_leave_out_files_but_not_their_functions() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ATest.rs"), "use super::*;\nphp_items!(r#\"\n//functions\nfunction helper_of_a(int $x) { return $x; }\n\"#);\npub fn it_a() {}\n").unwrap();
-        fs::write(dir.path().join("BTest.rs"), "pub fn it_b() {}\n").unwrap();
+        fs::write(
+            dir.path().join("BTest.rs"),
+            "php_use! {\n    App::Jobs::B;\n}\npub fn it_b() {}\n",
+        )
+        .unwrap();
         let paths = ["tests/ATest.php", "tests/BTest.php"].map(String::from);
         let rows = [
             serde_json::json!({"cases": [["it_a", "it a"]]}),
@@ -1018,6 +1023,12 @@ mod tests {
         );
         assert!(
             selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"),
+            "{selected}"
+        );
+        // The evaluator reads the classes a step names by the file's imports.
+        assert!(
+            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B"];"#)
+                && selected.contains(r#"run("it b", application, f1::PHP_USES, f1::it_b);"#),
             "{selected}"
         );
         // The case of BTest can call it.

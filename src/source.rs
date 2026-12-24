@@ -460,6 +460,21 @@ pub fn file_php_functions(code: &str) -> Result<Vec<String>> {
     Ok(functions)
 }
 
+/// The PHP classes a translated file imports in its `php_use!`: its steps name them by their last
+/// segment.
+pub fn file_php_uses(code: &str) -> Result<Vec<String>> {
+    let mut php = Php::default();
+    collect(
+        code,
+        0,
+        &mut php,
+        &mut Default::default(),
+        &mut Default::default(),
+    )?;
+    let [uses, _] = php.uses;
+    Ok(uses)
+}
+
 // The shared functions that this code names, and those that they name in turn.
 fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]) {
     let mut pending = vec![code];

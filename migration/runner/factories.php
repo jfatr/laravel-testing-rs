@@ -3,7 +3,8 @@ declare(strict_types=1);
 
 // Writes factories.rs for tests that run against the application in Rust (unit/backend.rs):
 // what each Eloquent model needs to insert a row (table, key, timestamps, default attributes),
-// each factory's definition and simple states in Rust, and the application's backed enums.
+// each factory's definition and simple states in Rust, the application's backed enums, what its
+// mailables, notifications and jobs extend and implement, and its queued listeners.
 // The PHP of every column stays next to its Rust. A column whose PHP has no Rust form becomes
 // Attr::Php: the factory still works when the test gives that column.
 //
@@ -412,6 +413,7 @@ sort($classes);
 
 $models = [];
 $enums = [];
+$ancestors = [];
 foreach ($classes as $class) {
     try {
         if (enum_exists($class)) {
@@ -419,6 +421,13 @@ foreach ($classes as $class) {
                 foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
             }
             continue;
+        }
+        // What a mailable, a notification or a job is an instance of, as Mail::fake() and Queue::fake() ask.
+        if (class_exists($class) && !(new ReflectionClass($class))->isAbstract() &&
+            (is_subclass_of($class, Illuminate\Contracts\Mail\Mailable::class) || is_subclass_of($class, Illuminate\Notifications\Notification::class) ||
+                is_subclass_of($class, Illuminate\Contracts\Queue\ShouldQueue::class) ||
+                in_array(Illuminate\Foundation\Bus\Dispatchable::class, class_uses_recursive($class), true))) {
+            $ancestors[$class] = [...array_values(class_parents($class)), ...array_values(class_implements($class))];
         }
         // The public constants a class declares (TaskEvent::NOTE), whose values JSON keeps.
         if (class_exists($class) || interface_exists($class)) {
@@ -557,21 +566,56 @@ $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\S
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The application's backed enums and public class constants: class, name and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
 foreach ($enums as [$class, $case, $value]) $rust .= '    ('.rustString($class).', '.rustString($case).', '.rustString($value)."),\n";
+$rust .= "];\n\n/// The application's mailables, notifications and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
+foreach ($ancestors as $class => $of) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $of))."]),\n";
+// After the models, whose observers listen once they boot.
+$rust .= "];\n\n/// The listeners that the application queues, which Queue::fake() has as CallQueuedListener.\npub static QUEUED_LISTENERS: &[&str] = &[\n";
+foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
 
-/** @return list<array{string, string}> the model's events with a listener of the application: event, where. */
-function modelListeners(string $class, string $root): array
+/** @return array{array<string, list<mixed>>, array<string, list<mixed>>} the listeners of each event, and of each pattern. */
+function rawListeners(): array
 {
-    $events = ['creating', 'created', 'updating', 'updated', 'saving', 'saved', 'deleting', 'deleted', 'restoring', 'restored', 'forceDeleting', 'forceDeleted'];
     $dispatcher = app('events');
-    $listeners = $dispatcher->getRawListeners();
     // Listeners of a pattern, `eloquent.creating: *`, which the dispatcher keeps apart.
     $wildcards = [];
     if ($dispatcher instanceof Illuminate\Events\Dispatcher && property_exists($dispatcher, 'wildcards')) {
         $wildcards = (fn () => $this->wildcards)->call($dispatcher);
     }
+    return [$dispatcher->getRawListeners(), $wildcards];
+}
+
+/** A listener that isn't a closure: its class, with its method if it has one (`Class@method`). */
+function listenerName(mixed $listener): string
+{
+    if (is_string($listener)) return $listener;
+    return is_array($listener) ? (is_object($listener[0]) ? get_class($listener[0]) : $listener[0]).'@'.$listener[1] : get_debug_type($listener);
+}
+
+/** @return list<string> the classes of the listeners that go to the queue. */
+function queuedListeners(): array
+{
+    $classes = [];
+    foreach (rawListeners() as $listenersOf) {
+        foreach ($listenersOf as $listeners) {
+            foreach ($listeners as $listener) {
+                if ($listener instanceof Closure) continue;
+                $class = explode('@', listenerName($listener))[0];
+                if (is_subclass_of($class, Illuminate\Contracts\Queue\ShouldQueue::class)) $classes[$class] = true;
+            }
+        }
+    }
+    ksort($classes);
+    return array_keys($classes);
+}
+
+/** @return list<array{string, string}> the model's events with a listener of the application: event, where. */
+function modelListeners(string $class, string $root): array
+{
+    $events = ['creating', 'created', 'updating', 'updated', 'saving', 'saved', 'deleting', 'deleted', 'restoring', 'restored', 'forceDeleting', 'forceDeleted'];
+    [$listeners, $wildcards] = rawListeners();
     $out = [];
     foreach ($events as $event) {
         $eventName = "eloquent.$event: $class";
@@ -586,7 +630,7 @@ function modelListeners(string $class, string $root): array
                 if (!str_starts_with($file, $root.'/app/')) continue;
                 $where = substr($file, strlen($root) + 1).':'.$function->getStartLine();
             } else {
-                $name = is_string($listener) ? $listener : (is_array($listener) ? (is_object($listener[0]) ? get_class($listener[0]) : $listener[0]).'@'.$listener[1] : get_debug_type($listener));
+                $name = listenerName($listener);
                 if (!str_starts_with($name, 'App\\')) continue;
                 $where = $name;
             }
