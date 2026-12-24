@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__.'/unit.php';
 require_once __DIR__.'/unit/tidy.php';
+require_once __DIR__.'/unit/native-steps.php';
 
 // Writes one readable Rust file per Pest file. The PHP that each step runs stays
 // next to it, as php!(app, "$issue->update($arg1)", issue, arg1 = array!["title" => "X"]).
@@ -183,6 +184,15 @@ final class RustSource
             if (!isset($runtime[$name]) && !in_array($name,$this->models,true)) return $this->models[$path] = $name;
         }
         throw new RuntimeException("No name for the model $path");
+    }
+
+    // The model for a factory of a step, unless the name is an enum's of this file.
+    private function nativeModel(string $class): ?string
+    {
+        if (!preg_match('~\A[A-Za-z_]\w*(?:\\\\[A-Za-z_]\w*)+\z~',$class)) return null;
+        $path = str_replace('\\','::',$class);
+        if (!isset($this->models[$path]) && in_array(substr(strrchr($class,'\\'),1),$this->enums,true)) return null;
+        return $this->model($path);
     }
 
     private static function rustItems(): array
@@ -482,12 +492,28 @@ final class RustSource
         $code = preg_replace('~\bsetup_f0_~','setup_',$code);
         $code = RustTidy::apply($this->transform($code),$this->alias(...));
         if (preg_match('~^.*(?<![\w-])case_f\d+_\d.*$~m',$code,$m)) throw new RuntimeException("A case id remains: ".substr(trim($m[0]),0,200));
+        $steps = new RustSteps($this->nativeModel(...),function (string $name): string {
+            $class = array_search(ltrim($name,'\\'),$this->uses,true);
+            return $class===false ? ltrim($name,'\\') : $class;
+        });
+        $code = $steps->apply($code);
         $code = $this->datasets(self::awaits(preg_replace('~\b(\w+)\.clone\(\)(?=\.assert_)~','$1',$code)));
+        $this->models = array_filter($this->models,static fn($name)=>str_contains($code,$name.'::factory('));
+        // A class that only the Rust steps name needs no import in PHP.
+        preg_match_all(self::TOKENS,$code,$snippets);
+        $php = implode("\n",array_filter($snippets[0],static fn($token)=>$token[0]==='"' || $token[0]==='r')).$this->items[0].$this->items[1];
+        $this->uses = array_filter($this->uses,static fn($alias)=>preg_match('~\b'.$alias.'\b~',$php)===1);
         $head = "// $path\n";
         if ($this->models) {
             ksort($this->models,SORT_STRING|SORT_FLAG_CASE);
             $head .= "models! {\n";
             foreach ($this->models as $model=>$name) $head .= "    $model".(str_ends_with("::$model","::$name") ? '' : " as $name").";\n";
+            $head .= "}\n";
+        }
+        if ($steps->states) {
+            ksort($steps->states,SORT_STRING);
+            $head .= "states! {\n";
+            foreach ($steps->states as $state=>$parameters) $head .= "    $state(".implode(', ',$parameters).");\n";
             $head .= "}\n";
         }
         if ($this->enums) {

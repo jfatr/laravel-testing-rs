@@ -514,6 +514,9 @@ foreach ($classes as $class) {
         'table' => $model->getTable(),
         // A model without a primary key (a pivot, a log table) has none: "" in Rust.
         'key' => $model->getKeyName() ?? '',
+        // The column that a URL has, or null for a model that writes it another way.
+        'route_key' => (new ReflectionMethod($model,'getRouteKey'))->getDeclaringClass()->getName()===Illuminate\Database\Eloquent\Model::class
+            ? $model->getRouteKeyName() : null,
         'key_type' => $keyType,
         'created_at' => $model->usesTimestamps() ? $model->getCreatedAtColumn() : null,
         'updated_at' => $model->usesTimestamps() ? $model->getUpdatedAtColumn() : null,
@@ -558,7 +561,7 @@ foreach ($models as $class => $info) {
     }
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';
     $entries .= "    ModelInfo {\n        class: ".rustString($class).",\n        table: ".rustString($info['table']).",\n        key: ".rustString($info['key']).
-        ",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
+        ",\n        route_key: ".$optional($info['route_key']).",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
         ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => '('.rustString($listener[0]).', '.rustString($listener[1]).')', $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => '('.rustString($column).', '.rustString($cast).')', array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";

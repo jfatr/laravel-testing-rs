@@ -53,11 +53,11 @@ suite() { "$bin" laravel-test suite "$@"; }
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
-grep -q '16 passed, 0 skipped, 0 failed of 16 cases' php.log
+grep -q '17 passed, 0 skipped, 0 failed of 17 cases' php.log
 # Its build goes with the folder, wherever the caller keeps the others.
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
-grep -q 'test result: ok. 16 passed; 0 failed; 0 ignored' rust.log
+grep -q 'test result: ok. 17 passed; 0 failed; 0 ignored' rust.log
 
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what
 # laravel-rust's fakes don't tell pass on PHP and need it on Rust.
@@ -82,4 +82,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 16 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 17 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

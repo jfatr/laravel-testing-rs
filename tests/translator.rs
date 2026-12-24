@@ -233,3 +233,48 @@ it('has another builder', function () {
         assert!(code.contains(line), "{line}\n\n{code}");
     }
 }
+
+#[test]
+fn factories_and_models_are_rust() {
+    let dir = application(
+        r#"<?php
+use App\Models\{Company, Tag};
+it('makes', function () {
+    $company = Company::factory()->create();
+    $this->tag = Tag::factory()->item()->withCompany($company)->count(2)->create();
+    $tag = Tag::factory()->for($company)->state(['name' => 'x', 'meta' => ['a' => null]])->create(['kind' => $company->kind]);
+    $made = Tag::factory(3)->ownedBy($company, 'me')->ownedBy(answer())->make($tag->options);
+    $this->getJson('/tags/'.$tag->getRouteKey())->assertJsonPath('company', $this->tag->company->fresh()->id);
+    $tag->refresh();
+    $made->first();
+});
+it('stays', function () {
+    $tag = Tag::factory()->withCompany(...answer())->create();
+    $tag->publish();
+    expect($tag->company?->name)->toBe('x');
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    for line in [
+        "models! {\n    App::Models::Company;\n    App::Models::Tag;\n}\nstates! {\n    item();\n    owned_by(company, value);\n    with_company(company);\n}\n",
+        r#"app.set_attr("tag", Tag::factory().item().with_company(&company).count(2).create().now()?)?;"#,
+        r#"create!(Tag::factory().for_(&company).state(json!({ "name": "x", "meta": { "a": null } })) { kind: company.attr("kind")? })"#,
+        // A state has one form in Rust: the other one keeps its PHP name.
+        r#"Tag::factory().count(3).owned_by(&company, "me").call("ownedBy", list![php!(app, "answer_"#,
+        r#"]).state(tag.attr("options")?).make().now()?;"#,
+        "tag.route_key()?",
+        r#"app.attr("tag")?.attr("company")?.fresh()?.attr("id")?"#,
+        "tag.refresh()?;",
+        // What the API does not have is still PHP.
+        "Tag::factory()->withCompany(...",
+        "$tag->publish()",
+    ] {
+        assert!(code.contains(line), "{line}\n\n{code}");
+    }
+}

@@ -89,6 +89,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/octane-bootstrap.php",
     "unit/octane-task.php",
     "unit/page.cjs",
+    "unit/native-steps.php",
     "unit/native.php",
     "unit/page.php",
     "unit/readable.php",

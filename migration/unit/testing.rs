@@ -350,37 +350,86 @@ macro_rules! models {
     (@struct $model:ident $name:expr) => {
         struct $model;
         impl $model {
-            fn factory() -> Factory { Factory { model: $name, count: Null } }
+            fn factory() -> Factory { Factory { model: $name, calls: Vec::new() } }
         }
     };
 }
 
+/// The states of the factories that a file uses, with PHP's names in Rust's form:
+/// `states! { with_company(company); }` lets it write `Tag::factory().with_company(&company)`.
+#[cfg_attr(unit_runtime, macro_export)]
+macro_rules! states {
+    ($($name:ident($($value:ident),* $(,)?);)*) => {
+        trait States: Sized {
+            $(fn $name(self $(, $value: impl Into<Value>)*) -> Self;)*
+        }
+        impl States for Factory {
+            $(fn $name(self $(, $value: impl Into<Value>)*) -> Self {
+                self.call(&camel(stringify!($name)), list![$($value.into()),*])
+            })*
+        }
+    };
+}
+
+/// `with_company` is `withCompany` in PHP.
+pub fn camel(name: &str) -> String {
+    let mut words = name.split('_');
+    let mut out = words.next().unwrap_or_default().to_owned();
+    for word in words {
+        let mut letters = word.chars();
+        out.extend(letters.next().map(|letter| letter.to_ascii_uppercase()));
+        out.push_str(letters.as_str());
+    }
+    out
+}
+
+/// A factory of the application: the backend that runs the test makes its models.
+#[derive(Clone)]
 pub struct Factory {
     pub model: &'static str,
-    pub count: Value,
+    pub calls: Vec<Value>,
 }
 
 impl Factory {
-    pub fn count(mut self, count: impl Into<Value>) -> Self {
-        self.count = count.into();
+    /// A state by its name in PHP, or any other method of the factory that returns it.
+    pub fn call(mut self, name: &str, args: impl Into<Value>) -> Self {
+        self.calls.push(list![name, args.into()]);
         self
     }
 
+    pub fn count(self, count: impl Into<Value>) -> Self {
+        self.call("count", list![count.into()])
+    }
+
+    pub fn state(self, attributes: impl Into<Value>) -> Self {
+        self.call("state", list![attributes.into()])
+    }
+
+    pub fn for_(self, parent: impl Into<Value>) -> Self {
+        self.call("for", list![parent.into()])
+    }
+
     pub fn create(self) -> Create {
-        Create { factory: self, attributes: Vec::new() }
+        Create { factory: self, method: "create", attributes: Vec::new() }
+    }
+
+    /// The model without saving it.
+    pub fn make(self) -> Create {
+        Create { factory: self, method: "make", attributes: Vec::new() }
     }
 }
 
-/// `create!(Issue::factory() { title: "X" }).await?`
+/// `create!(Issue::factory().closed() { title: "X" }).await?`
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! create {
-    ($model:ident :: factory() { $($column:ident : $value:expr),* $(,)? }) => {
-        $model::factory().create()$(.set(stringify!($column), $value))*
+    ($model:ident :: factory() $(.$state:ident($($value:expr),* $(,)?))* { $($column:ident : $given:expr),* $(,)? }) => {
+        $model::factory()$(.$state($($value),*))*.create()$(.set(stringify!($column), $given))*
     };
 }
 
 pub struct Create {
     pub factory: Factory,
+    pub method: &'static str,
     pub attributes: Vec<(Value, Value)>,
 }
 
@@ -392,7 +441,49 @@ impl Create {
 
     pub fn wait(self) -> Result<Value> {
         let class: String = self.factory.model.split("::").map(str::trim).collect::<Vec<_>>().join("\\");
-        Application::current()?.step(1, "the factory", vec![class.into(), self.factory.count, Array(self.attributes)])
+        let calls = Array(self.factory.calls.into_iter().enumerate().map(|(index, call)| (Int(index as i64), call)).collect());
+        Application::current()?.step(1, "the factory", vec![class.into(), calls, self.method.into(), Array(self.attributes)])
+    }
+}
+
+// Models: a value of the backend that made it.
+impl Value {
+    /// `tag.attr("name")?`: a column, an accessor or a relation.
+    pub fn attr(&self, name: &str) -> Result<Value> {
+        Application::current()?.step(8, "the attribute", vec![self.clone(), name.into()])
+    }
+    fn model_step(&self, method: &str) -> Result<Value> {
+        Application::current()?.step(9, "the model", vec![self.clone(), method.into()])
+    }
+    /// What a URL has for the model.
+    pub fn route_key(&self) -> Result<Value> {
+        self.model_step("getRouteKey")
+    }
+    pub fn key(&self) -> Result<Value> {
+        self.model_step("getKey")
+    }
+    /// The model as the database has it now, in another value.
+    pub fn fresh(&self) -> Result<Value> {
+        self.model_step("fresh")
+    }
+    pub fn refresh(&self) -> Result<Value> {
+        self.model_step("refresh")
+    }
+    pub fn save(&self) -> Result<Value> {
+        self.model_step("save")
+    }
+    pub fn delete(&self) -> Result<Value> {
+        self.model_step("delete")
+    }
+}
+
+// What a test keeps for its other functions: `$this->company` in PHP.
+impl Application {
+    pub fn attr(&self, name: &str) -> Result<Value> {
+        Application::current()?.step(10, "the test's attribute", vec![name.into()])
+    }
+    pub fn set_attr(&self, name: &str, value: impl Into<Value>) -> Result<Value> {
+        Application::current()?.step(11, "the test's attribute", vec![name.into(), value.into()])
     }
 }
 

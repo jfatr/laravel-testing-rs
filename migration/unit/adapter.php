@@ -2016,9 +2016,11 @@ function testingStep(int $step, array $args): mixed
             return $kind==='json' ? $test->json($method,$uri,$data,$headers)
                 : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
         case 1:
-            [$class,$count,$attributes] = $args;
+            [$class,$calls,$method,$attributes] = $args;
             $factory = $class::factory();
-            return ($count===null ? $factory : $factory->count($count))->create($attributes);
+            // Called by PHP itself, a state takes what a test file without strict types gives it.
+            foreach ($calls as [$name,$values]) $factory = \call_user_func_array([$factory,$name],$values);
+            return $factory->$method($attributes);
         case 2: return databaseHas(...$args);
         case 3: return databaseQuery(...$args)->count();
         case 4: return databaseHas($args[0],[],null);
@@ -2040,6 +2042,15 @@ function testingStep(int $step, array $args): mixed
             [$response,$method,$values] = $args;
             apiResponse($response)->$method(...$values);
             return null;
+        case 8: return $args[0]->{$args[1]};
+        case 9: return $args[0]->{$args[1]}();
+        case 10: return $test->{$args[0]};
+        case 11:
+            [$name,$value] = $args;
+            // Reflection converts a value to the property's type as a test file without strict types does.
+            if (\property_exists($test,$name)) (new \ReflectionProperty($test,$name))->setValue($test,$value);
+            else $test->$name = $value;
+            return $value;
     }
     throw new \Error('Unknown testing step');
 }

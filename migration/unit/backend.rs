@@ -785,23 +785,19 @@ pub mod rust_backend {
         match step {
             0 => request(args),
             1 => {
-                let mut args = args.into_iter();
-                let (Some(class), Some(count), Some(Array(attributes))) = (args.next(), args.next(), args.next()) else {
-                    return Err("invalid factory step".into());
-                };
-                let class = string(&class)?;
-                if count == Null {
-                    return create(&class, &[], attributes);
+                let [class, calls, method, attributes] = <[Value; 4]>::try_from(args).map_err(|_| "invalid factory step")?;
+                let mut factory = array!["__factory" => list![class, list![], list![], Null]];
+                for (_, call) in array_items(calls) {
+                    let call: Vec<Value> = array_items(call).into_iter().map(|(_, part)| part).collect();
+                    let [name, values] = call.as_slice() else { return Err("invalid factory step".into()) };
+                    let values: Vec<Value> = array_items(values.clone()).into_iter().map(|(_, value)| value).collect();
+                    // count(null) is one model, not a list.
+                    if *name == text("count") && values == [Null] {
+                        continue;
+                    }
+                    factory = factory_method(&factory, &string(name)?, &values).map_err(|error| format!("needs PHP ({error})"))?;
                 }
-                let count = match count {
-                    Int(count) => count,
-                    other => return Err(format!("a count of {}", shown(&other)).into()),
-                };
-                let mut models = Vec::new();
-                for i in 0..count {
-                    models.push((Int(i), create(&class, &[], attributes.clone())?));
-                }
-                Ok(Array(models))
+                factory_method(&factory, &string(&method)?, &[attributes])
             }
             2 => {
                 let [table, Array(columns), connection] = <[Value; 3]>::try_from(args).map_err(|_| "invalid database step")? else {
@@ -839,6 +835,21 @@ pub mod rust_backend {
             7 => {
                 let [response, method, values] = <[Value; 3]>::try_from(args).map_err(|_| "invalid JSON:API step")?;
                 self::method(&response, &Expr::Literal(Null), &string(&method)?, array_items(values).into_iter().map(|(_, value)| value).collect())
+            }
+            // The evaluator reads these as the PHP that they are.
+            8..=11 => {
+                let mut args = args;
+                let name = string(&args.remove(usize::from(step < 10)))?;
+                if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+                    return Err(format!("an attribute named {name}").into());
+                }
+                let code = match step {
+                    8 => format!("$value->{name}\0value"),
+                    9 => format!("$value->{name}()\0value"),
+                    10 => format!("$this->{name}"),
+                    _ => format!("$this->{name} = $value\0value"),
+                };
+                php(&code, args)
             }
             _ => Err(format!("step {step} needs PHP").into()),
         }
@@ -1016,6 +1027,8 @@ pub mod rust_backend {
         pub class: &'static str,
         pub table: &'static str,
         pub key: &'static str,
+        /// The column of `getRouteKey()`, unless the model writes that method.
+        pub route_key: Option<&'static str>,
         /// "int" (incrementing), "uuid", "ulid" or "string".
         pub key_type: &'static str,
         pub created_at: Option<&'static str>,
@@ -6309,6 +6322,10 @@ pub mod rust_backend {
                     refresh(&copy)?
                 }
                 ("getKey", []) => key(target)?,
+                ("getRouteKey", []) if model(target).is_some_and(|found| info(&found.class).is_ok_and(|info| info.route_key.is_some())) => {
+                    let class = model(target).ok_or("expected a model")?.class;
+                    attribute(target, info(&class)?.route_key.ok_or("expected a route key")?)?
+                }
                 // $model->is($other): the same row of the same table.
                 ("is" | "isNot", [other]) => {
                     let same = match (model(target), model(other)) {

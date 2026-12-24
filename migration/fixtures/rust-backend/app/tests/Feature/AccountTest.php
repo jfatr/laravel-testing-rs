@@ -30,6 +30,17 @@ it('starts each case without the rows of another', function () {
     $this->getJson('/api/accounts')->assertOk()->assertJsonPath('count', 3);
 });
 
+it('makes an account with a state of its factory', function () {
+    $this->account = User::factory()->verified()->state(['name' => 'Ada'])->create();
+    User::factory()->verified()->create(['name' => $this->account->name, 'email' => 'ada@example.org']);
+
+    expect($this->account->fresh()->name)->toBe('Ada');
+    $this->assertDatabaseHas('users', ['id' => $this->account->getKey(), 'email_verified_at' => '2026-01-02 03:04:05']);
+    $this->assertDatabaseCount('users', 2);
+    $this->account->delete();
+    $this->assertDatabaseMissing('users', ['id' => $this->account->getRouteKey()]);
+});
+
 it('says in the language of the application what is wrong', function () {
     $this->postJson('/api/accounts', ['email' => 'nobody'])
         ->assertUnprocessable()

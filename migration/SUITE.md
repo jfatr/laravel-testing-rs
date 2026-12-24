@@ -329,7 +329,31 @@ response.assert_fetched_one(&tag).assert_is_included("companies", &company);
 
 `suite test` sends them to the PHP application, through its own `$this->jsonApi()` builder and
 `assertFetchedOne()`; `suite rust` sends them to the one in Rust. What this API does not have, such as
-the factories' own states and the helpers of the tests, stays in `php!(...)`.
+the helpers of the tests, stays in `php!(...)`.
+
+Factories, with their states, and the models that they make are the same:
+
+```rust
+models! {
+    App::Models::Tag;
+}
+states! {
+    item();
+    with_company(company);
+}
+
+let company = app.attr("company")?; // $this->company
+let tag = Tag::factory().item().with_company(&company).create().now()?;
+let other = create!(Tag::factory().item() { name: "Urgent", company_id: company.key()? }).now()?;
+let uri = text!(app, "/tags/{}", tag.route_key()?)?;
+```
+
+`states!` lists the states that the file uses: `with_company` calls `withCompany()` of the
+application's factory. `.state(...)`, `.count(...)`, `.for_(...)` and `.make()` are Laravel's, and
+`.call("withCompany", list![...])` calls any other method by its name in PHP. A model has `attr(name)`,
+for a column, an accessor or a relation, and `route_key()`, `key()`, `fresh()`, `refresh()`, `save()`
+and `delete()`. `app.attr(name)` and `app.set_attr(name, value)` read and write what the test keeps in
+`$this`.
 
 ## Models in Rust
 
