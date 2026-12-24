@@ -1753,12 +1753,9 @@ impl Application {
                                 Box::new(socket),
                             )
                         } else {
-                            let mut writer = File::options()
-                                .write(true)
-                                .open(dir.join(format!("{i}.in")))?;
-                            writeln!(writer, "{command} {suite}{suffix}")?;
+                            let order = format!("{command} {suite}{suffix}\n");
                             (
-                                Box::new(writer),
+                                Box::new(send_order(&dir.join(format!("{i}.in")), &order)?),
                                 Box::new(File::open(dir.join(format!("{i}.out")))?),
                             )
                         };
@@ -2228,6 +2225,21 @@ pub fn retire_worker() {
             let _ = pool.write_all(b".");
         }
         drop(IDLE.lock().ok().and_then(|mut idle| idle.pop()));
+    }
+}
+
+/// Gives a slot its first order. After a case whose PHP died, the slot can still have its input open
+/// from the previous writer, and close it before this order: it opens the FIFO again, so do the same.
+/// One write, so that an order never arrives in part.
+#[cfg(unix)]
+fn send_order(path: &std::path::Path, order: &str) -> std::io::Result<std::fs::File> {
+    loop {
+        // This waits until the slot has its end open.
+        let mut input = std::fs::File::options().write(true).open(path)?;
+        match input.write_all(order.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => continue,
+            result => return result.map(|()| input),
+        }
     }
 }
 
