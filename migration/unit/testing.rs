@@ -787,8 +787,15 @@ impl Json<'_> {
                 let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')).unwrap_or(rest.len());
                 let number = std::str::from_utf8(&rest[..end]).ok()?;
                 self.at += end;
+                // JSON writes no leading zeros, and digits on both sides of the point.
+                let digits = number.strip_prefix('-').unwrap_or(number);
+                let whole = digits.bytes().take_while(u8::is_ascii_digit).count();
+                let decimals = digits[whole..].strip_prefix('.');
+                if whole == 0 || (whole > 1 && digits.starts_with('0')) || decimals.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())) {
+                    return None;
+                }
                 // PHP reads an integer that doesn't fit as a float.
-                number.parse().map(Int).ok().filter(|_| number != "-0").or_else(|| number.parse().ok().map(Float))
+                number.parse().map(Int).ok().or_else(|| number.parse().ok().map(Float))
             }
         }
     }
@@ -838,6 +845,10 @@ impl Json<'_> {
         loop {
             let rest = &self.body[self.at..];
             let plain = rest.iter().position(|b| matches!(b, b'"' | b'\\'))?;
+            // PHP answers null for a control character or bytes that aren't UTF-8.
+            if rest[..plain].iter().any(|b| *b < 0x20) || std::str::from_utf8(&rest[..plain]).is_err() {
+                return None;
+            }
             out.extend_from_slice(&rest[..plain]);
             self.at += plain + 1;
             if rest[plain] == b'"' {
@@ -860,7 +871,8 @@ impl Json<'_> {
                     out.extend_from_slice(char::from_u32(code)?.encode_utf8(&mut buffer).as_bytes());
                     continue;
                 }
-                other => other,
+                b'"' | b'\\' | b'/' => escape,
+                _ => return None,
             });
         }
     }

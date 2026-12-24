@@ -2312,6 +2312,7 @@ dependencies = [
  "laravel-browser-rs",
  "laravel-rust",
  "laravel-testing-macros",
+ "regex",
  "reqwest",
  "rustc-demangle",
  "rustls",
