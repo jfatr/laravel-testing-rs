@@ -599,6 +599,8 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     if (!$report['cases']) return $row;
     $code = preg_replace_callback('~text\("'.preg_quote($root,'~').'/([^"]+)"\)~',
         static fn($m)=>'text(&std::env::current_dir()?.join("'.$m[1].'").to_string_lossy())',$code);
+    // The comment above each case has the name too, with the whole path when it is short.
+    $code = preg_replace_callback('~^// .*$~m',static fn($m)=>$clean($m[0]),$code);
     if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
     $labels = [];
     foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);
