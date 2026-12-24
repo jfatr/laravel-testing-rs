@@ -339,11 +339,22 @@ fn an_edited_test_does_not_make_tia_run_everything() {
         assert!(output.status.success(), "{output:?}");
     };
     git(&["init", "-q", "-b", "main"]);
-    git(&["add", "app", "translated"]);
+    // The base also has the files of this harness, which change with each run.
+    std::fs::write(
+        project.base.join(".git/info/exclude"),
+        "/*\n!/app\n!/translated\n!/laravel-testing.toml\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
     git(&["commit", "-q", "-m", "one"]);
     git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     project.test("Feature/ATest.php", &PLAIN.replace("works", "also works"));
     project.runs(&["test"]);
+    // A file without cases is not selected, and the translator of these tests gives none.
+    let manifest = project.base.join("translated/manifest.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    rows["tests/Feature/ATest.php"]["cases"] = json!([["also works", "also works"]]);
+    std::fs::write(&manifest, rows.to_string()).unwrap();
     let answers = project.base.join("translated/contexts.answers.json");
     let old = std::fs::read(&answers).unwrap();
     let run = project.suite(&["impact"]);
