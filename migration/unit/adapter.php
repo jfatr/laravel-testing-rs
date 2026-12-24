@@ -1662,6 +1662,11 @@ function decodeBrowserBlob(string $encoded): string
     return $bytes;
 }
 
+function throwingFile(string $file, string $test): string
+{
+    return dirname($file)===__DIR__ && in_array(basename($file),['bindings.php','strict.php'],true) ? $test : $file;
+}
+
 function localSha256(string $path): string|false
 {
     if (!stream_is_local($path) || str_contains($path,'://') || !is_file($path)) throw new \Error('Expected a local file');

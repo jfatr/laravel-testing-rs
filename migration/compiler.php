@@ -1017,6 +1017,10 @@ final class PestCompiler
             $this->statement(new T\Expression($x));
             return $this->localValue($x->var->name);
         }
+        // An error thrown by the test itself comes from the generated file: name the test, as PHP does.
+        if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='getFile' && !$x->args &&
+            $x->var instanceof E\Variable && $this->sourcePath && ($source=realpath($this->sourcePath)))
+            return $this->invoke('throwingFile($args[0]->getFile(),$args[1])',[$this->value($x->var),$this->value(new S\String_($source))]);
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
             in_array((string)$x->name,['getData','getDataFields','saveAs'],true)) {
             $save = (string)$x->name==='saveAs';

@@ -693,6 +693,11 @@ test('a ternary can throw',function(){
 test('a dataset names the file of a class',function(string $file){
     expect(is_file($file))->toBeTrue();
 })->with(['context'=>[(new ReflectionClass(\App\Grid::class))->getFileName()]]);
+test('an error names the file that threw it',function(string $file){
+    $caught = null;
+    try { throw new DomainException('here'); } catch (DomainException $error) { $caught = $error; }
+    expect($caught->getFile())->toBe($file);
+})->with(['this test'=>[__FILE__]]);
 test('asks git which files it ignores',function(){
     $process = new Process(['git','check-ignore','kept.txt'],'/work');
     expect($process->line)->toBe('/work: git check-ignore kept.txt');
@@ -701,7 +706,7 @@ PHP
 compile_suite forms
 "$dest/forms/run"
 sed -e "s/toBe('b')/toBe('a')/" -e "s/'three')/'four')/" -e 's/toBeTrue()/toBeFalse()/' -e "s/toBe('\/work/toBe('\/other/" \
-    "$dest/forms.php" > "$dest/forms-mutant.php"
+    -e "s/'this test'=>\[__FILE__\]/'this test'=>['other.php']/" "$dest/forms.php" > "$dest/forms-mutant.php"
 compile_suite forms-mutant
 if "$dest/forms-mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 4 failed' "$dest/errors"
+grep -q '0 passed; 5 failed' "$dest/errors"
