@@ -1,6 +1,6 @@
 [package]
 name = "laravel-testing-rs"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
@@ -61,9 +61,10 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-laravel = { package = "laravel-rust", version = "0.4.0", default-features = false, features = ["database-sqlite"] }
-# The mobile API isn't in a release yet: https://github.com/jfatr/laravel-browser-rs/pull/10.
-laravel-browser-rs = { version = "0.2.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "6d598cfebefb3036fed6671751892f8ab0b07c07" }
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database-sqlite"] }
+# The 0.3.0 of crates.io came before the mobile API, which is only in the repository:
+# https://github.com/jfatr/laravel-browser-rs/pull/10. Use a release that has it before publishing.
+laravel-browser-rs = { version = "0.3.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "f7a9fa8dac922177762eb9653b96e76477d13f61" }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
@@ -83,6 +84,7 @@ rustls = {version="0.23", default-features=false,features=["ring","std"]}
 [dev-dependencies]
 # Stops the clock in the tests that wait.
 tokio = { version = "1", features = ["test-util"] }
+regex = "1"
 
 [features]
 octane-lab = []

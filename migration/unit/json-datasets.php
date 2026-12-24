@@ -47,7 +47,7 @@ trait UnitJsonDatasets
         [$arg] = argsOf($read,1);
         if (!$arg instanceof E\Variable || $arg->name!==$key) return null;
         [$hash,$table] = $this->jsonSources[$target];
-        $this->sourceHashes['json:'.basename($target)] = $hash;
+        $this->sourceHashes['json:'.$target] = $hash;
         return $field===null ? $table : (is_array($table[$field] ?? null) ? $table[$field] : null);
     }
 

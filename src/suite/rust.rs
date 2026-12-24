@@ -38,7 +38,8 @@ pub(super) struct Backend {
     #[serde(default)]
     env: BTreeMap<String, String>,
     /// The schema of its test database as SQL. By default, `pg_dump --schema-only` of the suite's
-    /// PHP test database, with the connection of the application's .env.testing or .env.
+    /// PHP test database without Laravel's `migrations` table, with the connection of the
+    /// application's .env.testing or .env. A file is loaded as it is.
     schema: Option<PathBuf>,
 }
 
@@ -618,11 +619,12 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
         if !file.compiled(compile) {
             continue;
         }
+        let uses = source::file_php_uses(&code)?;
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
         writeln!(
             rust,
-            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\n{code}\n}}"
+            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\npub const PHP_USES: &[&str] = &{uses:?};\n{code}\n}}"
         )?;
         for (function, name, test) in &file.cases {
             let call = if code.contains(&format!("pub async fn {function}(")) {
@@ -632,7 +634,7 @@ fn modules(tests: &Path, plan: &[FileCases], compile: Compile) -> Result<String>
             };
             writeln!(
                 rust,
-                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, {call});\n}}"
+                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, f{index}::PHP_USES, {call});\n}}"
             )?;
         }
     }
@@ -780,13 +782,15 @@ fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
 }
 
 // pg_dump's psql commands, settings and comments go; they come only between statements, so a
-// line inside one (a function's body, a string of several lines) stays as it is.
+// line inside one (a function's body, a string of several lines) stays as it is. Laravel's
+// `migrations` table goes too.
 fn clean_schema(dump: &str) -> String {
+    let mut statements = Vec::new();
     let mut sql = String::new();
     let mut open = false;
-    let mut dollar: Option<String> = None;
+    let mut quote: Option<String> = None;
     for line in dump.lines() {
-        let between = !open && dollar.is_none();
+        let between = !open && quote.is_none();
         let skip = line.starts_with("--")
             || line.starts_with('\\')
             || line.starts_with("SET ")
@@ -797,14 +801,52 @@ fn clean_schema(dump: &str) -> String {
         }
         sql.push_str(line);
         sql.push('\n');
-        dollar_quotes(line, &mut dollar);
-        open = dollar.is_some() || !line.trim_end().ends_with(';');
+        quotes(line, &mut quote);
+        open = quote.is_some() || !line.trim_end().ends_with(';');
+        if !open {
+            statements.push(std::mem::take(&mut sql));
+        }
     }
-    sql
+    statements.push(sql);
+    without_migrations(statements).concat()
 }
 
-// The dollar quote ($$ or $tag$) a line leaves open, after the one it was in.
-fn dollar_quotes(line: &str, open: &mut Option<String>) {
+// laravel-rust creates `migrations` before it runs a migration, whatever name config/database.php
+// gives Laravel's: only that name collides, with its sequence and constraints. A table with other
+// columns is the application's own, and leaving it out would hide that laravel-rust cannot have it.
+fn without_migrations(mut statements: Vec<String>) -> Vec<String> {
+    let laravels = statements.iter().any(|sql| {
+        sql.strip_prefix("CREATE TABLE public.migrations (\n")
+            .is_some_and(|body| {
+                body.lines()
+                    .take_while(|line| line.starts_with(' '))
+                    .filter_map(|line| line.split_whitespace().next())
+                    .eq(["id", "migration", "batch"])
+            })
+    });
+    if laravels {
+        statements.retain(|sql| {
+            ![
+                "CREATE TABLE public.migrations",
+                "ALTER TABLE public.migrations",
+                "ALTER TABLE ONLY public.migrations",
+                "CREATE SEQUENCE public.migrations_id_seq",
+                "ALTER SEQUENCE public.migrations_id_seq",
+            ]
+            .iter()
+            // The name ends there: pg_dump goes on with a space or on another line.
+            .any(|start| {
+                sql.strip_prefix(start)
+                    .is_some_and(|rest| rest.starts_with([' ', '\n']))
+            })
+        });
+    }
+    statements
+}
+
+// The quote (', ", $$ or $tag$) a line leaves open, after the one it was in. pg_dump doubles a
+// quote inside its own kind, which closes it and opens it again.
+fn quotes(line: &str, open: &mut Option<String>) {
     let bytes = line.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -824,6 +866,13 @@ fn dollar_quotes(line: &str, open: &mut Option<String>) {
                 }
                 at = end + 1;
                 continue;
+            }
+        }
+        if let quote @ (b'\'' | b'"') = bytes[at] {
+            match open {
+                Some(current) if current.as_bytes() == [quote] => *open = None,
+                Some(_) => {}
+                None => *open = Some(char::from(quote).to_string()),
             }
         }
         at += 1;
@@ -954,7 +1003,11 @@ mod tests {
     fn modules_leave_out_files_but_not_their_functions() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ATest.rs"), "use super::*;\nphp_items!(r#\"\n//functions\nfunction helper_of_a(int $x) { return $x; }\n\"#);\npub fn it_a() {}\n").unwrap();
-        fs::write(dir.path().join("BTest.rs"), "pub fn it_b() {}\n").unwrap();
+        fs::write(
+            dir.path().join("BTest.rs"),
+            "php_use! {\n    App::Jobs::B;\n}\npub fn it_b() {}\n",
+        )
+        .unwrap();
         let paths = ["tests/ATest.php", "tests/BTest.php"].map(String::from);
         let rows = [
             serde_json::json!({"cases": [["it_a", "it a"]]}),
@@ -970,6 +1023,12 @@ mod tests {
         );
         assert!(
             selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"),
+            "{selected}"
+        );
+        // The evaluator reads the classes a step names by the file's imports.
+        assert!(
+            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B"];"#)
+                && selected.contains(r#"run("it b", application, f1::PHP_USES, f1::it_b);"#),
             "{selected}"
         );
         // The case of BTest can call it.
@@ -1064,6 +1123,38 @@ mod tests {
             clean_schema(dump),
             "CREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\nSET LOCAL search_path TO reporting;\n-- inside\n\nEND;\n$body$ LANGUAGE plpgsql;\nCREATE TABLE t (\n    note text DEFAULT '\n-- kept'\n);\n"
         );
+    }
+
+    #[test]
+    fn schema_leaves_out_laravels_migrations_table() {
+        // As pg_dump 18 writes them.
+        let table = |name: &str, columns: &str| {
+            format!(
+                "CREATE TABLE public.{name} (\n    id integer NOT NULL,\n{columns}\n);\nCREATE SEQUENCE public.{name}_id_seq\n    AS integer\n    START WITH 1\n    CACHE 1;\nALTER SEQUENCE public.{name}_id_seq OWNED BY public.{name}.id;\nALTER TABLE ONLY public.{name} ALTER COLUMN id SET DEFAULT nextval('public.{name}_id_seq'::regclass);\nALTER TABLE ONLY public.{name}\n    ADD CONSTRAINT {name}_pkey PRIMARY KEY (id);\n"
+            )
+        };
+        let laravels = "    migration character varying(255) NOT NULL,\n    batch integer NOT NULL";
+        let kept = format!(
+            "{}CREATE FUNCTION public.f() RETURNS void AS $$\nBEGIN\nALTER TABLE public.migrations DISABLE TRIGGER ALL;\nEND;\n$$ LANGUAGE plpgsql;\n{}",
+            table("data_migrations", laravels),
+            table("migrations_log", laravels)
+        );
+        assert_eq!(
+            clean_schema(&format!("{}{kept}", table("migrations", laravels))),
+            kept
+        );
+
+        // The application's own table: the case fails with PostgreSQL's error, not without a table.
+        let own = table("migrations", "    species text NOT NULL");
+        assert_eq!(clean_schema(&own), own);
+    }
+
+    #[test]
+    fn schema_keeps_a_string_of_several_lines_that_names_the_migrations_table() {
+        let notes = "CREATE TABLE public.notes (\n    id integer,\n    note text DEFAULT 'it''s $$ before;\nALTER TABLE public.migrations DISABLE TRIGGER ALL;\n\n-- after'::text,\n    \"odd'name\" text\n);\n";
+        let laravels = "CREATE TABLE public.migrations (\n    id integer NOT NULL,\n    migration character varying(255) NOT NULL,\n    batch integer NOT NULL\n);\n";
+        let key = "\n-- Name: migrations_pkey\n\nALTER TABLE ONLY public.migrations\n    ADD CONSTRAINT migrations_pkey PRIMARY KEY (id);\n";
+        assert_eq!(clean_schema(&format!("{laravels}{notes}{key}")), notes);
     }
 
     #[test]

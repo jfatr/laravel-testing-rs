@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Run one Pest suite against a Laravel application and against its port to laravel-rust, both on
+# PostgreSQL. tests/php_functions.rs compares the PHP functions of migration/unit/backend.rs with PHP.
+# Usage: PATH="/path/to/postgresql/bin:$PATH" bash migration/verify-rust.sh
+# It needs initdb, pg_ctl, psql and pg_dump, PHP 8.4 or later with pdo_pgsql, Composer, cargo and
+# rustfmt. The PostgreSQL server is its own and goes with it. KEEP=1 keeps the folder.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+cleanup() {
+    if [[ -f $work/pg/postmaster.pid ]]; then pg_ctl -D "$work/pg" -m immediate stop >/dev/null || true; fi
+    if [[ "${KEEP:-0}" == 1 ]]; then echo "Kept $work"; else rm -rf -- "$work"; fi
+}
+trap cleanup EXIT
+
+fixtures=$PWD/migration/fixtures/rust-backend
+port=$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s,false),":"),1);')
+
+skeleton() (
+    set -e
+    cd "$work"
+    composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
+    cd app
+    rm -rf tests/Unit/* tests/Feature/*
+    composer remove --dev phpunit/phpunit --no-interaction --quiet
+    composer config allow-plugins.pestphp/pest-plugin true
+    composer require laravel/octane:^2 --no-interaction --quiet
+    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
+)
+skeleton &
+skeleton=$!
+initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 >/dev/null
+pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port" -w start >/dev/null || { cat "$work/pg.log"; exit 1; }
+cargo build --locked --bin cargo-laravel-test
+bin=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')/debug/cargo-laravel-test
+wait "$skeleton"
+
+cd "$work"
+cp -R "$fixtures/." .
+mkdir translated
+# The runner and `suite rust` read the connection here; the tests' process gets it from [env].
+cat >> app/.env <<ENV
+
+DB_CONNECTION=pgsql
+DB_HOST=127.0.0.1
+DB_PORT=$port
+DB_USERNAME=suite
+DB_PASSWORD=
+ENV
+cp app/.env app/.env.testing
+
+suite() { "$bin" laravel-test suite "$@"; }
+suite translate
+suite contexts
+suite pipeline --output out | tee php.log
+grep -q '16 passed, 0 skipped, 0 failed of 16 cases' php.log
+# Its build goes with the folder, wherever the caller keeps the others.
+rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
+rust | tee rust.log
+grep -q 'test result: ok. 16 passed; 0 failed; 0 ignored' rust.log
+
+# Cases that expect of a fake what the application didn't do fail on both. Those that ask what
+# laravel-rust's fakes don't tell pass on PHP and need it on Rust.
+cp fakes/*.php app/tests/Feature/
+suite translate
+suite contexts
+if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
+grep -q '20 passed, 0 skipped, 22 failed of 42 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+
+# A case whose connection the server closes has lost its rows: it fails, though it finds none.
+cp lost/ClosedConnectionTest.php app/tests/Feature/
+suite translate
+export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
+# In one run, which compiles the four files once.
+if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
+found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
+found 1 'test result: FAILED\. 0 passed; 43 failed; 0 ignored'
+found 1 "^it .*: the PostgreSQL server closed the case's connection"
+found 22 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+found 4 '^it .*: needs PHP \(.* with a callback'
+found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
+found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
+found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
+found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
+echo 'Verified 16 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
