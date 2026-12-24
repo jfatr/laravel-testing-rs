@@ -83,10 +83,11 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
                     serveBatch($worker,[$in,$out],$bindings,$context,$match[1],$case);
                 }
                 fclose($in);
-                fclose($out);
                 do {
                     $done = pcntl_waitpid($pid,$status);
                 } while ($done === -1 && pcntl_get_last_error() === PCNTL_EINTR);
+                // After a failure Rust opens the FIFOs again at this EOF. The child must not hold them.
+                fclose($out);
                 if ($done!==$pid || !pcntl_wifexited($status) || pcntl_wexitstatus($status)!==0) {
                     // A shutdown handler can fail after Rust has received its final ready frame.
                     if (!touch(dirname($prefix).'/batch.failed')) throw new RuntimeException('Cannot record failed worker');
@@ -103,8 +104,9 @@ function slot(string $prefix, array $files, string $bootstrap, $ready, bool $reu
                 if ($keep) {
                     fwrite($out,"done\nready\n");
                 } else {
+                    acknowledge([$in,$out]);
                     fclose($in);
-                    fwrite($out,"done\nok\n");
+                    fwrite($out,"ok\n");
                     fclose($out);
                 }
                 continue;

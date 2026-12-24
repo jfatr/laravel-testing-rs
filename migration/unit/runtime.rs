@@ -2091,25 +2091,18 @@ impl Application {
             .unwrap_or(Null))
     }
 
-    // Serve callbacks until PHP answers the request.
-    pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
-        self.write(input)?;
+    // Serve callbacks until PHP writes another line. It is empty when PHP stopped.
+    fn serve(&mut self) -> Result<String> {
         let mut line = String::new();
         loop {
             line.clear();
-            if self.shared.borrow_mut().reader.read_line(&mut line)? == 0 {
-                // PHP wrote why to its error output, just before this case's result.
-                return Err(
-                    "the PHP process of this case stopped during the step: see the PHP error above"
-                        .into(),
-                );
-            }
+            self.shared.borrow_mut().reader.read_line(&mut line)?;
             if let Some(test) = line.strip_prefix("@ ") {
                 self.remember_test(test)?;
                 continue;
             }
             let Some(request) = line.strip_prefix("? ") else {
-                break;
+                return Ok(line);
             };
             let mut answer = String::from("= ");
             match self.dispatch(request) {
@@ -2128,6 +2121,18 @@ impl Application {
             }
             answer.push('\n');
             self.write(&answer)?;
+        }
+    }
+
+    pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
+        self.write(input)?;
+        let line = self.serve()?;
+        if line.is_empty() {
+            // PHP wrote why to its error output, just before this case's result.
+            return Err(
+                "the PHP process of this case stopped during the step: see the PHP error above"
+                    .into(),
+            );
         }
         if let Some(rest) = line.strip_prefix("! ") {
             let mut fields = rest.trim_end().split(' ');
@@ -2159,6 +2164,13 @@ impl Application {
         // Laravel's tearDown runs beforeApplicationDestroyed callbacks, which may
         // be Rust closures, so run them while this side still serves callbacks.
         self.request(None, "teardown\n")?;
+        if self.shared.borrow().child.is_none() {
+            // The rest of the teardown can call them too, until the task ends.
+            self.write("finish\n")?;
+            if self.serve()? != "done\n" {
+                return Err("Octane task did not finish".into());
+            }
+        }
         let mut connection = self.shared.borrow_mut();
         let connection = &mut *connection;
         if let Some(mut child) = connection.child.take() {
@@ -2167,20 +2179,11 @@ impl Application {
                 return Err("service failed".into());
             }
         } else {
-            writeln!(
-                connection.input.as_mut().ok_or("missing worker stream")?,
-                "finish"
-            )?;
             // Close before the isolated supervisor opens its next FIFO.
             if !connection.persistent {
                 connection.input.take();
             }
             let mut line = String::new();
-            connection.reader.read_line(&mut line)?;
-            if line != "done\n" {
-                return Err("Octane task did not finish".into());
-            }
-            line.clear();
             connection.reader.read_line(&mut line)?;
             if connection.persistent && line == "ready\n" {
                 let channel = IdleChannel {
