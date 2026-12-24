@@ -236,10 +236,18 @@ test('dated migration fixture',function(){
     $migration = require database_path('migrations/2020_01_01_000000_example.php');
     expect($migration['version'])->toBe(4);
 });
+function migrationVersion(string $file): int {
+    $migration = require database_path('migrations/'.$file);
+    return $migration['version'];
+}
+test('dated migration that a helper names',function(){
+    expect(migrationVersion('2020_01_01_000000_example.php'))->toBe(4);
+    expect(fn()=>migrationVersion('../context.php'))->toThrow(LogicException::class,'Invalid migration path');
+});
 PHP
 php migration/unit.php "$dest/fixture.php" "$dest/fixture"
 rustc --edition 2021 --test -Dwarnings "$dest/fixture/tests.rs" -o "$dest/fixture/run"
 export UNIT_BOOTSTRAP="$dest/context.php"
 SAMPLE_ENV=testing "$dest/fixture/run"
 if SAMPLE_ENV=local "$dest/fixture/run" > "$dest/blocked.log" 2>&1; then exit 1; fi
-grep -q '1 failed' "$dest/blocked.log"
+grep -q '2 failed' "$dest/blocked.log"
