@@ -202,7 +202,9 @@ final class FixtureCertificates
                     !isset(self::$publicKeys[hash('sha256',$args[2])])) throw new \Error('Expected a case-local public key');
                 return openssl_verify($args[0],$args[1],$args[2],OPENSSL_ALGO_SHA256);
             case 'openssl_x509_parse':
-                if (!is_string($args[0]) || !isset(self::$certificates[hash('sha256',$args[0])]))
+                // A certificate in PEM text is public. A path, or anything else, still has to be a fixture.
+                if (!is_string($args[0]) || (!str_starts_with($args[0],"-----BEGIN CERTIFICATE-----\n") &&
+                    !isset(self::$certificates[hash('sha256',$args[0])])))
                     throw new \Error('Expected a case-local certificate');
                 return openssl_x509_parse($args[0],$args[1] ?? true);
             case 'openssl_pkey_export':
