@@ -97,7 +97,6 @@ PHP;
     // the first setup hook qualify. Never evaluate a predicate at discovery.
     private function inactiveReason(E $x, array $hooks, array $locals): ?array
     {
-        if (!$this->preserveInactive && !$this->browser?->preserveInactive) return null;
         if (called($x,['todo'])) return ['todo',''];
         while ($x instanceof E\MethodCall && $x->name instanceof Identifier) {
             $name = (string)$x->name;
@@ -155,9 +154,63 @@ PHP;
         return [['name'=>$title,'line'=>$base->getStartLine()]];
     }
 
+    // What the review says of a declaration without Rust, for each of its tests: Pest's name, if it is
+    // known here, and whether PHP always skips it.
+    private function reviewRows(E $x, array $parents, array $hooks, array $locals, string $reason): array
+    {
+        // The rows of a dataset of groups have their own group, which this one name would leave out.
+        $rows = $this->reviewTests($x,$x->getAttribute('groupRows') ? null : $parents,$hooks,$locals,false);
+        return array_map(static fn($row)=>['line'=>$row['line'],'reason'=>$reason]+$row,$rows);
+    }
+
+    // $parents: null if a name of theirs is only known to PHP. $skipped: a group around this skips it.
+    private function reviewTests(PhpParser\Node $node, ?array $parents, array $hooks, array $locals, bool $skipped): array
+    {
+        $mark = static fn($skipped)=>$skipped ? ['skipped'=>true] : [];
+        $x = $node instanceof T\Expression ? $node->expr : $node;
+        $marked = false;
+        for ($base = $x; $base instanceof E\MethodCall || $base instanceof E\PropertyFetch; $base = $base->var) {
+            $name = $base instanceof E\MethodCall && $base->name instanceof Identifier ? (string)$base->name : '';
+            $marked = $marked || $name==='todo' || ($name==='skip' && !$base->args);
+        }
+        if (!called($base,['it','test','todo','arch','describe']) ||
+            (called($base,['describe']) && !($base->args[1]->value ?? null) instanceof E\Closure)) {
+            // Such as a loop that declares tests: only their lines are known.
+            $found = new PestInventory;
+            (new PhpParser\NodeTraverser($found))->traverse([$node]);
+            return array_map(static fn($entry)=>['line'=>$entry['line']]+$mark($skipped),$found->declarations);
+        }
+        $skipped = $skipped || $marked || called($base,['todo']) || $this->inactiveReason($x,$hooks,$locals);
+        $title = null;
+        try {
+            if ($parents!==null && isset($base->args[0]->value)) $title = $this->testTitle($base->args[0]->value);
+        } catch (DomainException) {} // A name that only PHP knows.
+        if (!called($base,['describe'])) {
+            if (called($base,['it']) && $title!==null) $title = 'it '.$title;
+            // Pest names a group with '`'.
+            if ($title!==null) foreach (array_reverse($parents) as $parent) $title = "`$parent` → $title";
+            return [['line'=>$base->getStartLine()]+($title===null ? [] : ['name'=>$title])+$mark($skipped)];
+        }
+        $statements = $base->args[1]->value->stmts;
+        foreach ($hooks ? [] : $statements as $statement) {
+            $hook = $statement instanceof T\Expression && called($statement->expr,['beforeEach']) ? $statement->expr->args[0]->value ?? null : null;
+            if ($hook instanceof E\Closure || $hook instanceof E\ArrowFunction) {
+                // A static one never runs: Pest fails with it.
+                $hooks = [$hook->static ? [] : ($hook instanceof E\Closure ? $hook->stmts : [new T\Expression($hook->expr)])];
+                break;
+            }
+        }
+        $rows = [];
+        // The group does not see the variables of the file: a reason in one of its own stays unknown.
+        foreach ($statements as $statement)
+            array_push($rows,...$this->reviewTests($statement,$title===null ? null : [...$parents,$title],$hooks,[],$skipped));
+        return $rows;
+    }
+
     private function preserveInactive(E $base,E $x,array $parents,array $hooks,array $locals,string $prefix,array &$report,array &$code): bool
     {
         if (!called($base,['it','test','todo','describe']) || !isset($base->args[0]->value) ||
+            (!$this->preserveInactive && !$this->browser?->preserveInactive) ||
             !($reason = $this->inactiveReason($x,$hooks,$locals))) return false;
         try {
             $rows = $this->inactiveRows($base,$parents);

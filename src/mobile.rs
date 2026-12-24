@@ -392,7 +392,7 @@ impl Data {
     pub async fn call<T: DeserializeOwned>(&self, method: &str, args: Value) -> T {
         let Server { http, url, case_id } = &self.0;
         let mut request = http
-            .get_or_init(crate::http_client)
+            .get_or_init(|| crate::http_client(url))
             .post(format!("{url}{DATA_PATH}"))
             .header("accept", "application/json")
             .header("content-type", "application/json")

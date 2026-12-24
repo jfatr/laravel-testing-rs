@@ -14,6 +14,7 @@ pub fn run<T>(future: impl std::future::Future<Output = T>) -> T {
 /// Finish at once a request, a model or a database check, as a test that could await it would.
 pub trait Now {
     type Output;
+    #[track_caller]
     fn now(self) -> Self::Output;
 }
 
@@ -149,7 +150,10 @@ impl<'a> std::future::IntoFuture for TestRequest<'a> {
     #[track_caller]
     fn into_future(self) -> Self::IntoFuture {
         let name = format!("{} {}", self.method, shown(&self.uri));
-        std::future::ready(self.wait().unwrap_or_else(|error| panic!("{name} threw: {error}")))
+        match self.wait() {
+            Ok(response) => std::future::ready(response),
+            Err(error) => panic!("{name} threw: {error}"),
+        }
     }
 }
 
@@ -283,7 +287,10 @@ impl std::future::IntoFuture for DatabaseAssertion<'_> {
 
     #[track_caller]
     fn into_future(self) -> Self::IntoFuture {
-        std::future::ready(self.check().unwrap_or_else(|error| panic!("the database assertion threw: {error}")))
+        match self.check() {
+            Ok(checked) => std::future::ready(checked),
+            Err(error) => panic!("the database assertion threw: {error}"),
+        }
     }
 }
 
@@ -346,7 +353,10 @@ impl Response {
 
     #[track_caller]
     pub fn json(&self) -> &Value {
-        self.body_json().unwrap_or_else(|| panic!("expected a JSON response\n\n{}", self.excerpt()))
+        match self.body_json() {
+            Some(body) => body,
+            None => panic!("expected a JSON response\n\n{}", self.excerpt()),
+        }
     }
 }
 

@@ -1,3 +1,10 @@
+#[cfg(not(test))]
+thread_local! {
+    // The place and the message of the case's failed assertion.
+    static FAILED_AT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    static ASSERTION: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
 // A fixed number of threads consume independent cases. Each case constructs
 // its own Application; only acknowledged Octane channels survive a case.
 #[cfg(not(test))]
@@ -69,6 +76,20 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
         order.sort_by_key(|&index| std::cmp::Reverse(millis[index]));
     }
     let report = std::env::var_os("UNIT_REPORT_CASES").is_some();
+    if report {
+        // The report of a case has its failed assertion: do not print it apart as well.
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if CASE.get().is_empty() {
+                return print(info);
+            }
+            FAILED_AT.set(info.location().map(|at| format!("{}:{}", at.file(), at.line())));
+            let payload = info.payload();
+            let message = payload.downcast_ref::<String>().map(String::as_str);
+            let message = message.or_else(|| payload.downcast_ref::<&str>().copied());
+            ASSERTION.set(Some(message.unwrap_or("assertion panicked").to_string()));
+        }));
+    }
     let started = std::time::Instant::now();
     let next = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(inactive.len());
@@ -83,6 +104,9 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                     RESPONSES.with_borrow_mut(std::collections::HashMap::clear);
                     SOURCE_TOKENS.with_borrow_mut(std::collections::HashMap::clear);
                     WAITED.set(std::time::Duration::ZERO);
+                    PLACE.set(None);
+                    FAILED_AT.set(None);
+                    ASSERTION.set(None);
                     let start = std::time::Instant::now();
                     // A raised step error is the case's error, as a returned one.
                     let outcome = std::panic::catch_unwind(test).or_else(|payload| raised(payload).map(Err));
@@ -93,8 +117,19 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                             _ => "FAIL",
                         };
                         // PHP workers also write profiles to stderr. Emit one complete line.
-                        let line =
+                        let mut line =
                             format!("{status} {name} {:.6}\n", start.elapsed().saturating_sub(WAITED.get()).as_secs_f64());
+                        // Where and why, in the same write: the cases of other threads end meanwhile.
+                        if status == "FAIL" {
+                            let (at, message) = match &outcome {
+                                Ok(Err(err)) => (PLACE.get().map(|at| format!("{}:{}", at.file(), at.line())), err.to_string()),
+                                _ => (FAILED_AT.take(), ASSERTION.take().unwrap_or_else(|| "assertion panicked".into())),
+                            };
+                            if let Some(at) = at {
+                                line.push_str(&format!("AT {at}\n"));
+                            }
+                            line.push_str(&format!("{name}: {message}\n"));
+                        }
                         eprint!("{line}");
                     }
                     match outcome {
@@ -104,6 +139,7 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                             println!("test {name} ... {err}");
                             continue;
                         }
+                        _ if report => {}
                         Ok(Err(err)) => eprintln!("{name}: {err}"),
                         Err(_) => eprintln!("{name}: assertion panicked"),
                     }

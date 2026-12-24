@@ -1,0 +1,200 @@
+//! What migration/source.php writes, with the PHP of the machine and the parser of tenancy/vendor, which it takes by default.
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// Translates tests/HomeTest.php of the application in `root`. Returns the text of each file written.
+fn translate(root: &Path, index: Option<&Path>) -> Vec<(PathBuf, String)> {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = tempfile::tempdir().unwrap();
+    let config = target.path().join("config.json");
+    // Reading so few files takes less than what the index is for: 0 keeps it all the same.
+    let options = json!({"target": target.path(), "helpers": ["tests/Pest.php"], "sources": ["app"],
+        "preserve_inactive": false, "jobs": 1, "index": index, "index_millis": 0});
+    write(&config, &options.to_string());
+    let output = Command::new("php")
+        .current_dir(root)
+        .arg(repository.join("migration/source.php"))
+        .arg(&config)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    std::fs::remove_file(config).unwrap();
+    let mut files: Vec<(PathBuf, String)> = std::fs::read_dir(target.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            (path.file_name().unwrap().into(), text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn application(home: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        ("tests/Pest.php", helper("7").as_str()),
+        ("app/Status.php", status("open").as_str()),
+        ("tests/HomeTest.php", home),
+    ] {
+        write(&dir.path().join(file), text);
+    }
+    dir
+}
+
+fn helper(value: &str) -> String {
+    format!("<?php\nfunction answer(): int\n{{\n    return {value};\n}}\n")
+}
+
+fn status(value: &str) -> String {
+    format!("<?php\nnamespace App;\nenum Status: string\n{{\n    case Open = '{value}';\n}}\n")
+}
+
+#[test]
+fn the_saved_index_gives_the_translation_of_the_present_sources() {
+    let dir = application(
+        "<?php\nuse App\\Status;\nit('answers', function () {\n    expect(answer())->toBe(7);\n    expect(Status::Open->value)->toBe('open');\n});\n",
+    );
+    let root = dir.path().canonicalize().unwrap();
+    let index = root.join("translator.index");
+    let saved = || std::fs::read(&index).unwrap();
+    let plain = translate(&root, None);
+    assert_eq!(translate(&root, Some(&index)), plain);
+    let first = saved();
+    // A translation that reads the sources again replaces the file, and this one keeps it.
+    let kept = root.join("kept.index");
+    std::fs::hard_link(&index, &kept).unwrap();
+    assert_eq!(translate(&root, Some(&index)), plain);
+    std::fs::write(&kept, "").unwrap();
+    assert!(
+        saved().is_empty(),
+        "the second translation did not use the index"
+    );
+    std::fs::write(&index, first).unwrap();
+
+    let mut before = plain;
+    for (file, text) in [
+        ("app/Status.php", status("opened")),
+        ("tests/Pest.php", helper("8")),
+    ] {
+        write(&root.join(file), &text);
+        let after = translate(&root, Some(&index));
+        assert_eq!(after, translate(&root, None), "{file}");
+        assert_ne!(after, before, "{file}");
+        before = after;
+    }
+}
+
+#[test]
+fn a_test_without_translation_has_its_name_and_whether_php_skips_it() {
+    let dir = application(
+        r#"<?php
+todo('later');
+describe('off', function () { it('waits', function () { expect(1)->toBe(1); }); })->skip();
+it('rests', function () { expect(1)->toBe(1); })->skip();
+it('sleeps', function () { expect(1)->toBe(1); })->skip('slow');
+it('comes', function () { expect(1)->toBe(1); })->todo();
+describe('maybe', function () { it('runs', function () { expect(1)->toBe(1); }); })->skip(fn () => PHP_OS === 'x');
+it('is higher order')->expect(1)->toBe(1);
+describe('on', function () { it('evaluates', function () { eval('1;'); }); });
+describe('unsure', function () {
+    todo('later');
+    it('rests', function () { expect(1)->toBe(1); })->skip();
+    it('comes', function () { expect(1)->toBe(1); })->todo(assignee: 'ana', issue: 12);
+    it('runs', function () { expect(1)->toBe(1); });
+    it('waits '.PHP_OS, function () { expect(1)->toBe(1); })->skip('slow');
+})->skip(fn () => PHP_OS === 'x');
+describe('hooked', function () {
+    it('waits', function () { expect(1)->toBe(1); });
+    beforeEach(function () { $this->markTestSkipped(); });
+})->skip(fn () => PHP_OS === 'x');
+$reason = 'slow';
+describe('own', function () {
+    $reason = PHP_OS === 'x';
+    it('runs', function () { expect(1)->toBe(1); })->skip($reason);
+})->skip(fn () => PHP_OS === 'x');
+describe('short', function () {
+    beforeEach(fn () => $this->markTestSkipped());
+    it('waits', function () { expect(1)->toBe(1); });
+})->skip(fn () => PHP_OS === 'x');
+describe('fails', function () {
+    // PHP does not give $this to a static function, so Pest fails here.
+    beforeEach(static fn () => $this->markTestSkipped());
+    it('waits', function () { expect(1)->toBe(1); });
+})->skip(fn () => PHP_OS === 'x');
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let (_, manifest) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("manifest.json"))
+        .unwrap();
+    let manifest: Value = serde_json::from_str(manifest).unwrap();
+    let rows = manifest["tests/HomeTest.php"]["review"].as_array().unwrap();
+    let mut rows: Vec<(u64, &str, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["line"].as_u64().unwrap(),
+                row["name"].as_str().unwrap_or("unknown"),
+                row["skipped"] == true,
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (2, "later", true),
+            (3, "`off` → it waits", true),
+            (4, "it rests", true),
+            (5, "it sleeps", true),
+            (6, "it comes", true),
+            (7, "`maybe` → it runs", false),
+            (8, "it is higher order", false),
+            (9, "`on` → it evaluates", false),
+            (11, "`unsure` → later", true),
+            (12, "`unsure` → it rests", true),
+            (13, "`unsure` → it comes", true),
+            (14, "`unsure` → it runs", false),
+            (15, "unknown", true),
+            (18, "`hooked` → it waits", true),
+            (24, "`own` → it runs", false),
+            (28, "`short` → it waits", true),
+            (33, "`fails` → it waits", false),
+        ],
+        "{manifest}"
+    );
+}
+
+#[test]
+fn a_file_with_a_static_hook_is_not_translated() {
+    let dir = application(
+        "<?php\nbeforeEach(static fn () => $this->markTestSkipped());\nit('fails', function () { expect(1)->toBe(1); });\n",
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let manifest = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("manifest.json"))
+        .unwrap()
+        .1;
+    let manifest: Value = serde_json::from_str(manifest).unwrap();
+    let row = &manifest["tests/HomeTest.php"];
+    assert!(
+        row["cases"] == json!([]) && row["review"][0]["skipped"].is_null(),
+        "{manifest}"
+    );
+    assert_eq!(
+        row["review"][0]["reason"], "line 2 complex lifecycle hook",
+        "{manifest}"
+    );
+}

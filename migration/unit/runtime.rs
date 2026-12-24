@@ -1059,6 +1059,8 @@ pub struct Raised(u64);
 thread_local! {
     static RAISED: std::cell::RefCell<Vec<(u64, Box<dyn std::error::Error>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Where the case raised its last error or failed its assertion, for the batch runner's report.
+    pub static PLACE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
 
 impl Raised {
@@ -1084,7 +1086,9 @@ impl Drop for Raised {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 pub fn raise(error: Box<dyn std::error::Error>) -> ! {
+    PLACE.set(Some(std::panic::Location::caller()));
     let id = NEXT_RAISED.get();
     NEXT_RAISED.set(id + 1);
     RAISED.with_borrow_mut(|raised| raised.push((id, error)));
@@ -1092,11 +1096,13 @@ pub fn raise(error: Box<dyn std::error::Error>) -> ! {
 }
 
 pub trait OrRaise<T> {
+    #[track_caller]
     fn or_raise(self) -> T;
 }
 
 impl<T, E: Into<Box<dyn std::error::Error>>> OrRaise<T> for std::result::Result<T, E> {
     #[inline]
+    #[track_caller]
     fn or_raise(self) -> T {
         match self {
             Ok(value) => value,
@@ -1116,7 +1122,10 @@ fn catch_raised(body: &mut dyn FnMut()) -> Result<()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(()) => Ok(()),
         Err(payload) => match raised(payload) {
-            Ok(error) => Err(error),
+            Ok(error) => {
+                PLACE.set(None);
+                Err(error)
+            }
             Err(panic) => std::panic::resume_unwind(panic),
         },
     }
@@ -1671,7 +1680,7 @@ impl Application {
         if std::env::var_os("UNIT_OCTANE_DIR").is_some()
             && std::env::var_os("UNIT_OCTANE_CHANNELS").is_some()
         {
-            return Self::start_case(name);
+            return Self::open_slot(None, name, true);
         }
         Self::isolated()
     }
@@ -1689,6 +1698,11 @@ impl Application {
     }
 
     pub fn open(bindings: Option<&std::path::Path>, name: &str) -> Result<Self> {
+        Self::open_slot(bindings, name, false)
+    }
+
+    // `alone`: the case never runs in a process that another case used or will use.
+    fn open_slot(bindings: Option<&std::path::Path>, name: &str, alone: bool) -> Result<Self> {
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;
@@ -1704,9 +1718,14 @@ impl Application {
             // Two binaries can share the slots. Wait for one that the other gives back.
             let shared = std::env::var_os("UNIT_OCTANE_SHARED").is_some();
             let asked = std::time::Instant::now();
+            // Such a case ends the process that this thread kept for shared cases, and takes its slot.
+            let alone = alone && std::env::var_os("UNIT_OCTANE_MIXED").is_some();
             loop {
                 let mut idle = IDLE.lock().map_err(|_| "worker selection failed")?;
-                let available = if reuse { idle.pop() } else { None };
+                let mut available = if reuse { idle.pop() } else { None };
+                if alone {
+                    available = None;
+                }
                 if let Some(mut channel) = available {
                     drop(idle);
                     WAITED.set(asked.elapsed());
@@ -1744,12 +1763,9 @@ impl Application {
                                 Box::new(socket),
                             )
                         } else {
-                            let mut writer = File::options()
-                                .write(true)
-                                .open(dir.join(format!("{i}.in")))?;
-                            writeln!(writer, "{command} {suite}{suffix}")?;
+                            let order = format!("{command} {suite}{suffix}\n");
                             (
-                                Box::new(writer),
+                                Box::new(send_order(&dir.join(format!("{i}.in")), &order)?),
                                 Box::new(File::open(dir.join(format!("{i}.out")))?),
                             )
                         };
@@ -2219,6 +2235,21 @@ pub fn retire_worker() {
             let _ = pool.write_all(b".");
         }
         drop(IDLE.lock().ok().and_then(|mut idle| idle.pop()));
+    }
+}
+
+/// Gives a slot its first order. After a case whose PHP died, the slot can still have its input open
+/// from the previous writer, and close it before this order: it opens the FIFO again, so do the same.
+/// One write, so that an order never arrives in part.
+#[cfg(unix)]
+fn send_order(path: &std::path::Path, order: &str) -> std::io::Result<std::fs::File> {
+    loop {
+        // This waits until the slot has its end open.
+        let mut input = std::fs::File::options().write(true).open(path)?;
+        match input.write_all(order.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => continue,
+            result => return result.map(|()| input),
+        }
     }
 }
 

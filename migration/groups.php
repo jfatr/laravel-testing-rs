@@ -19,7 +19,7 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
                 [$hook] = argsOf($statement->expr,1);
                 if ($hook instanceof E\ArrowFunction && !$hook->params && !$hook->byRef &&
                     !$hook->attrGroups && !$hook->returnType) {
-                    $hook = new E\Closure(['stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
+                    $hook = new E\Closure(['static'=>$hook->static,'stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
                 }
                 if ($hook instanceof E\Closure && $hook->uses && called($statement->expr,['afterEach'])) {
                     must($hook->stmts,$hook,'empty cleanup');
@@ -51,7 +51,8 @@ function pestDeclarations(array $tree, array $parents = [], bool $capture = fals
                     (!$hook->returnType || (string)$hook->returnType==='string')) {
                     $hook=new E\Closure(['stmts'=>[new T\Expression($hook->expr)]],$hook->getAttributes());
                 }
-                must($hook instanceof E\Closure && !$hook->params && !$hook->uses && !$hook->byRef
+                // A static one cannot have $this, and Pest fails when it binds it.
+                must($hook instanceof E\Closure && !$hook->static && !$hook->params && !$hook->uses && !$hook->byRef
                     && !$hook->attrGroups && pestVoid($hook),$hook,'complex lifecycle hook');
                 if (called($statement->expr,['beforeEach'])) $hooks[] = $hook->stmts;
                 else {
