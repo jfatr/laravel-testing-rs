@@ -331,6 +331,9 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
         .unwrap_or(0);
     let mut child = Command::new("php")
         .current_dir(&cfg.path)
+        // This server starts with an empty OPcache and lives for one case. Optimizing the code of the
+        // application takes longer than the few requests of a case get back.
+        .args(["-d", "opcache.optimization_level=0"])
         .args(["-S", &format!("127.0.0.1:{port}")])
         .arg(&cfg.router)
         .env_remove("PHP_CLI_SERVER_WORKERS")

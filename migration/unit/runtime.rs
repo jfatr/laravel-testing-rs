@@ -498,14 +498,26 @@ impl Value {
     }
 
     pub fn encode(&self, out: &mut String) {
+        // Writing to a String cannot fail.
+        use std::fmt::Write as _;
         match self {
-            Callback(id) => out.push_str(&format!("c{id} ")),
-            Stream(id) => out.push_str(&format!("r{id} ")),
-            Object(id) => out.push_str(&format!("o{id} ")),
+            Callback(id) => {
+                let _ = write!(out, "c{id} ");
+            }
+            Stream(id) => {
+                let _ = write!(out, "r{id} ");
+            }
+            Object(id) => {
+                let _ = write!(out, "o{id} ");
+            }
             Null => out.push_str("n "),
             Bool(b) => out.push_str(if *b { "t " } else { "f " }),
-            Int(i) => out.push_str(&format!("i{i} ")),
-            Float(v) => out.push_str(&format!("d{:016x} ", v.to_bits())),
+            Int(i) => {
+                let _ = write!(out, "i{i} ");
+            }
+            Float(v) => {
+                let _ = write!(out, "d{:016x} ", v.to_bits());
+            }
             Text(bytes) => {
                 // Small printable tokens cannot contain protocol delimiters.
                 let token =
@@ -521,12 +533,12 @@ impl Value {
                 if (1024..=16_777_216).contains(&bytes.len()) {
                     let block = [bytes[0]; 1024];
                     if bytes.chunks(1024).all(|part| part == &block[..part.len()]) {
-                        out.push_str(&format!("b{:02x}{} ", bytes[0], bytes.len()));
+                        let _ = write!(out, "b{:02x}{} ", bytes[0], bytes.len());
                         return;
                     }
                 }
                 if let Some((head, block)) = periodic(bytes) {
-                    out.push_str(&format!("p{}:", bytes.len()));
+                    let _ = write!(out, "p{}:", bytes.len());
                     write_hex(head, out);
                     out.push(':');
                     write_hex(block, out);
@@ -537,7 +549,7 @@ impl Value {
                 out.push(' ');
             }
             Array(entries) => {
-                out.push_str(&format!("a{} ", entries.len()));
+                let _ = write!(out, "a{} ", entries.len());
                 for (key, value) in entries {
                     key.encode(out);
                     value.encode(out);
@@ -1144,7 +1156,21 @@ pub fn skip_case(reason: Value) -> Result<()> {
     let Text(bytes) = reason else {
         return Err("skip reason must be text".into());
     };
-    Err(Box::new(Skipped(String::from_utf8(bytes)?)))
+    let skipped = Skipped(String::from_utf8(bytes)?);
+    // The test can still catch this. Keep its application until the end of the case tells.
+    SKIPPED.set(Application::current().ok());
+    Err(Box::new(skipped))
+}
+
+thread_local! {
+    static SKIPPED: std::cell::RefCell<Option<Application>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the application of a skipped case as that of one that passed: with its teardown. PHP would
+/// take a connection that only closes for a case that broke, and its process would end with an error.
+#[allow(dead_code)]
+pub fn end_skipped() -> Result<()> {
+    SKIPPED.take().map_or(Ok(()), Application::finish)
 }
 
 pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
@@ -1703,6 +1729,8 @@ impl Application {
 
     // `alone`: the case never runs in a process that another case used or will use.
     fn open_slot(bindings: Option<&std::path::Path>, name: &str, alone: bool) -> Result<Self> {
+        // Outside a batch, nobody ended the previous case if it was skipped. It holds its slot until now.
+        SKIPPED.take();
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("UNIT_OCTANE_DIR") {
             use std::fs::File;

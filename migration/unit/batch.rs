@@ -110,6 +110,15 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                     let start = std::time::Instant::now();
                     // A raised step error is the case's error, as a returned one.
                     let outcome = std::panic::catch_unwind(test).or_else(|payload| raised(payload).map(Err));
+                    let outcome = match outcome {
+                        Ok(Err(err)) if err.is::<Skipped>() => std::panic::catch_unwind(end_skipped)
+                            .or_else(|payload| raised(payload).map(Err))
+                            .map(|end| end.and(Err(err))),
+                        outcome => {
+                            SKIPPED.take();
+                            outcome
+                        }
+                    };
                     if report {
                         let status = match &outcome {
                             Ok(Ok(())) => "PASS",
