@@ -194,9 +194,36 @@ routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.te
 translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
 file of the application's folder that no recorded test reads (a Dockerfile, a guide), one the
 application reads when it boots, this configuration and its hooks, any other
-file of the Rust tests but `manifest.json`, or no common history with the base. The line says which
+file of the Rust tests but `manifest.json` and the answers of Pest, or no common history with the base. The line says which
 file it was. A changed file of the repository outside the application's folder that no recorded test
 reads selects nothing. `suite impact` prints the selection and stops.
+
+The log names each test as Pest does. A failure shows its line of the test file and the PHP of
+that line. The summary lists the tests of one second or more, the longest first, and the tests
+that did not run because they could not be translated, with the reason, but not those that PHP
+would not run either: a `todo()`, a `skip()` without a condition or a group that `phpunit.xml` leaves
+out. A test that is skipped another way, such as from a helper, is in the list. `--report` writes the 50 longest under `slowest` and the others under `untranslated`.
+
+PHP before 8.4.29, 8.5.14 and 8.6.1 can crash, above all on ARM, when several processes fill
+OPcache at the same time: update it. If PHP crashes, the run says so with the signal.
+
+`suite test` of files whose tests are all skipped, or in a group that `phpunit.xml` leaves out,
+says that there is nothing to run and ends well.
+
+`suite test` also keeps what the translator reads from `helpers` and `sources` in
+`.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
+to the translator makes it anew, and it can be deleted at any time.
+
+`suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
+(its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name
+and `.answers.json`. A run asks again for the tests that changed and writes the map from all the answers, so a
+new test runs without `suite contexts`. Commit both with the tests. Without the answers, as in the first
+run or after an update of the tool that changes the question, the run asks for all the test files, so
+all of them must load.
+
+The answers do not say when something that the tests share changes. After a change to
+`tests/Pest.php`, to `phpunit.xml` or to a base test class, such as the type of one of its properties,
+run `suite contexts` before the next run, also when a merge brings it.
 
 `--timings` keeps each case's duration, so the next run
 starts the longest ones first. Use it: without it, one long case can extend the run. A duration
@@ -219,8 +246,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `tests` | `.` | The folder of the Rust tests. |
 | `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
-| `workers` | CPU cores | PHP processes that run cases at the same time. |
-| `pools` | 1 | Parent processes. `workers` must be a multiple of it. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration and routes compiled once. |
@@ -233,7 +260,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
-`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Do not use the `function`
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than
+15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
