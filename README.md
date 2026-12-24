@@ -16,7 +16,7 @@ To translate a whole Pest suite and run it, see [Run a translated suite](migrati
 Install the packaged runner with Rust 1.99 or newer. For migration, install
 PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
 LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
-The runner embeds the translator and uses laravel-browser-rs.
+The runner embeds the translator and uses laravel-browser-rs from crates.io.
 
 ```sh
 cargo install laravel-testing-rs --version 0.5.0 --locked
@@ -84,17 +84,6 @@ The runner invokes Cargo to discover libtest entries. The contract, recovery and
 The application in Rust must use laravel-rust 0.5, whose types are in this crate's API. If it uses
 `refresh_database` and the database server closes a test's connection, laravel-rust opens another
 one without the rows the test wrote, and nothing is reported.
-
-It must also share this crate's laravel-browser-rs. No release has the mobile API yet, so `Cargo.toml`
-takes a commit of its repository. An application that uses this repository names the same commit in the
-`Cargo.toml` of its workspace:
-
-```toml
-[patch.crates-io]
-laravel-browser-rs = { git = "https://github.com/jfatr/laravel-browser-rs", rev = "f7a9fa8dac922177762eb9653b96e76477d13f61" }
-```
-
-Without it Cargo compiles two copies, and an error while serving a request doesn't fail the test.
 
 ## Server lifecycle
 
@@ -1024,8 +1013,7 @@ environment variable or with Metro, installing the app, which every test starts 
 `momentum` of a scroll of the whole screen, and the blocks that only remove data. A test with `skip` in its options becomes one with `#[ignore]` and its reason.
 
 The generated suite includes `tests/support/mobile.rs`, yours to write: `application()` for the Rust
-backend, with its `BrowserServiceProvider` ([from the same commit](#install-from-a-trusted-checkout) as
-this crate), `mobile_app()`, `platform()` and `credentials(account)`. This repository's own is an
+backend, with its `BrowserServiceProvider`, `mobile_app()`, `platform()` and `credentials(account)`. This repository's own is an
 example: `MOBILE_APP` is the app, an `.apk` for Android and a `.app` for iOS, and
 `LARAVEL_BROWSER_EMULATOR` or `LARAVEL_BROWSER_SIMULATOR` the phone.
 
