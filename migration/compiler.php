@@ -212,7 +212,7 @@ final class PestCompiler
             'PragmaRX\\Google2FA\\Google2FA','NunoMaduro\\Essentials\\Configurables\\SetDefaultPassword',
             'GuzzleHttp\\Psr7\\PumpStream','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Promise\\Create',
             'Aws\\S3\\Exception\\S3Exception','GuzzleHttp\\Psr7\\Response','GuzzleHttp\\Promise\\PromiseInterface','Aws\\Result',
-            'LaravelJsonApi\\Contracts\\Server\\Repository','Laravel\\Telescope\\IncomingEntry','Laravel\\Telescope\\Watchers\\RequestWatcher',
+            'LaravelJsonApi\\Contracts\\Server\\Repository',
             'Pest\\Plugins\\Tia\\WatchPatterns','DateTimeInterface','stdClass','ArrayObject','ArrayIterator','IteratorAggregate','Symfony\\Component\\Mime\\RawMessage','Lcobucci\\JWT\\Signer\\Key\\InMemory','Lcobucci\\JWT\\JwtFacade','Lcobucci\\JWT\\Signer\\Hmac\\Sha256','Lcobucci\\JWT\\Token\\Parser','Lcobucci\\JWT\\Encoding\\JoseEncoder',
             'Workflow\\WorkflowOptions','Symfony\\Component\\Mailer\\Envelope','Laravel\\Vapor\\VaporJobTimedOutException',
             'Symfony\\Component\\Mailer\\Exception\\UnexpectedResponseException','DateInterval','DatePeriod','Stringable','Countable','Throwable','ErrorException',
@@ -223,7 +223,7 @@ final class PestCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
         return '\\'.$name;
     }
 
@@ -1405,6 +1405,8 @@ final class PestCompiler
                     [$this->value($payload),$this->value($job)]);
             if ($payload instanceof E\Variable && $payload->getAttribute('jobRevision'))
                 return $this->invoke('FixtureJobs::revision($args[0])',[$this->value($payload)]);
+            // A payload the test itself built, such as one that an earlier version of a class wrote.
+            if ($payload instanceof E\Variable) return $this->invoke('unserialize($args[0])',[$this->value($payload)]);
             must($payload instanceof E\ArrayDimFetch && $payload->var instanceof E\PropertyFetch &&
                 (string)$payload->var->name==='chained',$x,'expected serialized queued job');
             return $this->invoke('unserialize($args[0],["allowed_classes"=>array_values(array_filter(get_declared_classes(),static fn($class)=>is_subclass_of($class,\\Illuminate\\Contracts\\Queue\\ShouldQueue::class)))])',[$this->value($payload)]);
@@ -1699,7 +1701,9 @@ final class PestCompiler
             }
             if (($path instanceof S\String_ && preg_match('~^migrations/(?:tenant/|central/)?[0-9]{4}_[a-zA-Z0-9_]+[.]php$~D',$path->value)) ||
                 ($path instanceof S\InterpolatedString && count($path->parts)===2 &&
-                ($path->parts[0]->value ?? null)==='migrations/' && $path->parts[1] instanceof E\Variable)) {
+                ($path->parts[0]->value ?? null)==='migrations/' && $path->parts[1] instanceof E\Variable) ||
+                ($path instanceof E\BinaryOp\Concat && $path->left instanceof S\String_ &&
+                    $path->left->value==='migrations/' && $path->right instanceof E\Variable)) {
                 $this->privateTemp = true;
                 return $this->invoke('loadMigration($args[0],'.($base?'true':'false').')',[$this->value($path)]);
             }

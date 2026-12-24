@@ -489,8 +489,8 @@ Laravel aliases such as Bus, DB and Str assume Laravel's default mappings.
 Verify those mappings before running tests in applications with custom aliases.
 
 The compiler resolves file-local function imports of Pest\Laravel\actingAs,
-getJson, postJson and seed, including grouped imports and aliases, to calls
-on the current context. The bootstrap must provide those methods. A nested
+assertDatabaseHas, getJson, mock, partialMock, postJson, seed and travelTo,
+including grouped imports and aliases, to calls on the current context. The bootstrap must provide those methods. A nested
 describe group can pass supported locals by value to its tests. A helper
 can start with one static integer, boolean or null local. Each test owns
 its own cell across repeated calls. State is never shared between tests.

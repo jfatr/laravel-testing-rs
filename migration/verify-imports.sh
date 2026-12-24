@@ -16,12 +16,19 @@ class PartialDto implements \Spatie\LaravelData\Contracts\IncludeableData {
     public function exclude(string $key): static { $this->selection = '-'.$key; return $this; }
 }
 interface Reader { public function read(): int; }
+class TelescopeUpdate {
+    public function __construct(public string $uuid) {}
+    public static function make(string $uuid): self { return new self($uuid); }
+}
+class_alias(TelescopeUpdate::class,'Laravel\\Telescope\\EntryUpdate');
 return new class {
     private string $actor;
     public function seed(): void { $this->actor = 'seed:'; }
     public function actingAs(string $name): void { $this->actor .= $name; }
     public function getJson(string $path): string { return $this->actor.$path; }
     public function postJson(string $path, array $data): int { return $data['v']; }
+    public function travelTo(int $day): void { $this->actor = "day $day:"; }
+    public function partialMock(string $class): string { return 'partial '.$class; }
 };
 PHP
 cat > "$dest/input.php" <<'PHP'
@@ -212,6 +219,43 @@ sed \
 compile_suite mutant
 if "$dest/mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '0 passed; 24 failed' "$dest/errors"
+
+cat > "$dest/forwarded.php" <<'PHP'
+<?php
+use App\PartialDto;
+use Laravel\Telescope\EntryUpdate;
+use function Pest\Laravel\{getJson, partialMock, travelTo};
+final class Parcel { public function __construct(public string $name, private ?string $note = null) {}
+    public function note(): ?string { return $this->note; } }
+function tagged(string $name, array $tags = ['none'], string $end = '.'): string { return $name.':'.implode(',',$tags).$end; }
+test('forwards to the test case',function(){
+    travelTo(4);
+    expect(getJson('/a'))->toBe('day 4:/a');
+    expect(partialMock(PartialDto::class))->toBe('partial App\PartialDto');
+});
+test('a helper keeps its defaults as a callable',function(){
+    [$first,$second] = array_map(tagged(...),['one','two']);
+    expect($first.$second)->toBe('one:none.two:none.');
+    expect(array_map(tagged(...),['one'],[['a','b']]))->toBe(['one:a,b.']);
+});
+test('reads a payload it edited',function(){
+    $current = serialize(new Parcel('box'));
+    $before = str_replace([serialize("\0Parcel\0note").'N;',':2:{'],['',':1:{'],$current);
+    $read = unserialize($before);
+    expect($before)->not->toBe($current);
+    expect($read->name)->toBe('box');
+});
+test('calls Telescope',function(){
+    expect(EntryUpdate::make('id-1')->uuid)->toBe('id-1');
+});
+PHP
+compile_suite forwarded
+"$dest/forwarded/run"
+sed -e "s/'day 4:/'day 5:/" -e "s/'one:none/'one:/" -e "s/toBe('box')/toBe('bag')/" -e "s/toBe('id-1')/toBe('id-2')/" \
+    "$dest/forwarded.php" > "$dest/forwarded-mutant.php"
+compile_suite forwarded-mutant
+if "$dest/forwarded-mutant/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 4 failed' "$dest/errors"
 
 if php -r 'exit(extension_loaded("gd") ? 0 : 1);'; then
     cat > "$dest/gd.php" <<'PHP'
