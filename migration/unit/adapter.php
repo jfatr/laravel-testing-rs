@@ -1615,9 +1615,21 @@ function testDiskPath(string $file): string
     return $file;
 }
 
+// A file at the root of a local disk of the application, under a name only this case knows: a UUID.
+function mintedDiskFile(string $file): bool
+{
+    if (!preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:[.][a-z0-9]+)?$/D',basename($file))) return false;
+    $folder = realpath(dirname($file));
+    foreach (\config('filesystems.disks') ?? [] as $disk) {
+        if ($folder && ($disk['driver'] ?? null)==='local' && realpath($disk['root'] ?? '')===$folder) return true;
+    }
+    return false;
+}
+
 function removeFakeDiskFile(string $file): bool
 {
-    $file = testDiskPath($file);
+    if (mintedDiskFile($file)) $file = realpath(dirname($file)).'/'.basename($file);
+    else $file = testDiskPath($file);
     if (!is_file($file) || realpath($file)!==$file || stat($file)['nlink']!==1)
         throw new \LogicException('Expected regular file on testing disk');
     return unlink($file);

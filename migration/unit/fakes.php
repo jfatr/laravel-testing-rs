@@ -256,6 +256,9 @@ trait UnitFakes
             elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch ||
                 (($args[1] ?? null) instanceof E\BinaryOp\Plus && $this->constantValue($args[1])))) {
                 $want = $this->value($args[1]);
+            } elseif ($method===$base && ($args[1] ?? null) instanceof E\Ternary && $args[1]->if instanceof PhpParser\Node\Scalar\Int_ &&
+                $args[1]->else instanceof PhpParser\Node\Scalar\Int_) {
+                $want = $this->value($args[1]);
             } else {
                 must($method===$base || $method==='assertNot'.$action,$call,'fake assertion');
                 if ($method!==$base) $want = 'Int(0)';
