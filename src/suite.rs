@@ -2150,6 +2150,33 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             }
         }
     };
+    // phpunit.xml's variables, unless the shell sets them.
+    let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
+        .into_iter()
+        .map(|(name, value)| {
+            let value = std::env::var_os(&name).unwrap_or(value.into());
+            (name, value)
+        })
+        .collect();
+    // The environment is part of what the database is built from, but not how to reach it: a copy on
+    // another server or under another name stays valid. The command below fixes the last two.
+    let mut template_env: BTreeMap<String, String> = phpunit
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "DB_HOST"
+                    | "DB_PORT"
+                    | "DB_DATABASE"
+                    | "DB_PASSWORD"
+                    | "DB_SOCKET"
+                    | "APP_ENV"
+                    | "PULSE_ENABLED"
+            )
+        })
+        .map(|(name, value)| (name.clone(), value.to_string_lossy().into_owned()))
+        .collect();
+    template_env.extend(config.env.clone());
     let settings = json!({
         "root": suite.root,
         "database": config.database,
@@ -2160,8 +2187,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "ini": ini_with,
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
-        // The environment is part of what the database is built from.
-        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": config.env})),
+        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": template_env})),
         "unprepared": config.unprepared,
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
@@ -2179,11 +2205,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .map(|b| output.join(b.file_name().unwrap()).join("run"))
         .collect();
     let mut command = Command::new("php");
-    for (name, value) in phpunit_env(&suite.root)? {
-        if std::env::var_os(&name).is_none() {
-            command.env(name, value);
-        }
-    }
+    command.envs(phpunit);
     // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
     // system services that a forked process cannot use, and a case can wait there forever.
     if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {

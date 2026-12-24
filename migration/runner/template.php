@@ -12,19 +12,23 @@ final class TemplateState
 {
     // Tables per statement: each one is locked until its statement ends, and the server's locks are shared.
     private const int CHUNK = 50;
-    private const array CATALOGS = ['pg_attrdef','pg_attribute','pg_class','pg_constraint','pg_depend','pg_description','pg_enum','pg_extension',
-        'pg_index','pg_inherits','pg_policy','pg_proc','pg_rewrite','pg_sequence','pg_trigger','pg_type'];
+    // Catalogs that say nothing of the schema: ANALYZE writes the statistics, and the first temporary table
+    // of a session leaves its schema in pg_namespace, which is read apart.
+    private const string UNREAD = "'pg_statistic','pg_statistic_ext_data','pg_namespace'";
 
     // What restore() compares: the queries on the template, their answers and the values of its sequences.
-    public static function capture(\PDO $pdo): array
+    // Null when a change could go unseen: only a superuser reads the contents of the large objects.
+    public static function capture(\PDO $pdo): ?array
     {
         $pdo->exec('set row_security = off');
         $quoted = "select format('%I.%I',n.nspname,c.relname) from pg_class c join pg_namespace n on n.oid = c.relnamespace
             where n.nspname not in ('pg_catalog','information_schema','pg_toast') and c.relpersistence <> 't' and c.relkind ";
         $tables = $pdo->query($quoted."in ('r','m') order by 1")->fetchAll(\PDO::FETCH_COLUMN);
         $versions = static fn(string $from): string => "(select count(*)||':'||coalesce(sum(hashtextextended(t.ctid::text||' '||t.xmin::text,0)),0) from $from)";
-        $parts = array_map(static fn(string $catalog): string => $versions("pg_catalog.$catalog t"),self::CATALOGS);
-        // The first temporary table of a session leaves its schema in the database.
+        $catalogs = $pdo->query("select relname from pg_class where relnamespace = 'pg_catalog'::regnamespace and relkind = 'r' and not relisshared
+            and relname not in (".self::UNREAD.") and has_table_privilege(oid,'select') order by 1")->fetchAll(\PDO::FETCH_COLUMN);
+        if (!in_array('pg_largeobject',$catalogs,true) && $pdo->query('select count(*) from pg_largeobject_metadata')->fetchColumn()) return null;
+        $parts = array_map(static fn(string $catalog): string => $versions("pg_catalog.$catalog t"),$catalogs);
         $parts[] = $versions("pg_catalog.pg_namespace t where nspname !~ '^pg_(toast_)?temp_'");
         // A materialized view that was never filled cannot be read; the catalogs tell when it is.
         $unfilled = $pdo->query($quoted."= 'm' and not c.relispopulated")->fetchAll(\PDO::FETCH_COLUMN);

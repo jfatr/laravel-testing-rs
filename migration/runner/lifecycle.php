@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 use Illuminate\Foundation\Testing\CachedState;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Pest\TestSuite;
 
 // Every class of the contexts map uses this trait. Rust reaches the test's
@@ -65,7 +66,6 @@ trait FeatureLifecycle
         if ($cached) BootScans::finish($app);
         Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
-        Suite::useTemplateCopy($this,$app);
         return $app;
     }
 
@@ -84,10 +84,7 @@ trait FeatureLifecycle
     public function open(string $path, ?object $app = null): void
     {
         $this->featurePath = $path;
-        if ($app) {
-            $this->app = $app;
-            Suite::useTemplateCopy($this,$app);
-        }
+        if ($app) $this->app = $app;
         TestSuite::getInstance()->test = $this;
         $this->setUp();
         $this->pestHooks(1);
@@ -105,5 +102,19 @@ trait FeatureLifecycle
                 TestSuite::getInstance()->test = null;
             }
         }
+    }
+}
+
+// [template]: the test cases that refresh their database are of a subclass with this trait (Suite::templateClass).
+trait UsesTemplateCopy
+{
+    // RefreshDatabase asks for migrate:fresh here once it has decided to migrate, whether at the start of the
+    // case or at its first query, and does not read the answer. Any other caller runs the command.
+    public function artisan($command, $parameters = [])
+    {
+        if ($command==='migrate:fresh' &&
+            (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null)===(new \ReflectionClass(RefreshDatabase::class))->getFileName() &&
+            Suite::holdsTemplate($this->app,$parameters)) return 0;
+        return parent::artisan($command,$parameters);
     }
 }
