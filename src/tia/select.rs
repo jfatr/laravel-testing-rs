@@ -657,6 +657,7 @@ mod tests {
                     passed: true,
                     millis: 1,
                     js_gaps: Vec::new(),
+                    reads: Vec::new(),
                 },
                 Test {
                     binary: 0,
@@ -665,9 +666,12 @@ mod tests {
                     passed: true,
                     millis: 1,
                     js_gaps: Vec::new(),
+                    reads: Vec::new(),
                 },
             ],
             ignored: Vec::new(),
+            reads: None,
+            boot: Vec::new(),
         };
         let package = |name: &str, dir: &str| Package {
             name: name.into(),

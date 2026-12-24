@@ -537,16 +537,7 @@ impl Suite {
         outside: &[PathBuf],
     ) -> Result<Option<Vec<String>>> {
         let started = Instant::now();
-        // A map another version wrote, or of another kind, is no map.
-        let map = map
-            .and_then(|path| tia::Map::load(path).ok())
-            .filter(|map| {
-                map.format == tia::FORMAT
-                    && map
-                        .binaries
-                        .first()
-                        .is_some_and(|binary| binary.kind == "php")
-            });
+        let map = map.and_then(recorded_map);
         if map.is_none() {
             println!("TIA: no recorded map; the source graph decides");
         }
@@ -576,7 +567,15 @@ impl Suite {
                 }
                 let graph = impact::Graph::build(&self.root, &self.test_files()?, routes.as_ref());
                 match &map {
-                    Some(map) => impact::select(map, &graph, &changes, granularity),
+                    Some(map) => {
+                        let unread = impact::unread_outside(map, &changes);
+                        if unread > 0 {
+                            println!(
+                                "TIA: no recorded test reads {unread} of the changed files, outside the application"
+                            );
+                        }
+                        impact::select(map, &graph, &changes, granularity)
+                    }
                     None => graph.select(
                         &changes
                             .into_iter()
@@ -593,6 +592,14 @@ impl Suite {
                 None
             }
             impact::Selection::Files(files) => {
+                // A file without active cases has nothing to run, unless its translation is to change.
+                let mut idle = self.idle()?;
+                idle.retain(|file| files.contains(file));
+                if !idle.is_empty() {
+                    for file in self.stale(&idle.iter().cloned().collect::<Vec<_>>())? {
+                        idle.remove(&file);
+                    }
+                }
                 let of = self
                     .test_files()?
                     .iter()
@@ -600,7 +607,7 @@ impl Suite {
                     .count();
                 let files: Vec<String> = files
                     .into_iter()
-                    .filter(|file| source::selected(only, file))
+                    .filter(|file| source::selected(only, file) && !idle.contains(file))
                     .collect();
                 println!(
                     "TIA: {} of {of} test files to run ({elapsed:.1} s)",
@@ -621,8 +628,8 @@ impl Suite {
     // root, uncommitted and untracked files included; a Rust test stands for its PHP test file. The base:
     // the map's commit when this branch has it, else where the branch left TIA_BASE, else
     // origin/$GITHUB_BASE_REF, else the remote's default branch.
-    // A change outside the root is kept, relative to it (`../backend-rust/src/lib.rs`), when it is
-    // under one of `outside`.
+    // A change outside the root is relative to it (`../backend-rust/src/lib.rs`). Of other
+    // repositories, only what is under one of `outside` counts.
     fn changes(&self, recorded: Option<&str>, outside: &[PathBuf]) -> Result<Vec<tia::FileChange>> {
         let git = |dir: &Path, args: &[&str]| -> Result<String> {
             let out = Command::new("git")
@@ -654,30 +661,8 @@ impl Suite {
                 .trim()
                 .to_string(),
         };
-        let top = PathBuf::from(git(&self.root, &["rev-parse", "--show-toplevel"])?.trim());
-        let prefix = git(&self.root, &["rev-parse", "--show-prefix"])?
-            .trim()
-            .to_string();
-        let mut changes: Vec<tia::FileChange> = tia::git::changes_since(&top, &fork)?
-            .into_iter()
-            .filter_map(|mut change| {
-                change.path = match change.path.strip_prefix(&prefix) {
-                    Some(path) => path.to_string(),
-                    None if outside
-                        .iter()
-                        .any(|path| top.join(&change.path).starts_with(path)) =>
-                    {
-                        format!(
-                            "{}{}",
-                            "../".repeat(Path::new(&prefix).components().count()),
-                            change.path
-                        )
-                    }
-                    None => return None,
-                };
-                Some(change)
-            })
-            .collect();
+        let top = tia::git::toplevel(&self.root)?;
+        let mut changes = self.changes_since(&fork)?;
         // What the tests run from another repository (a [rust] crate checked out beside the
         // application): its own changes since its fork from the base; all of it when they can't be read.
         let up = "../".repeat(self.root.components().count().saturating_sub(1));
@@ -752,6 +737,39 @@ impl Suite {
         Ok(changes)
     }
 
+    // What the working tree changes of the application's repository since a commit, relative to the root.
+    fn changes_since(&self, commit: &str) -> Result<Vec<tia::FileChange>> {
+        let top = tia::git::toplevel(&self.root)?;
+        let prefix = tia::git::git(&self.root, &["rev-parse", "--show-prefix"])?;
+        let up = "../".repeat(Path::new(&prefix).components().count());
+        let mut changes = tia::git::changes_since(&top, commit)?;
+        for change in &mut changes {
+            change.path = match change.path.strip_prefix(&prefix) {
+                Some(path) => path.to_string(),
+                None => format!("{up}{}", change.path),
+            };
+        }
+        Ok(changes)
+    }
+
+    // The files whose translation has no active case, or only cases phpunit.xml leaves out.
+    fn idle(&self) -> Result<BTreeSet<String>> {
+        if !self.tests.join("manifest.json").is_file() {
+            return Ok(BTreeSet::new());
+        }
+        let excluded = self.excluded()?;
+        let mut idle = BTreeSet::new();
+        for (path, mut row) in source::read_manifest(&self.tests)? {
+            if let Some(left_out) = excluded.get(&path) {
+                source::leave_out(&mut row, left_out);
+            }
+            if row["cases"].as_array().is_some_and(Vec::is_empty) {
+                idle.insert(path);
+            }
+        }
+        Ok(idle)
+    }
+
     // `php artisan route:list --json`, booted as the suite boots.
     fn routes(&self) -> Option<Value> {
         let mut command = Command::new("php");
@@ -801,6 +819,12 @@ impl Suite {
             let _ = mark();
             return Ok(library);
         }
+        // The headers of this PHP: the first php-config on PATH can be of another version.
+        let php_config = match std::env::var_os("PHP_CONFIG") {
+            Some(path) => Some(path.into()),
+            None => php_config()?,
+        };
+        same_php(php_config.as_deref().unwrap_or(Path::new("php-config")))?;
         let source = dir.join("source");
         fs::create_dir_all(source.join("src"))?;
         // The manifest is kept under another name so that cargo packages it inside this crate.
@@ -816,10 +840,7 @@ impl Suite {
             .current_dir(&source)
             .args(["build", "--release", "--locked", "--quiet"])
             .env("CARGO_TARGET_DIR", dir.join("target"));
-        // The headers of this PHP: the first php-config on PATH can be of another version.
-        if std::env::var_os("PHP_CONFIG").is_none()
-            && let Some(php_config) = php_config()?
-        {
+        if let Some(php_config) = php_config {
             command.env("PHP_CONFIG", php_config);
         }
         if cfg!(target_os = "macos") {
@@ -871,6 +892,50 @@ fn php_config() -> Result<Option<PathBuf>> {
         .and_then(|name| name.strip_prefix("php"))
         .unwrap_or_default();
     Ok(Some(binary.with_file_name(format!("php-config{suffix}"))).filter(|path| path.is_file()))
+}
+
+/// Fails when php-config is of another PHP than the php on PATH: it cannot load what is built with those
+/// headers. The releases of a minor version load the same extensions. The build tells of a php-config
+/// that does not run.
+fn same_php(php_config: &Path) -> Result<()> {
+    let version = |command: &mut Command| {
+        let output = command.output().ok().filter(|out| out.status.success())?;
+        // PHP can print a warning of its configuration first.
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        text.lines().last().map(String::from)
+    };
+    let minor = |version: &str| version.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
+    if let Some(headers) = version(Command::new(php_config).arg("--version"))
+        && let Some(php) = version(Command::new("php").args(["-r", "echo PHP_VERSION;"]))
+    {
+        ensure!(
+            minor(&headers) == minor(&php),
+            "php is {php} but {} is of PHP {headers}: set PHP_CONFIG to the php-config of PHP {php}, or put that php first on PATH",
+            php_config.display()
+        );
+    }
+    Ok(())
+}
+
+/// The map of a run of the suite; None for one of another kind, or that an earlier version recorded
+/// without the files each test reads.
+fn recorded_map(path: &Path) -> Option<tia::Map> {
+    let map = tia::Map::load(path).ok()?;
+    let php = map
+        .binaries
+        .first()
+        .is_some_and(|binary| binary.kind == "php");
+    if map.format != tia::FORMAT || !php {
+        return None;
+    }
+    if map.reads.is_none() {
+        println!(
+            "::warning::TIA: {} lacks the files each test reads, since an earlier version recorded it: record it again",
+            path.display()
+        );
+        return None;
+    }
+    Some(map)
 }
 
 /// Whether the php on PATH runs with the extension.
@@ -1985,6 +2050,21 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
 }
 
 // tests/UserTest.php: it saves a user
+// The test files with a case that failed or did not run.
+fn unfinished(suite: &Suite, outcome: &Outcome) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    for (index, batch) in suite.batches.iter().enumerate() {
+        let report = read_json(&batch.join("report.json"))?;
+        let times = outcome.times.get(&index);
+        for (file, _, rust) in cases(&report) {
+            if !times.is_some_and(|times| times.contains_key(rust)) {
+                files.insert(file.to_string());
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn failed_tests(suite: &Suite, failed: &[(usize, String)]) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for (index, case) in failed {
@@ -2208,7 +2288,11 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     if recording {
         command
             .env("UNIT_TIA_DIR", &tia_dir)
-            .env("LARAVEL_TIA_ROOT", &suite.root);
+            .env("LARAVEL_TIA_ROOT", &suite.root)
+            .env(
+                "LARAVEL_TIA_REPOSITORY",
+                tia::git::toplevel(&suite.root).unwrap_or_else(|_| suite.root.clone()),
+            );
     }
     let log_path = queue.path().join("cases.log");
     // Appending: the pools write to the log at the same time.
@@ -2284,35 +2368,21 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
     ));
     if recording && let Some(path) = &o.tia_map {
         // A map of another kind or version is started over.
-        let mut map = tia::Map::load(path)
-            .ok()
-            .filter(|map| {
-                map.format == tia::FORMAT
-                    && map
-                        .binaries
-                        .first()
-                        .is_some_and(|binary| binary.kind == "php")
-            })
-            .unwrap_or_else(|| tia::Map {
-                format: tia::FORMAT,
-                commit: String::new(),
-                created_at: 0,
-                rustc: String::new(),
-                cargo_args: Vec::new(),
-                files: Vec::new(),
-                functions: Vec::new(),
-                binaries: Vec::new(),
-                units: Vec::new(),
-                tests: Vec::new(),
-                ignored: Vec::new(),
-            });
+        let mut map = recorded_map(path).unwrap_or_default();
         let commit = Command::new("git")
             .current_dir(&suite.root)
             .args(["rev-parse", "HEAD"])
             .output()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .unwrap_or_default();
-        let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit);
+        if map.commit != commit && !map.tests.is_empty() {
+            match suite.changes_since(&map.commit) {
+                Ok(changes) => impact::forget(&mut map, &changes),
+                Err(_) => map.tests.clear(),
+            }
+        }
+        let unfinished = unfinished(suite, &outcome)?;
+        let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit, &unfinished);
         if recorded == 0 {
             // Saved, it would claim this commit with what the tests ran on an earlier one.
             println!("::warning::TIA: no case reported its functions, so the map stays as it was");
@@ -2337,6 +2407,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             path.display(),
             bytes / 1_000_000
         ));
+    } else if o.tia_record {
+        report_line("TIA: nothing recorded (see the warning above); the map stays as it was");
     }
     let failed = failed_tests(suite, &outcome.failed)?;
     for name in failed.iter().take(200) {
@@ -2522,6 +2594,18 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Leaves out the files without active cases, now that all are translated. False when none is left.
+fn drop_idle(suite: &Suite, only: &mut Vec<String>) -> Result<bool> {
+    let idle = suite.idle()?;
+    only.retain(|file| !idle.contains(file));
+    if only.is_empty() {
+        println!("{NOTHING_AFFECTED}");
+    }
+    Ok(!only.is_empty())
+}
+
+const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
+
 pub fn main(args: &[String]) -> Result<()> {
     let mut o = options(args)?;
     let mut suite = Suite::load(&o.config_path)?;
@@ -2530,6 +2614,8 @@ pub fn main(args: &[String]) -> Result<()> {
         !o.tia_record || o.tia_map.is_some(),
         "--tia-record needs --tia-map FILE"
     );
+    // Whether --tia chose the files of o.only.
+    let mut chosen = false;
     if (o.tia || o.phase == "impact") && o.phase != "contexts" {
         let changed = match &o.changed {
             Some(list) => {
@@ -2562,7 +2648,7 @@ pub fn main(args: &[String]) -> Result<()> {
         };
         // `suite rust` also runs the application in Rust, its helpers, its schema and this
         // configuration.
-        let outside = if o.phase == "rust" {
+        let outside: Vec<PathBuf> = if o.phase == "rust" {
             // Out of the test files a change reaches, only those of [rust] tests run here.
             if o.only.is_empty() {
                 o.only = suite.select(
@@ -2587,7 +2673,15 @@ pub fn main(args: &[String]) -> Result<()> {
                 })
                 .collect()
         } else {
-            Vec::new()
+            // What this runner reads for every test, unlike the map of contexts, that grows with them.
+            let repository = tia::git::toplevel(&suite.root).ok();
+            let hooks = suite.config.hooks.as_ref().map(|path| suite.resolve(path));
+            hooks
+                .into_iter()
+                .chain([o.config_path.clone()])
+                .filter_map(|path| path.canonicalize().ok())
+                .filter(|path| repository.as_ref().is_some_and(|top| path.starts_with(top)))
+                .collect()
         };
         let selected = suite.impact(
             &o.only,
@@ -2601,10 +2695,11 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         if let Some(files) = selected {
             if files.is_empty() {
-                println!("TIA: the change affects no test; nothing to run");
+                println!("{NOTHING_AFFECTED}");
                 return Ok(());
             }
             o.only = files;
+            chosen = true;
         }
     }
     match o.phase.as_str() {
@@ -2667,6 +2762,9 @@ pub fn main(args: &[String]) -> Result<()> {
                     return Ok(());
                 }
             }
+            if chosen && !drop_idle(&suite, &mut o.only)? {
+                return Ok(());
+            }
             fs::create_dir_all(&home)?;
             o.output.get_or_insert_with(|| home.join("out"));
             o.cache.get_or_insert_with(|| home.join("cache"));
@@ -2674,7 +2772,12 @@ pub fn main(args: &[String]) -> Result<()> {
             o.failures = Some(failures);
             suite.plan(&o.only, &cases)?
         }
-        _ => suite.plan(&o.only, &Cases::new())?,
+        _ => {
+            if chosen && !drop_idle(&suite, &mut o.only)? {
+                return Ok(());
+            }
+            suite.plan(&o.only, &Cases::new())?
+        }
     }
     let suite = suite;
     let output = o
@@ -3332,6 +3435,35 @@ echo implode("\n",$out);
         }
     }
 
+    // A php-config of another PHP fails before the build, with what to do.
+    #[cfg(unix)]
+    #[test]
+    fn a_php_config_of_another_php_is_told_before_the_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let php_config = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let php = std::process::Command::new("php")
+            .args(["-r", "echo PHP_VERSION;"])
+            .output()
+            .unwrap();
+        let php = String::from_utf8_lossy(&php.stdout).to_string();
+        super::same_php(&php_config("same", &php)).unwrap();
+        let other = php_config("other", "7.1.0");
+        let error = super::same_php(&other).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "php is {php} but {} is of PHP 7.1.0: set PHP_CONFIG",
+                other.display()
+            )),
+            "{error}"
+        );
+    }
+
     // The laravel_tia extension reports the application's functions, never those of its vendor/ or of
     // another folder, and tells apart code that PHP compiles at the address of code it just freed.
     #[test]
@@ -3363,7 +3495,17 @@ echo implode("\n",$out);
         };
         write("app/bootstrap/app.php", "<?php\n");
         write("app/app/a.php", "<?php\nfunction ours() {\n}\n");
+        write("app/app/a2.php", "<?php\n");
+        write("app/docs/one.md", "1");
+        write(
+            "app/app/Docs.php",
+            "<?php\nclass Docs {\n    static $text;\n    static function get() { return self::$text ??= self::load(); }\n    static function load() { return file_get_contents(__DIR__.'/../docs/one.md'); }\n}\n",
+        );
         write("app/vendor/b.php", "<?php\nfunction package() {\n}\n");
+        write(
+            "app/vendor/sentry.php",
+            "<?php\nnamespace Sentry;\nclass Frames { static function lines($file) { return new \\SplFileObject($file); } }\n",
+        );
         write("app/vendor-local/c.php", "<?php\nfunction near() {\n}\n");
         write("app-other/d.php", "<?php\nfunction outside() {\n}\n");
         for n in 1..=8 {
@@ -3378,7 +3520,7 @@ echo implode("\n",$out);
             "check.php",
             r#"<?php
 $root = $argv[1];
-foreach (["$root/app/a.php","$root/vendor/b.php","$root/vendor-local/c.php","$root-other/d.php"] as $file) require $file;
+foreach (["$root/app/a.php","$root/app/Docs.php","$root/vendor/b.php","$root/vendor/sentry.php","$root/vendor-local/c.php","$root-other/d.php"] as $file) require $file;
 $take = static function () use ($root): array {
     $lines = array_map(static fn($line)=>str_replace(["$root/","\t"],['',' '],preg_replace('/^\d+/','#',$line)),laravel_tia_take());
     sort($lines);
@@ -3392,6 +3534,29 @@ $out[] = $take();
 ours();
 laravel_tia_reset();
 $out[] = $take();
+$reads = static fn(): array => array_map(static fn($read)=>str_replace([dirname($root).'/',"\t"],['',' '],$read),laravel_tia_reads());
+laravel_tia_reads();
+Docs::get();
+$out[] = [$reads(),count($take())];
+// Kept in a static property: nothing is read, but the function that did runs.
+Docs::get();
+$out[] = [$reads(),count($take())];
+chdir($root);
+include 'app/a2.php';
+file_get_contents('vendor/b.php');
+file_get_contents('/etc/hosts');
+file_put_contents('docs/new.md','');
+$out[] = $reads();
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/docs",FilesystemIterator::SKIP_DOTS)) as $file) $file->isFile();
+glob("$root/app/*/x.php");
+file_exists("$root/none");
+is_file("$root/../shared.json");
+$out[] = $reads();
+shell_exec('stty -a 2>/dev/null');
+Sentry\Frames::lines("$root/app/a.php");
+$out[] = $reads();
+shell_exec('true');
+$out[] = $reads();
 // Without opcache PHP frees the code of each file, and compiles the next one at the same address.
 foreach (range(1,8) as $n) include "$root/storage/$n.php";
 $out[] = count($take());
@@ -3407,6 +3572,7 @@ echo json_encode($out,JSON_UNESCAPED_SLASHES);
             .arg(dir.path().join("check.php"))
             .arg(&suite.root)
             .env("LARAVEL_TIA_ROOT", &suite.root)
+            .env("LARAVEL_TIA_REPOSITORY", suite.root.parent().unwrap())
             .output()
             .unwrap();
         assert!(
@@ -3417,7 +3583,7 @@ echo json_encode($out,JSON_UNESCAPED_SLASHES);
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],8]"##
+            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],[["app/docs/one.md 2,3"],2],[[],1],[],["app/app/ ","app/docs/ ","?app/docs/new.md ","?app/docs/one.md ","?app/none ","?shared.json "],[],["* "],8]"##
         );
     }
 }

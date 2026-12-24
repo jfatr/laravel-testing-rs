@@ -399,6 +399,22 @@ final class Suite
         });
     }
 
+    // With --tia-record, what the laravel_tia extension saw read: by the case, and before it or while
+    // its application booted, which every case repeats and says nothing of this one.
+    private static array $reads = [[],[]];
+
+    public static function noteReads(bool $boot): void
+    {
+        if (function_exists('laravel_tia_reads')) array_push(self::$reads[(int)$boot],...laravel_tia_reads());
+    }
+
+    public static function takeReads(): array
+    {
+        self::noteReads(false);
+        [$reads,self::$reads] = [self::$reads,[[],[]]];
+        return $reads;
+    }
+
     private static ?array $contexts = null;
 
     // Once per process that runs cases: PHPUnit's configuration, Pest's own

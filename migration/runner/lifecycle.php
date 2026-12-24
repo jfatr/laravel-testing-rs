@@ -53,6 +53,7 @@ trait FeatureLifecycle
         if ($cached) Suite::useCachedBoot();
         elseif ($this->booted) Suite::forgetCachedBoot();
         $this->booted = true;
+        Suite::noteReads(false);
         // With a cached configuration and the WithCachedConfig trait, Laravel replaces the suite's
         // resolver before the application boots. Hide it until then.
         $config = CachedState::$cachedConfig;
@@ -65,6 +66,7 @@ trait FeatureLifecycle
         if ($cached) BootScans::finish($app);
         Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
+        Suite::noteReads(true);
         return $app;
     }
 

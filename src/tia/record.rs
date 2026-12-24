@@ -229,6 +229,7 @@ pub fn record(workspace: &Workspace, options: &Options) -> Result<PathBuf> {
             passed,
             millis,
             js_gaps,
+            reads: Vec::new(),
         })
         .collect();
     let incomplete: Vec<&Test> = tests.iter().filter(|t| !t.js_gaps.is_empty()).collect();
@@ -280,6 +281,8 @@ pub fn record(workspace: &Workspace, options: &Options) -> Result<PathBuf> {
         units,
         tests,
         ignored,
+        reads: None,
+        boot: Vec::new(),
     };
     let output = options
         .output
