@@ -71,6 +71,9 @@ trait UnitHelpers
         return $tree;
     }
 
+    private const LARAVEL_FUNCTIONS = ['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson','Pest\\Laravel\\mock','Pest\\Laravel\\partialMock',
+        'Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\actingAs','Pest\\Laravel\\seed','Pest\\Laravel\\travelTo'];
+
     // Resolve only the plugin functions which directly forward to the active
     // test case. Apply the aliases to this file before shared helpers enter scope.
     private function lowerLaravelImports(array $tree): array
@@ -90,20 +93,18 @@ trait UnitHelpers
                     $use,'import shadows a test or lifecycle function');
                 must(!isset($functions[$alias]),$use,'duplicate function import');
                 if ($name==='collect' && $alias==='collect') continue;
-                must(in_array($name,['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson',
-                    'Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\actingAs','Pest\\Laravel\\seed'],true),$use,'non-class import');
+                must(in_array($name,self::LARAVEL_FUNCTIONS,true),$use,'non-class import');
                 $functions[$alias] = substr($name,strrpos($name,'\\')+1);
             }
             if ($keep) $stmt->uses = $keep;
             else unset($tree[$index]);
         }
-        $visitor = new class($functions) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private array $functions) {}
+        $visitor = new class($functions,self::LARAVEL_FUNCTIONS) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $functions, private array $known) {}
             public function leaveNode(PhpParser\Node $node) {
                 if (!$node instanceof E\FuncCall || !$node->name instanceof Name) return null;
                 if ($node->name instanceof Name\FullyQualified &&
-                    in_array((string)$node->name,['Pest\\Laravel\\mock','Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\seed','Pest\\Laravel\\actingAs',
-                        'Pest\\Laravel\\postJson','Pest\\Laravel\\getJson'],true)) {
+                    in_array((string)$node->name,$this->known,true)) {
                     $method = $node->name->getLast();
                 } elseif ($node->name->isUnqualified()) {
                     $method = $this->functions[strtolower((string)$node->name)] ?? null;
@@ -738,8 +739,8 @@ trait UnitHelpers
         [$fn] = $this->helpers[$name];
         $args = $params = [];
         foreach ($fn->params as $param) {
-            must(!$param->byRef && !$param->variadic && !$param->default && !$param->attrGroups,$param,'helper callable parameter');
-            $params[] = new PhpParser\Node\Param($param->var);
+            must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'helper callable parameter');
+            $params[] = new PhpParser\Node\Param($param->var,$param->default);
             $args[] = new PhpParser\Node\Arg($param->var);
         }
         $forward = new E\FuncCall($call->name,$args);
