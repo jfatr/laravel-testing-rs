@@ -281,11 +281,42 @@ It creates the database when it is missing and runs `migrate:fresh` on it: with 
 the default one (`seed = true`) or with none. Everything in `database` is dropped first, and the
 other `databases` are created again. The next runs keep it while nothing that built it changed: the
 folders of migrations and `database/`, the PHP files loaded by the end of the build, `.env`,
-`.env.testing`, `composer.lock`, `[env]` and the PHP version. Name in `paths` what a seeder reads
-elsewhere, such as a JSON file. Dates that a seeder takes from the clock stay as they were built.
-The copies are made at the same time and replace Laravel's parallel testing callbacks: a variable or
-folder that those prepare goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two
-runs at the same time need a different `database`: the second one on this machine stops.
+`.env.testing`, `composer.lock`, `[env]`, the `<env>` values of `phpunit.xml`, the shell's for the
+names of these files, the PostgreSQL role and the PHP version. Of `phpunit.xml` and the shell, not
+what only says how to reach the server: `DB_HOST`, `DB_PORT`, `DB_SOCKET`, `DB_DATABASE` and
+`DB_PASSWORD`. A name whose value is new on every run, such as a CI job's token, builds it again
+each time. Another variable of the shell does not count, nor do these files when they are named
+pipes. Name one that a migration or a seeder reads in `[env]`, which gives it a fixed value, or in
+`phpunit.xml`, where the shell's wins. Name in `paths` what a seeder reads elsewhere, such as a JSON
+file. Dates that a seeder takes from the clock stay as they were built. The copies are made at the
+same time and replace Laravel's parallel testing callbacks: a variable or folder that those prepare
+goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two runs at the same time need a
+different `database`: the second one on this machine stops.
+
+`RefreshDatabase` and `LazilyRefreshDatabase` do not run `migrate:fresh` on a copy that is still
+what the template held: the case starts with the template's tables and rows. When Laravel is about
+to migrate, once per process, the runner compares every table and the catalogs of each database with
+the template, row version by row version (some milliseconds), and sets the sequences to their first
+values: cases that rolled back changed nothing else. Laravel migrates as always when a case
+committed a change, or when `migrate:fresh` could build something else:
+
+- another seeder, `$dropViews` or `$dropTypes`
+- a test case with its own `artisan()` or its own version of the method that migrates, or with a
+  trait in `uses()` that has private members
+- a configuration or a folder of migrations that the test case, `setUp` or the `pool` or
+  `application` hook changes before Laravel migrates: the template has those of the application
+  without them
+- a connection that names one of the `databases` itself, such as in its `url`, and not this
+  worker's copy
+- a listener of the migration events
+- a run with `--tia-record`, whose map links each case to what its seeders run
+- large objects, or tables with forced row security, in a database whose role is not a superuser and
+  cannot compare them
+
+The `[[fresh]]` files always migrate. Put there a file whose test case changes, before Laravel
+migrates, something else that a migration or a seeder reads, such as a static property: the runner
+does not compare it. `bash migration/verify-template.sh` checks it on a PostgreSQL server of its
+own.
 
 On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
 Kerberos at each connection, which can hang a forked process.
