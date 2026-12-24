@@ -357,11 +357,12 @@ and the report says so.
 | `afterCreating` in a state | `after_creating` |
 | Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
 | Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
-| `creating` closures that fill columns | `Hooks::creating` |
+| `creating`, `saving` and `updating`, in closures and observers | `Hooks::creating` and `Hooks::updating`, with the methods and services that they call |
+| `afterMaking` in `configure()` | `Hooks::creating`, for the rows of the factory alone |
 
 `report.json` lists what has no translation, each with its reason: observers, casts to classes,
-accessors and factory values that need a service, the configuration or the session, `afterMaking`,
-and states that read what earlier states gave. Nothing is left out without a line there. `difference` marks what is translated and behaves otherwise, such as
+accessors and factory values that need a service, the configuration or the session, observers of
+what happens after a write, and states that read what earlier states gave. Nothing is left out without a line there. `difference` marks what is translated and behaves otherwise, such as
 a relation without its order.
 
 Eloquent stores dates in `app.timezone`, and laravel-rust reads and writes UTC. The models hold the
@@ -373,8 +374,13 @@ When a factory computes a column from another one, overriding only the second st
 `... is computed from its ...: give both`: laravel-rust does not say what a value was overridden with.
 `with_subscription_id(id)` on the factory gives such a column and computes the others again.
 `afterCreating` changes the row and not the model that `create` returned: call `refresh()` to see them.
-A factory whose `configure()` completes the model is written without that step, and the report has it
-as the state `configure`: give those columns yourself.
+A factory with `afterMaking` marks its rows with a date that no row has, `dates::MARK`, in
+`created_at`, `updated_at` and `deleted_at`. The hook of the model takes the mark away and completes
+the row. `insert()` runs no hooks, so it fails with such a factory, and a test that gives the three
+dates turns `afterMaking` off.
+
+An observer is translated whole or not at all. In a hook nobody is logged in, so what it takes from
+`Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
 
 ## Against the application in Rust
 

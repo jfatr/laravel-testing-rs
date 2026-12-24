@@ -8,6 +8,9 @@ use laravel::time::{Dates, Timestamp, ToSpan, ZonedDateTime};
 
 const APP_TIMEZONE: &str = "APP_TIMEZONE_NAME";
 
+/// The date with which a factory marks its rows, for their hook to complete them. No row keeps it.
+pub const MARK: Timestamp = Timestamp::MIN;
+
 fn zone() -> TimeZone {
     TimeZone::get(APP_TIMEZONE).unwrap_or(TimeZone::UTC)
 }

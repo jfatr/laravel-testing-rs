@@ -35,6 +35,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "mobile/typescript.mjs",
     "models.php",
     "models/dates.rs",
+    "models/deeds.php",
     "models/fake.rs",
     "octane.php",
     "page-amount.php",
@@ -107,7 +108,7 @@ pub fn translator() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for (name, body) in FILES.iter().filter(|(name, _)| {
-        name.ends_with(".php") && !name.starts_with("runner/") && *name != "models.php"
+        name.ends_with(".php") && !name.starts_with("runner/") && !name.starts_with("models")
     }) {
         hash.update(name.as_bytes());
         hash.update((body.len() as u64).to_le_bytes());

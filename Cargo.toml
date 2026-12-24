@@ -35,6 +35,7 @@ include = [
     "migration/migrate.php",
     "migration/models.php",
     "migration/models/*.rs",
+    "migration/models/deeds.php",
     "migration/pages.php",
     "migration/unit.php",
     "migration/unit-batch.php",
