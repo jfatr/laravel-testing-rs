@@ -117,12 +117,18 @@ trait UnitSources
         return $source;
     }
 
-    // The sources that the last file compiled took something from, relative to the application, with
-    // their SHA-256. A folder ends in a slash and stands for all its PHP files: src/suite.rs hashes
-    // it in the same way.
-    public function usedSources(string $root): array
+    // The sources and helpers that the last file compiled took something from, relative to the
+    // application, with their SHA-256; all the helpers for a file with cases that were not translated,
+    // because a change to any of them can be what it needs. A folder ends in a slash and stands for
+    // all its PHP files: src/suite.rs hashes it in the same way.
+    public function usedSources(string $root, bool $incomplete): array
     {
-        $files = [];
+        $words = self::words(implode("\n",$this->sourceText));
+        // The code of a test class can call a helper too.
+        foreach ($this->sourceHashes as $class=>$hash) if (str_starts_with($class,'Tests\\')) {
+            foreach ($this->sourcePaths[$hash] ?? [] as $path=>$_) $words += self::words(file_get_contents($path));
+        }
+        $files = $incomplete ? $this->helperFiles : $this->namedHelpers($words);
         foreach ($this->sourceHashes as $hash) $files += array_fill_keys(array_keys($this->sourcePaths[$hash] ?? []),$hash);
         foreach ($this->listedSources as $name=>$paths) {
             $lines = [];

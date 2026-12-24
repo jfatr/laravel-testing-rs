@@ -591,7 +591,7 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
     $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
     // `suite test` translates the file again when one of them changes.
-    if ($sources = $compiler->usedSources($root)) $row['sources'] = $sources;
+    if ($sources = $compiler->usedSources($root,(bool)($report['incomplete'] ?? []))) $row['sources'] = $sources;
     // Dataset names can contain truncated absolute paths.
     $clean = static fn($name)=>str_replace([$root.'/',getenv('HOME').'/'],['','~/'],$name);
     if ($report['incomplete'] ?? []) $row['review'] = json_decode(str_replace($root.'/','',json_encode($report['incomplete'][0]['review'],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR)),true);

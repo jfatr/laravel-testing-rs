@@ -395,7 +395,7 @@ impl Suite {
         Ok(found)
     }
 
-    // The selected tests that have no translation or that changed after it, themselves or a source
+    // The selected tests that have no translation or that changed after it, themselves or a file
     // they took something from, such as the value of a constant.
     fn stale(&self, only: &[String]) -> Result<Vec<String>> {
         let known = if self.tests.join("manifest.json").is_file() {
