@@ -900,3 +900,38 @@ UNIT_BOOTSTRAP="$dest/plain-context.php" "$dest/bound/run"
 php migration/unit.php "$dest/sample/tests/Unit/LedgerTest.php" "$dest/ledger" || { cat "$dest/ledger/report.json"; exit 1; }
 rustc --edition 2021 --test -D warnings "$dest/ledger/tests.rs" -o "$dest/ledger/run"
 UNIT_BOOTSTRAP="$dest/ledger.php" "$dest/ledger/run"
+# PHP leaves in the counter the value that ended the loop.
+cat > "$dest/counter.php" <<'PHP'
+<?php
+function runSteps(array $steps,int $limit): array {
+    for ($run=0; $run<$limit; $run++) {
+        $next=$steps[$run] ?? null;
+        if ($next===null) return ['run'=>$run,'failure'=>null];
+        expect($next)->toBeCallable();
+        try {
+            $next();
+        } catch (Throwable $failure) {
+            return ['run'=>$run+1,'failure'=>$failure->getMessage()];
+        }
+    }
+    return ['run'=>$run,'failure'=>null];
+}
+function lastStep(int $limit): int {
+    for ($run=1; $run<=$limit; $run++) expect($run)->toBeLessThan(5);
+    return $run;
+}
+test('the counter outlives its loop',function(){
+    $ok=fn()=>1;
+    expect(runSteps([$ok],3))->toBe(['run'=>1,'failure'=>null]);
+    expect(runSteps([$ok,fn()=>throw new RuntimeException('no')],3))->toBe(['run'=>2,'failure'=>'no']);
+    expect(runSteps([$ok,$ok],2))->toBe(['run'=>2,'failure'=>null]);
+    expect(runSteps([],0))->toBe(['run'=>0,'failure'=>null]);
+    expect(lastStep(3))->toBe(4)->and(lastStep(0))->toBe(1);
+    for ($i=0; $i<2; $i++) expect($i)->toBeLessThan(2);
+    expect($i)->toBe(2);
+});
+PHP
+php migration/unit.php "$dest/counter.php" "$dest/counter" || { cat "$dest/counter/report.json"; exit 1; }
+grep -q 'max(0i64)' "$dest/counter/tests.rs"
+rustc --edition 2021 --test -D warnings "$dest/counter/tests.rs" -o "$dest/counter/run"
+UNIT_BOOTSTRAP="$dest/plain-context.php" "$dest/counter/run"

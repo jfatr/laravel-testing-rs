@@ -1677,9 +1677,11 @@ function decodeBrowserBlob(string $encoded): string
     return $bytes;
 }
 
-function throwingFile(string $file, string $test): string
+// getFile() is of more classes than those of errors: a file response answers with an object.
+function throwingFile(mixed $file, string $test): mixed
 {
-    return dirname($file)===__DIR__ && in_array(basename($file),['bindings.php','strict.php'],true) ? $test : $file;
+    return is_string($file) && ((dirname($file)===__DIR__ && in_array(basename($file),['bindings.php','strict.php'],true)) ||
+        dirname($file)===__DIR__.'/expressions') ? $test : $file;
 }
 
 function localSha256(string $path): string|false

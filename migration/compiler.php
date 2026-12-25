@@ -533,8 +533,29 @@ final class PestCompiler
         return true;
     }
 
+    // Each of these checks returns the test, so the next one can follow it.
+    private function databaseChain($expr): bool
+    {
+        $links = [];
+        for ($base=$expr; $base instanceof E\MethodCall; $base=$base->var) {
+            if (!$base->name instanceof Identifier || $base->isFirstClassCallable() ||
+                !in_array((string)$base->name,['assertDatabaseHas','assertDatabaseMissing','assertDatabaseCount','assertDatabaseEmpty',
+                    'assertSoftDeleted','assertNotSoftDeleted','assertModelExists','assertModelMissing'],true)) return false;
+            $links[] = $base;
+            if (called($base->var,['test'])) { $base = $base->var; break; }
+        }
+        if (count($links)<2 || !(($base instanceof E\Variable && $base->name==='this') || (called($base,['test']) && !$base->args))) return false;
+        foreach (array_reverse($links) as $link) {
+            $link = clone $link;
+            $link->var = $base;
+            must($this->databaseCheck($link),$link,'database check');
+        }
+        return true;
+    }
+
     private function databaseCheck($expr): bool
     {
+        if ($this->databaseChain($expr)) return true;
         if (!$expr instanceof E\MethodCall || !$expr->name instanceof Identifier ||
             !(($expr->var instanceof E\Variable && $expr->var->name==='this') ||
                 (called($expr->var,['test']) && !$expr->var->args))) return false;

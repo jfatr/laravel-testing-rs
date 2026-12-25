@@ -20,7 +20,7 @@ machine or cannot be reached. A file with another checksum stops the installatio
 ```bash
 (
   set -euo pipefail
-  version=0.6.1
+  version=0.6.2
   root="$HOME/.cargo"
   archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
   url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"

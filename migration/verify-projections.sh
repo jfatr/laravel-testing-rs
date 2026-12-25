@@ -175,3 +175,28 @@ rustc --edition 2021 --test -Dwarnings "$dest/registration/tests.rs" -o "$dest/r
 echo '<?php return new stdClass;' > "$dest/plain.php"
 UNIT_BOOTSTRAP="$dest/plain.php" "$dest/registration/run" | tee "$dest/registration.log"
 grep -q '7 passed' "$dest/registration.log"
+cat > "$dest/GeneratorTest.php" <<'PHP'
+<?php
+test('rows of nested loops',function(string $locale,int $year,int $weeks) {
+    expect("$locale$year$weeks")->toBeIn(['en202552','en202653','es202552','es202653']);
+})->with(function () {
+    foreach (['en','es'] as $locale) {
+        foreach ([2025=>52,2026=>53] as $year=>$weeks) {
+            yield "{$locale} {$year}"=>[$locale,$year,$weeks];
+        }
+    }
+});
+test('two rows in each step',function(string $locale,int $index) {
+    expect($locale)->toBe(['en','es'][$index]);
+})->with(function () {
+    foreach (['en','es'] as $index=>$locale) {
+        yield "{$locale}: first"=>[$locale,$index];
+        yield "{$locale}: second"=>[$locale,$index];
+    }
+});
+PHP
+php migration/unit.php "$dest/GeneratorTest.php" "$dest/generator" || { cat "$dest/generator/report.json"; exit 1; }
+rustc --edition 2021 --test -Dwarnings "$dest/generator/tests.rs" -o "$dest/generator/run"
+UNIT_BOOTSTRAP="$dest/plain.php" "$dest/generator/run" | tee "$dest/generator.log"
+grep -q '8 passed' "$dest/generator.log"
+grep -q 'en 2026' "$dest/generator/report.json"
