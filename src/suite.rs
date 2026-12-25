@@ -4408,6 +4408,17 @@ echo implode("\n",$out);
             let path = dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A process that another test starts while the script is written has it open for writing
+            // until its own exec, and Linux does not run such a file meanwhile.
+            let started = std::time::Instant::now();
+            while let Err(error) = std::process::Command::new(&path).output() {
+                assert!(
+                    error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && started.elapsed().as_secs() < 10,
+                    "{error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             path
         };
         let php = std::process::Command::new("php")
