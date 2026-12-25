@@ -367,3 +367,38 @@ try {
 }
 PHP
 php "$dest/temporary-directory.php"
+# An application keeps its /tmp directory between runs and makes one inside for each job.
+# Only the job made since this process started is the case's own.
+kept="$(mktemp -d /tmp/unit-kept.XXXXXX)"
+mkdir "$kept/old"
+sleep 1.1
+mkdir "$dest/kept-batch"
+echo '<?php TemporaryFiles::write();' > "$dest/kept-batch/bindings.php"
+cat > "$dest/kept-directory.php" <<'PHP'
+<?php
+namespace Ramsey\Uuid;
+use PestRustUnit\TemporaryFiles;
+$octaneStream = [];
+$reuseSession = true;
+require 'migration/unit/adapter.php';
+[, $kept, $batch] = $argv;
+function rejected(string $path): void {
+    try { TemporaryFiles::check($path); } catch (\Error $error) { return; }
+    throw new \RuntimeException("Expected the file guard to reject $path");
+}
+TemporaryFiles::observe($batch);
+mkdir($kept.'/new');
+TemporaryFiles::check($kept.'/new/document.pdf');
+file_put_contents($kept.'/new/document.pdf','new');
+TemporaryFiles::check($kept.'/new/document.pdf');
+file_put_contents($kept.'/old/document.pdf','old');
+symlink($kept.'/old',$kept.'/link');
+symlink($kept.'/old/document.pdf',$kept.'/new/link.pdf');
+link($kept.'/old/document.pdf',$kept.'/new/hard.pdf');
+foreach (['/document.pdf','/old/document.pdf','/new/../old/document.pdf','/link/document.pdf','/new/link.pdf','/new/hard.pdf','/new/..'] as $path)
+    rejected($kept.$path);
+PHP
+status=0
+php "$dest/kept-directory.php" "$kept" "$dest/kept-batch" || status=$?
+rm -rf "$kept"
+test "$status" = 0
