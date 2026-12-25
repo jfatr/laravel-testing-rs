@@ -309,6 +309,7 @@ trait UnitReferences
 
     private function prepareReferences(array $body, array $inherited = []): void
     {
+        $this->markCounters($body);
         $this->references = $inherited;
         foreach ($this->referenceNames($body) as $name) {
             if (isset($this->references[$name])) continue;

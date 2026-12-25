@@ -382,3 +382,35 @@ it('counts', function () {
         assert!(code.contains(line), "{line}\n\n{code}");
     }
 }
+
+#[test]
+fn chained_database_checks_are_separate_statements() {
+    let dir = application(
+        r#"<?php
+use App\Models\Tag;
+it('saves', function () {
+    $this->assertDatabaseHas(Tag::class, ['name' => 'x'])
+        ->assertDatabaseMissing(Tag::class, ['name' => 'y'])
+        ->assertDatabaseCount('tags', 1);
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    let places: Vec<usize> = [
+        "assert_database_has(",
+        "assert_database_missing(",
+        "assert_database_count(",
+    ]
+    .iter()
+    .map(|check| {
+        code.find(check)
+            .unwrap_or_else(|| panic!("{check}\n\n{code}"))
+    })
+    .collect();
+    assert!(places.is_sorted(), "{code}");
+}

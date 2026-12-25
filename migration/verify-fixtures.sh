@@ -402,3 +402,16 @@ status=0
 php "$dest/kept-directory.php" "$kept" "$dest/kept-batch" || status=$?
 rm -rf "$kept"
 test "$status" = 0
+# An error of the test names the test. getFile() of anything else stays what it is.
+cat > "$dest/throwing-file.php" <<'PHP'
+<?php
+$octaneStream = [];
+$reuseSession = true;
+require 'migration/unit/adapter.php';
+$own = dirname((new ReflectionFunction('PestRustUnit\throwingFile'))->getFileName());
+$download = new ArrayObject;
+foreach ([[$own.'/bindings.php','test.php'],[$own.'/expressions/0a.php','test.php'],
+    ['/app/expressions/0a.php','/app/expressions/0a.php'],[$download,$download]] as [$file,$want])
+    if (PestRustUnit\throwingFile($file,'test.php')!==$want) exit(1);
+PHP
+php "$dest/throwing-file.php"

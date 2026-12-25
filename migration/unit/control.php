@@ -990,6 +990,9 @@ PHP;
             $step->var instanceof E\Variable && $step->var->name===$init->var->name,$loop,'for counter');
         must(!isset($this->references[$init->var->name]) &&
             !($cond->right instanceof E\Variable && isset($this->references[$cond->right->name])),$loop,'shared loop counter or limit');
+        $after = $loop->getAttribute('counterRead')===$init->var->name;
+        // The initializer replaces the value that an earlier loop left.
+        if ($after) unset($this->variables[$init->var->name]);
         $outer = $this->variables;
         $this->forgetWrites($loop);
         $id = count($this->lines);
@@ -1022,6 +1025,46 @@ PHP;
         $this->variables[$init->var->name] = "_counter_$id";
         $this->loopBody($body,$outer,[$init->var->name=>true],$start,$owner,$init->var->name);
         $this->lines[] = '}';
+        if ($after) {
+            // The loop has no break: it ends at the first value that fails the condition.
+            $end = $range==='..' ? $limit : "($limit + 1)";
+            $this->lines[] = "let _after_$id = Int($end.max(".$init->expr->value.'i64));';
+            $this->variables[$init->var->name] = "_after_$id";
+        }
+    }
+
+    // Marks the loops whose counter is read once they end, before it takes another value.
+    private function markCounters(array $body): void
+    {
+        if (!(new PhpParser\NodeFinder)->findFirstInstanceOf($body,T\For_::class)) return;
+        // Another function has its own variables: it is marked when its body is translated.
+        $scope = new class extends PhpParser\NodeVisitorAbstract {
+            public array $loops = [], $uses = [], $writes = [];
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof T\ClassLike || ($node instanceof PhpParser\Node\FunctionLike && !$node instanceof E\Closure &&
+                    !($node instanceof E\ArrowFunction && !$node->params))) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                if ($node instanceof E\Closure) {
+                    foreach ($node->uses as $use) $this->uses[] = $use->var;
+                    return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                }
+                if ($node instanceof T\For_) $this->loops[] = $node;
+                if ($node instanceof E\Assign) $this->writes[] = $node->var;
+                if ($node instanceof T\Foreach_) array_push($this->writes,$node->keyVar,$node->valueVar);
+                if ($node instanceof T\Catch_) $this->writes[] = $node->var;
+                if ($node instanceof E\Variable) $this->uses[] = $node;
+                return null;
+            }
+        };
+        (new PhpParser\NodeTraverser($scope))->traverse($body);
+        foreach ($scope->loops as $loop) {
+            $counter = $loop->init[0]->var ?? null;
+            if (!$counter instanceof E\Variable || !is_string($counter->name) || $loop->getEndFilePos()<0) continue;
+            $next = null;
+            foreach ($scope->uses as $use)
+                if ($use->name===$counter->name && $use->getStartFilePos()>$loop->getEndFilePos() &&
+                    (!$next || $use->getStartFilePos()<$next->getStartFilePos())) $next = $use;
+            if ($next && !in_array($next,$scope->writes,true)) $loop->setAttribute('counterRead',$counter->name);
+        }
     }
 
     private function terminalTry($last,array $prefix): bool

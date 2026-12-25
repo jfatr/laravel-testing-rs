@@ -630,6 +630,44 @@ trait UnitDatasetExpressions
         return null;
     }
 
+    // The named rows of a generator made of loops over literal lists.
+    private function generatorRows(array $stmts, array $bindings = [], int $limit = 1024): ?array
+    {
+        $rows = [];
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof T\Foreach_) {
+                if ($stmt->byRef || !$stmt->valueVar instanceof E\Variable || !is_string($stmt->valueVar->name) ||
+                    ($stmt->keyVar && (!$stmt->keyVar instanceof E\Variable || !is_string($stmt->keyVar->name))) ||
+                    !$stmt->expr instanceof E\Array_ || !$this->literalValue($stmt->expr)) return null;
+                $keyed = count(array_filter($stmt->expr->items,static fn($item)=>(bool)$item->key));
+                if ($keyed && $keyed!==count($stmt->expr->items)) return null;
+                $seen = [];
+                foreach ($stmt->expr->items as $index=>$item) {
+                    $key = $item->key ?? new S\Int_($index);
+                    // PHP makes integers of these keys, and a repeated one replaces the entry.
+                    if ((!$key instanceof S\Int_ && !$key instanceof S\String_) || isset($seen[$key->value]) ||
+                        ($key instanceof S\String_ && is_int(array_key_first([$key->value=>true])))) return null;
+                    $seen[$key->value] = true;
+                    $inner = $bindings;
+                    $inner[$stmt->valueVar->name] = $item->value;
+                    if ($stmt->keyVar) $inner[$stmt->keyVar->name] = $key;
+                    $more = $this->generatorRows($stmt->stmts,$inner,$limit-count($rows));
+                    if ($more===null) return null;
+                    array_push($rows,...$more);
+                }
+            } elseif ($stmt instanceof T\Expression && ($yield=$stmt->expr) instanceof E\Yield_ &&
+                $yield->key && $yield->value instanceof E\Array_) {
+                $params = array_map(static fn($name)=>new PhpParser\Node\Param(new E\Variable($name)),array_keys($bindings));
+                [$key,$row] = array_map(fn($part)=>$this->projectRow(new E\ArrowFunction(['params'=>$params,'expr'=>$part]),
+                    array_values($bindings)),[$yield->key,$yield->value]);
+                if (!$key instanceof S\String_) return null;
+                $rows[] = new ArrayItem($row,$key);
+            } else return null;
+            if (count($rows)>$limit) return null;
+        }
+        return $rows;
+    }
+
     private function expandDataset(E $expr, bool $nested = false): E
     {
         if ($mapped=$this->staticMapRows($expr)) return $mapped;
@@ -747,6 +785,9 @@ trait UnitDatasetExpressions
             return new E\Array_($rows,$expr->getAttributes());
         }
         if ($loop=$this->loopDataset($expr)) return $loop;
+        if ($expr instanceof E\Closure && !$expr->uses && !$expr->params && !$expr->byRef && !$expr->attrGroups &&
+            ($expr->stmts[0] ?? null) instanceof T\Foreach_ && ($rows=$this->generatorRows($expr->stmts))!==null)
+            return new E\Array_($rows,$expr->getAttributes());
         if ($closures = $this->closureRows($expr)) return $closures;
         if ($catalogue = $this->catalogueRows($expr)) return $catalogue;
         if (called($expr,['array_map']) && count($expr->args)===3) {
