@@ -1405,8 +1405,14 @@ final class TemporaryFiles
     {
         $name = explode('/',substr($path,5))[0];
         $top = '/tmp/'.$name;
-        if (self::$present===null || isset(self::$present[$name])) return false;
+        if (self::$present===null) return false;
         $parent = dirname($path);
+        // An application may keep its /tmp directory between runs, and make a new one inside for each job.
+        if (isset(self::$present[$name])) return str_starts_with($path,'/tmp/') && !str_contains($path,"\0") && $path===$parent.'/'.basename($path) &&
+            !in_array(basename($path),['.','..'],true) && $parent!=='/tmp' && $parent!==$top &&
+            !is_link($top) && realpath($parent)===realpath('/tmp').substr($parent,4) &&
+            is_dir($parent) && fileowner($parent)===posix_geteuid() && self::born($parent) && !is_link($path) &&
+            (!file_exists($path) || (is_file($path) && stat($path)['nlink']===1));
         // An unused UUID is a new output file that the application is about to fill.
         if ($parent==='/tmp' && preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D',basename($path)) &&
             @lstat($path)===false) return true;
@@ -1424,6 +1430,11 @@ final class TemporaryFiles
         if (!$root || str_contains($path,"\0") || is_link($path) || !is_file($path)) return false;
         $path = realpath(dirname($path)).'/'.basename($path);
         if (!str_starts_with($path,$root.'/') || stat($path)['nlink']!==1 || fileowner($path)!==posix_geteuid()) return false;
+        return self::born($path);
+    }
+
+    private static function born(string $path): bool
+    {
         $birth = (int)shell_exec((PHP_OS_FAMILY==='Darwin' ? '/usr/bin/stat -f %B ' : 'stat -c %W ').escapeshellarg($path));
         return $birth>=($_SERVER['REQUEST_TIME'] ?? PHP_INT_MAX);
     }
