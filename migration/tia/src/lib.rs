@@ -372,12 +372,19 @@ unsafe fn internal(function: &ffi::zend_function) -> Option<Internal> {
     }
 }
 
-/// The first argument of a call, when it is a string.
+/// The first argument of a call, when it is a string; of a list, its first item, which is the program
+/// of a command.
 unsafe fn argument(ex: &ffi::zend_execute_data) -> Option<String> {
     let slots = size_of::<ffi::zend_execute_data>().div_ceil(size_of::<ffi::zval>());
-    let value = unsafe { &*std::ptr::from_ref(ex).cast::<ffi::zval>().add(slots) };
-    let given = unsafe { ex.This.u2.num_args } > 0 && u32::from(unsafe { value.u1.v.type_ }) == ffi::IS_STRING;
-    given.then(|| unsafe { text(value.value.str_) }).flatten()
+    if unsafe { ex.This.u2.num_args } == 0 {
+        return None;
+    }
+    let is = |value: &ffi::zval, kind: u32| u32::from(unsafe { value.u1.v.type_ }) == kind;
+    let mut value = unsafe { &*std::ptr::from_ref(ex).cast::<ffi::zval>().add(slots) };
+    if is(value, ffi::IS_ARRAY) {
+        value = unsafe { ffi::zend_hash_index_find(value.value.arr, 0).as_ref() }?;
+    }
+    is(value, ffi::IS_STRING).then(|| unsafe { text(value.value.str_) }).flatten()
 }
 
 unsafe extern "C" fn begin_internal(execute_data: *mut ffi::zend_execute_data) {
