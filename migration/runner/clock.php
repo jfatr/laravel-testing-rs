@@ -63,3 +63,11 @@ function abandoned(): bool
     $lock ??= @fopen($path,'re');
     return !$lock || flock($lock,LOCK_SH|LOCK_NB);
 }
+
+// Whether the process that started this one, as it was at the first call, has ended.
+function orphaned(): bool
+{
+    static $parent = null;
+    $parent ??= posix_getppid();
+    return posix_getppid()!==$parent;
+}

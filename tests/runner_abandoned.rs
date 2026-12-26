@@ -172,3 +172,26 @@ fn what_a_case_prints_does_not_join_the_line_of_a_batch() {
         ]
     );
 }
+
+#[test]
+fn a_process_knows_that_its_pool_has_ended() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().canonicalize().unwrap();
+    // The process in the middle is the pool, and ends once the slot has looked.
+    let code = r#"require $argv[1];
+        if ($pool = pcntl_fork()) { pcntl_waitpid($pool, $status); exit; }
+        if ($slot = pcntl_fork()) { while (!is_file('looked')) usleep(1000); posix_kill(getmypid(), SIGKILL); }
+        $before = PestRustUnit\orphaned();
+        touch('looked');
+        for ($i = 0; $i < 5000 && !PestRustUnit\orphaned(); ++$i) usleep(1000);
+        file_put_contents('answer.new', json_encode([$before, PestRustUnit\orphaned()]));
+        rename('answer.new', 'answer');"#;
+    let status = Command::new("php")
+        .current_dir(&dir)
+        .args(["-r", code])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner/clock.php"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(wait_for(&dir.join("answer")), "[false,true]");
+}

@@ -52,7 +52,10 @@ $record = static function (string $path) use ($tia): void {
     $line = json_encode(['test'=>$path,'functions'=>laravel_tia_take(),'reads'=>$reads,'boot'=>$boot],JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
 };
+orphaned();
 $context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
+    // Without its pool the run has failed, and the next one uses these databases.
+    if (orphaned()) throw new \RuntimeException('The pool of this process has ended');
     caseClock($case);
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
