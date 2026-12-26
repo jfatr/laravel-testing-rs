@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# `unit --browser-page` without UNIT_BROWSER_URL: the case serves its own application to the browser. A page
-# sees the state of the test, and each case that must fail does so for its own reason.
+# A browser case that serves its own application: `unit --browser-page` without UNIT_BROWSER_URL, and the
+# suites of `migrate` and `batch` with LARAVEL_TEST_BROWSER_SERVER=case. A page sees the state of the test, and
+# each case that must fail does so for its own reason.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply Composer autoload with Laravel, Mockery and PHPUnit}")
@@ -8,7 +9,8 @@ NODE_PATH=$(printenv NODE_PATH || true)
 export NODE_PATH="$PWD/baseline/node_modules:$NODE_PATH"
 unset UNIT_BROWSER_URL
 dest=$(mktemp -d)
-trap 'rm -rf -- "$dest"' EXIT
+target="browser_case_$$"
+trap 'rm -rf -- "$dest"; rm -f -- "tests/$target".rs*' EXIT
 mkdir -p "$dest"/{app,bootstrap/cache,config,resources/views,routes,public,storage/framework/{views,sessions,cache},tests/Browser}
 ln -s "$(dirname "$autoload")" "$dest/vendor"
 echo '{"autoload":{"psr-4":{"App\\":"app/"}}}' > "$dest/composer.json"
@@ -24,9 +26,11 @@ final class Pages {
     public static function saved(): \Pest\Browser\Api\AwaitableWebpage { return test()->visit('/saved')->assertPathIs('/saved'); }
 }
 PHP
-echo "<?php pest()->extend(Tests\\TestCase::class)->group('browser')->in('Browser'); if (class_exists(Pest\\Browser\\Playwright\\Playwright::class)) { Pest\\Browser\\Playwright\\Playwright::setTimeout(2_000); }" > "$dest/tests/Pest.php"
+echo "<?php pest()->extend(Tests\\TestCase::class)->group('browser')->in('Browser'); if (class_exists(Pest\\Browser\\Playwright\\Playwright::class)) { Pest\\Browser\\Playwright\\Playwright::setTimeout(3_000); }" > "$dest/tests/Pest.php"
 cat > "$dest/boot.php" <<PHP
 <?php
+namespace Pest\Browser { if (!trait_exists(Browsable::class)) { trait Browsable {} } }
+namespace {
 function test(): object { return \$GLOBALS['case']; }
 require '$autoload';
 require '$dest/tests/TestCase.php';
@@ -45,6 +49,11 @@ final class ExampleCase extends \Tests\TestCase {
             Route::post('/form',function (Request \$request) { cache(['name'=>\$request->input('name')]); return redirect()->route('saved')->with('status','saved '.\$request->input('name')); })->name('save');
             Route::get('/saved',fn() => \$page('<p id="status">'.session('status','no session').'</p>'))->name('saved');
             Route::get('/me',fn() => \$page('User '.(auth()->id() ?? 'nobody')));
+            Route::get('/slow',fn() => \$page('<p id="wait"></p><script>setTimeout(()=>fetch("/done"),400)</script>'));
+            Route::get('/late',fn() => \$page('<ul></ul><button disabled>Go</button><button data-test="again">Again</button><input name="state"><output id="out"></output><script>setTimeout(()=>{'.
+                'window.items=[1,2];document.querySelector("ul").innerHTML="<li>1</li><li>2</li>";document.querySelector("ul").dataset.size=2;const input=document.querySelector("input");input.value="on";'.
+                'const [go,again]=document.querySelectorAll("button"),out=document.querySelector("output");go.disabled=false;go.onclick=()=>out.textContent=input.value;again.onclick=()=>out.textContent+=" again";window.ready=true},700)</script>'));
+            Route::get('/done',function () { cache(['slow'=>'done']); return 'done'; });
             Route::get('/broken',fn() => throw new RuntimeException('broken on purpose'));
             Route::get('/asset',fn() => \$page('<script src="'.asset('app.js').'"></script>'));
         });
@@ -56,6 +65,7 @@ final class ExampleCase extends \Tests\TestCase {
 }
 (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','--no-configuration']);
 return \$GLOBALS['case'] = (new ExampleCase('scenario'))->start();
+}
 PHP
 export UNIT_BOOTSTRAP="$dest/boot.php" APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory:
 translate() {
@@ -66,8 +76,9 @@ translate() {
 cat > "$dest/tests/Browser/GoodTest.php" <<'PHP'
 <?php
 use Pest\Browser\Playwright\Playwright;
+use function Amp\delay;
 
-test('the time that Pest.php gives',function () { expect(Playwright::timeout())->toBe(2000); visit('/saved')->assertPathIs('/saved'); });
+test('the time that Pest.php gives',function () { expect(Playwright::timeout())->toBe(3000); visit('/saved')->assertPathIs('/saved'); });
 test('the page reads what the test changed',function () {
     cache(['greeting'=>'from the test']);
     $page = visit(route('hello',['name'=>'Ana']))->assertSee('Hello Ana')->assertSee('from the test')->assertRoute('hello',['name'=>'Ana']);
@@ -87,12 +98,24 @@ test('a request that fails',function () { visit('/broken')->assertPathIs('/broke
 test('pages that code of the project opens',function () { $this->open('Eva')->assertSee('Hello Eva'); Tests\Pages::saved()->assertSee('no session'); });
 test('a response in the same case',function () { $this->get('/me')->assertOk()->assertSee('User nobody'); visit('/me')->assertSee('User nobody'); });
 test('a method that the test computes',function () { $page = visit('/saved'); foreach (['assertPresent'=>'#status','assertMissing'=>'#other'] as $check=>$selector) $page->{$check}($selector); $page->assertPathIs('/saved'); });
+test('a wait that lets the page work',function () {
+    $page = visit('/slow');
+    $page->assertPresent('#wait');
+    expect(cache('slow'))->toBeNull();
+    delay(1);
+    expect(cache('slow'))->toBe('done');
+});
+test('what the page shows later',function () {
+    visit('/late')->assertScript('window.ready',true)->assertCount('ul > li',2)->assertButtonEnabled('Go')->assertValue('state','on')->assertAttribute('[data-size]','data-size','2')
+        ->fill('state','off')->click('Go')->assertSeeIn('#out','off')->press('@again')->assertSeeIn('#out','off again');
+    expect(visit('/late')->script('() => window.items.length'))->toBe(2);
+});
 test('an asset',function () { expect(visit('/asset')->script('window.loaded'))->toBe('asset'); });
 test('nobody after another case',function () { visit('/me')->assertSee('User nobody')->assertDontSee('User 7'); });
 PHP
 translate Good
 "$dest/Good/run" --test-threads=2 > "$dest/Good/log" 2>&1 || { cat "$dest/Good/log"; exit 1; }
-grep -q '11 passed; 0 failed' "$dest/Good/log"
+grep -q '13 passed; 0 failed' "$dest/Good/log"
 
 # Each case fails, for the reason after its name.
 cat > "$dest/tests/Browser/BadTest.php" <<'PHP'
@@ -105,6 +128,8 @@ test('response',function () { $this->get('/me')->assertOk()->assertSee('User 9')
 test('computed',function () { $page = visit('/saved'); foreach (['assertPresent'=>'#gone'] as $check=>$selector) $page->{$check}($selector); $page->assertPathIs('/saved'); });
 test('user',function () { $this->actingAs(new Illuminate\Auth\GenericUser(['id'=>7])); visit('/me')->assertSee('User 8'); });
 test('arrow',fn () => $this->visit(url('/saved'))->assertSee('saved'));
+test('late',function () { visit('/late')->assertCount('ul > li',3); });
+test('late value',function () { visit('/late')->assertScript('window.ready',false)->assertValue('state','off'); });
 test('foreign',function () { visit('https://example.com/')->assertSee('Example'); });
 test('undefined',function () { visit(route('missing'))->assertSee('Hello'); });
 test('broken',function () { visit('/broken')->assertSee('Hello'); });
@@ -112,9 +137,37 @@ test('unhandled',function () { $this->withoutExceptionHandling(); visit('/broken
 PHP
 translate Bad
 "$dest/Bad/run" --test-threads=2 > "$dest/Bad/log" 2>&1 && { echo 'every case of BadTest had to fail'; exit 1; }
-grep -q '0 passed; 12 failed' "$dest/Bad/log" || { cat "$dest/Bad/log"; exit 1; }
+grep -q '0 passed; 14 failed' "$dest/Bad/log" || { cat "$dest/Bad/log"; exit 1; }
 for reason in 'see text \[two\]' 'expected path \[/hello/Luis\]' 'two strings are identical' 'see text \[User 8\]' 'see text \[saved\]' 'User 9' '\[#gone\]' 'see text \[session of another\]' \
     'Expected a URL of the application: https://example.com/' RouteNotFoundException 'threw RuntimeException: broken on purpose' 'PHP binding [0-9]* (RuntimeException)'; do
     grep -q -- "$reason" "$dest/Bad/log" || { cat "$dest/Bad/log"; echo "missing: $reason"; exit 1; }
 done
+
+# The same two files as suites of the browser runner. Rust drives the page of a case that it can translate
+# whole, and the page of the others is the one above.
+mkdir "$dest/driver"
+ln -s "$(command -v node)" "$dest/driver/node"
+ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/driver/package"
+export PLAYWRIGHT_DRIVER_PATH="$dest/driver" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1 CARGO_INCREMENTAL=0
+export LARAVEL_TEST_BROWSER_SERVER=case LARAVEL_TEST_BROWSER_HELPERS="$dest/tests/Pest.php"
+sed -i -e '/^use function/d' -e 's/^    delay(1);/    $page->wait(1);/' "$dest/tests/Browser/GoodTest.php"
+echo "test('later',function () { visit('/me')->assertSee('User'); })->todo();" >> "$dest/tests/Browser/GoodTest.php"
+suite() {
+    rm -f -- "tests/$target".rs*
+    php migration/migrate.php "$dest/tests/Browser/$1Test.php" "tests/$target.rs" --preserve-inactive > "$dest/$1.json" || { cat "$dest/$1.json"; exit 1; }
+    status=0
+    cargo test --locked --test "$target" > "$dest/$1.log" 2>&1 || status=$?
+}
+suite Good
+test "$status" = 0 && grep -q '13 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
+python3 - "$dest/Good.json" <<'PYTHON'
+import json, sys
+pages = [case.get("page", "rust") for case in json.loads(open(sys.argv[1]).read())["cases"]]
+if "php" not in pages or "rust" not in pages:
+    raise SystemExit(f"expected both kinds of page: {pages}")
+PYTHON
+# The runner lists a declaration that is not active, and does not run it.
+cargo run --quiet --locked -- laravel-test --suite "$target" --backend php --workers 2 > "$dest/runner.log" 2>&1 || { tail -40 "$dest/runner.log"; exit 1; }
+suite Bad
+test "$status" != 0 && grep -q '0 passed; 14 failed' "$dest/Bad.log" || { tail -80 "$dest/Bad.log"; exit 1; }
 echo "Verified the server of a browser case"

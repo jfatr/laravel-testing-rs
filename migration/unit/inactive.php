@@ -222,8 +222,10 @@ PHP;
             $id = 'inactive_'.$prefix.count($report['inactive'] ?? []);
             $report['inactive'][] = $row+['rust'=>$id,'kind'=>$kind,'reason'=>$message];
             $label = quoteRs(preg_replace('/[\x00-\x1f]/',' ',$kind.' '.$row['name'].' '.$message));
-            $code[] = "#[cfg(test)]\n#[test]\n#[ignore = $label]\nfn $id() -> Result<()> {\n".
+            $test = "#[test]\n#[ignore = $label]\nfn %s() -> Result<()> {\n".
                 '    Err("Inactive source declaration. Regenerate after enabling it in PHP.".into())'."\n}";
+            // The runner of the browser suites reads the backend at the end of the name of each test.
+            $code[] = "#[cfg(test)]\n".($this->browser ? "mod $id {\nuse super::*;\n".sprintf($test,'php')."\n}" : sprintf($test,$id));
         }
         return true;
     }

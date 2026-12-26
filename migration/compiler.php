@@ -1033,6 +1033,7 @@ final class PestCompiler
             if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) return $value;
         }
         if ($this->browserPage && called($x,['visit'])) return $this->pageVisit($x);
+        if ($this->browserPage && $x->hasAttribute('pagePause')) return $this->invoke('BrowserPage::pause($args[0])',[$this->value(argsOf($x,1)[0])]);
         if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier && !$x->isFirstClassCallable() &&
             in_array((string)$x->name,self::PAGE_CHECKS,true) && !($x->var instanceof E\Variable && $x->var->name==='this')) return $this->pageCheck($x);
         if ($this->browserPage && $this->ownCheck($x)) return $this->pageHelper($x);
@@ -5149,7 +5150,7 @@ final class PestCompiler
             }
             $setup=$stmt->expr;
             if ($setup instanceof E\StaticCall && $setup->class instanceof Name &&
-                $setup->name instanceof Identifier && (string)$setup->name==='define' &&
+                $setup->name instanceof Identifier && (string)$setup->name==='define' && !$this->browser->served &&
                 $this->name($setup->class)==='\Laravel\Pennant\Feature') {
                 [$feature,$resolver]=argsOf($setup,2);
                 must(!$this->browser->visited() && $feature instanceof E\ClassConstFetch &&
@@ -5254,8 +5255,10 @@ final class PestCompiler
         $this->freshApplication = false;
         if ($this->browser) {
             must($exception===null,$x,'browser exception modifier');
+            if ($this->browser->served) $this->ownPages([$body,...array_merge(...$hooks)]);
             [$hooks,$body,$cleanup] = $this->browser->begin($hooks,$body,$cleanup);
             $body=$this->browserForwarders($body,$locals);
+            if ($this->browser->served) $this->lines[] = $this->browser->serve($this->invoke('caseServer()',[]));
         }
         if ($dir = $this->fixtureOutputDirectory($cleanup)) {
             $this->privateTemp = $this->hasTemporaryFile = true;

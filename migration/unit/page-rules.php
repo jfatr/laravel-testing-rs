@@ -66,6 +66,7 @@ trait UnitPageRules
         if (isset($this->contextMethods[$root])) return $this->contextMethods[$root];
         global $parser;
         $calls = $checks = [];
+        if (!is_dir($root)) return $this->contextMethods[$root] = [];
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root,FilesystemIterator::SKIP_DOTS)) as $file) {
             if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php' || str_ends_with($file->getFilename(),'Test.php')) continue;
             $source = (string)file_get_contents($file->getPathname());
@@ -93,6 +94,7 @@ trait UnitPageRules
     // $this->visit() and test()->visit() are the visit() of Pest's test case, unless the project has its own.
     public function lowerVisits(array $tree, ?string $path): array
     {
+        if ($this->browserPage) $tree = $this->lowerDelays($tree);
         if ($path===null || isset($this->contextMethods($path)['visit'])) return $tree;
         return (new PhpParser\NodeTraverser(new class extends PhpParser\NodeVisitorAbstract {
             public function leaveNode(PhpParser\Node $node) {
@@ -103,12 +105,65 @@ trait UnitPageRules
         }))->traverse($tree);
     }
 
+    // Amp's delay(), which waits while the server of Pest Browser answers. Only what the test itself waits:
+    // a request that waits for the test needs the two to run at once.
+    private function lowerDelays(array $tree): array
+    {
+        $alias = null;
+        foreach ($tree as $i=>$stmt) {
+            if (!$stmt instanceof T\Use_ || $stmt->type!==T\Use_::TYPE_FUNCTION || count($stmt->uses)!==1 ||
+                (string)$stmt->uses[0]->name!=='Amp\\delay') continue;
+            $alias = (string)$stmt->uses[0]->getAlias();
+            unset($tree[$i]);
+        }
+        return (new PhpParser\NodeTraverser(new class($alias) extends PhpParser\NodeVisitorAbstract {
+            private int $depth = 0;
+            public function __construct(private ?string $alias) {}
+            public function enterNode(PhpParser\Node $node) {
+                $this->depth += (int)($node instanceof PhpParser\Node\FunctionLike);
+                return null;
+            }
+            public function leaveNode(PhpParser\Node $node) {
+                $this->depth -= (int)($node instanceof PhpParser\Node\FunctionLike);
+                if ($this->depth!==1) return null;
+                if (!$node instanceof E\FuncCall || !$node->name instanceof Name || $node->isFirstClassCallable() || count($node->args)!==1 ||
+                    !($node->name instanceof Name\FullyQualified ? (string)$node->name==='Amp\\delay' : $this->alias!==null && (string)$node->name===$this->alias)) return null;
+                $node->setAttribute('pagePause',true);
+                return $node;
+            }
+        }))->traverse(array_values($tree));
+    }
+
     private function pageVisit(E\FuncCall $x): string
     {
         must($this->browserReview===null,$x,(string)$this->browserReview);
         must(in_array(count($x->args),[1,2],true) && !($x->args[0]->value ?? null) instanceof E\Array_,$x,'visit of one page');
         $args = argsOf($x,count($x->args));
         return $this->invoke('BrowserPage::visit($args[0],'.(isset($args[1]) ? '$args[1]' : '[]').')',array_map($this->value(...),$args));
+    }
+
+    // Rust can only drive a page that the test opens. One that comes from PHP needs the page of PHP.
+    private function ownPages(array $nodes): void
+    {
+        $finder = new PhpParser\NodeFinder;
+        $given = []; // the variables that a function or a class of the project gives
+        foreach ($finder->findInstanceOf($nodes,E\Assign::class) as $set)
+            if ($set->var instanceof E\Variable && is_string($set->var->name) &&
+                ($set->expr instanceof E\StaticCall || ($set->expr instanceof E\FuncCall && !called($set->expr,['visit'])))) $given[$set->var->name] = true;
+        foreach ($finder->findInstanceOf($nodes,E\MethodCall::class) as $call) {
+            if (!$call->name instanceof Identifier) continue;
+            // Only a page has these.
+            must(!($call->var instanceof E\Variable && is_string($call->var->name) && isset($given[$call->var->name]) &&
+                in_array((string)$call->name,['script','click','press','fill','type','hover','resize','navigate','screenshot','withinFrame'],true)),
+                $call,'a page that PHP opens');
+            if (!in_array((string)$call->name,self::PAGE_CHECKS,true)) continue;
+            for ($root=$call->var; $root instanceof E\MethodCall && $root->name instanceof Identifier &&
+                (!$root->var instanceof E\Variable || $root->var->name!=='this'); $root=$root->var);
+            if ($root instanceof E\MethodCall ? !isset(self::REQUESTS[(string)$root->name]) :
+                (($root instanceof E\FuncCall && !called($root,['visit','get','post','put','patch','delete','test'])) ||
+                 ($root instanceof E\StaticCall && !$this->isComponent($call->var))))
+                must(false,$call,'a page that PHP opens');
+        }
     }
 
     // A check of a page, which gives the page back.

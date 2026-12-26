@@ -145,7 +145,7 @@ trait BrowserOperations
         $this->usesOperations=true;
         if (in_array($method,['script','evaluate'],true)) {
             must(count($args)===1 && $handle==='tab',$call,'expected page script');
-            return 'browser_script(&page, browser_string('.$value($args[0]).')?).await?';
+            return 'browser_script_until(&page, browser_string('.$value($args[0]).')?).await?';
         }
         if ($method==='text') must($handle==='tab',$call,'expected page text selector');
         if ($method==='content') {
@@ -236,7 +236,23 @@ trait BrowserOperations
         return $calls ? 'pw::ClickOptions::builder().'.implode('.',$calls).'.build()' : 'None';
     }
 
+    // Pest repeats a check until it holds or its time ends: a page renders after the request ends.
     private function operation(E\MethodCall $call, string $handle, callable $value): string
+    {
+        $step=$this->stepCode($call,$handle,$value);
+        if (!preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)) return $step;
+        return $this->untilHeld($step);
+    }
+
+    private function untilHeld(string $step): string
+    {
+        return '{ let deadline=std::time::Instant::now()+std::time::Duration::from_millis(5000); loop { '.
+            'let held: Result<()> = async { '.$step.' Ok(()) }.await; '.
+            'if held.is_ok() || std::time::Instant::now()>=deadline { held?; break; } '.
+            'tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }';
+    }
+
+    private function stepCode(E\MethodCall $call, string $handle, callable $value): string
     {
         $this->usesOperations=true;
         $method=(string)$call->name;
@@ -314,7 +330,7 @@ trait BrowserOperations
                     strtolower((string)$args[0]->name)==='null') $args=[];
                 if ($method==='assertRadioNotSelected' && !$args) {
                     $name=quoteRs(lit($selector));
-                    return 'assert!(!'.$this->driver('let group=browser_fields(&tab, '.$name.').await?; '.
+                    return 'hold!(!'.$this->driver('let group=browser_fields(&tab, '.$name.').await?; '.
                         'for radio in group.all().await? { if radio.is_checked().await? { return Ok(true); } } '.
                         'Ok::<bool,laravel_browser::playwright_rs::Error>(false)').', "radio group has a selection");';
                 }
@@ -364,31 +380,31 @@ trait BrowserOperations
                 'assertIndeterminate'=>['evaluate::<bool, ()>("el => el.indeterminate === true && !el.checked", None)',''],
                 default=>['text_content()', '.unwrap_or_default().is_empty()']
             };
-            return 'assert!('.($method==='assertSeeAnythingIn'?'!':'').$this->driver("$handle.$action.await").$suffix.');';
+            return 'hold!('.($method==='assertSeeAnythingIn'?'!':'').$this->driver("$handle.$action.await").$suffix.');';
         }
         if ($method==='assertFocused' || $method==='assertNotFocused') {
             // Pest checks every matching element, including those in a shadow root.
             $some='elements => elements.some(element => element.getRootNode().activeElement === element)';
-            return 'assert!('.($method==='assertNotFocused'?'!':'').$this->driver($handle.'.evaluate_all::<bool, ()>('.
+            return 'hold!('.($method==='assertNotFocused'?'!':'').$this->driver($handle.'.evaluate_all::<bool, ()>('.
                 quoteRs($some).', None).await').', '.quoteRs('expected element '.($method==='assertNotFocused'?'not ':'').'to be focused').');';
         }
         if (in_array($method,['assertValue','assertValueIsNot','assertSelected','assertNotSelected'],true)) {
             $expected=$args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? quoteRs((string)$args[0]->value) : $get(0);
-            $assert=in_array($method,['assertNotSelected','assertValueIsNot'],true)?'assert_ne!':'assert_eq!';
+            $assert=in_array($method,['assertNotSelected','assertValueIsNot'],true)?'hold_ne!':'hold_eq!';
             return $assert.'('.$this->driver("$handle.input_value(None).await").', '.$expected.');';
         }
         if ($method==='assertSourceInHas' || $method==='assertSourceInMissing') {
-            return 'assert!('.($method==='assertSourceInHas'?'':'!').$this->driver("$handle.inner_html().await").'.contains('.$get(0).'));';
+            return 'hold!('.($method==='assertSourceInHas'?'':'!').$this->driver("$handle.inner_html().await").'.contains('.$get(0).'));';
         }
         if (str_starts_with($method,'assertAttribute')) {
             $read=$this->driver($handle.'.get_attribute('.$get(0).').await');
-            if ($method==='assertAttributeMissing') return 'assert!('.$read.'.is_none());';
+            if ($method==='assertAttributeMissing') return 'hold!('.$read.'.is_none());';
             $expected=$args[1] instanceof S\Int_ || $args[1] instanceof S\Float_ ? quoteRs((string)$args[1]->value) : $get(1);
-            if ($method==='assertAttribute') return 'assert_eq!('.$read.'.as_deref(), Some('.$expected.'));';
+            if ($method==='assertAttribute') return 'hold_eq!('.$read.'.as_deref(), Some('.$expected.'));';
             if ($method==='assertAttributeDoesntContain') {
-                return 'if let Some(attribute) = '.$read.' { assert!(!attribute.contains('.$expected.')); _checks.set(_checks.get() + 1); }';
+                return 'if let Some(attribute) = '.$read.' { hold!(!attribute.contains('.$expected.')); _checks.set(_checks.get() + 1); }';
             }
-            return 'assert!('.$read.'.ok_or("missing attribute")?.contains('.$expected.'));';
+            return 'hold!('.$read.'.ok_or("missing attribute")?.contains('.$expected.'));';
         }
         if (in_array($method,['assertChecked','assertNotChecked','assertCount','assertSeeIn','assertDontSeeIn'],true)) {
             [$read,$want]=match($method) {
@@ -398,7 +414,7 @@ trait BrowserOperations
                 'assertDontSeeIn'=>['get_by_text('.$get(0).', false).count()','0']
             };
             $actual=$this->driver("$handle.$read.await");
-            return 'assert_eq!('.$actual.', '.$want.');';
+            return 'hold_eq!('.$actual.', '.$want.');';
         }
         if ($method==='keys') {
             return 'for key in '.$this->strings($args[0]).' { '.$this->driver("$handle.press(key, None).await").'; }';

@@ -103,6 +103,7 @@ fn http_client(url: &str) -> reqwest::Client {
 pub struct TestApp {
     fixture_dir: Option<PathBuf>,
     url: String,
+    served: OnceLock<String>,
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
     http: OnceLock<reqwest::Client>,
@@ -113,8 +114,8 @@ impl TestApp {
         self.browser
             .get_or_init(|| async {
                 match &self.case_id {
-                    Some(id) => Browse::connect_case(&self.url, id).await,
-                    None => Browse::connect(&self.url).await,
+                    Some(id) => Browse::connect_case(self.url(), id).await,
+                    None => Browse::connect(self.url()).await,
                 }
             })
             .await
@@ -130,12 +131,28 @@ impl TestApp {
     /// Panics if the phone or the app cannot start.
     pub async fn mobile(&self, app: &MobileApp) -> Mobile<()> {
         match &self.case_id {
-            Some(id) => app.connect_case(&self.url, id).await,
-            None => app.connect(&self.url).await,
+            Some(id) => app.connect_case(self.url(), id).await,
+            None => app.connect(self.url()).await,
         }
     }
     pub fn url(&self) -> &str {
-        &self.url
+        self.served.get().unwrap_or(&self.url)
+    }
+    /// Visit the application that the PHP process of this case serves, at its loopback origin.
+    ///
+    /// # Panics
+    /// Panics outside `#[laravel_test(only = "case")]`, or when the case already has a server.
+    #[doc(hidden)]
+    pub fn serve_from(&self, url: &str) {
+        assert!(self.url.is_empty(), "this case has a server");
+        assert!(
+            url.starts_with("http://127.0.0.1:"),
+            "expected a loopback origin"
+        );
+        assert!(
+            self.served.set(url.into()).is_ok(),
+            "this case has a server"
+        );
     }
     /// Direct requests for API tests. This client has no shared browser cookies.
     pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -145,8 +162,8 @@ impl TestApp {
         );
         let request = self
             .http
-            .get_or_init(|| http_client(&self.url))
-            .request(method, format!("{}{path}", self.url));
+            .get_or_init(|| http_client(self.url()))
+            .request(method, format!("{}{path}", self.url()));
         match &self.case_id {
             Some(id) => request.header("x-laravel-test-case", id),
             None => request,
@@ -252,6 +269,19 @@ pub fn run_case(
     });
 }
 
+/// A browser case whose application is served by its own PHP process, which `serve_from` tells.
+#[doc(hidden)]
+pub fn run_served(module: &str, test: fn(TestApp) -> std::pin::Pin<Box<dyn Future<Output = ()>>>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("cannot create test runtime");
+    runtime.block_on(async {
+        let _timer = Timer::start(module, "php");
+        exercise(None, "", None, Effects::External, test).await;
+    });
+}
+
 async fn exercise(
     fixture_dir: Option<PathBuf>,
     url: &str,
@@ -259,8 +289,13 @@ async fn exercise(
     effects: Effects,
     test: impl AsyncFn(TestApp),
 ) {
-    let url = Browse::normalize_url(url);
-    mobile::serve(&url, case_id.as_deref());
+    let url = if url.is_empty() {
+        String::new()
+    } else {
+        let url = Browse::normalize_url(url);
+        mobile::serve(&url, case_id.as_deref());
+        url
+    };
     let browser = Arc::new(OnceCell::new());
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
@@ -270,6 +305,7 @@ async fn exercise(
             fixture_dir: fixture_dir.clone(),
             case_id,
             url,
+            served: OnceLock::new(),
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,

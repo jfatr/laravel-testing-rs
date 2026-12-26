@@ -38,7 +38,7 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
         $browser = new BrowserCompiler($pages,$preserveInactive,$filename);
         $ast = $browser->lifecycle($ast);
         $report['known_lifecycle'] = $browser->known;
-        [$result,$body,$bindings,$strict] = $compiler->compile($source,browser:$browser,tree:$ast);
+        [$result,$body,$bindings,$strict] = $compiler->compile($source,$filename,$browser,$ast);
         if ($browser->requiresPair() && count($result['cases'])!==2) {
             foreach ($result['cases'] as $case) {
                 $result['review'][]=['line'=>$case['line'],'reason'=>'incomplete browser context pair'];
@@ -62,9 +62,61 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
     } catch (PhpParser\Error|DomainException $error) {
         $report['cases'][] = ['status'=>'review','reason'=>$error->getMessage()];
     }
+    // A case that serves its application can also hold the page in PHP, as code of the project expects
+    // it: what has no Rust for its page runs with the page of `unit --browser-page`.
+    if (isset($browser) && $browser->served && array_any($report['cases'],static fn($row)=>$row['status']==='review'))
+        $code .= pageCases($source,$filename,$pageInputs[1],$preserveInactive,$report);
     if (!$report['cases'] && empty($report['inactive'])) $report['cases'][] = ['status'=>'review','reason'=>'no Pest tests'];
     $report['review'] = count(array_filter($report['cases'],static fn($row)=>$row['status']==='review'));
     return [$report,$code];
+}
+
+// Translate the cases under review with a page object of PHP, and replace their rows in $report.
+function pageCases(string $source, ?string $filename, array $hashes, bool $preserveInactive, array &$report): string
+{
+    static $compilers=[];
+    $helpers=browserHelperPaths();
+    $root=$filename!==null && ($at=strrpos($filename,'/tests/'))!==false ? substr($filename,0,$at) : null;
+    $sources=array_map(static fn($dir)=>"--sources=$root/$dir",array_filter($root===null ? [] : ['app','tests'],static fn($dir)=>is_dir("$root/$dir")));
+    $options=['--browser-page',...($preserveInactive ? ['--preserve-inactive'] : []),...$sources,...$helpers];
+    $compiler=clone ($compilers[json_encode($options)] ??= new PestCompiler($options));
+    [$result,$body,$bindings,$strict]=$compiler->compile($source,$filename);
+    $known=[];
+    foreach ($report['cases'] as $row) if ($row['status']!=='review') $known[$row['line']]=true;
+    $module='pest_pages_'.substr(hash('sha256',$body.$bindings),0,12);
+    $rows=array_filter($report['cases'],static fn($row)=>$row['status']!=='review');
+    $tests=[];
+    foreach ($result['cases'] as $case) {
+        if (isset($known[$case['line']])) continue;
+        $id=$case['rust'];
+        $rows[]=['line'=>$case['line'],'source'=>$case['name'],'pest_name'=>$case['name'],'rust'=>"$module::$id",'assertions'=>$case['checks'],
+            'status'=>'generated','backend'=>'php','page'=>'php'];
+        $tests[]="mod $id {\n    #[test]\n    fn php() -> super::Result<()> { super::$id() }\n}";
+    }
+    foreach ($result['review'] as $row) if (!isset($known[$row['line'] ?? 0])) $rows[]=['status'=>'review']+$row;
+    usort($rows,static fn($a,$b)=>($a['line'] ?? 0)<=>($b['line'] ?? 0));
+    $report['cases']=$rows;
+    // When nothing of the file was Rust, its inactive declarations are only here.
+    if (!isset($report['inactive'])) foreach ($result['inactive'] ?? [] as $row) {
+        $id=$row['rust'];
+        $label=quoteRs(preg_replace('/[\x00-\x1f]/',' ',$row['kind'].' '.$row['name'].' '.$row['reason']));
+        $tests[]="mod $id {\n    #[test]\n    #[ignore = $label]\n    fn php() -> super::Result<()> { super::$id() }\n}";
+        $report['inactive'][]=['rust'=>"$module::$id"]+$row;
+    }
+    foreach ($result['source_sha256'] ?? [] as $name=>$hash) $report['source_sha256'][$name]=$hash;
+    if (!$tests) return '';
+    $files=array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
+        'page.php'=>file_get_contents(__DIR__.'/unit/page.php'),'page-server.php'=>file_get_contents(__DIR__.'/unit/page-server.php'),
+        'page.cjs'=>file_get_contents(__DIR__.'/unit/page.cjs')],'strlen');
+    // The wrappers above are the tests. One of an inactive declaration is in the other module.
+    $body=preg_replace(['/^#\[test\]\n/m','/^#\[ignore = .*\]\n/m'],'',$body);
+    $body=preg_replace('/Application::start_(?:case|isolated)\(/','start_page_case(',$body);
+    $start="fn start_page_case(_name: &str) -> Result<Application> {\n    let dir = CaseDirectory::create()?;\n";
+    foreach ($files as $name=>$content) $start.='    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
+    $start.='    let bindings = dir.0.join("bindings.php");'."\n    let mut command = Command::new(\"php\");\n".
+        '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n    Application::spawn(Some(dir), bindings, command)\n}\n";
+    return "\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\n\n".
+        file_get_contents(__DIR__.'/unit/runtime.rs')."\n$start\n$body\n".implode("\n",$tests)."\n}";
 }
 
 function saveSuite(string $out, array $report, string $body, bool $reuse = false): void

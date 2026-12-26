@@ -71,6 +71,18 @@ final class BrowserPage
         return new self($url,$options);
     }
 
+    // Wait as a person would, while the application answers the page.
+    public static function pause(int|float $seconds): void
+    {
+        if (!Registry::$server) {
+            usleep((int)($seconds*1e6));
+            return;
+        }
+        // Nobody writes to this one.
+        $idle=stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,0);
+        Registry::$server->serveUntil($idle[0],(float)$seconds);
+    }
+
     // What a check with the name of a page's check is of. A response and a component have their own.
     public static function checked(object $page): object
     {
@@ -280,7 +292,7 @@ trait BrowserVisits
         return BrowserPage::visit($url,$options);
     }
 }
-// The part of Pest's Playwright that a test or its Pest.php uses: the time to wait and the browser.
+// Pest's Playwright, for Pest.php and for the code of a test: what pest()->browser() sets.
 final class BrowserClient
 {
     public static ?int $once=null;
@@ -298,6 +310,17 @@ final class BrowserClient
         self::$once=$timeout;
         try { return $callback(); } finally { self::$once=$before; }
     }
+    public static function setDefaultBrowserType(\Pest\Browser\Enums\BrowserType $type): void
+    {
+        if ($type!==\Pest\Browser\Enums\BrowserType::CHROME) throw new \LogicException('Expected Chrome');
+    }
+    public static function setColorScheme(\Pest\Browser\Enums\ColorScheme $scheme): void { BrowserPage::$settings['colorScheme']=$scheme->value; }
+    public static function setUserAgent(string $agent): void { BrowserPage::$settings['userAgent']=$agent; }
+    public static function setHost(?string $host): void { if ($host!==null) throw new \LogicException('Expected the default host'); }
+    // How a person watches the run.
+    public static function headed(): void {}
+    public static function setShouldDebugAssertions(): void {}
+    public static function setShouldDiffOnScreenshotAssertions(): void {}
     public static function defaultBrowserType(): \Pest\Browser\Enums\BrowserType { return \Pest\Browser\Enums\BrowserType::CHROME; }
 }
 if (class_exists('Pest\\Browser\\Playwright\\Playwright',false)) throw new \LogicException('Browser plugin already loaded');

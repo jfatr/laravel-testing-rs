@@ -2586,6 +2586,12 @@ function serveApplication(mixed $context): ?string
     return (Registry::$server = new PageServer($context))->url;
 }
 
+// The origin of the server of this case, for a browser that Rust drives.
+function caseServer(): string
+{
+    return Registry::$server?->url ?? serveApplication(context()) ?? throw new \LogicException('The bootstrap gives no Laravel application to serve');
+}
+
 // The path of a URL that the application generates, whatever origin the console gives it.
 function applicationPath(string $url, ?string $server = null): string
 {
