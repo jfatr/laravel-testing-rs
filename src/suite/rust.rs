@@ -298,7 +298,15 @@ pub(super) fn run(
 
     // As the batches of the PHP path: Forge where it is, else LLVM. Forge builds the crate cold in
     // about half the time and a third of the CPU, and what it makes runs as fast.
-    let rustc = crate::codegen::Rustc::select(&suite.config.codegen)?;
+    let rustc = if let Some(path) = crate::codegen::configured_flags(&home) {
+        println!(
+            "LLVM compiles the crate, as {} has rustflags.",
+            path.display()
+        );
+        crate::codegen::Rustc::llvm()?
+    } else {
+        crate::codegen::Rustc::select(&suite.config.codegen)?
+    };
     println!("Compiling with {}.", rustc.name());
     // Its own build: the application's own target builds the dependencies unoptimized. Each
     // compiler keeps its own, so that falling back to LLVM rebuilds nothing of Forge's.
