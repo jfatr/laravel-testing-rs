@@ -695,7 +695,7 @@ a list of vetted classes always, and any other by what Composer says of it:
 - a Laravel package that the application requires, outside `require-dev`: one that
   Laravel discovers, or that requires `illuminate/*` or another Laravel package,
   such as Livewire, Filament, Passport, Socialite or Cashier;
-- a library that one of those requires, of the same vendor, such as `sentry/sentry`,
+- any other installed package, such as the client of a payment service,
   when neither its class nor the ancestors in that package use files, processes or
   sockets themselves.
 

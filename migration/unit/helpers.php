@@ -95,7 +95,6 @@ trait UnitHelpers
                     $use,'import shadows a test or lifecycle function');
                 must(!isset($functions[$alias]),$use,'duplicate function import');
                 if ($name==='collect' && $alias==='collect') continue;
-                must(preg_match(self::LARAVEL_FUNCTIONS,$name) || $name===self::LIVEWIRE_FUNCTION,$use,'non-class import');
                 $functions[$alias] = $name;
             }
             if ($keep) $stmt->uses = $keep;
@@ -112,6 +111,13 @@ trait UnitHelpers
                     $name = $this->functions[strtolower((string)$node->name)] ?? null;
                 } else return null;
                 if (!$name) return null;
+                // `use function PHPUnit\Framework\assertSame` is the check of the test case. Any other one is itself.
+                if (preg_match('/^PHPUnit\\\\Framework\\\\(assert[a-zA-Z]+)$/D',$name,$check) && !$node->isFirstClassCallable())
+                    return new E\MethodCall(new E\Variable('this'),$check[1],$node->args,$node->getAttributes());
+                if (!preg_match($this->laravel,$name) && $name!==$this->livewire) {
+                    $node->name = str_contains($name,'\\') ? new Name\FullyQualified($name) : new Name($name);
+                    return $node;
+                }
                 must(!$node->isFirstClassCallable(),$node,'imported function callable');
                 if ($name===$this->livewire)
                     return new E\StaticCall(new Name\FullyQualified('Livewire\\Livewire'),'test',$node->args,$node->getAttributes());
@@ -222,10 +228,8 @@ trait UnitHelpers
             $this->indexDeclarations($tree,$source,$path);
             foreach ($tree as $entry) {
                 if (!$entry instanceof T\Use_ || $entry->type!==T\Use_::TYPE_FUNCTION) continue;
-                foreach ($entry->uses as $use) if ((string)$use->name==='Pest\\Laravel\\assertDatabaseHas') {
-                    $tree=$this->lowerLaravelImports($tree);
-                    break 2;
-                }
+                $tree=$this->lowerLaravelImports($tree);
+                break;
             }
             if ($tree && !array_filter($tree,static fn($s)=>!($s instanceof T\Function_ ||
                 $s instanceof T\Use_ || $s instanceof T\GroupUse || $s instanceof T\Nop ||

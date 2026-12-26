@@ -627,6 +627,8 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
         "a Laravel package",
         "a package over a Laravel package",
         "a library of its vendor",
+        "another library",
+        "a development package",
     ] {
         assert_eq!(found[&format!("it calls {name}")], "translated", "{name}");
     }
@@ -636,8 +638,6 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
             "it calls a library that writes files",
             "package class with direct effects",
         ),
-        ("it calls another library", outside),
-        ("it calls a development package", outside),
         ("it calls a class that is missing", outside),
         ("it calls a test case", "test framework class"),
         (
@@ -663,6 +663,37 @@ fn home(files: &[(&str, &str)]) -> String {
         .into_iter()
         .find(|(path, _)| path.ends_with("HomeTest.rs"))
         .map_or(String::new(), |(_, text)| text)
+}
+
+// Pest gives its functions to the helpers of tests/Pest.php too, and PHPUnit has each check as a function.
+#[test]
+fn imported_functions_are_the_methods_of_the_test_case() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+use App\Models\User;
+use function PHPUnit\Framework\assertSame;
+use function str_repeat as again;
+it('signs in with a helper', function () { signIn(new User); $this->get('/')->assertOk(); });
+it('checks with a function of PHPUnit', function () { assertSame('aa', again('a', 2)); });
+"#,
+        ),
+        (
+            "tests/Pest.php",
+            "<?php\nuse function Pest\\Laravel\\actingAs;\nfunction signIn($user) { actingAs($user); return $user; }\n",
+        ),
+        (
+            "app/Models/User.php",
+            "<?php\nnamespace App\\Models;\nclass User extends \\Illuminate\\Foundation\\Auth\\User {}\n",
+        ),
+    ]);
+    for name in [
+        "it signs in with a helper",
+        "it checks with a function of PHPUnit",
+    ] {
+        assert_eq!(found[name], "translated", "{name}");
+    }
 }
 
 // `X::new()` is a method that a class can have. As `new X`, a test would run the constructor.

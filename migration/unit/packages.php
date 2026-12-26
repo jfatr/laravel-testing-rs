@@ -14,9 +14,8 @@ use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier};
 // - a Laravel package that the application requires outside require-dev: Laravel discovers it, or it
 //   requires illuminate/* or another Laravel package. It lives in the container that each case boots
 //   and drops, as Illuminate, whose classes are all in the list;
-// - a package that one of those requires, of the same vendor, such as sentry/sentry of
-//   sentry/sentry-laravel, when its file, read as syntax, and those of the ancestors that Composer
-//   finds there use no files, processes or sockets themselves.
+// - any other installed package, such as the client of a payment service, when its file, read as syntax,
+//   and those of the ancestors that Composer finds there use no files, processes or sockets themselves.
 //
 // A class that extends one of a test framework stays out: its checks would run where Rust counts none.
 // The digest of what was read goes with the translation, so a composer update translates it again.
@@ -33,9 +32,21 @@ trait UnitPackages
         'move_uploaded_file|fsockopen|pfsockopen|stream_socket_\w+|socket_\w+|putenv|ini_set|set_time_limit|'.
         'set_error_handler|set_exception_handler|register_shutdown_function|eval)$/i';
 
+    private function directEffect(PhpParser\Node $node): ?PhpParser\Node
+    {
+        return (new PhpParser\NodeFinder)->findFirst([$node],static fn($n)=>
+            ($n instanceof E\FuncCall && $n->name instanceof Name && preg_match(self::DIRECT_EFFECTS,(string)$n->name)) ||
+            $n instanceof E\ShellExec || $n instanceof E\Eval_ || $n instanceof E\Exit_);
+    }
+
     // Null when the class may be called. Otherwise, why not.
     private function outsideApplication(string $class): ?string
     {
+        // A real-time facade calls the class that its name has.
+        if ($this->testingApi && str_starts_with($class,'Facades\\')) {
+            $class = substr($class,strlen('Facades\\'));
+            if (str_starts_with($class,'App\\')) return null;
+        }
         if ($this->applicationRoot===null) return "only application classes may be called: $class";
         $key = $this->applicationRoot.'|'.$class;
         [$reason,$files,$package] = $this->callable[$key] ??= $this->classOrigin($class);
@@ -83,10 +94,7 @@ trait UnitPackages
             }
             if (isset($files[$name])) continue;
             [$files[$name],$node,$laravel] = $entry;
-            $effect = $laravel ? null : (new PhpParser\NodeFinder)->findFirst([$node],static fn($n)=>
-                ($n instanceof E\FuncCall && $n->name instanceof Name && preg_match(self::DIRECT_EFFECTS,(string)$n->name)) ||
-                $n instanceof E\ShellExec || $n instanceof E\Eval_ || $n instanceof E\Exit_);
-            if ($effect) return ["package class with direct effects: $class",[],false];
+            if (!$laravel && $this->directEffect($node)) return ["package class with direct effects: $class",[],false];
             foreach ($node->getTraitUses() as $use) foreach ($use->traits as $trait) $pending[] = (string)$trait;
             if ($node instanceof T\Class_ && $node->extends) $pending[] = (string)$node->extends;
         }
@@ -130,9 +138,11 @@ trait UnitPackages
         $own = $folders($read("$root/composer.json")['autoload']['psr-4'] ?? [],$root,true);
         $installed = $read("$root/vendor/composer/installed.json");
         $development = array_flip($installed['dev-package-names'] ?? []);
-        $all = [];
-        foreach ($installed['packages'] ?? [] as $package)
-            if (isset($package['name'],$package['install-path']) && !isset($development[$package['name']])) $all[$package['name']] = $package;
+        $all = $others = [];
+        foreach ($installed['packages'] ?? [] as $package) if (isset($package['name'],$package['install-path'])) {
+            if (isset($development[$package['name']])) $others[$package['name']] = $package;
+            else $all[$package['name']] = $package;
+        }
         $laravel = [];
         do {
             $known = count($laravel);
@@ -143,8 +153,8 @@ trait UnitPackages
             }
         } while (count($laravel)>$known);
         $safe = $laravel;
-        foreach (array_keys($laravel) as $name) foreach (array_keys($all[$name]['require'] ?? []) as $required)
-            if (isset($all[$required]) && strstr($required,'/',true)===strstr($name,'/',true)) $safe[$required] ??= false;
+        $all += $others;
+        foreach (array_keys($all) as $name) $safe[$name] ??= false;
         $packages = [];
         foreach ($safe as $name=>$isLaravel) {
             foreach ($folders($all[$name]['autoload']['psr-4'] ?? [],"$root/vendor/composer/".$all[$name]['install-path'],$isLaravel) as $namespace=>$paths)
