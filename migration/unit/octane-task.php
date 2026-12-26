@@ -126,6 +126,7 @@ function serveBatch(Worker $worker, array $streams, string $bindings, ?\Closure 
     $most = $limit>0 && $in===$out ? intdiv(memory_get_usage()+$limit,2) : PHP_INT_MAX;
     while (true) {
         serveReusableCase($worker,$streams,$bindings,$context,$case);
+        if (function_exists(__NAMESPACE__.'\caseClock')) caseClock(null);
         if (memory_get_usage()>$most) {
             gc_collect_cycles();
             if (memory_get_usage()>$most) {

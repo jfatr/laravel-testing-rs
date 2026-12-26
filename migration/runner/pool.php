@@ -109,7 +109,7 @@ try {
         return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'alone'=>$reuse ? $alone : [],'record'=>"$queue/$index.time",
             'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null];
     };
-    if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll)) $exit = 1;
+    if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll,(float)($config['timeout'] ?? 0))) $exit = 1;
 } finally {
     $shared->terminate();
     foreach (glob("$dir/*") as $path) unlink($path);

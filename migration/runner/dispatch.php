@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 require_once __DIR__.'/crash.php';
+require_once __DIR__.'/clock.php';
 
 // One parent watches idle sockets. An active child owns the only reader for
 // its slot. A notification socket reaches EOF on both normal and fatal exits, unless
@@ -13,8 +14,9 @@ require_once __DIR__.'/crash.php';
 // cases to begin it says so on its descriptor 3 and gives its slots back, and the
 // next binary starts on them. $next returns the next batch, null while the
 // builder still compiles it, or false at the end. $poll, while it returns true,
-// runs every few milliseconds: some slots still wait for their database.
-function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstrap, int $offset=0, ?\Closure $poll=null): bool
+// runs every few milliseconds: some slots still wait for their database. A case that
+// runs for more than $timeout seconds loses its process; 0 is no limit.
+function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstrap, int $offset=0, ?\Closure $poll=null, float $timeout=0): bool
 {
     $batches = $children = [];
     $success = $more = true;
@@ -34,19 +36,39 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 continue;
             }
             $read = [];
-            foreach ($children as $i=>$child) $read["child $i"] = $child['notify'];
+            // One that closed its end runs its last functions: soon there is a result to ask for.
+            // The longer it takes, the longer the pause: a tenth of the time since then, in microseconds.
+            $ending = 100_000;
+            foreach ($children as $i=>$child) {
+                if (!$child['ended']) $read["child $i"] = $child['notify'];
+                else $ending = min($ending,max(200,intdiv(hrtime(true)-$child['ended'],10_000)));
+            }
             foreach ($batches as $index=>$batch) {
                 $read["batch $index"] = $batch['signal'];
                 foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
             }
             $write = $except = null;
             $pause = $waiting ? ($poll ? 2000 : 10000) : ($children ? 100_000 : null);
-            if (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
+            if ($ending<100_000) $pause = min($pause,$ending);
+            // Every slot that is left can be at its end.
+            if (!$read) usleep($pause);
+            elseif (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
                 throw new \RuntimeException('Cannot monitor workers');
             }
             foreach (array_keys($children) as $i) {
-                $ok = waitForSlot($children[$i]['pid'],isset($read["child $i"]));
-                if ($ok===null) continue;
+                if (isset($read["child $i"])) $children[$i]['ended'] = hrtime(true);
+                unset($read["child $i"]);
+                $ok = waitForSlot($children[$i]['pid'],false);
+                if ($ok===null) {
+                    if ($timeout<=0) continue;
+                    // Its FAIL line, from the test binary, comes after this one. That binary can have died before.
+                    if ($case = endLateCase("$dir/clock-$i",$timeout)) {
+                        fwrite(is_resource($children[$i]['log']) ? $children[$i]['log'] : STDERR,"TIMEOUT $case $timeout\n");
+                    } elseif ($children[$i]['ended'] && hrtime(true)-$children[$i]['ended']>$timeout*1e9) {
+                        endProcess($children[$i]['pid']);
+                    }
+                    continue;
+                }
                 if (!$ok) {
                     $success = false;
                     // The results of the cases do not tell this: the summary names the batch.
@@ -54,7 +76,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 }
                 fclose($children[$i]['notify']);
                 closeSlot($children[$i],$ok);
-                unset($children[$i],$read["child $i"]);
+                unset($children[$i]);
             }
             foreach ($read as $key=>$stream) {
                 [$kind,$i] = $words = explode(' ',$key);
@@ -70,17 +92,20 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     $in = $out = stream_socket_accept($stream,0);
                     if (!$in) throw new \RuntimeException('Cannot accept worker connection');
                     [$watch,$notify] = stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,0);
+                    // What a process that died left there is not of this one.
+                    if ($timeout>0) @unlink("$dir/clock-$i");
                     $pid = pcntl_fork();
                     if ($pid<0) throw new \RuntimeException('Cannot fork test worker');
                     if (!$pid) {
                         fclose($watch);
+                        putenv($timeout>0 ? "UNIT_CASE_CLOCK=$dir/clock-$i" : 'UNIT_CASE_CLOCK');
                         foreach ($batches as $other) foreach ([$other['signal'],...$other['listeners']] as $fd) fclose($fd);
                         foreach ($children as $child) foreach ([$child['notify'],$child['output']] as $fd) fclose($fd);
                         serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
                     }
                     fclose($notify);
                     // Only the child knows which case it got. One that runs alone ends with this process's ok.
-                    $children[$i] = ['pid'=>$pid,'record'=>$batch['record'] ?? null,'notify'=>$watch,'output'=>$out,
+                    $children[$i] = ['pid'=>$pid,'record'=>$batch['record'] ?? null,'notify'=>$watch,'output'=>$out,'log'=>$batch['log'],'ended'=>0,
                         'shared'=>$batch['reuse'] && empty($batch['alone'])];
                 }
             }
@@ -93,6 +118,8 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
         foreach ($children as $child) {
             fclose($child['notify']);
             closeSlot($child,false);
+            // Nobody looks at its clock from here.
+            if ($timeout>0) endProcess($child['pid']);
             if (!waitForSlot($child['pid'])) $success = false;
         }
     }
@@ -155,6 +182,13 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         if (!preg_match("/^keep $index (case_[a-z0-9_]+)\\n$/D",(string)$command,$match)) {
             throw new \RuntimeException('Expected a named test case');
         }
+        caseClock($match[1]);
+        // The first of its functions at the end: the others can hang, and the pool does not see that end while
+        // a program that the case left has this process's connections.
+        $process = getmypid();
+        register_shutdown_function(static function () use ($process): void {
+            if (getmypid()===$process) caseClock('exit');
+        });
         $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;
@@ -176,6 +210,7 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             fwrite($out,"isolated\n");
             // proc_close would give the number of a signal as if it were an exit code.
             for ($pause=1_000; ($end = proc_get_status($task))['running']; $pause = min($pause*2,10_000)) usleep($pause);
+            caseClock(null);
             exit($end['signaled'] ? 128+$end['termsig'] : ($end['exitcode']===0 ? 0 : 1));
         }
         if ($private) define('UNIT_PRIVATE_TEMP',$temp);

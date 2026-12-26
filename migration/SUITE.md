@@ -334,6 +334,20 @@ max = 1
 
 Files with the same `group` share the limit. `tests` restricts it to the named tests.
 
+A case that hangs would hold the run for ever. Give the cases a limit in seconds, with `timeout` in
+the configuration or `--timeout` in the command:
+
+```toml
+timeout = 120
+```
+
+The runner ends the PHP process of a case that passes it, with the processes that it started, prints
+`TIMEOUT` with its name, or `exit` for a process that hangs at its end, and the case fails at the step it
+was in. The others go on. The start of a PHP process has the same limit, apart. The time that a case
+waits for its `[[limits]]` does not. A loop in Rust, which needs no PHP, is not stopped, and neither is a
+query that the database is still running: it can make the next case of that worker wait. There is no
+limit by default.
+
 A file that changes constants or other state of the whole process needs a new one:
 
 ```toml
