@@ -91,6 +91,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         // The time that other cases of its group take is not this one's.
         caseClock(null);
         $permit = permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]);
+        Suite::keepsPermit();
         caseClock($case);
     }
     $test = Suite::testCase($class,$case,$directory);

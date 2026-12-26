@@ -344,8 +344,9 @@ have one, the translation asks Pest for the names of the rows, and each case tak
 from PHP when it runs. When the rows are others by then, the case fails and says to translate the file
 again: `suite translate tests/Feature/ExampleTest.php`.
 
-The cases of a file that write in the application's folders, such as `resource_path()`, run one at a time, unless
-a `[[limits]]` says something else. When it writes with the `File` facade, so do all the cases of the file.
+The cases of a file that change files in the application's folders, such as `resource_path()`, or in a disk of
+`Storage` that is not a fake, run one at a time, unless a `[[limits]]` says something else. What counts is the code of
+the test, its hooks and its helpers: for files that only the application writes, add a `[[limits]]`.
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);

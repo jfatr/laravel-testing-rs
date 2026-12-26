@@ -524,7 +524,7 @@ fn write_batch(
         listed.push(json!({"path": file.path, "sha256": file.row["sha256"]}));
         // The files that it loads itself, which PHP needs before its test case.
         // Whether it writes in the application's folders.
-        for key in ["loads", "writes"] {
+        for key in ["loads", "writes", "alone"] {
             if !file.row[key].is_null() {
                 listed[index][key] = file.row[key].clone();
             }

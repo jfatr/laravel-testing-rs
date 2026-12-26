@@ -924,6 +924,11 @@ final class Suite
         self::$permit ??= self::$waits?->__invoke();
     }
 
+    public static function keepsPermit(): void
+    {
+        self::$waits = null;
+    }
+
     public static function endWriting(): void
     {
         if (self::$permit) release(self::$permit);
@@ -963,8 +968,8 @@ final class Suite
         self::$test = $test;
         ['writes'=>$writes,'path'=>$path] = self::file($case,$directory)+['writes'=>false];
         self::$writes = (bool)$writes;
-        // The others have the permit from their start (permits.php).
-        self::$waits = $writes!==true ? null : static function () use ($case,$path) {
+        // One that has a permit from its start needs no other: keepsPermit().
+        self::$waits = !$writes ? null : static function () use ($case,$path) {
             caseClock(null);
             $permit = permit((string)getenv('UNIT_SUITE_QUEUE'),'writes-'.hash('xxh64',$path),1);
             caseClock($case);

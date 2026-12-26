@@ -5734,7 +5734,8 @@ final class PestCompiler
         return [['name'=>$label,'rust'=>$id,'checks'=>$this->checks,'calls'=>$this->calls,'context'=>$this->context,
             'octaneSandbox'=>$this->calls>0 && !$this->context && !$this->freshApplication &&
                 !$this->privateTemp && !$this->testingLinks && !$this->fakeDisk,
-            'line'=>$x->getStartLine(),...($this->calls && $this->privateTemp ? ['isolated'=>true] : [])],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
+            'line'=>$x->getStartLine(),...($this->calls && $this->privateTemp ? ['isolated'=>true] : []),
+            ...($this->testingApi && $this->writesFiles([$body,$hooks,$cleanup]) ? ['writes'=>true] : [])],$code,$this->calls ? $setupLines : [],[$this->rustNames,$this->resultHints]];
     }
 
     public function compile(string $source, ?string $path = null, ?BrowserCompiler $browser = null, ?array $tree = null): array
@@ -5773,7 +5774,8 @@ final class PestCompiler
             foreach ($report['cases'] as $case) {
                 // Cases that need a PHP process of their own, by name: a pool gives each one a private slot.
                 if ($case['isolated'] ?? false) $summary['isolated'][] = $case['rust'];
-                unset($case['isolated']);
+                if ($case['writes'] ?? false) $summary['writing'][] = $case['rust'];
+                unset($case['isolated'],$case['writes']);
                 $summary['cases'][] = ['file'=>$index]+$case;
             }
             foreach ($report['inactive'] ?? [] as $case) $summary['inactive'][] = ['file'=>$index]+$case;
@@ -5836,6 +5838,25 @@ final class PestCompiler
     }
 
     private ?PhpParser\Node $caseBody = null; // the closure of the test
+
+    // Whether this code, or a helper that it calls, changes files.
+    private function writesFiles(array $code, array $seen = []): bool
+    {
+        $nodes = [];
+        array_walk_recursive($code,static function ($node) use (&$nodes): void { if ($node instanceof PhpParser\Node) $nodes[] = $node; });
+        return (bool)(new PhpParser\NodeFinder)->findFirst($nodes,function ($node) use ($seen): bool {
+            if ($node instanceof E\FuncCall && $node->name instanceof Name) {
+                $name = (string)$node->name;
+                if (preg_match('/^(?:file_put_contents|unlink|touch|mkdir|rmdir|rename|copy|fopen|symlink)$/i',$name)) return true;
+                return !isset($seen[$name]) && ($helper=$this->helpers[$name][0] ?? null) instanceof T\Function_ && $this->writesFiles([$helper->stmts],$seen+[$name=>true]);
+            }
+            $root = $node;
+            while ($root instanceof E\MethodCall) $root = $root->var;
+            return ($node instanceof E\MethodCall || $node instanceof E\StaticCall) && $node->name instanceof Identifier &&
+                $root instanceof E\StaticCall && $root->class instanceof Name && in_array($root->class->getLast(),['File','Storage'],true) &&
+                preg_match('/^(?:put|append|prepend|delete|make|ensure|copy|move|clean|replace)/',(string)$node->name);
+        });
+    }
 
     // The scalar type of a parameter of the test, which its data set fills.
     private function parameterType(E\Variable $variable): ?string

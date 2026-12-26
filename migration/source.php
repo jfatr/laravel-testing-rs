@@ -806,13 +806,15 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
     $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
     if ($report['loads'] ?? []) $row['loads'] = $report['loads'];
-    // A test that writes in the application's folders: the cases of its file that do it run one after another, as in Pest.
-    // "all": every case of the file, as the runner does not see what the facade writes.
+    // A file that can write in the application's folders, and "alone", its cases that change files there or in a disk that is
+    // not a fake: they run one after another, as in Pest, as the application can write the same file.
     $text = (string)file_get_contents("$root/$path");
-    $facade = preg_match('/\bFile::(?:put|append|delete|make|ensure|copy|move|clean|replace)\w*\(/',$text);
-    if (($facade || preg_match('/(?<![>:$\w])(?:file_put_contents|unlink|touch|mkdir|rmdir|rename|copy|fopen|symlink)\(/',$text)) &&
-        (preg_match('/(?<![>:\w])(?:app|base|config|database|lang|public|resource|storage)_path\(|\bApp::\w*[pP]ath\(/',$text) || !preg_match('/\b(?:sys_get_temp_dir|tempnam|tmpfile)\(/',$text)))
-        $row['writes'] = $facade ? 'all' : true;
+    if (((preg_match('/_path\(|\bconfig\(|\bApp::\w*[pP]ath\(/',$text) || !preg_match('/\b(?:sys_get_temp_dir|tempnam|tmpfile)\(/',$text)) &&
+        preg_match('/(?<![>:$\w])(?:file_put_contents|unlink|touch|mkdir|rmdir|rename|copy|fopen|symlink)\(|\bFile::(?:put|append|prepend|delete|make|ensure|copy|move|clean|replace)\w*\(/',$text)) ||
+        (preg_match('/\bStorage::(?:disk\([^()]*\)->)?(?:put|append|prepend|delete|make|copy|move)\w*\(/',$text) && !preg_match('/\bStorage::(?:fake|persistentFake)\(/',$text))) {
+        $row['writes'] = true;
+        $alone = array_fill_keys($report['writing'] ?? [],true);
+    }
     // `suite test` translates the file again when one of them changes.
     if ($sources = $compiler->usedSources($root,(bool)($report['incomplete'] ?? []))) $row['sources'] = $sources;
     // Dataset names can contain truncated absolute paths.
@@ -834,6 +836,7 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     $enums += $rust->enums;
     foreach ($labels as $id=>$label) {
         $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];
+        if (isset($alone[$id])) $row['alone'][] = $names[$id];
     }
     $file = $target.'/'.rustFile($path);
     if (!is_dir(dirname($file))) @mkdir(dirname($file),0777,true);
