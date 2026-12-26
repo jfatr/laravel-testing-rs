@@ -102,6 +102,17 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
             ASSERTION.set(Some(message.unwrap_or("assertion panicked").to_string()));
         }));
     }
+    #[cfg(unix)]
+    if let Some(pool) = std::env::var("UNIT_OCTANE_POOL").ok().and_then(|pool| pool.parse::<u32>().ok()) {
+        // This process has the sockets of its pool too: without it, a case would wait on them for ever.
+        std::thread::spawn(move || {
+            while std::os::unix::process::parent_id() == pool {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            eprintln!("The pool of this batch has ended");
+            std::process::exit(1);
+        });
+    }
     let started = std::time::Instant::now();
     let next = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(inactive.len());

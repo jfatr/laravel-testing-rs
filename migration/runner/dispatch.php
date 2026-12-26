@@ -143,6 +143,7 @@ function startBatch(string $dir, int $slots, array $batch): array
     putenv('UNIT_OCTANE_SUITE='.$batch['index']);
     putenv('UNIT_OCTANE_CHANNELS=1');
     putenv('UNIT_OCTANE_SHARED=1');
+    putenv('UNIT_OCTANE_POOL='.getmypid());
     putenv(empty($batch['alone']) ? 'UNIT_OCTANE_MIXED' : 'UNIT_OCTANE_MIXED=1');
     putenv(isset($batch['millis']) ? 'UNIT_CASE_MILLIS='.$batch['millis'] : 'UNIT_CASE_MILLIS');
     putenv(isset($batch['order']) ? 'UNIT_CASE_ORDER='.$batch['order'] : 'UNIT_CASE_ORDER');

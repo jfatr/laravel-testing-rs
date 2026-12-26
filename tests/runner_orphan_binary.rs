@@ -1,0 +1,68 @@
+#![cfg(unix)]
+//! A test binary has the sockets of its pool: when a signal kills the pool, a case would wait on them
+//! for ever, with the lock of what it inherited.
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BATCH: &str = r#"
+#![allow(dead_code, unused)]
+include!("runtime.rs");
+include!("batch.rs");
+fn main() -> Result<()> {
+    run_batch(&[("case_f0_0", || {
+        std::fs::write("started", std::process::id().to_string())?;
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        Ok(())
+    })], &[])
+}
+"#;
+
+#[test]
+fn a_binary_ends_with_its_pool() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().canonicalize().unwrap();
+    let unit = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/unit");
+    for file in ["runtime.rs", "batch.rs"] {
+        std::fs::copy(unit.join(file), dir.join(file)).unwrap();
+    }
+    std::fs::write(dir.join("tests.rs"), BATCH).unwrap();
+    let built = Command::new("rustc")
+        .current_dir(&dir)
+        .args(["--edition", "2021", "tests.rs", "-o", "run"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut pool = Command::new("sh")
+        .current_dir(&dir)
+        .args(["-c", "UNIT_OCTANE_POOL=$$ ./run & wait"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let limit = |what: &str, done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pid = || std::fs::read_to_string(dir.join("started")).unwrap_or_default();
+    limit("the case did not start", &|| !pid().is_empty());
+    // It goes on while the pool lives.
+    std::thread::sleep(Duration::from_millis(400));
+    let runs = || {
+        let kill = Command::new("kill")
+            .args(["-0", &pid()])
+            .stderr(Stdio::null())
+            .status();
+        kill.unwrap().success()
+    };
+    assert!(runs());
+    pool.kill().unwrap();
+    pool.wait().unwrap();
+    limit("the binary goes on without its pool", &|| !runs());
+}
