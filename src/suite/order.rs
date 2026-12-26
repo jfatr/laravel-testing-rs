@@ -165,8 +165,8 @@ pub fn keep(
     };
     let folder = output.join("orders");
     fs::create_dir_all(&folder)?;
-    let mut new = tempfile::NamedTempFile::new_in(&folder)?;
-    serde_json::to_writer(&mut new, &record)?;
+    let new = tempfile::NamedTempFile::new_in(&folder)?;
+    fs::write(new.path(), serde_json::to_vec(&record)?)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
