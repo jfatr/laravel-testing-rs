@@ -105,8 +105,9 @@ final class BootScans
     }
 }
 
-// The application's filesystem while it boots: a folder listed once by the pattern stays listed.
-final class BootFilesystem extends Filesystem
+// The application's filesystem while it boots: a folder listed once by the pattern stays listed. Not final:
+// File::shouldReceive() makes a double of it.
+class BootFilesystem extends Filesystem
 {
     public static bool $booting = false;
     private static array $globs = [];

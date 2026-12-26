@@ -132,7 +132,7 @@ final class FixtureCertificates
 
     private static function options(array $options): array
     {
-        if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg']))
+        if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg','config','x509_extensions','req_extensions','encrypt_key','string_mask']))
             throw new \Error('Unsupported fixture certificate options');
         return $options;
     }
@@ -962,7 +962,8 @@ function mockTarget(\Mockery\LegacyMockInterface|\Mockery\ExpectationInterface|\
     return $mock instanceof \Mockery\ExpectationInterface ? $mock->getMock() : $mock;
 }
 
-function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilder $target): object
+// The objects of createMock() too: the runner checks what they expect when the body ends.
+function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilder|\PHPUnit\Framework\MockObject\Stub|\PHPUnit\Framework\MockObject\MockObject $target): object
 {
     return $target;
 }

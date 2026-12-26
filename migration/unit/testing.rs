@@ -2490,6 +2490,11 @@ pub fn missing_key(actual: &Value, structure: &Value) -> Option<String> {
 
 // Laravel's e().
 pub fn escaped(value: Value) -> String {
+    // An HtmlString, or another object that says itself what a page has.
+    if holds_object(&value) {
+        let text = Php::function("e", vec![("", Php::from(value))]).now();
+        return String::from_utf8_lossy(&text.concat_bytes().expect("the text of a page")).into_owned();
+    }
     let bytes = value.concat_bytes().expect("the text of a page");
     String::from_utf8_lossy(&bytes).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#039;")
 }
