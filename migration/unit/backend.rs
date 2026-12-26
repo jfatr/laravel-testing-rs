@@ -6473,11 +6473,18 @@ pub mod rust_backend {
     fn sorted(items: &[(Value, Value)], descending: bool) -> Result<Vec<(Value, Value)>> {
         let all = |is: &dyn Fn(&Value) -> bool| items.iter().all(|(_, item)| is(item));
         let read = |value: &Value| if let Text(bytes) = value { Number::read(bytes) } else { None };
+        // PHP compares two integers as such and the rest as floats, which are exact below this.
+        let small = |value: &Value| match value {
+            Int(n) => n.unsigned_abs() < 1 << 53,
+            Float(n) => n.abs() < (1_u64 << 53) as f64,
+            value => read(value).is_some_and(|number| number.float.abs() < (1_u64 << 53) as f64),
+        };
         let known = items.len() < 2
             || all(&|value| matches!(value, Bool(_)))
-            || all(&|value| matches!(value, Int(_) | Float(_)) || read(value).is_some_and(|number| !number.overflows))
+            || all(&|value| integer(value).is_some())
+            || all(&small)
             // Null is less than a number, but the same as 0.
-            || all(&|value| matches!(value, Null) || matches!(value, Int(n) if *n > 0) || matches!(value, Float(n) if *n > 0.0))
+            || all(&|value| matches!(value, Null) || small(value) && (matches!(value, Int(n) if *n > 0) || matches!(value, Float(n) if *n > 0.0)))
             || all(&|value| matches!(value, Text(_))) && items.iter().filter(|(_, item)| read(item).is_some()).count() < 2;
         if !known {
             return Err("the order of these values".into());
@@ -6487,9 +6494,19 @@ pub mod rust_backend {
         Ok(items)
     }
 
+    fn integer(value: &Value) -> Option<i64> {
+        match value {
+            Int(n) => Some(*n),
+            Text(bytes) => Number::read(bytes).filter(|number| number.exact).map(|number| number.int),
+            _ => None,
+        }
+    }
+
     fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+        if let (Some(x), Some(y)) = (integer(a), integer(b)) {
+            return x.cmp(&y);
+        }
         match (a, b) {
-            (Int(x), Int(y)) => x.cmp(y),
             (Bool(x), Bool(y)) => x.cmp(y),
             (Text(x), Text(y)) => text_order(x, y).unwrap_or(std::cmp::Ordering::Equal),
             _ => {

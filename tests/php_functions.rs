@@ -604,6 +604,9 @@ fn a_collection_sorts_as_in_php() {
         "[true, false]",
         "[null]",
         "['3', 2, 1.5]",
+        "[1234567890123456789, '5']",
+        "[1234567890123456789, '1234567890123456788', 1234567890123456790]",
+        "[-1234567890123456789, 3]",
     ];
     for list in lists {
         for (rust, php) in [("sort", "asort"), ("sortDesc", "arsort")] {
@@ -623,7 +626,15 @@ fn a_collection_sorts_as_in_php() {
         }
     }
     // PHP's order of these depends on where they start.
-    for list in ["['10', '9a', '9']", "[0, null]"] {
+    let unknown = [
+        "['10', '9a', '9']",
+        "[0, null]",
+        // Floats above 2^53 are not exact.
+        "[1234567890123456789, null]",
+        "[1.5, 1234567890123456789]",
+        "['1e999', '1e1000']",
+    ];
+    for list in unknown {
         let code = format!("collect({list})->sort()");
         assert!(rust_backend::php(&code, Vec::new()).is_err(), "{list}");
     }
