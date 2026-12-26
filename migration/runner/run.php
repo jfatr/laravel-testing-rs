@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\ParallelTesting;
 // It prepares one database per worker, then starts the pools.
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/crash.php';
+require_once __DIR__.'/clock.php';
 $config = Suite::config();
 $root = $config['root'];
 if ($argc<3 || !is_dir($argv[1]) || getenv('APP_ENV')!=='testing' || getenv('DB_DATABASE')!==$config['database'] ||
@@ -106,12 +107,14 @@ function prepareTokens(\Illuminate\Foundation\Application $app, \Closure $prepar
     foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
     if (!$parallel || count($tokens)===1 || !function_exists('pcntl_fork')) {
         foreach ($tokens as $token) {
+            if (abandoned()) throw new \RuntimeException('The command of this run has ended');
             $prepare($token);
             $ready($token);
         }
         return;
     }
     $children = [];
+    if (abandoned()) throw new \RuntimeException('The command of this run has ended');
     foreach ($tokens as $token) {
         $pid = pcntl_fork();
         if ($pid===-1) throw new \RuntimeException('Cannot fork to prepare a database');

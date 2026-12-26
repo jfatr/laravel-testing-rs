@@ -112,26 +112,22 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             }
         }
     } finally {
-        foreach ($batches as $batch) {
-            proc_terminate($batch['process']);
-            finishBatch($batch);
-        }
-        foreach ($children as $child) {
-            fclose($child['notify']);
-            closeSlot($child,false);
-            endProcess($child['pid']);
-            if (!waitForSlot($child['pid'])) $success = false;
+        try {
+            foreach ($batches as $batch) {
+                proc_terminate($batch['process']);
+                // Without the run's folder, this can fail.
+                finishBatch($batch);
+            }
+        } finally {
+            foreach ($children as $child) {
+                fclose($child['notify']);
+                closeSlot($child,false);
+                endProcess($child['pid']);
+                if (!waitForSlot($child['pid'])) $success = false;
+            }
         }
     }
     return $success;
-}
-
-// `cargo laravel-test` can die without a chance to stop its run: nobody would read these results.
-function abandoned(): bool
-{
-    static $process = null;
-    $process ??= (int)getenv('UNIT_SUITE_PROCESS');
-    return $process>0 && !posix_kill($process,0) && posix_get_last_error()===3; // ESRCH
 }
 
 function startBatch(string $dir, int $slots, array $batch): array
@@ -168,9 +164,9 @@ function finishBatch(array $batch): bool
     rmdir($batch['directory']);
     rewind($batch['log']);
     $output = (string)stream_get_contents($batch['log']);
-    // PHP can leave a line without its end: the next batch starts on its own.
     if ($output!=='' && !str_ends_with($output,"\n")) $output .= "\n";
-    if (getenv('UNIT_REPORT_CASES')) $output = "BATCH {$batch['index']}\n".$output;
+    // What a case prints is already in the run's log, and its last line can have no end.
+    if (getenv('UNIT_REPORT_CASES')) $output = "\nBATCH {$batch['index']}\n".$output;
     // The pools share the run's log, which `cargo laravel-test` shows as it grows.
     // Each batch's output stays in one piece for the result reader.
     $queue = getenv('UNIT_SUITE_QUEUE');
@@ -193,8 +189,8 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             throw new \RuntimeException('Expected a named test case');
         }
         caseClock($match[1]);
-        // The first of its functions at the end: the others can hang, and the pool does not see that end while
-        // a program that the case left has this process's connections.
+        // Before the functions that the case registers for the end: they can hang, and the pool does not see that
+        // end while a program that the case left has this process's connections.
         $process = getmypid();
         register_shutdown_function(static function () use ($process): void {
             if (getmypid()===$process) caseClock('exit');

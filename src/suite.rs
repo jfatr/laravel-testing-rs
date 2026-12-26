@@ -2139,16 +2139,6 @@ fn broken_batches(batches: &[PathBuf], queue: &Path, outcome: &Outcome) -> Vec<S
         .collect()
 }
 
-// The result of a case, and before it what PHP wrote without ending its line, such as a dot of progress.
-fn after_output(line: &str) -> (&str, &str) {
-    let result = ["PASS case_", "SKIP case_", "FAIL case_"]
-        .iter()
-        .filter_map(|start| line.find(start))
-        .filter(|&at| line[at..].split_whitespace().count() == 3)
-        .min();
-    line.split_at(result.unwrap_or(0))
-}
-
 fn read_results(log: &Path) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     let mut batch: Option<usize> = None;
@@ -2156,7 +2146,6 @@ fn read_results(log: &Path) -> Result<Outcome> {
     for line in BufReader::new(fs::File::open(log)?).split(b'\n') {
         let line = line?;
         let line = String::from_utf8_lossy(&line);
-        let line = after_output(&line).1;
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["BATCH", index] => batch = Some(index.parse()?),
@@ -2189,7 +2178,7 @@ fn read_results(log: &Path) -> Result<Outcome> {
                 outcome.failed.push((index, case.to_string()));
             }
             ["AT", ..] => {
-                if let (Some(place), Some(failed)) = (failed_at(line), outcome.failed.last()) {
+                if let (Some(place), Some(failed)) = (failed_at(&line), outcome.failed.last()) {
                     outcome.places.insert(failed.clone(), place);
                 }
             }
@@ -2378,6 +2367,8 @@ impl Readable {
     fn line(&mut self, line: &str) -> Option<String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
+            // Each batch leaves one before it, in case PHP did not end its last line.
+            [] => return None,
             ["BATCH", index] if index.parse::<usize>().is_ok() => {
                 self.batch = index.parse().unwrap_or_default();
                 return None;
@@ -2547,12 +2538,8 @@ fn follow(
         if complete > 0 {
             let mut out = std::io::stdout().lock();
             let text = String::from_utf8_lossy(&pending[..complete]);
-            for line in text.lines() {
-                let (output, line) = after_output(line);
-                let shown = (!output.is_empty()).then(|| output.to_string());
-                for line in shown.into_iter().chain(readable.line(line)) {
-                    writeln!(out, "{line}")?;
-                }
+            for line in text.lines().filter_map(|line| readable.line(line)) {
+                writeln!(out, "{line}")?;
             }
             out.flush()?;
             pending.drain(..complete);
@@ -2725,6 +2712,10 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .iter()
         .map(|b| in_output(b, output).join("run"))
         .collect();
+    // The pools look at this lock, which the system releases however this process ends.
+    let alive_path = queue.path().join("alive");
+    let alive = fs::File::create(&alive_path)?;
+    alive.lock().context("Cannot lock the run")?;
     let mut command = Command::new("php");
     command.envs(phpunit);
     // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
@@ -2741,7 +2732,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         .env("TMPDIR", &temporary)
         .env("UNIT_SUITE_TEMP", &temporary)
         .env("UNIT_SUITE", &settings_path)
-        .env("UNIT_SUITE_PROCESS", std::process::id().to_string())
+        .env("UNIT_SUITE_ALIVE", &alive_path)
         .env("DB_DATABASE", &config.database)
         .env_remove("UNIT_OCTANE_CONTEXT")
         .env_remove("UNIT_TIA_DIR")
@@ -3984,7 +3975,7 @@ mod tests {
     fn what_php_writes_among_the_results_does_not_hide_them() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("cases.log");
-        let text = b"BATCH 1\n\xff\xfe bytes\n..PASS case_f0_0 0.012\n\xe9FAIL case_f0_1 0.5\nit says PASS case_f0_2 and goes on\n";
+        let text = b"..\nBATCH 1\nPASS case_f0_0 0.012\n\xff\xfe bytes\nFAIL case_f0_1 0.5\nimport: SKIP case_sensitive columns\n";
         std::fs::write(&log, text).unwrap();
         let outcome = read_results(&log).unwrap();
         assert_eq!((outcome.passed, outcome.skipped), (1, 0));

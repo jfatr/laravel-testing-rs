@@ -52,3 +52,14 @@ function endProcess(int $pid): void
         posix_kill($one,SIGKILL);
     }
 }
+
+// `cargo laravel-test` can die without a chance to stop its run: nobody would read these results. It holds a
+// lock for as long as it lives, on a file that goes away with the run.
+function abandoned(): bool
+{
+    static $lock = null;
+    $path = getenv('UNIT_SUITE_ALIVE');
+    if (!$path) return false;
+    $lock ??= @fopen($path,'re');
+    return !$lock || flock($lock,LOCK_SH|LOCK_NB);
+}
