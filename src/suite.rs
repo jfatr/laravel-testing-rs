@@ -1751,18 +1751,15 @@ fn groups(names: &[String], order: &[usize]) -> Vec<Vec<usize>> {
 }
 
 // A crate name of the batch: Rust's lints want lower case, and the hash keeps two names apart
-// that differ only in case or punctuation.
+// that differ only in case or punctuation. Nor do they want two underscores together, as `only--1`
+// would give: a partial run of a test directly in tests/.
 fn crate_name(batch: &str) -> String {
-    let clean: String = batch
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
+    let words: Vec<String> = batch
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
         .collect();
+    let clean = words.join("_");
     format!(
         "batch_{clean}_{}",
         &hex(&Sha256::digest(batch.as_bytes()))[..8]
@@ -3972,6 +3969,33 @@ mod tests {
         assert!(tests.join("B/OtherTest.rs").is_file());
     }
 
+    // rustc rejects two underscores together, and the batches compile with -Dwarnings.
+    #[test]
+    fn rustc_takes_the_name_of_every_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("a.rs");
+        std::fs::write(&code, "").unwrap();
+        for batch in ["only--1", "only--isolated-1", "Unit-1", "root-1", "Año--2"] {
+            let name = super::crate_name(batch);
+            let output = std::process::Command::new("rustc")
+                .args([
+                    "--edition=2021",
+                    "-Dwarnings",
+                    "--crate-type=rlib",
+                    "--crate-name",
+                    &name,
+                ])
+                .arg("--out-dir")
+                .arg(dir.path())
+                .arg(&code)
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{batch}: {errors}");
+        }
+        assert_ne!(super::crate_name("only-1"), super::crate_name("only--1"));
+    }
+
     #[test]
     fn a_line_of_rust_leads_to_its_line_of_php() {
         let rust = "mod users {\n    // it adds (SumTest.php:9)\n    pub fn it_adds() {\n        // L11: $total = 4;\n        let total = 4;\n        // L12: expect($total)->toBe(5);\n        checks\n            .to_be(5);\n    }\n    fn setup_0() {\n        php!(app);\n        ready();\n    }\n";
@@ -4851,9 +4875,12 @@ file_exists("$root/none");
 is_file("$root/../shared.json");
 $out[] = $reads();
 shell_exec('stty -a 2>/dev/null');
+proc_close(proc_open(['stty','-a'],[1=>['pipe','w'],2=>['pipe','w']],$pipes));
 Sentry\Frames::lines("$root/app/a.php");
 $out[] = $reads();
 shell_exec('true');
+$out[] = $reads();
+proc_close(proc_open(['true'],[],$pipes));
 $out[] = $reads();
 // Without opcache PHP frees the code of each file, and compiles the next one at the same address.
 foreach (range(1,8) as $n) include "$root/storage/$n.php";
@@ -4881,7 +4908,7 @@ echo json_encode($out,JSON_UNESCAPED_SLASHES);
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],[["app/docs/one.md 2,3"],2],[[],1],[],["app/app/ ","app/docs/ ","?app/docs/new.md ","?app/docs/one.md ","?app/none ","?shared.json "],[],["* "],8]"##
+            r##"[["# app/a.php 2 3 ours","# vendor-local/c.php 2 3 near"],["#"],[],[["app/docs/one.md 2,3"],2],[[],1],[],["app/app/ ","app/docs/ ","?app/docs/new.md ","?app/docs/one.md ","?app/none ","?shared.json "],[],["* "],["* "],8]"##
         );
     }
 }
