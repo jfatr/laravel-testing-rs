@@ -390,6 +390,11 @@ pools' own boot.
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
 
+## Temporary folders
+
+What a run writes to the temporary directory goes away with it. When a signal kills the command, its
+folders, `laravel-testing-*` and `suite-*`, stay until a run that starts an hour later.
+
 ## Requests are Rust
 
 A translated test says what it asks in Rust, and the backend decides who answers. HTTP requests are

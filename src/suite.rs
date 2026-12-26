@@ -358,14 +358,63 @@ fn options(args: &[String]) -> Result<Options> {
     Ok(o)
 }
 
+/// A temporary folder that goes away with this process: at its end or, if a signal killed it, when a
+/// later run finds the lock of the folder free.
+struct Temporary {
+    folder: tempfile::TempDir,
+    _alive: fs::File,
+}
+
+impl Temporary {
+    const ALIVE: &str = "alive";
+    /// What a dead run left can still have a PHP process that is ending, and a new one has no lock yet.
+    const REST: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    fn new(prefix: &str) -> Result<Self> {
+        Self::sweep(&std::env::temp_dir(), prefix, Self::REST);
+        let folder = tempfile::Builder::new().prefix(prefix).tempdir()?;
+        let alive = fs::File::create(folder.path().join(Self::ALIVE))?;
+        alive.lock().context("Cannot lock the run")?;
+        Ok(Temporary {
+            folder,
+            _alive: alive,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    // A folder that cannot be looked at, or deleted, is not this run's problem.
+    fn sweep(root: &Path, prefix: &str, rest: std::time::Duration) {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let ours = entry.file_name().to_string_lossy().starts_with(prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !ours {
+                continue;
+            }
+            // Without the file it is a folder of something else.
+            let alive = entry.path().join(Self::ALIVE);
+            let old = fs::symlink_metadata(&alive)
+                .and_then(|file| file.modified())
+                .is_ok_and(|date| date.elapsed().is_ok_and(|age| age >= rest));
+            if old && fs::File::open(&alive).is_ok_and(|file| file.try_lock().is_ok()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 struct Suite {
     config: Config,
     base: PathBuf,
     root: PathBuf,
     tests: PathBuf,
     batches: Vec<PathBuf>,
-    generated: tempfile::TempDir,
-    assets: tempfile::TempDir,
+    generated: PathBuf,
+    assets: PathBuf,
+    /// Both are in it.
+    _temporary: Temporary,
 }
 
 impl Suite {
@@ -404,16 +453,20 @@ impl Suite {
             .join(&config.tests)
             .canonicalize()
             .context("The Rust tests directory does not exist")?;
-        let assets = tempfile::tempdir()?;
-        migration::extract(assets.path())?;
+        let temporary = Temporary::new("laravel-testing-")?;
+        let assets = temporary.path().join("assets");
+        let generated = temporary.path().join("generated");
+        fs::create_dir(&generated)?;
+        migration::extract(&assets)?;
         Ok(Suite {
             config,
             base,
             root,
             tests,
             batches: Vec::new(),
-            generated: tempfile::tempdir()?,
+            generated,
             assets,
+            _temporary: temporary,
         })
     }
 
@@ -675,7 +728,7 @@ impl Suite {
             .collect();
         self.batches = source::generate(
             &self.tests,
-            self.generated.path(),
+            &self.generated,
             only,
             cases,
             &excluded,
@@ -1038,7 +1091,7 @@ impl Suite {
     }
 
     fn asset(&self, name: &str) -> PathBuf {
-        self.assets.path().join(name)
+        self.assets.join(name)
     }
 
     fn resolve(&self, path: &Path) -> PathBuf {
@@ -2757,7 +2810,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
     let pools = pools_for(workers, suite.batches.len(), config.pools);
     let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
     report_line(&format!("Durations known for {covered}/{cases} cases."));
-    let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
+    let queue = Temporary::new("suite-")?;
     // What the application writes to the temporary directory goes away with the run.
     let temporary = queue.path().canonicalize()?.join("t");
     fs::create_dir(&temporary)?;
@@ -2856,9 +2909,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         .map(|b| in_output(b, output).join("run"))
         .collect();
     // The pools look at this lock, which the system releases however this process ends.
-    let alive_path = queue.path().join("alive");
-    let alive = fs::File::create(&alive_path)?;
-    alive.lock().context("Cannot lock the run")?;
+    let alive_path = queue.path().join(Temporary::ALIVE);
     let mut command = Command::new("php");
     command.envs(phpunit);
     // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
@@ -3280,8 +3331,8 @@ fn quoted(text: &str) -> String {
 // Pest's answers for these test files, or for all of them if there is none, and whether they are
 // for all. It can answer for more files.
 fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
-    let list = suite.generated.path().join("contexts-files.json");
-    let output = suite.generated.path().join("contexts-answers.json");
+    let list = suite.generated.join("contexts-files.json");
+    let output = suite.generated.join("contexts-answers.json");
     fs::write(&list, serde_json::to_vec(files)?)?;
     let status = Command::new("php")
         .current_dir(&suite.root)
@@ -3482,7 +3533,7 @@ fn forget_deleted(root: &Path, tests: &Path, only: &[String]) -> Result<()> {
 fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     let started = Instant::now();
     let stage = tempfile::tempdir_in(&suite.tests)?;
-    let options = suite.generated.path().join("translate.json");
+    let options = suite.generated.join("translate.json");
     let settings = &suite.config.translate;
     // Beside what `suite test` keeps, once it has run.
     let home = suite.base.join(".laravel-test");
@@ -3960,6 +4011,8 @@ pub fn main(args: &[String]) -> Result<()> {
     };
     let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
     if !(ended.success || again && retry(&mut suite, o, &output, ended)?) {
+        // exit() runs no destructor, and these folders would stay.
+        drop(suite);
         std::process::exit(1);
     }
     Ok(())
@@ -3968,9 +4021,9 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_millis, case_work, digest,
-        excludes_groups, ini, learn, load, options, parse_size, pools_for, processes, prune_cache,
-        read_results, read_timings, replace, reuse, settle, to_run,
+        Cases, Outcome, Owed, Ran, Suite, Temporary, Timings, broken_batches, case_millis,
+        case_work, digest, excludes_groups, ini, learn, load, options, parse_size, pools_for,
+        processes, prune_cache, read_results, read_timings, replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -4168,6 +4221,35 @@ mod tests {
         assert_eq!(pools_for(8, 1, 2), 1);
         assert_eq!(pools_for(8, 5, 2), 2);
         assert_eq!(pools_for(7, 5, 2), 1);
+    }
+
+    #[test]
+    fn a_folder_of_a_dead_run_goes_after_a_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str, alive: bool| {
+            let folder = root.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            alive.then(|| std::fs::File::create(folder.join(Temporary::ALIVE)).unwrap())
+        };
+        let running = make("suite-running", true).unwrap();
+        running.lock().unwrap();
+        make("suite-dead", true);
+        make("suite-of-something-else", false);
+        make("other-dead", true);
+        let sweep = |rest| {
+            Temporary::sweep(root.path(), "suite-", std::time::Duration::from_secs(rest));
+            let names = std::fs::read_dir(root.path()).unwrap();
+            let mut names: Vec<String> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(sweep(3600).len(), 4);
+        assert_eq!(
+            sweep(0),
+            ["other-dead", "suite-of-something-else", "suite-running"]
+        );
     }
 
     #[test]

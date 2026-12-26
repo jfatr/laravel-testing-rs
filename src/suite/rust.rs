@@ -190,7 +190,7 @@ pub(super) fn run(
             &fs::read(suite.asset(&format!("unit/{name}")))?,
         )?;
     }
-    let factories = suite.generated.path().join("factories.rs");
+    let factories = suite.generated.join("factories.rs");
     let status = Command::new("php")
         .current_dir(&suite.root)
         .arg(suite.asset("runner/factories.php"))
