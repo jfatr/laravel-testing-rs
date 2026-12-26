@@ -894,6 +894,7 @@ cases and deliberately unmet expectations, including a skipped case.
     bash migration/verify-lifecycle.sh
     bash migration/verify-packages.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
+    bash migration/verify-fuzz.sh
 
 The response fixture requires Laravel JSON API Testing and PHPUnit.
 The comparison fixture only requires PHPUnit.
@@ -909,6 +910,26 @@ Neither includes cases from the hybrid step runner. Exit code 2 from
 unit.php means the source was not completely translated. Compare manifest
 labels, counts, failures and side effects with Pest before accepting a
 migration. Type checking alone cannot verify the application contract.
+
+### Random programs
+
+`bash migration/verify-fuzz.sh` writes Pest tests of random programs, runs them
+with Pest and with `suite test`, and compares each case: its result and the line
+of its failure. It creates a Laravel application with Composer and SQLite, and takes
+about a minute. The programs are always the same ones. `SEED`, `FILES` and `CASES` give others:
+
+    SEED=7 FILES=8 CASES=100 KEEP=1 bash migration/verify-fuzz.sh
+
+- `migration/fuzz/generate.php` writes programs with types and without undefined
+  behaviour, of what the translator resolves in Rust or restructures: closures,
+  references, loops with jumps, `match`, `try`, spreads, datasets, hooks and expectations.
+  It runs each one first, so the checks have the values that PHP computes. A share
+  of the programs has a check that is wrong on purpose.
+- `migration/fuzz/compare.php PROJECT` compares the tests that a project has. A
+  program that does not compile or does not end is a difference, and does not stop
+  the others. A program that the translator refuses is not: it lists the reasons, most frequent first.
+- `migration/fuzz/reduce.php PROJECT FILE CASE` leaves the least of a program that still differs.
+- `migration/fuzz/KnownTest.php` has what was translated wrong once. Add the reduced program there.
 
 ### Public unit fixtures
 
