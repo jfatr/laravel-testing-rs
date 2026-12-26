@@ -89,7 +89,7 @@ trait UnitNative
     private function needsFreshApplication(string $code): bool
     {
         if (str_contains($code,'\\Illuminate\\Support\\Facades\\') ||
-            preg_match('/\b(?:app|resolve|request|session|cache|auth|event|config|route|redirect|view)\(/i',$code)) return true;
+            preg_match('/\b(?:app|resolve|request|session|cache|auth|event|config|route|redirect|view)\(/i',$code) || $this->callsPackage($code)) return true;
         preg_match_all('/PestRustUnit\\\\(native_\w+)/',$code,$match);
         foreach ($match[1] as $name) if ($this->nativeFresh[$name] ?? true) return true;
         return false;

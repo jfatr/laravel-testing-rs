@@ -71,8 +71,10 @@ trait UnitHelpers
         return $tree;
     }
 
-    private const LARAVEL_FUNCTIONS = ['Pest\\Laravel\\getJson','Pest\\Laravel\\postJson','Pest\\Laravel\\mock','Pest\\Laravel\\partialMock',
-        'Pest\\Laravel\\assertDatabaseHas','Pest\\Laravel\\actingAs','Pest\\Laravel\\seed','Pest\\Laravel\\travelTo'];
+    // Each function of the plugin only forwards its arguments to the method of the test case with its name.
+    private const LARAVEL_FUNCTIONS = '/^Pest\\\\Laravel\\\\[a-zA-Z]+$/D';
+    // The same for Livewire: `livewire($name, $parameters)` is `Livewire::test($name, $parameters)`.
+    private const LIVEWIRE_FUNCTION = 'Pest\\Livewire\\livewire';
 
     // Resolve only the plugin functions which directly forward to the active
     // test case. Apply the aliases to this file before shared helpers enter scope.
@@ -93,25 +95,27 @@ trait UnitHelpers
                     $use,'import shadows a test or lifecycle function');
                 must(!isset($functions[$alias]),$use,'duplicate function import');
                 if ($name==='collect' && $alias==='collect') continue;
-                must(in_array($name,self::LARAVEL_FUNCTIONS,true),$use,'non-class import');
-                $functions[$alias] = substr($name,strrpos($name,'\\')+1);
+                must(preg_match(self::LARAVEL_FUNCTIONS,$name) || $name===self::LIVEWIRE_FUNCTION,$use,'non-class import');
+                $functions[$alias] = $name;
             }
             if ($keep) $stmt->uses = $keep;
             else unset($tree[$index]);
         }
-        $visitor = new class($functions,self::LARAVEL_FUNCTIONS) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private array $functions, private array $known) {}
+        $visitor = new class($functions,self::LARAVEL_FUNCTIONS,self::LIVEWIRE_FUNCTION) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $functions, private string $laravel, private string $livewire) {}
             public function leaveNode(PhpParser\Node $node) {
                 if (!$node instanceof E\FuncCall || !$node->name instanceof Name) return null;
                 if ($node->name instanceof Name\FullyQualified &&
-                    in_array((string)$node->name,$this->known,true)) {
-                    $method = $node->name->getLast();
+                    (preg_match($this->laravel,(string)$node->name) || (string)$node->name===$this->livewire)) {
+                    $name = (string)$node->name;
                 } elseif ($node->name->isUnqualified()) {
-                    $method = $this->functions[strtolower((string)$node->name)] ?? null;
+                    $name = $this->functions[strtolower((string)$node->name)] ?? null;
                 } else return null;
-                if (!$method) return null;
+                if (!$name) return null;
                 must(!$node->isFirstClassCallable(),$node,'imported function callable');
-                return new E\MethodCall(new E\FuncCall(new Name('test')), $method, $node->args, $node->getAttributes());
+                if ($name===$this->livewire)
+                    return new E\StaticCall(new Name\FullyQualified('Livewire\\Livewire'),'test',$node->args,$node->getAttributes());
+                return new E\MethodCall(new E\FuncCall(new Name('test')), substr($name,strrpos($name,'\\')+1), $node->args, $node->getAttributes());
             }
         };
         return (new PhpParser\NodeTraverser($visitor))->traverse(array_values($tree));

@@ -414,3 +414,161 @@ it('saves', function () {
     .collect();
     assert!(places.is_sorted(), "{code}");
 }
+
+/// The reason that keeps each test out of the translation of an application with these files.
+fn reasons(files: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    let dir = application(files[0].1);
+    for (file, text) in &files[1..] {
+        write(&dir.path().join(file), text);
+    }
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let (_, manifest) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("manifest.json"))
+        .unwrap();
+    let manifest: Value = serde_json::from_str(manifest).unwrap();
+    let home = &manifest["tests/HomeTest.php"];
+    let mut found: std::collections::BTreeMap<String, String> = home["review"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|case| {
+            (
+                case["name"].as_str().unwrap_or_default().to_owned(),
+                case["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    for case in home["cases"].as_array().unwrap() {
+        found.insert(case[1].as_str().unwrap().to_owned(), "translated".into());
+    }
+    found
+}
+
+#[test]
+fn what_a_file_covers_or_mutates_runs_nothing() {
+    let test = |call: &str| {
+        reasons(&[(
+            "",
+            &format!(
+                "<?php\nuse App\\Status;\n{call};\nit('answers', function () {{ expect(1)->toBe(1); }});\n"
+            ),
+        )])
+    };
+    for call in [
+        "covers(Status::class)",
+        "mutates(Status::class)",
+        "mutates(Status::class, App\\Other::class)",
+    ] {
+        assert_eq!(test(call)["it answers"], "translated", "{call}");
+    }
+    assert!(test("mutates($classes)")[""].contains("dynamic mutates"));
+    assert!(test("prepare(Status::class)")[""].contains("file setup or helper"));
+}
+
+// Which classes outside the translator's list a test may call: what Composer says of each package decides.
+#[test]
+fn a_test_calls_the_classes_of_the_application_and_of_its_laravel_packages() {
+    let installed = json!({
+        "packages": [
+            {"name": "acme/laravel-tools", "require": {"illuminate/support": "*", "acme/core": "*"},
+             "autoload": {"psr-4": {"Acme\\Tools\\": "src/"}}, "install-path": "../acme/laravel-tools"},
+            {"name": "acme/panel", "require": {"acme/laravel-tools": "*", "other/lib": "*"},
+             "autoload": {"psr-4": {"Acme\\Panel\\": "src/"}}, "install-path": "../acme/panel"},
+            {"name": "acme/core", "autoload": {"psr-4": {"Acme\\Core\\": "src/"}}, "install-path": "../acme/core"},
+            {"name": "other/lib", "autoload": {"psr-4": {"Other\\": "src/"}}, "install-path": "../other/lib"},
+            {"name": "dev/tool", "require": {"laravel/framework": "*"},
+             "autoload": {"psr-4": {"Dev\\": "src/"}}, "install-path": "../dev/tool"}
+        ],
+        "dev-package-names": ["dev/tool"]
+    })
+    .to_string();
+    let class = |namespace: &str, name: &str, rest: &str| {
+        format!(
+            "<?php\nnamespace {namespace};\nclass {name} {rest} {{\n    public static function two(): int {{ return 2; }}\n    public static function fill(array &$rows): int {{ return 2; }}\n}}\n"
+        )
+    };
+    let test = r#"<?php
+use Acme\Core\{Pure, Writes};
+use Acme\Panel\Panel;
+use Acme\Tools\{Cases, Tools};
+use Billing\Invoice;
+it('calls its own namespace', function () { expect(Invoice::two())->toBe(2); });
+it('calls a Laravel package', function () { expect(Tools::two())->toBe(2); });
+it('calls a package over a Laravel package', function () { expect(Panel::two())->toBe(2); });
+it('calls a library of its vendor', function () { expect(Pure::two())->toBe(2); });
+it('calls a library that writes files', function () { expect(Writes::two())->toBe(2); });
+it('calls another library', function () { expect(\Other\Lib::two())->toBe(2); });
+it('calls a development package', function () { expect(\Dev\Tool::two())->toBe(2); });
+it('calls a class that is missing', function () { expect(\Acme\Tools\Missing::two())->toBe(2); });
+it('calls a test case', function () { expect(Cases::two())->toBe(2); });
+it('gives a variable to fill', function () { $rows = []; expect(Tools::fill($rows))->toBe(2); });
+"#;
+    let found = reasons(&[
+        ("", test),
+        (
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "app/", "Billing\\": "packages/billing/src"}}}"#,
+        ),
+        ("vendor/composer/installed.json", &installed),
+        (
+            "packages/billing/src/Invoice.php",
+            &class("Billing", "Invoice", ""),
+        ),
+        (
+            "vendor/acme/laravel-tools/src/Tools.php",
+            &class("Acme\\Tools", "Tools", ""),
+        ),
+        (
+            "vendor/acme/laravel-tools/src/Cases.php",
+            &class(
+                "Acme\\Tools",
+                "Cases",
+                "extends \\PHPUnit\\Framework\\TestCase",
+            ),
+        ),
+        (
+            "vendor/acme/panel/src/Panel.php",
+            &class("Acme\\Panel", "Panel", ""),
+        ),
+        (
+            "vendor/acme/core/src/Pure.php",
+            &class("Acme\\Core", "Pure", ""),
+        ),
+        (
+            "vendor/acme/core/src/Writes.php",
+            &class("Acme\\Core", "Writes", "extends Base"),
+        ),
+        (
+            "vendor/acme/core/src/Base.php",
+            "<?php\nnamespace Acme\\Core;\nabstract class Base { public function keep(): void { file_put_contents('/tmp/kept', ''); } }\n",
+        ),
+        ("vendor/other/lib/src/Lib.php", &class("Other", "Lib", "")),
+        ("vendor/dev/tool/src/Tool.php", &class("Dev", "Tool", "")),
+    ]);
+    for name in [
+        "its own namespace",
+        "a Laravel package",
+        "a package over a Laravel package",
+        "a library of its vendor",
+    ] {
+        assert_eq!(found[&format!("it calls {name}")], "translated", "{name}");
+    }
+    let outside = "only application classes may be called";
+    for (name, reason) in [
+        (
+            "it calls a library that writes files",
+            "package class with direct effects",
+        ),
+        ("it calls another library", outside),
+        ("it calls a development package", outside),
+        ("it calls a class that is missing", outside),
+        ("it calls a test case", "test framework class"),
+        (
+            "it gives a variable to fill",
+            "reference parameter of Acme\\Tools\\Tools::fill",
+        ),
+    ] {
+        assert!(found[name].contains(reason), "{name}: {}", found[name]);
+    }
+}

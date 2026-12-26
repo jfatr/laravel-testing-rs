@@ -21,6 +21,7 @@ require_once __DIR__.'/unit/readable.php';
 require_once __DIR__.'/unit/testing-api.php';
 
 require_once __DIR__.'/unit/sources.php';
+require_once __DIR__.'/unit/packages.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
 require_once __DIR__.'/unit/catalogues.php';
@@ -34,7 +35,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -54,8 +55,8 @@ final class PestCompiler
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
-    private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
     private const PRIVATE_KEY = '/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/';
+    private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'array_find','array_find_key','constant','escapeshellarg','openssl_x509_export_to_file','openssl_cms_sign','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
@@ -145,7 +146,7 @@ final class PestCompiler
         if (!$type && $name==='Str') return '\\Illuminate\\Support\\Str';
         if (isset($this->fixtureClasses[$name]) || isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
-        must(in_array($name,[
+        $listed = in_array($name,[
             'Stancl\\Tenancy\\Resolvers\\DomainTenantResolver','Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper','setasign\\Fpdi\\PdfParser\\StreamReader','FPDF','Atrinium\\Operations\\Enums\\OperationModeEnum','OpenSpout\\Common\\Entity\\Cell\\FormulaCell',
             'Atrinium\\Operations\\Targets\\Target','Symfony\\Component\\Mailer\\Exception\\TransportException',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionFunction','Aws\\DynamoDb\\Marshaler',
@@ -224,7 +225,9 @@ final class PestCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true);
+        $reason = $listed ? null : $this->outsideApplication($name);
+        must($reason===null,$class,(string)$reason);
         return '\\'.$name;
     }
 
@@ -705,11 +708,19 @@ final class PestCompiler
             'assertFailedDependency'=>424,'assertServiceUnavailable'=>503,'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
             'assertUnprocessable'=>422,'assertTooManyRequests'=>429,'assertInternalServerError'=>500];
         $http = $this->testingApi && $this->isResponse($x);
+        $component = $this->isComponent($x);
         $value = $this->value($x);
         $response = '_response_'.count($this->lines);
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if ($component) {
+                // Livewire's own check, or the macro of a package such as Filament. It throws when it fails.
+                must(!$check->isFirstClassCallable(),$check,'component assertion callable');
+                $this->call('componentUnderTest($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
             if ($this->testingApi && $this->nativeCheck($check,$response,$http)) continue;
             if (count($checks)===1 && (preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method) ||
                 (called($x,['app','resolve']) && count($x->args)===1 && ($service=$x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
@@ -758,6 +769,12 @@ final class PestCompiler
                 continue;
             }
             if ($this->documentCheck($check,$response)) continue;
+            if (in_array($method,self::RESPONSE_CHECKS,true)) {
+                must(!$check->isFirstClassCallable(),$check,'response assertion callable');
+                $this->call('httpResponse($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
             if ($method==='assertJsonCount') {
                 must(in_array(count($check->args),[1,2],true),$check,'JSON count signature');
                 $args = argsOf($check,count($check->args));
@@ -1823,6 +1840,7 @@ final class PestCompiler
         }
         if ($x instanceof E\New_ && $x->class instanceof E\Variable) return $this->variableConstructor($x);
         if ($x instanceof E\New_ && $x->class instanceof Name) {
+            $this->keepsArguments($x->class,'__construct',$x->args,$x);
             return $this->call('new '.$this->name($x->class),$x);
         }
         if ($x instanceof E\Variable && $x->hasAttribute('rustReceiver')) return $x->getAttribute('rustReceiver');
@@ -2808,8 +2826,11 @@ final class PestCompiler
                     $this->sourceHashes[$key]=$this->connectionGuards[$key];
                     $guard=true;
                 }
+                // The component that Livewire::test() mounts has its own checks.
+                $guard = $guard || ((string)$x->name==='test' && in_array($class,['\\Livewire\\Livewire','\\Livewire\\Volt\\Volt'],true));
                 must($guard || !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
                 if ($x->isFirstClassCallable()) return $this->invoke($symbol.'(...)',[]);
+                if ($x->class instanceof Name) $this->keepsArguments($x->class,(string)$x->name,$x->args,$x);
                 return $this->call($symbol,$x);
             }
             return $this->invoke($symbol,$args);
@@ -2937,12 +2958,28 @@ final class PestCompiler
             array_splice($args,1,1);
         }
         $values = array_map($this->value(...),$args);
+        // A key whose text is in the test is no secret. Any other comes from a call of this case.
+        $key = match ($op) { 'openssl_sign'=>1, 'openssl_pkey_get_private'=>0, default=>null };
+        if ($key!==null && $this->writtenKey($args[$key]))
+            $values[$key] = $this->invoke('FixtureCertificates::written($args[0])',[$values[$key]]);
         $result = $this->invoke("FixtureCertificates::run('$op',\$args)",$values);
         if (!$output) return $result;
         $local = '_export_'.count($this->lines);
         $this->lines[] = "let $local = $result.get(&Int(1))?;";
         $this->assignLocal($target->name,$local);
         return $result.'.get(&Int(0))?';
+    }
+
+    // A private key in PEM text: a literal, a constant of the file or a function that only returns one.
+    private function writtenKey(E $x, int $depth = 0): bool
+    {
+        if ($x instanceof S\String_) return preg_match(self::PRIVATE_KEY,$x->value)===1;
+        if ($depth>3) return false;
+        if ($x instanceof E\BinaryOp\Concat) return $x->right instanceof S\String_ && $this->writtenKey($x->left,$depth+1);
+        if ($x instanceof E\ConstFetch) return isset($this->constants[(string)$x->name]) && $this->writtenKey($this->constants[(string)$x->name],$depth+1);
+        if (!$x instanceof E\FuncCall || !$x->name instanceof Name || $x->args) return false;
+        $body = $this->helpers[(string)$x->name][0]->stmts ?? [];
+        return count($body)===1 && $body[0] instanceof T\Return_ && $body[0]->expr && $this->writtenKey($body[0]->expr,$depth+1);
     }
 
     // PHP supplies regex captures by reference. Return both outputs in one call.
@@ -2958,10 +2995,6 @@ final class PestCompiler
         $subject = $args[1];
         $read = count($args)===3 && $subject instanceof E\MethodCall &&
             $subject->name instanceof Identifier && (string)$subject->name==='getContents' &&
-        // A key whose text is in the test is no secret. Any other comes from a call of this case.
-        $key = match ($op) { 'openssl_sign'=>1, 'openssl_pkey_get_private'=>0, default=>null };
-        if ($key!==null && $this->writtenKey($args[$key]))
-            $values[$key] = $this->invoke('FixtureCertificates::written($args[0])',[$values[$key]]);
             !$subject->args && $subject->var instanceof E\Variable && is_string($subject->var->name) &&
             $subject->var->name!=='this';
         $values = [$this->value($args[0]),$this->value($read ? $subject->var : $subject)];
@@ -2970,18 +3003,6 @@ final class PestCompiler
         $pair = $this->invoke('(static function($args) { $count = \\'.$call->name.
             '($args[0],'.$source.',$matches,...array_slice($args,2)); return [$count,$matches]; })($args)',$values);
         $local = '_matches_'.count($this->lines);
-    // A private key in PEM text: a literal, a constant of the file or a function that only returns one.
-    private function writtenKey(E $x, int $depth = 0): bool
-    {
-        if ($x instanceof S\String_) return preg_match(self::PRIVATE_KEY,$x->value)===1;
-        if ($depth>3) return false;
-        if ($x instanceof E\BinaryOp\Concat) return $x->right instanceof S\String_ && $this->writtenKey($x->left,$depth+1);
-        if ($x instanceof E\ConstFetch) return isset($this->constants[(string)$x->name]) && $this->writtenKey($this->constants[(string)$x->name],$depth+1);
-        if (!$x instanceof E\FuncCall || !$x->name instanceof Name || $x->args) return false;
-        $body = $this->helpers[(string)$x->name][0]->stmts ?? [];
-        return count($body)===1 && $body[0] instanceof T\Return_ && $body[0]->expr && $this->writtenKey($body[0]->expr,$depth+1);
-    }
-
         $this->lines[] = "let $local = $pair.get(&Int(1))?;";
         $this->assignLocal($target->name,$local);
         return $pair.'.get(&Int(0))?';
@@ -3221,6 +3242,8 @@ final class PestCompiler
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        if ($target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression)
+            $this->componentVariables[$target->name] = $this->isComponent($stmt->expr->expr);
         if ($this->testingApi && $target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression) {
             $this->responseVariables[$target->name] = $this->isResponse($stmt->expr->expr);
         }
@@ -5218,7 +5241,7 @@ final class PestCompiler
         must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
-        $this->rustNames = $this->resultHints = $this->responseVariables = [];
+        $this->rustNames = $this->resultHints = $this->responseVariables = $this->componentVariables = [];
         $this->usesHelperCells = false;
         $this->testingLinks = $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
@@ -5762,7 +5785,7 @@ final class PestCompiler
                     continue;
                 }
                 if ($stmt instanceof T\Function_) {
-                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','uses','dataset',...self::FUNCTIONS],true),$stmt,'shadowed function');
+                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','mutates','uses','dataset',...self::FUNCTIONS],true),$stmt,'shadowed function');
                     $name = (string)$stmt->name;
                     must(!isset($this->helpers[$name]),$stmt,'duplicate helper');
                     $this->helpers[$name] = [$stmt,null,$this->strict];
@@ -5793,10 +5816,11 @@ final class PestCompiler
                     }
                     continue;
                 }
-                if (called($x,['covers'])) {
+                // What the file covers, for the coverage report and for `pest --mutate`: no case runs it.
+                if (called($x,['covers','mutates'])) {
                     foreach (argsOf($x,count($x->args)) as $arg) {
                         must($arg instanceof E\ClassConstFetch && $arg->class instanceof Name &&
-                            $arg->name instanceof Identifier && (string)$arg->name === 'class',$arg,'dynamic covers');
+                            $arg->name instanceof Identifier && (string)$arg->name === 'class',$arg,'dynamic '.$x->name);
                     }
                     continue;
                 }

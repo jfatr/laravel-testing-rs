@@ -669,6 +669,28 @@ A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive
 toBeInstanceOf check retains the original object.
 
+A test may call the classes that the application itself runs. `Illuminate` and
+a list of vetted classes always, and any other by what Composer says of it:
+
+- a namespace that the application's `composer.json` loads, outside `autoload-dev`;
+- a Laravel package that the application requires, outside `require-dev`: one that
+  Laravel discovers, or that requires `illuminate/*` or another Laravel package,
+  such as Livewire, Filament, Passport, Socialite or Cashier;
+- a library that one of those requires, of the same vendor, such as `sentry/sentry`,
+  when neither its class nor the ancestors in that package use files, processes or
+  sockets themselves.
+
+The compiler reads `composer.json`, `vendor/composer/installed.json` and the file
+of the class, and runs none. The digest of that file goes with the translation, so
+an update of the package translates the test again. A class that extends one of a test framework, a
+parameter by reference and a class that Composer does not find stay in review.
+A test without an application around it has the list only.
+
+`Livewire::test()` and `livewire()` give a component whose checks, and those that a
+package such as Filament adds to it, run in PHP as Livewire's own. So do the checks of
+a response that have no form in Rust: of the session, the view, cookies and Inertia.
+Each one counts as a check, and what it throws fails the case.
+
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
 HTTP fake queries. It also checks empty notification and queue records.
@@ -843,6 +865,7 @@ cases and deliberately unmet expectations, including a skipped case.
     bash migration/verify-fakes.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh
+    bash migration/verify-packages.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
 
 The response fixture requires Laravel JSON API Testing and PHPUnit.

@@ -1745,12 +1745,13 @@ function regexMatches(mixed $value, mixed $pattern): bool
     return $result===1;
 }
 
-function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse $response): object
+// A helper can return a Livewire component, whose checks have the names of those of a response.
+function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
 }
 
-function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse $response): object
+function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
 }
@@ -1790,9 +1791,14 @@ function mailable(\Illuminate\Mail\Mailable $mail): \Illuminate\Mail\Mailable
     return $mail;
 }
 
-function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
+function httpResponse(\Illuminate\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
+}
+
+function componentUnderTest(\Livewire\Features\SupportTesting\Testable $component): object
+{
+    return $component;
 }
 
 function checkedCounter(object $fake, string $hash, \Closure $read): \Closure
