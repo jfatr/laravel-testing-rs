@@ -113,11 +113,9 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
         }
     } finally {
         try {
-            foreach ($batches as $batch) {
-                proc_terminate($batch['process']);
-                // Without the run's folder, this can fail.
-                finishBatch($batch);
-            }
+            // All of them first: without the run's folder, finishing one can fail.
+            foreach ($batches as $batch) proc_terminate($batch['process']);
+            foreach ($batches as $batch) finishBatch($batch);
         } finally {
             foreach ($children as $child) {
                 fclose($child['notify']);
