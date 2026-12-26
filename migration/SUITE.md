@@ -216,7 +216,8 @@ to the translator makes it anew, and it can be deleted at any time.
 
 PHP keeps the translator and its parser compiled in `.laravel-test/translator/`, in OPcache files of
 that folder alone, about 14 MB. An update of the tool or of the application's packages uses another
-folder, and one without use for two weeks goes. It can be deleted at any time.
+folder, and one without use for two weeks goes. It can be deleted at any time: do it after editing a
+package by hand in a way that keeps the file's date.
 
 `suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
 (its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name

@@ -145,6 +145,18 @@ pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let root = folder.join(format!("{}-{packages}", translator()));
+    let compiled = root.join("opcache");
+    fs::create_dir_all(&compiled)?;
+    // Before the scripts, so that another run does not take the folder for one without use.
+    fs::write(root.join("used"), b"")?;
+    // PHP does not start with a folder it cannot write, nor with one whose path php.ini's syntax changes.
+    tempfile::NamedTempFile::new_in(&compiled)?;
+    let root = root.canonicalize()?;
+    let plain = |path: &str| !path.contains(['"', '$', '\\', ';']);
+    anyhow::ensure!(
+        root.to_str().is_some_and(plain),
+        "a path that php.ini cannot have"
+    );
     for (name, body) in FILES {
         let path = root.join(name);
         // A file that is as it was keeps its date, which PHP looks at.
@@ -158,9 +170,6 @@ pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
         fs::write(new.path(), body)?;
         new.persist(&path)?;
     }
-    fs::create_dir_all(root.join("opcache"))?;
-    let root = root.canonicalize()?;
-    fs::write(root.join("used"), b"")?;
     let limit = std::time::Duration::from_secs(14 * 24 * 3600);
     for entry in fs::read_dir(folder)?.flatten() {
         let used = fs::metadata(entry.path().join("used")).and_then(|used| used.modified());
@@ -199,6 +208,12 @@ mod tests {
         used.set_modified(old).unwrap();
         let other = keep(dir.path(), b"two").unwrap();
         assert!(other.is_dir() && other != root && !root.exists());
+        // PHP would not start with these.
+        assert!(keep(&dir.path().join("a \"b\""), b"one").is_err());
+        assert!(keep(&dir.path().join("${HOME}"), b"one").is_err());
+        std::fs::remove_dir(other.join("opcache")).unwrap();
+        std::fs::write(other.join("opcache"), "").unwrap();
+        assert!(keep(dir.path(), b"two").is_err());
     }
 
     // Every file a packaged script loads through __DIR__ must be packaged too:

@@ -3356,10 +3356,10 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     }
     let translated: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
     source::share(stage.path(), &translated)?;
-    // All at the same time, each with a share of the files.
+    // All at the same time, each with a share of the files. A command line has a limit.
     let mut formats = Vec::new();
     let mut started_all = Ok(());
-    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).max(1)) {
+    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 1000)) {
         let child = Command::new("rustfmt")
             .args([
                 "--edition",
