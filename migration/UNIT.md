@@ -708,7 +708,13 @@ A test without an application around it has the list only.
 `Livewire::test()` and `livewire()` give a component whose checks, and those that a
 package such as Filament adds to it, run in PHP as Livewire's own. So do the checks of
 a response that have no form in Rust: of the session, the view, cookies and Inertia.
-Each one counts as a check, and what it throws fails the case.
+Each one counts as a check, and what it throws fails the case. The facade of a
+package can be a mock, as Laravel's own can. `$this->fail()` in a callback that the
+application calls throws PHPUnit's failure, which `fails()` and `throws()` expect.
+
+`toMatchSnapshot()` compares with the snapshot that Pest wrote under
+`tests/.pest/snapshots`. A missing one fails the case: run Pest with
+`--update-snapshots` to create or change it. An `as:` name stays in review.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and

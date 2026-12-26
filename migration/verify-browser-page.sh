@@ -107,7 +107,7 @@ echo '<?php pest()->browser()->inChrome()->timeout(1_500);' > "$reference/Pest.p
     --colors=never --no-coverage --log-junit "$dest/reference.xml") > "$dest/pest.log" 2>&1 || true
 php migration/unit-batch.php "$dest/rules" --browser-page --helper="$reference/Pest.php" "$reference/RulesTest.php" || { cat "$dest/rules/report.json"; exit 1; }
 rustc --edition 2021 -Dwarnings "$dest/rules/tests.rs" -o "$dest/rules/run"
-"$dest/rules/run" --test-threads=4 > "$dest/rules/log" 2>&1 || true
+("$dest/rules/run" --test-threads=4 2>&1 || true) | cat > "$dest/rules/log" # one writer
 python3 - "$dest" <<'PYTHON'
 import json, re, sys
 import xml.etree.ElementTree as ET

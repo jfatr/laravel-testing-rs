@@ -96,6 +96,8 @@ final class PestCompiler
         'str_split','explode','ltrim','rtrim','mb_strtolower','mb_strtoupper','mb_substr','ucwords','lcfirst',
         'number_format','intval','floatval','strval','ceil','floor','time','sys_get_temp_dir','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
+    private string $caseName = '';
+    private array $snapshots = ['',0,0,'']; // file, those of the file so far, those before this case, the case
     private array $constants = [];
     private bool $hasTemporaryFile = false;
     private bool $privateTemp = false;
@@ -4421,6 +4423,19 @@ final class PestCompiler
                 }
                 continue;
             }
+            if ($method==='toMatchSnapshot') {
+                must(!$negated && !$call->args && $this->sourcePath!==null && ($at=strrpos($this->sourcePath,'/tests/'))!==false,$call,'snapshot option');
+                $file = 'tests/.pest/snapshots/'.preg_replace('/\.php$/D','',substr($this->sourcePath,$at+7)).'/'.
+                    preg_replace('/[^a-zA-Z0-9_\x80-\xff]/','_',str_replace('_','__',$this->caseName));
+                // Rows whose names differ only in what a file name loses share it, and Pest goes on counting.
+                if ($this->snapshots[0]!==$file) $this->snapshots = [$file,0,0,''];
+                if ($this->snapshots[3]!==$label=$this->caseName) $this->snapshots = [$file,$this->snapshots[1],$this->snapshots[1],$label];
+                ++$this->snapshots[1];
+                $pair = $this->invoke('snapshotPair($args[0],'.var_export($file,true).','.$this->snapshots[2].')',[$actual.'.clone()']);
+                $this->lines[] = 'assert!('.$pair.'.get(&Int(0))?.check("toBe", &'.$pair.'.get(&Int(1))?)?, "toMatchSnapshot at PHP line '.$call->getStartLine().'");';
+                $this->recordCheck();
+                continue;
+            }
             $zero = ['toBeTrue','toBeFalse','toBeNull','toBeString','toBeInt','toBeArray','toBeBool','toBeEmpty',
                 'toBeNumeric','toBeFloat','toBeScalar','toBeObject','toBeTruthy','toBeFalsy','toBeIterable'];
             $one = ['toBe','toContain','toStartWith','toEndWith','toHaveCount','toHaveKey','toBeGreaterThan','toBeLessThan','toBeGreaterThanOrEqual','toBeLessThanOrEqual'];
@@ -5217,7 +5232,7 @@ final class PestCompiler
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
-        $label = $this->caseLabel($x,$parents,$dataset);
+        $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
         $this->fixtureLiterals = $this->literalMethods = [];
@@ -5755,6 +5770,7 @@ final class PestCompiler
     {
         global $parser;
         $this->sourceHashes = $this->listedSources = [];
+        $this->snapshots = ['',0,0,''];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
         $readable = [];

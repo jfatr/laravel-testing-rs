@@ -173,10 +173,23 @@ test('rows of a provider',function (array $draft,string $title) { expect($draft[
     $draft = ['title'=>'x','tags'=>['a']];
     return ['same'=>[$draft,'x'],'other'=>[[...$draft,'title'=>'y'],'y']];
 });
+test('snapshot',function (string $name) {
+    expect("Hello $name")->toMatchSnapshot();
+    expect(['name'=>$name])->toMatchSnapshot();
+})->with(['Ana','Eva_1']);
+test('same file name',function (string $mark) { expect("Hello$mark")->toMatchSnapshot(); })->with(['!','?']);
 PHP
+mkdir -p "$dest/tests/.pest/snapshots/MoreTest" "$dest/tests/.pest/snapshots/LessTest"
+for name in Ana Eva__1; do
+    printf 'Hello %s\r' "${name/__/_}" | tr '\r' '\n' | head -c -1 > "$dest/tests/.pest/snapshots/MoreTest/snapshot_with_data_set____${name}___.snap"
+    printf '{\n    "name": "%s"\n}' "${name/__/_}" > "$dest/tests/.pest/snapshots/MoreTest/snapshot_with_data_set____${name}_____2.snap"
+done
+echo -n 'Hello!' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_data_set________.snap"
+echo -n 'Hello?' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_data_set__________2.snap"
+echo -n 'Hello Luis' > "$dest/tests/.pest/snapshots/LessTest/another_text.snap"
 translate More
 "$dest/More/run" --test-threads=2 > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
-grep -q '12 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '16 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 cat > "$dest/tests/LessTest.php" <<'PHP'
 <?php
 use App\Counter;
@@ -195,6 +208,8 @@ test('event',function () { Livewire::test(Counter::class)->dispatch('refresh')->
 test('files',function () { expect((require base_path('config/limits.php'))['limit'])->toBe(4); });
 test('rows of a folder',function (string $name,string $class) { expect($class)->toBe('Nobody'); })->with('names');
 test('rows of a constant',function (string $name,int $number) { expect($number)->toBe(1); })->with(['b'=>ROUTES['second']]);
+test('another text',function () { expect('Hello Ana')->toMatchSnapshot(); });
+test('missing',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('rows of a provider',function (array $draft) { expect($draft['title'])->toBe('x'); })->with(function (): array {
     $draft = ['title'=>'x'];
     return ['other'=>[[...$draft,'title'=>'y']]];
@@ -202,4 +217,4 @@ test('rows of a provider',function (array $draft) { expect($draft['title'])->toB
 PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 > "$dest/log" 2>&1; then cat "$dest/log"; exit 1; fi
-grep -q '0 passed; 11 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '0 passed; 13 failed' "$dest/log" || { cat "$dest/log"; exit 1; }

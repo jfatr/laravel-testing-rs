@@ -16,6 +16,7 @@ final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
     public static ?PageServer $server = null;
+    public static array $snapshots = []; // name => how many this case has compared
     public static ?\Throwable $failure = null; // of $this->fail(), which a test can expect
     public static array $objects = [];
     public static array $environment = [];
@@ -2609,6 +2610,7 @@ function applicationPath(string $url, ?string $server = null): string
 
 function runSession(array $streams, mixed $context, bool $octane): void
 {
+    Registry::$snapshots = [];
     [Registry::$input, Registry::$output] = $streams;
     Registry::$context = $context;
     try {
@@ -2854,6 +2856,29 @@ function fixtureStaticMethod(object|string $target,string $method): \Closure
         !($class->isAnonymous() || str_starts_with($class->getName(),'Database\\Seeders\\')))
         throw new \LogicException('Expected a static fixture method');
     return $ref->getClosure();
+}
+
+// The value of toMatchSnapshot() as Pest writes it, and what the snapshot has. The second of a test is __2.
+function snapshotPair(mixed $value,string $name,int $before): array
+{
+    $json = static fn(mixed $data): string => json_encode($data,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT);
+    $text = match (true) {
+        is_string($value)=>$value,
+        is_object($value) && method_exists($value,'toSnapshot')=>$value->toSnapshot(),
+        is_object($value) && method_exists($value,'__toString')=>$value->__toString(),
+        is_object($value) && method_exists($value,'toString')=>$value->toString(),
+        $value instanceof \Illuminate\Testing\TestResponse=>$value->getContent(),
+        is_array($value)=>$json($value),
+        $value instanceof \Traversable=>$json(iterator_to_array($value)),
+        $value instanceof \JsonSerializable=>$json($value->jsonSerialize()),
+        is_object($value) && method_exists($value,'toArray')=>$json($value->toArray()),
+        default=>throw new \LogicException('Expected an array, an object or a string'),
+    };
+    $number = Registry::$snapshots[$name] = (Registry::$snapshots[$name] ?? $before)+1;
+    $file = \base_path($name.($number>1 ? "__$number" : '').'.snap');
+    // Rust never writes one: Pest makes it, with --update-snapshots.
+    if (!is_file($file)) throw new \LogicException("Snapshot is missing: $file");
+    return array_map(static fn(string $text)=>strtr($text,["\r\n"=>"\n","\r"=>"\n"]),[$text,(string)file_get_contents($file)]);
 }
 
 function testFailure(string $message): never
