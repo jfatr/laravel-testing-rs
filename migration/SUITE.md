@@ -73,6 +73,7 @@ What a new project meets first:
   `:memory:`.
 - A file whose Rust does not compile stops the build, which names it. Leave it out with `skip` in
   `[translate]` until that is fixed.
+- A test whose data set would be more than 8 MB of Rust has no translation: `rustc` needs gigabytes for it.
 - A test that waits for ever, such as for a lock that its own transaction holds, would stop the run: `init` writes
   a `timeout` of 300 seconds for each case.
 - A page with `@vite` needs `npm run build` before, as in Pest.

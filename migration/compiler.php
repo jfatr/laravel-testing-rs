@@ -5838,6 +5838,9 @@ final class PestCompiler
         return $this->invoke($mockery.' + \\PestRustUnit\\TestClass::expecting(context())',[]);
     }
 
+    // Of one test, in bytes, before its cases share what they have in common. rustc needs about 1 GB for each 2 MB.
+    private const int MOST_CODE = 8_000_000;
+
     private function variantsOf($case, array $parents): array
     {
         $this->caseParents = $parents;
@@ -6046,7 +6049,7 @@ final class PestCompiler
                         must(!$this->browser,$case,'architecture test in browser suite');
                         $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks,$locals);
                     }
-                    else foreach ($this->variantsOf($case,$parents) as $j=>[$node,$dataset,$params,$exception]) {
+                    else foreach ($variants=$this->variantsOf($case,$parents) as $j=>[$node,$dataset,$params,$exception]) {
                         $rowLocals = $locals;
                         foreach ($node->getAttribute('rowLocals',[]) as $name=>$expr) {
                             $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
@@ -6055,6 +6058,9 @@ final class PestCompiler
                         $originalHelpers = $this->helpers;
                         try {
                             $generated[] = $this->compileCase($node,$node->getAttribute('groupParents',$parents),$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
+                            // Each row is a function of its own: hundreds of a long test take minutes and gigabytes of rustc.
+                            if (!$j && $this->testingApi && ($size=strlen($generated[0][1])*count($variants))>self::MOST_CODE)
+                                throw new DomainException(count($variants).' rows are '.round($size/1_000_000).' MB of Rust');
                         } finally {
                             $this->helpers = $originalHelpers;
                         }

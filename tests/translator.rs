@@ -787,6 +787,24 @@ class HomeTest extends TestCase
     );
 }
 
+// rustc took 10 GB for a test of 440 rows.
+#[test]
+fn a_test_with_too_much_code_stays_in_php() {
+    let body = "$this->get('/a')->assertOk()->assertSee('a');\n".repeat(60);
+    let rows = |count: usize| {
+        let found = reasons(&[(
+            "",
+            &format!(
+                "<?php\nit('repeats', function (int $n) {{ {body} expect($n)->toBeGreaterThan(0); }})->with([{}]);\n",
+                "1,".repeat(count)
+            ),
+        )]);
+        found.into_iter().next().unwrap().1
+    };
+    assert_eq!(rows(20), "translated");
+    assert!(rows(2500).contains("MB of Rust"), "{}", rows(2500));
+}
+
 // The names that PHP knows without a list of ours.
 #[test]
 fn a_test_uses_what_php_and_the_application_know() {
