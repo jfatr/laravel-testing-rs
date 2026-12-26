@@ -1584,7 +1584,7 @@ impl Build<'_> {
         }
         let _ = fs::remove_file(binary);
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
-        let status = self
+        let done = self
             .rustc
             .command()
             .args(&command[1..])
@@ -1592,12 +1592,18 @@ impl Build<'_> {
             .arg(source)
             .arg("-o")
             .arg(binary)
-            .status()?;
-        ensure!(
-            status.success(),
-            "rustc failed for batch {name}{}",
-            self.rustc.advice()
-        );
+            .stdout(Stdio::inherit())
+            .output()?;
+        std::io::stderr().write_all(&done.stderr)?;
+        if !done.status.success() {
+            let files = rejected(source, &String::from_utf8_lossy(&done.stderr));
+            ensure!(
+                files.is_empty(),
+                "The Rust of these tests does not compile, which is an error of the translator:\n- {}\nUntil it is fixed, give them in `skip` under [translate], and the others run",
+                files.join("\n- ")
+            );
+            bail!("rustc failed for batch {name}{}", self.rustc.advice());
+        }
         let sum = digest(binary)?;
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
@@ -1615,6 +1621,42 @@ impl Build<'_> {
 
 // Link the artifact of a cache entry to `binary` and give its digest. Without a whole entry
 // there is none, also when the pruning of another run removes it meanwhile: it compiles again.
+// The test files whose module in tests.rs the errors of rustc point at.
+fn rejected(source: &Path, errors: &str) -> Vec<String> {
+    let place = format!("--> {}:", source.display());
+    let lines: Vec<usize> = errors
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(&place)?.split(':').next())
+        .filter_map(|line| line.parse().ok())
+        .collect();
+    let Ok(code) = fs::read_to_string(source) else {
+        return Vec::new();
+    };
+    let report = source
+        .parent()
+        .and_then(|batch| read_json(&batch.join("report.json")).ok())
+        .unwrap_or_default();
+    let mut found = BTreeSet::new();
+    let mut file = None;
+    for (at, line) in code.lines().enumerate() {
+        if let Some(index) = line
+            .strip_prefix("mod f")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        {
+            file = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| report["files"][index]["path"].as_str());
+        }
+        if lines.contains(&(at + 1))
+            && let Some(file) = file
+        {
+            found.insert(file.to_string());
+        }
+    }
+    found.into_iter().collect()
+}
+
 fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
     let artifact = entry.join("run");
     let stamp = fs::read_to_string(entry.join("stamp")).ok()?;
@@ -4109,6 +4151,25 @@ mod tests {
         ] {
             assert!(!super::is_test_database(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_batch_that_does_not_compile_names_its_test_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tests.rs");
+        let report = json!({"files": [{"path": "tests/ATest.php"}, {"path": "tests/BTest.php"}]});
+        std::fs::write(dir.path().join("report.json"), report.to_string()).unwrap();
+        std::fs::write(
+            &source,
+            "mod f0 {\nfn a() {}\n}\nmod f1 {\nfn b() { x }\n}\n",
+        )
+        .unwrap();
+        let errors = format!(
+            "error[E0425]: cannot find value `x`\n --> {}:5:10\n",
+            source.display()
+        );
+        assert_eq!(super::rejected(&source, &errors), ["tests/BTest.php"]);
+        assert!(super::rejected(&source, "error: linking failed").is_empty());
     }
 
     #[test]
