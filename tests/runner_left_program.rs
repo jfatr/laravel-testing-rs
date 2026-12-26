@@ -2,7 +2,7 @@
 //! A case that leaves a program running does not hold its slot, its connection or its permit.
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Runs one batch of one slot. MODE: `alone` gives the case its own process, `shared` a process that
 /// other cases use, and `crash` ends that one badly.
@@ -34,11 +34,14 @@ mkdir('pool');
 touch('pool/0.lock');
 $next = static function () use (&$batches): array|false { return array_shift($batches) ?? false; };
 echo json_encode(runPoolBatches(__DIR__.'/pool',1,$next,__DIR__.'/bootstrap.php'));
+file_put_contents('took',intdiv(hrtime(true)-(int)file_get_contents('started'),1_000_000));
 "#;
 
 /// The test binary: asks for a case, and reads until the connection ends or it has no more cases.
 const BINARY: &str = r#"#!/usr/bin/env php
 <?php
+// From here: macOS can take many seconds to start a new program.
+file_put_contents('started',hrtime(true));
 $socket = stream_socket_client('unix://'.getenv('UNIT_OCTANE_DIR').'/0.sock');
 fwrite($socket,"keep 0 case_f0_0\n");
 $lines = [];
@@ -63,7 +66,6 @@ fn run(mode: &str) -> (Output, String, Duration) {
     let binary = dir.join("binary");
     std::fs::write(&binary, BINARY).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let start = Instant::now();
     let output = Command::new("php")
         .current_dir(&dir)
         .arg("pool.php")
@@ -73,7 +75,8 @@ fn run(mode: &str) -> (Output, String, Duration) {
         .env("ANSWERS", dir.join("answers"))
         .output()
         .unwrap();
-    let took = start.elapsed();
+    let took = std::fs::read_to_string(dir.join("took")).unwrap_or_default();
+    let took = Duration::from_millis(took.parse().expect("the pool did not end"));
     let pids = std::fs::read_to_string(dir.join("pids")).unwrap();
     for pid in pids.lines() {
         // It must still run: a program that ended by itself proves nothing.
@@ -107,27 +110,46 @@ fn the_test_binary_learns_that_a_shared_process_died() {
     check("crash", "false", "");
 }
 
-#[test]
-fn a_permit_ends_with_its_case() {
+/// Runs `code`, which takes the permit and leaves the process $pid. True: the next case gets the permit.
+fn permit_ends(code: &str) {
     let folder = tempfile::tempdir().unwrap();
     let output = Command::new("php")
         .current_dir(folder.path())
-        .args([
-            "-r",
-            r#"require $argv[1];
-$permit = PestRustUnit\permit('.','group',1);
-$program = proc_open(['sleep','20'],[1=>['file','/dev/null','w'],2=>['file','/dev/null','w']],$pipes);
-PestRustUnit\release($permit);
-echo json_encode(flock(fopen('group-0.lock','c'),LOCK_EX|LOCK_NB));
-proc_terminate($program);"#,
-        ])
+        .arg("-r")
+        .arg(format!(
+            "namespace PestRustUnit; require $argv[1]; {code}
+            $free = flock(fopen('group-0.lock','c'),LOCK_EX|LOCK_NB);
+            echo json_encode([$free,posix_kill($pid,SIGKILL)]);"
+        ))
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner/permits.php"))
         .output()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "true",
+        "[true,true]",
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_permit_ends_with_its_case() {
+    permit_ends(
+        "$permit = permit('.','group',1);
+        if (!$pid = pcntl_fork()) { sleep(20); exit; }
+        release($permit);",
+    );
+}
+
+#[test]
+fn a_permit_ends_with_the_process_of_its_case() {
+    permit_ends(
+        "if (!$case = pcntl_fork()) {
+            $permit = permit('.','group',1);
+            exec('sleep 20 > /dev/null 2>&1 & echo $! > pid');
+            posix_kill(getmypid(),SIGKILL);
+        }
+        pcntl_waitpid($case,$status);
+        $pid = (int)file_get_contents('pid');",
     );
 }

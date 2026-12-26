@@ -116,13 +116,14 @@ function acknowledge(array $stream): void
 // Only one binary owns a persistent channel. When Rust exits, EOF retires
 // the child along with all PHP definitions, statics and generated bindings.
 // What the cases leave in memory adds up, and the limit would fail whichever case reaches it: once they
-// keep half of what was free, the child ends after a case, and the next one gets a new child.
+// keep half of what was free, the child ends after a case, and the next one gets a new child. Not over
+// FIFOs: the next case could open the one that this child has not closed yet.
 function serveBatch(Worker $worker, array $streams, string $bindings, ?\Closure $context, string $suite, string $case): never
 {
     [$in,$out] = $streams;
     fwrite($out,"reuse\n");
     $limit = ini_parse_quantity((string)ini_get('memory_limit'));
-    $most = $limit>0 ? intdiv(memory_get_usage()+$limit,2) : PHP_INT_MAX;
+    $most = $limit>0 && $in===$out ? intdiv(memory_get_usage()+$limit,2) : PHP_INT_MAX;
     while (true) {
         serveReusableCase($worker,$streams,$bindings,$context,$case);
         if (memory_get_usage()>$most) {

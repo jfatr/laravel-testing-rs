@@ -19,7 +19,8 @@ function caseLimits(array $report): array
 }
 
 // Keep the handle alive through teardown. Kernel locks also release on a
-// failed setup or an unexpected exit. All pools share the run directory.
+// failed setup or an unexpected exit: "e" keeps the handle from the programs that
+// the case starts, which can outlive it. All pools share the run directory.
 function permit(string $directory, string $group, int $maximum)
 {
     if ($maximum<1 || $maximum>64 || !preg_match('/^[a-z0-9-]+$/D',$group)) {
@@ -27,7 +28,7 @@ function permit(string $directory, string $group, int $maximum)
     }
     while (true) {
         for ($i=0;$i<$maximum;++$i) {
-            $handle = fopen("$directory/$group-$i.lock",'c');
+            $handle = fopen("$directory/$group-$i.lock",'ce');
             if (!$handle) throw new \RuntimeException('Cannot open concurrency lock');
             if (flock($handle,LOCK_EX|LOCK_NB,$busy)) return $handle;
             fclose($handle);
@@ -37,7 +38,7 @@ function permit(string $directory, string $group, int $maximum)
     }
 }
 
-// A program that the case left running has the handle too, and closing this one would not end the lock.
+// A process that the case forked has the handle too, and closing this one would not end the lock.
 function release($permit): void
 {
     flock($permit,LOCK_UN);
