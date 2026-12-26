@@ -1855,7 +1855,7 @@ function httpResponse(\Illuminate\Testing\TestResponse|\Livewire\Features\Suppor
     return $response;
 }
 
-function componentUnderTest(\Livewire\Features\SupportTesting\Testable $component): object
+function componentUnderTest(\Livewire\Features\SupportTesting\Testable|\Illuminate\Testing\TestView|\Illuminate\Testing\TestComponent $component): object
 {
     return $component;
 }

@@ -254,6 +254,8 @@ trait UnitTestingApi
             $name = (string)$x->name;
             // These give a value, and not the component.
             if (in_array($name,['get','html','id','instance','invade','viewData','getData','dump','dd'],true)) return false;
+            // $this->view(...) and the like give one with checks of its own, which are not those of a response.
+            if ($this->testingApi && in_array($name,['view','blade','component'],true) && self::isTestCase($x->var)) return true;
             $tested = $tested || $name==='test';
             $x = $x->var;
         }
