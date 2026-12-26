@@ -2743,7 +2743,14 @@ if (!isset($octaneStream)) {
     if (!$answers) throw new \RuntimeException('Cannot open the stream of the answers');
     putenv('UNIT_PROTOCOL_FD');
     unset($_ENV['UNIT_PROTOCOL_FD'],$_SERVER['UNIT_PROTOCOL_FD']);
-    runSession([STDIN,$answers],require $argv[1],false);
+    try {
+        runSession([STDIN,$answers],require $argv[1],false);
+    } catch (\Throwable $error) {
+        // The handler that Laravel sets shows the error, and then PHP ends as if nothing happened:
+        // a mock that nobody called, or another failure after the last step, would be a passed case.
+        register_shutdown_function(static function (): void { exit(1); });
+        throw $error;
+    }
 } elseif (!isset($reuseSession)) {
     // Older launchers run the adapter as part of the first include.
     runSession($octaneStream,$octaneContext,true);
