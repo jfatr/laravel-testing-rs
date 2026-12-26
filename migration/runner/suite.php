@@ -525,7 +525,71 @@ final class Suite
         } catch (\LogicException $error) {
             // Two routes with one name cannot be cached, as in route:cache. Cases register their routes.
             fwrite(STDERR,'Routes are not cached: '.$error->getMessage()."\n");
+            return;
         }
+        $lost = self::lostWithoutRouteFiles($app->basePath());
+        if ($lost===[]) return;
+        CachedState::$cachedRoutes = null;
+        fwrite(STDERR,'Routes are not cached: the route files also register '.implode(', ',$lost)."\n");
+    }
+
+    // Laravel does not load the route files when it has cached routes, and Pest always loads them. Boot the
+    // application both ways in a child process, and give what only the route files register, such as a
+    // Route::bind(): with any of it, the cases load them.
+    private static function lostWithoutRouteFiles(string $root): array
+    {
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) return [];
+        $file = self::temporaryDirectory().'/routes-'.bin2hex(random_bytes(6));
+        $pid = pcntl_fork();
+        if ($pid===-1) throw new \RuntimeException('Cannot fork to check the cached routes');
+        if ($pid===0) {
+            try {
+                $routes = CachedState::$cachedRoutes;
+                $states = [];
+                foreach ([null,$routes] as $cached) {
+                    CachedState::$cachedRoutes = $cached;
+                    self::useCachedBoot();
+                    $app = require $root.'/bootstrap/app.php';
+                    $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                    $states[] = self::registered($app);
+                }
+                $lost = array_keys(array_diff_assoc(...$states));
+            } catch (\Throwable $error) {
+                $lost = ['something that could not be compared ('.$error->getMessage().')'];
+            }
+            file_put_contents($file,json_encode($lost,JSON_INVALID_UTF8_SUBSTITUTE));
+            // Nothing of the pool ends here: its destructors and shutdown functions are the parent's.
+            posix_kill(getmypid(),SIGKILL);
+        }
+        pcntl_waitpid($pid,$status);
+        $lost = is_file($file) ? json_decode((string)file_get_contents($file),true) : null;
+        if (is_file($file)) unlink($file);
+        return is_array($lost) ? $lost : ['something that could not be compared'];
+    }
+
+    // What an application registers by name besides its routes: name => where each callback is.
+    private static function registered(Application $app): array
+    {
+        $place = static function (mixed $value) use (&$place): string {
+            if ($value instanceof \Closure) {
+                $function = new \ReflectionFunction($value);
+                // Route::model() and a class given to Route::bind() are closures of Laravel over a name.
+                $names = array_filter($function->getStaticVariables(),is_string(...));
+                return $function->getFileName().':'.$function->getStartLine().' '.json_encode($names);
+            }
+            return is_array($value) ? '['.implode(',',array_map($place,$value)).']' : (is_object($value) ? $value::class : var_export($value,true));
+        };
+        $read = static fn(object $service, string $property): array => property_exists($service,$property) ?
+            (array)(new \ReflectionProperty($service,$property))->getValue($service) : [];
+        $router = $app['router'];
+        $groups = ['Route::bind'=>$read($router,'binders'),'Route::pattern'=>$router->getPatterns(),
+            'middleware'=>$router->getMiddleware(),'middleware group'=>$router->getMiddlewareGroups(),
+            'Gate::define'=>$app->make(\Illuminate\Contracts\Auth\Access\Gate::class)->abilities(),
+            'RateLimiter::for'=>$read($app->make(\Illuminate\Cache\RateLimiter::class),'limiters'),
+            'listener of'=>method_exists($app['events'],'getRawListeners') ? $app['events']->getRawListeners() : []];
+        $state = [];
+        foreach ($groups as $kind=>$entries) foreach ($entries as $name=>$value) $state["$kind $name"] = $place($value);
+        return $state;
     }
 
     // Compile the routes as route:cache does, also when several share a name, as an application's
