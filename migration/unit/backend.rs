@@ -3130,6 +3130,21 @@ pub mod rust_backend {
                     self.expect(")")?;
                     Ok(Stmt::For(Vec::new(), vec![condition], Vec::new(), self.block()?))
                 }
+                // The body once, and then as a while.
+                "do" => {
+                    self.at += 1;
+                    let mut body = self.block()?;
+                    match self.peek() {
+                        Some(Token::Name(word)) if word.eq_ignore_ascii_case("while") => self.at += 1,
+                        _ => return Err("expected while".into()),
+                    }
+                    self.expect("(")?;
+                    let condition = self.assignment()?;
+                    self.expect(")")?;
+                    self.eat(";");
+                    body.push(Stmt::For(Vec::new(), vec![condition], Vec::new(), body.clone()));
+                    Ok(Stmt::If(vec![(Expr::Literal(Bool(true)), body)], Vec::new()))
+                }
                 "if" => {
                     let mut branches = Vec::new();
                     let mut otherwise = Vec::new();
@@ -3160,7 +3175,7 @@ pub mod rust_backend {
                     }
                     Ok(Stmt::If(branches, otherwise))
                 }
-                "do" | "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
+                "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
                 _ => {
                     let expression = self.assignment()?;
                     if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {
@@ -3221,6 +3236,14 @@ pub mod rust_backend {
             }
             if self.eat("-") {
                 return Ok(Expr::Negate(Box::new(self.unary()?)));
+            }
+            // ++$i and --$i: the variable changed by one, and its new value.
+            for (symbol, op) in [("++", "+"), ("--", "-")] {
+                if self.eat(symbol) {
+                    let target = self.unary()?;
+                    let changed = Expr::Binary(op, Box::new(target.clone()), Box::new(Expr::Literal(Int(1))));
+                    return Ok(Expr::Assign(Box::new(target), Box::new(changed)));
+                }
             }
             let mut expression = self.primary()?;
             loop {
@@ -3567,7 +3590,7 @@ pub mod rust_backend {
         };
         for statement in statements {
             match statement {
-                Stmt::Expr(Expr::Assign(to, _)) if matches!(&**to, Expr::Variable(_)) => target(to, names),
+                Stmt::Expr(Expr::Assign(to, _)) if matches!(&**to, Expr::Variable(_) | Expr::Array(_)) => target(to, names),
                 Stmt::Foreach(_, key, value, body) => {
                     names.extend(key.iter().cloned());
                     target(value, names);
@@ -3771,7 +3794,11 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
-                    current.push_item(value)?;
+                    // PHP's next key: after the highest number, also when the array is not a list.
+                    let Array(items) = &current else { return Err(format!("[] of {}", shown(&current)).into()) };
+                    let last = items.iter().filter_map(|(key, _)| if let Int(key) = key { Some(*key) } else { None }).max();
+                    let next = last.map_or(Some(0), |last| last.checked_add(1)).ok_or("an array without a next key")?;
+                    current.put(Int(next), value)?;
                     self.assign(array, current)
                 }
                 Expr::Index(array, index) => {
@@ -3782,6 +3809,18 @@ pub mod rust_backend {
                     };
                     current.put(index, value)?;
                     self.assign(array, current)
+                }
+                // [$a, $b] = ..., ['name' => $name] = ...: PHP warns of a missing key, which fails the test.
+                Expr::Array(parts) if parts.iter().all(|(_, _, spread)| !spread) && matches!(value, Array(_)) => {
+                    for (position, (key, part, _)) in parts.iter().enumerate() {
+                        let key = match key {
+                            Some(key) => self.eval(key)?,
+                            None => Int(position as i64),
+                        };
+                        let item = value.plain_entry(&key).cloned().ok_or_else(|| format!("no key {} to take", shown(&key)))?;
+                        self.assign(part, item)?;
+                    }
+                    Ok(())
                 }
                 _ => Err("an assignment to something other than a variable, $this->property or an element".into()),
             }
@@ -4111,7 +4150,11 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Binary(op, left, right) => {
-                    let left = self.eval(left)?;
+                    let left = match &**left {
+                        // A variable that no statement has set yet.
+                        Expr::Variable(name) if *op == "??" && name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Null,
+                        left => self.eval(left)?,
+                    };
                     if *op == "??" {
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
