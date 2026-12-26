@@ -239,3 +239,32 @@ fn a_changed_helper_translates_only_the_tests_that_use_it() {
     let text = suite(base, "test");
     assert!(!text.contains("Translated"), "{text}");
 }
+
+/// A loop within another runs whole in PHP, unless it checks something: then Rust says at which step.
+#[test]
+fn a_nested_loop_runs_whole_in_php() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base, "");
+    let test = |name: &str, body: &str| {
+        write(
+            &base.join(format!("app/tests/Unit/{name}Test.php")),
+            &format!(
+                "<?php\ntest('nested', function () {{\n    $seen = [];\n    for ($x = 0; $x < 3; $x++) {{\n        \
+                 for ($y = 0; $y < 3; $y++) {{\n            {body}\n        }}\n    }}\n    expect($seen)->toHaveCount(3);\n}});\n"
+            ),
+        );
+    };
+    test("Plain", "$seen[md5((string) $x)] = strrev((string) $y);");
+    test(
+        "Checked",
+        "$seen[md5((string) $x)] = strrev((string) $y); expect($seen)->not->toBeEmpty();",
+    );
+
+    let text = suite(base, "translate");
+    assert!(text.contains("Translated 2 files"), "{text}");
+    let plain = translated(base, "PlainTest");
+    assert!(!plain.contains("0i64..3i64"), "{plain}");
+    let checked = translated(base, "CheckedTest");
+    assert_eq!(checked.matches("0i64..3i64").count(), 2, "{checked}");
+}

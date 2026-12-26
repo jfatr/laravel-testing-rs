@@ -232,6 +232,22 @@ trait UnitNative
         return $visitor->checked ? [$copy,true] : [$loop,false];
     }
 
+    // Whether a loop has another inside and neither checks anything nor uses the test case: Rust says
+    // what was expected at each step, and it makes the requests.
+    private function onlyNestedWork(T\For_|T\Foreach_|T\While_ $loop): bool
+    {
+        $finder=new PhpParser\NodeFinder;
+        $nested=$finder->findFirst($loop->stmts,static fn($n)=>$n instanceof T\For_ || $n instanceof T\Foreach_ ||
+            $n instanceof T\While_ || $n instanceof T\Do_);
+        return $nested!==null && !$finder->findFirst([$loop],static function ($n): bool {
+            if ($n instanceof E\Variable) return $n->name==='this';
+            if (!$n instanceof E\CallLike || $n instanceof E\New_) return false;
+            if (!$n->name instanceof Name && !$n->name instanceof Identifier) return false;
+            $name=strtolower($n->name instanceof Name ? $n->name->getLast() : $n->name->toString());
+            return $name==='expect' || $name==='fail' || str_starts_with($name,'assert') || str_starts_with($name,'should');
+        });
+    }
+
     private function nativeLoop(T\For_|T\Foreach_|T\While_|T\Block $loop): bool
     {
         if ($this->browser) return false;
