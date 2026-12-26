@@ -50,6 +50,15 @@ and a visit takes a path or any URL of the application. After
 `withoutExceptionHandling()` an exception of a request fails the test. Set
 `UNIT_BROWSER_URL` to visit an application that already runs somewhere else.
 
+The cases of a test process share one Node process, which starts with the first
+case and ends with the test process. It lends each page a Chromium that no other
+page uses at that time, with a new context, and takes it back when the context is
+closed. A suite has as many Chromium processes as pages open at the same time.
+Cookies, storage, caches, service workers, permissions and downloads are of the
+context. The clipboard is of the browser, so it is emptied before the next case:
+Pest Browser shares it between the cases of a process. A browser that does not
+close its context, or whose clipboard cannot be emptied, is not used again.
+
 `page.cjs` follows Pest Browser method by method: how it finds an element by
 id, name, text, `@test-id` or selector, what it repeats until the time limit and
 what each check compares. `pest()->browser()` and `Playwright::setTimeout()` in
@@ -58,7 +67,8 @@ other browser setting, a visit of several pages and `assertScreenshotMatches`
 stay in review. Screenshots are only written with `PEST_SCREENSHOTS_DIR`.
 
 `bash migration/verify-browser-page.sh` runs the same file in Pest Browser and
-translated, and both have to agree case by case. `verify-page-server.sh` checks
+translated, and both have to agree case by case. It also checks that a case finds
+nothing of what another left in the browser. `verify-page-server.sh` checks
 the server of a case with cases that pass and cases that must fail.
 
 ### Conditional fixture registration

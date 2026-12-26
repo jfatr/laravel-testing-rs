@@ -36,8 +36,8 @@ final class BrowserPage
         'galaxyTabS8'=>[1600,2560,2.5,true,true],'surfacePro9'=>[1440,960,2,false,true],'surfaceLaptop5'=>[2256,1504,1.5,false,false],
         'oneplus11'=>[412,915,2.75,true,true],'xiaomi13'=>[393,873,3,true,true],'huaweiP50'=>[360,780,2.75,true,true],
     ];
-    private mixed $process=null;
-    private array $pipes=[];
+    private mixed $process=null; // Node, or null when it is the page host
+    private array $pipes=[]; // to the browser and from it
 
     public static function helper(string $name): \Closure
     {
@@ -92,13 +92,32 @@ final class BrowserPage
 
     private function start(): void
     {
-        $pipes=[];
-        $this->process=proc_open(['node',__DIR__.'/page.cjs'],[['pipe','r'],['pipe','w'],STDERR],$pipes);
-        if (!is_resource($this->process)) throw new \RuntimeException('Cannot start Playwright');
-        $this->pipes=$pipes;
+        $host=getenv('UNIT_PAGE_HOST');
+        if ($host && $socket=self::connect($host)) {
+            $this->pipes=[$socket,$socket];
+            $names=['UNIT_BROWSER_URL','UNIT_LARAVEL_ROOT','PEST_SCREENSHOTS_DIR','PEST_BROWSER_AXE_PATH'];
+            $place=['cwd'=>getcwd(),'env'=>(object)array_filter(array_combine($names,array_map(getenv(...),$names)),is_string(...))];
+            fwrite($socket,json_encode($place,JSON_THROW_ON_ERROR)."\n");
+        } else {
+            $pipes=[];
+            $this->process=proc_open(['node',__DIR__.'/page.cjs'],[['pipe','r'],['pipe','w'],STDERR],$pipes);
+            if (!is_resource($this->process)) throw new \RuntimeException('Cannot start Playwright');
+            $this->pipes=$pipes;
+        }
         stream_set_timeout($this->pipes[1],180);
         self::$open[]=$this;
         $this->exchange('open',[applicationPath($this->url,getenv('UNIT_BROWSER_URL') ?: null),(object)$this->context,(object)self::$settings]);
+    }
+
+    // The first page of a test process can come before its host listens. A host that stopped has no directory:
+    // the page has its own process then.
+    private static function connect(string $host): mixed
+    {
+        for ($end=microtime(true)+30;microtime(true)<$end && is_dir(dirname($host));usleep(2000)) {
+            if ($socket=@stream_socket_client("unix://$host")) return $socket;
+            clearstatcache();
+        }
+        return null;
     }
 
     public function page(): self
@@ -113,7 +132,7 @@ final class BrowserPage
 
     private function with(array $options): self
     {
-        if ($this->process) throw new \LogicException('The page is already open');
+        if ($this->pipes) throw new \LogicException('The page is already open');
         // What the test chose first stays, as in Pest.
         return new self($this->url,$this->context+$options);
     }
@@ -157,7 +176,7 @@ final class BrowserPage
 
     private function sendTo(int $frame,string $method,array $args): mixed
     {
-        if (!$this->process) $this->start();
+        if (!$this->pipes) $this->start();
         return $this->exchange($method,$args,$frame);
     }
 
@@ -238,6 +257,14 @@ final class BrowserPage
     public static function closeAll(): void
     {
         foreach (self::$open as $page) {
+            if (!$page->process) {
+                // The host ends its side when the page is closed: it can ask nothing of the next server of this port.
+                $socket=$page->pipes[0];
+                stream_socket_shutdown($socket,STREAM_SHUT_WR);
+                while (!feof($socket) && !stream_get_meta_data($socket)['timed_out']) fread($socket,8192);
+                fclose($socket);
+                continue;
+            }
             fclose($page->pipes[0]);
             fclose($page->pipes[1]);
             proc_close($page->process);

@@ -9,6 +9,7 @@ pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
 pub mod pool;
 pub mod unit;
+// Every file of a suite with pages of PHP shares this one.
 use effects::Recorder;
 use laravel::{
     Application,
@@ -26,6 +27,8 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+#[doc(hidden)]
+pub use unit::page_host;
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]

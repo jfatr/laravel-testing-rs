@@ -4,6 +4,8 @@
 #[path = "../migration/unit/runtime.rs"]
 mod runtime;
 
+#[doc(hidden)]
+pub use runtime::page_host;
 use runtime::{Application, Value};
 use std::{cell::RefCell, marker::PhantomData, path::Path, rc::Rc};
 

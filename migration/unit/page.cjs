@@ -1,7 +1,9 @@
 'use strict'
 // One browser context for one visit(). Pest Browser decides how an element is found, which calls are
 // repeated until they hold and what each check compares; this follows it method by method.
+// With the path of a socket, this process serves there every page of a test process.
 const { chromium } = require('playwright')
+const { createServer } = require('node:net')
 const { createInterface } = require('node:readline')
 const { Script } = require('node:vm')
 const fs = require('node:fs')
@@ -51,12 +53,14 @@ const ONCE = new Set(['typeSlowly', 'click', 'rightClick', 'press', 'pressAndWai
     'refresh', 'back', 'forward', 'assertNoAccessibilityIssues', 'keyDown', 'keyUp', 'frame', 'locator', 'wait', 'addInitScript', 'evaluate',
     'waitForFunction', 'waitForURL', 'waitForSelector', 'title'])
 
-async function run() {
+// input, output: the commands of one page and their answers. place: the directory and the variables of its
+// PHP process. browsers: where its browser comes from and goes to.
+async function run(input, output, place, browsers) {
     let browser, context, page, timeout = 5000, now = 5000
     const frames = [], reports = []
 
     async function open(url, options, settings) {
-        browser = await chromium.launch()
+        browser = await browsers.take()
         context = await browser.newContext({
             locale: 'en-US', timezoneId: 'UTC', colorScheme: settings.colorScheme ?? 'light', viewport: {width: 1728, height: 1117},
             deviceScaleFactor: 2, isMobile: false, hasTouch: false, ...(settings.userAgent ? {userAgent: settings.userAgent} : {}), ...options,
@@ -79,7 +83,7 @@ async function run() {
     }
 
     async function go(address, options) {
-        const url = new URL(address, process.env.UNIT_BROWSER_URL || undefined)
+        const url = new URL(address, place.env.UNIT_BROWSER_URL || undefined)
         if (!['http:', 'https:'].includes(url.protocol)) throw new Refused('Expected HTTP test frontend')
         await page.goto(url.href, {waitUntil: 'load', timeout: now, ...options})
     }
@@ -186,7 +190,7 @@ async function run() {
             case 'radio': return (await find(a, b)).click(limit)
             case 'check': return (await find(a, b)).check(limit)
             case 'uncheck': return (await find(a, b)).uncheck(limit)
-            case 'attach': return (await find(a)).setInputFiles(b, limit)
+            case 'attach': return (await find(a)).setInputFiles(files(b), limit)
             case 'drag': return (await find(a)).dragTo(await find(b), limit)
             case 'text': return (await find(a)).textContent(limit)
             case 'value': return input(a)
@@ -295,6 +299,9 @@ async function run() {
         }
     }
 
+    // A relative path is one of the PHP process.
+    const files = given => Array.isArray(given) ? given.map(files) : typeof given === 'string' ? path.resolve(place.cwd, given) : given
+
     // PHP's ===: a list and an object are both arrays there, in the order of their keys.
     function same(actual, expected) {
         if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') return actual === expected
@@ -317,7 +324,7 @@ async function run() {
             case 'fill': case 'press': return locator[method](String(args[0]), {...limit, ...args[1]})
             case 'type': return locator.pressSequentially(String(args[0]), {...limit, ...args[1]})
             case 'selectOption': await locator.selectOption([args[0]].flat().map(String), limit); return
-            case 'setInputFiles': return locator.setInputFiles(args[0], limit)
+            case 'setInputFiles': return locator.setInputFiles(files(args[0]), limit)
             case 'waitFor': return locator.waitFor({...limit, ...args[0]})
             case 'evaluateAll': return locator.evaluateAll(new Function('elements', `return (${args[0]})(elements)`))
             case 'dragTo': return locator.dragTo(build(args[0]), {...limit, ...args[1]})
@@ -331,19 +338,21 @@ async function run() {
 
     // PEST_SCREENSHOTS_DIR keeps the captures. Without it they are taken and left out.
     async function capture(name, shoot) {
-        const directory = process.env.PEST_SCREENSHOTS_DIR
+        const directory = place.env.PEST_SCREENSHOTS_DIR
         if (!directory) return void await shoot(undefined)
         const file = String(name ?? 'screenshot').replace(/\.png$/i, '')
         if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_. -]*$/.test(file)) throw new Refused('Expected a plain screenshot name')
-        fs.mkdirSync(directory, {recursive: true})
-        await shoot(path.join(directory, file + '.png'))
+        const folder = path.resolve(place.cwd, directory)
+        fs.mkdirSync(folder, {recursive: true})
+        await shoot(path.join(folder, file + '.png'))
     }
 
     async function accessible(level) {
         const levels = ['critical', 'serious', 'moderate', 'minor']
         if (!levels[level]) throw new Refused('The accessibility issue level must be between 0 and 3')
         const plugin = 'vendor/pestphp/pest-plugin-browser/resources/js/axe.min.js'
-        const file = [process.env.PEST_BROWSER_AXE_PATH, plugin, path.join(process.env.UNIT_LARAVEL_ROOT ?? '.', plugin)].find(file => file && fs.existsSync(file))
+        const file = [place.env.PEST_BROWSER_AXE_PATH, plugin, path.join(place.env.UNIT_LARAVEL_ROOT ?? '.', plugin)]
+            .filter(Boolean).map(file => path.resolve(place.cwd, file)).find(file => fs.existsSync(file))
         if (!file) throw new Refused('Missing axe.min.js: set PEST_BROWSER_AXE_PATH')
         await page.waitForLoadState('networkidle', {timeout: now})
         const axe = fs.readFileSync(file, 'utf8')
@@ -379,18 +388,83 @@ async function run() {
         return command(root, method, args)
     }
 
-    const lines = createInterface({input: process.stdin, crlfDelay: Infinity})
+    // Its page closes with the end of the commands, also when one of them still waits.
+    input.once('end', () => context?.close().catch(() => {}))
+    const lines = createInterface({input, crlfDelay: Infinity})
     try {
         for await (const line of lines) {
             try {
                 const value = await perform(...JSON.parse(line))
-                process.stdout.write(JSON.stringify({value}) + '\n')
+                output.write(JSON.stringify({value}) + '\n')
             } catch (error) {
-                process.stdout.write(JSON.stringify({error: error.message, url: page?.url()}) + '\n')
+                output.write(JSON.stringify({error: error.message, url: page?.url()}) + '\n')
             }
         }
     } finally {
-        await browser?.close()
+        if (browser) await browsers.give(browser, context)
     }
 }
-run().catch(error => { console.error(error.message); process.exitCode = 1 })
+
+// A page alone, with its own browser: PHP started this process.
+const alone = {take: () => chromium.launch(), give: browser => browser.close()}
+
+// The contexts of a browser share its clipboard, which a paste reads without a permission. An empty copy of a
+// page that no test sees leaves nothing in it.
+const blank = new WeakMap()
+async function emptyClipboard(browser) {
+    if (!blank.has(browser)) blank.set(browser, await (await browser.newContext()).newPage())
+    const emptied = await blank.get(browser).evaluate(() => {
+        addEventListener('copy', event => {
+            event.preventDefault()
+            event.clipboardData.setData('text/plain', '')
+        }, {once: true})
+        return document.execCommand('copy')
+    })
+    if (!emptied) throw new Error('The clipboard is not empty')
+}
+
+// Every page of the test process. A browser has one of them at a time, so what its contexts share, as the
+// clipboard, never reaches a case that runs meanwhile.
+function serve(address) {
+    const idle = [chromium.launch()] // while PHP boots the application of the first case
+    idle[0].catch(() => {})
+    const browsers = {
+        async take() {
+            while (idle.length) {
+                const browser = await idle.pop()
+                if (browser?.isConnected()) return browser
+            }
+            return chromium.launch()
+        },
+        async give(browser, context) {
+            // The case waits for its context to close, and for nothing else.
+            const closed = await Promise.resolve(context?.close()).then(() => true, () => false)
+            if (!closed) return browser.close().catch(() => {})
+            idle.push(emptyClipboard(browser).then(() => browser, () => browser.close().catch(() => {})))
+        },
+    }
+    const server = createServer({allowHalfOpen: true}, socket => {
+        socket.on('error', () => socket.destroy())
+        let head = Buffer.alloc(0)
+        const start = data => {
+            head = Buffer.concat([head, data])
+            const end = head.indexOf(10)
+            if (end < 0) return
+            socket.off('data', start).pause()
+            if (head.length > end + 1) socket.unshift(head.subarray(end + 1))
+            run(socket, socket, JSON.parse(head.subarray(0, end)), browsers).catch(error => console.error(error.message)).finally(() => socket.end())
+        }
+        socket.on('data', start)
+    }).listen(address)
+    // The test process ended.
+    process.stdin.on('end', async () => {
+        server.close()
+        const all = await Promise.allSettled(idle)
+        await Promise.allSettled(all.map(({value}) => value?.close()))
+        fs.rmSync(path.dirname(address), {recursive: true, force: true})
+        process.exit()
+    }).resume()
+}
+
+if (process.argv[2]) serve(process.argv[2])
+else run(process.stdin, process.stdout, {cwd: process.cwd(), env: process.env}, alone).catch(error => { console.error(error.message); process.exitCode = 1 })

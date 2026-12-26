@@ -24,10 +24,20 @@ const pages={
 <script>const say=text=>document.querySelector('#out').textContent=text;document.querySelector('#partial').indeterminate=true</script>`,
     '/late':`<p id="early">Early</p><script>setTimeout(()=>{window.ready=true;document.querySelector('#early').remove();document.body.insertAdjacentHTML('beforeend','<p id="late">Arrived</p>')},400)</script>`,
     '/framed':'<p>Outside</p><iframe id="inner" src="/form"></iframe>',
+    '/state':'<textarea id="text"></textarea><a href="/file">Download</a><script src="/cached.js"></script>',
     '/broken':'<p>Broken</p><script>console.log("noise");missing()</script>',
 }
+const scripts={
+    '/cached.js':'0',
+    '/worker.js':`self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',event=>event.waitUntil(clients.claim()))
+self.addEventListener('fetch',event=>{if(event.request.url.endsWith('/answer'))event.respondWith(new Response('worker'))})`,
+}
 const server=require('node:http').createServer((req,res)=>{
-    const body=pages[new URL(req.url,'http://x').pathname]
+    const path=new URL(req.url,'http://x').pathname
+    const body=pages[path]
+    if (scripts[path]) return res.writeHead(200,{'content-type':'text/javascript','cache-control':'max-age=600'}).end(scripts[path])
+    if (path==='/file') return res.writeHead(200,{'content-disposition':'attachment; filename="file.txt"'}).end('file')
+    if (path==='/answer') return res.end('server')
     res.writeHead(body?200:404,{'content-type':'text/html'})
     res.end('<!doctype html><link rel="icon" href="data:,">'+(body??'Not found'))
 })
@@ -99,6 +109,45 @@ for variant in good bad; do
         grep -q 'condition failed' "$dest/$variant/log"
     fi
 done
+
+# The cases of a process share its browsers. The first one leaves all that a page can leave, and sees it. The
+# others have the same origin and see nothing of it, after that case or at the same time.
+cat > "$dest/StateTest.php" <<'PHP'
+<?php
+const STATE = <<<'JS'
+    async () => [document.cookie, localStorage.length, sessionStorage.length, (await indexedDB.databases()).length, (await caches.keys()).length,
+        (await navigator.serviceWorker.getRegistrations()).length, await (await fetch('/answer')).text(), window.name,
+        (await navigator.permissions.query({name: 'geolocation'})).state].join()
+    JS;
+const CACHED = '() => performance.getEntriesByName(location.origin + "/cached.js")[0].transferSize === 0';
+test('leaves its state',function () {
+    $page=visit('/state')->geolocation(41.4,2.2);
+    $page->script("async () => { document.cookie='left=1'; localStorage.left=sessionStorage.left='1'; window.name='left'; await caches.open('left');
+        await new Promise((done,failed)=>{const open=indexedDB.open('left');open.onsuccess=done;open.onerror=failed});
+        await navigator.serviceWorker.register('/worker.js'); await navigator.serviceWorker.ready; }");
+    $page->fill('#text','left by a case')->keys('#text',['ControlOrMeta+a','ControlOrMeta+c'])->fill('#text','')->keys('#text','ControlOrMeta+v')->assertValue('#text','left by a case');
+    $page->click('Download');
+    expect($page->navigate('/state')->script(STATE))->toBe('left=1,1,1,1,1,1,worker,left,granted');
+    expect($page->script(CACHED))->toBeTrue();
+});
+foreach (['once','twice','again'] as $n) test("finds nothing $n",function () {
+    $page=visit('/state');
+    expect($page->script(STATE))->toBe(',0,0,0,0,0,server,,prompt');
+    expect($page->script(CACHED))->toBeFalse();
+    $page->click('#text')->keys('#text','ControlOrMeta+v')->assertValue('#text','');
+});
+PHP
+php migration/unit-batch.php "$dest/state" --browser-page "$dest/StateTest.php" || { cat "$dest/state/report.json"; exit 1; }
+rustc --edition 2021 -Dwarnings "$dest/state/tests.rs" -o "$dest/state/run"
+"$dest/state/run" > "$dest/state/log" 2>&1 || { cat "$dest/state/log"; exit 1; }
+grep -q '4 passed; 0 failed' "$dest/state/log"
+for turn in {1..5}; do
+    "$dest/state/run" --test-threads=4 > "$dest/state/log" 2>&1 || { cat "$dest/state/log"; exit 1; }
+done
+# The control: a clipboard with something left in it does reach the next cases, so they share its browser.
+sed -i.bak "s/setData('text\/plain', '')/setData('text\/plain', 'left by a case')/" "$dest/state/page.cjs"
+"$dest/state/run" > "$dest/state/log" 2>&1 && { echo 'the cases do not share a browser'; exit 1; }
+grep -q '1 passed; 3 failed' "$dest/state/log" && ! grep -q '^case_f0_0: ' "$dest/state/log" || { cat "$dest/state/log"; exit 1; }
 
 # Every method, against Pest Browser itself: both have to agree case by case.
 sed "s|BASE|'$UNIT_BROWSER_URL'|g" migration/fixtures/BrowserPageRules.php > "$reference/RulesTest.php"

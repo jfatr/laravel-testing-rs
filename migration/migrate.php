@@ -125,7 +125,9 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     $start="fn start_page_case(_name: &str) -> Result<Application> {\n    let dir = CaseDirectory::create()?;\n";
     foreach ($files as $name=>$content) $start.='    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
     $start.='    let bindings = dir.0.join("bindings.php");'."\n    let mut command = Command::new(\"php\");\n".
-        '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n    Application::spawn(Some(dir), bindings, command)\n}\n";
+        '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n".
+        // The library, and not this module: every file of the suite has one of its own.
+        "    #[cfg(unix)]\n    command.env(\"UNIT_PAGE_HOST\", laravel_testing::page_host(&dir.0.join(\"page.cjs\"), true)?);\n    Application::spawn(Some(dir), bindings, command)\n}\n";
     return "\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\n\n".
         file_get_contents(__DIR__.'/unit/runtime.rs')."\n$start\n$body\n".implode("\n",$tests)."\n}";
 }

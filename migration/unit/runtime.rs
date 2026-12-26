@@ -1253,6 +1253,77 @@ pub fn checked_exception(
 
 pub type CallbackFn = std::rc::Rc<dyn Fn(&mut Application, Vec<Value>) -> Result<Value>>;
 
+/// One Node process for the pages that PHP holds, with its browsers. A case takes a browser that no other
+/// case uses at that time, and gets a new context in it: see page.cjs.
+///
+/// It lives as long as this process, whose end closes its standard input.
+struct PageHost {
+    socket: std::path::PathBuf,
+    _input: std::process::ChildStdin,
+}
+
+impl PageHost {
+    /// Starts Node and does not wait for it: PHP does when it opens the first page.
+    fn start(script: &std::path::Path, copy: bool) -> std::io::Result<Self> {
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let name = format!(
+            "pages-{}-{}",
+            std::process::id(),
+            clock.unwrap_or_default().subsec_nanos()
+        );
+        // The path of a socket has room for about a hundred bytes.
+        let mut dir = std::env::temp_dir();
+        if dir.as_os_str().len() > 70 {
+            dir = "/tmp".into();
+        }
+        dir.push(name);
+        let mut private = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.create(&dir)?;
+        let mut page = script.to_owned();
+        if copy {
+            page = dir.join("page.cjs");
+            std::fs::copy(script, &page)?;
+        }
+        let socket = dir.join("s");
+        let started = std::process::Command::new("node")
+            .arg(page)
+            .arg(&socket)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        let mut node = started.inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))?;
+        let input = node.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        // Without the directory, PHP knows that Node stopped.
+        std::thread::spawn(move || {
+            let _ = node.wait();
+            let _ = std::fs::remove_dir_all(dir);
+        });
+        Ok(Self {
+            socket,
+            _input: input,
+        })
+    }
+}
+
+/// The socket of the page host of this process. Node finds Playwright from the directory of the script. With
+/// `copy` that is of no use: the script is in the directory of a case, which ends before the host.
+#[allow(dead_code)]
+pub fn page_host(
+    script: &std::path::Path,
+    copy: bool,
+) -> std::result::Result<&'static std::path::Path, String> {
+    static HOST: std::sync::OnceLock<std::result::Result<PageHost, String>> =
+        std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        PageHost::start(script, copy).map_err(|error| format!("Cannot start Node: {error}"))
+    })
+    .as_ref()
+    .map(|host| host.socket.as_path())
+    .map_err(Clone::clone)
+}
+
 // Closing a duplicate descriptor alone leaves the read half holding a writer.
 // PHP must observe EOF even when Rust is still draining a failed case.
 #[cfg(unix)]
@@ -1838,7 +1909,13 @@ impl Application {
             Some(path) => path.to_owned(),
             None => std::env::current_exe()?.with_file_name("bindings.php"),
         };
-        Self::spawn(directory, bindings, Command::new("php"))
+        let mut command = Command::new("php");
+        // Only a suite of browser cases has this file.
+        let script = bindings.with_file_name("page.cjs");
+        if cfg!(unix) && script.is_file() {
+            command.env("UNIT_PAGE_HOST", page_host(&script, false)?);
+        }
+        Self::spawn(directory, bindings, command)
     }
 
     pub fn spawn(
