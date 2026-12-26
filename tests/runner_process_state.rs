@@ -83,3 +83,12 @@ fn a_process_with_memory_left_serves_every_case() {
         "reuse\n1\ndone\nready\n2\ndone\nready\n3\ndone\nready\n4\ndone\nready\nexit 0"
     );
 }
+
+#[test]
+fn a_case_does_not_find_the_output_buffers_of_the_one_before() {
+    let code = "$level = ob_get_level(); ob_start(); echo 'lost'; ob_start(); return $level;";
+    assert_eq!(
+        serve("2", code),
+        "reuse\n0\ndone\nready\n0\ndone\nready\nexit 0"
+    );
+}

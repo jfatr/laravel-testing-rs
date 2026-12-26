@@ -148,8 +148,11 @@ function serveReusableCase(Worker $worker, array $streams, string $bindings, ?\C
 {
     $timezone = date_default_timezone_get();
     $folder = getcwd();
+    $buffers = ob_get_level();
     serveCase($worker,$streams,$bindings,$context,true,$case);
     date_default_timezone_set($timezone);
+    // PHPUnit closes the output buffers that a test left open.
+    while (ob_get_level()>$buffers && @ob_end_clean());
     if ($folder!==false && getcwd()!==$folder && !chdir($folder)) throw new RuntimeException("Cannot return to $folder");
     error_clear_last();
     if (class_exists(\Carbon\Carbon::class,false)) \Carbon\Carbon::setTestNow();
