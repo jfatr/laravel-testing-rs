@@ -28,7 +28,12 @@ Suite::$worker = $shared;
 $slots = (int)$argv[1];
 $offset = (int)$argv[2];
 $queue = $argv[3];
-// The application has booted. What follows can need the tests, which the command may still be translating.
+// The application has booted. run.php can still end this process, until it leaves the mark.
+while (!is_file("$queue/pools")) {
+    if (abandoned() || is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
+    usleep(1000);
+}
+// What follows can need the tests, which the command may still be translating.
 ['binaries'=>$runs,'order'=>$order,'priorities'=>$priorities,'files'=>$files] = planned($queue);
 $check = $order;
 sort($check);

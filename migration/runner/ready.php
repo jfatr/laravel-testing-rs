@@ -11,6 +11,7 @@ function planned(string $queue): array
 {
     while (!is_file("$queue/planned")) {
         if (abandoned()) throw new \RuntimeException('The command of this run has ended');
+        if (is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
         usleep(1000);
     }
     $plan = [];

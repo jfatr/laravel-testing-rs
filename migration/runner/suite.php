@@ -170,7 +170,7 @@ final class Suite
     }
 
     // [template]: migrate and seed the suite database once, and keep it while what built it is the same.
-    public static function buildTemplate(Application $app): void
+    public static function buildTemplate(Application $app, ?\Closure $before = null): void
     {
         $template = self::config()['template'];
         $connection = $app['db']->connection();
@@ -204,7 +204,8 @@ final class Suite
         $options = ['--force'=>true];
         if ($template['seed'] || $template['seeder']!==null) $options['--seed'] = true;
         if ($template['seeder']!==null) $options['--seeder'] = $template['seeder'];
-        self::freshTemplate($app,static function () use ($app,$options,$pdo,$quote,$others): void {
+        self::freshTemplate($app,static function () use ($app,$options,$pdo,$quote,$others,$before): void {
+            if ($before) $before();
             // migrate:fresh empties only the main database: the migrations of another connection start from nothing too.
             foreach ($others as $database) {
                 $pdo->exec('drop database if exists '.$quote($database));

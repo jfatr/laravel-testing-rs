@@ -85,6 +85,7 @@ cat > app/app/Providers/AppServiceProvider.php <<'PHP'
 
 namespace App\Providers;
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -92,6 +93,10 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->loadMigrationsFrom([base_path('first-migrations'), base_path('last-migrations')]);
+        // What the database held when the application booted.
+        if (getenv('READS_DATABASE')) {
+            config(['app.booted_with' => rescue(fn () => DB::table('users')->pluck('name')->all(), 'nothing', false)]);
+        }
     }
 }
 PHP
@@ -268,6 +273,7 @@ uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Featur
 uses(Tests\TestCase::class, LazilyRefreshDatabase::class)->in('Feature/Lazy', 'Feature/LazyAfter/SecondTest.php', 'Feature/Order/FirstTest.php');
 uses(Tests\SeededTestCase::class, RefreshDatabase::class)->in('Feature/Seeded');
 uses(Tests\CustomTestCase::class)->in('Feature/Custom');
+uses(Tests\TestCase::class)->in('Feature/Boots');
 uses(Tests\BeforeTestCase::class)->in('Feature/Before');
 uses(Tests\TestCase::class)->in('Feature/Mixed/FirstTest.php', 'Feature/Twice/ATest.php', 'Feature/Twice/CTest.php', 'Feature/IdsAfter/FirstTest.php', 'Feature/LazyAfter/FirstTest.php', 'Feature/Order/SecondTest.php', 'Feature/Own');
 uses(Tests\PathTestCase::class, RefreshDatabase::class)->in('Feature/Path');
@@ -299,6 +305,14 @@ it('finds only the users of its database', function (int \$row) {
 })->with([1, 2]);
 PHP
 }
+mkdir -p app/tests/Feature/Boots
+cat > app/tests/Feature/Boots/BootsTest.php <<'PHP'
+<?php
+
+it('boots from the database of the template', function () {
+    expect(config('app.booted_with'))->toBe(['Seeded']);
+});
+PHP
 counts Plain/PlainTest.php ''
 counts Lazy/LazyTest.php ''
 counts Seeded/SeededTest.php "'Seeded'"
@@ -391,6 +405,7 @@ config plain '' '' ''
 config seeded 'seed = true' 'cached_boot = false' ''
 # Without shared folders each case runs in a process of its own, forked from the pool.
 config forked '' 'shared = []' ''
+config boots 'seed = true' 'shared = []' 'READS_DATABASE = "1"'
 config double '' 'shared = []
 databases = ["double_testing", "123", "other_testing"]' 'OTHER_DATABASE = "1"'
 # With cached_boot = false the second connection of a shared case names the suite's database itself.
@@ -455,6 +470,12 @@ rm app/.env
 mv app/.env.file app/.env
 expect plain 1 --workers 1 tests/Feature/Plain
 echo 'Verified that Laravel migrates when the test case builds another database'
+# The pools boot meanwhile, and again after a build: the first time there is no database at all.
+expect boots 1 --workers 1 tests/Feature/Boots # The template.
+expect boots 0 --workers 1 tests/Feature/Boots
+psql -h 127.0.0.1 -p "$port" -U suite -d boots_testing -qc "comment on database boots_testing is null; truncate users"
+expect boots 1 --workers 1 tests/Feature/Boots # The template.
+echo 'Verified that no pool keeps what it read before the template was built'
 expect plain 0 --workers 2 tests/Feature/Plain tests/Feature/Connected
 # A case that commits, in the same process and in one that ran before.
 expect plain 1 --workers 1 tests/Feature/Mixed
