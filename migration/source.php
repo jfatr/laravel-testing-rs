@@ -74,9 +74,10 @@ final class RustSource
 
     public static function close(string $mask, int $open): int
     {
-        for ($depth=0,$i=$open,$n=strlen($mask);$i<$n;++$i) {
-            if (strpbrk($mask[$i],'([{')) ++$depth;
-            elseif (strpbrk($mask[$i],')]}') && --$depth===0) return $i;
+        // strcspn finds the next bracket much sooner than a loop over the bytes.
+        for ($depth=0,$i=$open,$n=strlen($mask);($i += strcspn($mask,'([{)]}',$i))<$n;++$i) {
+            if (str_contains('([{',$mask[$i])) ++$depth;
+            elseif (--$depth===0) return $i;
         }
         throw new RuntimeException('Unbalanced Rust code');
     }
@@ -85,10 +86,10 @@ final class RustSource
     {
         $mask = self::mask($code);
         $parts = [];
-        for ($depth=$from=$i=0,$n=strlen($mask);$i<$n;++$i) {
-            if (strpbrk($mask[$i],'([{')) ++$depth;
-            elseif (strpbrk($mask[$i],')]}')) --$depth;
-            elseif ($mask[$i]===',' && !$depth) {
+        for ($depth=$from=$i=0,$n=strlen($mask);($i += strcspn($mask,'([{)]},',$i))<$n;++$i) {
+            if (str_contains('([{',$mask[$i])) ++$depth;
+            elseif ($mask[$i]!==',') --$depth;
+            elseif (!$depth) {
                 $parts[] = trim(substr($code,$from,$i-$from));
                 $from = $i+1;
             }

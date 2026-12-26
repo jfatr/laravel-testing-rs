@@ -214,6 +214,10 @@ says that there is nothing to run and ends well.
 `.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
 to the translator makes it anew, and it can be deleted at any time.
 
+PHP keeps the translator and its parser compiled in `.laravel-test/translator/`, in OPcache files of
+that folder alone, about 14 MB. An update of the tool or of the application's packages uses another
+folder, and one without use for two weeks goes. It can be deleted at any time.
+
 `suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
 (its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name
 and `.answers.json`. A run asks again for the tests that changed and writes the map from all the answers, so a

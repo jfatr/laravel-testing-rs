@@ -1,6 +1,9 @@
 //! Keep the installed Cargo subcommand independent of its build directory.
 use anyhow::Result;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 macro_rules! assets {
     ($($path:literal),* $(,)?) => {
@@ -132,9 +135,71 @@ pub fn extract(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The scripts in a folder that stays between runs, so that PHP can keep them compiled. `vendor`:
+/// what identifies the application's packages, which PHP compiles too. A folder without use for two
+/// weeks goes.
+pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let packages: String = Sha256::digest(vendor)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let root = folder.join(format!("{}-{packages}", translator()));
+    for (name, body) in FILES {
+        let path = root.join(name);
+        // A file that is as it was keeps its date, which PHP looks at.
+        if fs::read(&path).is_ok_and(|text| text == *body) {
+            continue;
+        }
+        let parent = path.parent().expect("asset path has a parent");
+        fs::create_dir_all(parent)?;
+        // Another run can be reading it.
+        let new = tempfile::NamedTempFile::new_in(parent)?;
+        fs::write(new.path(), body)?;
+        new.persist(&path)?;
+    }
+    fs::create_dir_all(root.join("opcache"))?;
+    let root = root.canonicalize()?;
+    fs::write(root.join("used"), b"")?;
+    let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    for entry in fs::read_dir(folder)?.flatten() {
+        let used = fs::metadata(entry.path().join("used")).and_then(|used| used.modified());
+        if used.is_ok_and(|used| used.elapsed().is_ok_and(|age| age > limit)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(root)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::FILES;
+    use super::{FILES, keep};
+
+    #[test]
+    fn the_kept_scripts_are_those_of_this_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = keep(dir.path(), b"one").unwrap();
+        let script = root.join("source.php");
+        let date = || std::fs::metadata(&script).unwrap().modified().unwrap();
+        let first = date();
+        assert_eq!(keep(dir.path(), b"one").unwrap(), root);
+        assert_eq!(date(), first);
+        std::fs::write(&script, "<?php // cut").unwrap();
+        std::fs::remove_file(root.join("unit/tidy.php")).unwrap();
+        keep(dir.path(), b"one").unwrap();
+        for (name, body) in FILES {
+            assert!(std::fs::read(root.join(name)).unwrap() == *body, "{name}");
+        }
+        // Other packages have another folder, and one without use goes.
+        let used = std::fs::File::options()
+            .write(true)
+            .open(root.join("used"))
+            .unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 24 * 3600);
+        used.set_modified(old).unwrap();
+        let other = keep(dir.path(), b"two").unwrap();
+        assert!(other.is_dir() && other != root && !root.exists());
+    }
 
     // Every file a packaged script loads through __DIR__ must be packaged too:
     // the installed binary has no repository to fall back on.
