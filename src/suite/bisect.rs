@@ -1,7 +1,7 @@
 //! `suite bisect CASE`: which earlier case makes one fail, and what it left behind. It repeats, on one
 //! worker, what the worker of the failed case ran before it, with fewer cases each time.
 use super::order::{self, Record, Sequence};
-use super::{Build, Cases, Options, Suite, build, cases, execute, read_json, workers};
+use super::{Build, Cases, Options, Suite, build, cases, execute, lock_output, read_json, workers};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -57,6 +57,9 @@ pub fn run(suite: &mut Suite, o: Options) -> Result<()> {
         "No run has kept its order in {}: run the suite first, or give the record with --order",
         output.join("orders").display()
     );
+    // A run of the suite uses the same databases.
+    fs::create_dir_all(&output)?;
+    let _lock = lock_output(&output, false)?;
     let (record, names, victim) = find(suite, &paths, &text)?;
     let label = |step: &Step| {
         let (file, name) = &names[step];
@@ -349,12 +352,20 @@ impl Bisect<'_> {
         );
         self.suite.batches = all;
         self.runs += 1;
-        let outcome = ran?.outcome;
+        let ran = ran?;
+        let outcome = ran.outcome;
         Ok(if outcome.failed.contains(&victim) {
             End::Failed
         } else if outcome.passed_case(victim.0, &victim.1) {
             End::Passed
         } else {
+            // Nobody has seen why.
+            let log = fs::read(ran.queue.path().join("cases.log")).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+            for line in &lines[lines.len().saturating_sub(5)..] {
+                println!("    {}", line.chars().take(300).collect::<String>());
+            }
             End::Unknown
         })
     }
