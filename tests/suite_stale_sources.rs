@@ -267,6 +267,10 @@ fn a_nested_loop_runs_whole_in_php() {
             "Shared",
             format!("$add = function () use (&$seen) {{ $seen[] = 1; }}; $add(); {plain}"),
         ),
+        (
+            "Files",
+            nested("file_put_contents(sys_get_temp_dir().'/row-'.$a.$b, 'red');"),
+        ),
         ("Compact", nested("$seen[] = compact('seen');")),
         (
             "Outer",
@@ -292,7 +296,7 @@ fn a_nested_loop_runs_whole_in_php() {
     }
 
     let text = suite(base, "translate");
-    assert!(text.contains("Translated 7 files"), "{text}");
+    assert!(text.contains("Translated 8 files"), "{text}");
     for (name, _) in &cases {
         let path = base.join(format!("rust/Unit/{name}Test.rs"));
         let code = std::fs::read_to_string(path).unwrap_or_default();
@@ -301,4 +305,7 @@ fn a_nested_loop_runs_whole_in_php() {
         // In the outer loop with checks, the loops inside it.
         assert_eq!(whole, ["Plain", "Outer"].contains(name), "{name}: {code}");
     }
+    // The case that writes files keeps the process of its own that its steps ask for.
+    let manifest = std::fs::read_to_string(base.join("rust/manifest.json")).unwrap();
+    assert_eq!(manifest.matches("isolated").count(), 1, "{manifest}");
 }

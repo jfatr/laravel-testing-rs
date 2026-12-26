@@ -2924,6 +2924,9 @@ pub mod rust_backend {
         Return(Option<Expr>),
         /// foreach ($items as $key => $value): the key's name, the value's target, the body.
         Foreach(Expr, Option<String>, Expr, Vec<Stmt>),
+        /// for ($i = 0; $i < 3; $i++), and while (...): what runs first, the conditions, what follows
+        /// each step, the body.
+        For(Vec<Expr>, Vec<Expr>, Vec<Expr>, Vec<Stmt>),
         If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
     }
 
@@ -3056,6 +3059,19 @@ pub mod rust_backend {
             Ok(statements)
         }
 
+        /// Expressions between commas until `end`.
+        fn list(&mut self, end: &str) -> std::result::Result<Vec<Expr>, String> {
+            let mut items = Vec::new();
+            while !self.eat(end) {
+                items.push(self.assignment()?);
+                if !self.eat(",") {
+                    self.expect(end)?;
+                    break;
+                }
+            }
+            Ok(items)
+        }
+
         fn statement_of_block(&mut self) -> std::result::Result<Stmt, String> {
             let keyword = match self.peek() {
                 Some(Token::Name(name)) => name.to_ascii_lowercase(),
@@ -3101,6 +3117,19 @@ pub mod rust_backend {
                     self.expect(")")?;
                     Ok(Stmt::Foreach(items, key, target, self.block()?))
                 }
+                "for" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let [first, conditions, step] = [self.list(";")?, self.list(";")?, self.list(")")?];
+                    Ok(Stmt::For(first, conditions, step, self.block()?))
+                }
+                "while" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let condition = self.assignment()?;
+                    self.expect(")")?;
+                    Ok(Stmt::For(Vec::new(), vec![condition], Vec::new(), self.block()?))
+                }
                 "if" => {
                     let mut branches = Vec::new();
                     let mut otherwise = Vec::new();
@@ -3131,7 +3160,7 @@ pub mod rust_backend {
                     }
                     Ok(Stmt::If(branches, otherwise))
                 }
-                "for" | "while" | "do" | "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
+                "do" | "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
                 _ => {
                     let expression = self.assignment()?;
                     if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {
@@ -3496,6 +3525,10 @@ pub mod rust_backend {
                             collect_variables(items, names);
                             collect_variables(&Expr::Block(body.clone()), names);
                         }
+                        Stmt::For(first, conditions, step, body) => {
+                            first.iter().chain(conditions).chain(step).for_each(|part| collect_variables(part, names));
+                            collect_variables(&Expr::Block(body.clone()), names);
+                        }
                         Stmt::If(branches, otherwise) => {
                             for (condition, body) in branches {
                                 collect_variables(condition, names);
@@ -3538,6 +3571,10 @@ pub mod rust_backend {
                 Stmt::Foreach(_, key, value, body) => {
                     names.extend(key.iter().cloned());
                     target(value, names);
+                    assigned_variables(&Expr::Block(body.clone()), names);
+                }
+                Stmt::For(first, _, _, body) => {
+                    assigned_variables(&Expr::Block(first.iter().cloned().map(Stmt::Expr).collect()), names);
                     assigned_variables(&Expr::Block(body.clone()), names);
                 }
                 Stmt::If(branches, otherwise) => {
@@ -3655,6 +3692,27 @@ pub mod rust_backend {
                             }
                             if let Some(value) = self.run(body)? {
                                 return Ok(Some(value));
+                            }
+                        }
+                    }
+                    Stmt::For(first, conditions, step, body) => {
+                        for part in first {
+                            self.eval(part)?;
+                        }
+                        loop {
+                            // Only the last condition decides, and none is always true.
+                            let mut goes_on = true;
+                            for condition in conditions {
+                                goes_on = self.eval(condition)?.truthy();
+                            }
+                            if !goes_on {
+                                break;
+                            }
+                            if let Some(value) = self.run(body)? {
+                                return Ok(Some(value));
+                            }
+                            for part in step {
+                                self.eval(part)?;
                             }
                         }
                     }

@@ -260,6 +260,14 @@ impl Random {
 
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
+    (
+        "(function ($a) { $s = []; for ($i = 0, $n = 3; $i < $n; $i++) { for ($j = $i; $j < 3; $j++) { $s[] = $a . $i . $j; } } return [$s, $i]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $n = 5; while ($n > 1) { $n -= 2; $a .= $n; } return [$a, $n]; })($a)",
+        "s",
+    ),
     ("(int) $a", "x"),
     ("(float) $a", "x"),
     ("(bool) $a", "v"),
