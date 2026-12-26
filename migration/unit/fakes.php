@@ -254,7 +254,8 @@ trait UnitFakes
             if ($method===$base.'Once' && count($args)===1) $want = 'Int(1)';
             elseif ($method===$base.'Times') $want = isset($args[1]) ? $this->value($args[1]) : 'Int(1)';
             elseif ($method===$base && (($args[1] ?? null) instanceof PhpParser\Node\Scalar\Int_ || ($args[1] ?? null) instanceof E\ClassConstFetch ||
-                (($args[1] ?? null) instanceof E\BinaryOp\Plus && $this->constantValue($args[1])))) {
+                (($args[1] ?? null) instanceof E\BinaryOp\Plus && $this->constantValue($args[1])) ||
+                (($args[1] ?? null) instanceof E\Variable && $this->testingApi && $this->parameterType($args[1])==='int'))) {
                 $want = $this->value($args[1]);
             } elseif ($method===$base && ($args[1] ?? null) instanceof E\Ternary && $args[1]->if instanceof PhpParser\Node\Scalar\Int_ &&
                 $args[1]->else instanceof PhpParser\Node\Scalar\Int_) {

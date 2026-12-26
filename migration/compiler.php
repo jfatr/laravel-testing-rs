@@ -2128,8 +2128,7 @@ final class PestCompiler
         if ($x instanceof E\FuncCall && $x->name instanceof E &&
             ($key=$this->callbackKey($x->name))!==null && ($outputs=$this->callbackOutputs[$key] ?? null)) return $this->outputCall($x,$outputs);
         // A data set can have the name of a function of the test file, which PHP does not declare here.
-        if ($this->testingApi && $x instanceof E\FuncCall && $x->name instanceof E\Variable && $this->caseBody instanceof PhpParser\Node\FunctionLike)
-            foreach ($this->caseBody->getParams() as $param) must($param->var->name!==$x->name->name || !$param->type instanceof Identifier || (string)$param->type!=='string',$x,'function named by a text');
+        must(!$this->testingApi || !$x instanceof E\FuncCall || !$x->name instanceof E\Variable || $this->parameterType($x->name)!=='string',$x,'function named by a text');
         if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\NullsafePropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
@@ -5837,6 +5836,14 @@ final class PestCompiler
     }
 
     private ?PhpParser\Node $caseBody = null; // the closure of the test
+
+    // The scalar type of a parameter of the test, which its data set fills.
+    private function parameterType(E\Variable $variable): ?string
+    {
+        if ($this->caseBody instanceof PhpParser\Node\FunctionLike) foreach ($this->caseBody->getParams() as $param)
+            if ($param->var->name===$variable->name) return $param->type instanceof Identifier ? (string)$param->type : null;
+        return null;
+    }
 
     // How many expectations the doubles of the case have. A suite verifies those of createMock() too.
     private function expectations(): string

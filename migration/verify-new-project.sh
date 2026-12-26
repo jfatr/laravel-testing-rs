@@ -78,6 +78,11 @@ class Failure extends Exception { public function context(): array { return ['ra
 it('reads the context of an exception', function () {
     expect(fn () => throw new Failure)->toThrow(function (Failure $e) { expect($e->context()['raw'])->toBe('why'); });
 });
+it('counts the mails that its data set says', function (int $mails) {
+    Illuminate\Support\Facades\Mail::fake();
+    for ($i = 0; $i < $mails; $i++) Illuminate\Support\Facades\Mail::to('a@example.org')->send(new Illuminate\Mail\Mailable);
+    Illuminate\Support\Facades\Mail::assertSent(Illuminate\Mail\Mailable::class, $mails);
+})->with([1, 2]);
 it('checks a view without a request', function () {
     $view = $this->blade('<b>{{ $name }}</b> <i>{{ $other }}</i>', ['name' => 'Ana', 'other' => 'Eva']);
     $view->assertSee('Ana');
@@ -146,7 +151,7 @@ foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 23) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 25) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'PHP ran them whole')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare SQLite
