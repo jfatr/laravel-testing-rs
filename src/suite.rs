@@ -3,6 +3,7 @@
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
 
+mod doctor;
 mod phpunit;
 mod rust;
 mod shard;
@@ -21,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -34,7 +35,7 @@ struct Config {
     tests: PathBuf,
     #[serde(default)]
     translate: Translate,
-    /// The contexts map, written by `suite contexts`.
+    /// The contexts map, written by `suite contexts`. Default: contexts.php beside the Rust tests.
     contexts: Option<PathBuf>,
     /// Class name prefix of the contexts map.
     #[serde(default = "prefix")]
@@ -286,6 +287,8 @@ fn options(args: &[String]) -> Result<Options> {
     let phase = it.next().context(USAGE)?.clone();
     ensure!(
         [
+            "init",
+            "doctor",
             "test",
             "translate",
             "build",
@@ -401,6 +404,11 @@ struct Suite {
 
 impl Suite {
     fn load(path: &Path) -> Result<Self> {
+        ensure!(
+            path.exists(),
+            "There is no {} here. In the folder of the Laravel application, `cargo laravel-test suite init` writes one; elsewhere, give its path in --config",
+            path.display()
+        );
         let text =
             fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
         let mut config: Config =
@@ -554,7 +562,10 @@ impl Suite {
 
     // The contexts map of the configuration.
     fn map(&self) -> Option<PathBuf> {
-        let map = self.resolve(self.config.contexts.as_ref()?);
+        let map = match &self.config.contexts {
+            Some(map) => self.resolve(map),
+            None => self.tests.join("contexts.php"),
+        };
         // As `tests` is, so that `--tia` sees whether it is there.
         let folder = map.parent().and_then(|folder| folder.canonicalize().ok());
         Some(match (folder, map.file_name()) {
@@ -2952,7 +2963,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         "fresh": config.fresh,
         "limits": config.limits,
         "timeout": o.timeout.unwrap_or(config.timeout),
-        "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
+        "contexts": suite.map().filter(|map| map.is_file()),
         "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
     });
     let settings_path = queue.path().join("suite.json");
@@ -3548,7 +3559,7 @@ fn prepare(suite: &Suite, jobs: usize, files: &[String]) -> Result<()> {
                 .join()
                 .unwrap_or_else(|_| bail!("The contexts thread panicked"))
         })?;
-        if suite.config.contexts.is_none() || files.is_empty() {
+        if files.is_empty() {
             return Ok(());
         }
         store_contexts(suite, answers)
@@ -3895,7 +3906,16 @@ const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run"
 
 pub fn main(args: &[String]) -> Result<()> {
     let mut o = options(args)?;
+    if o.phase == "init" {
+        doctor::init(&o.config_path)?;
+    }
     let mut suite = Suite::load(&o.config_path)?;
+    if ["init", "doctor"].contains(&o.phase.as_str()) {
+        if !doctor::doctor(&suite)? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     o.only = suite.select(&o.only)?;
     ensure!(
         !o.tia_record || o.tia_map.is_some(),

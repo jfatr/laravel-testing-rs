@@ -48,6 +48,33 @@ replaced in the release does not run either.
 echo "$RUNNER_SHA256  $archive" | shasum -a 256 -c -
 ```
 
+## A new project
+
+In the folder of the Laravel application:
+
+```bash
+composer require --dev laravel/octane nikic/php-parser:^5
+cargo laravel-test suite init
+cargo laravel-test suite doctor
+cargo laravel-test suite test
+```
+
+Octane is only for the tests: its worker boots the application, and no server starts. The application needs
+no `octane:install`.
+
+`init` writes `laravel-testing.toml` from the project's `phpunit.xml` and `.env` files, puts the Rust tests in
+`tests-rust/` and adds `.laravel-test/` to `.gitignore`. It replaces no configuration. `doctor` changes
+nothing. It checks PHP, Octane, the parser, `rustc`, `rustfmt`, the application's key, the database server and
+the files that Vite builds, and says what to do about each one that fails.
+
+What a new project meets first:
+
+- The suite needs a database of its own, with a name that says so: one that ends with `testing` or `test`, or
+  `:memory:`.
+- A file whose Rust does not compile stops the build, which names it. Leave it out with `skip` in
+  `[translate]` until that is fixed.
+- A page with `@vite` needs `npm run build` before, as in Pest.
+
 ## Run
 
 While you work, run one file or folder. Add as many as you need:
@@ -272,6 +299,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `tests` | `.` | The folder of the Rust tests. |
 | `database` | required | `DB_DATABASE`. It must be `testing` or `test`, or end with one of them after a `_`, `-`, `.` or `/`, also before `.sqlite`. With `:memory:`, each process has its own SQLite database. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
+| `contexts` | `contexts.php` in `tests` | The map with the PHP class that each test file runs in. The runner writes it. |
 | `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
 | `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |

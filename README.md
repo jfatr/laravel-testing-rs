@@ -9,7 +9,17 @@ Run the same scenario against a PHP server, a Rust application, or both. The def
 
 For handwritten Rust tests using Eloquent factories, see [Unit tests with an injected application](migration/UNIT.md#handwritten-eloquent-factory-tests).
 
-To translate a whole Pest suite and run it, see [Run a translated suite](migration/SUITE.md).
+To translate a whole Pest suite and run it, in the folder of the Laravel application:
+
+```bash
+cargo install laravel-testing-rs --locked
+composer require --dev laravel/octane nikic/php-parser:^5
+cargo laravel-test suite init     # writes laravel-testing.toml
+cargo laravel-test suite doctor   # checks what a run needs, and says how to fix it
+cargo laravel-test suite test
+```
+
+See [Run a translated suite](migration/SUITE.md).
 
 ## Integration versions
 

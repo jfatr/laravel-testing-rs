@@ -33,6 +33,8 @@ foreach (array_slice($argv,2) as $path) {
 }
 if (!chdir($root)) throw new \RuntimeException('Cannot enter the application');
 require $root.'/vendor/autoload.php';
+if (!class_exists(\Laravel\Octane\Worker::class))
+    throw new \RuntimeException('The runner keeps the application booted with laravel/octane, which is not installed: composer require --dev laravel/octane. `suite doctor` checks the rest');
 $app = require $root.'/bootstrap/app.php';
 if ($app->configurationIsCached()) throw new \RuntimeException('Use an uncached testing checkout');
 $app->make(Kernel::class)->bootstrap();
