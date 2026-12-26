@@ -59,6 +59,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit-check.php",
     "unit.php",
     "flesip/browser_roles.rs",
+    "runner/classes.php",
     "runner/clock.php",
     "runner/connection.php",
     "runner/factories.php",

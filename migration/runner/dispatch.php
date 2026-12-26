@@ -193,6 +193,10 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         register_shutdown_function(static function () use ($process): void {
             if (getmypid()===$process) caseClock('exit');
         });
+        // `suite watch`. Not of a process that ends badly.
+        if ($classes = $batch['classes'] ?? null) register_shutdown_function(static function () use ($process,$classes): void {
+            if (getmypid()===$process && !error_get_last()) rememberClasses($classes);
+        });
         $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;

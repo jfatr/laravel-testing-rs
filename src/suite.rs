@@ -374,6 +374,9 @@ struct Suite {
     rustc: Mutex<Option<std::thread::JoinHandle<Result<codegen::Rustc>>>>,
     // `suite watch`: a translator that has read its code and waits for the files.
     translator: Mutex<Option<Translator>>,
+    // `suite watch`: where the processes of a run leave the packages' classes that they loaded, for those
+    // that wait for the next one.
+    classes: Option<PathBuf>,
     // Whether the run ended with failures.
     failed: std::sync::atomic::AtomicBool,
     assets: tempfile::TempDir,
@@ -427,6 +430,7 @@ impl Suite {
             booted: Mutex::new(None),
             rustc: Mutex::new(None),
             translator: Mutex::new(None),
+            classes: None,
             failed: false.into(),
             assets,
         })
@@ -2960,6 +2964,7 @@ impl Booted {
             "timeout": o.timeout.unwrap_or(config.timeout),
             "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
             "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
+            "classes": suite.classes,
         });
         let settings_path = queue.path().join("suite.json");
         fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;

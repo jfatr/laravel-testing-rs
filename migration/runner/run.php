@@ -32,14 +32,13 @@ putenv("UNIT_SUITE_QUEUE=$queue");
 // The worker checks Laravel's parallel token before it fakes a disk.
 putenv('UNIT_OCTANE_DISKS=token');
 $children = [];
-$start = static function () use (&$children,$config,$pools,$width,$ini,$queue): void {
+$pool = ['-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
+    '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
+    ...$ini,__DIR__.'/pool.php'];
+putenv('UNIT_POOL_COMMAND='.json_encode($pool,JSON_THROW_ON_ERROR));
+$start = static function () use (&$children,$pool,$pools,$width,$queue): void {
     for ($i=0;$i<$pools;++$i) {
-        $process = proc_open([
-            PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
-            '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
-            ...$ini,
-            __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,
-        ],[],$pipes);
+        $process = proc_open([PHP_BINARY,...$pool,(string)$width,(string)($width*$i),$queue],[],$pipes);
         if (!$process) throw new \RuntimeException('Cannot start a worker pool');
         $children[] = $process;
     }

@@ -33,8 +33,20 @@ while (!is_file("$queue/pools")) {
     if (abandoned() || is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
     usleep(1000);
 }
+$classes = $config['classes'] ?? null;
+if ($classes!==null) {
+    require_once __DIR__.'/classes.php';
+    loadClasses($classes);
+}
 // What follows can need the tests, which the command may still be translating.
 ['binaries'=>$runs,'order'=>$order,'priorities'=>$priorities,'files'=>$files] = planned($queue);
+// It can have waited for minutes, and a package can have changed. Then it starts again, once: the times
+// of files are in seconds, and one can be of this same second.
+if ($classes!==null && !getenv('UNIT_POOL_AGAIN') && loadedBefore((float)$_SERVER['REQUEST_TIME_FLOAT'])) {
+    $command = json_decode((string)getenv('UNIT_POOL_COMMAND'),true,flags:JSON_THROW_ON_ERROR);
+    pcntl_exec(PHP_BINARY,[...$command,...array_slice($argv,1)],['UNIT_POOL_AGAIN'=>'1']+getenv());
+    throw new \RuntimeException('Cannot start the pool again');
+}
 $check = $order;
 sort($check);
 if ($check!==array_keys($runs)) throw new \RuntimeException('Invalid batch schedule');
@@ -110,7 +122,7 @@ try {
             gc_mem_caches();
         }
         return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'alone'=>$reuse ? $alone : [],'record'=>"$queue/$index.time",
-            'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null];
+            'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null,'classes'=>$config['classes'] ?? null];
     };
     if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll,(float)($config['timeout'] ?? 0))) $exit = 1;
 } finally {

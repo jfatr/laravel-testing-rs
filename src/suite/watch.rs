@@ -30,13 +30,13 @@ pub fn main(o: Options) -> Result<()> {
         }
     });
     if !last.is_empty() {
-        let suite = Suite::load(&o.config_path)?;
+        let suite = load(&o)?;
         seen = files(&suite, &o.config_path)?;
         run(suite, options(&o, last.clone(), None));
     }
     while !STOPPED.load(Ordering::SeqCst) {
         // Before anything boots: a later change can be missing in what boots now.
-        let suite = Suite::load(&o.config_path)?;
+        let suite = load(&o)?;
         let before = files(&suite, &o.config_path)?;
         if seen.is_empty() {
             seen.clone_from(&before);
@@ -82,6 +82,14 @@ pub fn main(o: Options) -> Result<()> {
         run(suite, options(&o, run_files, list));
     }
     Ok(())
+}
+
+fn load(o: &Options) -> Result<Suite> {
+    let mut suite = Suite::load(&o.config_path)?;
+    let folder = suite.base.join(".laravel-test/classes");
+    fs::create_dir_all(&folder)?;
+    suite.classes = Some(folder);
+    Ok(suite)
 }
 
 fn options(o: &Options, only: Vec<String>, changed: Option<PathBuf>) -> Options {

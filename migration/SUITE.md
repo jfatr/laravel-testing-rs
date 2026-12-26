@@ -75,7 +75,9 @@ It runs the selection, and then waits. Each time a file changes it does what `te
 test file runs alone, and any other change to the application runs the selection, or the last tests
 when there is none. With `--tia` (and `--tia-map`) it runs the tests that the change affects instead.
 While it waits, the application is booted, the databases are prepared and the translator has read what
-the tests share, so a change waits only for its translation, `rustc` and its cases. Nothing older than
+the tests share, so a change waits only for its translation, `rustc` and its cases. The PHP that waits
+has also loaded the classes of `vendor` that the earlier runs used (`.laravel-test/classes`), and
+starts again if a file that it loaded has changed when the tests are ready. Nothing older than
 the change is used: after a change to something that is not a test file, or 10 minutes, PHP boots
 again. It looks at the files of the application but `vendor`, `node_modules`, `storage`, `public`,
 `bootstrap/cache`, hidden ones other than `.env`, and what git ignores. A change outside the
