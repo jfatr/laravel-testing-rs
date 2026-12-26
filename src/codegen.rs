@@ -13,10 +13,16 @@ const FORGE_VERSION: &str = "v0.2.3";
 const FORGE_TOOLCHAIN: &str = "1.100.1";
 
 // The release archives of FORGE_VERSION, by target.
-const FORGE_RELEASES: &[(&str, &str)] = &[(
-    "aarch64-apple-darwin",
-    "9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6",
-)];
+const FORGE_RELEASES: &[(&str, &str)] = &[
+    (
+        "aarch64-apple-darwin",
+        "9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6",
+    ),
+    (
+        "x86_64-unknown-linux-gnu",
+        "6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432",
+    ),
+];
 
 pub struct Rustc {
     program: PathBuf,
@@ -53,15 +59,7 @@ impl Rustc {
     }
 
     fn forge() -> Result<Self> {
-        let target = format!(
-            "{}-{}",
-            std::env::consts::ARCH,
-            if cfg!(target_os = "macos") {
-                "apple-darwin"
-            } else {
-                std::env::consts::OS
-            }
-        );
+        let target = target();
         let Some(&(_, sha256)) = FORGE_RELEASES.iter().find(|(name, _)| *name == target) else {
             bail!("no release of Forge {FORGE_VERSION} for {target}");
         };
@@ -69,7 +67,7 @@ impl Rustc {
         let dir = Path::new(&home)
             .join(".cache/laravel-testing-rs/forge")
             .join(FORGE_VERSION);
-        let backend = dir.join("backend/librustc_codegen_forge.dylib");
+        let backend = dir.join(backend());
         if !backend.is_file() {
             install(&dir, &target, sha256)?;
         }
@@ -136,12 +134,13 @@ impl Rustc {
         if self.forge {
             command.env("RUSTC_BOOTSTRAP", "1");
             // As rustup does for the rustc it runs: the tools of the toolchain, such as the strip
-            // of -Cstrip, load the toolchain's own libraries.
-            if let Some(lib) = self
-                .program
-                .parent()
-                .and_then(Path::parent)
-                .map(|t| t.join("lib"))
+            // of -Cstrip, load the toolchain's own libraries. On Linux they find them by themselves.
+            if cfg!(target_os = "macos")
+                && let Some(lib) = self
+                    .program
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|t| t.join("lib"))
             {
                 command.env("DYLD_FALLBACK_LIBRARY_PATH", lib);
             }
@@ -189,6 +188,29 @@ impl Rustc {
         );
         Ok(())
     }
+}
+
+// The machine's target, as the releases name it. Forge's Linux releases need glibc: with musl, the
+// target has none.
+fn target() -> String {
+    let system = if cfg!(target_os = "macos") {
+        "apple-darwin"
+    } else if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        "unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+        "unknown-linux-musl"
+    } else {
+        std::env::consts::OS
+    };
+    format!("{}-{system}", std::env::consts::ARCH)
+}
+
+// The backend in a release archive: a .dylib on macOS, a .so on Linux.
+fn backend() -> String {
+    format!(
+        "backend/librustc_codegen_forge{}",
+        std::env::consts::DLL_SUFFIX
+    )
 }
 
 // The rustc of FORGE_TOOLCHAIN, installed by rustup when missing.
@@ -260,14 +282,10 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
         .context("Cannot run tar")?;
     ensure!(status.success(), "cannot unpack the archive of Forge");
     ensure!(
-        unpacked
-            .join("backend/librustc_codegen_forge.dylib")
-            .is_file(),
+        unpacked.join(backend()).is_file(),
         "the archive of Forge has no backend"
     );
-    if fs::rename(&unpacked, dir).is_err()
-        && !dir.join("backend/librustc_codegen_forge.dylib").is_file()
-    {
+    if fs::rename(&unpacked, dir).is_err() && !dir.join(backend()).is_file() {
         bail!("cannot install Forge in {}", dir.display());
     }
     Ok(())
