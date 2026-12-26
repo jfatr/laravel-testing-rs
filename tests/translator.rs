@@ -466,6 +466,60 @@ fn what_a_file_covers_or_mutates_runs_nothing() {
     assert!(test("prepare(Status::class)")[""].contains("file setup or helper"));
 }
 
+// Only PHP knows the class of an object: the adapter checks what it takes by reference, in the files that
+// call a class outside the translator's list and in no other of the same process.
+#[test]
+fn a_variable_that_an_object_can_fill_is_checked() {
+    let dir = application(
+        r#"<?php
+use Billing\Box;
+it('calls', function () { $box = new Box; $rows = []; $box->fill($rows); expect($rows)->toBe([]); });
+it('calls what is not null', function () { $box = new Box; $rows = []; $box?->next->fill($rows); expect($rows)->toBe([]); });
+it('calls a callable', function () { $box = new Box; $fill = $box->fill(...); $rows = []; $fill($rows); expect($rows)->toBe([]); });
+it('calls a closure on an object', function () { $end = '!'; expect((fn ($end) => $this->secret.$end)->call(new Box, $end))->toBe('s!'); });
+"#,
+    );
+    for (file, text) in [
+        (
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "app/", "Billing\\": "billing/"}}}"#,
+        ),
+        (
+            "billing/Box.php",
+            "<?php\nnamespace Billing;\nclass Box { public ?Box $next = null; private string $secret = 's'; public function fill(array &$rows): void { $rows[] = 1; } }\n",
+        ),
+        // After the other one, in the same process.
+        (
+            "tests/OtherTest.php",
+            "<?php\nuse App\\Svc;\nit('mocks', function () { $svc = Mockery::mock(Svc::class); $svc->shouldReceive('fill')->andReturn(9); $rows = []; expect($svc->fill($rows))->toBe(9); });\n",
+        ),
+        (
+            "app/Svc.php",
+            "<?php\nnamespace App;\nclass Svc { public function fill(array &$rows): int { return 1; } }\n",
+        ),
+    ] {
+        write(&dir.path().join(file), text);
+    }
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = |name: &str| {
+        &files
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name}: {files:?}"))
+            .1
+    };
+    let home = code("HomeTest.rs");
+    for call in [
+        r#"by_value(&box_, "fill", list![0]).fill(&rows)"#,
+        r#"by_value(receiver.attr("next"), "fill", list![0]).fill(&rows)"#,
+        "by_value_call(fill.closure(), list![0]).apply(args![&rows])",
+        ".call_(BillingBox::new(), &end)",
+    ] {
+        assert!(home.contains(call), "{call}\n\n{home}");
+    }
+    assert!(!code("OtherTest.rs").contains("by_value"));
+}
+
 // The runner translates a test again when a file of its row in the manifest changes.
 #[test]
 fn a_dataset_of_the_folder_is_a_source_of_the_test() {

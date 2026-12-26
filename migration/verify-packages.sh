@@ -110,7 +110,7 @@ test('page prop',function () { $this->get('/page')->assertInertia(fn (Assert $pa
 test('page left',function () { $this->get('/page')->assertInertia(fn (Assert $page) => $page->has('users.0',fn (Assert $user) => $user->missing('name'))); });
 PHP
 translate Bad
-if "$dest/Bad/run" --test-threads=2 > "$dest/log" 2>&1; then cat "$dest/log"; exit 1; fi
+if "$dest/Bad/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
 grep -q '0 passed; 11 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 # They fail in the check and not for another reason, such as a component taken for a response.
 if grep -E 'TypeError|ServiceException|must be of type|BadMethodCallException|Expected a Laravel' "$dest/log"; then exit 1; fi
@@ -132,6 +132,7 @@ class Box {
     public function each(string $first,string &...$rest): int { return count($rest); }
 }
 PHP
+echo '<?php namespace App; class Svc { private string $secret = "s"; public function fill(array &$rows): int { $rows[] = 1; return 1; } }' > "$dest/app/Svc.php"
 echo '<?php namespace App; class Clock { public function now(): string { return "noon"; } }' > "$dest/app/Clock.php"
 echo '<?php namespace App; class Time extends \Illuminate\Support\Facades\Facade { protected static function getFacadeAccessor() { return Clock::class; } }' > "$dest/app/Time.php"
 echo '<?php namespace App; class OldTime extends Time {}' > "$dest/app/OldTime.php"
@@ -179,6 +180,15 @@ test('files',function () {
     expect(cache('notes'))->toBe('up');
 });
 test('object of its own namespace',function () { $box = new Billing\Box; $key = 'a'; $rows = [1]; expect($box->put($key,$rows)->get($key))->toBe([1]); });
+test('mocks beside its own namespace',function () {
+    $rows = []; $one = 1;
+    $mock = Mockery::mock(App\Svc::class); $mock->shouldReceive('fill')->once()->andReturn(9);
+    $partial = Mockery::mock(Billing\Box::class)->makePartial(); $partial->shouldReceive('fill')->once()->andReturn(8);
+    $spy = Mockery::spy(App\Svc::class); $spy->fill($rows);
+    expect([$mock->fill($rows),$partial->fill($rows),$partial->put('a',$one)->get('a')])->toBe([9,8,1]);
+});
+test('closure of a private property',function () { $suffix = '!'; expect((fn ($end) => $this->secret.$end)->call(new App\Svc,$suffix))->toBe('s!'); });
+test('callables that take values',function () { $box = new Billing\Box; $key = 'a'; $put = $box->put(...); $put($key,$key); expect($box?->get($key))->toBe('a'); });
 test('cookie',function () { expect(cookie('theme','dark')->getValue())->toBe('dark'); });
 test('rows of a folder',function (string $name,string $class) { expect($name)->toBeIn(['Ana','Luis'])->and($class)->toBe('App\Clock'); })->with('names');
 test('rows of a constant',function (string $name,int $number) { expect(ROUTES['second'])->toBe([$name,$number]); })->with(['b'=>ROUTES['second']]);
@@ -201,8 +211,8 @@ echo -n 'Hello!' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_dat
 echo -n 'Hello?' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_data_set__________2.snap"
 echo -n 'Hello Luis' > "$dest/tests/.pest/snapshots/LessTest/another_text.snap"
 translate More
-"$dest/More/run" --test-threads=2 > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
-grep -q '17 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+"$dest/More/run" --test-threads=2 2>&1 | cat > "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '20 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 cat > "$dest/tests/LessTest.php" <<'PHP'
 <?php
 use App\Counter;
@@ -225,6 +235,10 @@ test('variable to fill',function () { $box = new Billing\Box; $rows = []; expect
 test('variable to fill by its name',function () { $box = new Billing\Box; $rows = []; expect($box->fill(rows: $rows))->toBe(2); });
 test('variables to fill',function () { $box = new Billing\Box; $one = 'a'; $two = 'b'; expect($box->each('a',$one,$two))->toBe(2); });
 test('list to fill',function () { $box = new Billing\Box; $list = ['a','b']; expect($box->each(...$list))->toBe(1); });
+test('nullsafe to fill',function () { $box = new Billing\Box; $rows = []; $box?->fill($rows); expect($rows)->toBe([]); });
+test('callable to fill',function () { $box = new Billing\Box; $fill = $box->fill(...); $rows = []; $fill($rows); expect($rows)->toBe([]); });
+test('pair to fill',function () { $fill = [new Billing\Box,'fill']; $rows = []; $fill($rows); expect($rows)->toBe([]); });
+test('partial mock to fill',function () { $box = Mockery::mock(Billing\Box::class)->makePartial(); $rows = []; $box->fill($rows); expect($rows)->toBe([]); });
 test('another text',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('missing',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('rows of a provider',function (array $draft) { expect($draft['title'])->toBe('x'); })->with(function (): array {
@@ -233,6 +247,6 @@ test('rows of a provider',function (array $draft) { expect($draft['title'])->toB
 });
 PHP
 translate Less
-if "$dest/Less/run" --test-threads=2 > "$dest/log" 2>&1; then cat "$dest/log"; exit 1; fi
-grep -q '0 passed; 17 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
-for method in 'Box::fill' 'Box::each'; do test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge 2 || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done
+if "$dest/Less/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
+grep -q '0 passed; 21 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 5 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done

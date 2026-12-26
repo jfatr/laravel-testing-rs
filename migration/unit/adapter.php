@@ -1698,16 +1698,35 @@ function decodeBrowserBlob(string $encoded): string
 // of each variable; a negative one is where an unpacked list starts, counted from -1.
 function byValue(mixed $object, string $method, array $passed): mixed
 {
-    if (!is_object($object) || !method_exists($object,$method) || preg_match('/^(?:App|Tests|Illuminate)\\\\/',$object::class)) return $object;
-    $function = new \ReflectionMethod($object,$method);
-    if ($function->isInternal()) return $object;
+    $real = $object;
+    if ($object instanceof \Mockery\LegacyMockInterface) {
+        // A mock writes nothing, but a partial one gives the class what the test does not expect.
+        $real = $object->mockery_getExpectationsFor($method) ? null :
+            (fn() => $this->_mockery_deferMissing ? $this->_mockery_partial ?? $this->_mockery_parentClass : null)->call($object);
+    }
+    if ($real && method_exists($real,$method)) keepsVariables(new \ReflectionMethod($real,$method),$passed);
+    return $object;
+}
+
+function byValueCall(\Closure $callable, array $passed): \Closure
+{
+    $function = new \ReflectionFunction($callable);
+    if (!$function->isAnonymous() && ($class=$function->getClosureScopeClass()) && $class->hasMethod($function->name))
+        keepsVariables($class->getMethod($function->name),$passed);
+    return $callable;
+}
+
+// Only of the classes that a test may call for being of its packages or of its own namespaces.
+function keepsVariables(\ReflectionMethod $function, array $passed): void
+{
+    $class = $function->class;
+    if ($function->isInternal() || !str_contains($class,'\\') || preg_match('/^(?:App|Tests|Illuminate|PestRustUnit)\\\\/',$class)) return;
     foreach ($function->getParameters() as $i=>$parameter) {
         if (!$parameter->isPassedByReference()) continue;
-        foreach ($passed as $at) if ($at===$parameter->getName() || (is_int($at) &&
+        foreach ($passed as $at) if ($at===$parameter->name || (is_int($at) &&
             ($at===$i || ($at>$i && $parameter->isVariadic()) || ($at<0 && ($i>=-1-$at || $parameter->isVariadic())))))
-            throw new \Error('reference parameter of '.$object::class."::$method");
+            throw new \Error("reference parameter of $class::{$function->name}");
     }
-    return $object;
 }
 
 // getFile() is of more classes than those of errors: a file response answers with an object.

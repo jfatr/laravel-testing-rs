@@ -5769,7 +5769,7 @@ final class PestCompiler
     private function compileFile(string $source, string $prefix, ?string $path, ?array $tree = null): array
     {
         global $parser;
-        $this->sourceHashes = $this->listedSources = [];
+        $this->sourceHashes = $this->listedSources = $this->packageNames = $this->calledNames = [];
         $this->snapshots = ['',0,0,''];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;

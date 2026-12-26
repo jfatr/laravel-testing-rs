@@ -177,18 +177,23 @@ trait UnitPackages
         }
     }
 
-    // The same for a method of an object, whose class only PHP knows. byValue() in the adapter fails the case.
+    // The same for a method of an object and for a callable, whose class only PHP knows. byValue() and
+    // byValueCall() in the adapter fail the case.
     private function checksArguments(string $target, $x): string
     {
-        if (!$this->calledNames || !$x instanceof E\MethodCall || !$x->name instanceof Identifier || $target!=='$args[0]->'.$x->name ||
-            ($x->var instanceof E\Variable && $x->var->name==='this')) return $target;
+        $callable = $target==='asClosure($args[0])';
+        if (!$this->calledNames || (!$callable && (!$x instanceof E\MethodCall || !$x->name instanceof Identifier || $target!=='$args[0]->'.$x->name ||
+            // (fn() => $this->secret)->call($object) is of the test, and native-steps.php knows it by its shape.
+            $x->var instanceof E\Closure || $x->var instanceof E\ArrowFunction || ($x->var instanceof E\Variable && $x->var->name==='this')))) return $target;
         $passed = [];
         foreach ($x->args as $i=>$arg) if ($arg instanceof PhpParser\Node\Arg) {
             if ($arg->unpack) $passed[] = -1-$i;
             elseif ($arg->value instanceof E\Variable || $arg->value instanceof E\ArrayDimFetch || $arg->value instanceof E\PropertyFetch ||
                 $arg->value instanceof E\StaticPropertyFetch) $passed[] = $arg->name ? "'".$arg->name."'" : $i;
         }
-        return $passed ? "byValue(\$args[0],'".$x->name."',[".implode(',',$passed)."])->".$x->name : $target;
+        if (!$passed) return $target;
+        $list = '['.implode(',',$passed).']';
+        return $callable ? "byValueCall($target,$list)" : "byValue(\$args[0],'".$x->name."',$list)->".$x->name;
     }
 
     // A package keeps its settings in the container and in facades: its cases boot the application.
