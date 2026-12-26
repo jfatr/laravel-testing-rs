@@ -2334,7 +2334,10 @@ fn php_place(rust: &str, line: usize, file: &str) -> Option<(usize, String)> {
         } else if started && !text.starts_with("#[") {
             // The function that has the line is not a test.
             return None;
-        } else if text.starts_with("fn ") || text.starts_with("pub fn ") {
+        } else if (text.starts_with("fn ") || text.starts_with("pub fn "))
+            // A method of a php_class! is inside the test.
+            && !text.contains("(this")
+        {
             started = true;
         } else if step.is_none()
             && let Some((number, php)) = comment
@@ -4044,6 +4047,14 @@ mod tests {
     }
 
     // The cache gives a library that another output compiled, with the paths of that one.
+    #[test]
+    fn a_line_below_a_class_of_the_test_leads_to_its_php() {
+        let rust = "// it sends (SumTest.php:9)\npub fn it_sends() {\n    // L11: $client = new class {};\n    let client = php_class!(() {\n        pub fn send(this, id: \"int\") {}\n        });\n    // L15: expect($client)->toBeNull();\n    checks();\n}\n";
+        let place = |line| super::php_place(rust, line, "tests/SumTest.php");
+        assert_eq!(place(8), Some((15, "expect($client)->toBeNull();".into())));
+        assert_eq!(place(6), Some((11, "$client = new class {};".into())));
+    }
+
     #[test]
     fn a_place_of_another_output_is_read_in_this_one() {
         let dir = tempfile::tempdir().unwrap();
