@@ -426,7 +426,8 @@ final class Program
             ["expect(fn () => {$box}->fail('no way'))->toThrow('no');","expect(fn () => {$box}->fail('no way'))->toThrow('yes');"],
             ["expect(fn () => {$box}->check(9))->toThrow(\\App\\Fz\\Oops::class, 'too big: 9');","expect(fn () => {$box}->check(3))->toThrow(\\App\\Fz\\Oops::class);"],
             ["expect(fn () => {$box}->check(4))->not->toThrow(\\App\\Fz\\Oops::class);","expect(fn () => {$box}->check(6))->not->toThrow(\\App\\Fz\\Oops::class);"],
-            ["expect(function () use ($box) { {$box}->add(1); throw new \\LogicException('x'); })->toThrow(\\LogicException::class);","expect(function () use ($box) { {$box}->add(1); })->toThrow(\\LogicException::class);"],
+            // The recorder does not run the closure, so what it writes must stay in it.
+            ["expect(function () use ($box) { \$b = clone $box; \$b->add(1); throw new \\LogicException('x'); })->toThrow(\\LogicException::class);","expect(function () use ($box) { \$b = clone $box; \$b->add(1); })->toThrow(\\LogicException::class);"],
         ])];
         if (!str_starts_with($box,'$')) $this->kinds[$n][4]=["expect(fn () => {$box}->fail('no'))->toThrow(\\App\\Fz\\Oops::class);","expect(fn () => {$box}->check(1))->toThrow(\\App\\Fz\\Oops::class);"];
         if ($this->caught) $this->safe[$n]=true;
