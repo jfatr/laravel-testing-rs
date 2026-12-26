@@ -87,14 +87,14 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     try {
         $test->open($path,$shared ? null : $worker->application());
     } catch (\Throwable $error) {
-        if ($permit) fclose($permit);
+        if ($permit) release($permit);
         throw $error;
     }
     return new OctaneCase($test,static function () use ($test,$permit,$tia,$record,$path): void {
         try {
             $test->close();
         } finally {
-            if ($permit) fclose($permit);
+            if ($permit) release($permit);
             if ($tia!==null) $record($path);
         }
     });

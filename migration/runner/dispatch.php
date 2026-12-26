@@ -6,7 +6,8 @@ namespace PestRustUnit;
 require_once __DIR__.'/crash.php';
 
 // One parent watches idle sockets. An active child owns the only reader for
-// its slot. A notification socket reaches EOF on both normal and fatal exits.
+// its slot. A notification socket reaches EOF on both normal and fatal exits, unless
+// the case left a program running: it inherits that socket. So ask for the child as well.
 //
 // A slot never waits for the longest case of a batch. When a binary has no more
 // cases to begin it says so on its descriptor 3 and gives its slots back, and the
@@ -39,8 +40,21 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
             }
             $write = $except = null;
-            if (stream_select($read,$write,$except,$waiting ? 0 : null,$waiting ? ($poll ? 2000 : 10000) : null)===false) {
+            $pause = $waiting ? ($poll ? 2000 : 10000) : ($children ? 100_000 : null);
+            if (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
                 throw new \RuntimeException('Cannot monitor workers');
+            }
+            foreach (array_keys($children) as $i) {
+                $ok = waitForSlot($children[$i]['pid'],isset($read["child $i"]));
+                if ($ok===null) continue;
+                if (!$ok) {
+                    $success = false;
+                    // The results of the cases do not tell this: the summary names the batch.
+                    if ($children[$i]['record']) touch($children[$i]['record'].'.broken');
+                }
+                fclose($children[$i]['notify']);
+                closeSlot($children[$i],$ok);
+                unset($children[$i],$read["child $i"]);
             }
             foreach ($read as $key=>$stream) {
                 [$kind,$i] = $words = explode(' ',$key);
@@ -51,19 +65,6 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     }
                     if (!finishBatch($batches[$i])) $success = false;
                     unset($batches[$i]);
-                } elseif ($kind==='child') {
-                    $ok = waitForSlot($children[$i]['pid']);
-                    if (!$ok) {
-                        $success = false;
-                        // The results of the cases do not tell this: the summary names the batch.
-                        if ($children[$i]['record']) touch($children[$i]['record'].'.broken');
-                    }
-                    fclose($stream);
-                    if ($children[$i]['output']) {
-                        if ($ok) @fwrite($children[$i]['output'],"ok\n");
-                        fclose($children[$i]['output']);
-                    }
-                    unset($children[$i]);
                 } elseif (!isset($children[$i]) && isset($batches[$words[2]])) {
                     $batch = $batches[$words[2]];
                     $in = $out = stream_socket_accept($stream,0);
@@ -74,14 +75,13 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     if (!$pid) {
                         fclose($watch);
                         foreach ($batches as $other) foreach ([$other['signal'],...$other['listeners']] as $fd) fclose($fd);
-                        foreach ($children as $child) foreach (array_filter([$child['notify'],$child['output']]) as $fd) fclose($fd);
+                        foreach ($children as $child) foreach ([$child['notify'],$child['output']] as $fd) fclose($fd);
                         serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
                     }
                     fclose($notify);
                     // Only the child knows which case it got. One that runs alone ends with this process's ok.
-                    $shared = $batch['reuse'] && empty($batch['alone']);
-                    if ($shared) fclose($out);
-                    $children[$i] = ['pid'=>$pid,'record'=>$batch['record'] ?? null,'notify'=>$watch,'output'=>$shared ? null : $out];
+                    $children[$i] = ['pid'=>$pid,'record'=>$batch['record'] ?? null,'notify'=>$watch,'output'=>$out,
+                        'shared'=>$batch['reuse'] && empty($batch['alone'])];
                 }
             }
         }
@@ -91,7 +91,8 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             finishBatch($batch);
         }
         foreach ($children as $child) {
-            foreach (array_filter([$child['notify'],$child['output']]) as $fd) fclose($fd);
+            fclose($child['notify']);
+            closeSlot($child,false);
             if (!waitForSlot($child['pid'])) $success = false;
         }
     }
@@ -187,11 +188,22 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
     exit(0);
 }
 
-function waitForSlot(int $pid): bool
+// The test binary waits for the end of this connection, which a program that the case left running
+// holds too: closing it here is not enough.
+function closeSlot(array $child, bool $ok): void
+{
+    if ($ok && !$child['shared']) @fwrite($child['output'],"ok\n");
+    @stream_socket_shutdown($child['output'],STREAM_SHUT_RDWR);
+    fclose($child['output']);
+}
+
+// Whether the slot ended well, or null when it still runs and nobody asked to wait.
+function waitForSlot(int $pid, bool $wait = true): ?bool
 {
     do {
-        $done = pcntl_waitpid($pid,$status);
+        $done = pcntl_waitpid($pid,$status,$wait ? 0 : WNOHANG);
     } while ($done===-1 && pcntl_get_last_error()===PCNTL_EINTR);
+    if ($done===0) return null;
     $own = $done===$pid && pcntl_wifsignaled($status);
     // A slot whose case had a PHP process of its own exits with 128 and the signal that ended it.
     $signal = $own ? pcntl_wtermsig($status) : ($done===$pid && pcntl_wifexited($status) ? pcntl_wexitstatus($status)-128 : 0);

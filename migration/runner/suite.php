@@ -180,6 +180,11 @@ final class Suite
         $server = $connection->getConfig('host').':'.$connection->getConfig('port');
         $lock = fopen(dirname(self::temporaryDirectory(),2).'/laravel-testing-'.hash('xxh128',$server.'/'.self::config()['database']).'.lock','c');
         if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) throw new \RuntimeException('Another run is using the database '.self::config()['database']);
+        // A program that a case left running has this lock too: end it for both.
+        $process = getmypid();
+        register_shutdown_function(static function () use ($lock,$process): void {
+            if (getmypid()===$process) flock($lock,LOCK_UN);
+        });
         $pdo = self::maintenance($app);
         $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
         $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
