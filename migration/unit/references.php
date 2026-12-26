@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-use PhpParser\Node\{Expr as E, Stmt as T, Name, Identifier};
+use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Name, Identifier};
 
 trait UnitReferences
 {
@@ -124,25 +124,41 @@ trait UnitReferences
     // Pass the property of a persistent cell, not a local in the adapter.
     private function outputCall(E\FuncCall $call,array $outputs): string
     {
-        return $this->outputArguments($call,$outputs,$this->value($call->name),'asClosure($args[0])');
+        $written=[];
+        foreach ($call->args as $i=>$argument) {
+            must(!$argument instanceof PhpParser\Node\Arg || !$argument->name,$argument,'positional output call');
+            if (isset($outputs[$i])) $written[$i]=true;
+        }
+        return $this->outputArguments($call,$written,[$this->value($call->name)],'asClosure($args[0])');
     }
 
-    private function outputArguments(E\FuncCall|E\MethodCall $call,array $outputs,string $receiver,string $target,array $names=[]): string
+    /** @param array<int,true> $outputs the arguments of the call that it can write */
+    private function outputArguments(E\FuncCall|E\MethodCall|E\StaticCall $call,array $outputs,array $values,string $target): string
     {
-        $values=[$receiver];
         $slots=[];
+        $written=[];
         foreach ($call->args as $i=>$argument) {
-            must($argument instanceof PhpParser\Node\Arg && !$argument->byRef && !$argument->unpack &&
-                (!$argument->name || in_array((string)$argument->name,$names,true)),$argument,'positional output call');
+            must($argument instanceof PhpParser\Node\Arg && !$argument->byRef && !$argument->unpack,$argument,'positional output call');
             $arg=$argument->value;
-            $slot=($argument->name ? $argument->name.': ' : '').'$args['.($i+1).']';
-            if (!isset($outputs[$argument->name ? array_search((string)$argument->name,$names,true) : $i])) {
+            $slot=($argument->name ? $argument->name.': ' : '').'$args['.count($values).']';
+            if (!isset($outputs[$i])) {
                 $values[]=$this->value($arg);
                 $slots[]=$slot;
                 continue;
             }
-            must($arg instanceof E\Variable && is_string($name=$arg->name) &&
-                (!isset($this->references[$name]) || str_starts_with($this->references[$name],'_promoted_')),$arg,'local output argument');
+            must($this->outputTarget($arg),$arg,'local output argument');
+            $name=$arg instanceof E\Variable ? $arg->name : null;
+            // A shared variable, a property and an entry keep their place: they get the value after the call.
+            if ($name===null || (isset($this->references[$name]) && !str_starts_with($this->references[$name],'_promoted_'))) {
+                $value=$name===null ? $this->value(new E\BinaryOp\Coalesce($arg,new E\ConstFetch(new Name('null')))) :
+                    (isset($this->variables[$name]) ? $this->localValue($name) : 'Null');
+                $cell='_output_'.count($this->lines);
+                $this->lines[]="let $cell = ".$this->invoke('(object)["value"=>$args[0]]',[$value]).';';
+                $written[]=[$arg,$cell];
+                $slots[]=$slot.'->value';
+                $values[]=$cell.'.clone()';
+                continue;
+            }
             if (!str_starts_with($this->variables[$name] ?? '','_promoted_')) {
                 $cell=$this->invoke('(object)["value"=>$args[0]]',[isset($this->variables[$name])?$this->localValue($name):'Null']);
                 $local='_promoted_'.count($this->lines);
@@ -152,7 +168,76 @@ trait UnitReferences
             $slots[]=$slot.'->value';
             $values[]=$this->variables[$name].'.clone()';
         }
-        return $this->invoke($target.'('.implode(',',$slots).')',$values);
+        $code=$this->checksArguments($target,$call,$outputs).'('.implode(',',$slots).')';
+        if (!$written) return $this->invoke($code,$values);
+        // What it wrote before an exception stays written, so the exception waits for the assignments.
+        $ended=$this->invoke('(static function(array $args) { try { return ['.$code.',null]; } catch (\Throwable $error) { '.
+            'if ($error===Registry::$failure) throw $error; return [null,$error]; } })($args)',$values);
+        $pair='_ended_'.count($this->lines);
+        $this->lines[]="let $pair = $ended;";
+        foreach ($written as [$arg,$cell]) {
+            $value=$this->invoke('$args[0]->value',[$cell.'.clone()']);
+            $this->statement(new T\Expression(new E\Assign($arg,new E\Variable('written',['rustReceiver'=>$value.'.clone()']))));
+        }
+        return $this->invoke('(static function(array $ended) { if ($ended[1]) throw $ended[1]; return $ended[0]; })($args[0])',[$pair.'.clone()']);
+    }
+
+    // What a call can write and Rust can write again after it, without computing anything twice.
+    private function outputTarget($arg): bool
+    {
+        if ($arg instanceof E\Variable) return is_string($arg->name) && $arg->name!=='this';
+        if ($arg instanceof E\PropertyFetch) return $arg->name instanceof Identifier && $arg->var instanceof E\Variable && is_string($arg->var->name);
+        for ($root=$arg;$root instanceof E\ArrayDimFetch;$root=$root->var)
+            if (!$root->dim instanceof E\Variable && !$root->dim instanceof S\String_ && !$root->dim instanceof S\Int_) return false;
+        return $root!==$arg && $root instanceof E\Variable && is_string($root->name) && $root->name!=='this';
+    }
+
+    /**
+     * The arguments of a call that these signatures, or any method of the application with its name, take by reference.
+     *
+     * @return array<int,true>
+     */
+    private function outputPositions(E\MethodCall|E\StaticCall|E\NullsafeMethodCall $call,?array $signatures=null): array
+    {
+        if (!$call->name instanceof Identifier || $call->isFirstClassCallable()) return [];
+        $outputs=[];
+        foreach ($call->args as $i=>$argument) {
+            // Nothing after a spread has a known place.
+            if (!$argument instanceof PhpParser\Node\Arg || $argument->unpack) return [];
+            if (!$argument->value instanceof E\Variable && !$argument->value instanceof E\ArrayDimFetch && !$argument->value instanceof E\PropertyFetch) continue;
+            foreach ($signatures ??= $this->referenceMethods()[strtolower((string)$call->name)] ?? [] as $signature) {
+                $at=$argument->name ? array_search((string)$argument->name,$signature['names'],true) : $i;
+                if ($at===false) continue;
+                $last=array_key_last($signature['positions']);
+                if (isset($signature['positions'][$at]) || ($at>$last && $signature['positions'][$last])) $outputs[$i]=true;
+            }
+        }
+        return $outputs;
+    }
+
+    /** @var array<string,array<string,list<array>>> by application and method */
+    private array $referenceMethods=[];
+
+    /** @return array<string,list<array{names:list<string>,positions:array<int,bool>}>> those of the application with a parameter by reference */
+    private function referenceMethods(): array
+    {
+        $found=&$this->referenceMethods[$folder=$this->applicationRoot.'/app'];
+        if ($found!==null) return $found;
+        $found=[];
+        foreach ($this->serviceOutputs as $methods) foreach ($methods as $method=>$signature) $found[$method][]=$signature;
+        if ($this->applicationRoot===null || !is_dir($folder)) return $found;
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder,FilesystemIterator::SKIP_DOTS)) as $file) {
+            if ($file->getExtension()!=='php' || !preg_match('~&\s*(?:\.\.\.\s*)?\$~',$code=file_get_contents($file->getPathname()))) continue;
+            preg_match_all('~\bfunction\s+&?\s*(\w+)\s*(\((?:[^()\'"]|\'[^\']*\'|"[^"]*"|(?2))*+\))~',$code,$methods,PREG_SET_ORDER);
+            foreach ($methods as [,$method,$list]) {
+                // Each variable of the list is a parameter: defaults are constant.
+                preg_match_all('~(&\s*)?(\.\.\.\s*)?\$(\w+)~',$list,$parameters,PREG_SET_ORDER);
+                $positions=[];
+                foreach ($parameters as $i=>$parameter) if ($parameter[1]!=='') $positions[$i]=$parameter[2]!=='';
+                if ($positions) $found[strtolower($method)][]=['names'=>array_column($parameters,3),'positions'=>$positions];
+            }
+        }
+        return $found;
     }
 
     // An initialized counter shared by non-static callbacks through
@@ -271,7 +356,18 @@ trait UnitReferences
             if ($node instanceof E\BinaryOp\BooleanAnd || $node instanceof E\BinaryOp\BooleanOr) {
                 foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->right,E\PostInc::class) as $inc)
                     if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
+            // What an expression writes only on some paths is written in a block of Rust, and read after it.
+            yield from $this->writes(match (true) {
+                $node instanceof E\BinaryOp\BooleanAnd, $node instanceof E\BinaryOp\BooleanOr, $node instanceof E\BinaryOp\Coalesce=>$node->right,
+                $node instanceof E\AssignOp\Coalesce=>$node->expr,
+                $node instanceof E\Match_=>array_map(static fn($arm)=>[array_slice($arm->conds ?? [],0),$arm->body],$node->arms),
+                $node instanceof E\MethodCall, $node instanceof E\NullsafeMethodCall=>$this->afterNullsafe($node) ? $node->args : [],
+                default=>[],
+            },true);
+            if (($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) && $this->afterNullsafe($node)) yield from $this->writes($node,true);
             }
+            if ($node instanceof T\If_ || $node instanceof T\While_ || $node instanceof T\Do_ || $node instanceof T\For_ || $node instanceof T\Foreach_ ||
+                $node instanceof T\TryCatch || $node instanceof T\Switch_ || $node instanceof E\Ternary) yield from $this->writes($node,true);
             if ($node instanceof T\TryCatch) {
                 yield from $this->tryWrites($node->stmts);
                 if ($node->finally) yield from $this->tryWrites($node->finally->stmts);
@@ -294,6 +390,42 @@ trait UnitReferences
         }
     }
 
+    // The functions of PHP that change their first argument.
+    private const array WRITES_FIRST=['array_pop','array_shift','array_push','array_unshift','array_splice','array_walk','sort','rsort','usort','uasort','uksort',
+        'ksort','krsort','asort','arsort','natsort','natcasesort','shuffle','settype','data_set','data_forget'];
+
+    /** The variables that these expressions write in this function; with $calls, only those that calls of the application do. */
+    private function writes($node,bool $calls=false): iterable
+    {
+        if (is_array($node)) {
+            foreach ($node as $child) yield from $this->writes($child,$calls);
+            return;
+        }
+        if (!$node instanceof PhpParser\Node || $node instanceof PhpParser\Node\FunctionLike || $node instanceof T\Class_) return;
+        $targets=[];
+        if (!$calls && ($node instanceof E\Assign || $node instanceof E\AssignOp || $node instanceof E\PreInc || $node instanceof E\PostInc ||
+            $node instanceof E\PreDec || $node instanceof E\PostDec)) $targets[]=$node->var;
+        if ($node instanceof E\MethodCall || $node instanceof E\StaticCall || $node instanceof E\NullsafeMethodCall)
+            foreach ($this->outputPositions($node) as $i=>$_) $targets[]=$node->args[$i]->value;
+        if ($node instanceof E\FuncCall && $node->name instanceof E\Variable && is_string($node->name->name))
+            foreach ($this->outputClosures[$node->name->name] ?? [] as $i=>$_) $targets[]=$node->args[$i]->value ?? null;
+        if (!$calls && called($node,self::WRITES_FIRST) && ($node->args[0] ?? null) instanceof PhpParser\Node\Arg) $targets[]=$node->args[0]->value;
+        while ($targets) {
+            $target=array_pop($targets);
+            while ($target instanceof E\ArrayDimFetch) $target=$target->var;
+            if ($target instanceof E\List_) foreach ($target->items as $item) $targets[]=$item?->value;
+            elseif ($target instanceof E\Variable && is_string($target->name) && $target->name!=='this') yield $target->name;
+        }
+        foreach ($node->getSubNodeNames() as $key) yield from $this->writes($node->$key,$calls);
+    }
+
+    // Whether a null before ?-> in the chain leaves the call out, with its arguments.
+    private function afterNullsafe(E $call): bool
+    {
+        for ($node=$call;$node instanceof E\MethodCall || $node instanceof E\PropertyFetch || $node instanceof E\ArrayDimFetch;$node=$node->var);
+        return $node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch;
+    }
+
     private function tryWrites(array $body): iterable
     {
         foreach ($body as $inner) {
@@ -307,8 +439,15 @@ trait UnitReferences
         }
     }
 
+    /** @var array<string,array<int,PhpParser\Node\Param>> the parameters by reference of the closures that the variables of this function have */
+    private array $outputClosures = [];
+
     private function prepareReferences(array $body, array $inherited = []): void
     {
+        $this->outputClosures = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($body,E\Assign::class) as $set)
+            if ($set->expr instanceof E\Closure && $set->var instanceof E\Variable && is_string($set->var->name) &&
+                ($outputs=array_filter($set->expr->params,static fn($param)=>$param->byRef))) $this->outputClosures[$set->var->name] = $outputs;
         $this->markCounters($body);
         $this->references = $inherited;
         foreach ($this->referenceNames($body) as $name) {

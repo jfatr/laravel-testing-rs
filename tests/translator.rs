@@ -511,7 +511,8 @@ it('calls a closure on an object', function () { $end = '!'; expect((fn ($end) =
     let home = code("HomeTest.rs");
     for call in [
         r#"by_value(&box_, "fill", list![0]).fill(&rows)"#,
-        r#"by_value(receiver.attr("next"), "fill", list![0]).fill(&rows)"#,
+        // Of an unknown class, and one of the application writes in it: Rust gets what the call wrote.
+        r#"rows.set(output.attr("value").now())"#,
         "by_value_call(fill.closure(), list![0]).apply(args![&rows])",
         ".call_(BillingBox::new(), &end)",
     ] {

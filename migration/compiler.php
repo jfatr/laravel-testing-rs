@@ -484,16 +484,16 @@ final class PestCompiler
                 $owner=$this->fixtureReceivers[$receiverKey] ?? null;
             }
             $signature=$owner===null ? null : $this->serviceOutputs[$owner][strtolower((string)$x->name)] ??
-                $this->applicationOutputs($owner,(string)$x->name,$x);
-            if ($signature) {
+                $this->applicationOutputs($owner,(string)$x->name);
+            if ($signature && ($outputs=$this->outputPositions($x,[$signature]))) {
                 $this->sourceHashes[$owner]=$signature['hash'];
-                $outputs=$signature['positions'];
-                foreach ($outputs as $i=>$variadic) if ($variadic) {
-                    for ($j=$i+1;$j<count($x->args);++$j) $outputs[$j]=true;
-                }
-                return $this->outputArguments($x,$outputs,$values[0],$target,$signature['names']);
+                return $this->outputArguments($x,$outputs,$values,$target);
             }
+            // Of an object of unknown class, only the name of the method is known.
+            if ($owner===null && ($outputs=$this->outputPositions($x))) return $this->outputArguments($x,$outputs,$values,$target);
         }
+        if ($x instanceof E\StaticCall && $x->name instanceof Identifier && ($outputs=$this->outputPositions($x)))
+            return $this->outputArguments($x,$outputs,$values,$target);
         $parts = $this->arguments($x,$values);
         return $this->invoke($this->checksArguments($target,$x).'('.$parts.')',$values);
     }

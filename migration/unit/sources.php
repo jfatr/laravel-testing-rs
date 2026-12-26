@@ -12,23 +12,9 @@ trait UnitSources
 
     // By-reference parameters of an application method, read on demand through
     // its PSR-4 path. Calls that pass something other than a local stay as they are.
-    private function applicationOutputs(string $owner,string $method,E\MethodCall $call): ?array
+    private function applicationOutputs(string $owner,string $method): ?array
     {
-        if ($this->applicationRoot===null || !str_starts_with($owner,'App\\')) return null;
-        $signature=$this->applicationMethod($owner,strtolower($method));
-        if (!$signature) return null;
-        $seen=false;
-        foreach ($call->args as $i=>$argument) {
-            if (!$argument instanceof PhpParser\Node\Arg || $argument->unpack) return null;
-            if ($argument->name) $i=array_search((string)$argument->name,$signature['names'],true);
-            if ($i===false) return null;
-            if (!isset($signature['positions'][$i])) continue;
-            $name=$argument->value instanceof E\Variable ? $argument->value->name : null;
-            if (!is_string($name) || $name==='this' ||
-                (isset($this->references[$name]) && !str_starts_with($this->references[$name],'_promoted_'))) return null;
-            $seen=true;
-        }
-        return $seen ? $signature : null;
+        return $this->applicationRoot!==null && str_starts_with($owner,'App\\') ? $this->applicationMethod($owner,strtolower($method)) : null;
     }
 
     private function applicationMethod(string $owner,string $method): ?array

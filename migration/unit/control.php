@@ -45,8 +45,9 @@ trait UnitControl
         foreach ($arms as [$lines,$result,$locals]) {
             if ($outputs) {
                 $values = [$result];
-                foreach ($outputs as $name=>$_) $values[] = $locals[$name].'.clone()';
-                $result = '('.implode(',',$values).')';
+                $read = '';
+                foreach ($outputs as $name=>$_) $values[] = $this->bindingValue($locals[$name],$read);
+                $result = $read.'('.implode(',',$values).')';
             }
             $blocks[] = "{\n".implode("\n",$lines)."\n".$result."\n}";
         }
@@ -106,6 +107,8 @@ trait UnitControl
             if (!$node->name instanceof Identifier) return null;
             $code .= ($node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch ? '?->' : '->').$node->name;
             if ($node instanceof E\PropertyFetch || $node instanceof E\NullsafePropertyFetch) continue;
+            // What it writes comes back in another call.
+            if ($this->outputPositions($node)) return null;
             if ($node->isFirstClassCallable() || preg_match('/^(?:assert|should|expect|and$)/i',(string)$node->name)) return null;
             $list = [];
             foreach ($node->args as $arg) {
@@ -356,11 +359,22 @@ trait UnitControl
         $this->lines[$start] = 'let ('.implode(',',$outputs).',) = '.$this->lines[$start];
         foreach ($ends as $line=>$scope) {
             $values = [];
-            foreach ($outputs as $name=>$local) $values[] = $scope[$name].'.clone()';
-            $this->lines[$line] = '('.implode(',',$values).',) }';
+            $read = '';
+            foreach ($outputs as $name=>$local) $values[] = $this->bindingValue($scope[$name],$read);
+            $this->lines[$line] = $read.'('.implode(',',$values).',) }';
         }
         $this->lines[count($this->lines)-1] .= ';';
         $this->variables = $outputs + $this->variables;
+    }
+
+    // The value of a local that leaves a block. A cell that PHP writes stays in the block: $read has the code that reads it.
+    private function bindingValue(string $local, string &$read): string
+    {
+        if (!str_starts_with($local,'_promoted_')) return $local.'.clone()';
+        $at = count($this->lines);
+        $value = $this->invoke('$args[0]->value',[$local.'.clone()']);
+        $read .= implode("\n",array_splice($this->lines,$at))."\n";
+        return $value.'.clone()';
     }
 
     // Only locals initialized before the loop have a value on the zero-trip path.
@@ -428,7 +442,9 @@ trait UnitControl
             if (!isset($this->variables[$name])) throw new DomainException('undefined loop state '.$name);
             $value = $this->variables[$name];
             $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) ? '' : 'mut ';
-            $this->lines[$start] = "let $mut$slot = ".$outer[$name].".clone();\n".$this->lines[$start];
+            $read = '';
+            $input = $this->bindingValue($outer[$name],$read);
+            $this->lines[$start] = $read."let $mut$slot = $input;\n".$this->lines[$start];
             if ($value === $slot) continue;
             // A nested loop returning its private state directly can transfer
             // ownership in both directions. Keep copies for aliases and joins.
@@ -777,6 +793,8 @@ trait UnitControl
 
     private function forgetWrites($stmt): void
     {
+        // Every write goes to a cell that has its place outside of the block.
+        $cells = $this->references+array_filter($this->variables,static fn($local)=>str_starts_with((string)$local,'_promoted_'));
         $finder = new PhpParser\NodeFinder;
         $nodes = is_array($stmt) ? $stmt : [$stmt];
         foreach ($finder->find($nodes,static fn($n)=>$n instanceof E\Assign || $n instanceof E\AssignOp ||
@@ -791,20 +809,20 @@ trait UnitControl
             // The local holding that handle remains valid outside the block.
             $targets = array_filter($targets,static fn($target)=>!$target instanceof E\PropertyFetch);
             foreach ($finder->findInstanceOf($targets,E\Variable::class) as $var) {
-                if (is_string($var->name) && !isset($this->references[$var->name])) unset($this->variables[$var->name]);
+                if (is_string($var->name) && !isset($cells[$var->name])) unset($this->variables[$var->name]);
             }
         }
         foreach ($finder->findInstanceOf($nodes,E\FuncCall::class) as $call) {
             if (called($call,['parse_str']) && ($call->args[1]->value ?? null) instanceof E\Variable &&
-                is_string($call->args[1]->value->name) && !isset($this->references[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
+                is_string($call->args[1]->value->name) && !isset($cells[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
             // These write their first argument. Without this, every iteration
             // starts again from the value before the loop.
             if (called($call,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget']) &&
                 ($call->args[0]->value ?? null) instanceof E\Variable && is_string($name=$call->args[0]->value->name) &&
-                !isset($this->references[$name])) unset($this->variables[$name]);
+                !isset($cells[$name])) unset($this->variables[$name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Catch_::class) as $catch) {
-            if ($catch->var && !isset($this->references[$catch->var->name])) unset($this->variables[$catch->var->name]);
+            if ($catch->var && !isset($cells[$catch->var->name])) unset($this->variables[$catch->var->name]);
         }
         foreach ($finder->findInstanceOf($nodes,T\Foreach_::class) as $loop) {
             $targets = array_filter([$loop->keyVar,$loop->valueVar]);

@@ -179,14 +179,15 @@ trait UnitPackages
 
     // The same for a method of an object and for a callable, whose class only PHP knows. byValue() and
     // byValueCall() in the adapter fail the case.
-    private function checksArguments(string $target, $x): string
+    private function checksArguments(string $target, $x, array $outputs = []): string
     {
         $callable = $target==='asClosure($args[0])';
         if (!$this->calledNames || (!$callable && (!$x instanceof E\MethodCall || !$x->name instanceof Identifier || $target!=='$args[0]->'.$x->name ||
             // (fn() => $this->secret)->call($object) is of the test, and native-steps.php knows it by its shape.
             $x->var instanceof E\Closure || $x->var instanceof E\ArrowFunction || ($x->var instanceof E\Variable && $x->var->name==='this')))) return $target;
         $passed = [];
-        foreach ($x->args as $i=>$arg) if ($arg instanceof PhpParser\Node\Arg) {
+        // Rust gets what the call writes in $outputs.
+        foreach ($x->args as $i=>$arg) if ($arg instanceof PhpParser\Node\Arg && !isset($outputs[$i])) {
             if ($arg->unpack) $passed[] = -1-$i;
             elseif ($arg->value instanceof E\Variable || $arg->value instanceof E\ArrayDimFetch || $arg->value instanceof E\PropertyFetch ||
                 $arg->value instanceof E\StaticPropertyFetch) $passed[] = $arg->name ? "'".$arg->name."'" : $i;

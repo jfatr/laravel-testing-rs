@@ -682,7 +682,12 @@ closure creation. Supported writes include assignments, array appends
 and standalone increments and decrements. Unsetting a shared local,
 using it as a loop target or counter, and capturing an unavailable local
 require review. Helpers and callbacks support typed variadic parameters.
-Parameters passed by reference still require review.
+
+A method of the application can write its parameters by reference: a variable, an
+entry with a plain key or a property gets what the call wrote, also when the call is in
+a branch, a loop or a condition, or ends with an exception. When only PHP knows the class of the
+object, every method of `app/` with that name and a parameter by reference there counts.
+Other parameters passed by reference still require review.
 
 A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive
