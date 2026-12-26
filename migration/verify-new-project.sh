@@ -57,6 +57,15 @@ it('has a double of the files', function () {
     Illuminate\Support\Facades\File::shouldReceive('get')->once()->with('a')->andReturn('b');
     expect(Illuminate\Support\Facades\File::get('a'))->toBe('b');
 });
+it('compares the objects of an expected JSON', function () {
+    $id = Illuminate\Support\Str::uuid();
+    Illuminate\Support\Facades\Route::get('/id', fn () => ['id' => (string) $id, 'of' => ['id' => (string) $id]]);
+    $this->getJson('/id')->assertJson(['of' => ['id' => $id]])->assertExactJson(['id' => $id, 'of' => ['id' => $id]]);
+});
+it('has the environment that it says', function () {
+    app()['env'] = 'screenshots';
+    expect(app()->environment())->toBe('screenshots');
+});
 it('checks a view without a request', function () {
     $view = $this->blade('<b>{{ $name }}</b> <i>{{ $other }}</i>', ['name' => 'Ana', 'other' => 'Eva']);
     $view->assertSee('Ana');
@@ -65,6 +74,11 @@ it('checks a view without a request', function () {
 // The translator has no form for `extract`.
 it('has no translation', function () { extract(['name' => 'Ana']); User::factory()->create(['name' => $name]); expect(User::where('name', 'Ana')->count())->toBe(1); });
 it('fails and lets the others go on', function () { extract(['two' => 2]); expect($two)->toBe(3); });
+PHP
+cat > tests/Feature/CoversTest.php <<'PHP'
+<?php
+covers(App\Models\User::class);
+it('covers a class and has no translation', function () { extract(['two' => 2]); expect($two)->toBe(2); });
 PHP
 cat > tests/Feature/ClassTest.php <<'PHP'
 <?php
@@ -120,7 +134,7 @@ foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 17) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 20) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'PHP ran them whole')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare SQLite

@@ -2293,14 +2293,14 @@ impl Value {
     /// Assert that the JSON body contains these keys and values, among others.
     #[track_caller]
     pub fn assert_json(&self, expected: impl Into<Value>) -> &Self {
-        let (response, expected) = (self.response(), expected.into());
+        let (response, expected) = (self.response(), comparable(expected.into(), false));
         assert!(contains(response.json(), &expected), "expected the JSON response to contain {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
 
     #[track_caller]
     pub fn assert_exact_json(&self, expected: impl Into<Value>) -> &Self {
-        let (response, expected) = (self.response(), expected.into());
+        let (response, expected) = (self.response(), comparable(expected.into(), true));
         assert!(same_json(response.json(), &expected), "expected the JSON response to be exactly {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
@@ -2441,6 +2441,14 @@ pub fn loosely(actual: &Value, expected: &Value) -> bool {
             }
             _ => false,
         }
+}
+
+// The objects of an expected JSON, such as a UUID, as PHP compares them: by their JSON or by their text.
+fn comparable(expected: Value, json: bool) -> Value {
+    if holds_object(&expected) {
+        return Php::function("comparableJson", vec![("", Php::from(expected)), ("", Php::from(json))]).now();
+    }
+    expected
 }
 
 pub fn contains(actual: &Value, expected: &Value) -> bool {

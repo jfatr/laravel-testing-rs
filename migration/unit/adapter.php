@@ -1855,6 +1855,14 @@ function httpResponse(\Illuminate\Testing\TestResponse|\Livewire\Features\Suppor
     return $response;
 }
 
+// assertExactJson() compares what json_encode() writes, and assertJson() with ==, which takes the text of an object.
+function comparableJson(array $expected, bool $json): array
+{
+    if ($json) return json_decode(json_encode($expected,JSON_THROW_ON_ERROR),true,flags:JSON_THROW_ON_ERROR);
+    array_walk_recursive($expected,static function (mixed &$value): void { if ($value instanceof \Stringable) $value = (string)$value; });
+    return $expected;
+}
+
 function componentUnderTest(\Livewire\Features\SupportTesting\Testable|\Illuminate\Testing\TestView|\Illuminate\Testing\TestComponent $component): object
 {
     return $component;
@@ -2444,7 +2452,7 @@ final class FixtureEnvironment
     public static function applicationLabel(string $label): void
     {
         $app = \app();
-        if (!defined('UNIT_PRIVATE_TEMP') || !in_array($label,['testing','local','develop','development','staging','production'],true) ||
+        if (!defined('UNIT_PRIVATE_TEMP') || !preg_match('/^[\w.-]{1,40}$/D',$label) ||
             (self::$application===null ? $app['env']!=='testing' : self::$application!==$app)) {
             throw new \LogicException('Expected an isolated testing application');
         }

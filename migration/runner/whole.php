@@ -46,12 +46,14 @@ final class WholeTest
         static $ready = false;
         if ($ready) return;
         $ready = true;
-        // What Pest\Kernel::boot() does, without the classes and the files that Suite::loadContexts() has loaded.
+        // What Pest\Kernel::boot() does, with the output of the errors that end the process, and without the classes and the files that Suite::loadContexts() has loaded.
         $container = \Pest\Support\Container::getInstance();
         $container->add(\Pest\TestSuite::class,\Pest\TestSuite::getInstance())->add(\Symfony\Component\Console\Input\InputInterface::class,new \Symfony\Component\Console\Input\ArrayInput([]))
-            ->add(\Symfony\Component\Console\Output\OutputInterface::class,new \Symfony\Component\Console\Output\NullOutput)->add(\Pest\Support\Container::class,$container);
+            ->add(\Symfony\Component\Console\Output\OutputInterface::class,new \Symfony\Component\Console\Output\StreamOutput(STDERR))->add(\Pest\Support\Container::class,$container);
         foreach ((new \ReflectionClassConstant(\Pest\Kernel::class,'BOOTSTRAPPERS'))->getValue() as $bootstrapper)
             if (!in_array($bootstrapper,[\Pest\Bootstrappers\BootOverrides::class,\Pest\Bootstrappers\BootFiles::class],true)) $container->get($bootstrapper)->boot();
+        // The plugins, such as the one of covers() and mutates().
+        \Pest\Plugins\Actions\CallsBoot::execute();
         $events = Facade::instance();
         $events->registerSubscribers(new class implements FailedSubscriber {
             public function notify(Failed $event): void { WholeTest::$failure = $event->throwable()->asString(); }
