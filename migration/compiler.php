@@ -187,7 +187,7 @@ final class PestCompiler
             'DirectoryTree\\ImapEngine\\MessageParser','ZBateson\\MailMimeParser\\MailMimeParser',
             'Intervention\\Image\\ImageManager','Intervention\\Image\\Drivers\\Imagick\\Driver',
             'Intervention\\Image\\Drivers\\Gd\\Driver','Aws\\Exception\\AwsException','Symfony\\Component\\Yaml\\Yaml',
-            'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','Error','TypeError','ValueError',
+            'TCPDF','SimpleXMLElement','Imagick','ImagickDraw','ImagickPixel','ImagickException','DOMDocument','DOMXPath','DOMElement','Error','TypeError','ValueError','ArithmeticError','DivisionByZeroError','ArgumentCountError',
             'ExpoSDK\\Expo','GuzzleHttp\\Middleware','GuzzleHttp\\HandlerStack','GuzzleHttp\\Handler\\MockHandler','GuzzleHttp\\Client','GuzzleHttp\\Promise\\Create',
             'GuzzleHttp\\Psr7\\Request','GuzzleHttp\\Psr7\\Utils','GuzzleHttp\\Exception\\RequestException',
             'OpenSpout\\Common\\Entity\\Row','OpenSpout\\Common\\Entity\\Cell','Webklex\\PHPIMAP\\IMAP',
@@ -1883,7 +1883,7 @@ final class PestCompiler
                 if (($x->name instanceof E\Variable || called($x->name,['strtolower'])) &&
                     $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier &&
                     in_array((string)$x->var->name,['withData','expects','jsonApi','withHeader'],true)) {
-                    return $this->call('$args[0]->{match (strtolower($args[1])) { "get","post","put","patch","delete" => $args[1], default => throw new \\Error("Unknown request method") }}',
+                    return $this->call('$args[0]->{match (strtolower($args[1])) { "get","post","put","patch","delete" => $args[1], default => throw new \\PestRustUnit\\Stopped("Unknown request method") }}',
                         $x,[$this->value($x->var),$this->value($x->name)]);
                 }
                 $context = ($x->var instanceof E\Variable && $x->var->name==='this') ||
@@ -1891,7 +1891,7 @@ final class PestCompiler
                 $jsonHelper = ($context || $x->var instanceof E\Variable) && $x->name instanceof E\BinaryOp\Concat &&
                     $x->name->right instanceof S\String_ && $x->name->right->value==='Json';
                 if ($jsonHelper || ($context && $x->name instanceof E\Variable)) {
-                    $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\Error("Unknown JSON operation") }}';
+                    $target = '$args[0]->{match (strtolower($args[1])) { "getjson","postjson","putjson","patchjson","deletejson" => $args[1], default => throw new \\PestRustUnit\\Stopped("Unknown JSON operation") }}';
                     return $this->call($target,$x,[$this->value($x->var),$this->value($x->name)]);
                 }
                 if (!$context && $x->var instanceof E\Variable && $x->name instanceof E\Variable &&
@@ -2694,7 +2694,7 @@ final class PestCompiler
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             (string)$x->name==='seededAccounts' && !$x->args) {
             return $this->invoke('(is_string($args[0]) && is_subclass_of($args[0],\\Illuminate\\Database\\Seeder::class)'.
-                ' ? $args[0]::seededAccounts() : throw new \\Error("Expected seeder class"))',[$this->value($x->class)]);
+                ' ? $args[0]::seededAccounts() : throw new \\PestRustUnit\\Stopped("Expected seeder class"))',[$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             in_array((string)$x->name,['addGlobalScope','factory','withoutGlobalScopes'],true)) {
@@ -2715,14 +2715,14 @@ final class PestCompiler
             $values = [$this->value($x->class)];
             if ($args) $values[] = $this->value($args[0]);
             return $this->invoke('(is_string($args[0]) && enum_exists($args[0]) ? $args[0]::'.$x->name.
-                '('.($args?'$args[1]':'').') : throw new \\Error("Expected enum class"))',$values);
+                '('.($args?'$args[1]':'').') : throw new \\PestRustUnit\\Stopped("Expected enum class"))',$values);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier &&
             !$x->args && in_array((string)$x->name,['query','cases'],true)) {
             $base = (string)$x->name==='query' ? '\\Illuminate\\Database\\Eloquent\\Model' : '\\UnitEnum';
             // $model::query() takes the class of an instance.
             $guard = 'is_subclass_of($args[0],'.$base.'::class)';
-            return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\Error("Invalid service class"))',
+            return $this->invoke('('.$guard.' ? $args[0]::'.$x->name.'() : throw new \\PestRustUnit\\Stopped("Invalid service class"))',
                 [$this->value($x->class)]);
         }
         if ($x instanceof E\StaticCall && $x->class instanceof Name && in_array((string)$x->class,['static','self'],true) &&
@@ -4568,7 +4568,7 @@ final class PestCompiler
             $class=$this->invoke('(static fn(\Throwable $error)=>$error::class)($args[0])',[$this->value($type->class)]);
         } elseif ($inline && $type instanceof E\Variable && is_string($type->name) &&
             str_starts_with($this->variables[$type->name] ?? '','_dataset_')) {
-            $class = $this->invoke('(is_string($args[0]) && is_a($args[0],\\Throwable::class,true) ? $args[0] : throw new \\Error("Expected exception class"))',
+            $class = $this->invoke('(is_string($args[0]) && is_a($args[0],\\Throwable::class,true) ? $args[0] : throw new \\PestRustUnit\\Stopped("Expected exception class"))',
                 [$this->value($type)]);
         } else {
             must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
@@ -5324,6 +5324,7 @@ final class PestCompiler
         $this->reflectionWrappers=[];
         $this->forwardOutputs=[];
         $this->callbackOutputs=$this->fixtureReceivers=[];
+        $this->tries=0;
         foreach ($hooks as $hook) {
             $hook = $this->testStatements($this->hookAliases($hook),setup:true);
             $this->prepareReferences($hook);

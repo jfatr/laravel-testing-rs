@@ -588,7 +588,7 @@ trait UnitHelpers
             $branches[] = var_export($class,true).' => checkedCounter($args[0],'.var_export($hash,true).','.$closure.')';
         }
         $target = '(match ($args[0]::class) { '.implode(', ',$branches).
-            ', default => throw new \\Error("Unexpected counter receiver") })';
+            ', default => throw new \\PestRustUnit\\Stopped("Unexpected counter receiver") })';
         $result = $this->call($target,$expr,[$this->value($expr->var)]);
         $this->lines[] = 'let Text(_diagnostic) = '.$result.'.get(&Int(2))? else { return Err("invalid counter message".into()); };';
         $this->lines[] = 'assert_eq!('.$result.'.get(&Int(0))?, '.$result.'.get(&Int(1))?, "'.

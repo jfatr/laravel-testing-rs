@@ -437,7 +437,7 @@ sed -e 's/$choice = 2;/$choice = 3;/' -e 's/$map = function .*;/$map = "strval";
 php migration/unit.php "$dest/invalid.php" "$dest/invalid"
 rustc --edition 2021 --test -D warnings "$dest/invalid/tests.rs" -o "$dest/invalid/run"
 if "$dest/invalid/run" > "$dest/invalid.log" 2>&1; then exit 1; fi
-grep -q 'unhandled match expression' "$dest/invalid.log"
+grep -q 'UnhandledMatchError' "$dest/invalid.log"
 grep -q 'asClosure' "$dest/invalid.log"
 grep -q '0 passed; 2 failed' "$dest/invalid.log"
 mkdir "$dest/operations"

@@ -97,3 +97,17 @@ describe('the order of PHP', function () {
         expect($i)->toBe(3);
     });
 });
+
+describe('an Error of PHP', function () {
+    test('reaches the catch of the test', function () { $l = []; $p = new Point(1); $b = new Box(1); try { $p->x = 2; } catch (Error $e) { $l[] = $e->getMessage(); } try { $b->nope(); } catch (Error $e) { $l[] = $e::class; } expect($l)->toBe(['Cannot modify readonly property App\Fz\Point::$x', 'Error']); });
+    test('of a division by zero', function () { $l = []; try { $x = intdiv(1, 0); } catch (DivisionByZeroError $e) { $l[] = $e->getMessage(); } expect($l)->toBe(['Division by zero']); });
+    test('of a match without a case', function () { $l = []; $b = new Box(1); try { $l[] = match ($b->tag) { 'y' => 2 }; } catch (UnhandledMatchError $e) { $l[] = $e->getMessage(); } expect($l)->toBe(['Unhandled match case of type string']); });
+    test('without a catch', function () {
+        $b = new Box(1);
+        $r = match (true) { $b->n > 4 => 2, $b->n > 3 => 5 };
+        expect($r)->toBe(2);
+    });
+    test('that is another exception than the expected one', function () {
+        expect(fn () => (new Box(2))->check(9))->toThrow(LogicException::class);
+    });
+});

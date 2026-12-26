@@ -556,7 +556,8 @@ impl Php {
             php._add(&format!("{before} => "), value);
             before = ", ".to_owned();
         }
-        php._then(" })")
+        // Without any case it only raises.
+        php._then(if before == ", " { " })" } else { ") {})" })
     }
 
     // PHP evaluates each one in turn, and keeps the last.

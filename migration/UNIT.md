@@ -695,6 +695,10 @@ arm of `match`, in an argument of a nullsafe call or in the condition of `if`, `
 raises an error when that path did not run. The test reads what the path that ran left in it. As in PHP, a variable beside an operator, in
 a key or in an index is read after the expression that follows it: `$i + $i++` adds the new value.
 
+An `Error` that PHP raises, such as a division by zero, an undefined method or a `match` without
+the case, reaches the `catch` and the `toThrow()` of the test, like an exception. One of the
+translation itself ends the case.
+
 A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive
 toBeInstanceOf check retains the original object.

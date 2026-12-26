@@ -553,7 +553,7 @@ trait UnitNative
                     return new E\Ternary(new E\BinaryOp\BooleanAnd(
                         new E\FuncCall(new Name\FullyQualified('is_string'),[new PhpParser\Node\Arg($class)]),
                         new E\FuncCall(new Name\FullyQualified('enum_exists'),[new PhpParser\Node\Arg($class)])),
-                        $node,new E\Throw_(new E\New_(new Name\FullyQualified('Error'),[new PhpParser\Node\Arg(new S\String_('Expected enum class'))])));
+                        $node,new E\Throw_(new E\New_(new Name\FullyQualified('PestRustUnit\\Stopped'),[new PhpParser\Node\Arg(new S\String_('Expected enum class'))])));
                 }
                 if ($node instanceof E\ConstFetch) {
                     if (isset($this->constants[(string)$node->name])) {

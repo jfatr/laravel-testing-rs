@@ -1209,6 +1209,7 @@ pub fn end_skipped() -> Result<()> {
     SKIPPED.take().map_or(Ok(()), Application::finish)
 }
 
+#[track_caller]
 pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
     if let Err(error) = result {
         // Transport errors must never satisfy a negated expectation.
@@ -1225,10 +1226,13 @@ pub fn check_no_exception(result: Result<()>, class: Value, message: Option<Valu
     Ok(())
 }
 
+#[track_caller]
 pub fn check_exception(result: Result<()>, class: Value, message: Option<Value>) -> Result<()> {
-    checked_exception(result, class, message).map(|_| ())
+    checked_exception(result, class, message)?;
+    Ok(())
 }
 
+#[track_caller]
 pub fn checked_exception(
     result: Result<()>,
     class: Value,

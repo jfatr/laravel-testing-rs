@@ -14,12 +14,12 @@ namespace PestRustUnit {
             if (self::$sink !== null) throw new \LogicException('Nested architecture check');
             [$class,$method] = explode('::',$symbol,2);
             $path = (new \ReflectionMethod($class,$method))->getFileName();
-            if (!$path || hash_file('sha256',$path)!==$hash) throw new \Error('Architecture helper changed');
+            if (!$path || hash_file('sha256',$path)!==$hash) throw new Stopped('Architecture helper changed');
             self::$observed = 0;
             self::$sink = $sink;
             try {
                 $invoke();
-                if (self::$observed!==$count) throw new \Error('Unexpected architecture assertion count');
+                if (self::$observed!==$count) throw new Stopped('Unexpected architecture assertion count');
             } finally {
                 self::$sink = null;
                 self::$observed = 0;

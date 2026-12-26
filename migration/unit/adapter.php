@@ -12,6 +12,9 @@ interface BrowserFixtureSync
 }
 
 // Handles are local to one process. Retain objects until the case ends.
+/** The translation is wrong or out of date: no catch of the test takes it. */
+final class Stopped extends \Error {}
+
 final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
@@ -2396,9 +2399,9 @@ function dispatch(string $line): void
         $id = (int)$words[0];
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
-    } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
-        // A TypeError can come from the PHP of a test, which stays in the bindings and may expect it.
-        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
+    } catch (\Throwable $e) {
+        // An Error, such as a division by zero, can come from the PHP of a test, which may expect it.
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }

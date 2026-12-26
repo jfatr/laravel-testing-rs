@@ -7,6 +7,7 @@ trait UnitControl
 {
     private array $activeArraySlots = [];
     private array $appendedSlots = [];
+    private int $tries = 0;
 
     // Build an expression block so PHP calls in unselected arms never run.
     private function block($expr): string
@@ -280,6 +281,7 @@ trait UnitControl
 
     private function selection(E\Match_ $expr,bool $discard=false): string
     {
+        if (!$expr->arms) return $this->invoke('(static function($value) { return match ($value) {}; })($args[0])',[$this->value($expr->cond)]);
         $var = '_subject_'.count($this->lines);
         $subject = $this->value($expr->cond);
         $this->lines[] = "let $var = $subject;";
@@ -296,7 +298,9 @@ trait UnitControl
             $arms[] = 'if '.implode(' || ',$tests).' '.$this->onSomePaths($arm->body,fn()=>$this->matchArm($arm->body,$discard));
         }
         must($arms,$expr,'match requires a conditional arm');
-        $arms[] = $fallback ? $this->matchArm($fallback,$discard) : '{ return Err("unhandled match expression".into()); }';
+        // PHP throws the error, with the value, as a match without arms does.
+        $arms[] = $fallback ? $this->onSomePaths($fallback,fn()=>$this->matchArm($fallback,$discard)) : ($this->calls || $this->tries ? $this->block(new E\Match_(new E\Variable('subject',['rustReceiver'=>$var.'.clone()']))) :
+            '{ return Err("unhandled match expression".into()); }');
         $name = '_match_'.count($this->lines);
         $this->lines[] = "let $name = ".implode(' else ',$arms).';';
         return $name;
@@ -1205,10 +1209,12 @@ PHP;
                 $this->invoke('Registry::iterations()',[]) : null;
             $this->lines[] = "let _attempt_$id = (|| -> Result<$type> {";
         }
+        ++$this->tries;
         foreach ($tryBody as $inner) {
             if ($async) $this->nestedStatement($inner,$owner);
             else $this->statement($inner);
         }
+        --$this->tries;
         // Shared slots survive the Rust closure. Expose only locals initialized
         // on every path that reaches the next statement.
         $available = array_intersect_assoc($this->variables,$this->references);
