@@ -49,7 +49,7 @@ final class ManualFactories
     }
 }
 
-function invokeService(int $id,array $args): mixed
+function invokeService(int $id,#[\SensitiveParameter] array $args): mixed
 {
     return match ($id) {
         0 => ManualFactories::create(...$args),

@@ -291,6 +291,18 @@ The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buf
 15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
+An error reporter such as Sentry sends the arguments and the source lines of every frame of a trace. A
+translated test has no frame in its PHP file, so a text that is only in those source lines is not
+there. PHP leaves the arguments out with `zend.exception_ignore_args = On`, as `php.ini-production`
+has it. For a test that looks for an argument in what is reported, show them:
+
+```toml
+[ini]
+"zend.exception_ignore_args" = "Off"
+```
+
+The frames of the runner never show the values that the test sends.
+
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.

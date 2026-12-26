@@ -2114,7 +2114,7 @@ function testResponse(\Illuminate\Testing\TestResponse $response, int $id): stri
 
 // The steps that Rust names itself, for requests, models and the database. Their ids
 // start at 2^62, above those of the PHP snippets.
-function testingStep(int $step, array $args): mixed
+function testingStep(int $step, #[\SensitiveParameter] array $args): mixed
 {
     $test = context();
     switch ($step) {
@@ -2195,7 +2195,7 @@ function expression(string $code, bool $strict): \Closure
             return $once ? '$_arg_'.$argument++ : '$args['.$argument++.']';
         },$code);
         $values = $once ? "\\extract(\$args,EXTR_PREFIX_ALL,'_arg'); " : '';
-        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (array $args): mixed { '.$values.'return '.$php.'; };';
+        $php = ($strict ? 'declare(strict_types=1);' : '').'namespace PestRustUnit; return static function (#[\SensitiveParameter] array $args): mixed { '.$values.'return '.$php.'; };';
         // The application can open the file where an exception starts, and evaluated code has none.
         return $once || \preg_match('/\(throw |Exception|Error/',$php) ? expressionFile($php) : eval($php);
     })();
@@ -2383,7 +2383,7 @@ function teardown(): void
     reply(encode(null));
 }
 
-function dispatch(string $line): void
+function dispatch(#[\SensitiveParameter] string $line): void
 {
     $words = explode(' ',trim($line));
     // A cast would run binding 0 for a frame that is out of step.
