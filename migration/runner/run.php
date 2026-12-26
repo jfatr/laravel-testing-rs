@@ -6,17 +6,19 @@ namespace PestRustUnit;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\ParallelTesting;
 
-// The controller of one suite run: php run.php QUEUE BINARY...
-// It prepares one database per worker, then starts the pools.
+// The controller of one suite run: php run.php QUEUE
+// It prepares one database per worker, then starts the pools. The command can start it before it knows
+// what will run: the pools wait for the plan, the files that it leaves in the queue.
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/crash.php';
 require_once __DIR__.'/clock.php';
+require_once __DIR__.'/ready.php';
 $config = Suite::config();
 $root = $config['root'];
-if ($argc<3 || !is_dir($argv[1]) || getenv('APP_ENV')!=='testing' || getenv('DB_DATABASE')!==$config['database'] ||
+if ($argc!==2 || !is_dir($argv[1]) || getenv('APP_ENV')!=='testing' || getenv('DB_DATABASE')!==$config['database'] ||
     getenv('DATABASE_URL') || getenv('DB_URL') || getenv('TEST_TOKEN') || getenv('LARAVEL_PARALLEL_TESTING') ||
     !is_file($root.'/bootstrap/app.php')) {
-    throw new \RuntimeException('Expected run.php QUEUE BINARY... in an isolated testing environment');
+    throw new \RuntimeException('Expected run.php QUEUE in an isolated testing environment');
 }
 $queue = $argv[1];
 $workers = $config['workers'];
@@ -25,12 +27,6 @@ if ($workers<1 || $workers>64 || $pools<1 || $workers%$pools!==0) throw new \Inv
 $width = intdiv($workers,$pools);
 $ini = [];
 foreach (Suite::config()['ini']+crashSettings(PHP_VERSION) as $name=>$value) array_push($ini,'-d',"$name=$value");
-$runs = [];
-foreach (array_slice($argv,2) as $path) {
-    // With a pipelined build, pool.php checks each binary once it is published.
-    if (getenv('UNIT_BUILD_QUEUE')!==$queue && (!is_file($path) || !is_executable($path))) throw new \RuntimeException("Invalid binary: $path");
-    $runs[] = $path;
-}
 if (!chdir($root)) throw new \RuntimeException('Cannot enter the application');
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
@@ -43,8 +39,7 @@ if (!$app->environment('testing') || config('database.connections.'.config('data
 putenv("UNIT_SUITE_QUEUE=$queue");
 $note = static fn(string $what)=>fwrite(STDERR,sprintf("START %6.2f %s\n",microtime(true)-$_SERVER['REQUEST_TIME_FLOAT'],$what));
 $note('application booted');
-$files = json_decode(file_get_contents("$queue/files"),true,flags:JSON_THROW_ON_ERROR);
-Suite::hook('boot')?->__invoke($app,$files);
+if ($boot = Suite::hook('boot')) $boot($app,planned($queue)['files']);
 $template = Suite::config()['template']!==null;
 if ($template) Suite::buildTemplate($app);
 $note('template ready');
@@ -70,7 +65,7 @@ try {
                 PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
                 '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
                 ...$ini,
-                __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
+                __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,
             ],[],$pipes);
             if (!$process) throw new \RuntimeException('Cannot start a worker pool');
             $children[] = $process;

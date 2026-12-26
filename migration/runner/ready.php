@@ -3,6 +3,27 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+require_once __DIR__.'/clock.php';
+
+// What the command wants to run: the binaries, their order, the durations of their cases and the test
+// files. The command writes it once the tests are translated, and the mark after the rest.
+function planned(string $queue): array
+{
+    while (!is_file("$queue/planned")) {
+        if (abandoned()) throw new \RuntimeException('The command of this run has ended');
+        usleep(1000);
+    }
+    $plan = [];
+    foreach (['binaries','order','priorities','files'] as $part) {
+        $plan[$part] = json_decode(file_get_contents("$queue/$part"),true,flags:JSON_THROW_ON_ERROR);
+    }
+    // With a pipelined build, readyBatches checks each binary once it is published.
+    if (getenv('UNIT_BUILD_QUEUE')!==$queue) foreach ($plan['binaries'] as $path) {
+        if (!is_file($path) || !is_executable($path)) throw new \RuntimeException("Invalid binary: $path");
+    }
+    return $plan;
+}
+
 // While the builder still compiles, yield each batch once its binary is
 // verified, and null when none is ready yet. Every pool uses the same priority
 // order; the atomic claim in pool.php still runs each batch exactly once.

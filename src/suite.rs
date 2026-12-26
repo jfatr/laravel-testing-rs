@@ -365,6 +365,10 @@ struct Suite {
     tests: PathBuf,
     batches: Vec<PathBuf>,
     generated: tempfile::TempDir,
+    // PHP that boots for the next run before its tests are translated.
+    booted: Mutex<Option<Booted>>,
+    // The compiler of the batches, chosen meanwhile.
+    rustc: Mutex<Option<std::thread::JoinHandle<Result<codegen::Rustc>>>>,
     assets: tempfile::TempDir,
 }
 
@@ -413,6 +417,8 @@ impl Suite {
             tests,
             batches: Vec::new(),
             generated: tempfile::tempdir()?,
+            booted: Mutex::new(None),
+            rustc: Mutex::new(None),
             assets,
         })
     }
@@ -1576,7 +1582,13 @@ fn build(
         suite.batches.len()
     ));
     Build::prepare(suite, output)?;
-    let rustc = codegen::Rustc::select(&suite.config.codegen)?;
+    let chosen = suite.rustc.lock().unwrap().take();
+    let rustc = match chosen {
+        Some(chosen) => chosen
+            .join()
+            .unwrap_or_else(|_| bail!("The thread of the compiler panicked"))?,
+        None => codegen::Rustc::select(&suite.config.codegen)?,
+    };
     report_line(&format!("Compiling with {}.", rustc.name()));
     let mut shared = rustc.describe.clone();
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());
@@ -2739,15 +2751,243 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
     error.map_or(Ok(success), Err)
 }
 
+// PHP of one run, which boots the application and prepares the databases while the command still
+// translates. It runs nothing before the plan of the run is in its folder.
+struct Booted {
+    queue: tempfile::TempDir,
+    php: std::process::Child,
+    // The system releases its lock however this process ends, and PHP then stops.
+    alive: Option<fs::File>,
+    workers: usize,
+    pools: usize,
+    short: bool,
+    recording: bool,
+}
+
+impl Booted {
+    fn start(
+        suite: &Suite,
+        o: &Options,
+        workers: usize,
+        pools: usize,
+        millis: u64,
+        pipeline: bool,
+    ) -> Result<Self> {
+        let config = &suite.config;
+        let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
+        // What the application writes to the temporary directory goes away with the run.
+        let temporary = queue.path().canonicalize()?.join("t");
+        fs::create_dir(&temporary)?;
+        // --tia-record: each case writes the files it ran to this directory.
+        let tia_dir = queue.path().join("tia");
+        let mut ini_with = ini(&config.ini, millis);
+        // Without the extension the run goes on and records nothing.
+        let recording = o.tia_record && {
+            let cache = o
+                .cache
+                .clone()
+                .unwrap_or_else(|| suite.base.join(".laravel-test/cache"));
+            match suite.tia_extension(&cache) {
+                Ok(library) => {
+                    ini_with.insert("extension".into(), library.display().to_string());
+                    fs::create_dir(&tia_dir)?;
+                    true
+                }
+                Err(error) => {
+                    println!("::warning::TIA: not recording: {error:#}");
+                    false
+                }
+            }
+        };
+        // phpunit.xml's variables, unless the shell sets them.
+        let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
+            .into_iter()
+            .map(|(name, value)| {
+                let value = std::env::var_os(&name).unwrap_or(value.into());
+                (name, value)
+            })
+            .collect();
+        // The environment is part of what the database is built from, but not how to reach it: a copy on
+        // another server or under another name stays valid. The command below fixes the last two.
+        let mut template_env: BTreeMap<String, String> = phpunit
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "DB_HOST"
+                        | "DB_PORT"
+                        | "DB_DATABASE"
+                        | "DB_PASSWORD"
+                        | "DB_SOCKET"
+                        | "APP_ENV"
+                        | "PULSE_ENABLED"
+                )
+            })
+            .map(|(name, value)| (name.clone(), value.to_string_lossy().into_owned()))
+            .collect();
+        template_env.extend(config.env.clone());
+        let settings = json!({
+            "root": suite.root,
+            "database": config.database,
+            "databases": config.databases,
+            "workers": workers,
+            "pools": pools,
+            "memory": config.memory,
+            "ini": ini_with,
+            "reuse_postgres": config.reuse_postgres,
+            "parallel_prepare": config.parallel_prepare,
+            "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": template_env})),
+            "unprepared": config.unprepared,
+            "isolated": config.isolated,
+            "cached_boot": config.cached_boot,
+            "split_isolated": config.split_isolated,
+            "shared": config.shared,
+            "fresh": config.fresh,
+            "limits": config.limits,
+            "timeout": o.timeout.unwrap_or(config.timeout),
+            "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
+            "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
+        });
+        let settings_path = queue.path().join("suite.json");
+        fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+        // The pools look at this lock, which the system releases however this process ends.
+        let alive_path = queue.path().join("alive");
+        let alive = fs::File::create(&alive_path)?;
+        alive.lock().context("Cannot lock the run")?;
+        let mut command = Command::new("php");
+        command.envs(phpunit);
+        // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
+        // system services that a forked process cannot use, and a case can wait there forever.
+        if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {
+            command.env("PGGSSENCMODE", "disable");
+        }
+        command
+            .envs(&config.env)
+            .env("APP_ENV", "testing")
+            .env("PULSE_ENABLED", "false")
+            .env("UNIT_LARAVEL_ROOT", &suite.root)
+            .env("UNIT_REPORT_CASES", "1")
+            .env("TMPDIR", &temporary)
+            .env("UNIT_SUITE_TEMP", &temporary)
+            .env("UNIT_SUITE", &settings_path)
+            .env("UNIT_SUITE_ALIVE", &alive_path)
+            .env("DB_DATABASE", &config.database)
+            .env_remove("UNIT_OCTANE_CONTEXT")
+            .env_remove("UNIT_TIA_DIR")
+            .current_dir(&suite.root)
+            .arg("-d")
+            .arg(format!("memory_limit={}", config.memory))
+            .arg(suite.asset("runner/run.php"))
+            .arg(queue.path());
+        if pipeline {
+            command.env("UNIT_BUILD_QUEUE", queue.path());
+        }
+        if recording {
+            command
+                .env("UNIT_TIA_DIR", &tia_dir)
+                .env("LARAVEL_TIA_ROOT", &suite.root)
+                .env(
+                    "LARAVEL_TIA_REPOSITORY",
+                    tia::git::toplevel(&suite.root).unwrap_or_else(|_| suite.root.clone()),
+                );
+        }
+        let log_path = queue.path().join("cases.log");
+        // Appending: the pools write to the log at the same time.
+        let log = fs::File::options()
+            .create_new(true)
+            .append(true)
+            .open(&log_path)?;
+        command.stdout(log.try_clone()?).stderr(log);
+        let php = command.spawn().context("Cannot start php")?;
+        Ok(Self {
+            queue,
+            php,
+            alive: Some(alive),
+            workers,
+            pools,
+            short: millis < SHORT_MILLIS,
+            recording,
+        })
+    }
+
+    // Whether a run that needs these can take it. One process more or less hardly changes a run, and a
+    // new boot costs more.
+    fn fits(&self, workers: usize, pools: usize, millis: u64) -> bool {
+        self.pools == pools && self.short == (millis < SHORT_MILLIS) && workers < self.workers * 2
+    }
+}
+
+// Without a plan, PHP ends by itself when it sees that nobody has the lock. Its databases and its
+// folder are in use until then.
+impl Drop for Booted {
+    fn drop(&mut self) {
+        self.alive = None;
+        let _ = self.php.wait();
+    }
+}
+
+// Start what a run of these files needs besides their translation: the compiler, and PHP with as many
+// processes as their cases took the last time. Nothing without any: the run then starts PHP itself.
+fn boot_early(suite: &Suite, o: &Options, files: &[String], owed: &Cases) -> Result<()> {
+    // Whether these run anything, or with what, is not known yet.
+    if o.shard.is_some() || o.tia_record {
+        return Ok(());
+    }
+    let manifest = manifest(&suite.tests)?;
+    let Ok(excluded) = suite.excluded() else {
+        return Ok(());
+    };
+    let timings = o
+        .timings
+        .clone()
+        .unwrap_or_else(|| suite.base.join(".laravel-test/timings.json"));
+    let history = read_timings(Some(&timings));
+    let (mut cases, mut millis) = (0, 0);
+    for file in files {
+        let left_out = excluded.get(file).map_or(&[][..], Vec::as_slice);
+        for name in manifest_cases(&manifest, file) {
+            if source::excluded_case(&name, left_out)
+                || owed.get(file).is_some_and(|names| !names.contains(&name))
+            {
+                continue;
+            }
+            let known = history.get(file).and_then(|times| times.get(&name));
+            cases += 1;
+            millis += known.copied().unwrap_or(UNKNOWN_MILLIS);
+        }
+    }
+    if cases == 0 {
+        return Ok(());
+    }
+    let codegen = suite.config.codegen.clone();
+    *suite.rustc.lock().unwrap() =
+        Some(std::thread::spawn(move || codegen::Rustc::select(&codegen)));
+    let workers = match o.workers {
+        Some(workers) => workers.min(cases),
+        None => processes(millis, cases, suite.config.workers),
+    };
+    // One file is one batch, and a batch has one pool.
+    let pools = pools_for(workers, files.len(), suite.config.pools);
+    let booted = Booted::start(suite, o, workers, pools, millis, true)?;
+    *suite.booted.lock().unwrap() = Some(booted);
+    Ok(())
+}
+
 fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ended> {
     let config = &suite.config;
     let history = read_timings(o.timings.as_deref());
     // How many cases, and how long they take one after another.
     let (mut cases, mut millis) = (0, 0);
+    let mut known = Vec::new();
     for batch in &suite.batches {
-        let (count, known) = case_work(&history, &read_json(&batch.join("report.json"))?);
+        let report = read_json(&batch.join("report.json"))?;
+        let (count, work) = case_work(&history, &report);
         cases += count;
-        millis += known;
+        millis += work;
+        known.extend(
+            self::cases(&report)
+                .filter_map(|(file, name, _)| history.get(file)?.get(name).copied()),
+        );
     }
     // A small selection needs no more processes, each with its databases, than its cases fill.
     let workers = match o.workers {
@@ -2755,17 +2995,32 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         None => processes(millis, cases, config.workers),
     };
     let pools = pools_for(workers, suite.batches.len(), config.pools);
+    let started = Instant::now();
+    // A test that was just added counts here as the others do, not as a long one.
+    let needed = match known.len() as u64 {
+        0 => workers,
+        count => o.workers.map_or_else(
+            || {
+                processes(
+                    known.iter().sum::<u64>() / count * cases as u64,
+                    cases,
+                    config.workers,
+                )
+            },
+            |workers| workers.min(cases.max(1)),
+        ),
+    };
+    let ready = suite.booted.lock().unwrap().take();
+    // One that does not fit ends before the next one starts: they have the same databases.
+    let ready = ready.filter(|booted| booted.fits(needed, pools, millis));
+    let mut booted = match ready {
+        Some(booted) => booted,
+        None => Booted::start(suite, o, workers, pools, millis, pipeline)?,
+    };
+    let (workers, pools) = (booted.workers, booted.pools);
     let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
     report_line(&format!("Durations known for {covered}/{cases} cases."));
-    let queue = tempfile::Builder::new().prefix("suite-").tempdir()?;
-    // What the application writes to the temporary directory goes away with the run.
-    let temporary = queue.path().canonicalize()?.join("t");
-    fs::create_dir(&temporary)?;
-    fs::write(queue.path().join("order"), serde_json::to_vec(&order)?)?;
-    fs::write(
-        queue.path().join("priorities"),
-        serde_json::to_vec(&priorities)?,
-    )?;
+    let queue = booted.queue.path().to_path_buf();
     let mut files = Vec::new();
     for batch in &suite.batches {
         for f in read_json(&batch.join("report.json"))?["files"]
@@ -2777,135 +3032,21 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             files.push(json!(suite.root.join(relative).canonicalize()?));
         }
     }
-    fs::write(queue.path().join("files"), serde_json::to_vec(&files)?)?;
-    // --tia-record: each case writes the files it ran to this directory.
-    let tia_dir = queue.path().join("tia");
-    let mut ini_with = ini(&config.ini, millis);
-    // Without the extension the run goes on and records nothing.
-    let recording = o.tia_record && {
-        let cache = o
-            .cache
-            .clone()
-            .unwrap_or_else(|| suite.base.join(".laravel-test/cache"));
-        match suite.tia_extension(&cache) {
-            Ok(library) => {
-                ini_with.insert("extension".into(), library.display().to_string());
-                fs::create_dir(&tia_dir)?;
-                true
-            }
-            Err(error) => {
-                println!("::warning::TIA: not recording: {error:#}");
-                false
-            }
-        }
-    };
-    // phpunit.xml's variables, unless the shell sets them.
-    let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
-        .into_iter()
-        .map(|(name, value)| {
-            let value = std::env::var_os(&name).unwrap_or(value.into());
-            (name, value)
-        })
-        .collect();
-    // The environment is part of what the database is built from, but not how to reach it: a copy on
-    // another server or under another name stays valid. The command below fixes the last two.
-    let mut template_env: BTreeMap<String, String> = phpunit
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "DB_HOST"
-                    | "DB_PORT"
-                    | "DB_DATABASE"
-                    | "DB_PASSWORD"
-                    | "DB_SOCKET"
-                    | "APP_ENV"
-                    | "PULSE_ENABLED"
-            )
-        })
-        .map(|(name, value)| (name.clone(), value.to_string_lossy().into_owned()))
-        .collect();
-    template_env.extend(config.env.clone());
-    let settings = json!({
-        "root": suite.root,
-        "database": config.database,
-        "databases": config.databases,
-        "workers": workers,
-        "pools": pools,
-        "memory": config.memory,
-        "ini": ini_with,
-        "reuse_postgres": config.reuse_postgres,
-        "parallel_prepare": config.parallel_prepare,
-        "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": template_env})),
-        "unprepared": config.unprepared,
-        "isolated": config.isolated,
-        "cached_boot": config.cached_boot,
-        "split_isolated": config.split_isolated,
-        "shared": config.shared,
-        "fresh": config.fresh,
-        "limits": config.limits,
-        "timeout": o.timeout.unwrap_or(config.timeout),
-        "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
-        "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
-    });
-    let settings_path = queue.path().join("suite.json");
-    fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
     let binaries: Vec<PathBuf> = suite
         .batches
         .iter()
         .map(|b| in_output(b, output).join("run"))
         .collect();
-    // The pools look at this lock, which the system releases however this process ends.
-    let alive_path = queue.path().join("alive");
-    let alive = fs::File::create(&alive_path)?;
-    alive.lock().context("Cannot lock the run")?;
-    let mut command = Command::new("php");
-    command.envs(phpunit);
-    // With GSSAPI, libpq asks Kerberos for a ticket at each connection. On macOS that goes through
-    // system services that a forked process cannot use, and a case can wait there forever.
-    if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {
-        command.env("PGGSSENCMODE", "disable");
-    }
-    command
-        .envs(&config.env)
-        .env("APP_ENV", "testing")
-        .env("PULSE_ENABLED", "false")
-        .env("UNIT_LARAVEL_ROOT", &suite.root)
-        .env("UNIT_REPORT_CASES", "1")
-        .env("TMPDIR", &temporary)
-        .env("UNIT_SUITE_TEMP", &temporary)
-        .env("UNIT_SUITE", &settings_path)
-        .env("UNIT_SUITE_ALIVE", &alive_path)
-        .env("DB_DATABASE", &config.database)
-        .env_remove("UNIT_OCTANE_CONTEXT")
-        .env_remove("UNIT_TIA_DIR")
-        .current_dir(&suite.root)
-        .arg("-d")
-        .arg(format!("memory_limit={}", config.memory))
-        .arg(suite.asset("runner/run.php"))
-        .arg(queue.path())
-        .args(&binaries);
-    if pipeline {
-        command.env("UNIT_BUILD_QUEUE", queue.path());
-    }
-    if recording {
-        command
-            .env("UNIT_TIA_DIR", &tia_dir)
-            .env("LARAVEL_TIA_ROOT", &suite.root)
-            .env(
-                "LARAVEL_TIA_REPOSITORY",
-                tia::git::toplevel(&suite.root).unwrap_or_else(|_| suite.root.clone()),
-            );
-    }
-    let log_path = queue.path().join("cases.log");
-    // Appending: the pools write to the log at the same time.
-    let log = fs::File::options()
-        .create_new(true)
-        .append(true)
-        .open(&log_path)?;
-    command.stdout(log.try_clone()?).stderr(log);
+    fs::write(queue.join("order"), serde_json::to_vec(&order)?)?;
+    fs::write(queue.join("priorities"), serde_json::to_vec(&priorities)?)?;
+    fs::write(queue.join("files"), serde_json::to_vec(&files)?)?;
+    fs::write(queue.join("binaries"), serde_json::to_vec(&binaries)?)?;
+    // PHP has waited for these four files since it booted.
+    fs::File::create_new(queue.join("planned"))?;
+    let tia_dir = queue.join("tia");
+    let recording = booted.recording;
+    let log_path = queue.join("cases.log");
     let readable = Readable::new(suite, output)?;
-    let started = Instant::now();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let (status, followed, built) = std::thread::scope(|scope| {
         // Show the log as the batches finish, not only at the end of the run.
@@ -2914,7 +3055,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             // Leave CPU for PHP and the database while rustc runs.
             let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
             let order = order.clone();
-            let ready = queue.path().to_path_buf();
+            let ready = queue.clone();
             scope.spawn(move || {
                 build(
                     suite,
@@ -2926,7 +3067,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
                 )
             })
         });
-        let status = command.status().context("Cannot start php");
+        let status = booted.php.wait().context("Cannot wait for php");
         finished.store(true, Ordering::SeqCst);
         follower.thread().unpark();
         let followed = follower
@@ -2943,12 +3084,12 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
     let elapsed = started.elapsed().as_secs_f64();
     let outcome = read_results(&log_path)?;
     // Before anything else can end the run: the cases have already run.
-    let remembered = remember(suite, o, queue.path(), &outcome);
+    let remembered = remember(suite, o, &queue, &outcome);
     let status = status?;
     followed?;
     built?;
     let completed = (0..suite.batches.len())
-        .filter(|i| queue.path().join(format!("{i}.time")).is_file())
+        .filter(|i| queue.join(format!("{i}.time")).is_file())
         .count();
     let expected: usize = suite
         .batches
@@ -2971,7 +3112,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         pools,
         env!("CARGO_PKG_VERSION")
     ));
-    let broken = broken_batches(&suite.batches, queue.path(), &outcome);
+    let broken = broken_batches(&suite.batches, &queue, &outcome);
     if !broken.is_empty() {
         report_line(&format!(
             "The run failed because PHP ended with an error in batches where no case failed: {}",
@@ -3741,8 +3882,22 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
-    let mut o = options(args)?;
+    let o = options(args)?;
     let mut suite = Suite::load(&o.config_path)?;
+    let result = phase(&mut suite, o);
+    let waiting = suite.booted.lock().unwrap().is_some();
+    if let Err(error) = &result
+        && waiting
+    {
+        // PHP that booted for this run can take a while to end: say first what is wrong.
+        eprintln!("Error: {error:?}");
+        drop(suite);
+        std::process::exit(1);
+    }
+    result
+}
+
+fn phase(suite: &mut Suite, mut o: Options) -> Result<()> {
     o.only = suite.select(&o.only)?;
     ensure!(
         !o.tia_record || o.tia_map.is_some(),
@@ -3796,7 +3951,7 @@ pub fn main(args: &[String]) -> Result<()> {
                         .tests,
                 )?;
             }
-            let mut paths = rust::inputs(&suite);
+            let mut paths = rust::inputs(suite);
             paths.push(o.config_path.clone());
             paths
                 .into_iter()
@@ -3837,9 +3992,9 @@ pub fn main(args: &[String]) -> Result<()> {
         }
     }
     match o.phase.as_str() {
-        "contexts" => return store_contexts(&suite, ask(&suite, &[])?),
+        "contexts" => return store_contexts(suite, ask(suite, &[])?),
         "translate" => {
-            return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only);
+            return translate(suite, o.jobs.unwrap_or_else(workers), &o.only);
         }
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
@@ -3853,13 +4008,13 @@ pub fn main(args: &[String]) -> Result<()> {
                     )?
                     .tests,
             )?;
-            let _lock = rust::lock(&suite)?;
+            let _lock = rust::lock(suite)?;
             let mut files = suite.test_files(&o.only)?;
             files.retain(|path| source::selected(&targets, path));
-            prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
+            prepare(suite, o.jobs.unwrap_or_else(workers), &files)?;
             suite.check_enums()?;
             ensure!(
-                rust::run(&suite, &o.only, o.workers, &[])?,
+                rust::run(suite, &o.only, o.workers, &[])?,
                 "Tests failed against the application in Rust"
             );
             return Ok(());
@@ -3881,7 +4036,8 @@ pub fn main(args: &[String]) -> Result<()> {
             }
             // First what reads the tests: without the folder, nothing here may look deleted.
             let files = suite.test_files(&o.only)?;
-            prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
+            boot_early(suite, &o, &files, &owed)?;
+            prepare(suite, o.jobs.unwrap_or_else(workers), &files)?;
             forget_deleted(&suite.root, &suite.tests, &o.only)?;
             let mut cases = Cases::new();
             if o.failed {
@@ -3893,10 +4049,10 @@ pub fn main(args: &[String]) -> Result<()> {
                     return Ok(());
                 }
             }
-            if chosen && !drop_idle(&suite, &mut o.only)? {
+            if chosen && !drop_idle(suite, &mut o.only)? {
                 return Ok(());
             }
-            if !take_part(&suite, &mut o)? {
+            if !take_part(suite, &mut o)? {
                 return Ok(());
             }
             fs::create_dir_all(&home)?;
@@ -3906,7 +4062,7 @@ pub fn main(args: &[String]) -> Result<()> {
             o.failures = Some(failures);
             // Without a test, the run would boot the application to say nothing.
             if !suite.has_tests(&o.only)? {
-                let missing = untranslated(&suite, &o.only)?;
+                let missing = untranslated(suite, &o.only)?;
                 ensure!(
                     missing.is_empty(),
                     "Nothing ran: these tests could not be translated\n- {}",
@@ -3920,10 +4076,10 @@ pub fn main(args: &[String]) -> Result<()> {
             suite.plan(&o.only, &cases)?
         }
         _ => {
-            if chosen && !drop_idle(&suite, &mut o.only)? {
+            if chosen && !drop_idle(suite, &mut o.only)? {
                 return Ok(());
             }
-            if !take_part(&suite, &mut o)? {
+            if !take_part(suite, &mut o)? {
                 return Ok(());
             }
             suite.plan(&o.only, &Cases::new())?
@@ -3946,20 +4102,20 @@ pub fn main(args: &[String]) -> Result<()> {
     let o = Options { cache, ..o };
     let ended = match o.phase.as_str() {
         "build" => {
-            build(&suite, &output, jobs, o.cache.clone(), None, None)?;
+            build(suite, &output, jobs, o.cache.clone(), None, None)?;
             return Ok(());
         }
         "run" => {
-            check_built(&suite, &output)?;
-            run(&suite, &o, &output, false)?
+            check_built(suite, &output)?;
+            run(suite, &o, &output, false)?
         }
         _ => {
-            Build::prepare(&suite, &output)?;
-            run(&suite, &o, &output, true)?
+            Build::prepare(suite, &output)?;
+            run(suite, &o, &output, true)?
         }
     };
     let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
-    if !(ended.success || again && retry(&mut suite, o, &output, ended)?) {
+    if !(ended.success || again && retry(suite, o, &output, ended)?) {
         std::process::exit(1);
     }
     Ok(())

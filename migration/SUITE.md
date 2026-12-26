@@ -383,6 +383,14 @@ file = "tests/Feature/ConstantsTest.php"
 
 ## Slots
 
+`suite test` starts PHP before it translates what changed, with as many processes as the known cases
+of the selected files need, and chooses the compiler meanwhile. PHP boots the application, prepares the
+databases and waits for the plan of the run: it runs no case before the new tests are translated, and
+each binary only once it is compiled and checked. If the translation fails, that PHP ends without
+running anything. If the tests grew so much that they need twice the processes, it starts again. It
+starts after the translation, as in the other phases, when no selected file has a known case, and with
+`--shard` or `--tia-record`.
+
 The pools boot while the `prepare` hook copies the worker databases, and each slot starts once its
 own database is ready. The environment variables that the hook sets reach the cases, but not the
 pools' own boot.
