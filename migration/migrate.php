@@ -34,7 +34,7 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
         [$pages,$hashes] = $pageInputs;
         $compiler=isset($pageInputs[2]) ? clone $pageInputs[2] : new PestCompiler;
         if ($hashes) $report['page_sources'] = $hashes;
-        $ast = ($pages ?? new BrowserPages([]))->resolve($tree ?? $parser->parse($source));
+        $ast = ($pages ?? new BrowserPages([]))->resolve($compiler->lowerVisits($tree ?? $parser->parse($source) ?? [],$filename));
         $browser = new BrowserCompiler($pages,$preserveInactive,$filename);
         $ast = $browser->lifecycle($ast);
         $report['known_lifecycle'] = $browser->known;

@@ -22,10 +22,8 @@ function writeUnitSuite(string $dest,array $report,string $code,string $bindings
         saveNew("$dest/tests.rs","#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\n".file_get_contents(__DIR__.'/unit/runtime.rs')."\n".$code."\n");
         if ($report['service']) {
             saveNew("$dest/adapter.php",file_get_contents(__DIR__.'/unit/adapter.php'));
-            if (str_contains($bindings.$strict,'BrowserPage::')) {
-                $bindings=str_replace("require __DIR__.'/adapter.php';",
-                    "require_once __DIR__.'/page.php';\nrequire __DIR__.'/adapter.php';",$bindings);
-                foreach (['page.php','page.cjs'] as $asset)
+            if (str_contains($bindings,"require_once __DIR__.'/page.php';")) {
+                foreach (['page.php','page-server.php','page.cjs'] as $asset)
                     saveNew("$dest/$asset",file_get_contents(__DIR__.'/unit/'.$asset));
             }
             saveNew("$dest/bindings.php",$bindings);

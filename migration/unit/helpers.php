@@ -128,6 +128,7 @@ trait UnitHelpers
         global $parser;
         $tree = $parser->parse($source) ?? [];
         if ($path===null) return $tree;
+        if ($this->pestVisits) $tree = $this->lowerVisits($tree,$path);
         $file = realpath($path);
         if ($file===false) throw new InvalidArgumentException('Cannot resolve unit source');
         $visitor = new class($file) extends PhpParser\NodeVisitorAbstract {
@@ -205,8 +206,10 @@ trait UnitHelpers
     public function __construct(array $paths = [])
     {
         global $parser;
+        $this->browserPage = in_array('--browser-page',$paths,true);
+        $this->pestVisits = $this->browserPage || in_array('--pest-visits',$paths,true);
         foreach ($paths as $path) {
-            if ($path==='--browser-page') { $this->browserPage=true; continue; }
+            if ($path==='--browser-page' || $path==='--pest-visits') continue;
             if ($path==='--preserve-inactive') { $this->preserveInactive = true; continue; }
             if (str_starts_with($path,'--sources=')) {
                 $this->indexSources(substr($path,10));
@@ -266,7 +269,9 @@ trait UnitHelpers
                         $this->literalValue($rows),$stmt,'expected unique literal shared dataset');
                     $this->sharedDatasets[$key] = $rows;
                 }
+                $this->indexBrowserTimeout($stmt,$imports);
                 if ($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
+                    $this->indexBrowserSettings($stmt->expr);
                     $this->indexExtension($stmt->expr,$imports,$strict);
                 }
                 if ($stmt instanceof T\Class_ && $stmt->name && $stmt->isFinal() && $stmt->implements) {

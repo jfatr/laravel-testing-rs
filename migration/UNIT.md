@@ -26,28 +26,40 @@ with `--sources` to both audit and generation. A static factory returning a
 bound scenario closure is compiled from its syntax, including its assertions.
 The generated Rust controls the test. The PHP adapter invokes application
 helpers on the context returned by the bootstrap. It forwards page commands
-to a separate Node process running Playwright. It aliases the three supported
-page types before loading the bootstrap, so existing type hints work without
-loading the Pest browser plugin.
+to a separate Node process running Playwright. Before it loads the bootstrap
+it takes the names of the page types of Pest Browser, of its `Browsable` trait
+and of its `Playwright` class, so type hints, `$this->visit()` and
+`Playwright::setTimeout()` in the code of the project work without the browser
+plugin. The test case has to use `Pest\Browser\Browsable` for that code to
+open pages.
 
     php migration/unit-audit.php tests/Browser audit.json --browser-page --preserve-inactive --sources=tests/Browser/Shared
     php migration/unit-batch.php out --browser-page --preserve-inactive --sources=tests/Browser/Shared tests/Browser/DemoTest.php
     rustc --edition 2021 -Dwarnings out/tests.rs -o out/run
-    NODE_PATH="$PWD/baseline/node_modules" UNIT_BROWSER_URL=http://127.0.0.1:3101 UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
+    NODE_PATH="$PWD/node_modules" UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
 
-Install Playwright from the baseline lockfile and its Chromium build before
-running. The bootstrap must return a prepared test object for the correct
-tenant, including any traits the file requires. Run against an isolated test
-application and frontend. The compiler does not provision them or run Pest
-hooks. A relative visit uses `UNIT_BROWSER_URL`. Each visit starts a fresh
-Chromium session, which is closed at case teardown. The adapter implements
-navigation, scripts, form input, keyboard actions, uploads, page checks and
-locator screenshots. Unknown commands fail. A translated test may still
-fail at runtime because of its fixtures, selectors or application state.
+Install Playwright and its Chromium build before running. The bootstrap must
+return a prepared test object, including any traits the file requires. The
+compiler does not provision a database or run Pest hooks.
 
-Run `bash migration/verify-browser-page.sh` for a loopback-only browser
-regression that checks a successful case, a source skip and a failing
-condition. It uses a synthetic context and does not boot Laravel.
+The case serves its own application, as Pest Browser does: `page-server.php`
+answers the browser from the PHP process of the case while the test waits for
+the page. A page sees the fakes, the user, the clock and the open transaction
+of the test. `route()`, `asset()` and `config('app.url')` point at that server,
+and a visit takes a path or any URL of the application. After
+`withoutExceptionHandling()` an exception of a request fails the test. Set
+`UNIT_BROWSER_URL` to visit an application that already runs somewhere else.
+
+`page.cjs` follows Pest Browser method by method: how it finds an element by
+id, name, text, `@test-id` or selector, what it repeats until the time limit and
+what each check compares. `pest()->browser()` and `Playwright::setTimeout()` in
+the helper files set the time limit, the user agent and the color scheme. Any
+other browser setting, a visit of several pages and `assertScreenshotMatches`
+stay in review. Screenshots are only written with `PEST_SCREENSHOTS_DIR`.
+
+`bash migration/verify-browser-page.sh` runs the same file in Pest Browser and
+translated, and both have to agree case by case. `verify-page-server.sh` checks
+the server of a case with cases that pass and cases that must fail.
 
 ### Conditional fixture registration
 

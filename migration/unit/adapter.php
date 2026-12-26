@@ -15,6 +15,7 @@ interface BrowserFixtureSync
 final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
+    public static ?PageServer $server = null;
     public static array $objects = [];
     public static array $environment = [];
     public static array $queryCounts = [];
@@ -1073,8 +1074,11 @@ function scopeClass(mixed $class): string
     return $class;
 }
 
-function payloadOption(object $payload, string $method, mixed $value): object
+function payloadOption(object $payload, string $method, mixed $value): mixed
 {
+    // A page answers a method by its name, whether the test writes the name or computes it.
+    if (class_exists(BrowserPage::class,false) && $payload instanceof BrowserPage && preg_match('/^[a-z][a-zA-Z]*$/D',$method))
+        return $payload->$method($value);
     if ($payload instanceof \Spatie\LaravelData\Contracts\IncludeableData && is_string($value)) {
         if ($method==='include') return $payload->include($value);
         if ($method==='exclude') return $payload->exclude($value);
@@ -2269,7 +2273,7 @@ function callback(int $id): \Closure
             $request = "? $id ";
             foreach ($arguments as $argument) $request .= encode($argument);
             reply($request);
-            while (($line = fgets(Registry::$input)) !== false) {
+            while (($line = nextLine()) !== false) {
                 if (str_starts_with($line,'! ')) {
                     $words = explode(' ',trim($line));
                     $i = 1;
@@ -2565,14 +2569,48 @@ function setTestEnvironment(string $setting): bool
     return putenv($setting);
 }
 
+// What Rust sends next. A case that serves its own application answers the browser meanwhile.
+function nextLine(): string|false
+{
+    if (Registry::$server) while (!Registry::$server->serveUntil(Registry::$input,3600)) continue;
+    return fgets(Registry::$input);
+}
+
+// Serve the application of the case from its own process, as Pest Browser does: see page-server.php.
+function serveApplication(mixed $context): ?string
+{
+    if (!is_object($context) || !function_exists('app') || !\app()->bound('url') || !\app()->bound(\Illuminate\Contracts\Http\Kernel::class)) return null;
+    require_once __DIR__.'/page-server.php';
+    return (Registry::$server = new PageServer($context))->url;
+}
+
+// The path of a URL that the application generates, whatever origin the console gives it.
+function applicationPath(string $url, ?string $server = null): string
+{
+    if (!preg_match('~^https?://~',$url)) {
+        if (!str_starts_with($url,'/') || str_starts_with($url,'//')) throw new \LogicException("Expected a path or a URL of the application: $url");
+        return $url;
+    }
+    foreach ([$server,function_exists('url') && \app()->bound('url') ? \url('/') : null] as $origin) {
+        $origin = rtrim((string)$origin,'/');
+        if ($origin!=='' && ($url===$origin || str_starts_with($url,$origin.'/') || str_starts_with($url,$origin.'?')))
+            return '/'.ltrim(substr($url,strlen($origin)),'/');
+    }
+    throw new \LogicException("Expected a URL of the application: $url");
+}
+
 function runSession(array $streams, mixed $context, bool $octane): void
 {
     [Registry::$input, Registry::$output] = $streams;
     Registry::$context = $context;
     try {
+        if (class_exists(BrowserPage::class,false) && !getenv('UNIT_BROWSER_URL') && ($url = serveApplication($context))!==null) {
+            Registry::$environment['UNIT_BROWSER_URL'] = false;
+            putenv("UNIT_BROWSER_URL=$url");
+        }
         // Rust reads the handle of the context before the first answer, so $this costs it no call.
         reply('@ '.(is_object($context) ? encode($context) : 'n '));
-        while (($line = fgets(Registry::$input)) !== false) {
+        while (($line = nextLine()) !== false) {
             if ($octane && $line === "finish\n") break;
             if ($line === "teardown\n") {
                 teardown();
@@ -2689,6 +2727,8 @@ function releaseCase(): void
     FixtureCertificates::clear();
     FixtureJobs::$originals=[];
     if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
+    Registry::$server?->stop();
+    Registry::$server = null;
     FixtureStreams::clear();
     TemporaryFiles::clear();
     FixtureBuffer::finish();
