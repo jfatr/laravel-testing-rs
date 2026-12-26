@@ -90,6 +90,15 @@ fn project() -> tempfile::TempDir {
 
 /// A test file with these cases, and `suite test` over it.
 fn suite_test(base: &Path, cases: &[String], environment: &[(&str, &str)]) -> (bool, String) {
+    suite(base, cases, environment, &["tests/AlphaTest.php"])
+}
+
+fn suite(
+    base: &Path,
+    cases: &[String],
+    environment: &[(&str, &str)],
+    arguments: &[&str],
+) -> (bool, String) {
     let php = Command::new("php")
         .args(["-r", "echo PHP_BINARY;"])
         .output()
@@ -111,7 +120,8 @@ fn suite_test(base: &Path, cases: &[String], environment: &[(&str, &str)]) -> (b
         )
         .env_remove("LARAVEL_TESTING_CODEGEN")
         .envs(environment.iter().copied())
-        .args(["suite", "test", "tests/AlphaTest.php"])
+        .args(["suite", "test"])
+        .args(arguments)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).to_string()
@@ -173,4 +183,26 @@ fn a_file_with_many_more_cases_does_not_run_in_the_few_processes_that_booted() {
     let (success, text) = suite_test(base, &cases(30), &[("WAIT", "1")]);
     assert!(success && text.contains("30 passed"), "{text}");
     assert_eq!(booted(base), ["1", "4"], "{text}");
+}
+
+/// Then PHP starts before anything is known of what will run.
+#[test]
+fn php_boots_while_tia_looks_for_the_tests() {
+    let dir = project();
+    let base = dir.path();
+    let changed = base.join("changed");
+    let arguments = ["--tia", "--changed", changed.to_str().unwrap()];
+    write(&changed, "tests/AlphaTest.php\n");
+    let (success, text) = suite(base, &cases(2), &[("WAIT", "1")], &arguments);
+    assert!(success && text.contains("2 passed"), "{text}");
+    assert_eq!(booted(base), ["4"], "{text}");
+
+    write(&changed, "\n");
+    let (success, text) = suite(base, &cases(2), &[], &arguments);
+    assert!(
+        success && text.contains("the change affects no test") && !text.contains("PASS"),
+        "{text}"
+    );
+    let ended = std::fs::read_to_string(base.join("ended")).unwrap();
+    assert_eq!(ended, "The command of this run has ended in time");
 }

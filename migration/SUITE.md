@@ -398,7 +398,8 @@ databases and waits for the plan of the run: it runs no case before the new test
 each binary only once it is compiled and checked. If the translation fails, that PHP ends without
 running anything. If the tests grew so much that they need twice the processes, it starts again. It
 starts after the translation, as in the other phases, when no selected file has a known case, and with
-`--shard` or `--tia-record`.
+`--shard` or `--tia-record`. With `--tia` it starts before the runner knows what the change affects,
+with the processes of a run of almost 15 s, and starts again only when the run is longer.
 
 Without a hook file the pools boot at the same time as the process that prepares the databases, and
 take no case until it has checked or built the `[template]`: when it has to build it, they boot again

@@ -3033,8 +3033,7 @@ impl Drop for Booted {
 // Start what a run of these files needs besides their translation: the compiler, and PHP with as many
 // processes as their cases took the last time. Nothing without any: the run then starts PHP itself.
 fn boot_early(suite: &Suite, o: &Options, files: &[String], owed: &Cases) -> Result<()> {
-    // Whether these run anything, or with what, is not known yet.
-    if o.shard.is_some() || o.tia_record {
+    if suite.booted.lock().unwrap().is_some() {
         return Ok(());
     }
     let manifest = manifest(&suite.tests)?;
@@ -3063,6 +3062,15 @@ fn boot_early(suite: &Suite, o: &Options, files: &[String], owed: &Cases) -> Res
     if cases == 0 {
         return Ok(());
     }
+    // One file is one batch, and a batch has one pool.
+    boot(suite, o, cases, millis, files.len())
+}
+
+fn boot(suite: &Suite, o: &Options, cases: usize, millis: u64, batches: usize) -> Result<()> {
+    // Whether these run anything, or with what, is not known yet.
+    if o.shard.is_some() || o.tia_record {
+        return Ok(());
+    }
     let codegen = suite.config.codegen.clone();
     *suite.rustc.lock().unwrap() =
         Some(std::thread::spawn(move || codegen::Rustc::select(&codegen)));
@@ -3070,8 +3078,7 @@ fn boot_early(suite: &Suite, o: &Options, files: &[String], owed: &Cases) -> Res
         Some(workers) => workers.min(cases),
         None => processes(millis, cases, suite.config.workers),
     };
-    // One file is one batch, and a batch has one pool.
-    let pools = pools_for(workers, files.len(), suite.config.pools);
+    let pools = pools_for(workers, batches, suite.config.pools);
     let booted = Booted::start(suite, o, workers, pools, millis, true)?;
     *suite.booted.lock().unwrap() = Some(booted);
     Ok(())
@@ -4030,6 +4037,10 @@ fn phase(suite: &mut Suite, mut o: Options) -> Result<()> {
             }
             None => None,
         };
+        if o.phase == "test" {
+            // What the change reaches is not known yet: as for a run just short of a long one.
+            boot(suite, &o, usize::MAX, SHORT_MILLIS - 1, usize::MAX)?;
+        }
         let granularity = match o
             .tia_granularity
             .as_deref()
