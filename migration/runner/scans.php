@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
+use BladeUI\Icons\Factory as Icons;
+use BladeUI\Icons\IconsManifest;
 use Illuminate\Console\Application as Artisan;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Console\Kernel as KernelContract;
@@ -13,7 +15,8 @@ use Illuminate\Foundation\Console\Kernel;
 use Illuminate\Foundation\Support\Providers\EventServiceProvider;
 
 // Laravel reads whole folders at every boot: commands, event listeners and, for each package,
-// the project's migrations. The pool reads them once and the cases of a shared batch boot from
+// the project's migrations. So do Filament, for its stubs and the project's resources, and
+// blade-icons, for every icon. The pool reads them once and the cases of a shared batch boot from
 // that, as they do with the configuration and the routes. After its boot, an application holds
 // what it would hold without this.
 final class BootScans
@@ -21,6 +24,8 @@ final class BootScans
     public static ?array $commands = null;
     private static ?string $events = null;
     public static array $paths = [];
+    // The icons of blade-icons' sets, and those sets.
+    private static ?array $icons = null;
 
     public static function compile(Application $app): void
     {
@@ -39,6 +44,12 @@ final class BootScans
             }
             return $found;
         },null,Kernel::class)();
+        // Read already if the boot needed them.
+        if (class_exists(IconsManifest::class,false) && property_exists(IconsManifest::class,'manifest') &&
+            $app->resolved(IconsManifest::class) && $app->resolved(Icons::class)) {
+            $icons = (new \ReflectionProperty(IconsManifest::class,'manifest'))->getValue($app->make(IconsManifest::class));
+            if ($icons!==null) self::$icons = [$icons,$app->make(Icons::class)->all()];
+        }
         if ($app->eventsAreCached() || isset($_SERVER['APP_EVENTS_CACHE']) || isset($_ENV['APP_EVENTS_CACHE']) || getenv('APP_EVENTS_CACHE')) return;
         // The content of `php artisan event:cache`.
         $events = [];
@@ -52,7 +63,10 @@ final class BootScans
     // Before the providers of a case's application register.
     public static function reuse(Application $app): void
     {
-        BootFilesystem::$booting = true;
+        BootFilesystem::start($app);
+        if (self::$icons!==null) $app->resolving(IconsManifest::class,static function (IconsManifest $manifest): void {
+            if (BootFilesystem::$booting) (new \ReflectionProperty($manifest,'manifest'))->setValue($manifest,self::$icons[0]);
+        });
         $app->extend('files',static fn(Filesystem $files): Filesystem=>$files::class===Filesystem::class ? new BootFilesystem : $files);
         if (self::$events!==null) {
             $_SERVER['APP_EVENTS_CACHE'] = self::$events;
@@ -94,6 +108,9 @@ final class BootScans
         $app->forgetExtenders('files');
         if ($app->resolved('files') && $app['files'] instanceof BootFilesystem) $app->instance('files',new Filesystem);
         if (self::$commands!==null) $app['events']->forget('bootstrapped: '.BootProviders::class);
+        if (self::$icons!==null && $app->resolved(Icons::class) && $app->make(Icons::class)->all()!=self::$icons[1]) {
+            throw new \LogicException('The sets of icons are not those of the pool: set cached_boot = false');
+        }
         if (self::$events===null) return;
         unset($_SERVER['APP_EVENTS_CACHE']);
         $app->instance('events.cached',false);
@@ -105,11 +122,31 @@ final class BootScans
     }
 }
 
-// The application's filesystem while it boots: a folder listed once by the pattern stays listed.
+// The application's filesystem while it boots: a folder listed once stays listed. For files(), one of the
+// application that it does not write to.
 final class BootFilesystem extends Filesystem
 {
     public static bool $booting = false;
     private static array $globs = [];
+    private static array $files = [];
+    private static string $root = '';
+    private static string $storage = '';
+
+    public static function start(Application $app): void
+    {
+        self::$booting = true;
+        self::$root = $app->basePath().'/';
+        self::$storage = $app->storagePath();
+    }
+
+    // allFiles() calls it too.
+    public function files($directory, $hidden = false, array|string|int $depth = 0)
+    {
+        if (!self::$booting || !is_string($directory) || !str_starts_with($directory,self::$root) || str_starts_with($directory,self::$storage)) {
+            return parent::files($directory,$hidden,$depth);
+        }
+        return self::$files[serialize([$directory,$hidden,$depth])] ??= parent::files($directory,$hidden,$depth);
+    }
 
     public function glob($pattern, $flags = 0)
     {
