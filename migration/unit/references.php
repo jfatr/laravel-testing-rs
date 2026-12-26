@@ -481,6 +481,11 @@ trait UnitReferences
         return $node instanceof E\NullsafeMethodCall || $node instanceof E\NullsafePropertyFetch;
     }
 
+    private function writesTo(E\Variable $variable,$node): bool
+    {
+        return is_string($variable->name) && in_array($variable->name,[...$this->writes($node)],true);
+    }
+
     private function tryWrites(array $body): iterable
     {
         foreach ($body as $inner) {

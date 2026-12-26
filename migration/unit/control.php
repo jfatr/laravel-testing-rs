@@ -435,7 +435,17 @@ trait UnitControl
             }
         }
         if ($dynamic instanceof T\Do_) {
-            $tail = $this->value($dynamic->cond);
+            // A break leaves the loop without the condition, which can write or call.
+            if (isset($stop) && (new PhpParser\NodeFinder)->findFirst($dynamic->cond,static fn($node)=>$node instanceof E\CallLike || $node instanceof E\Assign ||
+                $node instanceof E\AssignOp || $node instanceof E\PreInc || $node instanceof E\PostInc || $node instanceof E\PreDec || $node instanceof E\PostDec)) {
+                [$go,$again] = ['@go_'.$start,'@again_'.$start];
+                $this->lines[] = "let _go_$start = Bool(!($stop).truthy());";
+                $this->variables[$go] = "_go_$start";
+                $this->variables[$again] = 'Bool(false)';
+                $this->branch(new T\If_(new E\Variable($go),['stmts'=>[new T\Expression(new E\Assign(new E\Variable($again),$dynamic->cond))]]),$owner);
+                $tail = $this->localValue($again);
+                unset($this->variables[$go],$this->variables[$again]);
+            } else $tail = $this->value($dynamic->cond);
             $this->lines[] = "let _again_$start = ($tail).truthy();";
         }
         if ($dynamic instanceof T\For_) {
@@ -747,6 +757,7 @@ trait UnitControl
         must($property || ($root instanceof E\Variable && is_string($root->name)),$root,'local array required');
         $values = [$property ? $this->value($root->var) : null];
         $slot = $property ? '$args[0]->'.$root->name : '$items';
+        $at = [];
         foreach ($path as $index=>$dim) {
             // Removing integer keys loses PHP's next append index during transport.
             $lastUnset = !$expr && $index===count($path)-1;
@@ -756,6 +767,7 @@ trait UnitControl
             if (!$dim) $slot .= '[]';
             else {
                 $slot .= '[$args['.count($values).']]';
+                if ($dim instanceof E\Variable) $at[count($values)] = $dim;
                 $key = $this->value($dim);
                 // Without a later append, PHP's next index is never observed.
                 if ($lastUnset && !$dim instanceof PhpParser\Node\Scalar && !$target->getAttribute('noAppend')) {
@@ -768,6 +780,8 @@ trait UnitControl
             $statement = $slot.' = $args['.count($values).'];';
             $values[] = $this->value($expr);
         } else $statement = 'unset('.$slot.');';
+        // PHP reads the variables of the indexes after it has the value.
+        if ($expr) foreach ($at as $i=>$dim) if ($this->writesTo($dim,$expr)) $values[$i] = $this->value($dim);
         if ($property) {
             $this->invoke('(static function(array $args) { '.$statement.' })($args)',$values);
             return;

@@ -2572,7 +2572,8 @@ final class PestCompiler
             $symbol = $x->getOperatorSigil();
             // A plain shared variable is fetched when PHP executes the binary operation.
             // Calls on the right can change that local before the operation runs.
-            if ($x->left instanceof E\Variable && is_string($x->left->name) && isset($this->references[$x->left->name])) {
+            if ($x->left instanceof E\Variable && is_string($x->left->name) &&
+                (isset($this->references[$x->left->name]) || $this->writesTo($x->left,$x->right))) {
                 $rhs = $this->value($x->right);
                 $lhs = $this->value($x->left);
             } else {
@@ -2628,6 +2629,13 @@ final class PestCompiler
                 foreach ($x->items as $item) {
                     must($item && !$item->byRef,$x,'reference in array');
                     $key = '';
+                    // PHP reads a variable of the key after it has the value.
+                    if ($item->key instanceof E\Variable && $this->writesTo($item->key,$item->value)) {
+                        $parts[] = '$args['.(count($values)+1).'] => $args['.count($values).']';
+                        $values[] = $this->value($item->value);
+                        $values[] = $this->value($item->key);
+                        continue;
+                    }
                     if ($item->key) {
                         $key = '$args['.count($values).'] => ';
                         $values[] = $this->value($item->key);

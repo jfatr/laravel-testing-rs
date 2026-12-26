@@ -692,7 +692,8 @@ Other parameters passed by reference still require review.
 An expression can write a variable on some paths only: after `&&`, `||` or `??`, in an
 arm of `match`, in an argument of a nullsafe call or in the condition of `if`, `elseif` or
 `while`. A test that then reads a variable without an earlier value stays in review, since PHP
-raises an error when that path did not run. The test reads what the path that ran left in it.
+raises an error when that path did not run. The test reads what the path that ran left in it. As in PHP, a variable beside an operator, in
+a key or in an index is read after the expression that follows it: `$i + $i++` adds the new value.
 
 A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive

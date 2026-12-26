@@ -80,3 +80,20 @@ describe('what an expression writes on some paths', function () {
     test('for the same condition', function () { $f = fn () => 3; if ($f() > 2 && ($v = 4) > 3) { expect($v)->toBe(4); } $q = $f() && ($z = 5) ? $z : 0; expect($q)->toBe(5); });
     test('in the body of do, for the first time', function () { $i = 0; do { $n = 1; $r = $i > 0 && $n++; } while (++$i < 2); expect($n)->toBe(2); });
 });
+
+describe('the order of PHP', function () {
+    test('a variable is read when the operator runs', function () { $v = 2; $r = $v + ++$v; expect($r)->toBe(6); $r = $v < ++$v; expect($r)->toBeFalse(); });
+    test('the variable of a key is read after the value', function () { $x = 2; $r = [$x => $x++, 'z' => $x]; expect($r)->toBe([3 => 2, 'z' => 3]); });
+    test('the variable of a key, with what a reader expects', function () {
+        $x = 2;
+        $r = [$x => $x++, 'z' => $x];
+        expect($r)->toBe([2 => 2, 'z' => 3]);
+    });
+    test('the variable of an index is read after the value', function () { $i = 0; $a = [7, 8, 9]; $a[$i] = ++$i; expect($a)->toBe([7, 1, 9]); $a[$i++] = $i; expect($a)->toBe([7, 2, 9]); });
+    test('a break leaves do without its condition', function () { $l = []; $i = 0; do { if ($i === 2) break; $l[] = $i; } while (++$i < 4); expect([$l, $i])->toBe([[0, 1], 2]); });
+    test('a break leaves do without its condition, compared with the wrong value', function () {
+        $i = 0;
+        do { if ($i === 2) break; } while (++$i < 4);
+        expect($i)->toBe(3);
+    });
+});
