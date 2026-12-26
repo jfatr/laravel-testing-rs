@@ -3494,7 +3494,29 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
             "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, "index": index}),
         )?,
     )?;
-    let status = Command::new("php")
+    // Reading the translator and the parser takes PHP longer than one test does, so it keeps them
+    // compiled. This only saves time: without the folder, it reads them.
+    let vendor = fs::read(suite.root.join("vendor/composer/installed.json")).unwrap_or_default();
+    let kept = home
+        .is_dir()
+        .then(|| crate::migration::keep(&home.join("translator"), &vendor).ok())
+        .flatten();
+    let mut command = Command::new("php");
+    if let Some(kept) = &kept {
+        let cache = format!("opcache.file_cache={}", kept.join("opcache").display());
+        for setting in [
+            "opcache.enable=1",
+            "opcache.enable_cli=1",
+            "opcache.file_cache_only=1",
+            "opcache.validate_timestamps=1",
+            "opcache.jit=disable",
+            &cache,
+        ] {
+            command.args(["-d", setting]);
+        }
+    }
+    let script = kept.map_or_else(|| suite.asset("source.php"), |kept| kept.join("source.php"));
+    let status = command
         .current_dir(&suite.root)
         .env(
             "LARAVEL_TEST_PARSER_AUTOLOAD",
@@ -3502,7 +3524,7 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         )
         .arg("-d")
         .arg("memory_limit=4G")
-        .arg(suite.asset("source.php"))
+        .arg(script)
         .arg(&options)
         .status()?;
     ensure!(
@@ -3525,8 +3547,11 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     }
     let translated: Vec<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
     source::share(stage.path(), &translated)?;
-    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 200)) {
-        let status = Command::new("rustfmt")
+    // All at the same time, each with a share of the files. A command line has a limit.
+    let mut formats = Vec::new();
+    let mut started_all = Ok(());
+    for chunk in files.chunks(files.len().div_ceil(jobs.max(1)).clamp(1, 1000)) {
+        let child = Command::new("rustfmt")
             .args([
                 "--edition",
                 "2021",
@@ -3534,10 +3559,21 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
                 "max_width=120,use_small_heuristics=Max",
             ])
             .args(chunk.iter().map(|(file, _)| file))
-            .status()
-            .context("Cannot start rustfmt")?;
+            .spawn();
+        match child {
+            Ok(child) => formats.push(child),
+            Err(error) => {
+                started_all = Err(error).context("Cannot start rustfmt");
+                break;
+            }
+        }
+    }
+    // Wait for all before any error: they write in the folder that goes away.
+    let formatted: Vec<_> = formats.iter_mut().map(|child| child.wait()).collect();
+    started_all?;
+    for status in formatted {
         ensure!(
-            status.success(),
+            status?.success(),
             "rustfmt rejected the translation; the previous files are unchanged"
         );
     }
