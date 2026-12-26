@@ -406,7 +406,8 @@ own.
 On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
 Kerberos at each connection, which can hang a forked process.
 
-Cases of one file can run at the same time. Limit the ones that share a fixed file or database:
+Cases of one file can run at the same time, unlike in Pest. Two workers never get the same name from
+`uniqid()`, which in PHP is only the clock. Limit the cases that share a fixed file or database:
 
 ```toml
 [[limits]]

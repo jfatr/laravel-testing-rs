@@ -69,7 +69,7 @@ try {
         for ($i=0;$i<$pools;++$i) {
             $process = proc_open([
                 PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
-                '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir',','),
+                '-d','opcache.max_accelerated_files=32531','-d','disable_functions='.ltrim(ini_get('disable_functions').',sys_get_temp_dir,uniqid',','),
                 ...$ini,
                 __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
             ],[],$pipes);
