@@ -851,6 +851,8 @@ pub mod rust_backend {
             }
             21 => {
                 let [subject, matcher, want] = <[Value; 3]>::try_from(args).map_err(|_| "invalid expectation step")?;
+                // PHPUnit takes two texts as texts to tell whether they are equal: "10.0" is not "10".
+                let equal = if matches!((&subject, &want), (Text(_), Text(_))) { "===" } else { "==" };
                 let code = match string(&matcher)?.as_str() {
                     "toContain" => "containsValue($subject,$want)".to_owned(),
                     "toHaveCount" => "count($subject) === $want".to_owned(),
@@ -864,8 +866,8 @@ pub mod rust_backend {
                     "toEqualWithDelta" => "(new \\PHPUnit\\Framework\\Constraint\\IsEqualWithDelta($want[0],$want[1]))->evaluate($subject,'',true)".to_owned(),
                     "toBeGreaterThan" => "$subject > $want".to_owned(),
                     "toBeLessThan" => "$subject < $want".to_owned(),
-                    "toBeGreaterThanOrEqual" => "$subject >= $want".to_owned(),
-                    "toBeLessThanOrEqual" => "$subject <= $want".to_owned(),
+                    "toBeGreaterThanOrEqual" => format!("$subject > $want || $subject {equal} $want"),
+                    "toBeLessThanOrEqual" => format!("$subject < $want || $subject {equal} $want"),
                     format => format!("formatPredicate('{format}',$subject)"),
                 };
                 let given = if code.contains("$want") { vec![subject, want] } else { vec![subject] };
@@ -2195,6 +2197,20 @@ pub mod rust_backend {
         }
     }
 
+    /// PHP's `<=>` of two texts: as numbers when both are, or else by their bytes.
+    fn text_order(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
+        if loosely_equal(&Text(a.to_vec()), &Text(b.to_vec()))? {
+            return Some(std::cmp::Ordering::Equal);
+        }
+        Some(match (Number::read(a), Number::read(b)) {
+            (Some(x), Some(y)) if x.exact && y.exact => x.int.cmp(&y.int),
+            (Some(x), Some(y)) if x.float != y.float => x.float.partial_cmp(&y.float)?,
+            // The same float and not equal: PHP looks at the digits.
+            (Some(_), Some(_)) => return None,
+            _ => a.cmp(b),
+        })
+    }
+
     /// PHP's `==`, for every value; Value::loose_equals answers fewer, where the suite has PHP to
     /// ask. None when PHP has to compare: an operand has a handle, or too many digits.
     fn loosely_equal(a: &Value, b: &Value) -> Option<bool> {
@@ -2429,6 +2445,48 @@ pub mod rust_backend {
 
     pub fn format_time(time: laravel::time::Timestamp) -> String {
         time.strftime("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    /// A format of PHP's date() as strftime writes it. A letter it has no answer for needs PHP.
+    pub fn strftime_of(format: &str) -> Result<String> {
+        let mut out = String::new();
+        let mut letters = format.chars();
+        while let Some(letter) = letters.next() {
+            out.push_str(match letter {
+                'Y' => "%Y",
+                'y' => "%y",
+                'm' => "%m",
+                'n' => "%-m",
+                'M' => "%b",
+                'F' => "%B",
+                'd' => "%d",
+                'j' => "%-d",
+                'D' => "%a",
+                'l' => "%A",
+                'H' => "%H",
+                'G' => "%-H",
+                'h' => "%I",
+                'g' => "%-I",
+                'A' => "%p",
+                'i' => "%M",
+                's' => "%S",
+                '%' => "%%",
+                '\\' => {
+                    match letters.next() {
+                        Some('%') => out.push_str("%%"),
+                        Some(letter) => out.push(letter),
+                        None => return Err("a date format that ends in \\".into()),
+                    }
+                    continue;
+                }
+                letter if letter.is_ascii_alphabetic() => return Err(format!("the letter {letter} of a date format").into()),
+                other => {
+                    out.push(other);
+                    continue;
+                }
+            });
+        }
+        Ok(out)
     }
 
     pub fn parse_time(value: &str) -> Result<laravel::time::Timestamp> {
@@ -4089,7 +4147,7 @@ pub mod rust_backend {
                         "%" => Int(int_of(&left)?.checked_rem(int_of(&right)?).ok_or("modulo by zero")?),
                         "<" | ">" | "<=" | ">=" => {
                             let ordering = match (&left, &right) {
-                                (Text(a), Text(b)) => a.cmp(b),
+                                (Text(a), Text(b)) => text_order(a, b).ok_or("a comparison of long numbers")?,
                                 _ => left.number()?.partial_cmp(&right.number()?).ok_or("a comparison with NAN")?,
                             };
                             Bool(match *op {
@@ -5952,7 +6010,10 @@ pub mod rust_backend {
             };
             let amount = if name.starts_with("sub") { -amount } else { amount };
             let span = if unit == "Month" { amount.months() } else { amount.years() };
-            let moved = parsed.to_zoned_datetime(laravel::time::tz::TimeZone::UTC).checked_add(span)?;
+            // PHP keeps the day: a month after January 31 is March 3, or 2 in a leap year.
+            let start = parsed.to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
+            let days = i64::from(start.day()) - 1;
+            let moved = start.checked_sub(days.days())?.checked_add(span)?.checked_add(days.days())?;
             return Ok(text(&format_time(moved.timestamp())));
         }
         let amount = match args.first() {
@@ -6139,6 +6200,9 @@ pub mod rust_backend {
                         None => "errors".to_owned(),
                     };
                     let mut expected: Vec<(String, Vec<String>)> = Vec::new();
+                    if matches!(errors, Null) || matches!(errors, Array(items) if items.is_empty()) {
+                        return Err(Box::new(Failed("no validation errors were provided".into())));
+                    }
                     match errors {
                         Array(items) => {
                             for (key, value) in items {
@@ -6172,7 +6236,7 @@ pub mod rust_backend {
                             message => vec![string(message)?],
                         };
                         for message in messages {
-                            if !actual.iter().any(|candidate| candidate.contains(&message)) {
+                            if !actual.iter().any(|candidate| !message.is_empty() && candidate.contains(&message)) {
                                 return Err(Box::new(Failed(format!("expected the validation error of `{key}` to contain {message:?}; it was {actual:?}"))));
                             }
                         }
@@ -6208,8 +6272,7 @@ pub mod rust_backend {
             }
             if name == "format" {
                 let format = string(args.first().ok_or("->format() needs a format")?)?;
-                let format = format.replace('Y', "%Y").replace('m', "%m").replace('d', "%d").replace('H', "%H").replace('i', "%M").replace('s', "%S");
-                return Ok(text(&parse_time(&String::from_utf8_lossy(time))?.strftime(&format).to_string()));
+                return Ok(text(&parse_time(&String::from_utf8_lossy(time))?.strftime(&strftime_of(&format)?).to_string()));
             }
             return time_method(&String::from_utf8_lossy(time), name, &args);
         }

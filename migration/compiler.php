@@ -4445,11 +4445,11 @@ final class PestCompiler
             }
             if ($this->calls && in_array($method,['toBeGreaterThan','toBeGreaterThanOrEqual','toBeLessThan','toBeLessThanOrEqual'],true)) {
                 // Compare native PHP strings and dates in their own domain, without a float round-trip.
-                $operator = match ($method) {
-                    'toBeGreaterThan'=>'>','toBeLessThan'=>'<',
-                    'toBeGreaterThanOrEqual'=>'>=','toBeLessThanOrEqual'=>'<=',
+                $holds = match ($method) {
+                    'toBeGreaterThan'=>'$a > $b','toBeLessThan'=>'$a < $b',
+                    'toBeGreaterThanOrEqual'=>'atLeast($a,$b)','toBeLessThanOrEqual'=>'atLeast($b,$a)',
                 };
-                $comparison = $this->invoke('(static fn($a,int|float|string|\\DateTimeInterface $b) => $a '.$operator.' $b)($args[0],$args[1])',[$actual.'.clone()',$expected]);
+                $comparison = $this->invoke('(static fn($a,int|float|string|\\DateTimeInterface $b) => '.$holds.')($args[0],$args[1])',[$actual.'.clone()',$expected]);
                 $predicate = '('.$comparison.' == Bool(true))';
             }
             if ($this->calls && in_array($method,['toHaveCount','toBeEmpty'],true)) {

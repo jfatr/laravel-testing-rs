@@ -270,6 +270,9 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("$a == $b", "nn"),
     ("$a == $b", "xx"),
     ("$a === $b", "xx"),
+    ("$a < $b", "nn"),
+    ("$a >= $b", "nn"),
+    ("$a > $b", "ss"),
     ("intval($a)", "x"),
     ("strval($a)", "x"),
     ("is_numeric($a)", "x"),
@@ -494,5 +497,93 @@ fn the_evaluator_gives_what_php_gives() {
         unread.is_empty(),
         "The evaluator answers too few cases of: {}",
         unread.join(", ")
+    );
+}
+
+/// What the evaluator reads of Carbon, which `php -n` doesn't have: PHP's own dates do the same.
+#[test]
+fn dates_are_what_php_gives() {
+    let dates = [
+        "2023-01-31 00:00:00",
+        "2024-01-31 09:05:07",
+        "2024-02-29 13:00:00",
+        "2024-12-31 23:59:59",
+        "2025-03-30 12:00:00",
+    ];
+    let moves = [
+        ("addMonth", "+1 month"),
+        ("subMonth", "-1 month"),
+        ("addYear", "+1 year"),
+        ("subYears", "-1 year"),
+    ];
+    let formats = [
+        "j",
+        "j M Y",
+        "D, d F y",
+        "n/j/Y G:i",
+        "g:i A",
+        "h:i:s",
+        "l",
+        r"Y-m-d\\TH:i",
+        "100%",
+    ];
+    let mut rust = Vec::new();
+    let mut code = String::from("date_default_timezone_set('UTC'); $out = [];");
+    for date in dates {
+        for (method, change) in moves {
+            rust.push(rust_backend::php(&format!("$a->{method}()\0a"), vec![text(date)]).unwrap());
+            code.push_str(&format!(
+                "$out[] = date('Y-m-d H:i:s',strtotime('{change}',strtotime('{date}')));"
+            ));
+        }
+        for format in formats {
+            rust.push(
+                rust_backend::php(&format!("$a->format('{format}')\0a"), vec![text(date)]).unwrap(),
+            );
+            code.push_str(&format!("$out[] = date('{format}',strtotime('{date}'));"));
+        }
+    }
+    // Not a guess: a letter without an answer needs PHP.
+    assert!(rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]).is_err());
+    let output = Command::new("php")
+        .args(["-n", "-r", &format!("{code} echo implode(\"\\n\",$out);")])
+        .output()
+        .unwrap();
+    let rust: Vec<String> = rust
+        .into_iter()
+        .map(|value| String::from_utf8(value.concat_bytes().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        rust,
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split('\n')
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn validation_errors_need_a_field_and_a_message() {
+    let body = br#"{"errors":{"name":["The name is required."]}}"#;
+    let response = Response {
+        status: 422,
+        headers: Vec::new(),
+        body: Some(body.to_vec()),
+        json: Default::default(),
+    };
+    RESPONSES.with_borrow_mut(|all| all.insert(7, std::rc::Rc::new(response)));
+    let holds = |errors: &str| {
+        rust_backend::php(
+            &format!("$a->assertJsonValidationErrors({errors})\0a"),
+            vec![Object(7)],
+        )
+        .is_ok()
+    };
+    assert!(holds("'name'") && holds("['name']") && holds("['name' => 'required']"));
+    assert!(
+        !holds("[]")
+            && !holds("['name' => '']")
+            && !holds("['name' => 'other']")
+            && !holds("'email'")
     );
 }

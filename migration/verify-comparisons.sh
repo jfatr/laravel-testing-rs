@@ -48,6 +48,17 @@ compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualCanonicalizing at PHP line .*duplicate counts' "$dest/log"
 grep -q '3 passed; 1 failed' "$dest/log"
+# PHPUnit fails these three, and `not` does not turn the last one into a success.
+cat > "$dest/texts.php" <<'PHP'
+<?php
+test('equal texts',function () { parse_str('a=10',$n); expect($n['a'])->toBeGreaterThanOrEqual('10')->toBeLessThanOrEqual('10.5'); });
+test('at least',function () { parse_str('a=10.00',$n); expect($n['a'])->toBeGreaterThanOrEqual('10'); });
+test('at most',function () { parse_str('a=10.00',$n); expect($n['a'])->toBeLessThanOrEqual('10'); });
+test('empty prefix',function () { parse_str('a=10.00',$n); expect($n['a'])->not->toStartWith(''); });
+PHP
+compile_suite texts
+if "$dest/texts/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '1 passed; 3 failed' "$dest/log"
 cat > "$dest/delta.php" <<'PHP'
 <?php
 test('inside tolerance',function () {
