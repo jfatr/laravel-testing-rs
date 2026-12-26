@@ -657,7 +657,7 @@ fn is_global(file: &str) -> Option<&'static str> {
     }
     match file {
         "composer.json" | "composer.lock" => Some("the change touches composer"),
-        "phpunit.xml" | "phpunit.xml.dist" | ".env.testing" | "artisan" => {
+        "phpunit.xml" | "phpunit.dist.xml" | "phpunit.xml.dist" | ".env.testing" | "artisan" => {
             Some("the change touches the test configuration")
         }
         _ if file.starts_with("lang/") && file.ends_with(".json") => {
@@ -716,6 +716,7 @@ impl Graph {
         for dir in &dirs {
             collect(root, &root.join(dir), &mut files);
         }
+        files.extend(tests.iter().cloned());
         files.sort();
         files.dedup();
         let known: HashSet<String> = files.iter().cloned().collect();
@@ -879,11 +880,16 @@ impl Graph {
                     .get(file)
                     .into_iter()
                     .flatten()
-                    .filter(|target| target.starts_with("tests/"))
+                    .filter(|target| self.is_test_side(target))
                     .map(String::as_str),
             );
         }
         false
+    }
+
+    // A test, or a file of its folder, such as the helpers of a module's tests.
+    fn is_test_side(&self, file: &str) -> bool {
+        file.starts_with("tests/") || self.tests.contains(file)
     }
 
     fn class_file(&self, class: &str, known: &HashSet<String>) -> Option<String> {
@@ -967,7 +973,7 @@ impl Graph {
         let test_side: Vec<String> = self
             .edges
             .keys()
-            .filter(|file| file.starts_with("tests/"))
+            .filter(|file| self.is_test_side(file))
             .cloned()
             .collect();
         for file in test_side {
@@ -1049,7 +1055,7 @@ impl Graph {
                 });
             } else if !self.in_graph_dirs(file)
                 && !file.starts_with("resources/")
-                && !file.starts_with("tests/")
+                && !self.is_test_side(file)
                 && !file.starts_with("storage/")
             {
                 // Docs, scripts, deployment: a string that names it does not tell who else reads it.

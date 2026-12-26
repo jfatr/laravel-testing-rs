@@ -720,7 +720,10 @@ final class Suite
     {
         if (self::$contexts!==null) return self::$contexts;
         $root = self::root();
-        (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',$root.'/phpunit.xml']);
+        // Pest has its own version of some classes of PHPUnit, which must come before it.
+        if (class_exists(\Pest\Bootstrappers\BootOverrides::class)) (new \Pest\Bootstrappers\BootOverrides)->boot();
+        $configuration = array_find(['phpunit.xml','phpunit.dist.xml','phpunit.xml.dist'],static fn($name)=>is_file("$root/$name")) ?? 'phpunit.xml';
+        (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',"$root/$configuration"]);
         \Pest\TestSuite::getInstance($root,'tests');
         (new \Pest\Bootstrappers\BootFiles)->boot();
         require_once __DIR__.'/lifecycle.php';
@@ -759,7 +762,7 @@ final class Suite
         $files[$directory] ??= json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR)['files'];
         $path = $files[$directory][(int)$match[1]]['path'] ?? throw new \LogicException("Unknown case $case");
         $prefix = self::root().'/';
-        if (!str_starts_with($path,$prefix.'tests/')) throw new \LogicException('Unexpected test source');
+        if (!str_starts_with($path,$prefix)) throw new \LogicException('Unexpected test source');
         return substr($path,strlen($prefix));
     }
 }

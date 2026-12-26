@@ -27,12 +27,14 @@ pub fn read_manifest(dir: &Path) -> Result<BTreeMap<String, Value>> {
 }
 
 pub fn rust_path(dir: &Path, test: &str) -> Result<PathBuf> {
+    // Those of phpunit.xml that are not below tests/ keep their whole path.
     let relative = test
         .strip_prefix("tests/")
-        .and_then(|p| p.strip_suffix(".php"))
+        .unwrap_or(test)
+        .strip_suffix(".php")
         .context("test path")?;
     ensure!(
-        !relative.split('/').any(|part| part == ".."),
+        !relative.starts_with('/') && !relative.split('/').any(|part| part == ".."),
         "Unexpected test path {test}"
     );
     Ok(dir.join(format!("{relative}.rs")))

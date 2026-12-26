@@ -3,9 +3,11 @@
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
 
+mod phpunit;
 mod rust;
 mod shard;
 use anyhow::{Context, Result, bail, ensure};
+use phpunit::Phpunit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -76,8 +78,8 @@ struct Config {
     #[serde(default = "forge")]
     codegen: String,
     /// Directories whose batches share the pool's boot.
-    #[serde(default = "shared")]
-    shared: Vec<String>,
+    #[serde(default)]
+    shared: Option<Vec<String>>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     /// php.ini settings of the processes that run the cases. The JIT's are on unless set here.
@@ -171,9 +173,6 @@ fn fork() -> String {
 }
 fn yes() -> bool {
     true
-}
-fn shared() -> Vec<String> {
-    vec!["tests/".into()]
 }
 
 // What the pools run with; a project's [ini] replaces any value. A run of a few seconds of cases
@@ -363,6 +362,9 @@ struct Suite {
     base: PathBuf,
     root: PathBuf,
     tests: PathBuf,
+    phpunit: Phpunit,
+    /// The test files that phpunit.xml has out of `tests/`.
+    elsewhere: BTreeSet<String>,
     batches: Vec<PathBuf>,
     generated: tempfile::TempDir,
     assets: tempfile::TempDir,
@@ -406,11 +408,15 @@ impl Suite {
             .context("The Rust tests directory does not exist")?;
         let assets = tempfile::tempdir()?;
         migration::extract(assets.path())?;
+        let phpunit = Phpunit::read(&root);
+        let elsewhere = phpunit.tests_elsewhere(&root)?;
         Ok(Suite {
             config,
             base,
             root,
             tests,
+            phpunit,
+            elsewhere,
             batches: Vec::new(),
             generated: tempfile::tempdir()?,
             assets,
@@ -434,7 +440,14 @@ impl Suite {
                 path.strip_prefix(&self.tests),
                 path.strip_prefix(&self.root),
             ) {
-                (Ok(rest), _) => Path::new("tests").join(rest),
+                (Ok(rest), _) => {
+                    let elsewhere = rest.with_extension("php");
+                    if self.is_elsewhere(&elsewhere.to_string_lossy()) {
+                        elsewhere
+                    } else {
+                        Path::new("tests").join(rest)
+                    }
+                }
                 (_, Ok(rest)) => rest.to_path_buf(),
                 _ => path.clone(),
             };
@@ -458,7 +471,9 @@ impl Suite {
                 .find(|name| self.root.join(name).exists())
                 .unwrap_or(relative);
             ensure!(
-                name == "tests" || name.starts_with("tests/") && self.root.join(&name).exists(),
+                name == "tests"
+                    || self.root.join(&name).exists()
+                        && (name.starts_with("tests/") || self.is_elsewhere(&name)),
                 "{given} is not a test file or folder of {}",
                 self.root.display()
             );
@@ -547,6 +562,22 @@ impl Suite {
         Ok((!ask.is_empty()).then_some(ask))
     }
 
+    // Whether it is a test file out of `tests/`, or a folder with one.
+    fn is_elsewhere(&self, path: &str) -> bool {
+        self.elsewhere
+            .iter()
+            .any(|file| source::selected(&[path.to_string()], file))
+    }
+
+    // Whose cases can share the pool's boot. By default, all.
+    fn shared(&self) -> Vec<String> {
+        self.config.shared.clone().unwrap_or_else(|| {
+            let mut shared = vec!["tests/".to_string()];
+            shared.extend(self.elsewhere.iter().cloned());
+            shared
+        })
+    }
+
     // The selected test files, or all of them. The path of a folder has everything in it.
     fn test_files(&self, only: &[String]) -> Result<Vec<String>> {
         let mut files = BTreeSet::new();
@@ -558,6 +589,12 @@ impl Suite {
                 files.insert(path.clone());
             }
         }
+        files.extend(
+            self.elsewhere
+                .iter()
+                .filter(|file| source::selected(only, file) && self.root.join(file).is_file())
+                .cloned(),
+        );
         if only.is_empty() {
             folders.push(self.root.join("tests"));
         }
@@ -622,7 +659,7 @@ impl Suite {
             Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
                 .with_context(|| format!("Invalid {}", path.display()))?,
             // Without the list, the tests Pest leaves out would run, such as load tests that never end.
-            Some(path) if excludes_groups(&self.root) => bail!(
+            Some(path) if self.phpunit.excludes_groups() => bail!(
                 "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
                 path.display()
             ),
@@ -680,7 +717,7 @@ impl Suite {
             cases,
             &excluded,
             &fresh,
-            &self.config.shared,
+            &self.shared(),
         )?;
         Ok(())
     }
@@ -888,8 +925,13 @@ impl Suite {
             let answers = self.map().map(|map| Answers::path(&map));
             for file in files {
                 if let Some(test) = file.strip_suffix(".rs") {
+                    let elsewhere = format!("{test}.php");
                     changes.push(tia::FileChange {
-                        path: format!("tests/{test}.php"),
+                        path: if self.elsewhere.contains(&elsewhere) {
+                            elsewhere
+                        } else {
+                            format!("tests/{elsewhere}")
+                        },
                         kind: tia::ChangeKind::Modified,
                         hunks: Vec::new(),
                     });
@@ -937,14 +979,22 @@ impl Suite {
         Ok(idle)
     }
 
+    // phpunit.xml's variables, with the shell's value for those that it does not force.
+    fn variables(&self) -> Vec<(String, std::ffi::OsString)> {
+        self.phpunit
+            .variables()
+            .into_iter()
+            .map(|(name, value, forced)| {
+                let shell = std::env::var_os(&name).filter(|_| !forced);
+                (name, shell.unwrap_or(value.into()))
+            })
+            .collect()
+    }
+
     // `php artisan route:list --json`, booted as the suite boots.
     fn routes(&self) -> Option<Value> {
         let mut command = Command::new("php");
-        for (name, value) in phpunit_env(&self.root).ok()? {
-            if std::env::var_os(&name).is_none() {
-                command.env(name, value);
-            }
-        }
+        command.envs(self.variables());
         let out = command
             .current_dir(&self.root)
             .envs(&self.config.env)
@@ -1293,7 +1343,8 @@ impl Build<'_> {
                 .canonicalize()
                 .with_context(|| format!("Missing test {relative}"))?;
             ensure!(
-                path.starts_with(self.suite.root.join("tests")),
+                path.starts_with(self.suite.root.join("tests"))
+                    || self.suite.elsewhere.contains(&relative),
                 "Unexpected test path {relative}"
             );
             ensure!(
@@ -2598,50 +2649,6 @@ fn follow(
     }
 }
 
-fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
-    // <php><env name="..." value="..."/> from phpunit.xml, as Pest applies them.
-    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
-    let mut env = Vec::new();
-    for tag in text.split("<env ").skip(1) {
-        let tag = tag.split('>').next().unwrap_or("");
-        let attr = |name: &str| {
-            tag.split(&format!("{name}=\""))
-                .nth(1)
-                .and_then(|v| v.split('"').next())
-                .map(|v| v.replace("&amp;", "&"))
-        };
-        if let (Some(name), Some(value)) = (attr("name"), attr("value")) {
-            env.push((name, value));
-        }
-    }
-    Ok(env)
-}
-
-// Whether phpunit.xml has <groups><exclude><group>, outside comments.
-fn excludes_groups(root: &Path) -> bool {
-    let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
-    let mut plain = String::new();
-    for (i, part) in text.split("<!--").enumerate() {
-        plain.push_str(if i == 0 {
-            part
-        } else {
-            part.split_once("-->").map_or("", |(_, rest)| rest)
-        });
-    }
-    plain
-        .split("<groups>")
-        .skip(1)
-        .filter_map(|groups| groups.split("</groups>").next())
-        .any(|groups| {
-            groups.split("<exclude>").skip(1).any(|exclude| {
-                exclude
-                    .split("</exclude>")
-                    .next()
-                    .is_some_and(|e| e.contains("<group>"))
-            })
-        })
-}
-
 /// How a run ended.
 struct Ended {
     success: bool,
@@ -2799,14 +2806,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             }
         }
     };
-    // phpunit.xml's variables, unless the shell sets them.
-    let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
-        .into_iter()
-        .map(|(name, value)| {
-            let value = std::env::var_os(&name).unwrap_or(value.into());
-            (name, value)
-        })
-        .collect();
+    let phpunit = suite.variables();
     // The environment is part of what the database is built from, but not how to reach it: a copy on
     // another server or under another name stays valid. The command below fixes the last two.
     let mut template_env: BTreeMap<String, String> = phpunit
@@ -2841,7 +2841,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         "isolated": config.isolated,
         "cached_boot": config.cached_boot,
         "split_isolated": config.split_isolated,
-        "shared": config.shared,
+        "shared": suite.shared(),
         "fresh": config.fresh,
         "limits": config.limits,
         "timeout": o.timeout.unwrap_or(config.timeout),
@@ -3056,7 +3056,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION"), "engine": "octane-fork-pool",
                 "octane": true, "workers": workers, "pools": pools, "pipeline": pipeline,
                 "cached_boot": config.cached_boot, "reuse_postgres": config.reuse_postgres,
-                "unprepared": config.unprepared, "isolated": config.isolated, "shared": config.shared,
+                "unprepared": config.unprepared, "isolated": config.isolated, "shared": suite.shared(),
                 "fresh": config.fresh.len()},
             "seconds": elapsed,
             "expected": expected,
@@ -3282,7 +3282,9 @@ fn quoted(text: &str) -> String {
 fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
     let list = suite.generated.path().join("contexts-files.json");
     let output = suite.generated.path().join("contexts-answers.json");
+    let all = suite.generated.path().join("contexts-all.json");
     fs::write(&list, serde_json::to_vec(files)?)?;
+    fs::write(&all, serde_json::to_vec(&suite.test_files(&[])?)?)?;
     let status = Command::new("php")
         .current_dir(&suite.root)
         .env("APP_ENV", "testing")
@@ -3290,7 +3292,7 @@ fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
         .arg("-d")
         .arg("memory_limit=4G")
         .arg(suite.asset("runner/contexts.php"))
-        .args([&output, &list])
+        .args([&output, &all, &list])
         .stdin(Stdio::null())
         .status()?;
     if !status.success() {
@@ -3491,7 +3493,8 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         &options,
         serde_json::to_vec(
             &json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
-            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, "index": index}),
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, 
+            "files": suite.test_files(only)?, "index": index}),
         )?,
     )?;
     // Reading the translator and the parser takes PHP longer than one test does, so it keeps them
@@ -3969,8 +3972,8 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_millis, case_work, digest,
-        excludes_groups, ini, learn, load, options, parse_size, pools_for, processes, prune_cache,
-        read_results, read_timings, replace, reuse, settle, to_run,
+        ini, learn, load, options, parse_size, pools_for, processes, prune_cache, read_results,
+        read_timings, replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -4556,26 +4559,6 @@ mod tests {
             });
         }
         assert_eq!(taken + missed, 200);
-    }
-
-    fn with(xml: &str) -> bool {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("phpunit.xml"), xml).unwrap();
-        excludes_groups(dir.path())
-    }
-
-    #[test]
-    fn reads_the_excluded_groups_of_phpunit_xml() {
-        assert!(with(
-            "<phpunit><groups><exclude><group>perf</group></exclude></groups></phpunit>"
-        ));
-        assert!(!with(
-            "<phpunit><groups><include><group>perf</group></include></groups></phpunit>"
-        ));
-        assert!(!with(
-            "<phpunit><!-- <groups><exclude><group>perf</group></exclude></groups> --></phpunit>"
-        ));
-        assert!(!with("<phpunit></phpunit>"));
     }
 
     // The configuration a cached boot serves already lists bootstrap/providers.php. An application

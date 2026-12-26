@@ -388,7 +388,7 @@ fn signatures(tests: &Path) -> Result<String> {
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
 fn php_test_env(root: &Path) -> String {
     let found = |name: &str| -> Option<String> {
-        for file in ["phpunit.xml", "phpunit.xml.dist"] {
+        for file in super::phpunit::FILES {
             let Ok(xml) = fs::read_to_string(root.join(file)) else {
                 continue;
             };
@@ -914,17 +914,8 @@ fn php_env(suite: &Suite) -> BTreeMap<String, String> {
             );
         }
     }
-    if let Ok(xml) = fs::read_to_string(suite.root.join("phpunit.xml")) {
-        for tag in xml.split("<env ").skip(1) {
-            let attribute = |name: &str| {
-                tag.split_once(&format!("{name}=\""))
-                    .and_then(|(_, rest)| rest.split_once('"'))
-                    .map(|(value, _)| value.to_string())
-            };
-            if let (Some(name), Some(value)) = (attribute("name"), attribute("value")) {
-                env.insert(name, value);
-            }
-        }
+    for (name, value, _) in suite.phpunit.variables() {
+        env.insert(name, value);
     }
     for key in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
         if let Ok(value) = std::env::var(key) {

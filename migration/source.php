@@ -576,16 +576,8 @@ if (realpath($argv[0])===__FILE__) {
     if ($config['preserve_inactive']) $helpers[] = '--preserve-inactive';
     // A partial translation: files, or folders with everything in them.
     $only = $config['only'] ?? [];
-    $isTest = static fn($path)=>str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/');
-    $files = [];
-    foreach ($only ?: ['tests'] as $part) {
-        $part = rtrim($part,'/');
-        if (!is_dir("$root/$part")) $found = is_file("$root/$part") ? ["$root/$part"] : [];
-        else $found = new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/$part",FilesystemIterator::SKIP_DOTS));
-        foreach ($found as $file) if ($isTest($path = substr((string)$file,strlen($root)+1))) $files[$path] = $path;
-    }
+    $files = $config['files'];
     if (!$files) throw new RuntimeException('No test matches '.implode(', ',$only));
-    $files = array_values($files);
     sort($files,SORT_STRING);
     [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null,$config['index_millis'] ?? 150);
     $compiler->testingApi = true;
@@ -667,7 +659,7 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     foreach ($labels as $id=>$label) {
         $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];
     }
-    $file = $target.'/'.substr($path,strlen('tests/'),-strlen('.php')).'.rs';
+    $file = $target.'/'.preg_replace('~^tests/|\.php$~','',$path).'.rs';
     if (!is_dir(dirname($file))) @mkdir(dirname($file),0777,true);
     if (file_put_contents($file,$source)===false) throw new RuntimeException("Cannot write $file");
     return $row;

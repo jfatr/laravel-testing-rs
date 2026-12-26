@@ -3,31 +3,26 @@ declare(strict_types=1);
 
 // Asks Pest for the class that each test file runs in: its test case and its traits, for the contexts
 // map (cargo laravel-test suite contexts). From the application root, with APP_ENV=testing:
-//   php contexts.php ANSWERS.json [FILES.json]
-//     Ask for these test files, or for all of them, and write what it answers.
+//   php contexts.php ANSWERS.json ALL.json FILES.json
+//     Ask for the test files of FILES.json, or for the ones of ALL.json when it is empty, and write what it answers.
 // `suite` keeps the answers and writes the map (Answers in suite.rs). A change here asks for all again.
 use Pest\TestSuite;
 
-[,$target,$input]=$argv+[1=>null,null];
-if (!$target) exit("Usage: contexts.php ANSWERS [FILES]\n");
+[,$target,$all,$input]=$argv+[1=>null,null,null];
+if (!$input) exit("Usage: contexts.php ANSWERS ALL FILES\n");
 $root=getcwd();
 require $root.'/vendor/autoload.php';
 $suite=TestSuite::getInstance($root,'tests');
 $kernel=Pest\Kernel::boot($suite,new Symfony\Component\Console\Input\ArrayInput([]),new Symfony\Component\Console\Output\NullOutput);
-(new PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',$root.'/phpunit.xml']);
-$input=$input ? json_decode(file_get_contents($input),true,flags:JSON_THROW_ON_ERROR) : [];
+$configuration=array_find(['phpunit.xml','phpunit.dist.xml','phpunit.xml.dist'],static fn($name)=>is_file("$root/$name")) ?? 'phpunit.xml';
+(new PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',"$root/$configuration"]);
+[$input,$all]=array_map(static fn($file)=>json_decode(file_get_contents($file),true,flags:JSON_THROW_ON_ERROR),[$input,$all]);
 
-if (file_put_contents($target,json_encode(answers($suite,$root,$input),JSON_THROW_ON_ERROR))===false) exit(1);
+if (file_put_contents($target,json_encode(answers($suite,$root,"$root/$configuration",$input,$all),JSON_THROW_ON_ERROR))===false) exit(1);
 
 // What Pest says of each test file, by its path. $files: empty for all.
-function answers(TestSuite $suite, string $root, array $files): array
+function answers(TestSuite $suite, string $root, string $configuration, array $files, array $all): array
 {
-    $all=[];
-    // Browser tests run in their own runner.
-    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests',FilesystemIterator::SKIP_DOTS)) as $file)
-        if (str_ends_with((string)$file,'Test.php') && !str_starts_with((string)$file,$root.'/tests/Browser/'))
-            $all[]=substr((string)$file,strlen($root)+1);
-    sort($all,SORT_STRING);
     $registered=new ReflectionProperty($suite->tests,'uses');
     // Before loading them: a change while Pest works leaves an answer that shows as old.
     $sums=$elsewhere=[];
@@ -52,7 +47,7 @@ function answers(TestSuite $suite, string $root, array $files): array
     $uses=$registered->getValue($suite->tests);
     // phpunit.xml leaves some groups out of the suite, such as load tests.
     $ignored=array_map(static fn($group)=>$group->textContent,
-        iterator_to_array((new Dom\XPath(Dom\XMLDocument::createFromFile($root.'/phpunit.xml')))->query('/phpunit/groups/exclude/group'),false));
+        iterator_to_array((new Dom\XPath(Dom\XMLDocument::createFromFile($configuration)))->query('/phpunit/groups/exclude/group'),false));
     $answers=$copies=$properties=$sources=[];
     foreach ($sums as $file=>$sum) {
         $answers[$file]=['sha256'=>$sum,'elsewhere'=>isset($elsewhere[$file])];

@@ -285,6 +285,11 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `unprepared` | `true` | Send queries without server-side prepared statements. |
 | `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
 
+The test files are those of the `<testsuites>` of `phpunit.xml`, `phpunit.dist.xml` or `phpunit.xml.dist`, and
+all of `tests/` as well: the tests of a module can be in `modules/*/tests`. The Rust of a file outside
+`tests/` keeps its whole path. As in PHPUnit, an `<env>` leaves a variable that the shell has, unless it has
+`force="true"`, and a `<server>` replaces it.
+
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
 `[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than

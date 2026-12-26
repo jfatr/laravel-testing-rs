@@ -15,7 +15,7 @@ fn translate(root: &Path, index: Option<&Path>) -> Vec<(PathBuf, String)> {
     let config = target.path().join("config.json");
     // Reading so few files takes less than what the index is for: 0 keeps it all the same.
     let options = json!({"target": target.path(), "helpers": ["tests/Pest.php"], "sources": ["app"],
-        "preserve_inactive": false, "jobs": 1, "index": index, "index_millis": 0});
+        "files": test_files(root), "preserve_inactive": false, "jobs": 1, "index": index, "index_millis": 0});
     write(&config, &options.to_string());
     let output = Command::new("php")
         .current_dir(root)
@@ -37,6 +37,29 @@ fn translate(root: &Path, index: Option<&Path>) -> Vec<(PathBuf, String)> {
         .collect();
     files.sort();
     files
+}
+
+// The ones of tests/, as `suite` lists them.
+fn test_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.join("tests")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.to_str().unwrap().ends_with("Test.php") {
+                found.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    found
 }
 
 fn application(home: &str) -> tempfile::TempDir {
