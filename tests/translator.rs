@@ -652,3 +652,31 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
         assert!(found[name].contains(reason), "{name}: {}", found[name]);
     }
 }
+
+/// What the translator writes for tests/HomeTest.php of an application with these files.
+fn home(files: &[(&str, &str)]) -> String {
+    let dir = application(files[0].1);
+    for (file, text) in &files[1..] {
+        write(&dir.path().join(file), text);
+    }
+    translate(&dir.path().canonicalize().unwrap(), None)
+        .into_iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .map_or(String::new(), |(_, text)| text)
+}
+
+// `X::new()` is a method that a class can have. As `new X`, a test would run the constructor.
+#[test]
+fn a_static_method_called_new_is_not_the_constructor() {
+    let code = home(&[
+        (
+            "",
+            "<?php\nuse App\\Data;\nit('makes one', function () { expect(Data::new(['a' => 1])->a)->toBe(1); });\n",
+        ),
+        (
+            "app/Data.php",
+            "<?php\nnamespace App;\nclass Data {\n    public $a = 0;\n    public static function new(array $of): static { $data = new static; $data->a = $of['a']; return $data; }\n}\n",
+        ),
+    ]);
+    assert!(code.contains(r#"= "::new""#), "{code}");
+}

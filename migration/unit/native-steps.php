@@ -628,6 +628,8 @@ final class RustSteps
         $arg = $x->args[0];
         for ($base=$x->var;$base instanceof E\MethodCall;$base=$base->var);
         if (!$arg instanceof Arg || $arg->name || $arg->unpack || !$arg->value instanceof E\Array_ || !$arg->value->items || !$base instanceof E\StaticCall ||
+            // $class::factory() has no name for the macro.
+            !$base->class instanceof Name || $base->class->isSpecialClassName() ||
             !$base->name instanceof Identifier || (string)$base->name!=='factory' || $base->args || $on[0]!=='php' || $on[1][0]!=="\1") return null;
         $columns = [];
         $read = $this->read;
@@ -640,6 +642,12 @@ final class RustSteps
             $columns[$item->key->value] = (in_array($item->key->value,self::KEYWORDS,true) ? 'r#' : '').$item->key->value.": $value";
         }
         return ['php',"create!($on[1] { ".implode(', ',$columns).' })'];
+    }
+
+    // `new` alone is the constructor: UserFactory::new() is a method of the class.
+    private static function staticPhp(Identifier $name): string
+    {
+        return strtolower((string)$name)==='new' ? '::new' : (string)$name;
     }
 
     private function staticMethod(E\StaticCall $x): ?array
@@ -655,13 +663,13 @@ final class RustSteps
         }
         // parent::total()
         if ($x->class->isSpecialClassName()) return ($args=$this->plainArguments($x->args))===null ? null
-            : ['php','Php::scoped('.self::quote((string)$x->class).', '.self::quote((string)$x->name).", $args)"];
+            : ['php','Php::scoped('.self::quote((string)$x->class).', '.self::quote(self::staticPhp($x->name)).", $args)"];
         $class = $this->classOf($x->class);
         [$own,$method] = [$this->own,$this->method];
         if ($class==='Closure' && (string)$x->name==='bind') [$this->own,$this->method] = [true,false];
         $args = $class===null ? null : $this->arguments($x->args);
         [$this->own,$this->method] = [$own,$method];
-        return $args===null ? null : ['php',$this->classItem($class).'::'.$this->staticName($class,(string)$x->name,$args)."($args[list])"];
+        return $args===null ? null : ['php',$this->classItem($class).'::'.$this->staticName($class,self::staticPhp($x->name),$args)."($args[list])"];
     }
 
     private function func(E\FuncCall $x): ?array
@@ -1274,7 +1282,7 @@ final class RustSteps
         $used = array_fill_keys($reserved,true);
         foreach ($order as $id) {
             $php = $items[$id]['php'];
-            $short = substr(strrchr('\\'.$php,'\\'),1);
+            $short = ltrim(substr(strrchr('\\'.$php,'\\'),1),':');
             // Functions that translated files share end in a hash.
             if ($functions) $short = preg_replace('~_[0-9a-f]{8}$~D','',$short);
             $base = trim(self::snake($short),'_') ?: 'call';

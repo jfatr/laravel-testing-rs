@@ -437,11 +437,12 @@ impl Php {
         Php::new(name, Vec::new())
     }
 
-    /// A static method of a class, or `new` for its constructor.
+    /// A static method of a class, `new` for its constructor or `::new` for a method of that name.
     pub fn of_class(class: &str, name: &str, args: Vec<(&str, Php)>) -> Php {
         if name == "new" {
             return Php::new(format!("(new \\{class}"), Vec::new())._arguments(args)._then(")");
         }
+        let name = name.trim_start_matches(':');
         Php::new(format!("\\{class}::{name}"), Vec::new())._arguments(args)
     }
 
@@ -478,6 +479,7 @@ impl Php {
         if name == "new" {
             return Php::new(format!("(new {class}"), Vec::new())._arguments(args)._then(")");
         }
+        let name = name.trim_start_matches(':');
         Php::new(format!("{class}::{name}"), Vec::new())._arguments(args)
     }
 
