@@ -40,12 +40,12 @@ fn answered(project: &Path, data: Option<&Path>, path: &str, body: &Value) -> (b
     let body = body.to_string();
     let mut answer = String::new();
     let mut connection = std::net::TcpStream::connect(&host).unwrap();
-    write!(
-        connection,
+    // In one piece: PHP's server can reject a request that arrives cut in its headers.
+    let request = format!(
         "POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
-    )
-    .unwrap();
+    );
+    connection.write_all(request.as_bytes()).unwrap();
     connection.read_to_string(&mut answer).unwrap();
     server.kill().unwrap();
     server.wait().unwrap();
