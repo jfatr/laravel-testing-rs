@@ -115,12 +115,23 @@ function acknowledge(array $stream): void
 
 // Only one binary owns a persistent channel. When Rust exits, EOF retires
 // the child along with all PHP definitions, statics and generated bindings.
+// What the cases leave in memory adds up, and the limit would fail whichever case reaches it: once they
+// keep half of what was free, the child ends after a case, and the next one gets a new child.
 function serveBatch(Worker $worker, array $streams, string $bindings, ?\Closure $context, string $suite, string $case): never
 {
     [$in,$out] = $streams;
     fwrite($out,"reuse\n");
+    $limit = ini_parse_quantity((string)ini_get('memory_limit'));
+    $most = $limit>0 ? intdiv(memory_get_usage()+$limit,2) : PHP_INT_MAX;
     while (true) {
         serveReusableCase($worker,$streams,$bindings,$context,$case);
+        if (memory_get_usage()>$most) {
+            gc_collect_cycles();
+            if (memory_get_usage()>$most) {
+                fwrite($out,"done\nok\n");
+                exit(0);
+            }
+        }
         fwrite($out,"done\nready\n");
         $next = fgets($in,64);
         if ($next===false) exit(0);
@@ -134,7 +145,10 @@ function serveBatch(Worker $worker, array $streams, string $bindings, ?\Closure 
 function serveReusableCase(Worker $worker, array $streams, string $bindings, ?\Closure $context, string $case): void
 {
     $timezone = date_default_timezone_get();
+    $folder = getcwd();
     serveCase($worker,$streams,$bindings,$context,true,$case);
     date_default_timezone_set($timezone);
+    if ($folder!==false && getcwd()!==$folder && !chdir($folder)) throw new RuntimeException("Cannot return to $folder");
+    error_clear_last();
     if (class_exists(\Carbon\Carbon::class,false)) \Carbon\Carbon::setTestNow();
 }
