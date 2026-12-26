@@ -34,7 +34,7 @@ trait UnitDatasetExpressions
         sort($files);
         $found = [];
         foreach ($files as $file) {
-            $source = (string)file_get_contents($file);
+            $source = $this->readSource($file,$file);
             try {
                 $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
             } catch (PhpParser\Error) { continue; }

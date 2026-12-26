@@ -1693,6 +1693,23 @@ function decodeBrowserBlob(string $encoded): string
     return $bytes;
 }
 
+// The object of a call that passes variables of the test. PHP would give a by-reference parameter the
+// adapter's copy, and the test would not see what the method writes. $passed has the position or the name
+// of each variable; a negative one is where an unpacked list starts, counted from -1.
+function byValue(mixed $object, string $method, array $passed): mixed
+{
+    if (!is_object($object) || !method_exists($object,$method) || preg_match('/^(?:App|Tests|Illuminate)\\\\/',$object::class)) return $object;
+    $function = new \ReflectionMethod($object,$method);
+    if ($function->isInternal()) return $object;
+    foreach ($function->getParameters() as $i=>$parameter) {
+        if (!$parameter->isPassedByReference()) continue;
+        foreach ($passed as $at) if ($at===$parameter->getName() || (is_int($at) &&
+            ($at===$i || ($at>$i && $parameter->isVariadic()) || ($at<0 && ($i>=-1-$at || $parameter->isVariadic())))))
+            throw new \Error('reference parameter of '.$object::class."::$method");
+    }
+    return $object;
+}
+
 // getFile() is of more classes than those of errors: a file response answers with an object.
 function throwingFile(mixed $file, string $test): mixed
 {
@@ -2325,6 +2342,8 @@ function teardown(): void
             $this->callbackException = null;
             return $failure;
         })->call($context);
+        // Rust drives the page without asking PHP how its requests went.
+        if (Registry::$rustPage) $failure ??= Registry::$server?->unhandled();
         if ($failure) {
             reply("! ".encode([$failure::class,...array_values(class_parents($failure)),...array_values(class_implements($failure))]).encode($failure->getMessage()).encode($failure));
             return;

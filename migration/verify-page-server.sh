@@ -20,6 +20,7 @@ cat > "$dest/tests/TestCase.php" <<'PHP'
 namespace Tests;
 abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase {
     protected function assertStored(string $name): void { expect(cache('name'))->toBe($name); $this->assertNotSame('',$name); }
+    public function withoutExceptionHandling(array $except = []) { return parent::withoutExceptionHandling($except); }
     protected function open(string $name) { return $this->visit(route('hello',['name'=>$name])); }
 }
 final class Pages {
@@ -56,6 +57,7 @@ final class ExampleCase extends \Tests\TestCase {
             Route::get('/tick',fn() => 'tick')->name('tick');
             Route::get('/ticks',fn() => \$page('<script>window.ticks=window.wrong=0;(async()=>{while(ticks+wrong<200){const answer=await fetch("/tick");answer.ok?ticks++:wrong++}})()</script>'));
             Route::get('/done',function () { cache(['slow'=>'done']); return 'done'; });
+            Route::get('/calls',fn() => \$page('<p id="wait"></p><script>fetch("/broken").finally(()=>document.querySelector("p").textContent="called")</script>'));
             Route::get('/broken',fn() => throw new RuntimeException('broken on purpose'));
             Route::get('/asset',fn() => \$page('<script src="'.asset('app.js').'"></script>'));
         });
@@ -69,7 +71,7 @@ final class ExampleCase extends \Tests\TestCase {
 return \$GLOBALS['case'] = (new ExampleCase('scenario'))->start();
 }
 PHP
-export UNIT_BOOTSTRAP="$dest/boot.php" APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory:
+export UNIT_BOOTSTRAP="$dest/boot.php" APP_ENV=testing TELESCOPE_ENABLED=false DB_CONNECTION=sqlite DB_DATABASE=:memory:
 translate() {
     php migration/unit.php "$dest/tests/Browser/$1Test.php" "$dest/$1" "$dest/tests/Pest.php" --browser-page --sources="$dest/tests" ||
         { cat "$dest/$1/report.json"; exit 1; }
@@ -126,7 +128,7 @@ test('an asset',function () { expect(visit('/asset')->script('window.loaded'))->
 test('nobody after another case',function () { visit('/me')->assertSee('User nobody')->assertDontSee('User 7'); });
 PHP
 translate Good
-"$dest/Good/run" --test-threads=2 > "$dest/Good/log" 2>&1 || { cat "$dest/Good/log"; exit 1; }
+"$dest/Good/run" --test-threads=2 >> "$dest/Good/log" 2>&1 || { cat "$dest/Good/log"; exit 1; }
 grep -q '14 passed; 0 failed' "$dest/Good/log"
 
 # Each case fails, for the reason after its name.
@@ -148,7 +150,7 @@ test('broken',function () { visit('/broken')->assertSee('Hello'); });
 test('unhandled',function () { $this->withoutExceptionHandling(); visit('/broken')->assertPathIs('/broken'); });
 PHP
 translate Bad
-"$dest/Bad/run" --test-threads=2 > "$dest/Bad/log" 2>&1 && { echo 'every case of BadTest had to fail'; exit 1; }
+"$dest/Bad/run" --test-threads=2 >> "$dest/Bad/log" 2>&1 && { echo 'every case of BadTest had to fail'; exit 1; }
 grep -q '0 passed; 14 failed' "$dest/Bad/log" || { cat "$dest/Bad/log"; exit 1; }
 for reason in 'see text \[two\]' 'expected path \[/hello/Luis\]' 'two strings are identical' 'see text \[User 8\]' 'see text \[saved\]' 'User 9' '\[#gone\]' 'see text \[session of another\]' \
     'Expected a URL of the application: https://example.com/' RouteNotFoundException 'threw RuntimeException: broken on purpose' 'PHP binding [0-9]* (RuntimeException)'; do
@@ -162,16 +164,19 @@ ln -s "$(command -v node)" "$dest/driver/node"
 ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/driver/package"
 export PLAYWRIGHT_DRIVER_PATH="$dest/driver" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1 CARGO_INCREMENTAL=0
 export LARAVEL_TEST_BROWSER_SERVER=case LARAVEL_TEST_BROWSER_HELPERS="$dest/tests/Pest.php"
-sed -i -e '/^use function/d' -e 's/^    delay(1);/    $page->wait(1);/' "$dest/tests/Browser/GoodTest.php"
+sed -i.bak -e '/^use function/d' -e 's/^    delay(1);/    $page->wait(1);/' "$dest/tests/Browser/GoodTest.php"
+cat >> "$dest/tests/Browser/GoodTest.php" <<'PHP'
+test('handled',function () { visit('/calls')->assertSee('called')->assertPathIs('/calls'); }); test('same line',function () { $this->open('Eva')->assertSee('Hello Eva'); });
+PHP
 echo "test('later',function () { visit('/me')->assertSee('User'); })->todo();" >> "$dest/tests/Browser/GoodTest.php"
 suite() {
     rm -f -- "tests/$target".rs*
     php migration/migrate.php "$dest/tests/Browser/$1Test.php" "tests/$target.rs" --preserve-inactive > "$dest/$1.json" || { cat "$dest/$1.json"; exit 1; }
     status=0
-    cargo test --locked --test "$target" > "$dest/$1.log" 2>&1 || status=$?
+    cargo test --locked --test "$target" >> "$dest/$1.log" 2>&1 || status=$?
 }
 suite Good
-test "$status" = 0 && grep -q '14 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
+test "$status" = 0 && grep -q '16 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
 python3 - "$dest/Good.json" <<'PYTHON'
 import json, sys
 pages = [case.get("page", "rust") for case in json.loads(open(sys.argv[1]).read())["cases"]]
@@ -180,6 +185,22 @@ if "php" not in pages or "rust" not in pages:
 PYTHON
 # The runner lists a declaration that is not active, and does not run it.
 cargo run --quiet --locked -- laravel-test --suite "$target" --backend php --workers 2 > "$dest/runner.log" 2>&1 || { tail -40 "$dest/runner.log"; exit 1; }
+cat >> "$dest/tests/Browser/BadTest.php" <<'PHP'
+test('unhandled call',function () { $this->withoutExceptionHandling(); visit('/calls')->assertSee('called'); });
+test('same line, Rust',function () { visit('/saved')->assertSee('session of another'); }); test('same line, PHP',function () { $this->open('Eva')->assertSee('Hello Luis'); });
+PHP
 suite Bad
-test "$status" != 0 && grep -q '0 passed; 14 failed' "$dest/Bad.log" || { tail -80 "$dest/Bad.log"; exit 1; }
+test "$status" != 0 && grep -q '0 passed; 17 failed' "$dest/Bad.log" || { tail -80 "$dest/Bad.log"; exit 1; }
+# Rust drives the page of these, and the application still tells its failure at the end.
+python3 - "$dest/Bad.json" "$dest/Bad.log" <<'PYTHON'
+import json, sys
+cases = json.loads(open(sys.argv[1]).read())["cases"]
+log = open(sys.argv[2]).read()
+for name in ["unhandled", "unhandled call", "same line, Rust"]:
+    case = next(case for case in cases if case["pest_name"] == name)
+    if case.get("page") == "php":
+        raise SystemExit(f"Rust had to drive the page of {name}")
+    if name.startswith("unhandled") and "PHP teardown (RuntimeException)" not in log.split(f"---- {case['rust']}", 1)[-1].split("\n---- ", 1)[0]:
+        raise SystemExit(f"{name} failed for another reason\n{log}")
+PYTHON
 echo "Verified the server of a browser case"

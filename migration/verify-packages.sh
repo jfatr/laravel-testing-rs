@@ -6,9 +6,9 @@ cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply Composer autoload with Laravel, Livewire, Inertia, Mockery and PHPUnit}")
 dest=$(mktemp -d)
 trap 'rm -rf -- "$dest"' EXIT
-mkdir -p "$dest"/{app,bootstrap/cache,config,resources/views/components,routes,storage/{logs,framework/{views,sessions,cache}},tests}
+mkdir -p "$dest"/{app,billing,bootstrap/cache,config,resources/views/components,routes,storage/{logs,framework/{views,sessions,cache}},tests}
 ln -s "$(dirname "$autoload")" "$dest/vendor"
-echo '{"autoload":{"psr-4":{"App\\":"app/"}}}' > "$dest/composer.json"
+echo '{"autoload":{"psr-4":{"App\\":"app/","Billing\\":"billing/"}}}' > "$dest/composer.json"
 cat > "$dest/app/Counter.php" <<'PHP'
 <?php
 namespace App;
@@ -27,6 +27,7 @@ cat > "$dest/boot.php" <<PHP
 <?php
 require '$autoload';
 spl_autoload_register(fn(\$class) => is_file(\$file='$dest/app/'.basename(strtr(\$class,'\\\\','/')).'.php') && \$class==='App\\\\'.basename(\$file,'.php') && require \$file);
+spl_autoload_register(fn(\$class) => \$class==='Billing\\Box' && require '$dest/billing/Box.php');
 final class ExampleCase extends \Illuminate\Foundation\Testing\TestCase {
     public function createApplication() {
         \$app = \Illuminate\Foundation\Application::configure('$dest')->withExceptions()->withMiddleware()->create();
@@ -120,6 +121,17 @@ for text in 'matches expected 4' 'Total 0</div>' 'event [added] was not fired' '
 # What the tests of packages lean on: their facades as a mock, $this->fail() in a callback of the application, an
 # event for a component, the files of the application that a test reads, and rows that are declared elsewhere.
 mkdir -p "$dest"/{tests/Datasets,database/migrations}
+cat > "$dest/billing/Box.php" <<'PHP'
+<?php
+namespace Billing;
+class Box {
+    private array $items = [];
+    public function put(string $key,mixed $value): static { $this->items[$key] = $value; return $this; }
+    public function get(string $key): mixed { return $this->items[$key]; }
+    public function fill(array &$rows): int { $rows[] = 'x'; return 2; }
+    public function each(string $first,string &...$rest): int { return count($rest); }
+}
+PHP
 echo '<?php namespace App; class Clock { public function now(): string { return "noon"; } }' > "$dest/app/Clock.php"
 echo '<?php namespace App; class Time extends \Illuminate\Support\Facades\Facade { protected static function getFacadeAccessor() { return Clock::class; } }' > "$dest/app/Time.php"
 echo '<?php namespace App; class OldTime extends Time {}' > "$dest/app/OldTime.php"
@@ -166,6 +178,7 @@ test('files',function () {
     $migration->up();
     expect(cache('notes'))->toBe('up');
 });
+test('object of its own namespace',function () { $box = new Billing\Box; $key = 'a'; $rows = [1]; expect($box->put($key,$rows)->get($key))->toBe([1]); });
 test('cookie',function () { expect(cookie('theme','dark')->getValue())->toBe('dark'); });
 test('rows of a folder',function (string $name,string $class) { expect($name)->toBeIn(['Ana','Luis'])->and($class)->toBe('App\Clock'); })->with('names');
 test('rows of a constant',function (string $name,int $number) { expect(ROUTES['second'])->toBe([$name,$number]); })->with(['b'=>ROUTES['second']]);
@@ -181,7 +194,7 @@ test('same file name',function (string $mark) { expect("Hello$mark")->toMatchSna
 PHP
 mkdir -p "$dest/tests/.pest/snapshots/MoreTest" "$dest/tests/.pest/snapshots/LessTest"
 for name in Ana Eva__1; do
-    printf 'Hello %s\r' "${name/__/_}" | tr '\r' '\n' | head -c -1 > "$dest/tests/.pest/snapshots/MoreTest/snapshot_with_data_set____${name}___.snap"
+    printf 'Hello %s' "${name/__/_}" > "$dest/tests/.pest/snapshots/MoreTest/snapshot_with_data_set____${name}___.snap"
     printf '{\n    "name": "%s"\n}' "${name/__/_}" > "$dest/tests/.pest/snapshots/MoreTest/snapshot_with_data_set____${name}_____2.snap"
 done
 echo -n 'Hello!' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_data_set________.snap"
@@ -189,7 +202,7 @@ echo -n 'Hello?' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_dat
 echo -n 'Hello Luis' > "$dest/tests/.pest/snapshots/LessTest/another_text.snap"
 translate More
 "$dest/More/run" --test-threads=2 > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
-grep -q '16 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '17 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 cat > "$dest/tests/LessTest.php" <<'PHP'
 <?php
 use App\Counter;
@@ -208,6 +221,10 @@ test('event',function () { Livewire::test(Counter::class)->dispatch('refresh')->
 test('files',function () { expect((require base_path('config/limits.php'))['limit'])->toBe(4); });
 test('rows of a folder',function (string $name,string $class) { expect($class)->toBe('Nobody'); })->with('names');
 test('rows of a constant',function (string $name,int $number) { expect($number)->toBe(1); })->with(['b'=>ROUTES['second']]);
+test('variable to fill',function () { $box = new Billing\Box; $rows = []; expect($box->fill($rows))->toBe(2); });
+test('variable to fill by its name',function () { $box = new Billing\Box; $rows = []; expect($box->fill(rows: $rows))->toBe(2); });
+test('variables to fill',function () { $box = new Billing\Box; $one = 'a'; $two = 'b'; expect($box->each('a',$one,$two))->toBe(2); });
+test('list to fill',function () { $box = new Billing\Box; $list = ['a','b']; expect($box->each(...$list))->toBe(1); });
 test('another text',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('missing',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('rows of a provider',function (array $draft) { expect($draft['title'])->toBe('x'); })->with(function (): array {
@@ -217,4 +234,5 @@ test('rows of a provider',function (array $draft) { expect($draft['title'])->toB
 PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 > "$dest/log" 2>&1; then cat "$dest/log"; exit 1; fi
-grep -q '0 passed; 13 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '0 passed; 17 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+for method in 'Box::fill' 'Box::each'; do test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge 2 || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done

@@ -495,7 +495,7 @@ final class PestCompiler
             }
         }
         $parts = $this->arguments($x,$values);
-        return $this->invoke($target.'('.$parts.')',$values);
+        return $this->invoke($this->checksArguments($target,$x).'('.$parts.')',$values);
     }
 
     private function arguments($x, array &$values): string

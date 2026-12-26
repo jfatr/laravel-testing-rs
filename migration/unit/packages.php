@@ -26,6 +26,7 @@ trait UnitPackages
     private array $packageFiles = []; // file => [digest, class name => node]
     private array $callable = []; // root|class => null, or the reason and the class files read
     private array $packageNames = [];
+    private array $calledNames = []; // the classes outside the list that this file calls
 
     private const DIRECT_EFFECTS = '/^(?:exec|shell_exec|system|passthru|popen|proc_open|pcntl_\w+|posix_kill|mail|'.
         'fopen|file_put_contents|unlink|rename|copy|mkdir|rmdir|touch|chmod|chown|chgrp|symlink|link|tempnam|tmpfile|'.
@@ -41,6 +42,7 @@ trait UnitPackages
         if ($reason!==null) return $reason;
         foreach ($files as $name=>$hash) $this->sourceHashes[$name] = $hash;
         if ($package) $this->packageNames['\\'.$class] = true;
+        $this->calledNames['\\'.$class] = true;
         return null;
     }
 
@@ -155,11 +157,11 @@ trait UnitPackages
     // writes there would be lost.
     private function keepsArguments(Name $class, string $method, array $args, PhpParser\Node $call): void
     {
-        if (!$args || !isset($this->packageNames[$name=$this->name($class)])) return;
+        if (!$args || !isset($this->calledNames[$name=$this->name($class)])) return;
         $class = substr($name,1);
-        [,$packages] = $this->composer[$this->applicationRoot];
+        [$own,$packages] = $this->composer[$this->applicationRoot];
         for ($pending=[$class]; $pending;) {
-            $entry = $this->packageClass(array_pop($pending),$packages);
+            $entry = $this->packageClass($next=array_pop($pending),$own) ?? $this->packageClass($next,$packages);
             if (!$entry) continue;
             if ($found=$entry[1]->getMethod($method)) {
                 foreach ($args as $i=>$arg) {
@@ -173,6 +175,20 @@ trait UnitPackages
             if ($entry[1] instanceof T\Class_ && $entry[1]->extends) $pending[] = (string)$entry[1]->extends;
             foreach ($entry[1]->getTraitUses() as $use) foreach ($use->traits as $trait) $pending[] = (string)$trait;
         }
+    }
+
+    // The same for a method of an object, whose class only PHP knows. byValue() in the adapter fails the case.
+    private function checksArguments(string $target, $x): string
+    {
+        if (!$this->calledNames || !$x instanceof E\MethodCall || !$x->name instanceof Identifier || $target!=='$args[0]->'.$x->name ||
+            ($x->var instanceof E\Variable && $x->var->name==='this')) return $target;
+        $passed = [];
+        foreach ($x->args as $i=>$arg) if ($arg instanceof PhpParser\Node\Arg) {
+            if ($arg->unpack) $passed[] = -1-$i;
+            elseif ($arg->value instanceof E\Variable || $arg->value instanceof E\ArrayDimFetch || $arg->value instanceof E\PropertyFetch ||
+                $arg->value instanceof E\StaticPropertyFetch) $passed[] = $arg->name ? "'".$arg->name."'" : $i;
+        }
+        return $passed ? "byValue(\$args[0],'".$x->name."',[".implode(',',$passed)."])->".$x->name : $target;
     }
 
     // A package keeps its settings in the container and in facades: its cases boot the application.

@@ -81,19 +81,30 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     $options=['--browser-page',...($preserveInactive ? ['--preserve-inactive'] : []),...$sources,...$helpers];
     $compiler=clone ($compilers[json_encode($options)] ??= new PestCompiler($options));
     [$result,$body,$bindings,$strict]=$compiler->compile($source,$filename);
-    $known=[];
-    foreach ($report['cases'] as $row) if ($row['status']!=='review') $known[$row['line']]=true;
+    $known=$reviewed=$pages=[];
+    foreach ($report['cases'] as $row) {
+        if ($row['status']==='review') $reviewed[$row['line'] ?? 0][]=$row;
+        else $known[$row['line']][]=$row['pest_name'];
+    }
+    // Two tests can share a line, and Rust may have only one. The page has the other when it has the names of
+    // both. Otherwise nothing says which one is missing, and the line stays in review.
+    foreach ($result['cases'] as $case) $pages[$case['line']][]=$case['name'];
+    $unclear=array_filter(array_intersect_key($reviewed,$known),static fn($line)=>array_diff($known[$line],$pages[$line] ?? []) ||
+        count(array_unique($pages[$line]))!==count($pages[$line]),ARRAY_FILTER_USE_KEY);
+    $settled=static fn(int $line,?string $name=null)=>isset($known[$line]) &&
+        (!isset($reviewed[$line]) || isset($unclear[$line]) || in_array($name,$known[$line],true));
     $module='pest_pages_'.substr(hash('sha256',$body.$bindings),0,12);
     $rows=array_filter($report['cases'],static fn($row)=>$row['status']!=='review');
+    foreach ($unclear as $kept) array_push($rows,...$kept);
     $tests=[];
     foreach ($result['cases'] as $case) {
-        if (isset($known[$case['line']])) continue;
+        if ($settled($case['line'],$case['name'])) continue;
         $id=$case['rust'];
         $rows[]=['line'=>$case['line'],'source'=>$case['name'],'pest_name'=>$case['name'],'rust'=>"$module::$id",'assertions'=>$case['checks'],
             'status'=>'generated','backend'=>'php','page'=>'php'];
         $tests[]="mod $id {\n    #[test]\n    fn php() -> super::Result<()> { super::$id() }\n}";
     }
-    foreach ($result['review'] as $row) if (!isset($known[$row['line'] ?? 0])) $rows[]=['status'=>'review']+$row;
+    foreach ($result['review'] as $row) if (!$settled($row['line'] ?? 0)) $rows[]=['status'=>'review']+$row;
     usort($rows,static fn($a,$b)=>($a['line'] ?? 0)<=>($b['line'] ?? 0));
     $report['cases']=$rows;
     // When nothing of the file was Rust, its inactive declarations are only here.

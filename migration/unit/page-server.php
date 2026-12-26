@@ -28,8 +28,13 @@ final class PageServer
     // After withoutExceptionHandling(), a test fails with the exception of the request, as in Pest.
     public function raise(): void
     {
-        if ($this->failure && \app(\Illuminate\Contracts\Debug\ExceptionHandler::class) instanceof \Illuminate\Foundation\Testing\Concerns\WithoutExceptionHandlingHandler)
-            throw $this->failure;
+        if ($failure=$this->unhandled()) throw $failure;
+    }
+
+    public function unhandled(): ?\Throwable
+    {
+        return $this->failure && \app(\Illuminate\Contracts\Debug\ExceptionHandler::class) instanceof
+            \Illuminate\Foundation\Testing\Concerns\WithoutExceptionHandlingHandler ? $this->failure : null;
     }
 
     public function __construct(private readonly object $test)

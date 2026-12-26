@@ -703,6 +703,8 @@ The compiler reads `composer.json`, `vendor/composer/installed.json` and the fil
 of the class, and runs none. The digest of that file goes with the translation, so
 an update of the package translates the test again. A class that extends one of a test framework, a
 parameter by reference and a class that Composer does not find stay in review.
+Only PHP knows the class of an object, so a variable that one of its methods takes by
+reference fails the case when it runs.
 A test without an application around it has the list only.
 
 `Livewire::test()` and `livewire()` give a component whose checks, and those that a

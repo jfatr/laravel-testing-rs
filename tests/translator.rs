@@ -466,6 +466,27 @@ fn what_a_file_covers_or_mutates_runs_nothing() {
     assert!(test("prepare(Status::class)")[""].contains("file setup or helper"));
 }
 
+// The runner translates a test again when a file of its row in the manifest changes.
+#[test]
+fn a_dataset_of_the_folder_is_a_source_of_the_test() {
+    let dir = application(
+        "<?php\nit('takes a row', function (int $n) { expect($n)->toBe(1); })->with('numbers');\n",
+    );
+    let path = dir.path().join("tests/Datasets/Numbers.php");
+    write(&path, "<?php\ndataset('numbers', [1]);\n");
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let (_, manifest) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("manifest.json"))
+        .unwrap();
+    let manifest: Value = serde_json::from_str(manifest).unwrap();
+    let sources = &manifest["tests/HomeTest.php"]["sources"];
+    assert!(
+        sources["tests/Datasets/Numbers.php"].is_string(),
+        "{manifest}"
+    );
+}
+
 // Which classes outside the translator's list a test may call: what Composer says of each package decides.
 #[test]
 fn a_test_calls_the_classes_of_the_application_and_of_its_laravel_packages() {
@@ -503,6 +524,7 @@ it('calls a development package', function () { expect(\Dev\Tool::two())->toBe(2
 it('calls a class that is missing', function () { expect(\Acme\Tools\Missing::two())->toBe(2); });
 it('calls a test case', function () { expect(Cases::two())->toBe(2); });
 it('gives a variable to fill', function () { $rows = []; expect(Tools::fill($rows))->toBe(2); });
+it('gives its own class a variable to fill', function () { $rows = []; expect(Invoice::fill($rows))->toBe(2); });
 "#;
     let found = reasons(&[
         ("", test),
@@ -567,6 +589,10 @@ it('gives a variable to fill', function () { $rows = []; expect(Tools::fill($row
         (
             "it gives a variable to fill",
             "reference parameter of Acme\\Tools\\Tools::fill",
+        ),
+        (
+            "it gives its own class a variable to fill",
+            "reference parameter of Billing\\Invoice::fill",
         ),
     ] {
         assert!(found[name].contains(reason), "{name}: {}", found[name]);
