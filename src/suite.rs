@@ -1449,7 +1449,11 @@ impl Build<'_> {
             .arg("-o")
             .arg(binary)
             .status()?;
-        ensure!(status.success(), "rustc failed for batch {name}");
+        ensure!(
+            status.success(),
+            "rustc failed for batch {name}{}",
+            self.rustc.advice()
+        );
         let sum = digest(binary)?;
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;

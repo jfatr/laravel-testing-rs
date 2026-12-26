@@ -34,6 +34,7 @@ echo other > "$2"
 
 /// Has the toolchain only when the folder `toolchain` is there, and cannot install it.
 const RUSTUP: &str = r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 [ "$1" = which ] && [ -d "$HOME/toolchain" ] && echo "$HOME/bin/rustc"
 "#;
 
@@ -108,7 +109,13 @@ fn batches_compile_with_forge_or_without_it() {
         .lines()
         .find_map(|line| line.strip_prefix("Downloading Forge "))
         .unwrap();
-    let release = base.join(".cache/laravel-testing-rs/forge").join(version);
+    let folder = base.join(".cache/laravel-testing-rs/forge").join(version);
+    let target = if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let release = folder.join(target);
     write(
         &release.join(format!("backend/librustc_codegen_forge{DLL_SUFFIX}")),
         "",

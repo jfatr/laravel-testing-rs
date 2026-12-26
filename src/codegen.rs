@@ -47,7 +47,7 @@ impl Rustc {
         }
     }
 
-    fn llvm() -> Result<Self> {
+    pub fn llvm() -> Result<Self> {
         let mut rustc = Rustc {
             program: "rustc".into(),
             args: Vec::new(),
@@ -66,9 +66,16 @@ impl Rustc {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         let dir = Path::new(&home)
             .join(".cache/laravel-testing-rs/forge")
-            .join(FORGE_VERSION);
+            .join(FORGE_VERSION)
+            .join(&target);
         let backend = dir.join(backend());
         if !backend.is_file() {
+            // Before a download that would be of no use without it.
+            let rustup = Command::new("rustup").arg("--version").output();
+            ensure!(
+                rustup.is_ok_and(|out| out.status.success()),
+                "it needs rustup"
+            );
             install(&dir, &target, sha256)?;
         }
         let program = toolchain()?;
@@ -90,6 +97,15 @@ impl Rustc {
             let _ = fs::write(&checked, &rustc.describe);
         }
         Ok(rustc)
+    }
+
+    /// What to add to the error of a build: only a program of one line has tried the backend.
+    pub fn advice(&self) -> &'static str {
+        if self.forge {
+            ". It compiled with Forge: LARAVEL_TESTING_CODEGEN=llvm compiles with LLVM"
+        } else {
+            ""
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -156,8 +172,9 @@ impl Rustc {
             .with_context(|| format!("Cannot run {}", self.program.display()))?;
         ensure!(
             out.status.success(),
-            "{} -vV failed",
-            self.program.display()
+            "{} -vV failed: {}",
+            self.program.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
         );
         Ok(out.stdout)
     }
@@ -188,6 +205,17 @@ impl Rustc {
         );
         Ok(())
     }
+}
+
+/// The cargo configuration that gives rustc flags to the crate in `dir`. The backend's flag goes in
+/// the environment, which would replace them.
+pub fn configured_flags(dir: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    dir.ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home)
+        .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
+        .find(|path| fs::read_to_string(path).is_ok_and(|text| text.contains("rustflags")))
 }
 
 // The machine's target, as the releases name it. Forge's Linux releases need glibc: with musl, the
@@ -259,7 +287,10 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
     );
     eprintln!("Downloading Forge {FORGE_VERSION}");
     let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "-o"])
+        // Without these, every run would wait minutes for a network that does not answer.
+        .args(["--connect-timeout", "10"])
+        .args(["--speed-limit", "10000", "--speed-time", "20"])
+        .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&archive)
         .arg(&url)
         .status()
@@ -289,4 +320,22 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
         bail!("cannot install Forge in {}", dir.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configured_flags;
+
+    #[test]
+    fn the_flags_of_the_cargo_configuration_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("a/b");
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        let config = dir.path().join(".cargo/config.toml");
+        std::fs::write(&config, "[build]\njobs = 2\n").unwrap();
+        assert_ne!(configured_flags(&inner), Some(config.clone()));
+        std::fs::write(&config, "[build]\nrustflags = [\"--cfg\", \"a\"]\n").unwrap();
+        assert_eq!(configured_flags(&inner), Some(config));
+    }
 }
