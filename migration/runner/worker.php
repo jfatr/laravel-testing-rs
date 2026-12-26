@@ -15,6 +15,7 @@ require_once __DIR__.'/functions.php';
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/permits.php';
 require_once __DIR__.'/clock.php';
+require_once __DIR__.'/order.php';
 $slot = getenv('UNIT_OCTANE_SLOT');
 if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
 Suite::useWorkerDatabases($slot);
@@ -57,6 +58,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     // Without its pool the run has failed, and the next one uses these databases.
     if (orphaned()) throw new \RuntimeException('The pool of this process has ended');
     caseClock($case);
+    beginCase($case,$directory);
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();

@@ -65,7 +65,19 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
     // Durations can change priority only. Always derive a full permutation
     // locally, keeping declaration order for equal durations.
     let mut order: Vec<_> = (0..cases.len()).collect();
-    if let Ok(raw) = std::env::var("UNIT_CASE_MILLIS") {
+    if let Some(path) = std::env::var_os("UNIT_CASE_ORDER") {
+        // Exactly these cases, one per line, in this order.
+        let places: std::collections::HashMap<_, _> =
+            cases.iter().enumerate().map(|(index, (name, _))| (*name, index)).collect();
+        let mut left: std::collections::HashSet<_> = order.drain(..).collect();
+        for name in std::fs::read_to_string(path)?.lines() {
+            let index = *places.get(name).ok_or_else(|| format!("unknown case {name} in the order"))?;
+            if !left.remove(&index) {
+                return Err(format!("{name} is twice in the order").into());
+            }
+            order.push(index);
+        }
+    } else if let Ok(raw) = std::env::var("UNIT_CASE_MILLIS") {
         let millis = raw
             .split(',')
             .map(str::parse::<u64>)
@@ -95,7 +107,7 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
     let skipped = AtomicUsize::new(inactive.len());
     let failures = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..threads.min(cases.len()) {
+        for _ in 0..threads.min(order.len()) {
             scope.spawn(|| {
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (name, test) = cases[index];
@@ -171,7 +183,7 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
     }
     println!(
         "test result: {status}. {} passed; {failed} failed; finished in {:.4}s",
-        cases.len() + inactive.len() - failed - ignored,
+        order.len() + inactive.len() - failed - ignored,
         started.elapsed().as_secs_f64()
     );
     if failed != 0 {

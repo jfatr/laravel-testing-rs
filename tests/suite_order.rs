@@ -72,6 +72,17 @@ struct Run {
     text: String,
 }
 
+impl Run {
+    /// The names of the cases, in the order in which they ran.
+    fn order(&self) -> Vec<&str> {
+        self.text
+            .lines()
+            .filter(|line| line.starts_with("PASS") || line.starts_with("FAIL "))
+            .filter_map(|line| line.rsplit(": ").next())
+            .collect()
+    }
+}
+
 /// Eight cases in tests/Alpha.php, `one` to `eight`, and `nine` in tests/Beta.php.
 fn project() -> Project {
     let folder = tempfile::tempdir().unwrap();
@@ -164,6 +175,46 @@ impl Project {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
     }
+}
+
+#[test]
+fn a_seed_repeats_the_order() {
+    let project = project();
+    let plain = project.suite(&["test"], &[]);
+    assert!(plain.success, "{}", plain.text);
+    assert!(
+        plain
+            .text
+            .contains("Order: the longest first. Random numbers: --seed "),
+        "{}",
+        plain.text
+    );
+    let run = |seed: &str| {
+        let arguments = ["test", "--shuffle", "--seed", seed, "--workers", "1"];
+        project.suite(&arguments, &[])
+    };
+    let (first, again, other) = (run("5"), run("5"), run("6"));
+    assert_eq!(first.order().len(), 9, "{}", first.text);
+    assert_eq!(first.order(), again.order());
+    assert_ne!(first.order(), other.order());
+    assert!(
+        first
+            .text
+            .contains("Order: shuffled. To repeat it: --shuffle --seed 5 --workers 1"),
+        "{}",
+        first.text
+    );
+    let seeds = std::fs::read_to_string(project.base.join("seeds")).unwrap();
+    assert!(seeds.ends_with("\n5\n5\n6\n"), "{seeds}");
+}
+
+#[test]
+fn a_retry_draws_other_numbers() {
+    let project = project();
+    let arguments = ["test", "--seed", "5", "--retries", "2"];
+    project.suite(&arguments, &[("FAILS", "two after nothing")]);
+    let seeds = std::fs::read_to_string(project.base.join("seeds")).unwrap();
+    assert_eq!(seeds, "5\n6\n7\n");
 }
 
 #[test]

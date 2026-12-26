@@ -107,7 +107,8 @@ try {
             gc_mem_caches();
         }
         return ['index'=>$index,'binary'=>$binary,'bindings'=>$batch.'/bindings.php','reuse'=>$reuse,'alone'=>$reuse ? $alone : [],'record'=>"$queue/$index.time",
-            'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null];
+            'limits'=>json_encode(caseLimits($report),JSON_THROW_ON_ERROR),'millis'=>$priorities[$index] ?? null,
+            'order'=>is_file("$queue/cases-$index") ? "$queue/cases-$index" : null];
     };
     if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll,(float)($config['timeout'] ?? 0))) $exit = 1;
 } finally {

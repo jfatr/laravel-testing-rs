@@ -3,6 +3,7 @@
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
 
+mod order;
 mod rust;
 mod shard;
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +218,7 @@ fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
     }
 }
 
+#[derive(Clone)]
 struct Options {
     phase: String,
     config_path: PathBuf,
@@ -251,6 +253,12 @@ struct Options {
     split: Option<String>,
     /// --timings made the parts: written, the next part would read other durations.
     fixed_timings: bool,
+    /// The cases in an order that the seed gives, instead of the longest first.
+    shuffle: bool,
+    /// What the random numbers of PHP, and --shuffle, come from. Each run takes a new one.
+    seed: Option<u64>,
+    /// The only cases of some files that --failed runs.
+    cases: Cases,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -292,6 +300,9 @@ fn options(args: &[String]) -> Result<Options> {
         shard: None,
         split: None,
         fixed_timings: false,
+        shuffle: false,
+        seed: None,
+        cases: Cases::new(),
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -300,6 +311,10 @@ fn options(args: &[String]) -> Result<Options> {
         }
         if flag == "--failed" {
             o.failed = true;
+            continue;
+        }
+        if flag == "--shuffle" {
+            o.shuffle = true;
             continue;
         }
         if flag == "--tia" {
@@ -323,6 +338,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--report" => o.report = Some(value.into()),
             "--timeout" => o.timeout = Some(value.parse()?),
             "--retries" => o.retries = value.parse()?,
+            "--seed" => o.seed = Some(value.parse()?),
             "--shard" => o.shard = Some(shard::parse(value)?),
             "--only" => o.only.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
@@ -348,6 +364,10 @@ fn options(args: &[String]) -> Result<Options> {
         o.shard.is_none()
             || !o.failed && ["test", "build", "run", "pipeline"].contains(&o.phase.as_str()),
         "--shard goes with `suite test`, `build`, `run` and `pipeline`, without --failed"
+    );
+    ensure!(
+        !o.shuffle && o.seed.is_none() || ["test", "run", "pipeline"].contains(&o.phase.as_str()),
+        "--shuffle and --seed go with `suite test`, `run` and `pipeline`"
     );
     // What --tia selects depends on the map and the git history of each machine.
     ensure!(
@@ -1188,6 +1208,10 @@ fn lexical(path: &Path) -> PathBuf {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest_text(text: &str) -> String {
+    hex(&Sha256::digest(text)[..16])
 }
 
 fn digest(path: &Path) -> Result<String> {
@@ -2729,6 +2753,13 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             o.retries
         );
         let files: Vec<String> = left.keys().cloned().collect();
+        // With the same numbers, a case that fails by chance would fail again.
+        let o = Options {
+            seed: o.seed.map(|seed| seed.wrapping_add(attempt as u64)),
+            only: files.clone(),
+            cases: left.clone(),
+            ..o.clone()
+        };
         let ended = suite
             .plan(&files, &left)
             .and_then(|()| Build::prepare(suite, &output))
@@ -2792,7 +2823,21 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
     error.map_or(Ok(success), Err)
 }
 
-fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ended> {
+/// One run of the compiled cases, before anything is told of it.
+struct Execution {
+    queue: Temporary,
+    outcome: Outcome,
+    success: bool,
+    workers: usize,
+    pools: usize,
+    recording: bool,
+    elapsed: f64,
+    completed: usize,
+    expected: usize,
+    remembered: Result<()>,
+}
+
+fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Execution> {
     let config = &suite.config;
     let history = read_timings(o.timings.as_deref());
     // How many cases, and how long they take one after another.
@@ -2808,9 +2853,15 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         None => processes(millis, cases, config.workers),
     };
     let pools = pools_for(workers, suite.batches.len(), config.pools);
-    let (order, priorities, covered) = plan(suite, &history, workers / pools)?;
-    report_line(&format!("Durations known for {covered}/{cases} cases."));
+    let (mut order, mut priorities, covered) = plan(suite, &history, workers / pools)?;
     let queue = Temporary::new("suite-")?;
+    let seed = o.seed.unwrap_or_else(order::new_seed);
+    report_line(&format!("Durations known for {covered}/{cases} cases."));
+    report_line(&order::told(o.shuffle, seed, workers));
+    if o.shuffle {
+        order = order::shuffled(suite, seed)?.write(queue.path())?;
+        priorities.clear();
+    }
     // What the application writes to the temporary directory goes away with the run.
     let temporary = queue.path().canonicalize()?.join("t");
     fs::create_dir(&temporary)?;
@@ -2927,6 +2978,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         .env("UNIT_SUITE_TEMP", &temporary)
         .env("UNIT_SUITE", &settings_path)
         .env("UNIT_SUITE_ALIVE", &alive_path)
+        .env("UNIT_SUITE_SEED", seed.to_string())
         .env("DB_DATABASE", &config.database)
         .env_remove("UNIT_OCTANE_CONTEXT")
         .env_remove("UNIT_TIA_DIR")
@@ -3012,6 +3064,38 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         && completed == suite.batches.len()
         && outcome.failed.is_empty()
         && outcome.passed + outcome.skipped == expected;
+    if let Err(error) = order::keep(suite, o, output, queue.path(), seed, &outcome) {
+        println!("::warning::Cannot keep the order of this run: {error:#}");
+    }
+    Ok(Execution {
+        queue,
+        outcome,
+        success,
+        workers,
+        pools,
+        recording,
+        elapsed,
+        completed,
+        expected,
+        remembered,
+    })
+}
+
+fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ended> {
+    let config = &suite.config;
+    let Execution {
+        queue,
+        outcome,
+        success,
+        workers,
+        pools,
+        recording,
+        elapsed,
+        completed,
+        expected,
+        remembered,
+    } = execute(suite, o, output, pipeline)?;
+    let tia_dir = queue.path().join("tia");
     report_line(&format!(
         "**Rust suite** {} passed, {} skipped, {} failed of {expected} cases in {:.1} s ({} workers, {} pools, laravel-testing-rs {}).",
         outcome.passed,
@@ -4001,7 +4085,8 @@ pub fn main(args: &[String]) -> Result<()> {
                 );
                 return Ok(());
             }
-            suite.plan(&o.only, &cases)?
+            suite.plan(&o.only, &cases)?;
+            o.cases = cases;
         }
         _ => {
             if chosen && !drop_idle(&suite, &mut o.only)? {

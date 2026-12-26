@@ -145,6 +145,7 @@ function startBatch(string $dir, int $slots, array $batch): array
     putenv('UNIT_OCTANE_SHARED=1');
     putenv(empty($batch['alone']) ? 'UNIT_OCTANE_MIXED' : 'UNIT_OCTANE_MIXED=1');
     putenv(isset($batch['millis']) ? 'UNIT_CASE_MILLIS='.$batch['millis'] : 'UNIT_CASE_MILLIS');
+    putenv(isset($batch['order']) ? 'UNIT_CASE_ORDER='.$batch['order'] : 'UNIT_CASE_ORDER');
     // Two binaries can run at once. Keep the output of each together for the result reader.
     $log = tmpfile();
     if (!$log) throw new \RuntimeException('Cannot buffer batch output');

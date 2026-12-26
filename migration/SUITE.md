@@ -86,6 +86,30 @@ cases that gave no result, is not repeated, and a retry that breaks fails the co
 breaks in the same batch as a failed case, the runner sees only the failed case. The retries build in
 `retry`, inside the output folder. It also goes with `pipeline`.
 
+### The order of the cases
+
+A run starts the longest cases first, by the durations of the last ones, so the same command can run the
+cases in another order the next day. To find the cases that depend on the others, shuffle them:
+
+```bash
+cargo laravel-test suite test --shuffle
+cargo laravel-test suite test --shuffle --seed 5120 --workers 4
+```
+
+The run prints the second line, which repeats it. The seed gives the order of the batches and of the cases
+in each one. With one worker they run in exactly that order. With more, each one takes the next case when it
+is free, so which cases share a PHP process also depends on how long they take.
+
+The seed gives the numbers that PHP draws too, with or without `--shuffle`: before each case the runner
+calls `mt_srand()` with the seed, the test file and the case. Faker, `rand()`, `shuffle()` and `array_rand()`
+then give a case the same values whatever ran before it. Each run takes a new seed and prints it, and
+`--seed` repeats a case that failed by chance. `random_int()`, `Str::random()`, UUIDs and the clock are
+not covered. `--retries` draws other numbers each time.
+
+`--shuffle` and `--seed` go with `test`, `run` and `pipeline`.
+
+### Shares
+
 To share a suite among machines, give each one a part:
 
 ```bash
