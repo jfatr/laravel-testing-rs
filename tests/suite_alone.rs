@@ -120,3 +120,25 @@ fn a_binary_whose_php_is_not_valid_is_not_kept() {
     assert!(success && text.contains("1 passed"), "{text}");
     assert_eq!(compiled, ["tests.rs"], "{text}");
 }
+
+#[test]
+fn a_long_file_compiles_incrementally_and_whole_when_that_fails() {
+    let dir = project(&format!("/* {} */ Ok(())", "long ".repeat(3_000)));
+    let kept = dir.path().join(".laravel-test/out/incremental");
+    let (success, text, compiled) = suite_test(dir.path(), &[]);
+    assert!(success, "{text}");
+    assert_eq!(compiled, ["unit_runtime.rs", "tests.rs incremental"]);
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+
+    write(
+        &dir.path().join("translated/Alpha.rs"),
+        &format!(
+            "pub fn one() -> Result<()> {{ /* {} */ Ok(()) }}\n",
+            "other ".repeat(3_000)
+        ),
+    );
+    let (success, text, compiled) = suite_test(dir.path(), &[("DAMAGED", "1")]);
+    assert!(success && text.contains("1 passed"), "{text}");
+    assert_eq!(compiled, ["tests.rs incremental", "tests.rs"], "{text}");
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
+}

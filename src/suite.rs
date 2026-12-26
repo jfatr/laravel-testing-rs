@@ -1202,6 +1202,8 @@ struct Build<'a> {
     runtime: PathBuf,
     runtime_digest: String,
     rustc: codegen::Rustc,
+    // Where rustc keeps what it knows of the batches of a small run, to compile only what changed.
+    incremental: Option<PathBuf>,
 }
 
 // A batch compiled as a library, before its binary is linked.
@@ -1257,6 +1259,10 @@ const ALONE_COMMAND: [&str; 5] = [
     "-Cstrip=symbols",
     "--crate-name",
 ];
+// The batches of a run that compile incrementally, at most.
+const INCREMENTAL_MAX: usize = 8;
+// Below this, what rustc keeps takes as long to write as it saves.
+const INCREMENTAL_BYTES: usize = 10_000;
 // Batches per binary: GROUP on average, at most GROUP_MAX.
 const GROUP: u64 = 16;
 const GROUP_MAX: usize = 32;
@@ -1285,6 +1291,7 @@ impl Build<'_> {
                 &[],
                 &[],
                 &[],
+                None,
             )?
             .2)
     }
@@ -1336,7 +1343,7 @@ impl Build<'_> {
             let _ = fs::remove_file(dest.join("run"));
         }
         fs::write(dest.join("report.json"), report)?;
-        fs::write(dest.join("tests.rs"), code)?;
+        fs::write(dest.join("tests.rs"), &code)?;
         let krate = crate_name(&name);
         let library = if alone {
             dest.join("run")
@@ -1353,6 +1360,18 @@ impl Build<'_> {
         // with the runtime that it was compiled against.
         let mut runtime = std::ffi::OsString::from("unit_runtime=");
         runtime.push(&self.runtime);
+        // By test file: the batches of two files of one folder have the same name.
+        let long = code.len() >= INCREMENTAL_BYTES;
+        let incremental = self.incremental.as_ref().filter(|_| long).map(|folder| {
+            let files: Vec<&str> = manifest["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|file| file["path"].as_str())
+                .collect();
+            let name = Sha256::digest(files.join("\n"));
+            folder.join(&hex(&name)[..16])
+        });
         // A typing mistake inside php!(...) fails here, like one in the Rust around it.
         let php: Vec<PathBuf> = ["bindings.php", "strict.php"]
             .map(|file| dest.join(file))
@@ -1367,6 +1386,7 @@ impl Build<'_> {
             &["--extern".into(), runtime],
             &[&self.runtime_digest],
             &php,
+            incremental.as_deref(),
         )?;
         let cases = manifest["cases"].as_array().context("cases")?;
         let mut expected: Vec<String> = cases
@@ -1425,8 +1445,16 @@ impl Build<'_> {
         } else {
             format!("{} and {} more", first.name, group.len() - 1)
         };
-        let (hit, _, _) =
-            self.compile(&label, &source, &binary, &command, &unkeyed, &digests, &[])?;
+        let (hit, _, _) = self.compile(
+            &label,
+            &source,
+            &binary,
+            &command,
+            &unkeyed,
+            &digests,
+            &[],
+            None,
+        )?;
         for batch in &linked[1..] {
             let run = batch.dest.join("run");
             let _ = fs::remove_file(&run);
@@ -1483,6 +1511,7 @@ impl Build<'_> {
         unkeyed: &[std::ffi::OsString],
         inputs: &[&str],
         php: &[PathBuf],
+        incremental: Option<&Path>,
     ) -> Result<(bool, Option<PathBuf>, String)> {
         let key = {
             let mut h = Sha256::new();
@@ -1513,15 +1542,24 @@ impl Build<'_> {
             })
             .collect();
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
-        let status = self
-            .rustc
-            .command()
-            .args(&command[1..])
-            .args(unkeyed)
-            .arg(source)
-            .arg("-o")
-            .arg(binary)
-            .status();
+        let rustc = |incremental: Option<&Path>| {
+            let mut rustc = self.rustc.command();
+            rustc.args(&command[1..]).args(unkeyed);
+            if let Some(folder) = incremental {
+                let mut flag = std::ffi::OsString::from("-Cincremental=");
+                flag.push(folder);
+                rustc.arg(flag);
+            }
+            rustc.arg(source).arg("-o").arg(binary).status()
+        };
+        let mut status = rustc(incremental);
+        if let Some(folder) = incremental
+            && !status.as_ref().is_ok_and(|status| status.success())
+        {
+            // What rustc kept can be damaged: a mistake in the test fails again without it.
+            let _ = fs::remove_dir_all(folder);
+            status = rustc(None);
+        }
         // Both end before any error.
         let checks: Vec<_> = checks
             .into_iter()
@@ -1646,7 +1684,12 @@ fn build(
         runtime,
         runtime_digest: String::new(),
         rustc,
+        // Not for a whole suite: that is written once for each batch and takes more than it saves.
+        incremental: (suite.batches.len() <= INCREMENTAL_MAX).then(|| output.join("incremental")),
     };
+    if let Some(folder) = &builder.incremental {
+        prune_incremental(folder);
+    }
     match builder.runtime() {
         Ok(sum) => builder.runtime_digest = sum,
         Err(error) => {
@@ -1896,6 +1939,23 @@ fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
 
 // The cache's size limit: LARAVEL_TESTING_CACHE_MAX_SIZE in bytes or with a K, M, G or T suffix
 // (powers of 1024), 0 for none. 20G by default.
+// The folders of test files that no run has compiled for two weeks.
+fn prune_incremental(folder: &Path) {
+    let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        // rustc makes a new session in the folder of the crate each time, and removes the last one.
+        let used = fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|krate| krate.metadata().and_then(|krate| krate.modified()).ok())
+            .max();
+        if used.is_none_or(|used| used.elapsed().is_ok_and(|age| age > limit)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn max_cache_size() -> u64 {
     std::env::var("LARAVEL_TESTING_CACHE_MAX_SIZE")
         .ok()

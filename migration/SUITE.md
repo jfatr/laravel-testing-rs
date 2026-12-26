@@ -125,6 +125,11 @@ Batches compile as libraries, and a binary links several of them. A batch with a
 that of one test file, compiles straight to it with one `rustc`. `php -l` checks the PHP that a batch
 keeps as text at the same time, and a binary whose PHP is not valid is not kept.
 
+A run of up to 8 batches compiles the long ones incrementally: `rustc` keeps what it knows of each
+one in `incremental`, inside the output folder (a few MB each), and compiles again only what a change
+touches. When that fails, the runner deletes what was kept and compiles the batch whole. What no run
+has compiled for two weeks goes.
+
 ## Only the tests a change affects
 
 `--tia`, with any phase, keeps the test files the change can affect and drops the rest before
