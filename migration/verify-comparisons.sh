@@ -10,6 +10,7 @@ cat > "$dest/context.php" <<'PHP'
 namespace App;
 require getenv('AUTOLOAD_PATH');
 enum Status: string { case Ready = 'ready'; case Closed = 'closed'; }
+final class Price { public function __toString(): string { return '10.00'; } }
 PHP
 cat > "$dest/example.php" <<'PHP'
 <?php
@@ -48,6 +49,23 @@ compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'toEqualCanonicalizing at PHP line .*duplicate counts' "$dest/log"
 grep -q '3 passed; 1 failed' "$dest/log"
+# PHPUnit fails these five, and `not` does not turn the last one into a success.
+cat > "$dest/texts.php" <<'PHP'
+<?php
+test('equal texts',function () { parse_str('a=10',$n); expect($n['a'])->toBeGreaterThanOrEqual('10')->toBeLessThanOrEqual('10.5'); });
+test('at least',function () { parse_str('a=10.00',$n); expect($n['a'])->toBeGreaterThanOrEqual('10'); });
+test('at most',function () { parse_str('a=10.00',$n); expect($n['a'])->toBeLessThanOrEqual('10'); });
+test('at least, in a loop of PHP',function () {
+    foreach (['10.00'] as $n) { $text=strtolower($n); expect($text)->toBeGreaterThanOrEqual('10'); }
+});
+test('an object at least 1',function () { expect(new \App\Price)->toBeGreaterThanOrEqual(1); });
+test('empty prefix',function () { parse_str('a=10.00',$n); expect($n['a'])->not->toStartWith(''); });
+PHP
+compile_suite texts
+if "$dest/texts/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q '1 passed; 5 failed' "$dest/log"
+grep -q 'native_check(' "$dest/texts/bindings.php" "$dest/texts/strict.php"
+grep -q 'toBeGreaterThanOrEqual at PHP line 6' "$dest/log"
 cat > "$dest/delta.php" <<'PHP'
 <?php
 test('inside tolerance',function () {

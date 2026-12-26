@@ -1006,8 +1006,8 @@ function native_check(int &$checks, string $matcher, bool $negated, int $line, m
         'toHaveKey' => is_int($want) || is_string($want) ? $hasKey(is_array($actual) ? $actual : keySubject($actual), $want) :
             throw new \Error("unsupported operands for $matcher"),
         'toBeInstanceOf' => is_string($want) ? $actual instanceof $want : throw new \Error("unsupported operands for $matcher"),
-        'toStartWith' => is_string($actual) && is_string($want) ? str_starts_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
-        'toEndWith' => is_string($actual) && is_string($want) ? str_ends_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toStartWith' => is_string($actual) && is_string($want) && $want!=='' ? str_starts_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
+        'toEndWith' => is_string($actual) && is_string($want) && $want!=='' ? str_ends_with($actual, $want) : throw new \Error("unsupported operands for $matcher"),
         'toBeString' => is_string($actual),
         'toBeInt' => is_int($actual),
         'toBeArray' => is_array($actual),
@@ -1015,8 +1015,8 @@ function native_check(int &$checks, string $matcher, bool $negated, int $line, m
         'toBeFloat' => is_float($actual),
         'toBeGreaterThan' => $number($actual) > $number($want),
         'toBeLessThan' => $number($actual) < $number($want),
-        'toBeGreaterThanOrEqual' => $number($actual) >= $number($want),
-        'toBeLessThanOrEqual' => $number($actual) <= $number($want),
+        'toBeGreaterThanOrEqual' => $number($actual) >= $number($want) && atLeast($actual,$want),
+        'toBeLessThanOrEqual' => $number($actual) <= $number($want) && atLeast($want,$actual),
     };
     ++$checks;
     if ($passed === $negated) {
@@ -2193,6 +2193,15 @@ function withoutEntry(mixed $items, array $keys): mixed
     return $items;
 }
 
+// PHPUnit's "greater than or equal". Its equality is not that of PHP: the text "10.0" is not "10", nor an object 1.
+function atLeast(mixed $a, mixed $b): bool
+{
+    if ($a===$b) return true;
+    if ((\is_int($a) || \is_float($a)) && (\is_int($b) || \is_float($b))) return $a>=$b;
+    if (\is_string($a) && \is_string($b)) return $a>$b;
+    return $a>$b || (new \PHPUnit\Framework\Constraint\IsEqual($b))->evaluate($a,'',true);
+}
+
 // The matchers of Pest that need PHP for these operands. $want is a list for those with two.
 function holds(mixed $subject, string $method, mixed $want): bool
 {
@@ -2209,8 +2218,8 @@ function holds(mixed $subject, string $method, mixed $want): bool
         case 'toHaveKeyWith': return keyEquals($subject,...$want);
         case 'toBeGreaterThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>$b)($want);
         case 'toBeLessThan': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<$b)($want);
-        case 'toBeGreaterThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject>=$b)($want);
-        case 'toBeLessThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>$subject<=$b)($want);
+        case 'toBeGreaterThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>atLeast($subject,$b))($want);
+        case 'toBeLessThanOrEqual': return (static fn(int|float|string|\DateTimeInterface $b)=>atLeast($b,$subject))($want);
         default: return formatPredicate($method,$subject);
     }
 }

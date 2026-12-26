@@ -270,6 +270,9 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("$a == $b", "nn"),
     ("$a == $b", "xx"),
     ("$a === $b", "xx"),
+    ("$a < $b", "nn"),
+    ("$a >= $b", "nn"),
+    ("$a > $b", "ss"),
     ("intval($a)", "x"),
     ("strval($a)", "x"),
     ("is_numeric($a)", "x"),
@@ -495,4 +498,144 @@ fn the_evaluator_gives_what_php_gives() {
         "The evaluator answers too few cases of: {}",
         unread.join(", ")
     );
+}
+
+/// What the evaluator reads of Carbon, which `php -n` doesn't have: PHP's own dates do the same.
+#[test]
+fn dates_are_what_php_gives() {
+    let dates = [
+        "2023-01-31 00:00:00",
+        "2024-01-31 09:05:07",
+        "2024-02-29 13:00:00",
+        "2024-12-31 23:59:59",
+        "2025-03-30 12:00:00",
+    ];
+    let moves = [
+        ("addMonth", "+1 month"),
+        ("subMonth", "-1 month"),
+        ("addYear", "+1 year"),
+        ("subYears", "-1 year"),
+    ];
+    let formats = [
+        "j",
+        "j M Y",
+        "D, d F y",
+        "n/j/Y G:i",
+        "g:i A",
+        "h:i:s",
+        "l",
+        r"Y-m-d\\TH:i",
+        "100%",
+    ];
+    let mut rust = Vec::new();
+    let mut code = String::from("date_default_timezone_set('UTC'); $out = [];");
+    for date in dates {
+        for (method, change) in moves {
+            rust.push(rust_backend::php(&format!("$a->{method}()\0a"), vec![text(date)]).unwrap());
+            code.push_str(&format!(
+                "$out[] = date('Y-m-d H:i:s',strtotime('{change}',strtotime('{date}')));"
+            ));
+        }
+        for format in formats {
+            rust.push(
+                rust_backend::php(&format!("$a->format('{format}')\0a"), vec![text(date)]).unwrap(),
+            );
+            code.push_str(&format!("$out[] = date('{format}',strtotime('{date}'));"));
+        }
+    }
+    // Not a guess: a letter without an answer needs PHP.
+    assert!(rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]).is_err());
+    let output = Command::new("php")
+        .args(["-n", "-r", &format!("{code} echo implode(\"\\n\",$out);")])
+        .output()
+        .unwrap();
+    let rust: Vec<String> = rust
+        .into_iter()
+        .map(|value| String::from_utf8(value.concat_bytes().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        rust,
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split('\n')
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn validation_errors_need_a_field_and_a_message() {
+    let body = br#"{"errors":{"name":["The name is required."]}}"#;
+    let response = Response {
+        status: 422,
+        headers: Vec::new(),
+        body: Some(body.to_vec()),
+        json: Default::default(),
+    };
+    RESPONSES.with_borrow_mut(|all| all.insert(7, std::rc::Rc::new(response)));
+    let holds = |errors: &str| {
+        rust_backend::php(
+            &format!("$a->assertJsonValidationErrors({errors})\0a"),
+            vec![Object(7)],
+        )
+        .is_ok()
+    };
+    assert!(holds("'name'") && holds("['name']") && holds("['name' => 'required']"));
+    assert!(
+        holds("['name' => null]") && !holds("['name' => [null]]") && !holds("['email' => null]")
+    );
+    assert!(
+        !holds("[]")
+            && !holds("['name' => '']")
+            && !holds("['name' => 'other']")
+            && !holds("'email'")
+    );
+}
+
+#[test]
+fn a_collection_sorts_as_in_php() {
+    let lists = [
+        "['10', '9', '9.5']",
+        "['b', 'a', '']",
+        "['b', 'a', '1']",
+        "['v2', '10', 'v1']",
+        "['1', '', 'x']",
+        "[3, null, 1]",
+        "[2.5, null, 1, null]",
+        "[true, false]",
+        "[null]",
+        "['3', 2, 1.5]",
+        "[1234567890123456789, '5']",
+        "[1234567890123456789, '1234567890123456788', 1234567890123456790]",
+        "[-1234567890123456789, 3]",
+    ];
+    for list in lists {
+        for (rust, php) in [("sort", "asort"), ("sortDesc", "arsort")] {
+            let code =
+                format!("$list = {list}; {php}($list); echo json_encode(array_values($list));");
+            let output = std::process::Command::new("php")
+                .args(["-r", &code])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(output.stdout).unwrap();
+            let code = format!("json_encode(collect({list})->{rust}()->values()->all())");
+            assert_eq!(
+                rust_backend::php(&code, Vec::new()).unwrap(),
+                text(&expected),
+                "{rust} {list}"
+            );
+        }
+    }
+    // PHP's order of these depends on where they start.
+    let unknown = [
+        "['10', '9a', '9']",
+        "[0, null]",
+        // Floats above 2^53 are not exact.
+        "[1234567890123456789, null]",
+        "[1.5, 1234567890123456789]",
+        "['1e999', '1e1000']",
+    ];
+    for list in unknown {
+        let code = format!("collect({list})->sort()");
+        assert!(rust_backend::php(&code, Vec::new()).is_err(), "{list}");
+    }
 }

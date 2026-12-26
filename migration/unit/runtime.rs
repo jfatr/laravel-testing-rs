@@ -692,6 +692,10 @@ impl Value {
             ("toHaveCount", Array(a), Int(n)) => usize::try_from(*n) == Ok(a.len()),
             ("toContain", Array(a), _) => a.iter().any(|(_, v)| v == want),
             ("toContain", Text(s), Text(t)) => t.is_empty() || s.windows(t.len()).any(|w| w == t),
+            // PHPUnit throws, so `not` fails as well.
+            ("toStartWith" | "toEndWith", Text(_), Text(t)) if t.is_empty() => {
+                return Err(format!("{method} needs a text that is not empty").into());
+            }
             ("toStartWith", Text(s), Text(t)) => s.starts_with(t),
             ("toEndWith", Text(s), Text(t)) => s.ends_with(t),
             ("toHaveKey", Array(a), Int(_)) => a.iter().any(|(k, _)| k == want),

@@ -2023,6 +2023,8 @@ impl Response {
     }
 
     pub fn header(&self, name: &str) -> Option<String> {
+        // Symfony reads X_NAME as X-Name.
+        let name = name.replace('_', "-");
         self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes())).map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     }
 
@@ -2268,7 +2270,7 @@ impl Value {
     #[track_caller]
     pub fn assert_json_missing_path(&self, path: impl Into<Value>) -> &Self {
         let (response, path) = (self.response(), path_of(path.into()));
-        assert!(entry(response.json(), &path).is_none(), "unexpected {path} in the JSON response\n\n{}", response.excerpt());
+        assert!(!has_path(response.json(), &path), "unexpected {path} in the JSON response\n\n{}", response.excerpt());
         self
     }
 
@@ -2316,7 +2318,7 @@ impl Value {
         let response = self.response();
         let errors = descend(response.json(), "errors");
         for field in fields {
-            assert!(errors.has_key(field.as_bytes()), "expected a validation error for {field}\n\n{}", response.excerpt());
+            assert!(errors.plain_entry(&key_of(field)).is_some(), "expected a validation error for {field}\n\n{}", response.excerpt());
         }
         self
     }
@@ -2355,6 +2357,32 @@ pub fn entry<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(value, |value, segment| value.plain_entry(&key_of(segment)))
 }
 
+// Laravel's assertJsonMissingPath: with a *, it looks for the path in the keys of Arr::dot().
+pub fn has_path(value: &Value, path: &str) -> bool {
+    fn dotted(value: &Value, before: &str, found: &mut impl FnMut(&str) -> bool) -> bool {
+        match value {
+            Array(items) if !items.is_empty() => items.iter().any(|(key, item)| {
+                let key = String::from_utf8_lossy(&key.clone().concat_bytes().unwrap_or_default()).into_owned();
+                dotted(item, &format!("{before}{key}."), found)
+            }),
+            _ => found(before.strip_suffix('.').unwrap_or(before)),
+        }
+    }
+    // Laravel makes a list of a body that is a single value, or fails with a TypeError.
+    if !matches!(value, Array(_)) {
+        return *value != Null && (!path.contains('*') && value.truthy() || path.contains('*') && has_path(&Array(vec![(Int(0), value.clone())]), path));
+    }
+    if !path.contains('*') {
+        return entry(value, path).is_some();
+    }
+    let wanted: Vec<&str> = path.split('.').collect();
+    matches!(value, Array(items) if !items.is_empty())
+        && dotted(value, "", &mut |key| {
+            let key: Vec<&str> = key.split('.').collect();
+            key.len() >= wanted.len() && wanted.iter().zip(&key).all(|(wanted, key)| if *wanted == "*" { !key.is_empty() } else { wanted == key })
+        })
+}
+
 // Laravel's data_get: a missing path is null, and * reads every item.
 pub fn descend(value: &Value, path: &str) -> Value {
     let segments: Vec<&str> = path.split('.').collect();
@@ -2385,10 +2413,29 @@ pub fn get_path(value: &Value, segments: &[&str]) -> Value {
 pub fn loosely(actual: &Value, expected: &Value) -> bool {
     actual == expected
         || match (actual, expected) {
+            // null is the empty text, and no other: "0" is false but not null.
+            (Null, Text(text)) | (Text(text), Null) => text.is_empty(),
             (Null | Bool(_), _) | (_, Null | Bool(_)) => actual.truthy() == expected.truthy(),
+            (Int(_), Int(_)) => false,
             (Int(_) | Float(_) | Text(_), Int(_) | Float(_) | Text(_)) => {
-                let number = |value: &Value| value.numeric().then(|| value.clone().concat_bytes().ok().and_then(|b| String::from_utf8(b).ok()?.trim().parse::<f64>().ok()).or(value.number().ok())).flatten();
-                matches!((number(actual), number(expected)), (Some(a), Some(b)) if a == b)
+                // An integer stays one: above 2^53, two of them can be the same float.
+                let read = |value: &Value| match value {
+                    Int(number) => Some((Some(*number), *number as f64)),
+                    Float(number) => Some((None, *number)),
+                    Text(bytes) if value.numeric() => {
+                        let text = std::str::from_utf8(bytes).ok()?.trim();
+                        Some((text.parse().ok(), text.parse().ok()?))
+                    }
+                    _ => None,
+                };
+                // Integers that don't fit compare by their digits.
+                let digits = |value: &Value| matches!(value, Text(bytes) if !bytes.iter().any(|b| matches!(b, b'.' | b'e' | b'E')));
+                match (read(actual), read(expected)) {
+                    (Some((Some(a), _)), Some((Some(b), _))) => a == b,
+                    (Some((_, a)), Some((_, b))) if a == b && a.is_infinite() && matches!((actual, expected), (Text(_), Text(_))) => false,
+                    (Some((_, a)), Some((_, b))) => a == b && !(digits(actual) && digits(expected)),
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -2404,8 +2451,9 @@ pub fn contains(actual: &Value, expected: &Value) -> bool {
 pub fn same_json(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Array(a), Array(b)) => a.len() == b.len() && actual.is_list() == expected.is_list() && b.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| same_json(found, item))),
-        // PHP writes the float 1000.0 as the JSON number 1000.
-        (Int(a), Float(b)) | (Float(b), Int(a)) => *a as f64 == *b,
+        // Laravel compares the JSON that PHP writes: 1000.0 is 1000, 1e17 is 1.0e+17 and -0.0 is -0.
+        (Int(a), Float(b)) | (Float(b), Int(a)) => b.abs() < 1e17 && b.to_string() == a.to_string(),
+        (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
         _ => actual == expected,
     }
 }
