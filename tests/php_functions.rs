@@ -482,6 +482,25 @@ fn write_value(value: &Value, out: &mut String) {
     }
 }
 
+/// PHP reads the variable before or after the change, depending on the rest of the expression.
+#[test]
+fn an_increment_within_an_expression_needs_php() {
+    for code in [
+        "$s[++$i] = $i; return $s;",
+        "$s[$i - 1] = ++$i; return $s;",
+        "$s[(++$i)] = $i; return $s;",
+        "$s[++$i][] = 1; return $s;",
+        "$i += ++$i; return $i;",
+        "return $i + (++$i);",
+        "return $i + ($x = ++$i);",
+        "return [++$i => $i];",
+    ] {
+        let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
+        let result = rust_backend::php(&step, vec![Int(1)]);
+        assert!(result.is_err(), "{code}: {result:?}");
+    }
+}
+
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| {
         value
@@ -571,23 +590,4 @@ fn the_evaluator_gives_what_php_gives() {
         "The evaluator answers too few cases of: {}",
         unread.join(", ")
     );
-}
-
-/// PHP reads the variable before or after the change, depending on the rest of the expression.
-#[test]
-fn an_increment_within_an_expression_needs_php() {
-    for code in [
-        "$s[++$i] = $i; return $s;",
-        "$s[$i - 1] = ++$i; return $s;",
-        "$s[(++$i)] = $i; return $s;",
-        "$s[++$i][] = 1; return $s;",
-        "$i += ++$i; return $i;",
-        "return $i + (++$i);",
-        "return $i + ($x = ++$i);",
-        "return [++$i => $i];",
-    ] {
-        let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
-        let result = rust_backend::php(&step, vec![Int(1)]);
-        assert!(result.is_err(), "{code}: {result:?}");
-    }
 }
