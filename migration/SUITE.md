@@ -79,6 +79,22 @@ whose failed case has another name now runs whole, and a case in a group that `p
 excludes does not run.
 `--failed` does not go with `--tia` or `--tia-record`.
 
+`--retries N` runs the failed cases again in the same command, up to `N` times each, alone and after
+the others. When all of them pass, the command succeeds and prints `FLAKY` with their names; with
+`--report`, they are under `flaky`. A case that is skipped then has not passed. A run that breaks, with
+cases that gave no result, is not repeated. It also goes with `pipeline`.
+
+To share a suite among machines, give each one a part:
+
+```bash
+cargo laravel-test suite test --shard 1/3
+```
+
+Each part has whole files, and the parts have about the same number of cases. With `--timings FILE`
+they take about the same time instead, but every machine then needs the same copy of the file: with
+different ones, a test file could be in no part. The command writes the new durations to it, so give
+each machine a fresh copy. It goes with `test`, `build`, `run` and `pipeline`, and not with `--failed`.
+
 For the whole suite:
 
 ```bash
