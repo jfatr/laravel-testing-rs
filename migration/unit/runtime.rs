@@ -1300,10 +1300,16 @@ impl CaseDirectory {
             builder.mode(0o700);
         }
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = root.join(format!("unit-{}-{id}", std::process::id()));
-        builder.create(&path)?;
-        Ok(Self(path))
+        // A suite of several files has a copy of this counter for each one.
+        loop {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = root.join(format!("unit-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            return Ok(Self(path));
+        }
     }
 }
 
