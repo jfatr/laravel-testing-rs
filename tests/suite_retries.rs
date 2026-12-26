@@ -17,6 +17,7 @@ mkdir "$2/0"
 echo "BATCH 0"
 echo "$results"
 touch "$2/0.time"
+case "$results" in *BROKEN*) touch "$2/0.time.broken"; exit 1 ;; esac
 case "$results" in *FAIL*) exit 1 ;; esac
 "#;
 
@@ -26,6 +27,7 @@ for argument; do case "$argument" in *.rs) source=$argument ;; esac; done
 while [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done
 [ $# -gt 0 ] || { echo "rustc 1.0.0"; exit 0; }
 cases=$(grep -rhoE '"case_f[0-9]+_[0-9]+"' "$source" "$(dirname "$source")" | tr -d '"' | sort -u)
+[ "$(echo $cases | wc -w)" -eq "$BREAKS_WITH" ] && exit 1
 { echo '#!/bin/sh'; for case in $cases; do echo "echo '$case: test'"; done; } > "$2"
 chmod +x "$2"
 "#;
@@ -81,15 +83,19 @@ fn project() -> tempfile::TempDir {
 /// Whether the command ended well, its output, and how many times it ran the suite.
 fn suite_test(results: &str, arguments: &[&str]) -> (bool, String, usize, tempfile::TempDir) {
     let dir = project();
+    let (success, text, runs) = suite_in(dir.path(), results, arguments, 99);
+    (success, text, runs, dir)
+}
+
+/// The same in a project. `rustc` fails for a batch of `breaks` cases.
+fn suite_in(dir: &Path, results: &str, arguments: &[&str], breaks: usize) -> (bool, String, usize) {
     let path = std::env::var("PATH").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
-        .current_dir(dir.path())
-        .env(
-            "PATH",
-            format!("{}:{path}", dir.path().join("bin").display()),
-        )
-        .env("HOME", dir.path())
+        .current_dir(dir)
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+        .env("HOME", dir)
         .env("RESULTS", results)
+        .env("BREAKS_WITH", breaks.to_string())
         .env_remove("LARAVEL_TESTING_CODEGEN")
         .env_remove("GITHUB_STEP_SUMMARY")
         .args(["suite", "test"])
@@ -98,8 +104,8 @@ fn suite_test(results: &str, arguments: &[&str]) -> (bool, String, usize, tempfi
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
-    let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap_or_default();
-    (output.status.success(), text, runs.lines().count(), dir)
+    let runs = std::fs::read_to_string(dir.join("runs")).unwrap_or_default();
+    (output.status.success(), text, runs.lines().count())
 }
 
 const ONE_FAILS: &str = "PASS case_f0_0 0.1;FAIL case_f0_1 0.1;PASS case_f1_0 0.1";
@@ -167,4 +173,121 @@ fn the_parts_have_each_file_once() {
         text.contains("there are more parts than test files"),
         "{text}"
     );
+}
+
+#[test]
+fn a_retry_that_broke_fails_the_command() {
+    let results = format!("{ONE_FAILS}|PASS case_f0_0 0.1;BROKEN");
+    let arguments = ["--retries", "1", "--report", "report.json"];
+    let (success, text, runs, dir) = suite_test(&results, &arguments);
+    assert!(!success && runs == 2 && text.contains("FLAKY"), "{text}");
+    assert_eq!(report(dir.path())["success"], false);
+}
+
+#[test]
+fn an_error_in_a_retry_keeps_what_the_others_found() {
+    let dir = project();
+    let results = "FAIL case_f0_0 0.1;FAIL case_f0_1 0.1;PASS case_f1_0 0.1\
+        |PASS case_f0_0 0.1;FAIL case_f0_1 0.1";
+    let arguments = ["--retries", "3", "--report", "report.json"];
+    let (success, text, _) = suite_in(dir.path(), results, &arguments, 1);
+    assert!(!success && text.contains("rustc failed"), "{text}");
+    assert!(text.contains("- tests/Alpha.php: one (retry 1)"), "{text}");
+    let report = report(dir.path());
+    assert_eq!(
+        report["failed"],
+        serde_json::json!(["tests/Alpha.php: two"])
+    );
+    assert_eq!(report["success"], false);
+}
+
+#[test]
+fn two_cases_with_one_name_pass_only_together() {
+    let dir = project();
+    let path = dir.path().join("translated/manifest.json");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let same = manifest.replace(r#"["two","two""#, r#"["two","one""#);
+    assert_ne!(manifest, same);
+    std::fs::write(&path, same).unwrap();
+    let results = format!("{ONE_FAILS}|PASS case_f0_0 0.1;FAIL case_f0_1 0.1");
+    let (success, text, _) = suite_in(dir.path(), &results, &["--retries", "1"], 99);
+    assert!(!success && !text.contains("FLAKY"), "{text}");
+}
+
+#[test]
+fn a_retry_leaves_the_build_of_the_whole_selection() {
+    let arguments = ["tests/Alpha.php", "--output", "out", "--retries", "1"];
+    let (success, text, _, dir) = suite_test(
+        "PASS case_f0_0 0.1;FAIL case_f0_1 0.1|PASS case_f0_0 0.1",
+        &arguments,
+    );
+    assert!(success, "{text}");
+    // Both builds have a batch with this name.
+    let cases = |folder: &str| {
+        let found = Command::new("grep")
+            .args(["-rhc", "echo 'case_"])
+            .arg(dir.path().join(folder))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(found.stdout).unwrap();
+        text.lines().map(|n| n.parse::<usize>().unwrap()).max()
+    };
+    assert_eq!(cases("out/only--1"), Some(2), "{text}");
+    assert_eq!(cases("out/retry/only--1"), Some(1), "{text}");
+}
+
+#[test]
+fn a_part_only_reads_the_durations_that_made_it() {
+    let dir = project();
+    let timings = r#"{"tests/Alpha.php":{"one":100,"two":100},"tests/Beta.php":{"three":900}}"#;
+    let path = dir.path().join("timings.json");
+    std::fs::write(&path, timings).unwrap();
+    let arguments = [
+        "--shard",
+        "1/2",
+        "--timings",
+        "timings.json",
+        "--report",
+        "report.json",
+    ];
+    let (success, text, _) = suite_in(dir.path(), "PASS case_f0_0 0.1", &arguments, 99);
+    assert!(success && text.contains("tests/Beta.php: three"), "{text}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), timings);
+    let split = report(dir.path())["shard"]["split"].clone();
+    assert!(
+        text.contains(&format!("of this split: {}", split.as_str().unwrap())),
+        "{text}"
+    );
+    // The other part prints the same.
+    std::fs::remove_file(dir.path().join("runs")).unwrap();
+    let arguments = ["--shard", "2/2", "--timings", "timings.json"];
+    let (success, text, _) = suite_in(
+        dir.path(),
+        "PASS case_f0_0 0.1;PASS case_f0_1 0.1",
+        &arguments,
+        99,
+    );
+    assert!(success && text.contains(split.as_str().unwrap()), "{text}");
+    let (success, text, runs, _dir) = suite_test("", &["--shard", "1/2", "--tia"]);
+    assert!(!success && runs == 0, "{text}");
+    assert!(text.contains("--shard does not go with --tia"), "{text}");
+}
+
+#[test]
+fn a_part_without_translated_tests_has_nothing_to_run() {
+    let dir = project();
+    let path = dir.path().join("translated/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["tests/Beta.php"]["cases"] = serde_json::json!([]);
+    manifest["tests/Beta.php"]["review"] =
+        serde_json::json!([{"name": "three", "line": 2, "reason": "eval"}]);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let (success, text, runs) = suite_in(dir.path(), "", &["--shard", "2/2"], 99);
+    assert!(success && runs == 0, "{text}");
+    assert!(text.contains("tests/Beta.php:2: eval"), "{text}");
+}
+
+fn report(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap()
 }

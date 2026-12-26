@@ -247,6 +247,10 @@ struct Options {
     retries: usize,
     /// Only this part of the test files, from 1, of so many.
     shard: Option<(usize, usize)>,
+    /// The split that the part is of.
+    split: Option<String>,
+    /// --timings made the parts: written, the next part would read other durations.
+    fixed_timings: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -286,6 +290,8 @@ fn options(args: &[String]) -> Result<Options> {
         timeout: None,
         retries: 0,
         shard: None,
+        split: None,
+        fixed_timings: false,
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -343,6 +349,12 @@ fn options(args: &[String]) -> Result<Options> {
             || !o.failed && ["test", "build", "run", "pipeline"].contains(&o.phase.as_str()),
         "--shard goes with `suite test`, `build`, `run` and `pipeline`, without --failed"
     );
+    // What --tia selects depends on the map and the git history of each machine.
+    ensure!(
+        o.shard.is_none() || !o.tia,
+        "--shard does not go with --tia: machines that select other tests would leave some out"
+    );
+    o.fixed_timings = o.shard.is_some() && o.timings.is_some();
     Ok(o)
 }
 
@@ -2267,7 +2279,8 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
     if o.failures.is_some() && kept.is_ok() && unreached > 0 {
         println!("Cases that did not run: {unreached}. suite test --failed runs them too");
     }
-    let timed = o.timings.as_ref().map_or(Ok(()), |path| {
+    let timings = o.timings.as_ref().filter(|_| !o.fixed_timings);
+    let timed = timings.map_or(Ok(()), |path| {
         replace(path, || {
             let history = load(path).unwrap_or_default();
             Ok(learn(history, learned, &ran.skipped, &manifest))
@@ -2642,6 +2655,11 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
     };
     let mut left = first.failed;
     let mut flaky = Vec::new();
+    // The last run can break after its cases passed.
+    let mut ended_well = false;
+    let mut error = None;
+    // Beside the build of the whole selection, which `suite run` can use later.
+    let output = output.join("retry");
     for attempt in 1..=o.retries {
         let count: usize = left.values().map(BTreeSet::len).sum();
         println!(
@@ -2649,11 +2667,27 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             o.retries
         );
         let files: Vec<String> = left.keys().cloned().collect();
-        suite.plan(&files, &left)?;
-        Build::prepare(suite, output)?;
-        let ended = run(suite, &o, output, true)?;
+        let ended = suite
+            .plan(&files, &left)
+            .and_then(|()| Build::prepare(suite, &output))
+            .and_then(|()| run(suite, &o, &output, true));
+        let ended = match ended {
+            Ok(ended) => ended,
+            // What the retries before it found still counts.
+            Err(found) => {
+                ended_well = false;
+                error = Some(found);
+                break;
+            }
+        };
+        ended_well = ended.success;
         for (file, names) in &ended.passed {
             for name in names {
+                // Another case of the file can have the same name.
+                let failed = ended.failed.get(file);
+                if failed.is_some_and(|failed| failed.contains(name)) {
+                    continue;
+                }
                 if left.get_mut(file).is_some_and(|left| left.remove(name)) {
                     flaky.push((format!("{file}: {name}"), attempt));
                 }
@@ -2664,7 +2698,7 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             break;
         }
     }
-    let success = left.is_empty();
+    let success = left.is_empty() && ended_well;
     if !flaky.is_empty() {
         let mut text = format!("FLAKY, failed and then passed: {}", flaky.len());
         for (name, attempt) in &flaky {
@@ -2672,7 +2706,7 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
         }
         report_line(&text);
     }
-    if !success {
+    if !left.is_empty() {
         let count: usize = left.values().map(BTreeSet::len).sum();
         report_line(&format!("Cases that did not pass in any retry: {count}"));
     }
@@ -2693,7 +2727,7 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             .collect();
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
-    Ok(success)
+    error.map_or(Ok(success), Err)
 }
 
 fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ended> {
@@ -3025,6 +3059,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             "completed_batches": completed,
             "batches": suite.batches.len(),
             "success": success,
+            "shard": o.shard.map(|(part, of)| json!({"part": part, "of": of, "split": o.split})),
         });
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
@@ -3552,15 +3587,31 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
     };
     // Only a profile that the command names: the one of each machine would make other parts.
     let history = read_timings(o.timings.as_deref());
-    o.only = shard::files(suite, &o.only, (part, of), &history)?;
+    let (files, split) = shard::files(suite, &o.only, (part, of), &history)?;
     report_line(&format!(
-        "Part {part} of {of}: {} test files.",
-        o.only.len()
+        "Part {part} of {of}: {} test files. Every part must be of this split: {split}",
+        files.len()
     ));
-    if o.only.is_empty() {
+    if files.is_empty() {
         println!("Nothing to run: there are more parts than test files");
+        return Ok(false);
     }
-    Ok(!o.only.is_empty())
+    // Without a test in any part, the selection fails as it does whole.
+    if suite.has_tests(&o.only)? && !suite.has_tests(&files)? {
+        println!("Nothing to run: no test file of this part has a test that runs in Rust");
+        let missing = untranslated(suite, &files)?;
+        if !missing.is_empty() {
+            report_line(&format!(
+                "Tests that did not run, as they could not be translated: {}\n- {}",
+                missing.len(),
+                missing.join("\n- ")
+            ));
+        }
+        return Ok(false);
+    }
+    o.only = files;
+    o.split = Some(split);
+    Ok(true)
 }
 
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";

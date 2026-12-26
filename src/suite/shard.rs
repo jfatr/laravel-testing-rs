@@ -1,8 +1,9 @@
 //! `--shard 2/3`: the second of three parts of the selected test files, whole files each.
 //! Machines that see the same tests, and the same durations, make the same parts.
-use super::{Suite, Timings};
+use super::{Suite, Timings, hex};
 use crate::source;
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,35 +20,36 @@ pub fn parse(spec: &str) -> Result<(usize, usize)> {
     Ok((part, of))
 }
 
-/// The files of a part. The heaviest go first, each to the part with the least.
-fn split(weights: BTreeMap<String, u64>, (part, of): (usize, usize)) -> Vec<String> {
+/// The files of each part. The heaviest go first, each to the part with the least.
+fn split(weights: BTreeMap<String, u64>, of: usize) -> Vec<Vec<String>> {
     let mut files: Vec<(Reverse<u64>, String)> = weights
         .into_iter()
         .map(|(file, weight)| (Reverse(weight), file))
         .collect();
     files.sort();
     let mut loads = vec![(0, 0); of];
-    let mut mine = Vec::new();
+    let mut parts = vec![Vec::new(); of];
     for (Reverse(weight), file) in files {
         let least = (0..of).min_by_key(|&index| loads[index]).unwrap_or(0);
         loads[least].0 += weight;
         loads[least].1 += 1;
-        if least + 1 == part {
-            mine.push(file);
-        }
+        parts[least].push(file);
     }
-    mine.sort();
-    mine
+    for part in &mut parts {
+        part.sort();
+    }
+    parts
 }
 
-/// The test files of `only` in this part. A file weighs the time of its cases in `history`, or
-/// their number without one.
+/// The test files of `only` in this part, and a name for the whole split: machines that print
+/// another one could leave a file out. A file weighs the time of its cases in `history`, or their
+/// number without one.
 pub fn files(
     suite: &Suite,
     only: &[String],
-    part: (usize, usize),
+    (part, of): (usize, usize),
     history: &Timings,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, String)> {
     let manifest = source::read_manifest(&suite.tests)?;
     let excluded = suite.excluded()?;
     // One that is not translated goes too: its part says so.
@@ -84,7 +86,10 @@ pub fn files(
             .sum();
         (file, weight)
     });
-    Ok(split(weights.collect(), part))
+    let mut parts = split(weights.collect(), of);
+    let mut name = hex(&Sha256::digest(serde_json::to_vec(&parts)?));
+    name.truncate(12);
+    Ok((parts.swap_remove(part - 1), name))
 }
 
 #[cfg(test)]
@@ -105,16 +110,15 @@ mod tests {
         ]
         .map(|(file, weight)| (file.to_string(), weight))
         .into();
-        let parts: Vec<Vec<String>> = (1..=3).map(|p| split(weights.clone(), (p, 3))).collect();
         assert_eq!(
-            parts,
+            split(weights, 3),
             [
                 vec!["a".to_string(), "d".into(), "g".into()],
                 vec!["e".into(), "f".into()],
                 vec!["b".into(), "c".into()],
             ]
         );
-        assert!(split(BTreeMap::new(), (1, 2)).is_empty());
+        assert!(split(BTreeMap::new(), 2).iter().all(Vec::is_empty));
     }
 
     #[test]
