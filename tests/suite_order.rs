@@ -173,3 +173,25 @@ fn a_run_that_fails_leaves_no_temporary_folder() {
     assert!(!run.success, "{}", run.text);
     assert_eq!(project.left(), Vec::<String>::new());
 }
+
+#[test]
+fn a_second_run_waits_for_the_first_one() {
+    let project = project();
+    let mut first = project.command(&["test"], &[("SLOW", "1500")]);
+    let mut first = first.stdout(std::process::Stdio::null()).spawn().unwrap();
+    let lock = project.base.join(".laravel-test/out/run.lock");
+    let started = std::time::Instant::now();
+    while std::fs::File::open(&lock).is_ok_and(|file| file.try_lock().is_ok()) || !lock.exists() {
+        assert!(started.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The same batch name with other cases: it would replace what the first one runs.
+    let second = project.suite(&["test", "tests/Beta.php"], &[]);
+    assert!(first.wait().unwrap().success());
+    assert!(second.success, "{}", second.text);
+    assert!(
+        second.text.contains("Waiting for another run that uses"),
+        "{}",
+        second.text
+    );
+}

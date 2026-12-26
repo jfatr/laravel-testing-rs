@@ -316,8 +316,7 @@ pipes. Name one that a migration or a seeder reads in `[env]`, which gives it a 
 `phpunit.xml`, where the shell's wins. Name in `paths` what a seeder reads elsewhere, such as a JSON
 file. Dates that a seeder takes from the clock stay as they were built. The copies are made at the
 same time and replace Laravel's parallel testing callbacks: a variable or folder that those prepare
-goes in `[env]` or in a hook. A `prepare` hook replaces the copies. Two runs at the same time need a
-different `database`: the second one on this machine stops.
+goes in `[env]` or in a hook. A `prepare` hook replaces the copies.
 
 `RefreshDatabase` and `LazilyRefreshDatabase` do not run `migrate:fresh` on a copy that is still
 what the template held: the case starts with the template's tables and rows. When Laravel is about
@@ -390,7 +389,11 @@ pools' own boot.
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
 
-## Temporary folders
+## Two runs at once
+
+A run waits for another one that builds or runs in the same output folder. Two runs with different ones, such as
+two checkouts, need a different `database`: the workers of both would use the same copies, so the second
+one of this user on this machine stops.
 
 What a run writes to the temporary directory goes away with it. When a signal kills the command, its
 folders, `laravel-testing-*` and `suite-*`, stay until a run that starts an hour later.

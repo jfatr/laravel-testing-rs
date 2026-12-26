@@ -169,22 +169,29 @@ final class Suite
         return $files;
     }
 
+    // Two runs with one name would use the same databases of the workers, and each would find the rows of the other.
+    // Held until this process ends: the second one stops.
+    public static function lockDatabase(Application $app): void
+    {
+        static $lock;
+        $config = $app['db']->connection()->getConfig();
+        $server = implode(',',(array)($config['host'] ?? [])).':'.($config['port'] ?? '');
+        $lock = fopen(dirname(self::temporaryDirectory(),2).'/laravel-testing-'.hash('xxh128',posix_geteuid().' '.$server.'/'.self::config()['database']).'.lock','c');
+        if (!$lock) throw new \RuntimeException('Cannot write the lock of the database '.self::config()['database']);
+        if (!flock($lock,LOCK_EX|LOCK_NB)) throw new \RuntimeException('Another run is using the database '.self::config()['database']);
+        // A program that a case left running has this lock too: end it for both.
+        $process = getmypid();
+        register_shutdown_function(static function () use ($lock,$process): void {
+            if (getmypid()===$process) flock($lock,LOCK_UN);
+        });
+    }
+
     // [template]: migrate and seed the suite database once, and keep it while what built it is the same.
     public static function buildTemplate(Application $app): void
     {
         $template = self::config()['template'];
         $connection = $app['db']->connection();
         if ($connection->getDriverName()!=='pgsql') throw new \RuntimeException('[template] needs a PostgreSQL connection');
-        // Held until this process ends: a second run would replace the copies this one is using.
-        static $lock;
-        $server = $connection->getConfig('host').':'.$connection->getConfig('port');
-        $lock = fopen(dirname(self::temporaryDirectory(),2).'/laravel-testing-'.hash('xxh128',$server.'/'.self::config()['database']).'.lock','c');
-        if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) throw new \RuntimeException('Another run is using the database '.self::config()['database']);
-        // A program that a case left running has this lock too: end it for both.
-        $process = getmypid();
-        register_shutdown_function(static function () use ($lock,$process): void {
-            if (getmypid()===$process) flock($lock,LOCK_UN);
-        });
         $pdo = self::maintenance($app);
         $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
         $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';

@@ -44,6 +44,7 @@ putenv("UNIT_SUITE_QUEUE=$queue");
 $note = static fn(string $what)=>fwrite(STDERR,sprintf("START %6.2f %s\n",microtime(true)-$_SERVER['REQUEST_TIME_FLOAT'],$what));
 $note('application booted');
 $files = json_decode(file_get_contents("$queue/files"),true,flags:JSON_THROW_ON_ERROR);
+Suite::lockDatabase($app);
 Suite::hook('boot')?->__invoke($app,$files);
 $template = Suite::config()['template']!==null;
 if ($template) Suite::buildTemplate($app);

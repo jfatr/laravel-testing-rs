@@ -3789,6 +3789,39 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
     Ok(true)
 }
 
+// A build replaces the binaries and the PHP of the output folder, that another run can be using. Runs
+// of what `build` left there only read it.
+fn lock_output(output: &Path, reads: bool) -> Result<fs::File> {
+    use std::fs::TryLockError;
+    let path = output.join("run.lock");
+    let file =
+        fs::File::create(&path).with_context(|| format!("Cannot write {}", path.display()))?;
+    let tried = if reads {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match tried {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            println!(
+                "Waiting for another run that uses {} to finish.",
+                output.display()
+            );
+            if reads {
+                file.lock_shared()
+            } else {
+                file.lock()
+            }
+            .with_context(|| format!("Cannot lock {}", path.display()))?;
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("Cannot lock {}", path.display()));
+        }
+    }
+    Ok(file)
+}
+
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
@@ -3988,6 +4021,7 @@ pub fn main(args: &[String]) -> Result<()> {
         fs::create_dir_all(&output)?;
         output.canonicalize()?
     };
+    let _lock = lock_output(&output, o.phase == "run")?;
     let jobs = o.jobs.unwrap_or_else(workers);
     let cache = o
         .cache
