@@ -1249,6 +1249,14 @@ const LINK_COMMAND: [&str; 6] = [
     "--crate-name",
     "batches",
 ];
+// A batch with a binary of its own, such as the one of a single test file: one rustc instead of two.
+const ALONE_COMMAND: [&str; 5] = [
+    "rustc",
+    "--edition=2021",
+    "-Dwarnings",
+    "-Cstrip=symbols",
+    "--crate-name",
+];
 // Batches per binary: GROUP on average, at most GROUP_MAX.
 const GROUP: u64 = 16;
 const GROUP_MAX: usize = 32;
@@ -1276,12 +1284,14 @@ impl Build<'_> {
                 &command,
                 &[],
                 &[],
+                &[],
             )?
             .2)
     }
 
-    // Compile a batch as a library, or take it from the cache, and check its PHP.
-    fn one(&self, source: &Path) -> Result<Compiled> {
+    // Compile a batch, or take it from the cache, and check its PHP: as a library, or as the whole
+    // binary when it is `alone` in it.
+    fn one(&self, source: &Path, alone: bool) -> Result<Compiled> {
         let name = source
             .file_name()
             .and_then(|n| n.to_str())
@@ -1328,8 +1338,13 @@ impl Build<'_> {
         fs::write(dest.join("report.json"), report)?;
         fs::write(dest.join("tests.rs"), code)?;
         let krate = crate_name(&name);
-        let library = dest.join(format!("lib{krate}.rlib"));
-        let command: Vec<String> = BATCH_COMMAND
+        let library = if alone {
+            dest.join("run")
+        } else {
+            dest.join(format!("lib{krate}.rlib"))
+        };
+        let command = if alone { ALONE_COMMAND } else { BATCH_COMMAND };
+        let command: Vec<String> = command
             .into_iter()
             .map(String::from)
             .chain([krate.clone()])
@@ -1339,33 +1354,20 @@ impl Build<'_> {
         let mut runtime = std::ffi::OsString::from("unit_runtime=");
         runtime.push(&self.runtime);
         // A typing mistake inside php!(...) fails here, like one in the Rust around it.
-        let (hit, entry, sum) = self.compile(
+        let php: Vec<PathBuf> = ["bindings.php", "strict.php"]
+            .map(|file| dest.join(file))
+            .into_iter()
+            .filter(|file| file.is_file())
+            .collect();
+        let (hit, _, sum) = self.compile(
             &name,
             &dest.join("tests.rs"),
             &library,
             &command,
             &["--extern".into(), runtime],
             &[&self.runtime_digest],
+            &php,
         )?;
-        if !hit {
-            for file in ["bindings.php", "strict.php"] {
-                if dest.join(file).is_file() {
-                    let check = Command::new("php")
-                        .arg("-l")
-                        .arg(dest.join(file))
-                        .output()?;
-                    if !check.status.success() {
-                        if let Some(entry) = &entry {
-                            let _ = fs::remove_file(entry.join("stamp"));
-                        }
-                        bail!(
-                            "Invalid PHP in {name}: {}",
-                            String::from_utf8_lossy(&check.stdout).trim()
-                        );
-                    }
-                }
-            }
-        }
         let cases = manifest["cases"].as_array().context("cases")?;
         let mut expected: Vec<String> = cases
             .iter()
@@ -1423,7 +1425,8 @@ impl Build<'_> {
         } else {
             format!("{} and {} more", first.name, group.len() - 1)
         };
-        let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
+        let (hit, _, _) =
+            self.compile(&label, &source, &binary, &command, &unkeyed, &digests, &[])?;
         for batch in &linked[1..] {
             let run = batch.dest.join("run");
             let _ = fs::remove_file(&run);
@@ -1431,6 +1434,12 @@ impl Build<'_> {
                 fs::copy(&binary, &run)?;
             }
         }
+        self.publish(group)?;
+        Ok(hit)
+    }
+
+    // Check the cases that the binary of each batch lists, and let PHP run it.
+    fn publish(&self, group: &[Compiled]) -> Result<()> {
         for batch in group {
             let listing = Command::new(batch.dest.join("run"))
                 .arg("--list")
@@ -1458,11 +1467,13 @@ impl Build<'_> {
                 println!("Compiled {}, {} cases", batch.name, batch.expected.len());
             }
         }
-        Ok(hit)
+        Ok(())
     }
 
     // The cache keeps one entry per compiled source, so branches that differ share it. `inputs`
-    // are the digests of the compiled crates that the output contains.
+    // are the digests of the compiled crates that the output contains. PHP checks the files in `php`
+    // while rustc works: without a mistake in either, the entry is kept.
+    #[allow(clippy::too_many_arguments)]
     fn compile(
         &self,
         name: &str,
@@ -1471,6 +1482,7 @@ impl Build<'_> {
         command: &[String],
         unkeyed: &[std::ffi::OsString],
         inputs: &[&str],
+        php: &[PathBuf],
     ) -> Result<(bool, Option<PathBuf>, String)> {
         let key = {
             let mut h = Sha256::new();
@@ -1489,6 +1501,17 @@ impl Build<'_> {
             return Ok((true, Some(entry.clone()), sum));
         }
         let _ = fs::remove_file(binary);
+        let checks: Vec<_> = php
+            .iter()
+            .map(|file| {
+                Command::new("php")
+                    .arg("-l")
+                    .arg(file)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .spawn()
+            })
+            .collect();
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
         let status = self
             .rustc
@@ -1498,12 +1521,28 @@ impl Build<'_> {
             .arg(source)
             .arg("-o")
             .arg(binary)
-            .status()?;
+            .status();
+        // Both end before any error.
+        let checks: Vec<_> = checks
+            .into_iter()
+            .map(|check| check.and_then(|check| check.wait_with_output()))
+            .collect();
         ensure!(
-            status.success(),
+            status?.success(),
             "rustc failed for batch {name}{}",
             self.rustc.advice()
         );
+        for check in checks {
+            let check = check?;
+            if !check.status.success() {
+                // `suite run` would take it for a build that ended well.
+                let _ = fs::remove_file(binary);
+                bail!(
+                    "Invalid PHP in {name}: {}",
+                    String::from_utf8_lossy(&check.stdout).trim()
+                );
+            }
+        }
         let sum = digest(binary)?;
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
@@ -1669,8 +1708,13 @@ fn build(
                             return Ok(());
                         };
                         // The last batch of a group to compile links the group's binary.
-                        let result = builder.one(&suite.batches[index]).and_then(|batch| {
+                        let alone = groups[group].len() == 1;
+                        let result = builder.one(&suite.batches[index], alone).and_then(|batch| {
                             results.lock().unwrap().push((batch.cases, batch.hit));
+                            if alone {
+                                linked.lock().unwrap().push(batch.hit);
+                                return builder.publish(&[batch]);
+                            }
                             *compiled[index].lock().unwrap() = Some(batch);
                             if left[group].fetch_sub(1, Ordering::SeqCst) > 1 {
                                 return Ok(());

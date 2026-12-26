@@ -121,6 +121,10 @@ and takes the same files and folders.
 | `pipeline` | Compiles and runs at the same time. |
 | `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |
 
+Batches compile as libraries, and a binary links several of them. A batch with a binary of its own, as
+that of one test file, compiles straight to it with one `rustc`. `php -l` checks the PHP that a batch
+keeps as text at the same time, and a binary whose PHP is not valid is not kept.
+
 ## Only the tests a change affects
 
 `--tia`, with any phase, keeps the test files the change can affect and drops the rest before
