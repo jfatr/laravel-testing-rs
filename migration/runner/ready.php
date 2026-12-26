@@ -9,10 +9,12 @@ require_once __DIR__.'/clock.php';
 // files. The command writes it once the tests are translated, and the mark after the rest.
 function planned(string $queue): array
 {
+    $start = hrtime(true);
     while (!is_file("$queue/planned")) {
         if (abandoned()) throw new \RuntimeException('The command of this run has ended');
         if (is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
-        usleep(1000);
+        // `suite watch` leaves it here for minutes.
+        usleep(hrtime(true)-$start<2_000_000_000 ? 1000 : 5000);
     }
     $plan = [];
     foreach (['binaries','order','priorities','files'] as $part) {

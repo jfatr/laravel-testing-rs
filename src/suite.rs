@@ -5,6 +5,7 @@ use crate::{codegen, impact, migration, source, tia};
 
 mod rust;
 mod shard;
+mod watch;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite test|watch|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -217,6 +218,7 @@ fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
     }
 }
 
+#[derive(Clone)]
 struct Options {
     phase: String,
     config_path: PathBuf,
@@ -259,6 +261,7 @@ fn options(args: &[String]) -> Result<Options> {
     ensure!(
         [
             "test",
+            "watch",
             "translate",
             "build",
             "run",
@@ -369,6 +372,10 @@ struct Suite {
     booted: Mutex<Option<Booted>>,
     // The compiler of the batches, chosen meanwhile.
     rustc: Mutex<Option<std::thread::JoinHandle<Result<codegen::Rustc>>>>,
+    // `suite watch`: a translator that has read its code and waits for the files.
+    translator: Mutex<Option<Translator>>,
+    // Whether the run ended with failures.
+    failed: std::sync::atomic::AtomicBool,
     assets: tempfile::TempDir,
 }
 
@@ -419,6 +426,8 @@ impl Suite {
             generated: tempfile::tempdir()?,
             booted: Mutex::new(None),
             rustc: Mutex::new(None),
+            translator: Mutex::new(None),
+            failed: false.into(),
             assets,
         })
     }
@@ -3067,6 +3076,9 @@ fn boot_early(suite: &Suite, o: &Options, files: &[String], owed: &Cases) -> Res
 }
 
 fn boot(suite: &Suite, o: &Options, cases: usize, millis: u64, batches: usize) -> Result<()> {
+    if suite.booted.lock().unwrap().is_some() {
+        return Ok(());
+    }
     // Whether these run anything, or with what, is not known yet.
     if o.shard.is_some() || o.tia_record {
         return Ok(());
@@ -3730,55 +3742,105 @@ fn forget_deleted(root: &Path, tests: &Path, only: &[String]) -> Result<()> {
     write_manifest(tests, &manifest)
 }
 
+fn translator_options(
+    suite: &Suite,
+    target: &Path,
+    jobs: usize,
+    only: &[String],
+) -> Result<Vec<u8>> {
+    let settings = &suite.config.translate;
+    // Beside what `suite test` keeps, once it has run.
+    let home = suite.base.join(".laravel-test");
+    let index = home.is_dir().then(|| home.join("translator.index"));
+    Ok(serde_json::to_vec(
+        &json!({"target": target, "helpers": settings.helpers, "sources": settings.sources,
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, "index": index}),
+    )?)
+}
+
+// PHP that reads the translator, the parser and what tests share before it knows what to translate.
+struct Translator(std::process::Child);
+
+impl Translator {
+    // Without the path of the options, which goes last.
+    fn command(suite: &Suite) -> Command {
+        let home = suite.base.join(".laravel-test");
+        // Reading the translator and the parser takes PHP longer than one test does, so it keeps them
+        // compiled. This only saves time: without the folder, it reads them.
+        let vendor =
+            fs::read(suite.root.join("vendor/composer/installed.json")).unwrap_or_default();
+        let kept = home
+            .is_dir()
+            .then(|| crate::migration::keep(&home.join("translator"), &vendor).ok())
+            .flatten();
+        let mut command = Command::new("php");
+        if let Some(kept) = &kept {
+            let cache = format!("opcache.file_cache={}", kept.join("opcache").display());
+            for setting in [
+                "opcache.enable=1",
+                "opcache.enable_cli=1",
+                "opcache.file_cache_only=1",
+                "opcache.validate_timestamps=1",
+                "opcache.jit=disable",
+                &cache,
+            ] {
+                command.args(["-d", setting]);
+            }
+        }
+        let script = kept.map_or_else(|| suite.asset("source.php"), |kept| kept.join("source.php"));
+        command
+            .current_dir(&suite.root)
+            .env(
+                "LARAVEL_TEST_PARSER_AUTOLOAD",
+                suite.root.join("vendor/autoload.php"),
+            )
+            .arg("-d")
+            .arg("memory_limit=4G")
+            .arg(script);
+        command
+    }
+
+    // `files`: what the next change is likely to be in. They only prepare it.
+    fn start(suite: &Suite, files: &[String]) -> Result<Self> {
+        let target = suite.generated.path().join("warm");
+        fs::create_dir(&target)?;
+        let options = suite.generated.path().join("warm.json");
+        fs::write(&options, translator_options(suite, &target, 1, files)?)?;
+        let mut command = Self::command(suite);
+        command.arg("-").arg(options).stdin(Stdio::piped());
+        Ok(Self(command.spawn()?))
+    }
+
+    fn translate(mut self, options: &Path) -> Result<std::process::ExitStatus> {
+        let mut input = self.0.stdin.take().context("the translator's input")?;
+        writeln!(input, "{}", options.display())?;
+        drop(input);
+        Ok(self.0.wait()?)
+    }
+}
+
+// Without options, it ends by itself.
+impl Drop for Translator {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
 // Translate the Pest files into a new directory, format it, and only then replace the old one.
 fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     let started = Instant::now();
     let stage = tempfile::tempdir_in(&suite.tests)?;
     let options = suite.generated.path().join("translate.json");
-    let settings = &suite.config.translate;
-    // Beside what `suite test` keeps, once it has run.
-    let home = suite.base.join(".laravel-test");
-    let index = home.is_dir().then(|| home.join("translator.index"));
     fs::write(
         &options,
-        serde_json::to_vec(
-            &json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
-            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, "index": index}),
-        )?,
+        translator_options(suite, stage.path(), jobs, only)?,
     )?;
-    // Reading the translator and the parser takes PHP longer than one test does, so it keeps them
-    // compiled. This only saves time: without the folder, it reads them.
-    let vendor = fs::read(suite.root.join("vendor/composer/installed.json")).unwrap_or_default();
-    let kept = home
-        .is_dir()
-        .then(|| crate::migration::keep(&home.join("translator"), &vendor).ok())
-        .flatten();
-    let mut command = Command::new("php");
-    if let Some(kept) = &kept {
-        let cache = format!("opcache.file_cache={}", kept.join("opcache").display());
-        for setting in [
-            "opcache.enable=1",
-            "opcache.enable_cli=1",
-            "opcache.file_cache_only=1",
-            "opcache.validate_timestamps=1",
-            "opcache.jit=disable",
-            &cache,
-        ] {
-            command.args(["-d", setting]);
-        }
-    }
-    let script = kept.map_or_else(|| suite.asset("source.php"), |kept| kept.join("source.php"));
-    let status = command
-        .current_dir(&suite.root)
-        .env(
-            "LARAVEL_TEST_PARSER_AUTOLOAD",
-            suite.root.join("vendor/autoload.php"),
-        )
-        .arg("-d")
-        .arg("memory_limit=4G")
-        .arg(script)
-        .arg(&options)
-        .status()?;
+    let waiting = suite.translator.lock().unwrap().take();
+    let status = match waiting {
+        Some(translator) => translator.translate(&options)?,
+        None => Translator::command(suite).arg(&options).status()?,
+    };
     ensure!(
         status.success(),
         "The translation failed; the previous files are unchanged"
@@ -3994,6 +4056,9 @@ const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run"
 
 pub fn main(args: &[String]) -> Result<()> {
     let o = options(args)?;
+    if o.phase == "watch" {
+        return watch::main(o);
+    }
     let mut suite = Suite::load(&o.config_path)?;
     let result = phase(&mut suite, o);
     let waiting = suite.booted.lock().unwrap().is_some();
@@ -4005,7 +4070,12 @@ pub fn main(args: &[String]) -> Result<()> {
         drop(suite);
         std::process::exit(1);
     }
-    result
+    result?;
+    if suite.failed.load(Ordering::SeqCst) {
+        drop(suite);
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn phase(suite: &mut Suite, mut o: Options) -> Result<()> {
@@ -4230,9 +4300,8 @@ fn phase(suite: &mut Suite, mut o: Options) -> Result<()> {
         }
     };
     let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
-    if !(ended.success || again && retry(suite, o, &output, ended)?) {
-        std::process::exit(1);
-    }
+    let success = ended.success || again && retry(suite, o, &output, ended)?;
+    suite.failed.store(!success, Ordering::SeqCst);
     Ok(())
 }
 

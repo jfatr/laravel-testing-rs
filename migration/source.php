@@ -560,20 +560,26 @@ function sharedCompiler(array $helpers, ?string $index, int $slow): array
 }
 
 // php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, index, index_millis}
+// With `- CONFIG` instead, it reads its code and what tests share, translates the files of that one into its
+// target, and waits for the path, a line of its input. Without one there is no work.
 if (realpath($argv[0])===__FILE__) {
+    if ($argv[1]==='-') {
+        $config = json_decode(file_get_contents($argv[2]),true,flags:JSON_THROW_ON_ERROR);
+        // The code that a translation runs is slow the first time. This one is thrown away: a process
+        // translates many files one after another, and none changes the next.
+        $ready = sharedCompiler(helperFiles($config,getcwd()),null,0);
+        $ready[0]->testingApi = true;
+        foreach ($config['only'] as $path) {
+            $enums = [];
+            try { if (is_file($path)) translate($ready[0],$path,getcwd(),$config['target'],$enums); }
+            catch (Throwable) {} // Its own translation says it.
+        }
+        $argv[1] = rtrim((string)fgets(STDIN),"\n");
+        if ($argv[1]==='') exit(0);
+    }
     $config = json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
     $root = getcwd();
     $target = $config['target'];
-    $helpers = [];
-    foreach ($config['helpers'] as $pattern) {
-        $found = glob($root.'/'.$pattern) ?: throw new RuntimeException("No helper matches $pattern");
-        array_push($helpers,...$found);
-    }
-    foreach ($config['sources'] as $source) {
-        if (!file_exists("$root/$source")) throw new RuntimeException("Missing source $source");
-        $helpers[] = "--sources=$root/$source";
-    }
-    if ($config['preserve_inactive']) $helpers[] = '--preserve-inactive';
     // A partial translation: files, or folders with everything in them.
     $only = $config['only'] ?? [];
     $isTest = static fn($path)=>str_ends_with($path,'Test.php') && !str_starts_with($path,'tests/Browser/');
@@ -587,7 +593,7 @@ if (realpath($argv[0])===__FILE__) {
     if (!$files) throw new RuntimeException('No test matches '.implode(', ',$only));
     $files = array_values($files);
     sort($files,SORT_STRING);
-    [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null,$config['index_millis'] ?? 150);
+    [$compiler,$save] = $ready ?? sharedCompiler(helperFiles($config,$root),$config['index'] ?? null,$config['index_millis'] ?? 150);
     $compiler->testingApi = true;
     $jobs = max(1,min((int)$config['jobs'],count($files)));
     // Largest first, so that the last process is busy for less time.
@@ -639,6 +645,22 @@ if (realpath($argv[0])===__FILE__) {
     $incomplete = array_filter($manifest,static fn($row)=>isset($row['review']));
     echo count($manifest)," files, ",$sum('cases')," active cases, ",count($incomplete)," incomplete files\n";
     foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
+}
+
+// The arguments of the compiler: the files with helpers, the folders with sources and the options.
+function helperFiles(array $config, string $root): array
+{
+    $helpers = [];
+    foreach ($config['helpers'] as $pattern) {
+        $found = glob($root.'/'.$pattern) ?: throw new RuntimeException("No helper matches $pattern");
+        array_push($helpers,...$found);
+    }
+    foreach ($config['sources'] as $source) {
+        if (!file_exists("$root/$source")) throw new RuntimeException("Missing source $source");
+        $helpers[] = "--sources=$root/$source";
+    }
+    if ($config['preserve_inactive']) $helpers[] = '--preserve-inactive';
+    return $helpers;
 }
 
 function translate(UnitCompiler $compiler, string $path, string $root, string $target, array &$enums): array

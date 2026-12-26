@@ -65,6 +65,24 @@ not be translated depends on all the `helpers`. The paths can leave out `tests/`
 the Rust file. It keeps binaries, durations and the cases that failed in `.laravel-test/`, next to
 the configuration. Add that folder to `.gitignore`.
 
+While you change one of them, leave `watch` running:
+
+```bash
+cargo laravel-test suite watch tests/Feature/Invoices
+```
+
+It runs the selection, and then waits. Each time a file changes it does what `test` does: a changed
+test file runs alone, and any other change to the application runs the selection, or the last tests
+when there is none. With `--tia` (and `--tia-map`) it runs the tests that the change affects instead.
+While it waits, the application is booted, the databases are prepared and the translator has read what
+the tests share, so a change waits only for its translation, `rustc` and its cases. Nothing older than
+the change is used: after a change to something that is not a test file, or 10 minutes, PHP boots
+again. It looks at the files of the application but `vendor`, `node_modules`, `storage`, `public`,
+`bootstrap/cache`, hidden ones other than `.env`, and what git ignores. A change outside the
+application, but for the configuration and the hook file, does not start a run. It takes `--config`,
+`--workers`, `--jobs` and `--timeout` too. Ctrl-C ends it. It uses the databases of the suite: with a
+`[template]`, another run with the same `database` stops while it is open.
+
 After a run with failures, run only the cases that failed:
 
 ```bash
@@ -114,6 +132,7 @@ and takes the same files and folders.
 | Phase | What it does |
 | --- | --- |
 | `test` | Translates what changed, compiles and runs. |
+| `watch` | `test` each time a file changes. |
 | `translate` | Writes one Rust file for each test file, and `enums.rs` with the application's enums that they use. |
 | `contexts` | Writes the PHP class that each test file runs in. |
 | `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. After each build it drops the entries no run has used for two weeks and, past `LARAVEL_TESTING_CACHE_MAX_SIZE` (20G by default, 0 for no limit), the least recently used ones. |
