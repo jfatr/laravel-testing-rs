@@ -689,6 +689,11 @@ a branch, a loop or a condition, or ends with an exception. When only PHP knows 
 object, every method of `app/` with that name and a parameter by reference there counts.
 Other parameters passed by reference still require review.
 
+An expression can write a variable on some paths only: after `&&`, `||` or `??`, in an
+arm of `match`, in an argument of a nullsafe call or in the condition of `if`, `elseif` or
+`while`. A test that then reads a variable without an earlier value stays in review, since PHP
+raises an error when that path did not run. The test reads what the path that ran left in it.
+
 A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive
 toBeInstanceOf check retains the original object.

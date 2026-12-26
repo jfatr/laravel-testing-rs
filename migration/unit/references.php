@@ -353,9 +353,6 @@ trait UnitReferences
             }
             if ($node instanceof E\PreDec && $node->var instanceof E\Variable && is_string($node->var->name))
                 yield $node->var->name;
-            if ($node instanceof E\BinaryOp\BooleanAnd || $node instanceof E\BinaryOp\BooleanOr) {
-                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->right,E\PostInc::class) as $inc)
-                    if ($inc->var instanceof E\Variable && is_string($inc->var->name)) yield $inc->var->name;
             // What an expression writes only on some paths is written in a block of Rust, and read after it.
             yield from $this->writes(match (true) {
                 $node instanceof E\BinaryOp\BooleanAnd, $node instanceof E\BinaryOp\BooleanOr, $node instanceof E\BinaryOp\Coalesce=>$node->right,
@@ -363,8 +360,13 @@ trait UnitReferences
                 $node instanceof E\Match_=>array_map(static fn($arm)=>[array_slice($arm->conds ?? [],0),$arm->body],$node->arms),
                 $node instanceof E\MethodCall, $node instanceof E\NullsafeMethodCall=>$this->afterNullsafe($node) ? $node->args : [],
                 default=>[],
-            },true);
+            });
             if (($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) && $this->afterNullsafe($node)) yield from $this->writes($node,true);
+            // branch() and statement() publish the plain forms: if ($x = f()) and if (($x = f()) !== null).
+            if ($node instanceof T\If_) {
+                $first = $node->cond instanceof E\BinaryOp\Identical || $node->cond instanceof E\BinaryOp\NotIdentical ? $node->cond->left : $node->cond;
+                if (!$first instanceof E\Assign || !$first->var instanceof E\Variable) yield from $this->writes($node->cond);
+                foreach ($node->elseifs as $other) yield from $this->writes($other->cond);
             }
             if ($node instanceof T\If_ || $node instanceof T\While_ || $node instanceof T\Do_ || $node instanceof T\For_ || $node instanceof T\Foreach_ ||
                 $node instanceof T\TryCatch || $node instanceof T\Switch_ || $node instanceof E\Ternary) yield from $this->writes($node,true);
@@ -417,6 +419,59 @@ trait UnitReferences
             elseif ($target instanceof E\Variable && is_string($target->name) && $target->name!=='this') yield $target->name;
         }
         foreach ($node->getSubNodeNames() as $key) yield from $this->writes($node->$key,$calls);
+    }
+
+    /**
+     * Translates a part that only some paths run. What it assigns for the first time may have no value after it,
+     * where PHP raises an error, so the rest does not have that variable.
+     */
+    private function onSomePaths($node, Closure $translate): string
+    {
+        $before = $this->variables;
+        $result = $translate();
+        foreach ($this->writes($node) as $name) if (!isset($before[$name]) && isset($this->references[$name])) unset($this->variables[$name]);
+        return $result;
+    }
+
+    // Where the condition is true, what it assigned on the way has its value.
+    private function assumeTrue($condition): void
+    {
+        foreach ($this->assignedWhenTrue($condition) as $name)
+            if (!isset($this->variables[$name]) && isset($this->references[$name])) $this->variables[$name] = $this->references[$name];
+    }
+
+    // while (($line = next()) !== null): the names, when nothing reads them before.
+    private function assignedAlways($condition): array
+    {
+        if ($condition instanceof E\BinaryOp\BooleanAnd || $condition instanceof E\BinaryOp\BooleanOr) return $this->assignedAlways($condition->left);
+        $first = $condition instanceof E\BinaryOp || $condition instanceof E\BooleanNot ? $condition->left ?? $condition->expr : $condition;
+        if (!$first instanceof E\Assign || !$first->var instanceof E\Variable || !is_string($name=$first->var->name)) return [];
+        return (new PhpParser\NodeFinder)->findFirst([$first->expr],static fn($node)=>$node instanceof E\Variable && $node->name===$name) ? [] : [$name];
+    }
+
+    private function assignedWhenTrue($node): iterable
+    {
+        if (is_array($node)) {
+            foreach ($node as $child) yield from $this->assignedWhenTrue($child);
+            return;
+        }
+        if (!$node instanceof PhpParser\Node || $node instanceof PhpParser\Node\FunctionLike || $node instanceof T\Class_ || $node instanceof E\NullsafeMethodCall) return;
+        if ($node instanceof E\Assign && $node->var instanceof E\Variable && is_string($node->var->name)) yield $node->var->name;
+        // The other side did not run, or not for sure.
+        $sure = match (true) {
+            $node instanceof E\BinaryOp\BooleanOr, $node instanceof E\BinaryOp\Coalesce=>['left'],
+            $node instanceof E\Ternary, $node instanceof E\Match_=>['cond'],
+            $node instanceof E\AssignOp\Coalesce=>[],
+            // !($a && $b = 1) is true without the assignment.
+            $node instanceof E\BinaryOp\BooleanAnd=>['left','right'],
+            default=>$node->getSubNodeNames(),
+        };
+        foreach ($sure as $key) {
+            $child = $node->$key;
+            // Only the condition itself is true: an operand of another operator can be false.
+            if ($child instanceof E\BinaryOp\BooleanAnd && !$node instanceof E\BinaryOp\BooleanAnd) $child = $child->left;
+            yield from $this->assignedWhenTrue($child);
+        }
     }
 
     // Whether a null before ?-> in the chain leaves the call out, with its arguments.

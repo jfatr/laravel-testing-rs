@@ -32,6 +32,7 @@ trait UnitControl
         $arms = [];
         foreach ([$expr->if,$expr->else] as $arm) {
             $offset = count($this->lines);
+            if ($arm && $arm===$expr->if) $this->assumeTrue($expr->cond);
             $result = $arm ? $this->value($arm) : $cond;
             $arms[] = [array_splice($this->lines,$offset),$result,$this->variables];
             $this->variables = $saved;
@@ -85,7 +86,7 @@ trait UnitControl
             $tail = $parent;
         }
         $this->lines[] = "let _optional_$id = match $value { Null => Null, _receiver_$id => {";
-        $result = $this->value($tail);
+        $result = $this->onSomePaths($tail,fn()=>$this->value($tail));
         $this->lines[] = $result.' } };';
         return "_optional_$id";
     }
@@ -291,8 +292,8 @@ trait UnitControl
                 continue;
             }
             $tests = [];
-            foreach ($arm->conds as $cond) $tests[] = $var.' == '.$this->block($cond);
-            $arms[] = 'if '.implode(' || ',$tests).' '.$this->matchArm($arm->body,$discard);
+            foreach ($arm->conds as $cond) $tests[] = $var.' == '.$this->onSomePaths($cond,fn()=>$this->block($cond));
+            $arms[] = 'if '.implode(' || ',$tests).' '.$this->onSomePaths($arm->body,fn()=>$this->matchArm($arm->body,$discard));
         }
         must($arms,$expr,'match requires a conditional arm');
         $arms[] = $fallback ? $this->matchArm($fallback,$discard) : '{ return Err("unhandled match expression".into()); }';
@@ -333,7 +334,10 @@ trait UnitControl
         $ends = [];
         foreach ([$stmt,...$stmt->elseifs,$stmt->else] as $i=>$branch) {
             $head = $i ? 'else ' : '';
-            if ($branch && !$branch instanceof T\Else_) $head .= 'if ('.$this->block($branch->cond).').truthy() ';
+            if ($branch && !$branch instanceof T\Else_) {
+                $head .= 'if ('.$this->block($branch->cond).').truthy() ';
+                $this->assumeTrue($branch->cond);
+            }
             $this->lines[] = $head.'{';
             foreach ($branch->stmts ?? [] as $inner) $this->nestedStatement($inner,$owner);
             $ends[count($this->lines)] = $this->variables;
@@ -391,7 +395,17 @@ trait UnitControl
         }
         if ($dynamic && !$dynamic instanceof T\Do_) {
             $condition = $this->value($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
-            $this->lines[] = 'if !('.$condition.').truthy() { break; }';
+            // What the condition writes stays written when it ends the loop.
+            $changed = array_filter($slots,fn($slot,$name)=>!isset($targets[$name]) && ($this->variables[$name] ?? $slot)!==$slot,ARRAY_FILTER_USE_BOTH);
+            if ($changed) {
+                $this->lines[] = "let _goes_$start = ($condition).truthy();";
+                foreach ($changed as $name=>$slot) {
+                    $this->lines[] = "$slot = ".$this->variables[$name].'.clone();';
+                    $this->variables[$name] = $slot;
+                }
+                $this->lines[] = "if !_goes_$start { break; }";
+            } else $this->lines[] = 'if !('.$condition.').truthy() { break; }';
+            $this->assumeTrue($dynamic instanceof T\While_ ? $dynamic->cond : $dynamic->cond[0]);
         }
         // A single keyed write can update the loop's private state in place.
         // PHP still normalizes the key. Never send the growing array back.
@@ -441,7 +455,7 @@ trait UnitControl
         foreach ($slots as $name=>$slot) {
             if (!isset($this->variables[$name])) throw new DomainException('undefined loop state '.$name);
             $value = $this->variables[$name];
-            $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) ? '' : 'mut ';
+            $mut = $value === $slot && $name !== $keyed && !isset($appended[$slot]) && !isset($changed[$name]) ? '' : 'mut ';
             $read = '';
             $input = $this->bindingValue($outer[$name],$read);
             $this->lines[$start] = $read."let $mut$slot = $input;\n".$this->lines[$start];
@@ -463,10 +477,15 @@ trait UnitControl
         }
         // Every exit of a post-test loop runs the body at least once.
         // Publish the locals assigned on every path, including a guarded break.
-        $exits = [];
+        $exits = $kept = [];
         if ($dynamic instanceof T\Do_) foreach (array_diff_key($this->variables,$slots,$saved) as $name=>$value) {
             if (str_starts_with((string)$name,'@') || isset($targets[$name])) continue;
-            must(!isset($this->references[$name]),$dynamic,'reference in post-test loop');
+            // A shared one has its cell outside of the loop.
+            if (isset($this->references[$name])) {
+                must($this->references[$name]===$value,$dynamic,'reference in post-test loop');
+                $kept[$name] = $value;
+                continue;
+            }
             $slot = '_exit_'.$start.'_'.count($exits);
             $this->lines[$start] = "let $slot;\n".$this->lines[$start];
             $exits[$name] = [$slot,$value];
@@ -479,7 +498,7 @@ trait UnitControl
             if (isset($stop)) $this->lines[] = 'if ('.$stop.').truthy() { break; }';
             if ($dynamic instanceof T\Do_) $this->lines[] = "if !_again_$start { break; }";
         }
-        $this->variables = $slots + array_map(static fn($exit)=>$exit[0],$exits) + array_diff_key($saved,$targets);
+        $this->variables = $slots + array_map(static fn($exit)=>$exit[0],$exits) + $kept + array_diff_key($saved,$targets);
     }
 
     private function continueTail(array $body,E\Variable $flag): array
@@ -817,7 +836,7 @@ trait UnitControl
                 is_string($call->args[1]->value->name) && !isset($cells[$call->args[1]->value->name])) unset($this->variables[$call->args[1]->value->name]);
             // These write their first argument. Without this, every iteration
             // starts again from the value before the loop.
-            if (called($call,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget']) &&
+            if (called($call,self::WRITES_FIRST) &&
                 ($call->args[0]->value ?? null) instanceof E\Variable && is_string($name=$call->args[0]->value->name) &&
                 !isset($cells[$name])) unset($this->variables[$name]);
         }
@@ -940,6 +959,8 @@ PHP;
             return;
         }
         $outer = $this->variables;
+        // PHP evaluates the condition at least once: what it always assigns has a value after the loop.
+        if ($stmt instanceof T\While_) foreach ($this->assignedAlways($stmt->cond) as $name) if (!isset($this->references[$name])) $outer[$name] ??= 'Null';
         $this->forgetWrites($stmt);
         $start = count($this->lines);
         $this->lines[] = 'loop {';
@@ -1972,6 +1993,7 @@ PHP;
         if (!$stmt->else && !$stmt->elseifs && end($body) instanceof T\Return_) {
             $saved = $this->variables;
             $condition = $this->block($stmt->cond);
+            $this->assumeTrue($stmt->cond);
             // Every operand of an OR guard has run if execution continues.
             $tests = [$stmt->cond];
             while ($tests) {

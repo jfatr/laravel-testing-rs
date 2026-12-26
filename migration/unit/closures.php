@@ -388,9 +388,11 @@ final class RustClosures
             $as = $new===null ? $local : $source;
             $declared = array_values(array_filter($own,static fn($line)=>str_starts_with($line,"let $source = ")))[0] ?? null;
             $declared = $declared!==null ? substr($declared,strlen("let $source = ")) : (preg_match_all('~\blet (?:mut )?'.$source.' = ([^;]{0,300})~',substr($code,0,$start),$sets) ? end($sets[1]) : '');
+            // A closure that writes its own copy declares it again: `let count = Shared::new(count.clone());`.
+            $again = preg_match('~\blet '.$as.' = Shared::new\(~',$body);
             $shared = !isset($take[3]) && (str_starts_with($declared,'Shared::new(') || str_contains($declared,'|| Shared::new(') ||
-                preg_match('~\b'.$as.'\.(?:get\(\)|set\(|borrow)|\buse \([^)]*&'.$as.'\b~',$body));
-            if ($shared) {
+                !$again && preg_match('~\b'.$as.'\.(?:get\(\)|set\(|borrow)|\buse \([^)]*&'.$as.'\b~',$body));
+            if ($shared && !$again) {
                 $body = preg_replace('~\b'.$as.'\.set\('.$as.'\.get\(\)\.after\((-?)(\d+)\)\?\);~',"$as $1= $2;",$body);
                 $body = str_replace(["$as = 1;"],["$as += 1;"],$body);
             }

@@ -466,6 +466,28 @@ fn what_a_file_covers_or_mutates_runs_nothing() {
     assert!(test("prepare(Status::class)")[""].contains("file setup or helper"));
 }
 
+// PHP raises an error where such a variable was not assigned, and Rust would read a null.
+#[test]
+fn a_variable_that_only_some_paths_assign_is_not_read_after_them() {
+    let found = reasons(&[(
+        "",
+        r#"<?php
+it('and', function () { $r = is_dir('x') && ($v = 3) > 2; expect($v)->toBeNull(); });
+it('coalesce', function () { $r = getenv('X') ?? ($v = 3); expect($v)->toBeNull(); });
+it('match', function () { $r = match (getenv('X')) { 'a' => 2, default => $v = 3 }; expect($v)->toBeNull(); });
+it('inside', function () { if (is_dir('x') && ($v = 3) > 2) { expect($v)->toBe(3); } expect(1)->toBe(1); });
+it('ternary', function () { expect(is_dir('x') && ($v = 3) ? $v : 0)->toBe(0); });
+it('always', function () { $l = [1]; while (($v = array_pop($l)) !== null) { expect($v)->toBe(1); } expect($v)->toBeNull(); });
+"#,
+    )]);
+    for name in ["it and", "it coalesce", "it match"] {
+        assert!(found[name].contains("unknown variable"), "{found:?}");
+    }
+    for name in ["it inside", "it ternary", "it always"] {
+        assert_eq!(found[name], "translated", "{found:?}");
+    }
+}
+
 // Only PHP knows the class of an object: the adapter checks what it takes by reference, in the files that
 // call a class outside the translator's list and in no other of the same process.
 #[test]

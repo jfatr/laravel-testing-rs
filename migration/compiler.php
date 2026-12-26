@@ -1821,7 +1821,12 @@ final class PestCompiler
             $left = $this->value($x->left);
             $op = $x instanceof E\BinaryOp\BooleanAnd ? ' && ' : ' || ';
             $temp = '_boolean_'.count($this->lines);
-            $this->lines[] = 'let '.$temp.' = Bool(('.$left.').truthy()'.$op.'('.$this->block($x->right).').truthy());';
+            $before = $this->variables;
+            if ($x instanceof E\BinaryOp\BooleanAnd) $this->assumeTrue($x->left);
+            $assumed = array_diff_key($this->variables,$before);
+            $right = $this->onSomePaths($x->right,fn()=>$this->block($x->right));
+            $this->variables = array_diff_key($this->variables,$assumed);
+            $this->lines[] = 'let '.$temp.' = Bool(('.$left.').truthy()'.$op.'('.$right.').truthy());';
             return $temp;
         }
         if ($x instanceof E\Ternary) return $this->ternaryValue($x);
@@ -2559,7 +2564,7 @@ final class PestCompiler
             if ($x->right instanceof E\ConstFetch && strtolower((string)$x->right->name)==='null') return $lhs;
             $temp = '_coalesce_'.count($this->lines);
             $this->lines[] = "let $temp = match $lhs { Null => {";
-            $rhs = $this->value($x->right);
+            $rhs = $this->onSomePaths($x->right,fn()=>$this->value($x->right));
             $this->lines[] = $rhs.' }, found => found };';
             return $temp;
         }

@@ -59,3 +59,24 @@ describe('what a method writes by reference', function () {
     test('to a variable that a loop has', function () { $n = 2; $b = new Box(1); $b->bump($n); foreach ([] as $n) { } expect($n)->toBe(3); });
     test('before an exception', function () { $n = 0; $f = function (int &$n, bool $t) { $n = 5; if ($t) throw new LogicException('x'); }; try { $f($n, false); $n++; $f($n, true); $n = 100; } catch (LogicException) { $n++; } expect($n)->toBe(6); });
 });
+
+describe('what an expression writes on some paths', function () {
+    test('after and', function () { $v = 1; $r = true && ($v = 5) > 2; expect($v)->toBe(5); $r = false && ($v = 7) > 2; expect($v)->toBe(5); });
+    test('after a coalesce', function () { $v = 1; $n = null; $r = $n ?? $v++; expect([$r, $v])->toBe([1, 2]); });
+    test('and by reference, of an object that can be null', function () { $n = 1; $b = new Box(1); $b?->bump($n, 2); $b?->maybe(true)->bump($n); $b->next?->bump($n); $b->next?->maybe(true)->bump($n); expect($n)->toBe(4); });
+    test('and by reference, in the condition of a loop', function () { $l = [1, 2, 3]; $b = new Box(1); $s = 0; while (count($l) > 1 && ($x = $b->take($l)) !== null) { $s += $x; } expect($s)->toBe(3); expect($l)->toBe([3]); });
+    test('in an arm of match', function () { $v = 1; $r = match (true) { $v > 0 => $v++, default => 9 }; expect([$r, $v])->toBe([1, 2]); $r = match (true) { $v > 5 => 3, default => $v = 9 }; expect([$r, $v])->toBe([9, 9]); });
+    test('in an argument of a nullsafe call', function () { $v = 1; $b = new Box(1); $r = $b->next?->add($v++); expect([$r, $v])->toBe([null, 1]); $r = $b->maybe(true)?->add($v++)->n; expect([$r, $v])->toBe([2, 2]); });
+    test('with a function that changes its argument', function () { $l = [1, 2, 3]; $r = true && array_shift($l); expect($l)->toBe([2, 3]); $r = null ?? array_pop($l); expect([$r, $l])->toBe([3, [2]]); });
+    test('in a closure that captures the variable', function () { $n = 1; $f = function (int $x) use ($n) { $r = $n > 0 && $n++; return $n + $x; }; expect([$f(1), $f(1), $n])->toBe([3, 3, 1]); });
+    test('in the condition of elseif', function () { $x = 0; if (false) { $x = 3; } elseif (($x = 4) > 1) { $y = 2; } else { $x += 10; } expect($x)->toBe(4); if (max($x = 1, 0) > 0) { $y = $x; } expect($x)->toBe(1); });
+    test('in the condition that ends a loop', function () { $x = 0; while (($x = $x + 2) < 7) { $y = $x; } expect($x)->toBe(8); $l = []; while ($x-- > 5) { $l[] = $x; } expect([$x, $l])->toBe([4, [7, 6, 5]]); });
+    test('in the condition that ends a loop, compared with the value before it', function () {
+        $x = 0;
+        while (($x = $x + 2) < 7) { $y = $x; }
+        expect($x)->toBe(6);
+    });
+    test('in the condition of a loop, for the first time', function () { $l = [1, 2]; $s = 0; while (($x = array_shift($l)) !== null) { $s += $x; } expect([$s, $x])->toBe([3, null]); });
+    test('for the same condition', function () { $f = fn () => 3; if ($f() > 2 && ($v = 4) > 3) { expect($v)->toBe(4); } $q = $f() && ($z = 5) ? $z : 0; expect($q)->toBe(5); });
+    test('in the body of do, for the first time', function () { $i = 0; do { $n = 1; $r = $i > 0 && $n++; } while (++$i < 2); expect($n)->toBe(2); });
+});
