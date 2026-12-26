@@ -137,8 +137,34 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -days 1 -subj /CN=co
     cat "$dest/public.pem"
     printf "PEM;\n    expect(openssl_x509_parse(\$pem.\"\\\\n\")['subject']['CN'])->toBe('committed.invalid');\n});\n"
 } >> "$dest/specs/fixtures.php"
+# A private key written in the test, and one that a function of the test returns.
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dest/private.pem" 2> /dev/null
+{
+    printf "function writtenKey(): string {\n    return <<<'PEM'\n"
+    cat "$dest/private.pem"
+    printf "PEM.\"\\n\";\n}\n"
+    cat <<'PHP'
+test('a private key in PEM text',function(){
+    expect(openssl_sign('fixture',$signature,writtenKey(),OPENSSL_ALGO_SHA256))->toBeTrue();
+    expect(strlen($signature))->toBe(256);
+});
+test('a variable with a lower case name',function(){
+    $before = getenv('sample_proxy');
+    expect($before)->toBeFalse();
+    putenv('sample_proxy=http://proxy.test:3128');
+    expect(getenv('sample_proxy'))->toBe('http://proxy.test:3128');
+    putenv('sample_proxy');
+    expect(getenv('sample_proxy'))->toBeFalse();
+});
+test('a switch with the name of a credential',function(){
+    expect(getenv('SAMPLE_PRIVATE_NETWORKS'))->toBe('false');
+    $_SERVER['SAMPLE_PRIVATE_NETWORKS'] = 'on';
+    expect($_SERVER['SAMPLE_PRIVATE_NETWORKS'])->toBe('on');
+});
+PHP
+} >> "$dest/specs/fixtures.php"
 compile_fixture fixtures
-"$dest/fixtures/run"
+SAMPLE_PRIVATE_NETWORKS=false "$dest/fixtures/run"
 cat > "$dest/specs/reject.php" <<'PHP'
 <?php
 test('unregistered object',function(){
@@ -155,18 +181,28 @@ test('unregistered certificate bundle',function(){
 test('certificate by its path',function(){
     expect(openssl_x509_parse('file:///outside.pem'))->toBeFalse();
 });
+test('private key by its path',function(){
+    openssl_sign('fixture',$signature,'file:///outside.pem',OPENSSL_ALGO_SHA256);
+    expect($signature)->toBe('');
+});
+test('credential of the host',function(){
+    expect(getenv('sample_api_token'))->toBe('host');
+});
 test('unregistered protocol',function(){
     expect(fopen('outsidefixture://sample','rb'))->toBeFalse();
 });
 PHP
 compile_fixture reject
-if "$dest/reject/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q 'Expected a certificate fixture from this case' "$dest/errors"
+if sample_api_token=host "$dest/reject/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '0 passed; 7 failed' "$dest/errors"
+test "$(grep -c 'Expected a certificate fixture from this case' "$dest/errors")" -ge 2
 
 grep -q 'Expected a local signing pair' "$dest/errors"
 grep -q 'Expected a local test bundle' "$dest/errors"
 grep -q 'Expected a case-local certificate' "$dest/errors"
 grep -q 'Not a fixture protocol' "$dest/errors"
+grep -q 'Expected a test variable' "$dest/errors"
+grep -q 'Expected a test variable' "$dest/errors"
 
 cat > "$dest/jobs.php" <<'PHP'
 <?php

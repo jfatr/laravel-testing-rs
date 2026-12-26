@@ -4646,6 +4646,8 @@ pub mod rust_backend {
             }
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
+            // Its checks of a by-reference parameter, about classes that need PHP anyway.
+            ("byValue", [value, _, _]) | ("byValueCall", [value, _]) => value.clone(),
             ("tap", [value, function @ Callback(_)]) => {
                 invoke(function, vec![value.clone()])?;
                 value.clone()

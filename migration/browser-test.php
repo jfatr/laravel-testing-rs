@@ -349,7 +349,12 @@ SOURCE;
 [$report,$code]=translatePest($inlineVisit,null,$pages);
 check(!$report['review'] && $report['cases'][0]['frontend_routes']===['/about'] &&
     substr_count($code,'browser.visit_frontend(')===1,'preserve inline page origin and route');
-foreach (['visit(...$urls)','visit("//invalid")','visit("/a-{$segment}")','visit("/{$segment}/../b")'] as $bad) {
+foreach (['visit("/a-{$segment}")','visit(route("details",$segment))','visit($segment)'] as $computed) {
+    $source=str_replace("visit(\$this->frontendUrl('/about'))",$computed,$inlineVisit);
+    [$report,$code]=translatePest(str_replace('$panel=new', '$segment="/a"; $panel=new',$source),null,$pages);
+    check(!$report['review'] && preg_match('~=> applicationPath\(~',$code)===1 && substr_count($code,'browser.visit(')===1,'a URL that PHP computes');
+}
+foreach (['visit(...$urls)','visit("//invalid")','visit("login")','visit("https://example.com/")'] as $bad) {
     $source=str_replace("visit(\$this->frontendUrl('/about'))",$bad,$inlineVisit);
     [$failed,$code]=translatePest(str_replace('$panel=new', '$segment="a"; $panel=new',$source),null,$pages);
     check($failed['review']===1 && $code==='','invalid inline visit');

@@ -8,6 +8,78 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier, ArrayIt
 trait UnitDatasetExpressions
 {
     private array $datasetLocals = [];
+    private array $datasetFiles = []; // the parsed Datasets.php and Datasets/*.php of each folder
+
+    // dataset('name', ...) of the Datasets.php and Datasets/ of the test's folder, or of the closest folder
+    // above it, as Pest finds it. A row keeps the imports of its file.
+    private function folderDataset(string $name): ?E
+    {
+        if ($this->sourcePath===null || ($at=strrpos($path=realpath($this->sourcePath) ?: $this->sourcePath,'/tests/'))===false) return null;
+        for ($folder=dirname($path); strlen($folder)>=$at+6; $folder=dirname($folder)) {
+            foreach ($this->datasetFiles[$folder] ??= $this->readDatasets($folder) as [$file,$hash,$datasets]) {
+                if (!isset($datasets[$name])) continue;
+                $this->sourceHashes['dataset:'.substr($file,$at+1)] = $hash;
+                return $datasets[$name];
+            }
+        }
+        return null;
+    }
+
+    private function readDatasets(string $folder): array
+    {
+        global $parser;
+        $files = is_file("$folder/Datasets.php") ? ["$folder/Datasets.php"] : [];
+        if (is_dir("$folder/Datasets")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$folder/Datasets",FilesystemIterator::SKIP_DOTS)) as $file)
+            if ($file->isFile() && !$file->isLink() && $file->getExtension()==='php') $files[] = $file->getPathname();
+        sort($files);
+        $found = [];
+        foreach ($files as $file) {
+            $source = $this->readSource($file,$file);
+            try {
+                $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
+            } catch (PhpParser\Error) { continue; }
+            $datasets = [];
+            foreach ($tree as $stmt)
+                if ($stmt instanceof T\Expression && $stmt->expr instanceof E\FuncCall && $stmt->expr->name instanceof Name &&
+                    (string)$stmt->expr->name==='dataset' && count($stmt->expr->args)===2 &&
+                    ($stmt->expr->args[0]->value ?? null) instanceof S\String_ && isset($stmt->expr->args[1]->value))
+                    $datasets[$stmt->expr->args[0]->value->value] = $stmt->expr->args[1]->value;
+            $found[] = [$file,hash('sha256',$source),$datasets];
+        }
+        return $found;
+    }
+
+    // function () { $draft = ['title' => 'x']; return ['a post' => [$draft]]; }: the rows with each
+    // variable in its place. Only constant values, which give the same wherever they are read.
+    private function inlineProvider($table)
+    {
+        if (!$table instanceof E\Closure || $table->params || $table->uses || $table->byRef || $table->attrGroups || count($table->stmts)<2 ||
+            ($table->returnType && !($table->returnType instanceof Identifier && (string)$table->returnType==='array'))) return $table;
+        $body = $table->stmts;
+        $last = array_pop($body);
+        if (!$last instanceof T\Return_ || !$last->expr instanceof E\Array_) return $table;
+        $values = [];
+        $constant = static fn(E $x): bool => !(new PhpParser\NodeFinder)->findFirst([$x],static fn($n)=>$n instanceof E &&
+            !($n instanceof E\Array_ || $n instanceof PhpParser\Node\Scalar || $n instanceof E\ConstFetch || $n instanceof E\ClassConstFetch ||
+                $n instanceof E\BinaryOp\Concat || $n instanceof E\UnaryMinus));
+        $inline = static function (E $x) use (&$values): E {
+            return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,new class($values) extends PhpParser\NodeVisitorAbstract {
+                public function __construct(private array $values) {}
+                public function leaveNode(PhpParser\Node $node) {
+                    return $node instanceof E\Variable && is_string($node->name) ? $this->values[$node->name] ?? null : null;
+                }
+            }))->traverse([$x])[0];
+        };
+        foreach ($body as $stmt) {
+            if ($stmt instanceof T\Nop) continue;
+            $set = $stmt instanceof T\Expression ? $stmt->expr : null;
+            if (!$set instanceof E\Assign || !$set->var instanceof E\Variable || !is_string($set->var->name) || isset($values[$set->var->name])) return $table;
+            $value = $inline($set->expr);
+            if (!$constant($value)) return $table;
+            $values[$set->var->name] = $value;
+        }
+        return $inline($last->expr);
+    }
 
     private function arrayFixtureHelper(string $name,array $path=[]): bool
     {

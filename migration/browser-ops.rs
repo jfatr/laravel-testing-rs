@@ -136,6 +136,53 @@ async fn browser_script(page: &laravel_browser::Page, source: String) -> Result<
     browser_value(result)
 }
 
+// A script of the test itself. Pest runs it again while it throws, for as long as it repeats a check.
+async fn browser_script_until(page: &laravel_browser::Page, source: String) -> Result<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let result = browser_script(page, source.clone()).await;
+        if result.is_ok() || std::time::Instant::now() >= deadline {
+            return result;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+// The checks that a page repeats: an error, and not a panic, for each look that does not hold.
+#[allow(unused_macros)]
+macro_rules! hold {
+    ($held:expr $(,)?) => {
+        hold!($held, stringify!($held))
+    };
+    ($held:expr, $message:expr) => {
+        if !$held {
+            return Err($message.into());
+        }
+    };
+}
+#[allow(unused_macros)]
+macro_rules! hold_eq {
+    ($actual:expr, $expected:expr) => {{
+        match (&$actual, &$expected) {
+            (actual, expected) if actual == expected => {}
+            (actual, expected) => {
+                return Err(format!("expected {expected:?}, found {actual:?}").into());
+            }
+        }
+    }};
+}
+#[allow(unused_macros)]
+macro_rules! hold_ne {
+    ($actual:expr, $other:expr) => {{
+        match (&$actual, &$other) {
+            (actual, other) if actual != other => {}
+            (_, other) => {
+                return Err(format!("expected another value than {other:?}").into());
+            }
+        }
+    }};
+}
+
 async fn browser_check_document(
     page: &laravel_browser::Page,
     logs: bool,
@@ -308,6 +355,17 @@ async fn browser_field(
     })
 }
 
+// Click the element of this id, name, test id or text.
+async fn browser_click(page: &laravel_browser::Page, name: &str) -> Result<()> {
+    let tab = page.playwright().clone();
+    let name = name.to_owned();
+    laravel_browser::run(
+        async move { browser_field(&tab, &name).await?.click(None).await },
+    )
+    .await?;
+    Ok(())
+}
+
 // Mirror explicitBrowserSelector() for arguments resolved at test time.
 fn browser_explicit(selector: &str) -> bool {
     selector.starts_with('[')
@@ -317,20 +375,6 @@ fn browser_explicit(selector: &str) -> bool {
                 || selector.as_bytes().windows(2).any(|s| {
                     s[0] == b'.' && (s[1].is_ascii_alphabetic() || matches!(s[1], b'_' | b'-'))
                 })))
-}
-
-fn browser_click_selector(selector: String) -> Result<String> {
-    if browser_explicit(&selector) {
-        Ok(selector)
-    } else if !selector.is_empty()
-        && selector
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b' ')
-    {
-        Ok(format!("text={selector}"))
-    } else {
-        Err("ambiguous click selector".into())
-    }
 }
 
 // Only repeat this read-only probe when a navigation replaces its document.

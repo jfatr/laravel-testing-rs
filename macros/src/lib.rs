@@ -20,8 +20,8 @@ pub fn laravel_test(attr: TokenStream, item: TokenStream) -> TokenStream {
             return Err(m.error("expected unit or only"));
         }
         only = m.value()?.parse::<LitStr>()?.value();
-        if !matches!(only.as_str(), "php" | "rust") {
-            return Err(m.error("expected php or rust"));
+        if !matches!(only.as_str(), "php" | "rust" | "case") {
+            return Err(m.error("expected php, rust or case"));
         }
         Ok(())
     });
@@ -50,15 +50,20 @@ pub fn laravel_test(attr: TokenStream, item: TokenStream) -> TokenStream {
         .extract_if(.., |attribute| attribute.path().is_ident("ignore"))
         .collect();
     let php = (only != "rust").then(|| {
+        let run = if only == "case" {
+            quote!(laravel_testing::run_served(module_path!(), |app| Box::pin(super::#name(app))))
+        } else {
+            quote!(laravel_testing::run_case(module_path!(), None, |app| Box::pin(super::#name(app))))
+        };
         quote! {
             #[test]
             #(#ignored)*
             fn php() {
-                laravel_testing::run_case(module_path!(), None, |app| Box::pin(super::#name(app)));
+                #run;
             }
         }
     });
-    let rust = (only != "php").then(|| quote! {
+    let rust = matches!(only.as_str(), "" | "rust").then(|| quote! {
         #[test]
         #(#ignored)*
         fn rust() {

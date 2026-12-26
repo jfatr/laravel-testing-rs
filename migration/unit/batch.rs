@@ -150,7 +150,11 @@ pub fn run_batch(cases: &[(&'static str, fn() -> Result<()>)], inactive: &[&str]
                             continue;
                         }
                         _ if report => {}
-                        Ok(Err(err)) => eprintln!("{name}: {err}"),
+                        Ok(Err(err)) => {
+                            // One write: PHP and the browser share this descriptor.
+                            let line = format!("{name}: {err}\n");
+                            eprint!("{line}");
+                        }
                         Err(_) => eprintln!("{name}: assertion panicked"),
                     }
                     failures.fetch_add(1, Ordering::Relaxed);

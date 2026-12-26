@@ -4630,6 +4630,96 @@ echo json_encode($app['config']['app.providers']);
         );
     }
 
+    // Laravel does not load the route files of an application with cached routes. The cases of one whose
+    // route files register anything else, such as a Route::bind(), load them, as Pest does.
+    #[test]
+    fn route_files_that_register_more_than_routes_are_not_cached() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let boot = |routes: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("app");
+            for folder in ["app", "bootstrap/cache", "config", "routes", "storage/logs"] {
+                std::fs::create_dir_all(base.join(folder)).unwrap();
+            }
+            std::fs::create_dir(dir.path().join("temporary")).unwrap();
+            let settings = serde_json::json!({"root": base, "database": "app_test", "databases": ["app_test"], "workers": 1,
+                "pools": 1, "memory": "512M", "ini": {}, "reuse_postgres": false, "parallel_prepare": false, "cached_boot": true,
+                "fresh": [], "limits": [], "shared": ["tests/"], "unprepared": false, "isolated": "fork",
+                "template": null});
+            std::fs::write(dir.path().join("suite.json"), settings.to_string()).unwrap();
+            std::fs::write(
+                base.join("bootstrap/app.php"),
+                "<?php\nuse Illuminate\\Support\\Facades\\Route;\nreturn Illuminate\\Foundation\\Application::configure(dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php')\n    ->booted(fn () => Route::bind('team', fn ($value) => $value))->withMiddleware()->withExceptions()->create();\n",
+            )
+            .unwrap();
+            std::fs::write(
+                base.join("composer.json"),
+                r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                base.join("routes/web.php"),
+                format!("<?php\nuse Illuminate\\Support\\Facades\\{{RateLimiter, Route}};\nRoute::get('/posts/{{post}}', [App\\Posts::class, 'show'])->name('posts');\n{routes}\n"),
+            )
+            .unwrap();
+            let script = r#"<?php
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Foundation\Testing\CachedState;
+require $argv[1];
+require $argv[2];
+$app = require $argv[3].'/bootstrap/app.php';
+$app->make(Kernel::class)->bootstrap();
+PestRustUnit\Suite::compileBoot($app);
+echo CachedState::$cachedRoutes===null ? 'loaded' : 'cached';
+"#;
+            std::fs::write(dir.path().join("check.php"), script).unwrap();
+            let output = std::process::Command::new("php")
+                .arg(dir.path().join("check.php"))
+                .arg(root.join("php/vendor/autoload.php"))
+                .arg(root.join("migration/runner/suite.php"))
+                .arg(&base)
+                .env("APP_ENV", "testing")
+                .env("UNIT_SUITE", dir.path().join("suite.json"))
+                .env("UNIT_SUITE_TEMP", dir.path().join("temporary"))
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr).to_string();
+            assert!(output.status.success(), "{errors}");
+            (
+                String::from_utf8_lossy(&output.stdout).to_string(),
+                errors.trim().to_owned(),
+            )
+        };
+        // A Route::pattern() goes into each route, and what a provider binds stays: neither is lost.
+        assert_eq!(boot(""), ("cached".into(), String::new()));
+        for (code, name) in [
+            (
+                "Route::bind('post', fn ($value) => abort(404));",
+                "Route::bind post",
+            ),
+            (
+                "Route::model('post', App\\Post::class);",
+                "Route::bind post",
+            ),
+            (
+                "Route::aliasMiddleware('own', App\\Own::class);",
+                "middleware own",
+            ),
+            (
+                "RateLimiter::for('posts', fn () => null);",
+                "RateLimiter::for posts",
+            ),
+        ] {
+            let (state, note) = boot(code);
+            assert_eq!(state, "loaded", "{code}");
+            assert_eq!(
+                note,
+                format!("Routes are not cached: the route files also register {name}"),
+                "{code}"
+            );
+        }
+    }
+
     // Routes that share a name, as an application's routes do once per domain, still compile; a
     // request matches the same route and the name finds the first, as without the cache.
     #[test]

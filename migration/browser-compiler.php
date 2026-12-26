@@ -29,6 +29,15 @@ final class BrowserCompiler
     public bool $pollsFixture=false;
     private bool $cleanup;
     private array $literals;
+    // LARAVEL_TEST_BROWSER_SERVER=case: the PHP process of the case serves the application, with
+    // its fakes and its open transaction, so nothing of the test has to cross to another process.
+    public readonly bool $served;
+
+    public function serve(string $url): string
+    {
+        $this->usesOperations=true;
+        return 'browser.serve_from(&browser_string('.$url.')?);';
+    }
 
     public function bind(string $name, E $value): void
     {
@@ -101,6 +110,7 @@ final class BrowserCompiler
     public function __construct(private ?BrowserPages $pages, public readonly bool $preserveInactive=false,
         private ?string $filename=null)
     {
+        $this->served=getenv('LARAVEL_TEST_BROWSER_SERVER')==='case';
     }
 
     public function lifecycle(array $tree): array
@@ -155,6 +165,16 @@ final class BrowserCompiler
         $this->usesOperations=true;
         return [$frontend,'&format!("{}{}{}", '.quoteRs($parts[0]->value).', browser_route_segment('.
             $input($field).')?, '.quoteRs($parts[2]->value ?? '').')'];
+    }
+
+    // A URL that PHP computes: route('login'), url('/'), a variable. The path of an application's URL
+    // is the same whatever origin its process gives it. An origin of another site fails in PHP.
+    private function computedVisit(E $url, callable $input): ?string
+    {
+        if ($url instanceof S\String_ || browserContextCall($url) || browserFrontendPath($url) || baseUrl($url) ||
+            ($url instanceof E\BinaryOp\Concat && baseUrl($url->left))) return null;
+        $this->usesOperations=true;
+        return '&browser_string('.$input(new E\Variable('@path',['applicationPath'=>$url])).')?';
     }
 
     private function recordRoute(?string $path): void
@@ -517,6 +537,7 @@ final class BrowserCompiler
     public function value(E $x, callable $value, callable $invoke, array &$lines): ?string
     {
         if (($observation=$this->roleObservation($x))!==null) return $observation;
+        if ($url=$x->getAttribute('applicationPath')) return $invoke('applicationPath($args[0])',[$value($url)]);
         if ($preview=$x->getAttribute('changedPreview')) {
             [$count,$before]=$preview;
             $this->usesOperations=true;
@@ -632,7 +653,7 @@ final class BrowserCompiler
 
     public function fake(E $x): bool
     {
-        if (!$x instanceof E\StaticCall || !$x->name instanceof Identifier || (string)$x->name!=='fake') return false;
+        if ($this->served || !$x instanceof E\StaticCall || !$x->name instanceof Identifier || (string)$x->name!=='fake') return false;
         must(!$this->visited(),$x,'late browser fake');
         return browserFake($x,$this->fakes);
     }
@@ -823,8 +844,17 @@ final class BrowserCompiler
             $this->handles=$objects=[];
             [$url]=argsOf($x,1);
             $url=$this->argument($url);
-            if ($dynamic=$this->runtimeVisit($url,$input)) {
+            try {
+                $dynamic=$this->runtimeVisit($url,$input);
+            } catch (DomainException $error) {
+                // Not a whole route segment, which PHP can still join.
+                if (browserContextCall($url)) throw $error;
+                $dynamic=null;
+            }
+            if ($dynamic) {
                 [$nextFrontend,$target]=$dynamic;
+            } elseif (($path=$this->computedVisit($url,$input))!==null) {
+                [$nextFrontend,$target]=[false,$path];
             } else {
                 $path=frontendVisit($url,$this->pages);
                 $this->recordRoute($path);
@@ -1291,7 +1321,7 @@ final class BrowserCompiler
                 continue;
             }
             if ($method==='navigate') {
-                $out[]=$this->pageNavigation($call,$hook);
+                $out[]=$this->pageNavigation($call,$input,$hook);
                 continue;
             }
             if ($method==='wait') {
@@ -1343,10 +1373,6 @@ final class BrowserCompiler
                 } else {
                     must($target instanceof S\String_,$call,'expected literal click target');
                     $selector=$target->value;
-                    if (!explicitBrowserSelector($selector)) {
-                        must(preg_match('/^[a-zA-Z0-9 ]+$/D',$selector),$call,'ambiguous click selector');
-                        $selector='text='.$selector;
-                    }
                     $click=new E\MethodCall($call->var,'click',[new PhpParser\Node\Arg(new S\String_($selector)),
                         new PhpParser\Node\Arg($options)],$call->getAttributes());
                     $out[]=$this->operation($click,'tab',$input);
@@ -1377,14 +1403,15 @@ final class BrowserCompiler
                 $out[]=$this->assertLocalUrl(pathOf($args[0],$hook));
                 continue;
             }
-            if (in_array($method,['click','fill','press'],true) && !$args[0] instanceof S\String_) {
+            // A field without a selector is the one with that id, or that name.
+            if ($method==='fill' && !($args[0] instanceof S\String_ && explicitBrowserSelector($args[0]->value))) {
+                $out[]=$this->operation($call,'tab',$input);
+                continue;
+            }
+            if (in_array($method,['click','press'],true) && !$args[0] instanceof S\String_) {
                 $this->usesOperations=true;
                 $out[]='let _selector = browser_string('.$input($args[0]).')?;';
-                if ($method==='click') {
-                    $out[]='let _selector = browser_click_selector(_selector)?;';
-                }
-                $second=$method==='fill' ? ', &browser_string('.$input($args[1]).')?' : '';
-                $out[]='page.'.$method.'(&_selector'.$second.').await;';
+                $out[]='browser_click(&page, &_selector).await?;';
                 continue;
             }
             if ($method==='assertSee' || $method==='assertDontSee') {
@@ -1398,9 +1425,11 @@ final class BrowserCompiler
                 continue;
             }
             $values=array_map('lit',$args);
-            if($method==='click' && !explicitBrowserSelector($values[0])){
-                must(preg_match('/^[a-zA-Z0-9 ]+$/D',$values[0]),$call,"ambiguous click selector");
-                $values[0]='text='.$values[0];
+            if(in_array($method,['click','press'],true) && !explicitBrowserSelector($values[0])){
+                // By id, name or whole text, and the first of several, as Pest finds it.
+                $this->usesOperations=true;
+                $out[]='browser_click(&page, '.quoteRs($values[0]).').await?;';
+                continue;
             }
             $out[]='page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';
         }
@@ -1417,6 +1446,9 @@ final class BrowserCompiler
         array $lines, int $checks, int $calls, bool $disk): array
     {
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
+        // A request could call it while Rust waits for the browser, and not for PHP.
+        if ($this->served && array_any($lines,static fn($line)=>str_contains($line,'app.register(')))
+            throw new DomainException("line $line a closure that the application keeps");
         if ($calls && $calls===count($this->setup)) {
             $lines = array_diff($lines,$this->setup);
             $calls = 0;
@@ -1460,9 +1492,9 @@ final class BrowserCompiler
             if ($row['status']!=='generated') continue;
             $id = $row['rust'];
             $attribute = '#[laravel_test]';
-            if ($row['calls'] || isset($row['backend'])) {
+            if ($this->served || $row['calls'] || isset($row['backend'])) {
                 $services = $services || $row['calls'];
-                $attribute = '#[laravel_test(only = "php")]';
+                $attribute = $this->served ? '#[laravel_test(only = "case")]' : '#[laravel_test(only = "php")]';
                 $row['backend'] = 'php';
             }
             unset($row['calls']);
@@ -1484,15 +1516,24 @@ final class BrowserCompiler
             }
         }
         if ($services) {
-            $runtime .= "\nfn services(browser: &TestApp) -> Result<Application> {\n".
+            $runtime .= "\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
                 '    let dir = CaseDirectory::create()?;'."\n";
-            foreach (array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php')],'strlen') as $name=>$content) {
+            foreach (array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
+                'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : ''],'strlen') as $name=>$content) {
                 $runtime .= '    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
             }
-            $runtime .= '    Application::browser(dir, browser.fixture_directory()?)'."\n}\n";
+            $runtime .= $this->served ? '    Application::served(dir, '.quoteRs(testFileName($this->filename)).")\n}\n"
+                : '    Application::browser(dir, browser.fixture_directory()?)'."\n}\n";
         }
         return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".$body."\n}";
     }
+}
+
+// tests/Browser/LoginTest.php, whatever the folder of the project.
+function testFileName(?string $path): string
+{
+    $path=str_replace(chr(92),'/',$path ?? 'tests/BrowserTest.php');
+    return ($at=strrpos('/'.$path,'/tests/'))===false ? basename($path) : substr('/'.$path,$at+1);
 }
 
 // A fresh AST per variant prevents one row's browser bindings leaking to another.

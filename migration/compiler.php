@@ -21,6 +21,8 @@ require_once __DIR__.'/unit/readable.php';
 require_once __DIR__.'/unit/testing-api.php';
 
 require_once __DIR__.'/unit/sources.php';
+require_once __DIR__.'/unit/packages.php';
+require_once __DIR__.'/unit/page-rules.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
 require_once __DIR__.'/unit/catalogues.php';
@@ -34,7 +36,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -52,8 +54,9 @@ final class PestCompiler
         'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
         'COUNT_RECURSIVE','COUNT_NORMAL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
-                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
+                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_FRAGMENT','PHP_URL_USER','PHP_URL_PASS','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
+    private const PRIVATE_KEY = '/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/';
     private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
@@ -65,7 +68,7 @@ final class PestCompiler
         'array_key_first','is_link','is_writable','array_diff_key','array_intersect','array_chunk','gettype',
         'preg_last_error','preg_last_error_msg','json_last_error','json_last_error_msg','str_word_count',
         'pack','imagecreate','imagefilledrectangle','imagecolorsforindex','imagecreatefromstring','imagecreatetruecolor','imagecolorallocate','imagefill','imagesetpixel','imagecolorat',
-        'imagesx','imagesy','imagedestroy',
+        'imagesx','imagesy','imagedestroy','imagesavealpha','imagealphablending','imagecolorallocatealpha','redirect','cookie','asset','to_route','last','head',
         'bcmod','bcrypt','bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
         'trans_choice','serialize','getmypid','class_uses_recursive','trait_uses_recursive',
         'ini_get','simplexml_load_string','libxml_use_internal_errors','libxml_get_errors','libxml_clear_errors',
@@ -93,6 +96,8 @@ final class PestCompiler
         'str_split','explode','ltrim','rtrim','mb_strtolower','mb_strtoupper','mb_substr','ucwords','lcfirst',
         'number_format','intval','floatval','strval','ceil','floor','time','sys_get_temp_dir','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
+    private string $caseName = '';
+    private array $snapshots = ['',0,0,'']; // file, those of the file so far, those before this case, the case
     private array $constants = [];
     private bool $hasTemporaryFile = false;
     private bool $privateTemp = false;
@@ -144,7 +149,7 @@ final class PestCompiler
         if (!$type && $name==='Str') return '\\Illuminate\\Support\\Str';
         if (isset($this->fixtureClasses[$name]) || isset($this->namedDoubles[strtolower($name)])) return '\\'.$name;
         if ($type) return '\\'.$name;
-        must(in_array($name,[
+        $listed = in_array($name,[
             'Stancl\\Tenancy\\Resolvers\\DomainTenantResolver','Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper','setasign\\Fpdi\\PdfParser\\StreamReader','FPDF','Atrinium\\Operations\\Enums\\OperationModeEnum','OpenSpout\\Common\\Entity\\Cell\\FormulaCell',
             'Atrinium\\Operations\\Targets\\Target','Symfony\\Component\\Mailer\\Exception\\TransportException',
             'Symfony\\Component\\ExpressionLanguage\\ExpressionFunction','Aws\\DynamoDb\\Marshaler',
@@ -223,7 +228,11 @@ final class PestCompiler
             str_starts_with($name,'Symfony\\Component\\Console\\') || str_starts_with($name,'Symfony\\Component\\Finder\\') ||
             str_starts_with($name,'Spatie\\LaravelData\\') || str_starts_with($name,'Spatie\\Activitylog\\') ||
             str_starts_with($name,'Laravel\\Ai\\') || str_starts_with($name,'Database\\Factories\\') || str_starts_with($name,'Database\\Seeders\\') ||
-            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true),$class,'only application classes may be called: '.$name);
+            str_starts_with($name,'Symfony\\Component\\HttpKernel\\Exception\\') || str_starts_with($name,'App\\') || str_starts_with($name,'Symfony\\Component\\HttpFoundation\\') || str_starts_with($name,'Carbon\\') || str_starts_with($name,'Tests\\') || str_starts_with($name,'Illuminate\\') || str_starts_with($name,'Laravel\\Sanctum\\') || str_starts_with($name,'Laravel\\Pennant\\') || str_starts_with($name,'Laravel\\Telescope\\') || str_starts_with($name,'LaravelJsonApi\\Core\\') || str_starts_with($name,'LaravelJsonApi\\Eloquent\\') || str_starts_with($name,'Spatie\\Permission\\') || in_array($name,['Spatie\\PdfToImage\\Pdf','Spatie\\PdfToImage\\Enums\\OutputFormat'],true);
+        // unit/page.php has these for a page.
+        $listed = $listed || ($this->browserPage && in_array($name,['Pest\\Browser\\Playwright\\Playwright','Pest\\Browser\\Enums\\BrowserType'],true));
+        $reason = $listed ? null : $this->outsideApplication($name);
+        must($reason===null,$class,(string)$reason);
         return '\\'.$name;
     }
 
@@ -486,7 +495,7 @@ final class PestCompiler
             }
         }
         $parts = $this->arguments($x,$values);
-        return $this->invoke($target.'('.$parts.')',$values);
+        return $this->invoke($this->checksArguments($target,$x).'('.$parts.')',$values);
     }
 
     private function arguments($x, array &$values): string
@@ -519,6 +528,8 @@ final class PestCompiler
             $names[]=(string)$base->name;
         }
         $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
+        // The dispatch() of a component under test sends it an event.
+        if ($this->isComponent($x)) return false;
         if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
         $names[]=(string)$base->name;
         if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
@@ -704,11 +715,19 @@ final class PestCompiler
             'assertFailedDependency'=>424,'assertServiceUnavailable'=>503,'assertBadRequest'=>400,'assertUnauthorized'=>401,'assertNotFound'=>404,'assertConflict'=>409,
             'assertUnprocessable'=>422,'assertTooManyRequests'=>429,'assertInternalServerError'=>500];
         $http = $this->testingApi && $this->isResponse($x);
+        $component = $this->isComponent($x);
         $value = $this->value($x);
         $response = '_response_'.count($this->lines);
         $this->lines[] = "let $response = $value;";
         foreach ($checks as $check) {
             $method = (string)$check->name;
+            if ($component) {
+                // Livewire's own check, or the macro of a package such as Filament. It throws when it fails.
+                must(!$check->isFirstClassCallable(),$check,'component assertion callable');
+                $this->call('componentUnderTest($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
             if ($this->testingApi && $this->nativeCheck($check,$response,$http)) continue;
             if (count($checks)===1 && (preg_match('/^assert[A-Z]\w*Within(?:Batch)?Limits?$/D',$method) ||
                 (called($x,['app','resolve']) && count($x->args)===1 && ($service=$x->args[0]->value ?? null) instanceof E\ClassConstFetch &&
@@ -757,6 +776,12 @@ final class PestCompiler
                 continue;
             }
             if ($this->documentCheck($check,$response)) continue;
+            if (in_array($method,self::RESPONSE_CHECKS,true)) {
+                must(!$check->isFirstClassCallable(),$check,'response assertion callable');
+                $this->call('httpResponse($args[0])->'.$method,$check,[$response.'.clone()']);
+                $this->recordCheck();
+                continue;
+            }
             if ($method==='assertJsonCount') {
                 must(in_array(count($check->args),[1,2],true),$check,'JSON count signature');
                 $args = argsOf($check,count($check->args));
@@ -1009,17 +1034,11 @@ final class PestCompiler
             }
             if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) return $value;
         }
-        if ($this->browserPage && called($x,['visit'])) {
-            [$url]=argsOf($x,1);
-            return $this->invoke('BrowserPage::visit($args[0])',[$this->value($url)]);
-        }
-        if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
-            in_array((string)$x->name,['assertVisible','assertMissing','assertPathIs','assertNoJavaScriptErrors',
-                'assertSee','assertDontSee','assertPresent','assertValue','assertUrlIs'],true)) {
-            $page=$this->call('BrowserPage::checked($args[0])->'.$x->name,$x,[$this->value($x->var)]);
-            $this->recordCheck();
-            return $page;
-        }
+        if ($this->browserPage && called($x,['visit'])) return $this->pageVisit($x);
+        if ($this->browserPage && $x->hasAttribute('pagePause')) return $this->invoke('BrowserPage::pause($args[0])',[$this->value(argsOf($x,1)[0])]);
+        if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier && !$x->isFirstClassCallable() &&
+            in_array((string)$x->name,self::PAGE_CHECKS,true) && !($x->var instanceof E\Variable && $x->var->name==='this')) return $this->pageCheck($x);
+        if ($this->browserPage && $this->ownCheck($x)) return $this->pageHelper($x);
         if (called($x,['config']) && count($x->args)===1 && ($settings=$x->args[0]->value ?? null) instanceof E\Array_ &&
             count($settings->items)===1 && ($disk=$settings->items[0]) && $disk->key instanceof S\String_ &&
             preg_match('/^filesystems\.disks\.[a-z0-9_]+$/D',$disk->key->value) && $disk->value instanceof E\Array_) {
@@ -1278,7 +1297,7 @@ final class PestCompiler
             if ($key instanceof S\String_ && (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$key->value) ||
                 in_array($key->value,['CODEX_HOME','ALL_PROXY'],true)) && $key->getAttribute('restoreOnly'))
                 return $this->invoke('FixtureEnvironment::reserve($args[0])',[$this->value($key)]);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*$/D',$key->value)),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D',$key->value)),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -1647,7 +1666,7 @@ final class PestCompiler
                 in_array($setting->left->value,['USER=','HOME=','QUEUE_FAILED_DRIVER=','CLAUDE_CLI_PROXY_URL='],true)) || $setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
                 return $this->invoke('FixtureEnvironment::put($args[0])',[$this->value($setting)]);
             }
-            must($setting instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*(?:=.*)?$/D',$setting->value) &&
+            must($setting instanceof S\String_ && preg_match('/^[A-Za-z][A-Za-z0-9_]*(?:=.*)?$/D',$setting->value) &&
                 !str_contains($setting->value,"\0"),$x,'literal test environment setting');
             return $this->invoke('setTestEnvironment('.var_export($setting->value,true).')',[]);
         }
@@ -1723,7 +1742,12 @@ final class PestCompiler
             ksort($args);
             return $this->invoke(($empty?'empty':'isset').'($args[0]'.$access.')',$args,$x->getAttribute('rowIndex'));
         }
-        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
+        // The settings of the application, wherever the path starts.
+        if ($x instanceof E\Include_ && in_array($x->type,[E\Include_::TYPE_REQUIRE,E\Include_::TYPE_INCLUDE],true) &&
+            called($x->expr,['base_path']) && ($path=$x->expr->args[0]->value ?? null) instanceof S\String_ &&
+            preg_match('~^config/[a-zA-Z0-9_-]+[.]php$~D',$path->value))
+            return $this->invoke('(static fn() => require \base_path('.var_export($path->value,true).'))()',[]);
+        if ($x instanceof E\Include_ && in_array($x->type,[E\Include_::TYPE_REQUIRE,E\Include_::TYPE_INCLUDE],true) &&
             called($x->expr,['database_path','base_path'])) {
             [$path] = argsOf($x->expr,1);
             if ($path instanceof E\ConstFetch) $path=$this->constants[(string)$path->name] ?? $path;
@@ -1822,6 +1846,7 @@ final class PestCompiler
         }
         if ($x instanceof E\New_ && $x->class instanceof E\Variable) return $this->variableConstructor($x);
         if ($x instanceof E\New_ && $x->class instanceof Name) {
+            $this->keepsArguments($x->class,'__construct',$x->args,$x);
             return $this->call('new '.$this->name($x->class),$x);
         }
         if ($x instanceof E\Variable && $x->hasAttribute('rustReceiver')) return $x->getAttribute('rustReceiver');
@@ -2001,14 +2026,13 @@ final class PestCompiler
             }
             if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))
                 return $this->call('applicationGuard($args[0],"fail")',$x,[$this->value($x->var)]);
+            // What a callback of the application calls to fail the test.
+            if ($x instanceof E\MethodCall && $member==='fail' && $x->var instanceof E\Variable && $x->var->name==='this' && count($x->args)<=1)
+                return $this->invoke('testFailure('.($x->args ? '$args[0]' : '""').')',$x->args ? [$this->value(argsOf($x,1)[0])] : []);
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
                 $x->var->name==='this' && !$x->isFirstClassCallable()) {
-                $this->context=true;
-                $result=$this->call('BrowserPage::helper('.var_export($member,true).')',$x);
-                if (in_array($member,['waitForTestId','waitForCondition','waitForBrowserCondition','waitForText',
-                    'waitForBrowserText','waitForAnyText','waitForPath','waitForRowCount'],true)) $this->recordCheck();
-                return $result;
+                return $this->pageHelper($x);
             }
             $object = $this->value($x->var);
             if ($x instanceof E\MethodCall && $member==='certificateBuildAs' && count($x->args)===4 &&
@@ -2766,11 +2790,11 @@ final class PestCompiler
                 argsOf($x,1);
                 $this->privateTemp = $this->hasTemporaryFile = true;
             }
-            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+            if ($x instanceof E\StaticCall && $this->isFacade($class) &&
                 in_array((string)$x->name,['shouldHaveReceived','shouldNotHaveReceived'],true)) {
                 return $this->spyCheck($x,$this->invoke($class.'::getFacadeRoot()',[]));
             }
-            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+            if ($x instanceof E\StaticCall && $this->isFacade($class) &&
                 in_array((string)$x->name,['shouldReceive','shouldNotReceive','expects'],true)) {
                 return $this->call($symbol,$x);
             }
@@ -2807,8 +2831,11 @@ final class PestCompiler
                     $this->sourceHashes[$key]=$this->connectionGuards[$key];
                     $guard=true;
                 }
+                // The component that Livewire::test() mounts has its own checks.
+                $guard = $guard || ((string)$x->name==='test' && in_array($class,['\\Livewire\\Livewire','\\Livewire\\Volt\\Volt'],true));
                 must($guard || !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
                 if ($x->isFirstClassCallable()) return $this->invoke($symbol.'(...)',[]);
+                if ($x->class instanceof Name) $this->keepsArguments($x->class,(string)$x->name,$x->args,$x);
                 return $this->call($symbol,$x);
             }
             return $this->invoke($symbol,$args);
@@ -2936,12 +2963,28 @@ final class PestCompiler
             array_splice($args,1,1);
         }
         $values = array_map($this->value(...),$args);
+        // A key whose text is in the test is no secret. Any other comes from a call of this case.
+        $key = match ($op) { 'openssl_sign'=>1, 'openssl_pkey_get_private'=>0, default=>null };
+        if ($key!==null && $this->writtenKey($args[$key]))
+            $values[$key] = $this->invoke('FixtureCertificates::written($args[0])',[$values[$key]]);
         $result = $this->invoke("FixtureCertificates::run('$op',\$args)",$values);
         if (!$output) return $result;
         $local = '_export_'.count($this->lines);
         $this->lines[] = "let $local = $result.get(&Int(1))?;";
         $this->assignLocal($target->name,$local);
         return $result.'.get(&Int(0))?';
+    }
+
+    // A private key in PEM text: a literal, a constant of the file or a function that only returns one.
+    private function writtenKey(E $x, int $depth = 0): bool
+    {
+        if ($x instanceof S\String_) return preg_match(self::PRIVATE_KEY,$x->value)===1;
+        if ($depth>3) return false;
+        if ($x instanceof E\BinaryOp\Concat) return $x->right instanceof S\String_ && $this->writtenKey($x->left,$depth+1);
+        if ($x instanceof E\ConstFetch) return isset($this->constants[(string)$x->name]) && $this->writtenKey($this->constants[(string)$x->name],$depth+1);
+        if (!$x instanceof E\FuncCall || !$x->name instanceof Name || $x->args) return false;
+        $body = $this->helpers[(string)$x->name][0]->stmts ?? [];
+        return count($body)===1 && $body[0] instanceof T\Return_ && $body[0]->expr && $this->writtenKey($body[0]->expr,$depth+1);
     }
 
     // PHP supplies regex captures by reference. Return both outputs in one call.
@@ -3204,6 +3247,8 @@ final class PestCompiler
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
+        if ($target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression)
+            $this->componentVariables[$target->name] = $this->isComponent($stmt->expr->expr);
         if ($this->testingApi && $target instanceof E\Variable && is_string($target->name) && $stmt instanceof T\Expression) {
             $this->responseVariables[$target->name] = $this->isResponse($stmt->expr->expr);
         }
@@ -3788,10 +3833,13 @@ final class PestCompiler
             $this->recordCheck();
             return;
         }
+        if ($this->browserPage && $this->ownCheck($x)) {
+            $this->pageHelper($x);
+            return;
+        }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && $this->traitAssertion($x)) return;
         if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier) {
-            if (in_array((string)$x->name,['assertVisible','assertMissing','assertPathIs','assertNoJavaScriptErrors',
-                'assertSee','assertDontSee','assertPresent','assertValue','assertUrlIs'],true)) {
+            if (in_array((string)$x->name,self::PAGE_CHECKS,true) && !($x->var instanceof E\Variable && $x->var->name==='this')) {
                 $this->value($x);
                 return;
             }
@@ -4384,6 +4432,19 @@ final class PestCompiler
                     if ($literal) $this->lines[] = '}';
                     $this->recordCheck(2);
                 }
+                continue;
+            }
+            if ($method==='toMatchSnapshot') {
+                must(!$negated && !$call->args && $this->sourcePath!==null && ($at=strrpos($this->sourcePath,'/tests/'))!==false,$call,'snapshot option');
+                $file = 'tests/.pest/snapshots/'.preg_replace('/\.php$/D','',substr($this->sourcePath,$at+7)).'/'.
+                    preg_replace('/[^a-zA-Z0-9_\x80-\xff]/','_',str_replace('_','__',$this->caseName));
+                // Rows whose names differ only in what a file name loses share it, and Pest goes on counting.
+                if ($this->snapshots[0]!==$file) $this->snapshots = [$file,0,0,''];
+                if ($this->snapshots[3]!==$label=$this->caseName) $this->snapshots = [$file,$this->snapshots[1],$this->snapshots[1],$label];
+                ++$this->snapshots[1];
+                $pair = $this->invoke('snapshotPair($args[0],'.var_export($file,true).','.$this->snapshots[2].')',[$actual.'.clone()']);
+                $this->lines[] = 'assert!('.$pair.'.get(&Int(0))?.check("toBe", &'.$pair.'.get(&Int(1))?)?, "toMatchSnapshot at PHP line '.$call->getStartLine().'");';
+                $this->recordCheck();
                 continue;
             }
             $zero = ['toBeTrue','toBeFalse','toBeNull','toBeString','toBeInt','toBeArray','toBeBool','toBeEmpty',
@@ -5115,7 +5176,7 @@ final class PestCompiler
             }
             $setup=$stmt->expr;
             if ($setup instanceof E\StaticCall && $setup->class instanceof Name &&
-                $setup->name instanceof Identifier && (string)$setup->name==='define' &&
+                $setup->name instanceof Identifier && (string)$setup->name==='define' && !$this->browser->served &&
                 $this->name($setup->class)==='\Laravel\Pennant\Feature') {
                 [$feature,$resolver]=argsOf($setup,2);
                 must(!$this->browser->visited() && $feature instanceof E\ClassConstFetch &&
@@ -5182,7 +5243,7 @@ final class PestCompiler
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
-        $label = $this->caseLabel($x,$parents,$dataset);
+        $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
         $this->fixtureLiterals = $this->literalMethods = [];
@@ -5212,7 +5273,7 @@ final class PestCompiler
         must($body instanceof E\Closure && ($tuple || count($body->params) >= count($params)) && !$body->byRef &&
             !$body->attrGroups && pestVoid($body),$x,'closure or dataset');
         $this->references = $this->variables = $this->lines = [];
-        $this->rustNames = $this->resultHints = $this->responseVariables = [];
+        $this->rustNames = $this->resultHints = $this->responseVariables = $this->componentVariables = [];
         $this->usesHelperCells = false;
         $this->testingLinks = $this->fakeDisk = $this->privateTemp = $this->hasTemporaryFile = false;
         $this->subjects = $this->checks = $this->calls = 0;
@@ -5220,8 +5281,10 @@ final class PestCompiler
         $this->freshApplication = false;
         if ($this->browser) {
             must($exception===null,$x,'browser exception modifier');
+            if ($this->browser->served) $this->ownPages([$body,...array_merge(...$hooks)]);
             [$hooks,$body,$cleanup] = $this->browser->begin($hooks,$body,$cleanup);
             $body=$this->browserForwarders($body,$locals);
+            if ($this->browser->served) $this->lines[] = $this->browser->serve($this->invoke('caseServer()',[]));
         }
         if ($dir = $this->fixtureOutputDirectory($cleanup)) {
             $this->privateTemp = $this->hasTemporaryFile = true;
@@ -5482,7 +5545,7 @@ final class PestCompiler
             }
             if ($verified && $node instanceof E\StaticCall && $node->class instanceof Name &&
                 $node->name instanceof Identifier && (string)$node->name==='shouldReceive' &&
-                str_starts_with($this->name($node->class,true),'\\Illuminate\\Support\\Facades\\'))
+                $this->isFacade($this->name($node->class,true)))
                 $deferred[] = $stmt->getStartLine();
         }
         // Mockery verifies these constraints when app.finish() closes the case.
@@ -5696,10 +5759,29 @@ final class PestCompiler
         $groups[$setup][$index] = $offset;
     }
 
+    // test('name', fn () => expect(...)): Pest does not read what the function gives.
+    private function arrowTests(array $tree): array
+    {
+        return (new PhpParser\NodeTraverser(new class extends PhpParser\NodeVisitorAbstract {
+            public function enterNode(PhpParser\Node $node) {
+                // An architecture test with a body is a test.
+                if (called($node,['arch']) && count($node->args)===2 && ($node->args[1]->value ?? null) instanceof PhpParser\Node\FunctionLike)
+                    $node->name = new Name('test',$node->name->getAttributes());
+                if (!called($node,['it','test']) || count($node->args)!==2 || !$node->args[1] instanceof PhpParser\Node\Arg ||
+                    !($fn=$node->args[1]->value) instanceof E\ArrowFunction || $fn->byRef || $fn->attrGroups ||
+                    ($fn->returnType && !($fn->returnType instanceof Identifier && (string)$fn->returnType==='mixed'))) return null;
+                $node->args[1] = clone $node->args[1];
+                $node->args[1]->value = new E\Closure(['static'=>$fn->static,'params'=>$fn->params,'stmts'=>[new T\Expression($fn->expr,$fn->expr->getAttributes())]],$fn->getAttributes());
+                return $node;
+            }
+        }))->traverse($tree);
+    }
+
     private function compileFile(string $source, string $prefix, ?string $path, ?array $tree = null): array
     {
         global $parser;
-        $this->sourceHashes = $this->listedSources = [];
+        $this->sourceHashes = $this->listedSources = $this->packageNames = $this->calledNames = [];
+        $this->snapshots = ['',0,0,''];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
         $readable = [];
@@ -5733,7 +5815,7 @@ final class PestCompiler
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
             }
-            $tree = $this->enumFileRows($this->localTestTraits($this->lowerLaravelImports($flat)));
+            $tree = $this->enumFileRows($this->localTestTraits($this->lowerLaravelImports($this->arrowTests($flat))));
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
             foreach (pestDeclarations($this->registrationGroups($this->runtimeRows($this->environmentCleanup($this->conditionalGroups($tree)))),[],true,constant:$this->capturedFixture(...)) as [$stmt,$parents,$locals,$hooks,$cleanup]) {
                 if ($stmt instanceof T\Declare_ && $stmt->stmts === null && count($stmt->declares)===1 &&
@@ -5756,7 +5838,7 @@ final class PestCompiler
                     continue;
                 }
                 if ($stmt instanceof T\Function_) {
-                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','uses','dataset',...self::FUNCTIONS],true),$stmt,'shadowed function');
+                    must(!in_array(strtolower((string)$stmt->name),['expect','test','it','describe','beforeeach','aftereach','covers','mutates','uses','dataset',...self::FUNCTIONS],true),$stmt,'shadowed function');
                     $name = (string)$stmt->name;
                     must(!isset($this->helpers[$name]),$stmt,'duplicate helper');
                     $this->helpers[$name] = [$stmt,null,$this->strict];
@@ -5777,6 +5859,8 @@ final class PestCompiler
                     $x = $x->var;
                     $grouped = true;
                 }
+                // pest()->group('slow') names a group for the cases of the file, and nothing else.
+                if ($grouped && called($x,['pest']) && !$x->args) continue;
                 if (called($x,['uses']) || ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
                     (string)$x->name==='use' && called($x->var,['pest']) && !$x->var->args)) {
                     must($grouped || $x->args,$x,'empty uses');
@@ -5787,10 +5871,11 @@ final class PestCompiler
                     }
                     continue;
                 }
-                if (called($x,['covers'])) {
+                // What the file covers, for the coverage report and for `pest --mutate`: no case runs it.
+                if (called($x,['covers','mutates'])) {
                     foreach (argsOf($x,count($x->args)) as $arg) {
                         must($arg instanceof E\ClassConstFetch && $arg->class instanceof Name &&
-                            $arg->name instanceof Identifier && (string)$arg->name === 'class',$arg,'dynamic covers');
+                            $arg->name instanceof Identifier && (string)$arg->name === 'class',$arg,'dynamic '.$x->name);
                     }
                     continue;
                 }
@@ -5938,7 +6023,9 @@ final class PestCompiler
                 continue;
             }
             $fn = $mode ? 'invokeStrict' : 'invokeService';
-            $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '')."require __DIR__.'/adapter.php';\n";
+            $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '').
+                ($this->browserPage ? "require_once __DIR__.'/page.php';\nBrowserPage::\$settings = ".var_export($this->browserSettings,true).";\n" : '').
+                "require __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
             $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;

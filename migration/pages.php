@@ -65,7 +65,7 @@ function browserSourceHashes(array $sources, ?array $helperHashes=null): array
 function browserPageInputs(): array
 {
     $sources = browserPageSources();
-    $compiler=new PestCompiler(browserHelperPaths());
+    $compiler=new PestCompiler(['--pest-visits',...browserHelperPaths()]);
     return [$sources ? new BrowserPages($sources) : null,browserSourceHashes($sources,$compiler->helperHashes()),$compiler];
 }
 

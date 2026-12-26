@@ -15,6 +15,11 @@ interface BrowserFixtureSync
 final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
+    public static ?PageServer $server = null;
+    public static bool $rustPage = false; // whether Rust drives the page that $server answers
+    public static bool $idle = false; // whether a request runs while Rust is not waiting for PHP
+    public static array $snapshots = []; // name => how many this case has compared
+    public static ?\Throwable $failure = null; // of $this->fail(), which a test can expect
     public static array $objects = [];
     public static array $environment = [];
     public static array $queryCounts = [];
@@ -130,6 +135,14 @@ final class FixtureCertificates
         if (array_diff(array_keys($options),['private_key_type','private_key_bits','curve_name','digest_alg']))
             throw new \Error('Unsupported fixture certificate options');
         return $options;
+    }
+
+    // The translator found the text of this key in the test. Never a path, which would read a file.
+    public static function written(string $key): string
+    {
+        if (!preg_match('/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/',$key)) throw new \Error('Expected a private key in PEM text');
+        self::$exports[hash('sha256',$key)] = true;
+        return $key;
     }
 
     private static function owned(mixed $value, string $type): object
@@ -1065,8 +1078,11 @@ function scopeClass(mixed $class): string
     return $class;
 }
 
-function payloadOption(object $payload, string $method, mixed $value): object
+function payloadOption(object $payload, string $method, mixed $value): mixed
 {
+    // A page answers a method by its name, whether the test writes the name or computes it.
+    if (class_exists(BrowserPage::class,false) && $payload instanceof BrowserPage && preg_match('/^[a-z][a-zA-Z]*$/D',$method))
+        return $payload->$method($value);
     if ($payload instanceof \Spatie\LaravelData\Contracts\IncludeableData && is_string($value)) {
         if ($method==='include') return $payload->include($value);
         if ($method==='exclude') return $payload->exclude($value);
@@ -1677,6 +1693,45 @@ function decodeBrowserBlob(string $encoded): string
     return $bytes;
 }
 
+// The object of a call that passes variables of the test. PHP would give a by-reference parameter the
+// adapter's copy, and the test would not see what the method writes. $passed has the position or the name
+// of each variable; a negative one is where an unpacked list starts, counted from -1.
+function byValue(mixed $object, string $method, array $passed): mixed
+{
+    $real = $object;
+    if ($object instanceof \Mockery\LegacyMockInterface) {
+        // A mock writes nothing, but a partial one gives the class what the test does not expect.
+        $real = $object->mockery_getExpectationsFor($method) ? null :
+            (fn() => $this->_mockery_partial ?? ($this->_mockery_deferMissing ? $this->_mockery_parentClass : null))->call($object);
+        // Mockery::mock(Some::class.'[get]') has the other methods of the class as they are.
+        if (method_exists($object,$method) && (new \ReflectionMethod($object,$method))->class!==$object::class) $real = get_parent_class($object);
+    }
+    if ($real && method_exists($real,$method)) keepsVariables(new \ReflectionMethod($real,$method),$passed,is_object($real) ? $real::class : $real);
+    return $object;
+}
+
+function byValueCall(\Closure $callable, array $passed): \Closure
+{
+    $function = new \ReflectionFunction($callable);
+    if (!$function->isAnonymous() && ($class=$function->getClosureScopeClass()) && $class->hasMethod($function->name))
+        keepsVariables($class->getMethod($function->name),$passed,($object=$function->getClosureThis()) ? $object::class : $class->name);
+    return $callable;
+}
+
+// Only of the classes that a test may call for being of its packages or of its own namespaces.
+// The compiler looks by itself at the variables that an object of App\ fills.
+function keepsVariables(\ReflectionMethod $function, array $passed, string $of): void
+{
+    $class = $function->class;
+    if ($function->isInternal() || !str_contains($class,'\\') || preg_grep('/^\\\\?(?:App|Tests|Illuminate|PestRustUnit)\\\\/',[$class,$of])) return;
+    foreach ($function->getParameters() as $i=>$parameter) {
+        if (!$parameter->isPassedByReference()) continue;
+        foreach ($passed as $at) if ($at===$parameter->name || (is_int($at) &&
+            ($at===$i || ($at>$i && $parameter->isVariadic()) || ($at<0 && ($i>=-1-$at || $parameter->isVariadic())))))
+            throw new \Error("reference parameter of $class::{$function->name}");
+    }
+}
+
 // getFile() is of more classes than those of errors: a file response answers with an object.
 function throwingFile(mixed $file, string $test): mixed
 {
@@ -1737,12 +1792,13 @@ function regexMatches(mixed $value, mixed $pattern): bool
     return $result===1;
 }
 
-function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse $response): object
+// A helper can return a Livewire component, whose checks have the names of those of a response.
+function mcpResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
 }
 
-function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse $response): object
+function textResponse(\Laravel\Mcp\Server\Testing\TestResponse|\Illuminate\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
 }
@@ -1782,9 +1838,14 @@ function mailable(\Illuminate\Mail\Mailable $mail): \Illuminate\Mail\Mailable
     return $mail;
 }
 
-function httpResponse(\Illuminate\Testing\TestResponse $response): \Illuminate\Testing\TestResponse
+function httpResponse(\Illuminate\Testing\TestResponse|\Livewire\Features\SupportTesting\Testable $response): object
 {
     return $response;
+}
+
+function componentUnderTest(\Livewire\Features\SupportTesting\Testable $component): object
+{
+    return $component;
 }
 
 function checkedCounter(object $fake, string $hash, \Closure $read): \Closure
@@ -2254,6 +2315,7 @@ function reply(string $data): void
 function callback(int $id): \Closure
 {
     $callback = static function (...$arguments) use ($id) {
+        if (Registry::$idle) throw Registry::$fatal = new \LogicException('A request called a closure of the test while Rust drives its page');
         $borrowed=[];
         $late = Registry::$late!==null;
         if ($late) ++Registry::$late;
@@ -2311,6 +2373,8 @@ function teardown(): void
             $this->callbackException = null;
             return $failure;
         })->call($context);
+        // Rust drives the page without asking PHP how its requests went.
+        if (Registry::$rustPage) $failure ??= Registry::$server?->unhandled();
         if ($failure) {
             reply("! ".encode([$failure::class,...array_values(class_parents($failure)),...array_values(class_implements($failure))]).encode($failure->getMessage()).encode($failure));
             return;
@@ -2334,7 +2398,7 @@ function dispatch(string $line): void
         Registry::$browserSync?->afterService($result);
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
         // A TypeError can come from the PHP of a test, which stays in the bindings and may expect it.
-        if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }
@@ -2468,9 +2532,10 @@ final class FixtureEnvironment
     public static function key(string $name): string
     {
         // A credential of the host never reaches a test. One that is missing there, or that
-        // the test itself installed, is only a name.
-        if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/',$name) &&
-            (Registry::$environment[$name] ?? getenv($name,true))!==false)) {
+        // the test itself installed, is only a name. So is a switch, such as ALLOW_PRIVATE_NETWORKS=false.
+        if (!preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/i',$name) &&
+            ($value=Registry::$environment[$name] ?? getenv($name,true))!==false &&
+            !in_array(strtolower((string)$value),['','0','1','true','false','on','off','yes','no'],true))) {
             throw new \LogicException('Expected a test variable');
         }
         return $name;
@@ -2560,14 +2625,66 @@ function setTestEnvironment(string $setting): bool
     return putenv($setting);
 }
 
+// What Rust sends next. While Rust drives the browser, the application answers the page in between. Rust reads
+// nothing then: a closure of the test that a request called would answer another question.
+// A page of PHP needs none of this. Its commands serve the application, with Rust waiting for them.
+function nextLine(): string|false
+{
+    if (Registry::$rustPage) {
+        Registry::$idle = true;
+        try {
+            while (!Registry::$server->serveUntil(Registry::$input,3600)) continue;
+        } finally {
+            Registry::$idle = false;
+        }
+    }
+    return fgets(Registry::$input);
+}
+
+// Serve the application of the case from its own process, as Pest Browser does: see page-server.php.
+function serveApplication(mixed $context): ?string
+{
+    if (!is_object($context) || !function_exists('app') || !\app()->bound('url') || !\app()->bound(\Illuminate\Contracts\Http\Kernel::class)) return null;
+    require_once __DIR__.'/page-server.php';
+    return (Registry::$server = new PageServer($context))->url;
+}
+
+// The origin of the server of this case, for a browser that Rust drives.
+function caseServer(): string
+{
+    $url = Registry::$server?->url ?? serveApplication(context()) ?? throw new \LogicException('The bootstrap gives no Laravel application to serve');
+    Registry::$rustPage = true;
+    return $url;
+}
+
+// The path of a URL that the application generates, whatever origin the console gives it.
+function applicationPath(string $url, ?string $server = null): string
+{
+    if (!preg_match('~^https?://~',$url)) {
+        if (!str_starts_with($url,'/') || str_starts_with($url,'//')) throw new \LogicException("Expected a path or a URL of the application: $url");
+        return $url;
+    }
+    foreach ([$server,function_exists('url') && \app()->bound('url') ? \url('/') : null] as $origin) {
+        $origin = rtrim((string)$origin,'/');
+        if ($origin!=='' && ($url===$origin || str_starts_with($url,$origin.'/') || str_starts_with($url,$origin.'?')))
+            return '/'.ltrim(substr($url,strlen($origin)),'/');
+    }
+    throw new \LogicException("Expected a URL of the application: $url");
+}
+
 function runSession(array $streams, mixed $context, bool $octane): void
 {
+    Registry::$snapshots = [];
     [Registry::$input, Registry::$output] = $streams;
     Registry::$context = $context;
     try {
+        if (class_exists(BrowserPage::class,false) && !getenv('UNIT_BROWSER_URL') && ($url = serveApplication($context))!==null) {
+            Registry::$environment['UNIT_BROWSER_URL'] = false;
+            putenv("UNIT_BROWSER_URL=$url");
+        }
         // Rust reads the handle of the context before the first answer, so $this costs it no call.
         reply('@ '.(is_object($context) ? encode($context) : 'n '));
-        while (($line = fgets(Registry::$input)) !== false) {
+        while (($line = nextLine()) !== false) {
             if ($octane && $line === "finish\n") break;
             if ($line === "teardown\n") {
                 teardown();
@@ -2684,6 +2801,9 @@ function releaseCase(): void
     FixtureCertificates::clear();
     FixtureJobs::$originals=[];
     if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
+    Registry::$server?->stop();
+    Registry::$server = null;
+    Registry::$rustPage = false;
     FixtureStreams::clear();
     TemporaryFiles::clear();
     FixtureBuffer::finish();
@@ -2694,7 +2814,18 @@ if (!isset($octaneStream)) {
     $root = getenv('UNIT_CASE_TEMP');
     if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
         realpath($root)===$root && !is_link($root)) define('UNIT_PRIVATE_TEMP',$root);
-    runSession([STDIN,STDOUT],require $argv[1],false);
+    $answers = getenv('UNIT_PROTOCOL_FD')==='3' ? fopen('php://fd/3','wb') : STDOUT;
+    if (!$answers) throw new \RuntimeException('Cannot open the stream of the answers');
+    putenv('UNIT_PROTOCOL_FD');
+    unset($_ENV['UNIT_PROTOCOL_FD'],$_SERVER['UNIT_PROTOCOL_FD']);
+    try {
+        runSession([STDIN,$answers],require $argv[1],false);
+    } catch (\Throwable $error) {
+        // The handler that Laravel sets shows the error, and then PHP ends as if nothing happened:
+        // a mock that nobody called, or another failure after the last step, would be a passed case.
+        register_shutdown_function(static function (): void { exit(1); });
+        throw $error;
+    }
 } elseif (!isset($reuseSession)) {
     // Older launchers run the adapter as part of the first include.
     runSession($octaneStream,$octaneContext,true);
@@ -2790,6 +2921,34 @@ function fixtureStaticMethod(object|string $target,string $method): \Closure
         !($class->isAnonymous() || str_starts_with($class->getName(),'Database\\Seeders\\')))
         throw new \LogicException('Expected a static fixture method');
     return $ref->getClosure();
+}
+
+// The value of toMatchSnapshot() as Pest writes it, and what the snapshot has. The second of a test is __2.
+function snapshotPair(mixed $value,string $name,int $before): array
+{
+    $json = static fn(mixed $data): string => json_encode($data,JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT);
+    $text = match (true) {
+        is_string($value)=>$value,
+        is_object($value) && method_exists($value,'toSnapshot')=>$value->toSnapshot(),
+        is_object($value) && method_exists($value,'__toString')=>$value->__toString(),
+        is_object($value) && method_exists($value,'toString')=>$value->toString(),
+        $value instanceof \Illuminate\Testing\TestResponse=>$value->getContent(),
+        is_array($value)=>$json($value),
+        $value instanceof \Traversable=>$json(iterator_to_array($value)),
+        $value instanceof \JsonSerializable=>$json($value->jsonSerialize()),
+        is_object($value) && method_exists($value,'toArray')=>$json($value->toArray()),
+        default=>throw new \LogicException('Expected an array, an object or a string'),
+    };
+    $number = Registry::$snapshots[$name] = (Registry::$snapshots[$name] ?? $before)+1;
+    $file = \base_path($name.($number>1 ? "__$number" : '').'.snap');
+    // Rust never writes one: Pest makes it, with --update-snapshots.
+    if (!is_file($file)) throw new \LogicException("Snapshot is missing: $file");
+    return array_map(static fn(string $text)=>strtr($text,["\r\n"=>"\n","\r"=>"\n"]),[$text,(string)file_get_contents($file)]);
+}
+
+function testFailure(string $message): never
+{
+    throw Registry::$failure = new \PHPUnit\Framework\AssertionFailedError($message);
 }
 
 function applicationGuard(object $service, string $method,string $returnType='void'): \Closure
@@ -2944,10 +3103,40 @@ function architectureFacts(array $filters,array ...$extra): array
             }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
                 $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits,
-                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target];
+                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target,
+                symbolFacts($file->getPathname(),$reflection,$methods)];
         }
     }
     return $rows;
+}
+
+// What Pest looks at in one symbol, for the rules that need nothing else. Its conditions are Pest's own.
+function symbolFacts(string $path,?\ReflectionClass $class,array $methods): array
+{
+    $facts = [];
+    foreach ($methods as $method) {
+        $held = match ($method) {
+            'toUseStrictTypes'=>static fn()=>(bool)preg_match('/^<\?php\s*(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*(?:\r?\n|$)|\s)*declare\s*\(\s*strict_types\s*=\s*1\s*\)\s*;/m',(string)file_get_contents($path)),
+            'toBeFinal'=>static fn()=>$class && !$class->isEnum() && $class->isFinal(),
+            'toBeAbstract'=>static fn()=>$class && $class->isAbstract(),
+            'toBeReadonly'=>static fn()=>$class && !$class->isEnum() && $class->isReadOnly(),
+            'toExtendNothing'=>static fn()=>$class && $class->getParentClass()===false,
+            'toImplementNothing'=>static fn()=>$class && $class->getInterfaceNames()===[],
+            'toBeInterface','toBeInterfaces'=>static fn()=>$class && $class->isInterface(),
+            'toBeTrait','toBeTraits'=>static fn()=>$class && $class->isTrait(),
+            'toHaveConstructor'=>static fn()=>$class && $class->hasMethod('__construct'),
+            'toHaveDestructor'=>static fn()=>$class && $class->hasMethod('__destruct'),
+            'toHavePropertiesDocumented'=>static fn()=>!$class || !array_filter(\Pest\Support\Reflection::getPropertiesFromReflectionClass($class),
+                static fn($property)=>(!$class->isEnum() || !in_array($property->name,['value','name'],true)) &&
+                    realpath($property->getDeclaringClass()->getFileName() ?: '/')===realpath($path) && !$property->isPromoted() && $property->getDocComment()===false),
+            'toHaveMethodsDocumented'=>static fn()=>!$class || !array_filter(\Pest\Support\Reflection::getMethodsFromReflectionClass($class),
+                static fn($method)=>(!$class->isEnum() || !in_array($method->name,['from','tryFrom','cases'],true)) &&
+                    realpath($method->getFileName() ?: '/')===realpath($path) && $method->getDocComment()===false),
+            default=>null,
+        };
+        if ($held) $facts[$method] = $held();
+    }
+    return $facts;
 }
 
 // Return the projected facts for each rule. Keep comparisons and
@@ -3001,7 +3190,8 @@ function presetFacts(array $rules): array
                     $uses = array_values(array_unique($uses));
                 }
                 $result = $uses;
-            } elseif (!$ref) continue;
+            } elseif (($symbol=symbolFacts($path,$ref,[$op])) && $op!=='toBeTraits') $result = $symbol[$op];
+            elseif (!$ref) continue;
             else $result = match ($op) {
                 'toBeTraits'=>$ref->isTrait(),
                 'toBeEnums'=>$ref->isEnum(),

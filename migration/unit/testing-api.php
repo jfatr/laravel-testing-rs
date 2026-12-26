@@ -51,6 +51,19 @@ trait UnitTestingApi
         return (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse([$node])[0];
     }
     private array $responseVariables = [];
+    private array $componentVariables = [];
+
+    // Assertions of Illuminate\Testing\TestResponse and the macros that Inertia gives it. Laravel's own
+    // method runs in PHP, and what it throws fails the case.
+    private const array RESPONSE_CHECKS = ['assertCookie','assertCookieExpired','assertCookieNotExpired','assertDontSeeHtml',
+        'assertExactJsonStructure','assertHeaderContains','assertInvalid','assertJsonIsArray','assertJsonIsObject','assertJsonMissingPaths',
+        'assertJsonPathCanonicalizing','assertJsonPaths','assertJsonPathsCanonicalizing','assertLocation','assertNotStreamed','assertOnlyInvalid',
+        'assertPlainCookie','assertRedirectBack','assertRedirectBackWithErrors','assertRedirectBackWithoutErrors','assertRedirectToAction',
+        'assertRedirectToSignedRoute','assertSeeHtml','assertSeeHtmlInOrder','assertSeeInOrder','assertSeeTextInOrder','assertSessionDoesntHaveErrors',
+        'assertSessionHas','assertSessionHasAll','assertSessionHasErrors','assertSessionHasInput','assertSessionMissing','assertSessionMissingInput',
+        'assertSimilarJson','assertStreamed','assertStreamedContent','assertStreamedJsonContent','assertSuccessfulPrecognition','assertValid',
+        'assertViewHasAll','assertViewIs','assertViewMissing','assertInertia','assertInertiaFlash','assertInertiaFlashMissing',
+        'assertSeeLivewire','assertDontSeeLivewire'];
 
     private const array STATUS_CHECKS = ['assertOk','assertCreated','assertAccepted','assertMovedPermanently','assertFound',
         'assertNotModified','assertTemporaryRedirect','assertPermanentRedirect','assertBadRequest','assertUnauthorized',
@@ -230,6 +243,33 @@ trait UnitTestingApi
         if ($x instanceof E\Variable && is_string($x->name)) return $this->responseVariables[$x->name] ?? false;
         return $x instanceof E\MethodCall && $x->name instanceof Identifier && isset(self::REQUESTS[(string)$x->name]) &&
             count($x->args)>0 && !($x->var instanceof E\StaticCall);
+    }
+
+    // Whether the expression can only be a component under test: Livewire::test(...) and what follows it.
+    // A component has methods with the names of a response, a fake and an MCP answer.
+    private function isComponent($x): bool
+    {
+        $tested = false;
+        while ($x instanceof E\MethodCall && $x->name instanceof Identifier) {
+            $name = (string)$x->name;
+            // These give a value, and not the component.
+            if (in_array($name,['get','html','id','instance','invade','viewData','getData','dump','dd'],true)) return false;
+            $tested = $tested || $name==='test';
+            $x = $x->var;
+        }
+        $testable = 'Livewire\\Features\\SupportTesting\\Testable';
+        // The declared type of a parameter or of the function that gives it.
+        if ($x instanceof E\Variable && is_string($x->name))
+            return ($this->componentVariables[$x->name] ?? false) || ($this->fixtureReceivers['$'.$x->name] ?? null)===$testable;
+        if ($x instanceof E\FuncCall && $x->name instanceof Name && ([$helper,$imports]=($this->helpers[(string)$x->name] ?? [null,null])) && $helper) {
+            $type = $helper->returnType;
+            if (!$type instanceof Name || $type->isSpecialClassName()) return false;
+            $parts = $type->getParts();
+            if (!$type->isFullyQualified()) $parts[0] = ($imports ?? $this->imports)[strtolower($parts[0])] ?? $parts[0];
+            return implode('\\',$parts)===$testable;
+        }
+        return $x instanceof E\StaticCall && $x->class instanceof Name && $x->name instanceof Identifier &&
+            in_array($this->name($x->class,true),['\\Livewire\\Livewire','\\Livewire\\Volt\\Volt'],true) && ($tested || (string)$x->name==='test');
     }
 
     private function nativeCheck(E\MethodCall $check, string $response, bool $http): bool

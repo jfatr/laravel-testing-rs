@@ -215,6 +215,37 @@ See [BrowserDatabase.php](migration/fixtures/BrowserDatabase.php) and
 fixtures. Run `bash migration/verify-browser.sh` and
 `bash migration/verify-browser-effects.sh` to check them.
 
+### The application of a real project
+
+A browser suite of a Laravel project depends on what its PHP process holds: the
+transaction of `RefreshDatabase`, the user of `actingAs()`, the fakes and the
+clock. Set `LARAVEL_TEST_BROWSER_SERVER=case` for `migrate` and `batch` and
+each case serves its own application, from the process that prepares its data:
+
+```bash
+LARAVEL_TEST_BROWSER_SERVER=case LARAVEL_TEST_BROWSER_HELPERS=tests/Pest.php \
+    cargo laravel-test batch /path/to/tests/Browser shop --combined /path/to
+UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php NODE_PATH=/path/to/node_modules \
+    cargo laravel-test --suite shop --backend php
+```
+
+There is no second process and no database to share, and fakes are the ones
+that Laravel has. `UNIT_TEST_FILE` tells the bootstrap which file the case is
+of, such as `tests/Browser/LoginTest.php`. Rust drives the page of each case
+that it can translate whole. A case that gives its page to code of the project,
+or needs an operation that the Rust driver lacks, holds its page in PHP
+instead, through Node and Playwright, as
+[`unit --browser-page`](migration/UNIT.md#browser-cases-with-a-laravel-test-context)
+does. Its row in the manifest has `"page": "php"`.
+
+In both modes `visit()`, `navigate()` and `goto()` take a path or a URL that PHP
+computes, such as `route('login')`. A URL of another site fails. A field or a
+button is found by id, by name, by `@test-id` and then by its whole text, and
+the driver repeats a check for up to 5 seconds, as Pest does.
+
+Run `bash migration/verify-page-server.sh /path/to/vendor/autoload.php` to check
+both kinds of page with cases that pass and cases that must fail.
+
 ### Browser operations and inventory
 
 Run `php migration/browser-surface.php` after installing the baseline dependencies.

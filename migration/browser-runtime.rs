@@ -20,6 +20,14 @@ impl Application {
         command.env("LARAVEL_TEST_EFFECTS", fixture.join("effects.jsonl"));
         Self::spawn(Some(directory), bindings, command)
     }
+
+    /// The PHP process of a case that serves its own application. Its bootstrap reads the test's file.
+    fn served(directory: CaseDirectory, file: &str) -> Result<Self> {
+        let bindings = directory.0.join("bindings.php");
+        let mut command = Command::new("php");
+        command.env("UNIT_TEST_FILE", file);
+        Self::spawn(Some(directory), bindings, command)
+    }
 }
 
 fn role_inputs(email: &Value, modules: Value) -> Result<(Option<&str>, Vec<String>)> {

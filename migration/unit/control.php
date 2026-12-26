@@ -110,6 +110,8 @@ trait UnitControl
             $list = [];
             foreach ($node->args as $arg) {
                 if ($arg->unpack || $arg->name || $arg->byRef || !$plain($arg->value)) return null;
+                // checksArguments() looks at each call by itself.
+                if ($this->calledNames && $arg->value instanceof E\Variable) return null;
                 $given[] = $arg->value;
                 $list[] = '$args['.count($given).']';
             }

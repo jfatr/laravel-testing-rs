@@ -45,7 +45,7 @@ trait BrowserPageOperations
                 'laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').'; }';
     }
 
-    private function pageNavigation(E\MethodCall $call, bool $hook=false): string
+    private function pageNavigation(E\MethodCall $call, callable $input, bool $hook=false): string
     {
         [$raw,$options]=browserGotoArguments($call);
         if ($options!==null) $this->usesOperations=true;
@@ -59,7 +59,7 @@ trait BrowserPageOperations
             $this->recordRoute($path);
             return $this->frontendNavigation(quoteRs($path),$options);
         }
-        $path=quoteRs(pathOf($url,$hook));
+        $path=$this->computedVisit($url,$input) ?? quoteRs(pathOf($url,$hook));
         if ($options===null) return 'page.visit('.$path.').await;';
         if ($this->frontend) return $this->frontendNavigation($path,$options);
         return '{ let target=format!("{}{}", browser.url(), '.$path.'); let _ = '.
@@ -132,7 +132,7 @@ trait BrowserPageOperations
             argsOf($call,0);
             return $this->driver('tab.locator("[type=submit]").click(None).await').';';
         }
-        if ($method==='goto') return $this->pageNavigation($call);
+        if ($method==='goto') return $this->pageNavigation($call,$value);
         // Each case opens its own browser context, so the setting ends with the case.
         if ($method==='offline' || $method==='online') {
             argsOf($call,0);
@@ -159,13 +159,14 @@ trait BrowserPageOperations
         }
         if ($method==='assertNoBrokenImages' || $method==='assertNoMissingImages') {
             argsOf($call,0);
-            return $this->driver('tab.wait_for_load_state(None).await').'; assert_eq!(browser_script(&page, "Array.from(document.images).filter(img => !img.complete || !img.naturalWidth).length".into()).await?, Int(0));';
+            return $this->driver('tab.wait_for_load_state(None).await').'; hold_eq!(browser_script(&page, "Array.from(document.images).filter(img => !img.complete || !img.naturalWidth).length".into()).await?, Int(0));';
         }
         if ($method==='assertScript') {
             must(count($args)===1 || count($args)===2,$call,'invalid script assertion');
             $expression=$value($args[0]);
             $expected=isset($args[1]) ? $value($args[1]) : 'Bool(true)';
-            return 'assert_eq!(browser_script(&page, browser_string('.$expression.')?).await?, '.$expected.');';
+            return '{ let source=browser_string('.$expression.')?; let expected='.$expected.'; '.
+                $this->untilHeld('hold_eq!(browser_script(&page, source.clone()).await?, expected);').' }';
         }
         argsOf($call,1);
         $expected=quoteRs($args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? (string)$args[0]->value : lit($args[0]));
@@ -202,7 +203,7 @@ trait BrowserPageOperations
             str_ends_with($method,'Contains'),str_starts_with($method,'assertSource')=>'contains',
             default=>null,
         };
-        if ($test) return 'assert!('.($method==='assertSourceMissing'?'!':'').$read.'.'.$test.'('.$expected.'));';
-        return (str_ends_with($method,'IsNot')?'assert_ne!':'assert_eq!').'('.$read.', '.$expected.');';
+        if ($test) return 'hold!('.($method==='assertSourceMissing'?'!':'').$read.'.'.$test.'('.$expected.'));';
+        return (str_ends_with($method,'IsNot')?'hold_ne!':'hold_eq!').'('.$read.', '.$expected.');';
     }
 }

@@ -26,28 +26,40 @@ with `--sources` to both audit and generation. A static factory returning a
 bound scenario closure is compiled from its syntax, including its assertions.
 The generated Rust controls the test. The PHP adapter invokes application
 helpers on the context returned by the bootstrap. It forwards page commands
-to a separate Node process running Playwright. It aliases the three supported
-page types before loading the bootstrap, so existing type hints work without
-loading the Pest browser plugin.
+to a separate Node process running Playwright. Before it loads the bootstrap
+it takes the names of the page types of Pest Browser, of its `Browsable` trait
+and of its `Playwright` class, so type hints, `$this->visit()` and
+`Playwright::setTimeout()` in the code of the project work without the browser
+plugin. The test case has to use `Pest\Browser\Browsable` for that code to
+open pages.
 
     php migration/unit-audit.php tests/Browser audit.json --browser-page --preserve-inactive --sources=tests/Browser/Shared
     php migration/unit-batch.php out --browser-page --preserve-inactive --sources=tests/Browser/Shared tests/Browser/DemoTest.php
     rustc --edition 2021 -Dwarnings out/tests.rs -o out/run
-    NODE_PATH="$PWD/baseline/node_modules" UNIT_BROWSER_URL=http://127.0.0.1:3101 UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
+    NODE_PATH="$PWD/node_modules" UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php out/run --test-threads=1
 
-Install Playwright from the baseline lockfile and its Chromium build before
-running. The bootstrap must return a prepared test object for the correct
-tenant, including any traits the file requires. Run against an isolated test
-application and frontend. The compiler does not provision them or run Pest
-hooks. A relative visit uses `UNIT_BROWSER_URL`. Each visit starts a fresh
-Chromium session, which is closed at case teardown. The adapter implements
-navigation, scripts, form input, keyboard actions, uploads, page checks and
-locator screenshots. Unknown commands fail. A translated test may still
-fail at runtime because of its fixtures, selectors or application state.
+Install Playwright and its Chromium build before running. The bootstrap must
+return a prepared test object, including any traits the file requires. The
+compiler does not provision a database or run Pest hooks.
 
-Run `bash migration/verify-browser-page.sh` for a loopback-only browser
-regression that checks a successful case, a source skip and a failing
-condition. It uses a synthetic context and does not boot Laravel.
+The case serves its own application, as Pest Browser does: `page-server.php`
+answers the browser from the PHP process of the case while the test waits for
+the page. A page sees the fakes, the user, the clock and the open transaction
+of the test. `route()`, `asset()` and `config('app.url')` point at that server,
+and a visit takes a path or any URL of the application. After
+`withoutExceptionHandling()` an exception of a request fails the test. Set
+`UNIT_BROWSER_URL` to visit an application that already runs somewhere else.
+
+`page.cjs` follows Pest Browser method by method: how it finds an element by
+id, name, text, `@test-id` or selector, what it repeats until the time limit and
+what each check compares. `pest()->browser()` and `Playwright::setTimeout()` in
+the helper files set the time limit, the user agent and the color scheme. Any
+other browser setting, a visit of several pages and `assertScreenshotMatches`
+stay in review. Screenshots are only written with `PEST_SCREENSHOTS_DIR`.
+
+`bash migration/verify-browser-page.sh` runs the same file in Pest Browser and
+translated, and both have to agree case by case. `verify-page-server.sh` checks
+the server of a case with cases that pass and cases that must fail.
 
 ### Conditional fixture registration
 
@@ -128,7 +140,11 @@ reports a runtime skip as an error. Neither runner launches Pest.
 
 Supported architecture rules use application reflection and, for
 dependency checks, the architecture object description library. Rust
-checks the resulting facts. Presets and unsupported rules stay in review.
+checks the resulting facts. The rules of one symbol, such as `toBeFinal`,
+`toBeReadonly`, `toExtendNothing` or `toUseStrictTypes`, use the conditions of
+Pest. A filter such as `classes()` is of the rule that follows it, and
+`ignoring()`, of the rule before it. `toOnlyBeUsedIn`, `toUseNothing` and other
+unsupported rules stay in review.
 Run `migration/verify-{inactive,architecture,state}.sh` individually with
 the application vendor autoloader as the first argument. Temporary file
 operations use a private directory per case. Availability checks for gs
@@ -245,8 +261,9 @@ no PHP at runtime. By default each service case starts PHP from scratch. A boots
 can load an autoloader or return a prepared test object for cases marked
 context. For uses declarations it must provide the requested class or trait.
 Only public members are accessible. PHP retains object handles for the life
-of a case, including models and HTTP responses. The process uses stdout
-for its data protocol. Send application logs to stderr.
+of a case, including models and HTTP responses. The answers
+travel on a descriptor of their own: what the application, PHP or a process that
+they start writes to stdout goes to stderr.
 
 Only run trusted generated code with isolated testing infrastructure.
 Process isolation alone does not roll back database writes. Supply equivalent
@@ -504,7 +521,8 @@ source location constants.
 
 Certificate fixtures require the PHP OpenSSL extension. The adapter tracks
 keys, signing requests and certificates created by this case. It accepts
-only those objects for inspection and export to a local variable.
+only those objects for inspection and export to a local variable, and a private
+key in PEM text that is written in the test.
 An unencrypted export can be re-imported within the same case after
 matching its digest against the local fixture registry. Custom
 OpenSSL config files and caller-supplied keys are unsupported. Use synthetic
@@ -575,12 +593,15 @@ in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
 A parameterless function or arrow returning a literal table with an optional array return type
-can provide rows without running registration code. File constants can
-supply tables directly. The compiler also understands array_keys and
+can provide rows without running registration code. A provider may first
+assign constant values to variables that its rows use. File constants can
+supply tables and rows directly. A dataset that the file does not declare is
+the one of the closest `Datasets.php` or `Datasets/` folder, as in Pest, and
+its digest goes to the manifest. The compiler also understands array_keys and
 array_values on tables with explicit, unique, nonnumeric string keys.
 Named rows may build strings with local helpers that use literal inputs,
 interpolation, concatenation and conditional expressions. Dynamic providers,
-external datasets and labels that require unsupported formatting go to
+unknown datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. A variadic parameter collects extra positional
 arguments with zero-based keys and preserves extra named arguments.
@@ -666,6 +687,36 @@ Parameters passed by reference still require review.
 A single each assertion can check every element of an iterable, including
 a negated assertion with literal arguments. Reading value after a positive
 toBeInstanceOf check retains the original object.
+
+A test may call the classes that the application itself runs. `Illuminate` and
+a list of vetted classes always, and any other by what Composer says of it:
+
+- a namespace that the application's `composer.json` loads, outside `autoload-dev`;
+- a Laravel package that the application requires, outside `require-dev`: one that
+  Laravel discovers, or that requires `illuminate/*` or another Laravel package,
+  such as Livewire, Filament, Passport, Socialite or Cashier;
+- a library that one of those requires, of the same vendor, such as `sentry/sentry`,
+  when neither its class nor the ancestors in that package use files, processes or
+  sockets themselves.
+
+The compiler reads `composer.json`, `vendor/composer/installed.json` and the file
+of the class, and runs none. The digest of that file goes with the translation, so
+an update of the package translates the test again. A class that extends one of a test framework, a
+parameter by reference and a class that Composer does not find stay in review.
+Only PHP knows the class of an object, so a variable that one of its methods takes by
+reference fails the case when it runs.
+A test without an application around it has the list only.
+
+`Livewire::test()` and `livewire()` give a component whose checks, and those that a
+package such as Filament adds to it, run in PHP as Livewire's own. So do the checks of
+a response that have no form in Rust: of the session, the view, cookies and Inertia.
+Each one counts as a check, and what it throws fails the case. The facade of a
+package can be a mock, as Laravel's own can. `$this->fail()` in a callback that the
+application calls throws PHPUnit's failure, which `fails()` and `throws()` expect.
+
+`toMatchSnapshot()` compares with the snapshot that Pest wrote under
+`tests/.pest/snapshots`. A missing one fails the case: run Pest with
+`--update-snapshots` to create or change it. An `as:` name stays in review.
 
 Rust checks selected scalar, string, collection and HTTP expectations.
 Rust compares counts from selected Laravel Queue, Bus, Event, Mail and
@@ -841,6 +892,7 @@ cases and deliberately unmet expectations, including a skipped case.
     bash migration/verify-fakes.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-mockery.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-lifecycle.sh
+    bash migration/verify-packages.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-database.sh /absolute/path/to/vendor/autoload.php
 
 The response fixture requires Laravel JSON API Testing and PHPUnit.
