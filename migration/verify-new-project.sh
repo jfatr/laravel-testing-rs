@@ -66,6 +66,18 @@ it('has the environment that it says', function () {
     app()['env'] = 'screenshots';
     expect(app()->environment())->toBe('screenshots');
 });
+it('has a route with a name of its own', function () {
+    Illuminate\Support\Facades\Route::get('/from', fn () => redirect('/to'));
+    Illuminate\Support\Facades\Route::get('/to', fn () => 'there')->name('own');
+    app('router')->getRoutes()->refreshNameLookups();
+    expect(route('own'))->toEndWith('/to');
+    $this->followingRedirects()->get('/from')->assertOk()->assertSee('there');
+});
+it('calls the function that its data set names', function (string $function) { expect($function())->toBeInstanceOf(User::class); })->with(['signIn']);
+class Failure extends Exception { public function context(): array { return ['raw' => 'why']; } }
+it('reads the context of an exception', function () {
+    expect(fn () => throw new Failure)->toThrow(function (Failure $e) { expect($e->context()['raw'])->toBe('why'); });
+});
 it('checks a view without a request', function () {
     $view = $this->blade('<b>{{ $name }}</b> <i>{{ $other }}</i>', ['name' => 'Ana', 'other' => 'Eva']);
     $view->assertSee('Ana');
@@ -134,7 +146,7 @@ foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 20) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 23) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'PHP ran them whole')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare SQLite

@@ -105,6 +105,29 @@ final class BootScans
     }
 }
 
+// The routes compiled once. A test can add one with a name and refresh the lookups, which Laravel's own class ignores.
+final class BootRoutes extends \Illuminate\Routing\CompiledRouteCollection
+{
+    // As Router::setCompiledRoutes().
+    public static function install(\Illuminate\Routing\Router $router, array $cached): void
+    {
+        (function () use ($cached): void {
+            $this->routes = (new BootRoutes($cached['compiled'],$cached['attributes']))->setRouter($this)->setContainer($this->container);
+            $this->container->instance('routes',$this->routes);
+        })->call($router);
+    }
+
+    public function refreshNameLookups(): void
+    {
+        $this->routes->refreshNameLookups();
+    }
+
+    public function refreshActionLookups(): void
+    {
+        $this->routes->refreshActionLookups();
+    }
+}
+
 // The application's filesystem while it boots: a folder listed once by the pattern stays listed. Not final:
 // File::shouldReceive() makes a double of it.
 class BootFilesystem extends Filesystem

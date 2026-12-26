@@ -2123,6 +2123,8 @@ function testResponse(\Illuminate\Testing\TestResponse $response, int $id): stri
 {
     static $sent = new \WeakMap;
     $base = $response->baseResponse;
+    // followingRedirects() gives one around the other.
+    while ($base instanceof \Illuminate\Testing\TestResponse) $base = $base->baseResponse;
     if (isset($sent[$response]) || !$base instanceof \Symfony\Component\HttpFoundation\Response) return "o$id ";
     $sent[$response] = true;
     $headers = [];

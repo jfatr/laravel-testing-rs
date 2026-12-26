@@ -680,7 +680,7 @@ final class Suite
             $app->beforeBootstrapping(RegisterProviders::class,static fn(Application $app)=>$app->instance('config_loaded_from_cache',true));
             if (CachedState::$cachedRoutes!==null) $app->booting(static function () use ($app): void {
                 $app->instance('routes.cached',true);
-                RouteServiceProvider::loadCachedRoutesUsing(static fn()=>app('router')->setCompiledRoutes(CachedState::$cachedRoutes));
+                RouteServiceProvider::loadCachedRoutesUsing(static fn()=>BootRoutes::install(app('router'),CachedState::$cachedRoutes));
             });
             return self::$bootConfig;
         });

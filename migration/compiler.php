@@ -2127,6 +2127,9 @@ final class PestCompiler
         }
         if ($x instanceof E\FuncCall && $x->name instanceof E &&
             ($key=$this->callbackKey($x->name))!==null && ($outputs=$this->callbackOutputs[$key] ?? null)) return $this->outputCall($x,$outputs);
+        // A data set can have the name of a function of the test file, which PHP does not declare here.
+        if ($this->testingApi && $x instanceof E\FuncCall && $x->name instanceof E\Variable && $this->caseBody instanceof PhpParser\Node\FunctionLike)
+            foreach ($this->caseBody->getParams() as $param) must($param->var->name!==$x->name->name || !$param->type instanceof Identifier || (string)$param->type!=='string',$x,'function named by a text');
         if ($x instanceof E\FuncCall && ($x->name instanceof E\Variable || $x->name instanceof E\PropertyFetch || $x->name instanceof E\NullsafePropertyFetch || $x->name instanceof E\StaticPropertyFetch || $x->name instanceof E\ArrayDimFetch)) {
             return $this->call('asClosure($args[0])',$x,[$this->value($x->name)]);
         }
@@ -2786,6 +2789,9 @@ final class PestCompiler
             }
             if ($x instanceof E\StaticCall && $symbol==='\\GuzzleHttp\\Middleware::history') {
                 [$var] = argsOf($x,1);
+                // Guzzle keeps a reference to a plain array.
+                must(!$this->testingApi || !$var instanceof E\Variable || isset($this->references[$var->name]) || !(new PhpParser\NodeFinder)->findFirst([$this->caseBody],
+                    static fn($node)=>$node instanceof E\Assign && $node->var instanceof E\Variable && $node->var->name===$var->name && $node->expr instanceof E\Array_),$x,'shared history list');
                 if ($var instanceof E\Variable && is_string($var->name) && !isset($this->references[$var->name]))
                     return $this->invoke('(static fn(\ArrayObject $history)=>\GuzzleHttp\Middleware::history($history))($args[0])',
                         [$this->value($var)]);
@@ -5268,6 +5274,7 @@ final class PestCompiler
     {
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
+        $this->caseBody = $body;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
@@ -5828,6 +5835,8 @@ final class PestCompiler
             }
         }))->traverse($tree);
     }
+
+    private ?PhpParser\Node $caseBody = null; // the closure of the test
 
     // How many expectations the doubles of the case have. A suite verifies those of createMock() too.
     private function expectations(): string

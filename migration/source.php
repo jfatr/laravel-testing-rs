@@ -412,7 +412,7 @@ final class RustSource
             else $text .= $this->alias($name) ?? $t->text;
         }
         $text = self::unwrap($text);
-        return preg_match('~\$this\b~',$text) ? '/* own $this */ '.$text : preg_replace('~\bcontext\(\)~','$this',$text);
+        return preg_match('~\$this\b~',$text) ? '/* own $this */ '.$text : preg_replace('~(?<!->|::)\bcontext\(\)~','$this',$text);
     }
 
     private function alias(string $name): ?string
@@ -611,7 +611,9 @@ if (realpath($argv[0])===__FILE__) {
             [$again,$more] = translateAll($compiler,array_values(array_diff(array_intersect($left,array_keys($known)),$out)),$known,(int)$config['jobs'],$root,$own);
             foreach ($again as $path=>$row) {
                 // Only where it has more tests: the first translation needs less of PHP.
-                if (count($row['cases'])<=count($manifest[$path]['cases'])) continue;
+                // Unless it declares a class: PHP loads the file for the tests without a translation, with its classes.
+                if (count($row['cases'])<=count($manifest[$path]['cases']) &&
+                    !(($config['whole'] ?? false) && preg_match('/^\s*(?:(?:final|abstract|readonly)\s+)*(?:class|interface|trait|enum)\s+\w/m',(string)file_get_contents("$root/$path")))) continue;
                 $manifest[$path] = $row;
                 $file = rustFile($path);
                 if (!is_dir(dirname("$target/$file"))) mkdir(dirname("$target/$file"),0777,true);
