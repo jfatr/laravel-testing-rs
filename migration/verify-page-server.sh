@@ -53,6 +53,8 @@ final class ExampleCase extends \Tests\TestCase {
             Route::get('/late',fn() => \$page('<ul></ul><button disabled>Go</button><button data-test="again">Again</button><input name="state"><output id="out"></output><script>setTimeout(()=>{'.
                 'window.items=[1,2];document.querySelector("ul").innerHTML="<li>1</li><li>2</li>";document.querySelector("ul").dataset.size=2;const input=document.querySelector("input");input.value="on";'.
                 'const [go,again]=document.querySelectorAll("button"),out=document.querySelector("output");go.disabled=false;go.onclick=()=>out.textContent=input.value;again.onclick=()=>out.textContent+=" again";window.ready=true},700)</script>'));
+            Route::get('/tick',fn() => 'tick')->name('tick');
+            Route::get('/ticks',fn() => \$page('<script>window.ticks=window.wrong=0;(async()=>{while(ticks+wrong<200){const answer=await fetch("/tick");answer.ok?ticks++:wrong++}})()</script>'));
             Route::get('/done',function () { cache(['slow'=>'done']); return 'done'; });
             Route::get('/broken',fn() => throw new RuntimeException('broken on purpose'));
             Route::get('/asset',fn() => \$page('<script src="'.asset('app.js').'"></script>'));
@@ -110,12 +112,22 @@ test('what the page shows later',function () {
         ->fill('state','off')->click('Go')->assertSeeIn('#out','off')->press('@again')->assertSeeIn('#out','off again');
     expect(visit('/late')->script('() => window.items.length'))->toBe(2);
 });
+test('a closure of the test in every request',function () {
+    $seen = 0;
+    Illuminate\Support\Facades\Event::listen(Illuminate\Routing\Events\RouteMatched::class,function ($event) use (&$seen) {
+        if ($event->route->getName()==='tick') ++$seen;
+    });
+    $page = visit('/ticks');
+    foreach (range(1,120) as $n) { cache(["n$n"=>$n]); expect(cache("n$n"))->toBe($n); }
+    $page->assertScript('window.ticks > 20',true)->assertScript('window.wrong',0);
+    expect($seen)->toBeGreaterThan(20);
+});
 test('an asset',function () { expect(visit('/asset')->script('window.loaded'))->toBe('asset'); });
 test('nobody after another case',function () { visit('/me')->assertSee('User nobody')->assertDontSee('User 7'); });
 PHP
 translate Good
 "$dest/Good/run" --test-threads=2 > "$dest/Good/log" 2>&1 || { cat "$dest/Good/log"; exit 1; }
-grep -q '13 passed; 0 failed' "$dest/Good/log"
+grep -q '14 passed; 0 failed' "$dest/Good/log"
 
 # Each case fails, for the reason after its name.
 cat > "$dest/tests/Browser/BadTest.php" <<'PHP'
@@ -159,7 +171,7 @@ suite() {
     cargo test --locked --test "$target" > "$dest/$1.log" 2>&1 || status=$?
 }
 suite Good
-test "$status" = 0 && grep -q '13 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
+test "$status" = 0 && grep -q '14 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
 python3 - "$dest/Good.json" <<'PYTHON'
 import json, sys
 pages = [case.get("page", "rust") for case in json.loads(open(sys.argv[1]).read())["cases"]]

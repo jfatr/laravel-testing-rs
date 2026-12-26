@@ -16,6 +16,8 @@ final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
     public static ?PageServer $server = null;
+    public static bool $rustPage = false; // whether Rust drives the page that $server answers
+    public static bool $idle = false; // whether a request runs while Rust is not waiting for PHP
     public static array $snapshots = []; // name => how many this case has compared
     public static ?\Throwable $failure = null; // of $this->fail(), which a test can expect
     public static array $objects = [];
@@ -2265,6 +2267,7 @@ function reply(string $data): void
 function callback(int $id): \Closure
 {
     $callback = static function (...$arguments) use ($id) {
+        if (Registry::$idle) throw Registry::$fatal = new \LogicException('A request called a closure of the test while Rust drives its page');
         $borrowed=[];
         $late = Registry::$late!==null;
         if ($late) ++Registry::$late;
@@ -2275,7 +2278,7 @@ function callback(int $id): \Closure
             $request = "? $id ";
             foreach ($arguments as $argument) $request .= encode($argument);
             reply($request);
-            while (($line = nextLine()) !== false) {
+            while (($line = fgets(Registry::$input)) !== false) {
                 if (str_starts_with($line,'! ')) {
                     $words = explode(' ',trim($line));
                     $i = 1;
@@ -2572,10 +2575,19 @@ function setTestEnvironment(string $setting): bool
     return putenv($setting);
 }
 
-// What Rust sends next. A case that serves its own application answers the browser meanwhile.
+// What Rust sends next. While Rust drives the browser, the application answers the page in between. Rust reads
+// nothing then: a closure of the test that a request called would answer another question.
+// A page of PHP needs none of this. Its commands serve the application, with Rust waiting for them.
 function nextLine(): string|false
 {
-    if (Registry::$server) while (!Registry::$server->serveUntil(Registry::$input,3600)) continue;
+    if (Registry::$rustPage) {
+        Registry::$idle = true;
+        try {
+            while (!Registry::$server->serveUntil(Registry::$input,3600)) continue;
+        } finally {
+            Registry::$idle = false;
+        }
+    }
     return fgets(Registry::$input);
 }
 
@@ -2590,7 +2602,9 @@ function serveApplication(mixed $context): ?string
 // The origin of the server of this case, for a browser that Rust drives.
 function caseServer(): string
 {
-    return Registry::$server?->url ?? serveApplication(context()) ?? throw new \LogicException('The bootstrap gives no Laravel application to serve');
+    $url = Registry::$server?->url ?? serveApplication(context()) ?? throw new \LogicException('The bootstrap gives no Laravel application to serve');
+    Registry::$rustPage = true;
+    return $url;
 }
 
 // The path of a URL that the application generates, whatever origin the console gives it.
@@ -2739,6 +2753,7 @@ function releaseCase(): void
     if (class_exists(BrowserPage::class,false)) BrowserPage::closeAll();
     Registry::$server?->stop();
     Registry::$server = null;
+    Registry::$rustPage = false;
     FixtureStreams::clear();
     TemporaryFiles::clear();
     FixtureBuffer::finish();

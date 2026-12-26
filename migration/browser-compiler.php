@@ -1446,6 +1446,9 @@ final class BrowserCompiler
         array $lines, int $checks, int $calls, bool $disk): array
     {
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
+        // A request could call it while Rust waits for the browser, and not for PHP.
+        if ($this->served && array_any($lines,static fn($line)=>str_contains($line,'app.register(')))
+            throw new DomainException("line $line a closure that the application keeps");
         if ($calls && $calls===count($this->setup)) {
             $lines = array_diff($lines,$this->setup);
             $calls = 0;
