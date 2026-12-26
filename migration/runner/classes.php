@@ -68,6 +68,20 @@ final class TestClass
     // What PHPUnit does once the body of a test ends: the expectations of the objects of createMock().
     public static function verifyMocks(TestCase $test): void
     {
+        foreach (self::mocks($test) as $mock) $mock->__phpunit_verify();
+    }
+
+    // How many of them expect something, which PHPUnit counts as a check.
+    public static function expecting(object $test): int
+    {
+        if (!$test instanceof TestCase) return 0;
+        // PHPUnit 13 has another name for it.
+        return count(array_filter(iterator_to_array(self::mocks($test),false),static fn($mock)=>
+            method_exists($mock,'__phpunit_hasMatchers') ? $mock->__phpunit_hasMatchers() : $mock->__phpunit_hasInvocationCountRule()));
+    }
+
+    private static function mocks(TestCase $test): \Generator
+    {
         foreach ((new \ReflectionClass(TestCase::class))->getProperties() as $property) {
             if ($property->isStatic() || !in_array($property->getName(),['mockObjects','mockObjectRegistry'],true)) continue;
             $value = $property->getValue($test);
@@ -75,7 +89,7 @@ final class TestClass
             if (is_object($value)) $value = (new \ReflectionProperty($value,'mockObjects'))->getValue($value);
             foreach ($value as $entry) {
                 $mock = is_array($entry) ? $entry['mockObject'] ?? null : $entry;
-                if ($mock instanceof MockObject) $mock->__phpunit_verify();
+                if ($mock instanceof MockObject) yield $mock;
             }
         }
     }

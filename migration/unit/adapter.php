@@ -2696,14 +2696,19 @@ function runSession(array $streams, mixed $context, bool $octane): void
         }
         // Rust reads the handle of the context before the first answer, so $this costs it no call.
         reply('@ '.(is_object($context) ? encode($context) : 'n '));
-        while (($line = nextLine()) !== false) {
-            if ($octane && $line === "finish\n") break;
-            if ($line === "teardown\n") {
-                teardown();
-                continue;
+        $serve = static function () use ($octane): string|false {
+            while (($line = nextLine()) !== false) {
+                if ($octane && $line === "finish\n") break;
+                if ($line === "teardown\n") {
+                    teardown();
+                    continue;
+                }
+                dispatch($line);
             }
-            dispatch($line);
-        }
+            return $line;
+        };
+        // PHPUnit looks for the test case on the call stack, for example when a double compares closures.
+        $line = $context instanceof \PHPUnit\Framework\TestCase ? (function () use ($serve) { return $serve(); })->call($context) : $serve();
         if ($octane && $line === false) throw new \Error('Incomplete Octane task');
         foreach (Registry::$queryCounts as $counter) {
             if ($counter->expected !== $counter->actual) {

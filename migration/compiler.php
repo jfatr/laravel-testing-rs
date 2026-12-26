@@ -5641,7 +5641,7 @@ final class PestCompiler
                 static fn($node)=>$node instanceof E\MethodCall && $node->name instanceof Identifier &&
                     in_array((string)$node->name,['once','never','shouldNotReceive','twice','times'],true))) {
                 // Only count expectations actually registered. Mockery::close verifies them during teardown.
-                $count = $this->invoke('\\Mockery::getContainer()->mockery_getExpectationCount()',[]);
+                $count = $this->expectations();
                 $this->lines[] = 'assert!('.$count.'.check("toBeGreaterThan", &Int(0))?);';
                 $this->recordCheck();
             }
@@ -5658,7 +5658,7 @@ final class PestCompiler
                 $node->name instanceof Identifier && (string)$node->name==='shouldReceive');
             if ($mocks) {
                 $this->lines[] = 'if _checks.get() == _setup_checks {';
-                $count = $this->invoke('\\Mockery::getContainer()->mockery_getExpectationCount()',[]);
+                $count = $this->expectations();
                 $this->lines[] = 'if '.$count.'.check("toBeGreaterThan", &Int(0))? { _checks.set(_checks.get() + 1); } }';
             }
             $this->lines[] = 'if _checks.get() == _setup_checks { without_checks()?; }';
@@ -5827,6 +5827,15 @@ final class PestCompiler
                 return $node;
             }
         }))->traverse($tree);
+    }
+
+    // How many expectations the doubles of the case have. A suite verifies those of createMock() too.
+    private function expectations(): string
+    {
+        $mockery = '\\Mockery::getContainer()->mockery_getExpectationCount()';
+        if (!$this->testingApi) return $this->invoke($mockery,[]);
+        $this->context = true;
+        return $this->invoke($mockery.' + \\PestRustUnit\\TestClass::expecting(context())',[]);
     }
 
     private function variantsOf($case, array $parents): array
