@@ -36,6 +36,23 @@ trait PestCasePlanning
         return true;
     }
 
+    // The values that an array has once PHP builds it: a later entry of the same key takes the place of the first one.
+    private static function entries(E\Array_ $array): array
+    {
+        $entries = [];
+        foreach ($array->items as $item) {
+            if ($item->unpack) {
+                must($item->value instanceof E\Array_,$item,'complex dataset label');
+                foreach (self::entries($item->value) as $key=>$value) {
+                    if (is_int($key)) $entries[] = $value;
+                    else $entries[$key] = $value;
+                }
+            } elseif ($item->key instanceof S\String_ || $item->key instanceof S\Int_) $entries[$item->key->value] = $item->value;
+            else $entries[] = $item->value;
+        }
+        return $entries;
+    }
+
     private function rowLabel(array $values): string
     {
         $parts = [];
@@ -59,7 +76,7 @@ trait PestCasePlanning
                 $parts[] = strtoupper(json_encode($n,JSON_PRESERVE_ZERO_FRACTION|JSON_THROW_ON_ERROR));
             }
             elseif ($v instanceof E\ConstFetch) $parts[] = strtolower((string)$v->name);
-            elseif ($v instanceof E\Array_) $parts[] = '['.$this->rowLabel(array_map(fn($i)=>$i->value,$v->items)).']';
+            elseif ($v instanceof E\Array_) $parts[] = '['.$this->rowLabel(array_values(self::entries($v))).']';
             else throw new DomainException('complex dataset label');
         }
         return implode(', ',$parts);
