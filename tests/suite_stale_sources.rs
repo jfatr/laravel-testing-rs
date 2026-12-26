@@ -240,31 +240,65 @@ fn a_changed_helper_translates_only_the_tests_that_use_it() {
     assert!(!text.contains("Translated"), "{text}");
 }
 
-/// A loop within another runs whole in PHP, unless it checks something: then Rust says at which step.
+/// A loop within another runs whole in PHP, unless it checks something, which Rust does step by step, or
+/// PHP's copies of the locals would not be enough.
 #[test]
 fn a_nested_loop_runs_whole_in_php() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
     project(base, "");
-    let test = |name: &str, body: &str| {
+    let nested = |body: &str| {
+        format!(
+            "foreach ([1, 2] as $a) {{ foreach ([3, 4] as $b) {{ $seen[] = strrev(md5((string) ($a + $b))); {body} }} }}"
+        )
+    };
+    let plain = nested("");
+    let cases = [
+        ("Plain", plain.clone()),
+        ("Checked", nested("expect($seen)->not->toBeEmpty();")),
+        (
+            "Caught",
+            format!(
+                "try {{ {} }} catch (Throwable $e) {{ expect($e->getMessage())->toBe('a'); }}",
+                nested("intdiv(1, $b - 4);")
+            ),
+        ),
+        (
+            "Shared",
+            format!("$add = function () use (&$seen) {{ $seen[] = 1; }}; $add(); {plain}"),
+        ),
+        ("Compact", nested("$seen[] = compact('seen');")),
+        (
+            "Outer",
+            format!(
+                "foreach ([5, 6] as $c) {{ expect($c)->toBeGreaterThan(0); foreach ([1, 2] as $d) {{ {plain} if ($d === 2) continue 2; }} $seen[] = $c; }}"
+            ),
+        ),
+        (
+            "Jump",
+            format!(
+                "foreach ([5, 6] as $c) {{ expect($c)->toBeGreaterThan(0); {} }}",
+                nested("if ($b === 4) break 3;")
+            ),
+        ),
+    ];
+    for (name, body) in &cases {
         write(
             &base.join(format!("app/tests/Unit/{name}Test.php")),
             &format!(
-                "<?php\ntest('nested', function () {{\n    $seen = [];\n    for ($x = 0; $x < 3; $x++) {{\n        \
-                 for ($y = 0; $y < 3; $y++) {{\n            {body}\n        }}\n    }}\n    expect($seen)->toHaveCount(3);\n}});\n"
+                "<?php\ntest('nested', function () {{\n$seen = [];\n{body}\nexpect($seen)->toBeArray();\n}});\n"
             ),
         );
-    };
-    test("Plain", "$seen[md5((string) $x)] = strrev((string) $y);");
-    test(
-        "Checked",
-        "$seen[md5((string) $x)] = strrev((string) $y); expect($seen)->not->toBeEmpty();",
-    );
+    }
 
     let text = suite(base, "translate");
-    assert!(text.contains("Translated 2 files"), "{text}");
-    let plain = translated(base, "PlainTest");
-    assert!(!plain.contains("0i64..3i64"), "{plain}");
-    let checked = translated(base, "CheckedTest");
-    assert_eq!(checked.matches("0i64..3i64").count(), 2, "{checked}");
+    assert!(text.contains("Translated 7 files"), "{text}");
+    for (name, _) in &cases {
+        let path = base.join(format!("rust/Unit/{name}Test.rs"));
+        let code = std::fs::read_to_string(path).unwrap_or_default();
+        let whole = code.contains("return [$a ?? null");
+        assert!(!code.contains("$@"), "{name}: {code}");
+        // In the outer loop with checks, the loops inside it.
+        assert_eq!(whole, ["Plain", "Outer"].contains(name), "{name}: {code}");
+    }
 }
