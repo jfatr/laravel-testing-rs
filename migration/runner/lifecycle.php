@@ -5,6 +5,7 @@ namespace PestRustUnit;
 
 use Illuminate\Foundation\Testing\CachedState;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Testing\PendingCommand;
 use Pest\TestSuite;
 
@@ -121,7 +122,8 @@ trait UsesTemplateCopy
         $result = parent::artisan($command,$parameters);
         // Laravel would run it when nobody holds it any more.
         if ($result instanceof PendingCommand) $result = $result->run();
-        if ($result===0) Suite::keepMigrated($this->app);
+        // At the first query of a case, its clock and its fakes have reached the migrations and the seeders.
+        if ($result===0 && !RefreshDatabaseState::$lazilyRefreshed) Suite::keepMigrated($this->app);
         return $result;
     }
 }

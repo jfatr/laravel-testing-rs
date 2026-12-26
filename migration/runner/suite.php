@@ -249,7 +249,7 @@ final class Suite
     // Null when it could not be read.
     private static function savedStates(string $name): ?array
     {
-        return unserialize((string)@file_get_contents(getenv('UNIT_SUITE_QUEUE')."/$name"),['allowed_classes'=>false]) ?: null;
+        return @unserialize((string)@file_get_contents(getenv('UNIT_SUITE_QUEUE')."/$name"),['allowed_classes'=>false]) ?: null;
     }
 
     // [template]: whether this worker's databases still are what the template held when it was copied, or what
@@ -280,6 +280,8 @@ final class Suite
         try {
             foreach ($states as &$entry) {
                 $pdo = self::session($app,self::workerDatabase($entry[0],$token));
+                // The case can have a transaction open, whose locks this other session would wait for without end.
+                $pdo->exec("set lock_timeout = '1s'");
                 // migrate:fresh empties only this one.
                 if ($entry[0]===self::config()['database']) $entry[1] = TemplateState::capture($pdo);
                 elseif (!TemplateState::restore($pdo,$entry[1])) return;
@@ -288,7 +290,8 @@ final class Suite
         } catch (\PDOException) {
             return;
         }
-        file_put_contents(getenv('UNIT_SUITE_QUEUE')."/migrated-state-$token",serialize($states));
+        $path = getenv('UNIT_SUITE_QUEUE')."/migrated-state-$token";
+        if (@file_put_contents("$path.new",serialize($states))) rename("$path.new",$path);
     }
 
     // What TemplateState compares, of every suite database, or false when one of them cannot be compared.

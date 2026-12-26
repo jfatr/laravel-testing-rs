@@ -299,7 +299,8 @@ to migrate, once per process, the runner compares every table and the catalogs o
 the template, row version by row version (some milliseconds), and sets the sequences to their first
 values: cases that rolled back changed nothing else. After a case that committed a change Laravel
 migrates as always, and the next processes of that worker compare with what it left then, unless a
-case also changed the second database of the suite. It migrates too when `migrate:fresh` could build something else:
+case also changed the second database of the suite, or `LazilyRefreshDatabase` migrated inside a test,
+where the clock and the events can be the test's. It migrates too when `migrate:fresh` could build something else:
 
 - another seeder, `$dropViews` or `$dropTypes`
 - a test case with its own `artisan()` or its own version of the method that migrates, or with a
@@ -316,7 +317,7 @@ case also changed the second database of the suite. It migrates too when `migrat
 
 The `[[fresh]]` files always migrate. Put there a file whose test case changes, before Laravel
 migrates, something else that a migration or a seeder reads, such as a static property: the runner
-does not compare it. `bash migration/verify-template.sh` checks it on a PostgreSQL server of its
+does not compare it, and the next cases of that worker can start from the database that it built. `bash migration/verify-template.sh` checks it on a PostgreSQL server of its
 own.
 
 On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
