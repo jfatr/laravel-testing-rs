@@ -2392,6 +2392,7 @@ function dispatch(string $line): void
     $index = 1;
     while ($index < count($words)) $args[] = token($words,$index);
     try {
+        if (function_exists(__NAMESPACE__.'\collectWhenFull')) collectWhenFull();
         Registry::$browserSync?->beforeService();
         $id = (int)$words[0];
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);

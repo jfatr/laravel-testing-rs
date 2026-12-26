@@ -291,6 +291,11 @@ The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buf
 15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
+PHP looks for unreachable cycles of objects between cases, and not during one: while a case runs, nearly
+all it could look at is in use. A case that holds half of `memory` gets PHP's own collector back at its
+next step. One that fills the rest of it in a single step fails with PHP's `Allowed memory size`: raise
+`memory`, or set `"zend.enable_gc" = "1"` in `[ini]`, which leaves PHP's own collector on for all.
+
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.

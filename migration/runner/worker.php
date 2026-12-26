@@ -15,6 +15,7 @@ require_once __DIR__.'/functions.php';
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/permits.php';
 require_once __DIR__.'/clock.php';
+require_once __DIR__.'/memory.php';
 $slot = getenv('UNIT_OCTANE_SLOT');
 if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
 Suite::useWorkerDatabases($slot);
@@ -68,11 +69,8 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         PaginationState::resolveUsing($app);
     }
     // Collect unreachable applications before the next case builds routes and fixtures.
-    static $cases = 0;
-    if ($shared && ++$cases % (Suite::config()['reuse_postgres'] ? 8 : 4) === 0) {
-        gc_collect_cycles();
-        gc_mem_caches();
-    }
+    if ($shared) collectBetweenCases(Suite::config()['reuse_postgres'] ? 32 : 4);
+    pauseCollector();
     $path = Suite::source($case,$directory);
     if ($tia!==null) {
         Suite::noteReads(true);
