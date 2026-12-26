@@ -691,7 +691,8 @@ toBeInstanceOf check retains the original object.
 A test may call the classes that the application itself runs. `Illuminate` and
 a list of vetted classes always, and any other by what Composer says of it:
 
-- a namespace that the application's `composer.json` loads, outside `autoload-dev`;
+- a namespace that the application's `composer.json` loads, outside `autoload-dev`, or the one of a module
+  that a plugin of Composer adds to it, such as `wikimedia/composer-merge-plugin`;
 - a Laravel package that the application requires, outside `require-dev`: one that
   Laravel discovers, or that requires `illuminate/*` or another Laravel package,
   such as Livewire, Filament, Passport, Socialite or Cashier;

@@ -136,6 +136,17 @@ trait UnitPackages
             return $result;
         };
         $own = $folders($read("$root/composer.json")['autoload']['psr-4'] ?? [],$root,true);
+        // Those of its modules, which a plugin such as composer-merge-plugin adds from their own composer.json.
+        // Composer writes one line for each namespace.
+        $map = (string)@file_get_contents("$root/vendor/composer/autoload_psr4.php");
+        preg_match_all("~^\\s*'((?:[^'\\\\]|\\\\\\\\)+)' => array\\((.*)\\),$~m",$map,$lines,PREG_SET_ORDER);
+        foreach ($lines as [,$namespace,$paths]) {
+            $namespace = str_replace('\\\\','\\',$namespace);
+            if (isset($own[$namespace]) || !preg_match_all("~\\\$baseDir \\. '/([^']+)'~",$paths,$found)) continue;
+            // The tests of a module are of its autoload-dev.
+            $found = array_values(array_filter($found[1],static fn($path)=>!preg_match('~(?:^|/)tests(?:/|$)~i',$path)));
+            if ($found) $own += $folders([$namespace=>$found],$root,true);
+        }
         $installed = $read("$root/vendor/composer/installed.json");
         $development = array_flip($installed['dev-package-names'] ?? []);
         $all = $others = [];

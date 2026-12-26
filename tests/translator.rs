@@ -591,6 +591,8 @@ use Acme\Core\{Pure, Writes};
 use Acme\Panel\Panel;
 use Acme\Tools\{Cases, Tools};
 use Billing\Invoice;
+it('calls a module', function () { expect(\Shop\Cart\Cart::two())->toBe(2); });
+it('calls the tests of a module', function () { expect(\Shop\Cart\Tests\Cart::two())->toBe(2); });
 it('calls its own namespace', function () { expect(Invoice::two())->toBe(2); });
 it('calls a Laravel package', function () { expect(Tools::two())->toBe(2); });
 it('calls a package over a Laravel package', function () { expect(Panel::two())->toBe(2); });
@@ -610,6 +612,18 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
             r#"{"autoload": {"psr-4": {"App\\": "app/", "Billing\\": "packages/billing/src"}}}"#,
         ),
         ("vendor/composer/installed.json", &installed),
+        (
+            "vendor/composer/autoload_psr4.php",
+            "<?php\nreturn array(\n    'Shop\\\\Cart\\\\Tests\\\\' => array($baseDir . '/modules/cart/tests'),\n    'Shop\\\\Cart\\\\' => array($baseDir . '/modules/cart/src'),\n);\n",
+        ),
+        (
+            "modules/cart/src/Cart.php",
+            &class("Shop\\Cart", "Cart", ""),
+        ),
+        (
+            "modules/cart/tests/Cart.php",
+            &class("Shop\\Cart\\Tests", "Cart", ""),
+        ),
         (
             "packages/billing/src/Invoice.php",
             &class("Billing", "Invoice", ""),
@@ -646,6 +660,7 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
         ("vendor/dev/tool/src/Tool.php", &class("Dev", "Tool", "")),
     ]);
     for name in [
+        "a module",
         "its own namespace",
         "a Laravel package",
         "a package over a Laravel package",
@@ -657,6 +672,7 @@ it('gives its own class a variable to fill', function () { $rows = []; expect(In
     }
     let outside = "only application classes may be called";
     for (name, reason) in [
+        ("it calls the tests of a module", outside),
         (
             "it calls a library that writes files",
             "package class with direct effects",
