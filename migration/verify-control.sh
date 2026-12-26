@@ -554,6 +554,8 @@ for name in stored stored-older; do
     php migration/unit.php "$dest/$name.php" "$dest/$name"
     rustc --edition 2021 --test -D warnings "$dest/$name/tests.rs" -o "$dest/$name/run"
 done
+# The age of a file counts in seconds.
+sleep 1
 UNIT_BOOTSTRAP="$dest/stored-boot.php" "$dest/stored/run"
 if UNIT_BOOTSTRAP="$dest/stored-boot.php" "$dest/stored-older/run" > "$dest/stored.log" 2>&1; then exit 1; fi
 grep -q 'Expected a case-local temporary file' "$dest/stored.log"

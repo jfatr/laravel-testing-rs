@@ -349,8 +349,8 @@ final class PestCompiler
             '($args[0] < $args[1])' => 'lt',
             '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a > $b)($args[0],$args[1])' => 'gt',
             '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a < $b)($args[0],$args[1])' => 'lt',
-            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a >= $b)($args[0],$args[1])' => 'ge',
-            '(static fn($a,int|float|string|\\DateTimeInterface $b) => $a <= $b)($args[0],$args[1])' => 'le',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => atLeast($a,$b))($args[0],$args[1])' => 'ge',
+            '(static fn($a,int|float|string|\\DateTimeInterface $b) => atLeast($b,$a))($args[0],$args[1])' => 'le',
             '($args[0] >= $args[1])' => 'ge',
             default => preg_match('/^\\\\T_[A-Z_]+$/D',$symbol) && !$args ? 'token' : null,
         };

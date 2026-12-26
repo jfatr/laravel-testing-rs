@@ -581,9 +581,26 @@ fn validation_errors_need_a_field_and_a_message() {
     };
     assert!(holds("'name'") && holds("['name']") && holds("['name' => 'required']"));
     assert!(
+        holds("['name' => null]") && !holds("['name' => [null]]") && !holds("['email' => null]")
+    );
+    assert!(
         !holds("[]")
             && !holds("['name' => '']")
             && !holds("['name' => 'other']")
             && !holds("'email'")
     );
+}
+
+#[test]
+fn a_collection_sorts_as_in_php() {
+    let sort = |list: &str| {
+        rust_backend::php(
+            &format!("implode(' ', collect({list})->sort()->all())"),
+            Vec::new(),
+        )
+    };
+    assert_eq!(sort("['10', '9', '9.5']").unwrap(), text("9 9.5 10"));
+    assert_eq!(sort("['b', 'a', '']").unwrap(), text(" a b"));
+    // PHP's order of these depends on where they start.
+    assert!(sort("['10', '9a', '9']").is_err());
 }

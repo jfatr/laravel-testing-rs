@@ -5982,6 +5982,14 @@ pub mod rust_backend {
         Some(parts)
     }
 
+    // Some months or years later. PHP keeps the day: a month after January 31 is March 3, or 2 in a leap year.
+    fn on_the_calendar(start: laravel::time::Timestamp, span: laravel::time::Span) -> Result<laravel::time::Timestamp> {
+        use laravel::time::ToSpan;
+        let start = start.to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
+        let days = (i64::from(start.day()) - 1).days();
+        Ok(start.checked_sub(days)?.checked_add(span)?.checked_add(days)?.timestamp())
+    }
+
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".
     fn time_method(time: &str, name: &str, args: &[Value]) -> Result<Value> {
         let parsed = parse_time(time)?;
@@ -6010,11 +6018,7 @@ pub mod rust_backend {
             };
             let amount = if name.starts_with("sub") { -amount } else { amount };
             let span = if unit == "Month" { amount.months() } else { amount.years() };
-            // PHP keeps the day: a month after January 31 is March 3, or 2 in a leap year.
-            let start = parsed.to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
-            let days = i64::from(start.day()) - 1;
-            let moved = start.checked_sub(days.days())?.checked_add(span)?.checked_add(days.days())?;
-            return Ok(text(&format_time(moved.timestamp())));
+            return Ok(text(&format_time(on_the_calendar(parsed, span)?)));
         }
         let amount = match args.first() {
             Some(Int(n)) => *n,
@@ -6211,6 +6215,8 @@ pub mod rust_backend {
                                     key => {
                                         let messages = match value {
                                             Array(messages) => messages.iter().map(|(_, message)| string(message)).collect::<Result<_>>()?,
+                                            // Any message: Laravel looks for the field alone.
+                                            Null => Vec::new(),
                                             message => vec![string(message)?],
                                         };
                                         expected.push((string(key)?, messages));
@@ -6308,7 +6314,11 @@ pub mod rust_backend {
                         "year" => amount.years(),
                         _ => return Err(format!("$this->travel()->{name}()").into()),
                     };
-                    app()?.travel(span);
+                    if matches!(name, "month" | "months" | "year" | "years") {
+                        app()?.travel_to(on_the_calendar(laravel::now().timestamp(), span)?);
+                    } else {
+                        app()?.travel(span);
+                    }
                     return Ok(Null);
                 }
             }
@@ -6441,14 +6451,10 @@ pub mod rust_backend {
                     Array(items.iter().enumerate().map(|(i, (_, item))| Ok((Int(i as i64), model_path(item, &segments)?))).collect::<Result<_>>()?)
                 }
                 ("sort", []) => {
-                    let mut sorted = items.clone();
-                    sorted.sort_by(|(_, a), (_, b)| compare(a, b));
-                    Array(sorted)
+                    Array(sorted(items, false)?)
                 }
                 ("sortDesc", []) => {
-                    let mut sorted = items.clone();
-                    sorted.sort_by(|(_, a), (_, b)| compare(b, a));
-                    Array(sorted)
+                    Array(sorted(items, true)?)
                 }
                 ("first", []) => items.first().map_or(Null, |(_, item)| item.clone()),
                 ("last", []) => items.last().map_or(Null, |(_, item)| item.clone()),
@@ -6463,10 +6469,26 @@ pub mod rust_backend {
         Err(format!("->{name}() of {}", shown(target)).into())
     }
 
+    // PHP has no single order for numbers with other texts: "10" < "9a" < "9" is not "10" < "9".
+    fn sorted(items: &[(Value, Value)], descending: bool) -> Result<Vec<(Value, Value)>> {
+        let number = |value: &Value| match value {
+            Int(_) | Float(_) => true,
+            Text(bytes) => Number::read(bytes).is_some_and(|number| !number.overflows),
+            _ => false,
+        };
+        let word = |value: &Value| matches!(value, Text(bytes) if Number::read(bytes).is_none());
+        if !items.iter().all(|(_, item)| number(item)) && !items.iter().all(|(_, item)| word(item)) {
+            return Err("the order of these values".into());
+        }
+        let mut items = items.to_vec();
+        items.sort_by(|(_, a), (_, b)| if descending { compare(b, a) } else { compare(a, b) });
+        Ok(items)
+    }
+
     fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
         match (a, b) {
             (Int(x), Int(y)) => x.cmp(y),
-            (Text(x), Text(y)) => x.cmp(y),
+            (Text(x), Text(y)) => text_order(x, y).unwrap_or(std::cmp::Ordering::Equal),
             _ => a.number().ok().partial_cmp(&b.number().ok()).unwrap_or(std::cmp::Ordering::Equal),
         }
     }

@@ -2363,11 +2363,14 @@ pub fn has_path(value: &Value, path: &str) -> bool {
         match value {
             Array(items) if !items.is_empty() => items.iter().any(|(key, item)| {
                 let key = String::from_utf8_lossy(&key.clone().concat_bytes().unwrap_or_default()).into_owned();
-                let key = if before.is_empty() { key } else { format!("{before}.{key}") };
-                dotted(item, &key, found)
+                dotted(item, &format!("{before}{key}."), found)
             }),
-            _ => found(before),
+            _ => found(before.strip_suffix('.').unwrap_or(before)),
         }
+    }
+    // Laravel makes a list of a body that is a single value, or fails with a TypeError.
+    if !matches!(value, Array(_)) {
+        return *value != Null && (!path.contains('*') && value.truthy() || path.contains('*') && has_path(&Array(vec![(Int(0), value.clone())]), path));
     }
     if !path.contains('*') {
         return entry(value, path).is_some();
@@ -2429,6 +2432,7 @@ pub fn loosely(actual: &Value, expected: &Value) -> bool {
                 let digits = |value: &Value| matches!(value, Text(bytes) if !bytes.iter().any(|b| matches!(b, b'.' | b'e' | b'E')));
                 match (read(actual), read(expected)) {
                     (Some((Some(a), _)), Some((Some(b), _))) => a == b,
+                    (Some((_, a)), Some((_, b))) if a == b && a.is_infinite() => false,
                     (Some((_, a)), Some((_, b))) => a == b && !(digits(actual) && digits(expected)),
                     _ => false,
                 }

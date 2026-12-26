@@ -2193,10 +2193,11 @@ function withoutEntry(mixed $items, array $keys): mixed
     return $items;
 }
 
-// PHPUnit's "greater than or equal". It takes two texts as texts to tell whether they are equal: "10.0" is not "10".
+// PHPUnit's "greater than or equal". Its equality is not that of PHP: the text "10.0" is not "10", nor an object 1.
 function atLeast(mixed $a, mixed $b): bool
 {
-    return \is_string($a) && \is_string($b) ? $a===$b || $a>$b : $a>=$b;
+    if (\is_int($a) && \is_int($b)) return $a>=$b;
+    return $a>$b || (new \PHPUnit\Framework\Constraint\IsEqual($b))->evaluate($a,'',true);
 }
 
 // The matchers of Pest that need PHP for these operands. $want is a list for those with two.

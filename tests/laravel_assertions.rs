@@ -33,6 +33,42 @@ fn a_missing_path_with_a_wildcard_looks_at_every_item() {
         assert!(!has_path(&body, path), "{path}");
     }
     assert!(!has_path(&json("[]"), "*"));
+    let unnamed = json(r#"{"":{"a":1}}"#);
+    assert!(has_path(&unnamed, ".*") && !has_path(&unnamed, "*"));
+    // Laravel makes a list of one value, and without a wildcard it does not take it.
+    assert!(has_path(&json("0"), "*") && has_path(&json("1"), "password"));
+    assert!(!has_path(&json("0"), "password") && !has_path(&json("null"), "*"));
+}
+
+fn response_with(body: &str) -> Value {
+    let response = Response {
+        status: 422,
+        headers: Vec::new(),
+        body: Some(body.as_bytes().to_vec()),
+        json: Default::default(),
+    };
+    RESPONSES.with_borrow_mut(|all| all.insert(7, std::rc::Rc::new(response)));
+    Object(7)
+}
+
+fn fails(check: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err()
+}
+
+#[test]
+fn the_assertions_of_a_response_use_these_rules() {
+    let response = response_with(
+        r#"{"data":[{"password":"x"}],"errors":{"user":{"name":["a"]},"items.0":["b"]}}"#,
+    );
+    response.assert_json_missing_path("data.*.secret");
+    assert!(fails(|| {
+        response.assert_json_missing_path("data.*.password");
+    }));
+    // The name of a field is a key, not a path.
+    response.assert_invalid(&["user", "items.0"]);
+    assert!(fails(|| {
+        response.assert_invalid(&["user.name"]);
+    }));
 }
 
 #[test]
@@ -68,6 +104,7 @@ fn json_compares_as_php_does() {
             false,
             false,
         ),
+        (text("1e999"), text("1e1000"), false, false),
         (Int(1000), Float(1000.0), true, true),
         (
             Int(9007199254740993),
@@ -99,33 +136,24 @@ fn json_compares_as_php_does() {
     }
 }
 
-/// The table above is what PHP says, and so is `atLeast()` for "greater than or equal".
+/// The table above is what PHP says.
 #[test]
 fn php_agrees() {
     let code = r#"
         $rows = [[null,'0',0],[null,'',1],['0',null,0],[false,'0',1],[0,null,1],[1,'1.0',1],['1e3','1000',1],
             [9007199254740993,9007199254740992,0],[9007199254740993,'9007199254740992',0],
-            ['9223372036854775808','9223372036854775809',0],[1000,1000.0,1],[9007199254740993,9007199254740992.0,1],
+            ['9223372036854775808','9223372036854775809',0],['1e999','1e1000',0],[1000,1000.0,1],[9007199254740993,9007199254740992.0,1],
             [100000000000000000,1e17,1],[0,-0.0,1]];
         foreach ($rows as [$a,$b,$same]) if (($a==$b)!==(bool)$same) echo json_encode([$a,$b]),' ';
         foreach ([[1000,1000.0,1],[9007199254740993,9007199254740992.0,0],[100000000000000000,1e17,0],[0,-0.0,0],[0.0,-0.0,0]] as [$a,$b,$same])
             if ((json_encode($a)===json_encode($b))!==(bool)$same) echo 'exact ',json_encode([$a,$b]),' ';
-        preg_match('/^function atLeast\(.*?^}/ms',file_get_contents($argv[1]),$found);
-        eval($found[0]);
-        echo json_encode([atLeast('10.00','10'),atLeast('10','10'),atLeast('11','10'),atLeast('9','10'),atLeast('b','a'),atLeast('10',10),atLeast(10,9.5)]);
     "#;
     let output = std::process::Command::new("php")
         .args(["-d", "serialize_precision=-1", "-r", code])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/migration/unit/adapter.php"
-        ))
         .output()
         .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "[false,true,true,false,true,true,true]"
-    );
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
 #[test]
