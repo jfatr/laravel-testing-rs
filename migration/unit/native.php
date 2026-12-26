@@ -3,6 +3,15 @@ declare(strict_types=1);
 
 use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 
+/** PHP refuses an arrow function after |> without parentheses, and the printer of the parser can leave them out. */
+final class UnitPrinter extends PhpParser\PrettyPrinter\Standard
+{
+    protected function pExpr_BinaryOp_Pipe(E\BinaryOp\Pipe $node, int $precedence, int $lhsPrecedence): string
+    {
+        return '(('.$this->p($node->left).') |> ('.$this->p($node->right).'))';
+    }
+}
+
 // Application fixtures often loop in pure PHP: a map() callback, a row builder or
 // a helper called thousands of times. Crossing the bridge for every step costs far
 // more than the step. Keep such a body in PHP when it makes no check, touches no
@@ -296,6 +305,12 @@ trait UnitNative
                 if (!is_string($n->name)) return false;
                 $read[$n->name]=true;
             }
+            if (called($n,['extract','get_defined_vars'])) return false;
+            // compact('name') reads the local of that name.
+            if (called($n,['compact'])) foreach ($n->args as $argument) {
+                if (!($argument->value ?? null) instanceof S\String_ || $argument->name) return false;
+                $read[$argument->value->value]=true;
+            }
             if (isset($inner[spl_object_id($n)])) continue;
             $targets=[];
             if ($n instanceof E\Variable) {
@@ -330,9 +345,13 @@ trait UnitNative
         foreach ($inputs as $i=>$name)
             $stmts[]=new T\Expression(new E\Assign(new E\Variable($name),new E\ArrayDimFetch($args,new S\Int_($i))));
         if ($checked) array_unshift($stmts,new T\Expression(new E\Assign(new E\Variable('__checks'),new S\Int_(0))));
-        $stmts[]=$loop;
+        // What it wrote before an exception stays written for the catch, which is of Rust.
+        $caught=$this->tries>0 && $outputs;
+        if ($caught) {
+            $stmts[]=new T\TryCatch([$loop],[new T\Catch_([new Name\FullyQualified('Throwable')],new E\Variable('__error'))]);
+        } else $stmts[]=$loop;
         $stmts[]=new T\Return_(new E\Array_(array_map(static fn($name)=>new PhpParser\Node\ArrayItem(
-            new E\BinaryOp\Coalesce(new E\Variable($name),new E\ConstFetch(new Name('null')))),$outputs)));
+            new E\BinaryOp\Coalesce(new E\Variable($name),new E\ConstFetch(new Name('null')))),$caught ? [...$outputs,'__error'] : $outputs)));
         $fn=new E\Closure(['params'=>[new PhpParser\Node\Param($args,null,new Identifier('array'))],'stmts'=>$stmts]);
         $code=$this->nativeCode($fn,$self);
         if ($code===null) return false;
@@ -351,6 +370,11 @@ trait UnitNative
             $this->lines[]="let $local = $result.get(&Int($i))?;";
             $this->assignLocal($name,$local);
             unset($this->callbackOutputs['$'.$name],$this->fixtureReceivers['$'.$name],$this->fixtureReceivers['call:$'.$name]);
+        }
+        if ($caught) {
+            $local='_native_'.count($this->lines);
+            $this->lines[]="let $local = $result.get(&Int(".count($outputs).'))?;';
+            $this->invoke('(static function($error) { if ($error) throw $error; })($args[0])',[$local.'.clone()']);
         }
         return true;
     }
@@ -574,7 +598,7 @@ trait UnitNative
             $copy=(new PhpParser\NodeTraverser($visitor))->traverse($copy)[0];
         } catch (DomainException) { return null; }
         foreach ($finder->find([$copy],static fn()=>true) as $n) $n->setAttribute('comments',[]);
-        $printer=new PhpParser\PrettyPrinter\Standard;
+        $printer=new UnitPrinter;
         return $copy instanceof T\Function_ ? $printer->prettyPrint([$copy]) : $printer->prettyPrintExpr($copy);
     }
 }

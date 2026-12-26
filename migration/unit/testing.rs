@@ -379,6 +379,16 @@ impl Php {
         self
     }
 
+    // Whether the parenthesis that opens the expression closes at its end.
+    fn _in_parentheses(&self) -> bool {
+        let mut depth = 0;
+        self.code.starts_with('(')
+            && self.code.char_indices().all(|(at, c)| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth > 0 || at + 1 == self.code.len()
+            })
+    }
+
     fn _operator_of(mut self, value: Php, end: &str) -> Php {
         self._add("", value);
         self._then(end)
@@ -801,7 +811,13 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        self.attr(name)._operator(" = ", value.into())
+        let on = self.as_php();
+        // PHP does not write in `(new Company())->name`: a function has the object in a variable.
+        if on._in_parentheses() {
+            let code = format!("(static fn($on, $value) => $on->{name} = $value)");
+            return Php::function(&code, vec![("", on), ("", value.into())]);
+        }
+        on.attr(name)._operator(" = ", value.into())
     }
     /// A method by its name in PHP.
     fn call(&self, name: &str, args: Vec<(&str, Php)>) -> Php {

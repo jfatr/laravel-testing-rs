@@ -111,3 +111,16 @@ describe('an Error of PHP', function () {
         expect(fn () => (new Box(2))->check(9))->toThrow(LogicException::class);
     });
 });
+
+describe('what runs in PHP', function () {
+    test('compact in a loop within another', function () { $n = 4; $l = []; for ($i = 0; $i < 2; $i++) { foreach ([1, 2] as $x) { $l[] = compact('n') + ['x' => abs($x) + max($i, 0) + min($x, 9)]; } } expect($l[3])->toBe(['n' => 4, 'x' => 5]); });
+    test('a pipe in a loop within another', function () { $l = []; $b = new Box(2); for ($i = 0; $i < 2; $i++) { foreach ([1, 2] as $x) { $l[] = $b->check($x) + abs($i); $l[] = match (true) { $x > 1 => (string) ($i * 3 % 97 |> (fn (int $p) => $p * 2) |> (fn ($p) => $p - 1)), default => $b->label() }; } } expect($l)->toBe([2, 'box:2', 4, '-1', 3, 'box:2', 5, '5']); });
+    test('a loop within another that an exception ends', function () { $l = []; try { foreach ([1, 2] as $x) { foreach ([3, 0] as $y) { $l[] = abs($x) + max($y, 1) + min(1, $y); $l[] = intdiv(6, $y); } } } catch (Throwable $e) { $l[] = $e->getMessage(); } expect($l)->toBe([5, 2, 2, 'Division by zero']); });
+    test('a loop within another that an exception ends, compared with the value before it', function () {
+        $l = [];
+        try { foreach ([1, 2] as $x) { foreach ([3, 0] as $y) { $l[] = abs($x) + max($y, 1) + min(1, $y); $l[] = $x % $y; } } } catch (Throwable $e) { $l[] = 'end'; }
+        expect($l)->toBe(['end']);
+    });
+    test('a float in a text', function () { $s = 0 . 1.5 . true . null . 2.0; expect($s)->toBe('01.512'); });
+    test('a property of an object that nothing else uses', function () { $v = 1; collect([2, -2])->each(function (int $x) use (&$v) { $b = new Box(tag: 'a', n: $x); $b->items = [9, 1]; $v += $x; }); expect($v)->toBe(1); });
+});

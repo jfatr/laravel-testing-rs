@@ -266,6 +266,7 @@ impl Value {
         match self {
             Text(bytes) => Ok(bytes),
             Int(n) => Ok(n.to_string().into_bytes()),
+            Float(n) => Ok(php_float(n).into_bytes()),
             Bool(true) => Ok(vec![b'1']),
             Bool(false) | Null => Ok(Vec::new()),
             _ => Err("unsupported concatenation operand".into()),
