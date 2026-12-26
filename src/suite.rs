@@ -404,7 +404,22 @@ fn options(args: &[String]) -> Result<Options> {
 /// later run finds the lock of the folder free.
 struct Temporary {
     folder: tempfile::TempDir,
-    _alive: fs::File,
+    alive: fs::File,
+}
+
+impl Drop for Temporary {
+    // A run that broke can have PHP processes that still write here: without the lock they end.
+    fn drop(&mut self) {
+        let _ = self.alive.unlock();
+        for _ in 0..40 {
+            match fs::remove_dir_all(self.path()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => return,
+            }
+        }
+    }
 }
 
 impl Temporary {
@@ -417,10 +432,7 @@ impl Temporary {
         let folder = tempfile::Builder::new().prefix(prefix).tempdir()?;
         let alive = fs::File::create(folder.path().join(Self::ALIVE))?;
         alive.lock().context("Cannot lock the run")?;
-        Ok(Temporary {
-            folder,
-            _alive: alive,
-        })
+        Ok(Temporary { folder, alive })
     }
 
     fn path(&self) -> &Path {
