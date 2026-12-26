@@ -915,6 +915,20 @@ final class Suite
 
     private static ?string $test = null; // of the case that runs
     public static bool $writes = false; // whether it can write in the application's folders
+    private static ?\Closure $waits = null; // waits for the others that write, once
+    private static mixed $permit = null;
+
+    // Before a case writes in the application's folders: the others of its file that do it wait until it ends.
+    public static function writing(): void
+    {
+        self::$permit ??= self::$waits?->__invoke();
+    }
+
+    public static function endWriting(): void
+    {
+        if (self::$permit) release(self::$permit);
+        self::$permit = null;
+    }
 
     public static function currentTest(): string
     {
@@ -945,8 +959,17 @@ final class Suite
     public static function loadSupport(string $case, string $directory): void
     {
         $test = self::source($case,$directory);
+        self::endWriting(); // One without a test case has no end of its own.
         self::$test = $test;
-        self::$writes = self::file($case,$directory)['writes'] ?? false;
+        ['writes'=>$writes,'path'=>$path] = self::file($case,$directory)+['writes'=>false];
+        self::$writes = (bool)$writes;
+        // The others have the permit from their start (permits.php).
+        self::$waits = $writes!==true ? null : static function () use ($case,$path) {
+            caseClock(null);
+            $permit = permit((string)getenv('UNIT_SUITE_QUEUE'),'writes-'.hash('xxh64',$path),1);
+            caseClock($case);
+            return $permit;
+        };
         foreach (self::file($case,$directory)['loads'] ?? [] as $file) {
             // The test file itself, whose data sets, functions or classes PHP has.
             if ($file===$test) {

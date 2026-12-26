@@ -342,8 +342,8 @@ have one, the translation asks Pest for the names of the rows, and each case tak
 from PHP when it runs. When the rows are others by then, the case fails and says to translate the file
 again: `suite translate tests/Feature/ExampleTest.php`.
 
-A test file that writes in the application's folders, such as `resource_path()`, runs its cases one at a time,
-unless a `[[limits]]` says something else.
+The cases of a file that write in the application's folders, such as `resource_path()`, run one at a time, unless
+a `[[limits]]` says something else. When it writes with the `File` facade, so do all the cases of the file.
 
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);

@@ -15,10 +15,12 @@ function caseLimits(array $report): array
             if (!$limit['tests'] || in_array($name,$limit['tests'],true)) $limits[$case['rust']] = [$limit['group'],$limit['max']];
         }
     }
-    // The cases of a file that writes in the application's folders run one after another.
+    // The cases of a file that writes in the application's folders run one after another. Of those that Rust runs,
+    // only the ones that do it: Suite::writing().
+    $whole = array_fill_keys($report['whole'] ?? [],true);
     foreach ($report['cases'] as $case) {
         $file = $report['files'][$case['file']];
-        if ($file['writes'] ?? false) $limits[$case['rust']] ??= ['writes-'.hash('xxh64',$file['path']),1];
+        if (($file['writes'] ?? false)==='all' || (($file['writes'] ?? false) && isset($whole[$case['rust']]))) $limits[$case['rust']] ??= ['writes-'.hash('xxh64',$file['path']),1];
     }
     return $limits;
 }

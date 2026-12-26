@@ -105,6 +105,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
             $test->close();
         } finally {
             if ($permit) release($permit);
+            Suite::endWriting();
             if ($tia!==null) $record($path);
         }
     });

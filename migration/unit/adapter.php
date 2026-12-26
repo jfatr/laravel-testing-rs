@@ -1484,9 +1484,11 @@ final class TemporaryFiles
     {
         if (!class_exists(Suite::class,false) || !Suite::$writes) return false;
         $root = realpath(Suite::root()).'/';
-        return str_starts_with($path,$root) && !preg_match('~\A(?:vendor|node_modules|\.git)/|(?:^|/)\.\.?(?:/|$)|\x00~',substr($path,strlen($root))) && !is_link($path) &&
+        $own = str_starts_with($path,$root) && !preg_match('~\A(?:vendor|node_modules|\.git)/|(?:^|/)\.\.?(?:/|$)|\x00~',substr($path,strlen($root))) && !is_link($path) &&
             // Its folder can be one that the test makes next.
             (!is_dir(dirname($path)) || realpath(dirname($path))===dirname($path));
+        if ($own) Suite::writing();
+        return $own;
     }
 
     // File writes of a helper that stays in PHP. Same roots as the application.
