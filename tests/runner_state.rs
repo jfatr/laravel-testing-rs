@@ -1,5 +1,6 @@
 #![cfg(unix)]
-//! The record of the order of the cases, with the numbers that a seed gives.
+//! What `suite bisect` asks of the PHP process of a case: the picture of its state, and to give back
+//! the values of another picture. And the record of the order, with the numbers that a seed gives.
 use std::path::Path;
 use std::process::Command;
 
@@ -67,6 +68,75 @@ fn php(files: &[&str], code: &str) -> String {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && errors.is_empty(), "{errors}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+const POLLUTE: &str = "
+    ini_set('precision','3'); putenv('LEAK=1'); $_SERVER['LEAK'] = 1; date_default_timezone_set('Asia/Tokyo');
+    umask(0077); $GLOBALS['leak'] = 1; App\\Box::$name = 'Ana'; App\\Box::$list[] = 2; App\\Box::$clock = new DateTime('2001-01-01');
+    App\\Box::count(); mb_internal_encoding('ISO-8859-1'); libxml_use_internal_errors(true);
+    set_error_handler(fn () => false); file_put_contents('storage/leak.txt','x');";
+
+#[test]
+fn a_picture_has_what_a_case_changed() {
+    let code = format!(
+        "$app = new Illuminate\\Foundation\\Application;
+        $clean = PestRustUnit\\State::take($app);
+        {POLLUTE}
+        $dirty = PestRustUnit\\State::take($app);
+        foreach ($clean+$dirty as $name=>$_) if (($clean[$name]['text'] ?? null)!==($dirty[$name]['text'] ?? null)) $names[] = $name;
+        sort($names);
+        echo implode(\"\\n\",$names);"
+    );
+    let found = php(&["state.php"], &code);
+    let names: Vec<&str> = found.lines().collect();
+    assert_eq!(
+        names,
+        [
+            "$_SERVER LEAK",
+            "environment LEAK",
+            "error handler",
+            "file storage/leak.txt",
+            "global $clean",
+            "global $leak",
+            "ini date.timezone",
+            "ini internal_encoding",
+            "ini precision",
+            "libxml_use_internal_errors",
+            "mb_internal_encoding",
+            "static $count of App\\Box::count()",
+            "static App\\Box::$clock",
+            "static App\\Box::$list",
+            "static App\\Box::$name",
+            "time zone",
+            "umask",
+        ]
+        .into_iter()
+        .filter(|name| names.contains(name) || !name.starts_with("ini "))
+        .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_picture_gives_back_only_the_names_asked() {
+    // Through visit(), as the worker does, from the file of another process.
+    let code = format!(
+        "$app = new Illuminate\\Foundation\\Application;
+        file_put_contents('clean.json',json_encode(PestRustUnit\\State::take($app)));
+        {POLLUTE}
+        $names = ['ini precision','environment LEAK','\\$_SERVER LEAK','time zone','umask','global \\$leak','static App\\\\Box::\\$name','static App\\\\Box::\\$clock','mb_internal_encoding','libxml_use_internal_errors'];
+        $names = array_map(stripslashes(...),str_replace('App\\\\','App\\\\\\\\',$names));
+        file_put_contents('order.json',json_encode(['case'=>'case_f0_1','batch'=>'A','save'=>null,'from'=>'clean.json','restore'=>$names]));
+        putenv('UNIT_STATE=order.json');
+        PestRustUnit\\State::visit('case_f0_0','/x/A',$app);
+        echo ini_get('precision'),' ';
+        PestRustUnit\\State::visit('case_f0_1','/x/A',$app);
+        echo json_encode([ini_get('precision'),getenv('LEAK'),isset($_SERVER['LEAK']),date_default_timezone_get(),umask()===0077,isset($GLOBALS['leak']),
+            App\\Box::$name,App\\Box::$clock,mb_internal_encoding(),libxml_use_internal_errors(),App\\Box::$list]);"
+    );
+    let found = php(&["state.php"], &code);
+    // The list was not asked for.
+    let expected = r#"3 ["14",false,false,"UTC",false,false,null,null,"UTF-8",false,[1,2]]"#;
+    assert_eq!(found, expected);
 }
 
 #[test]

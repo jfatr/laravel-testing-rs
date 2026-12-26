@@ -1,7 +1,7 @@
 //! The order of a run: `--shuffle` and `--seed`, and the record of what each worker ran, one case
-//! after another.
+//! after another, that `suite bisect` reads.
 use super::{Cases, Options, Outcome, Suite, cases, digest_text, read_json};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 pub struct Sequence(pub Vec<(usize, Vec<String>)>);
 
 impl Sequence {
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|(_, cases)| cases.len()).sum()
+    }
+
     // The pools read the cases of batch N in `cases-N`. Returns the order of the batches.
     pub fn write(&self, queue: &Path) -> Result<Vec<usize>> {
         for (index, cases) in &self.0 {
@@ -84,7 +88,7 @@ pub struct Process {
     pub at: Vec<u64>,
 }
 
-/// A run that ended.
+/// A run that ended, as `suite bisect` needs it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub version: u32,
@@ -215,6 +219,16 @@ pub fn records(output: &Path) -> Result<Vec<PathBuf>> {
     found.sort();
     found.reverse();
     Ok(found)
+}
+
+pub fn read(path: &Path) -> Result<Record> {
+    let value = read_json(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    ensure!(
+        value["version"] == VERSION,
+        "{} is of another version of the tool: run the suite again",
+        path.display()
+    );
+    serde_json::from_value(value).with_context(|| format!("Invalid {}", path.display()))
 }
 
 #[cfg(test)]

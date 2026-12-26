@@ -3,6 +3,7 @@
 // their configuration (laravel-testing.toml) and a hook file.
 use crate::{codegen, impact, migration, source, tia};
 
+mod bisect;
 mod order;
 mod rust;
 mod shard;
@@ -20,8 +21,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|bisect|rust [TEST_FILE_OR_FOLDER]... \
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,8 +258,12 @@ struct Options {
     shuffle: bool,
     /// What the random numbers of PHP, and --shuffle, come from. Each run takes a new one.
     seed: Option<u64>,
+    /// The record of a run that `bisect` reads, instead of the last ones of the output folder.
+    order: Option<PathBuf>,
     /// The only cases of some files that --failed runs.
     cases: Cases,
+    /// The case that `bisect` looks into.
+    victim: Option<String>,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -273,6 +278,7 @@ fn options(args: &[String]) -> Result<Options> {
             "pipeline",
             "contexts",
             "impact",
+            "bisect",
             "rust"
         ]
         .contains(&phase.as_str()),
@@ -302,10 +308,17 @@ fn options(args: &[String]) -> Result<Options> {
         fixed_timings: false,
         shuffle: false,
         seed: None,
+        order: None,
         cases: Cases::new(),
+        victim: None,
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
+            if o.phase == "bisect" {
+                ensure!(o.victim.is_none(), "suite bisect takes one case");
+                o.victim = Some(flag.clone());
+                continue;
+            }
             o.only.push(flag.clone());
             continue;
         }
@@ -339,6 +352,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--timeout" => o.timeout = Some(value.parse()?),
             "--retries" => o.retries = value.parse()?,
             "--seed" => o.seed = Some(value.parse()?),
+            "--order" => o.order = Some(value.into()),
             "--shard" => o.shard = Some(shard::parse(value)?),
             "--only" => o.only.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
@@ -368,6 +382,14 @@ fn options(args: &[String]) -> Result<Options> {
     ensure!(
         !o.shuffle && o.seed.is_none() || ["test", "run", "pipeline"].contains(&o.phase.as_str()),
         "--shuffle and --seed go with `suite test`, `run` and `pipeline`"
+    );
+    ensure!(
+        o.phase != "bisect" || o.victim.is_some(),
+        "suite bisect needs a case: `<test file>: <name>`, or a part of it that only that case has"
+    );
+    ensure!(
+        o.order.is_none() || o.phase == "bisect",
+        "--order goes with `suite bisect`"
     );
     // What --tia selects depends on the map and the git history of each machine.
     ensure!(
@@ -2837,7 +2859,16 @@ struct Execution {
     remembered: Result<()>,
 }
 
-fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Execution> {
+// `sequence`: only these cases, in their order, and nothing is printed.
+fn execute(
+    suite: &Suite,
+    o: &Options,
+    output: &Path,
+    pipeline: bool,
+    sequence: Option<&order::Sequence>,
+    env: &[(&str, &Path)],
+) -> Result<Execution> {
+    let quiet = sequence.is_some();
     let config = &suite.config;
     let history = read_timings(o.timings.as_deref());
     // How many cases, and how long they take one after another.
@@ -2856,10 +2887,18 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
     let (mut order, mut priorities, covered) = plan(suite, &history, workers / pools)?;
     let queue = Temporary::new("suite-")?;
     let seed = o.seed.unwrap_or_else(order::new_seed);
-    report_line(&format!("Durations known for {covered}/{cases} cases."));
-    report_line(&order::told(o.shuffle, seed, workers));
-    if o.shuffle {
-        order = order::shuffled(suite, seed)?.write(queue.path())?;
+    if !quiet {
+        report_line(&format!("Durations known for {covered}/{cases} cases."));
+        report_line(&order::told(o.shuffle, seed, workers));
+    }
+    let shuffled = match sequence {
+        Some(_) => None,
+        None if o.shuffle => Some(order::shuffled(suite, seed)?),
+        None => None,
+    };
+    let mut asked = None;
+    if let Some(sequence) = sequence.or(shuffled.as_ref()) {
+        (order, asked) = (sequence.write(queue.path())?, Some(sequence.len()));
         priorities.clear();
     }
     // What the application writes to the temporary directory goes away with the run.
@@ -2979,6 +3018,7 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
         .env("UNIT_SUITE", &settings_path)
         .env("UNIT_SUITE_ALIVE", &alive_path)
         .env("UNIT_SUITE_SEED", seed.to_string())
+        .env_remove("UNIT_STATE")
         .env("DB_DATABASE", &config.database)
         .env_remove("UNIT_OCTANE_CONTEXT")
         .env_remove("UNIT_TIA_DIR")
@@ -2988,6 +3028,7 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
         .arg(suite.asset("runner/run.php"))
         .arg(queue.path())
         .args(&binaries);
+    command.envs(env.iter().copied());
     if pipeline {
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
@@ -3012,7 +3053,7 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
     let finished = std::sync::atomic::AtomicBool::new(false);
     let (status, followed, built) = std::thread::scope(|scope| {
         // Show the log as the batches finish, not only at the end of the run.
-        let follower = scope.spawn(|| follow(&log_path, &finished, readable));
+        let follower = (!quiet).then(|| scope.spawn(|| follow(&log_path, &finished, readable)));
         let builder = pipeline.then(|| {
             // Leave CPU for PHP and the database while rustc runs.
             let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
@@ -3031,10 +3072,12 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
         });
         let status = command.status().context("Cannot start php");
         finished.store(true, Ordering::SeqCst);
-        follower.thread().unpark();
-        let followed = follower
-            .join()
-            .unwrap_or_else(|_| bail!("The log thread panicked"));
+        let followed = follower.map_or(Ok(()), |follower| {
+            follower.thread().unpark();
+            follower
+                .join()
+                .unwrap_or_else(|_| bail!("The log thread panicked"))
+        });
         let built = builder.map_or(Ok(()), |builder| {
             builder
                 .join()
@@ -3053,19 +3096,22 @@ fn execute(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<
     let completed = (0..suite.batches.len())
         .filter(|i| queue.path().join(format!("{i}.time")).is_file())
         .count();
-    let expected: usize = suite
-        .batches
-        .iter()
-        .map(|b| {
-            read_json(&b.join("report.json")).map(|m| m["cases"].as_array().map_or(0, Vec::len))
-        })
-        .sum::<Result<usize>>()?;
+    let expected: usize = match asked {
+        Some(asked) => asked,
+        None => suite
+            .batches
+            .iter()
+            .map(|b| {
+                read_json(&b.join("report.json")).map(|m| m["cases"].as_array().map_or(0, Vec::len))
+            })
+            .sum::<Result<usize>>()?,
+    };
     let success = status.success()
         && completed == suite.batches.len()
         && outcome.failed.is_empty()
         && outcome.passed + outcome.skipped == expected;
-    if let Err(error) = order::keep(suite, o, output, queue.path(), seed, &outcome) {
-        println!("::warning::Cannot keep the order of this run: {error:#}");
+    if !quiet && let Err(error) = order::keep(suite, o, output, queue.path(), seed, &outcome) {
+        println!("::warning::Cannot keep the order of this run for suite bisect: {error:#}");
     }
     Ok(Execution {
         queue,
@@ -3094,7 +3140,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         completed,
         expected,
         remembered,
-    } = execute(suite, o, output, pipeline)?;
+    } = execute(suite, o, output, pipeline, None, &[])?;
     let tia_dir = queue.path().join("tia");
     report_line(&format!(
         "**Rust suite** {} passed, {} skipped, {} failed of {expected} cases in {:.1} s ({} workers, {} pools, laravel-testing-rs {}).",
@@ -4032,6 +4078,7 @@ pub fn main(args: &[String]) -> Result<()> {
             );
             return Ok(());
         }
+        "bisect" => return bisect::run(&mut suite, o),
         "test" => {
             // Translate what changed, and keep binaries, durations and failures beside the
             // configuration.

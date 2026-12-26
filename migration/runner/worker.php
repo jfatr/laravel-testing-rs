@@ -59,6 +59,10 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     if (orphaned()) throw new \RuntimeException('The pool of this process has ended');
     caseClock($case);
     beginCase($case,$directory);
+    if (getenv('UNIT_STATE')) {
+        require_once __DIR__.'/state.php';
+        State::visit($case,$directory,$worker->application());
+    }
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();

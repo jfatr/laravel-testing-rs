@@ -218,6 +218,88 @@ fn a_retry_draws_other_numbers() {
 }
 
 #[test]
+fn bisect_finds_the_case_and_what_it_left() {
+    let project = project();
+    let fails = [("FAILS", "seven after three")];
+    let run = project.suite(&["test"], &fails);
+    assert!(!run.success);
+    // A run of other tests in between, where it passes, does not hide that one.
+    assert!(project.suite(&["test", "tests/Beta.php"], &fails).success);
+    let found = project.suite(&["bisect", "seven"], &fails);
+    assert!(found.success, "{}", found.text);
+    assert_eq!(
+        found.text.lines().last().unwrap(),
+        "tests/Alpha.php: seven fails after tests/Alpha.php: three, because of ini precision (14 → 3)",
+        "{}",
+        found.text
+    );
+}
+
+#[test]
+fn bisect_finds_two_cases_that_only_fail_it_in_another_process() {
+    let project = project();
+    let env = [("FAILS", "nine after two"), ("ONE_PROCESS", "1")];
+    // Alpha first, whatever the batches take.
+    let seed = (0..20).map(|seed: u32| seed.to_string()).find(|seed| {
+        let run = project.suite(&["test", "--shuffle", "--seed", seed], &env);
+        run.order().last() == Some(&"nine")
+    });
+    assert!(seed.is_some());
+    let found = project.suite(&["bisect", "tests/Beta.php: nine"], &env);
+    let last = found.text.lines().last().unwrap();
+    assert!(
+        last.starts_with("tests/Beta.php: nine fails after tests/Alpha.php: two"),
+        "{}",
+        found.text
+    );
+}
+
+#[test]
+fn bisect_says_when_no_other_case_is_the_cause() {
+    let project = project();
+    let fails = [("FAILS", "two after nothing")];
+    assert!(!project.suite(&["test"], &fails).success);
+    let found = project.suite(&["bisect", "two"], &fails);
+    assert!(
+        found
+            .text
+            .ends_with("two fails alone too: no other case is the cause\n"),
+        "{}",
+        found.text
+    );
+    let found = project.suite(&["bisect", "three"], &fails);
+    assert!(
+        found.text.ends_with("there is nothing to find\n"),
+        "{}",
+        found.text
+    );
+    // Two of the cases that passed have it.
+    let found = project.suite(&["bisect", ": f"], &fails);
+    assert!(!found.success, "{}", found.text);
+    assert!(
+        found
+            .text
+            .contains("2 cases have \": f\" in their name. Give all of one:"),
+        "{}",
+        found.text
+    );
+    // Another list of cases would repeat something else.
+    let manifest = project.base.join("translated/manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        text.replace(r#"["five","five""#, r#"["five","5""#),
+    )
+    .unwrap();
+    let found = project.suite(&["bisect", "two"], &fails);
+    assert!(
+        !found.success && found.text.contains("The tests changed since the run of"),
+        "{}",
+        found.text
+    );
+}
+
+#[test]
 fn a_run_that_fails_leaves_no_temporary_folder() {
     let project = project();
     let run = project.suite(&["test"], &[("FAILS", "two after nothing")]);

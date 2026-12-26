@@ -108,6 +108,39 @@ not covered. `--retries` draws other numbers each time.
 
 `--shuffle` and `--seed` go with `test`, `run` and `pipeline`.
 
+### Which case makes another one fail
+
+When a case fails in the suite and passes alone, ask for the reason:
+
+```bash
+cargo laravel-test suite bisect "tests/Http/Api/ApiCaptchaTest.php: registration requires captcha"
+```
+
+```text
+It failed in that run, after 7 cases in its PHP process and 7 in its worker
+  alone: passes (3.5 s)
+  after the 7 cases in its process: fails (4.3 s)
+  after 3 cases: fails (3.9 s)
+  ...
+tests/Http/Api/ApiCaptchaTest.php: registration requires captcha fails after tests/Http/Profile/ShowTest.php: guest does not see captcha, because of static Symfony\Component\HttpFoundation\Request::$trustedHostsRegexps (not set → [0: '{(?|(?:^(.+\\.)?example\\.com$))}i'])
+```
+
+A part of the name is enough when only that case has it. Each run writes what every worker ran, in order, to
+`orders/` in its output folder, which keeps the last 20 runs. The command takes the newest one where the
+case failed, and repeats on one worker what ran before it with fewer cases each time, first those of
+its PHP process and then those of its worker, which share the databases. Then it compares the state of
+the process before the case with the one after a case that does no harm, and gives the old values back, a few at a
+time, until it knows which one matters. What it cannot give back it lists as possible: rows, sequences,
+files under `storage/`, Redis keys, objects in static properties, handlers.
+
+It also says when a case fails alone, when it fails by chance with one seed and passes with another, and
+when the same order does not repeat the failure: then it lists what ran at the same time in the other
+workers. For a case that passes in the suite and fails alone, it finds the case that it needs before it.
+
+The tests have to be the same as in that run. After `pipeline` or `run`, give the same `--output`, and
+`--cache` to compile nothing again. `--order FILE` reads the record of another machine, such as one that a CI
+job keeps.
+
 ### Shares
 
 To share a suite among machines, give each one a part:
@@ -143,6 +176,7 @@ and takes the same files and folders.
 | `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. After each build it drops the entries no run has used for two weeks and, past `LARAVEL_TESTING_CACHE_MAX_SIZE` (20G by default, 0 for no limit), the least recently used ones. |
 | `run` | Runs the compiled tests. |
 | `pipeline` | Compiles and runs at the same time. |
+| `bisect` | Finds the earlier case that makes one fail. |
 | `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |
 
 ## Only the tests a change affects
@@ -412,6 +446,15 @@ pools' own boot.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
+
+## What a case can leave to the next ones
+
+The cases of a batch share a PHP process, as the tests of a run share one in Pest, and each has its own
+application. What Pest leaves to the next test, a batch leaves too: static properties, macros, `putenv()`,
+`ini_set()`, the umask, global variables, constants, files, rows that were committed and Redis keys. What
+PHPUnit and Laravel put back goes back here as well: the working directory, the output buffers, the error handlers,
+the time zone, Carbon's clock, the configuration, the container, the fakes and Mockery. A case that
+fails ends its process, so the next one starts in a new one, unlike in Pest.
 
 ## Two runs at once
 
