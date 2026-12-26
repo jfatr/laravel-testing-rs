@@ -34,6 +34,8 @@ final class Suite
     public static ?\Laravel\Octane\Worker $worker = null;
     private static ?array $config = null;
     private static ?array $hooks = null;
+    // Whether the case's process migrates only because a case changed the worker's databases.
+    private static bool $migrates = false;
 
     public static function config(): array
     {
@@ -244,11 +246,17 @@ final class Suite
         foreach (self::config()['databases'] as $database) self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
     }
 
-    // [template]: whether this worker's databases still are what the template held when it was copied.
+    // Null when it could not be read.
+    private static function savedStates(string $name): ?array
+    {
+        return @unserialize((string)@file_get_contents(getenv('UNIT_SUITE_QUEUE')."/$name"),['allowed_classes'=>false]) ?: null;
+    }
+
+    // [template]: whether this worker's databases still are what the template held when it was copied, or what
+    // Laravel built in them after a case changed that.
     private static function matchesTemplate(Application $app): bool
     {
-        // False when it could not be read.
-        $states = unserialize((string)@file_get_contents(getenv('UNIT_SUITE_QUEUE').'/template-state'),['allowed_classes'=>false]);
+        $states = self::savedStates('migrated-state-'.getenv('TEST_TOKEN')) ?? self::savedStates('template-state');
         if (!$states) return false;
         require_once __DIR__.'/template.php';
         try {
@@ -259,6 +267,31 @@ final class Suite
         } catch (\PDOException) {
             return false;
         }
+    }
+
+    // [template]: Laravel has just migrated, only because a case had changed this worker's databases. The next
+    // process does not need to do it again unless a case changes them once more.
+    public static function keepMigrated(Application $app): void
+    {
+        if (!self::$migrates || !($states = self::savedStates('template-state'))) return;
+        self::$migrates = false;
+        require_once __DIR__.'/template.php';
+        $token = (string)getenv('TEST_TOKEN');
+        try {
+            foreach ($states as &$entry) {
+                $pdo = self::session($app,self::workerDatabase($entry[0],$token));
+                // The case can have a transaction open, whose locks this other session would wait for without end.
+                $pdo->exec("set lock_timeout = '1s'");
+                // migrate:fresh empties only this one.
+                if ($entry[0]===self::config()['database']) $entry[1] = TemplateState::capture($pdo);
+                elseif (!TemplateState::restore($pdo,$entry[1])) return;
+                if (!$entry[1]) return;
+            }
+        } catch (\PDOException) {
+            return;
+        }
+        $path = getenv('UNIT_SUITE_QUEUE')."/migrated-state-$token";
+        if (@file_put_contents("$path.new",serialize($states))) rename("$path.new",$path);
     }
 
     // What TemplateState compares, of every suite database, or false when one of them cannot be compared.
@@ -336,6 +369,7 @@ final class Suite
     // copies are, until a case commits a change: most only roll back. In any doubt Laravel migrates.
     public static function holdsTemplate(Application $app, array $options): bool
     {
+        self::$migrates = false;
         $template = self::config()['template'];
         if ($template===null || self::hook('prepare')!==null || !self::$worker) return false;
         // --tia-record: the case is recorded with what its migrations and seeders run.
@@ -364,7 +398,9 @@ final class Suite
         if (array_diff_key(array_filter($options),['--seed'=>1,'--seeder'=>1]) ||
             $seeder($options['--seeder'] ?? null,$options['--seed'] ?? false)!==$seeder($template['seeder'],$template['seed'])) return false;
         if (self::migrationInputs($app)!==@file_get_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs')) return false;
-        return self::matchesTemplate($app);
+        $holds = self::matchesTemplate($app);
+        self::$migrates = !$holds;
+        return $holds;
     }
 
     // A session of its own in the server's maintenance database.

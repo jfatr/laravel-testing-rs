@@ -264,12 +264,12 @@ cat > app/tests/Pest.php <<'PHP'
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 
-uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Feature/Ids', 'Feature/Mixed/SecondTest.php', 'Feature/Later', 'Feature/Order/ThirdTest.php', 'Feature/Other', 'Feature/Direct');
-uses(Tests\TestCase::class, LazilyRefreshDatabase::class)->in('Feature/Lazy', 'Feature/Order/FirstTest.php');
+uses(Tests\TestCase::class, RefreshDatabase::class)->in('Feature/Plain', 'Feature/Ids', 'Feature/Mixed/SecondTest.php', 'Feature/Later', 'Feature/Twice/BTest.php', 'Feature/Twice/DTest.php', 'Feature/IdsAfter/SecondTest.php', 'Feature/Order/ThirdTest.php', 'Feature/Other', 'Feature/Direct');
+uses(Tests\TestCase::class, LazilyRefreshDatabase::class)->in('Feature/Lazy', 'Feature/LazyAfter/SecondTest.php', 'Feature/Order/FirstTest.php');
 uses(Tests\SeededTestCase::class, RefreshDatabase::class)->in('Feature/Seeded');
 uses(Tests\CustomTestCase::class)->in('Feature/Custom');
 uses(Tests\BeforeTestCase::class)->in('Feature/Before');
-uses(Tests\TestCase::class)->in('Feature/Mixed/FirstTest.php', 'Feature/Order/SecondTest.php', 'Feature/Own');
+uses(Tests\TestCase::class)->in('Feature/Mixed/FirstTest.php', 'Feature/Twice/ATest.php', 'Feature/Twice/CTest.php', 'Feature/IdsAfter/FirstTest.php', 'Feature/LazyAfter/FirstTest.php', 'Feature/Order/SecondTest.php', 'Feature/Own');
 uses(Tests\PathTestCase::class, RefreshDatabase::class)->in('Feature/Path');
 uses(Tests\ReversedTestCase::class, RefreshDatabase::class)->in('Feature/Reversed');
 uses(Tests\RecordedTestCase::class, RefreshDatabase::class)->in('Feature/Recorded');
@@ -305,6 +305,9 @@ counts Seeded/SeededTest.php "'Seeded'"
 counts Custom/CustomTest.php "'Custom'"
 counts Mixed/SecondTest.php ''
 counts Later/LaterTest.php ''
+counts Twice/BTest.php ''
+counts Twice/DTest.php ''
+counts LazyAfter/SecondTest.php ''
 counts Order/ThirdTest.php ''
 for name in Path Reversed Recorded Config Listener Before Connected OwnArtisan LateSeed Hooks; do counts "$name/${name}Test.php" ''; done
 cat > app/tests/Feature/Order/FirstTest.php <<'PHP'
@@ -339,8 +342,10 @@ it('starts the ids again', function (int $row) {
     expect(DB::table('users')->insertGetId(['name' => 'First', 'email' => 'first@example.org', 'password' => 'x']))->toBe(1);
 })->with([1, 2, 3]);
 PHP
+mkdir -p app/tests/Feature/IdsAfter
+cp app/tests/Feature/Ids/IdsTest.php app/tests/Feature/IdsAfter/SecondTest.php
 # These cases have no transaction: their rows stay in the worker's database.
-for file in Mixed/FirstTest Order/SecondTest Own/OwnTest; do
+for file in Mixed/FirstTest Order/SecondTest Own/OwnTest Twice/ATest Twice/CTest IdsAfter/FirstTest LazyAfter/FirstTest; do
     mkdir -p "app/tests/Feature/$(dirname $file)"
     cat > "app/tests/Feature/$file.php" <<'PHP'
 <?php
@@ -462,7 +467,11 @@ echo 'Verified that the rows a case commits do not reach the next process or tes
 expect forked 1 --workers 1 tests/Feature/Plain # The template.
 expect forked 0 --workers 1 tests/Feature/Plain tests/Feature/Ids tests/Feature/LateSeed
 # The first case commits a row, and the database that Laravel migrates then is no longer the copy.
-expect forked 2 --workers 1 tests/Feature/Mixed
+expect forked 1 --workers 1 tests/Feature/Mixed # The second case. The third finds what that one left.
+expect forked 2 --workers 1 tests/Feature/Twice # What Laravel migrated is not kept after another row.
+expect forked 1 --workers 1 tests/Feature/IdsAfter
+# A case that migrates at its first query can have changed the clock: no other case uses its database.
+expect forked 2 --workers 1 tests/Feature/LazyAfter
 expect double 2 --workers 1 tests/Feature/Other # The template and the second case.
 expect direct 2 --workers 1 tests/Feature/Direct # The template and the case.
 expect direct 1 --workers 1 tests/Feature/Direct # The row is not in the copies, which are the same.

@@ -5,6 +5,8 @@ namespace PestRustUnit;
 
 use Illuminate\Foundation\Testing\CachedState;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
+use Illuminate\Testing\PendingCommand;
 use Pest\TestSuite;
 
 // Every class of the contexts map uses this trait. Rust reaches the test's
@@ -114,9 +116,14 @@ trait UsesTemplateCopy
     // case or at its first query, and does not read the answer. Any other caller runs the command.
     public function artisan($command, $parameters = [])
     {
-        if ($command==='migrate:fresh' &&
-            (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null)===(new \ReflectionClass(RefreshDatabase::class))->getFileName() &&
-            Suite::holdsTemplate($this->app,$parameters)) return 0;
-        return parent::artisan($command,$parameters);
+        if ($command!=='migrate:fresh' ||
+            (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null)!==(new \ReflectionClass(RefreshDatabase::class))->getFileName()) return parent::artisan($command,$parameters);
+        if (Suite::holdsTemplate($this->app,$parameters)) return 0;
+        $result = parent::artisan($command,$parameters);
+        // Laravel would run it when nobody holds it any more.
+        if ($result instanceof PendingCommand) $result = $result->run();
+        // At the first query of a case, its clock and its fakes have reached the migrations and the seeders.
+        if ($result===0 && !RefreshDatabaseState::$lazilyRefreshed) Suite::keepMigrated($this->app);
+        return $result;
     }
 }
