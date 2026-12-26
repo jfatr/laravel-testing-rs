@@ -2617,6 +2617,25 @@ fn phpunit_env(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(env)
 }
 
+// The variables of the cases that [env] can still change: those of phpunit.xml, unless the shell sets them.
+// Nightwatch is off, as in the phpunit.xml of a new Laravel application: it would trace each case for an
+// agent that no test has.
+fn case_env(
+    mut phpunit: Vec<(String, String)>,
+    shell: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(String, std::ffi::OsString)> {
+    if !phpunit.iter().any(|(name, _)| name == "NIGHTWATCH_ENABLED") {
+        phpunit.push(("NIGHTWATCH_ENABLED".into(), "false".into()));
+    }
+    phpunit
+        .into_iter()
+        .map(|(name, value)| {
+            let value = shell(&name).unwrap_or(value.into());
+            (name, value)
+        })
+        .collect()
+}
+
 // Whether phpunit.xml has <groups><exclude><group>, outside comments.
 fn excludes_groups(root: &Path) -> bool {
     let text = fs::read_to_string(root.join("phpunit.xml")).unwrap_or_default();
@@ -2800,13 +2819,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         }
     };
     // phpunit.xml's variables, unless the shell sets them.
-    let phpunit: Vec<(String, std::ffi::OsString)> = phpunit_env(&suite.root)?
-        .into_iter()
-        .map(|(name, value)| {
-            let value = std::env::var_os(&name).unwrap_or(value.into());
-            (name, value)
-        })
-        .collect();
+    let phpunit = case_env(phpunit_env(&suite.root)?, |name| std::env::var_os(name));
     // The environment is part of what the database is built from, but not how to reach it: a copy on
     // another server or under another name stays valid. The command below fixes the last two.
     let mut template_env: BTreeMap<String, String> = phpunit
@@ -3968,9 +3981,9 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_millis, case_work, digest,
-        excludes_groups, ini, learn, load, options, parse_size, pools_for, processes, prune_cache,
-        read_results, read_timings, replace, reuse, settle, to_run,
+        Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_env, case_millis,
+        case_work, digest, excludes_groups, ini, learn, load, options, parse_size, pools_for,
+        processes, prune_cache, read_results, read_timings, replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -4168,6 +4181,21 @@ mod tests {
         assert_eq!(pools_for(8, 1, 2), 1);
         assert_eq!(pools_for(8, 5, 2), 2);
         assert_eq!(pools_for(7, 5, 2), 1);
+    }
+
+    #[test]
+    fn nightwatch_is_off_unless_phpunit_xml_or_the_shell_turn_it_on() {
+        let env = |phpunit: &[(&str, &str)], shell: Option<&str>| {
+            let phpunit = phpunit.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+            case_env(phpunit.collect(), |_| shell.map(Into::into))
+        };
+        let nightwatch = |value: &str| vec![("NIGHTWATCH_ENABLED".to_string(), value.into())];
+        assert_eq!(env(&[], None), nightwatch("false"));
+        assert_eq!(
+            env(&[("NIGHTWATCH_ENABLED", "true")], None),
+            nightwatch("true")
+        );
+        assert_eq!(env(&[], Some("1")), nightwatch("1"));
     }
 
     #[test]

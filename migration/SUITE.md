@@ -296,6 +296,10 @@ all it could look at is in use. A case that holds half of `memory` gets PHP's ow
 next step. One that fills the rest of it in a single step fails with PHP's `Allowed memory size`: raise
 `memory`, or set `"zend.enable_gc" = "1"` in `[ini]`, which leaves PHP's own collector on for all.
 
+The runner sets `NIGHTWATCH_ENABLED=false`, as the `phpunit.xml` of a new Laravel application does:
+Nightwatch would trace every case for an agent that is not there. `phpunit.xml`, `[env]` or the shell can
+set another value.
+
 A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
