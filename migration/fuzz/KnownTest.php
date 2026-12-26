@@ -122,5 +122,6 @@ describe('what runs in PHP', function () {
         expect($l)->toBe(['end']);
     });
     test('a float in a text', function () { $s = 0 . 1.5 . true . null . 2.0; expect($s)->toBe('01.512'); });
+    test('a compound write in an object that nothing else uses', function () { foreach ([[1, 'a']] as [$e, $k]) { $b = new Box($e, sprintf('%03d', 7)); $b->tag .= $k; } expect($k)->toBe('a'); });
     test('a property of an object that nothing else uses', function () { $v = 1; collect([2, -2])->each(function (int $x) use (&$v) { $b = new Box(tag: 'a', n: $x); $b->items = [9, 1]; $v += $x; }); expect($v)->toBe(1); });
 });

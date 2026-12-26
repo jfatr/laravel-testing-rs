@@ -379,14 +379,12 @@ impl Php {
         self
     }
 
-    // Whether the parenthesis that opens the expression closes at its end.
-    fn _in_parentheses(&self) -> bool {
-        let mut depth = 0;
-        self.code.starts_with('(')
-            && self.code.char_indices().all(|(at, c)| {
-                depth += i32::from(c == '(') - i32::from(c == ')');
-                depth > 0 || at + 1 == self.code.len()
-            })
+    // PHP does not write in `(new Company())->name`, but it does in what a function returns.
+    fn _writable(mut self) -> Php {
+        if self.code.starts_with("(new ") {
+            self.code.insert_str(0, "(static fn($on) => $on)");
+        }
+        self
     }
 
     fn _operator_of(mut self, value: Php, end: &str) -> Php {
@@ -811,13 +809,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        let on = self.as_php();
-        // PHP does not write in `(new Company())->name`: a function has the object in a variable.
-        if on._in_parentheses() {
-            let code = format!("(static fn($on, $value) => $on->{name} = $value)");
-            return Php::function(&code, vec![("", on), ("", value.into())]);
-        }
-        on.attr(name)._operator(" = ", value.into())
+        self.attr(name)._writable()._operator(" = ", value.into())
     }
     /// A method by its name in PHP.
     fn call(&self, name: &str, args: Vec<(&str, Php)>) -> Php {
@@ -857,7 +849,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        self.as_php()._operator(" = ", value.into())
+        self.as_php()._writable()._operator(" = ", value.into())
     }
     /// An entry of an array, or of an object that answers as one.
     fn entry(&self, key: impl Into<Php>) -> Php
@@ -886,23 +878,23 @@ pub trait Subject {
         Self: Sized,
     {
         let mut php = Php::new("(", Vec::new());
-        php._add("", self.as_php());
+        php._add("", self.as_php()._writable());
         php._add("[] = ", item.into());
         php._then(")")
     }
     /// The value before `$this->calls++`, which adds one to it.
     fn add_after(&self) -> Php {
-        Php::new("(", Vec::new())._operator_of(self.as_php(), "++)")
+        Php::new("(", Vec::new())._operator_of(self.as_php()._writable(), "++)")
     }
     /// The value after `++$this->calls`.
     fn add_before(&self) -> Php {
-        Php::new("(++", Vec::new())._operator_of(self.as_php(), ")")
+        Php::new("(++", Vec::new())._operator_of(self.as_php()._writable(), ")")
     }
     fn subtract_after(&self) -> Php {
-        Php::new("(", Vec::new())._operator_of(self.as_php(), "--)")
+        Php::new("(", Vec::new())._operator_of(self.as_php()._writable(), "--)")
     }
     fn subtract_before(&self) -> Php {
-        Php::new("(--", Vec::new())._operator_of(self.as_php(), ")")
+        Php::new("(--", Vec::new())._operator_of(self.as_php()._writable(), ")")
     }
     /// A static property of the class that this names or is an object of.
     fn static_attr(&self, name: &str) -> Php {
@@ -961,7 +953,11 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        self.as_php()._operator(&format!(" {operator} "), other.into())
+        let on = self.as_php();
+        // `+=`, `.=` and the like write in it.
+        let writes = operator.ends_with('=') && !matches!(operator, "==" | "===" | "!=" | "!==" | "<=" | ">=");
+        let on = if writes { on._writable() } else { on };
+        on._operator(&format!(" {operator} "), other.into())
     }
     fn choose(&self, yes: impl Into<Php>, no: impl Into<Php>) -> Php
     where
