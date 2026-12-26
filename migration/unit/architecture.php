@@ -84,17 +84,55 @@ trait UnitArchitecture
         return [lit($expr)];
     }
 
+    // What Pest looks at in each symbol alone. The second list has the ones whose `not` is only the opposite.
+    private const SYMBOL_RULES = ['toUseStrictTypes','toBeFinal','toBeAbstract','toBeReadonly','toExtendNothing','toImplementNothing',
+        'toBeInterface','toBeInterfaces','toBeTrait','toBeTraits','toHaveConstructor','toHaveDestructor','toHavePropertiesDocumented','toHaveMethodsDocumented'];
+    private const OPPOSITE_RULES = ['toUseStrictTypes','toBeAbstract','toExtendNothing','toImplementNothing','toBeInterface','toBeInterfaces','toBeTrait','toBeTraits'];
+
+    // The name that Pest gives to arch()->preset()->php().
+    private function presetTitle(array $chain): string
+    {
+        $title = 'preset ';
+        foreach (array_slice($chain,1) as $step) {
+            $args = [];
+            foreach (argsOf($step,count($step->args)) as $arg) {
+                $values = $this->archValues($arg);
+                must(!$arg instanceof E\Array_ && count($values)===1 && !preg_match('/[^\x20-\x7e]/',$values[0]),$arg,'name of an architecture preset');
+                $text = "'".$values[0]."'";
+                $args[] = strlen($text)>40 ? substr($text,0,30).'…'.substr($text,-7) : $text;
+            }
+            $title .= ' → '.$step->name.' '.implode(', ',$args);
+        }
+        return $title;
+    }
+
     private function architectureCase(E $expr,array $parents,string $index,array $hooks,array $locals): array
     {
         $chain = [];
         for ($root=$expr;$root instanceof E\MethodCall || $root instanceof E\PropertyFetch;$root=$root->var)
             array_unshift($chain,$root);
-        [$title] = argsOf($root,1);
-        $label = $this->testTitle($title);
+        if ($root->args) {
+            [$title] = argsOf($root,1);
+            $label = $this->testTitle($title);
+        } else {
+            must($chain && $chain[0] instanceof E\MethodCall && (string)$chain[0]->name==='preset',$root,'architecture rule without a name');
+            $label = $this->presetTitle($chain);
+        }
         foreach (array_reverse($parents) as $p) $label = "$p → ".$label;
-        $targets = $ignore = $rules = $dynamic = [];
+        // A filter is of the rule that follows it, and what is ignored, of the rule before it.
+        $targets = $ignore = $rules = $dynamic = $own = [];
         $classes = $enums = $not = false;
         $parent = $preset = null;
+        $rule = static function (string $method,array $values,bool $not) use (&$rules,&$own,&$classes,&$enums,&$parent): void {
+            foreach ($values ?: [''] as $value) {
+                $rules[] = [$method,$value,$not];
+                $own[] = [[],$classes,$parent,$enums,count($own)];
+            }
+            $first = count($own)-max(1,count($values));
+            for ($i=$first; $i<count($own); ++$i) $own[$i][4] = $first;
+            $classes = $enums = false;
+            $parent = null;
+        };
         foreach ($chain as $step) {
             must($step->name instanceof Identifier,$step,'dynamic architecture operation');
             $method = (string)$step->name;
@@ -135,7 +173,7 @@ trait UnitArchitecture
                 in_array($method,['toBeUsed','toBeUsedIn'],true)) {
                 if ($method==='toBeUsed') argsOf($step,0);
                 $scope=$method==='toBeUsed' ? ['App'] : $this->archValues(argsOf($step,1)[0]);
-                foreach ($targets as $target) $rules[]=['toUse',$target,true];
+                $rule('toUse',$targets,true);
                 $targets=$scope;
                 $not=false;
                 continue;
@@ -145,19 +183,28 @@ trait UnitArchitecture
                 $enums=true;
                 continue;
             }
-            $values = in_array($method,['classes','toBeClasses','toBeEnums'],true)
+            $values = in_array($method,['classes','toBeClasses','toBeEnums',...self::SYMBOL_RULES],true)
                 ? argsOf($step,0) : $this->archValues(argsOf($step,1)[0]);
+            if (in_array($method,self::SYMBOL_RULES,true)) {
+                must($targets && (!$not || in_array($method,self::OPPOSITE_RULES,true)),$step,'unsupported architecture rule');
+                $rule($method,[],$not);
+                $not = false;
+                continue;
+            }
             if (in_array($method,['toBeClasses','toBeEnums','toHaveSuffix','toHaveMethod','toImplement','toUseTrait','toExtend','toUse'],true)) {
                 must($targets && ($method!=='toUse' || $not) && ($method!=='toHaveSuffix' || count($values)===1),
                     $step,'unsupported architecture rule');
-                foreach ($values ?: [''] as $value) $rules[] = [$method,$value,$not];
+                $rule($method,$values,$not);
                 $not = false;
                 continue;
             }
             must(!$not,$step,'negated architecture filter');
             if ($method==='expect' && !$targets) $targets = $values;
             elseif ($method==='classes' && !$rules) $classes = true;
-            elseif ($method==='ignoring') array_push($ignore,...$values);
+            elseif ($method==='ignoring' && $rules) {
+                $last = end($own)[4];
+                foreach ($own as $i=>$_) if ($own[$i][4]===$last) array_push($own[$i][0],...$values);
+            } elseif ($method==='ignoring') array_push($ignore,...$values);
             elseif ($method==='extending' && !$parent && !$rules && count($values)===1) $parent = $values[0];
             else throw new DomainException('unsupported architecture operation '.$method);
         }
@@ -177,20 +224,27 @@ trait UnitArchitecture
         must(!$this->checks && !$this->privateTemp && !$this->fakeDisk,$expr,'complex architecture setup');
         if ($preset || $targets===['App']) {
             $specs = $preset ? $this->presetRules($preset,$ignore,$expr) :
-                array_map(static fn($rule)=>[$targets,$ignore,$classes,$rule[0],[$rule[1]],$rule[2]],$rules);
-            must(!$parent && !$enums && !$dynamic,$expr,'application scope filter');
+                array_map(static fn($rule,$own)=>[$targets,[...$ignore,...$own[0]],$own[1],$rule[0],[$rule[1]],$rule[2]],$rules,$own);
+            must(!$parent && !$enums && !array_filter($own,static fn($own)=>$own[2] || $own[3]) && !$dynamic,$expr,'application scope filter');
             $facts = $this->invoke('presetFacts('.var_export($specs,true).')',[]);
             $this->lines[] = 'check_preset(&'.$facts.')?;';
             $rules = $specs;
         } else {
-            $flags = [$targets,$ignore,$classes,$parent,array_column($rules,0),$enums];
             $extra=[];
             foreach ($dynamic as $stmt) {
                 $this->statement($stmt);
                 if ($stmt->expr->expr->getAttribute('modelRegistration')!==true) $extra[]=$this->value($stmt->expr->var);
             }
-            $rows = $this->invoke('architectureFacts('.var_export($flags,true).',...$args)',$extra);
-            foreach ($rules as [$method,$value,$negative]) {
+            $facts = [];
+            foreach ($rules as $i=>[$method,$value,$negative]) {
+                $key = json_encode(array_slice($own[$i],0,4));
+                if (!isset($facts[$key])) {
+                    $methods = [];
+                    foreach ($rules as $j=>$other) if (json_encode(array_slice($own[$j],0,4))===$key) $methods[] = $other[0];
+                    [$skipped,$only,$base,$cases] = $own[$i];
+                    $facts[$key] = $this->invoke('architectureFacts('.var_export([$targets,[...$ignore,...$skipped],$only,$base,$methods,$cases],true).',...$args)',$extra);
+                }
+                $rows = $facts[$key];
                 $this->lines[] = 'check_architecture(&'.$rows.', '.quoteRs($method).', '.quoteRs($value).', '.
                     ($negative?'true':'false').')?;';
             }

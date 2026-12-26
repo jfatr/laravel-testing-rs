@@ -5725,6 +5725,9 @@ final class PestCompiler
     {
         return (new PhpParser\NodeTraverser(new class extends PhpParser\NodeVisitorAbstract {
             public function enterNode(PhpParser\Node $node) {
+                // An architecture test with a body is a test.
+                if (called($node,['arch']) && count($node->args)===2 && ($node->args[1]->value ?? null) instanceof PhpParser\Node\FunctionLike)
+                    $node->name = new Name('test',$node->name->getAttributes());
                 if (!called($node,['it','test']) || count($node->args)!==2 || !$node->args[1] instanceof PhpParser\Node\Arg ||
                     !($fn=$node->args[1]->value) instanceof E\ArrowFunction || $fn->byRef || $fn->attrGroups ||
                     ($fn->returnType && !($fn->returnType instanceof Identifier && (string)$fn->returnType==='mixed'))) return null;

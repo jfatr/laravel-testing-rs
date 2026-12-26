@@ -2335,7 +2335,10 @@ pub fn check_architecture(rows: &Value, rule: &str, target: &str, negative: bool
                 let namespace = format!("{target}\\");
                 uses.iter().any(|(_,v)| matches!(v, Text(dep) if dep==target.as_bytes() || dep.starts_with(namespace.as_bytes())))
             }
-            _ => return Err("unsupported architecture predicate".into()),
+            _ => match row.get(&Int(9))?.get(&text(rule))? {
+                Bool(held) => held,
+                _ => return Err("unsupported architecture predicate".into()),
+            },
         };
         assert_ne!(
             matches, negative,
@@ -2392,7 +2395,10 @@ pub fn check_preset(groups: &Value) -> Result<()> {
                 "toImplement" | "toExtend" | "toHaveAttribute" => {
                     strings(fact)?.iter().any(|name| targets.contains(name))
                 }
-                _ => return Err("unknown preset rule".into()),
+                _ => match fact {
+                    Bool(held) => *held,
+                    _ => return Err("unknown preset rule".into()),
+                },
             };
             assert_ne!(
                 found, negated,

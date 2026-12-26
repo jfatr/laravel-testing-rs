@@ -3000,10 +3000,40 @@ function architectureFacts(array $filters,array ...$extra): array
             }
             $rows[] = [$name,$class,$reflection->isEnum(),$interfaces ? $reflection->getInterfaceNames() : [],
                 $methodNames ? array_map(static fn($m)=>strtolower($m->name),$reflection->getMethods()) : [],$dependencies,$traits,
-                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target];
+                in_array('toExtend',$methods,true) ? [$name,...array_values(class_parents($name)),...$reflection->getInterfaceNames()] : [],$target,
+                symbolFacts($file->getPathname(),$reflection,$methods)];
         }
     }
     return $rows;
+}
+
+// What Pest looks at in one symbol, for the rules that need nothing else. Its conditions are Pest's own.
+function symbolFacts(string $path,?\ReflectionClass $class,array $methods): array
+{
+    $facts = [];
+    foreach ($methods as $method) {
+        $held = match ($method) {
+            'toUseStrictTypes'=>static fn()=>(bool)preg_match('/^<\?php\s*(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*(?:\r?\n|$)|\s)*declare\s*\(\s*strict_types\s*=\s*1\s*\)\s*;/m',(string)file_get_contents($path)),
+            'toBeFinal'=>static fn()=>$class && !$class->isEnum() && $class->isFinal(),
+            'toBeAbstract'=>static fn()=>$class && $class->isAbstract(),
+            'toBeReadonly'=>static fn()=>$class && !$class->isEnum() && $class->isReadOnly(),
+            'toExtendNothing'=>static fn()=>$class && $class->getParentClass()===false,
+            'toImplementNothing'=>static fn()=>$class && $class->getInterfaceNames()===[],
+            'toBeInterface','toBeInterfaces'=>static fn()=>$class && $class->isInterface(),
+            'toBeTrait','toBeTraits'=>static fn()=>$class && $class->isTrait(),
+            'toHaveConstructor'=>static fn()=>$class && $class->hasMethod('__construct'),
+            'toHaveDestructor'=>static fn()=>$class && $class->hasMethod('__destruct'),
+            'toHavePropertiesDocumented'=>static fn()=>!$class || !array_filter(\Pest\Support\Reflection::getPropertiesFromReflectionClass($class),
+                static fn($property)=>(!$class->isEnum() || !in_array($property->name,['value','name'],true)) &&
+                    realpath($property->getDeclaringClass()->getFileName() ?: '/')===realpath($path) && !$property->isPromoted() && $property->getDocComment()===false),
+            'toHaveMethodsDocumented'=>static fn()=>!$class || !array_filter(\Pest\Support\Reflection::getMethodsFromReflectionClass($class),
+                static fn($method)=>(!$class->isEnum() || !in_array($method->name,['from','tryFrom','cases'],true)) &&
+                    realpath($method->getFileName() ?: '/')===realpath($path) && $method->getDocComment()===false),
+            default=>null,
+        };
+        if ($held) $facts[$method] = $held();
+    }
+    return $facts;
 }
 
 // Return the projected facts for each rule. Keep comparisons and
@@ -3057,7 +3087,8 @@ function presetFacts(array $rules): array
                     $uses = array_values(array_unique($uses));
                 }
                 $result = $uses;
-            } elseif (!$ref) continue;
+            } elseif (($symbol=symbolFacts($path,$ref,[$op])) && $op!=='toBeTraits') $result = $symbol[$op];
+            elseif (!$ref) continue;
             else $result = match ($op) {
                 'toBeTraits'=>$ref->isTrait(),
                 'toBeEnums'=>$ref->isEnum(),

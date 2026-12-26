@@ -140,7 +140,11 @@ reports a runtime skip as an error. Neither runner launches Pest.
 
 Supported architecture rules use application reflection and, for
 dependency checks, the architecture object description library. Rust
-checks the resulting facts. Presets and unsupported rules stay in review.
+checks the resulting facts. The rules of one symbol, such as `toBeFinal`,
+`toBeReadonly`, `toExtendNothing` or `toUseStrictTypes`, use the conditions of
+Pest. A filter such as `classes()` is of the rule that follows it, and
+`ignoring()`, of the rule before it. `toOnlyBeUsedIn`, `toUseNothing` and other
+unsupported rules stay in review.
 Run `migration/verify-{inactive,architecture,state}.sh` individually with
 the application vendor autoloader as the first argument. Temporary file
 operations use a private directory per case. Availability checks for gs
