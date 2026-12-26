@@ -1,28 +1,29 @@
 include!("support/application.rs");
 #[laravel_test]
 async fn pest_1_press_button(app: TestApp) {
-    pest_cases_f472b73a6239::pest_1_press_button(app)
+    pest_cases_25b0e9a11190::pest_1_press_button(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_2_click_link(app: TestApp) {
-    pest_cases_f472b73a6239::pest_2_click_link(app)
+    pest_cases_25b0e9a11190::pest_2_click_link(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_3_issue_receipt(app: TestApp) {
-    pest_cases_f472b73a6239::pest_3_issue_receipt(app)
+    pest_cases_25b0e9a11190::pest_3_issue_receipt(app)
         .await
         .expect("Pest case");
 }
-mod pest_cases_f472b73a6239 {
+mod pest_cases_25b0e9a11190 {
     #![forbid(unsafe_code)]
     #![allow(dead_code)]
 
     include!("../migration/unit/runtime.rs");
     include!("../migration/browser-runtime.rs");
+    include!("../migration/browser-ops.rs");
 
     #[allow(unused_imports)]
     use super::*;
@@ -39,7 +40,7 @@ mod pest_cases_f472b73a6239 {
         .map_or(Null, |v| text(&v));
         _checks.set(_checks.get() + 1);
         assert!(actual_0.check("toBe", &text(""))?, "toBe at PHP line 25");
-        page.press("Submit").await;
+        browser_click(&page, "Submit").await?;
         let actual_1 = {
             let tab = page.playwright().clone();
             laravel_browser::run(async move { tab.locator("#result").text_content().await }).await?
@@ -84,7 +85,7 @@ mod pest_cases_f472b73a6239 {
             };
         }
         _checks.set(_checks.get() + 1);
-        page.click("text=About Us").await;
+        browser_click(&page, "About Us").await?;
         page.assert_path("/about").await;
         {
             let predicate = format!(
@@ -151,7 +152,7 @@ mod pest_cases_f472b73a6239 {
         browser.assert_queued::<Message>("Receipt", 0);
         browser.assert_pushed::<GeneratePdf>("GeneratePdf", 0);
         _checks.set(_checks.get() + 3);
-        page.press("Issue").await;
+        browser_click(&page, "Issue").await?;
         let _needle = "Issued".to_owned();
         {
             let tab = page.playwright().clone();

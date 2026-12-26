@@ -355,6 +355,17 @@ async fn browser_field(
     })
 }
 
+// Click the element of this id, name, test id or text.
+async fn browser_click(page: &laravel_browser::Page, name: &str) -> Result<()> {
+    let tab = page.playwright().clone();
+    let name = name.to_owned();
+    laravel_browser::run(
+        async move { browser_field(&tab, &name).await?.click(None).await },
+    )
+    .await?;
+    Ok(())
+}
+
 // Mirror explicitBrowserSelector() for arguments resolved at test time.
 fn browser_explicit(selector: &str) -> bool {
     selector.starts_with('[')

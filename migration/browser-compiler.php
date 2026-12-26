@@ -1411,7 +1411,7 @@ final class BrowserCompiler
             if (in_array($method,['click','press'],true) && !$args[0] instanceof S\String_) {
                 $this->usesOperations=true;
                 $out[]='let _selector = browser_string('.$input($args[0]).')?;';
-                $out[]=$this->driver('browser_field(&tab,&_selector).await?.click(None).await').';';
+                $out[]='browser_click(&page, &_selector).await?;';
                 continue;
             }
             if ($method==='assertSee' || $method==='assertDontSee') {
@@ -1428,7 +1428,7 @@ final class BrowserCompiler
             if(in_array($method,['click','press'],true) && !explicitBrowserSelector($values[0])){
                 // By id, name or whole text, and the first of several, as Pest finds it.
                 $this->usesOperations=true;
-                $out[]=$this->driver($this->field($args[0]).'.click(None).await').';';
+                $out[]='browser_click(&page, '.quoteRs($values[0]).').await?;';
                 continue;
             }
             $out[]='page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';

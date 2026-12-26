@@ -125,7 +125,7 @@ function saveSuite(string $out, array $report, string $body, bool $reuse = false
     // In this repository keep generated fixtures small. External crates get
     // self-contained output and do not need a checkout of the translator.
     if (realpath(dirname($out))===realpath(__DIR__.'/../tests')) {
-        foreach (['unit/runtime.rs','browser-runtime.rs'] as $file) {
+        foreach (['unit/runtime.rs','browser-runtime.rs','browser-ops.rs'] as $file) {
             $body = str_replace(file_get_contents(__DIR__.'/'.$file),
                 'include!("../migration/'.$file.'");'."\n",$body);
         }

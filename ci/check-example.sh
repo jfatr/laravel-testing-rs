@@ -10,7 +10,7 @@ php migration/migrate.php baseline/tests/ParityTest.php "$dest/example.rs" >/dev
 cmp "$dest/example.rs.json" "$suite.json"
 php -r '
 $body=file_get_contents($argv[1]);
-foreach (["unit/runtime.rs","browser-runtime.rs"] as $file) {
+foreach (["unit/runtime.rs","browser-runtime.rs","browser-ops.rs"] as $file) {
     $include="include!(\"../migration/$file\");\n";
     $body=str_replace($include,file_get_contents("migration/$file"),$body,$count);
     if ($count!==1) throw new RuntimeException("Missing shared runtime: $file");
