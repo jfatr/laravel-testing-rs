@@ -589,42 +589,39 @@ if (realpath($argv[0])===__FILE__) {
     $compiler->applicationRoot = $root;
     // The files that the configuration leaves out.
     $out = array_values(array_intersect($files,$config['skip'] ?? []));
-    [$manifest,$enums] = translateAll($compiler,array_values(array_diff($files,$out)),[],(int)$config['jobs'],$root,$target);
+    $files = array_values(array_diff($files,$out));
+    $asks = isset($config['datasets']);
+    // What the syntax does not say, PHP can: the rows of a computed data set, or what the file declares. Pest starts now
+    // with the files that look so, and the process that translates one waits for its answer.
+    $early = $asks ? array_values(array_filter($files,static fn($path)=>
+        preg_match('/->with\(\s*(?!\[|\)|[\'"])|^\s*\}?\)(?:->\w+\([^()]*\))*->with\(\s*[\'"]|\bdataset\(|DataProvider\(|@dataProvider/m',(string)file_get_contents("$root/$path")))) : [];
+    $asking = $early ? askPest($config,$early,"$target/rows-early.json") : null;
+    [$manifest,$enums] = translateAll($compiler,$files,$config,$early,$root,$target);
     foreach ($out as $path) $manifest[$path] = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[],'skip'=>true,'review'=>[['reason'=>'left out by skip in [translate]']]];
     if ($save) $save();
-    // What the syntax does not say, PHP can: the rows of a computed data set, or the classes of the file.
+    if ($asking) proc_close($asking);
+    $tests = $early ? pestTests("$target/rows-early.json") : [];
     $left = array_keys(array_filter($manifest,static fn($row)=>isset($row['review'])));
-    if ($left && isset($config['datasets'])) {
-        [$rows,$list] = ["$target/rows.json","$target/rows-files.json"];
-        file_put_contents($list,json_encode($left,JSON_THROW_ON_ERROR));
-        exec('APP_ENV=testing UNIT_JOBS='.(int)$config['jobs'].' '.escapeshellarg(PHP_BINARY).' -d memory_limit=2G '.
-            escapeshellarg($config['datasets']).' '.escapeshellarg($rows).' '.escapeshellarg($list).' >/dev/null 2>&1 </dev/null');
-        $known = is_file($rows) ? json_decode((string)file_get_contents($rows),true) : [];
-        @unlink($rows);
-        unlink($list);
-        // The files that PHP could load, and the rows of their data sets.
-        $tests = array_filter($known ?: [],is_array(...));
-        $known = array_map(static fn($all)=>array_column(array_filter($all,static fn($test)=>is_array($test[1])),1,0),$tests);
-        if ($known) {
-            $own = "$target/own";
-            mkdir($own);
-            [$again,$more] = translateAll($compiler,array_values(array_diff(array_intersect($left,array_keys($known)),$out)),$known,(int)$config['jobs'],$root,$own);
-            foreach ($again as $path=>$row) {
-                // Only where it has more tests: the first translation needs less of PHP.
-                // Unless it declares a class: PHP loads the file for the tests without a translation, with its classes.
-                if (count($row['cases'])<=count($manifest[$path]['cases']) &&
-                    !(($config['whole'] ?? false) && preg_match('/^\s*(?:(?:final|abstract|readonly)\s+)*(?:class|interface|trait|enum)\s+\w/m',(string)file_get_contents("$root/$path")))) continue;
-                $manifest[$path] = $row;
-                $file = rustFile($path);
-                if (!is_dir(dirname("$target/$file"))) mkdir(dirname("$target/$file"),0777,true);
-                rename("$own/$file","$target/$file");
-            }
-            $enums += $more;
-            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($own,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file)
-                $file->isDir() ? rmdir((string)$file) : unlink((string)$file);
-            rmdir($own);
+    if ($asks) {
+        // Those that run whole need PHP as well.
+        $rest = array_values(array_diff($config['whole'] ?? false ? $left : array_filter($left,static fn($path)=>pestHelps($manifest[$path],"$root/$path",$config) && !isset($manifest[$path]['asked'])),$early));
+        if ($rest) {
+            proc_close(askPest($config,$rest,"$target/rows.json"));
+            $tests += $more = pestTests("$target/rows.json");
+            $rest = array_values(array_filter($rest,static fn($path)=>isset($more[$path]) && !isset($manifest[$path]['skip']) && pestHelps($manifest[$path],"$root/$path",$config)));
+            [$again,$names] = translateAll($compiler,$rest,$config,[],$root,$target,$more,$manifest);
+            $manifest = $again+$manifest;
+            $enums += $names;
         }
-        if ($config['whole'] ?? false) foreach ($tests as $path=>$all) runWhole($manifest[$path],$all,$path,"$target/".rustFile($path));
+        if ($config['whole'] ?? false) foreach ($left as $path) if (isset($tests[$path])) runWhole($manifest[$path],$tests[$path],$path,"$target/".rustFile($path));
+    }
+    foreach ($manifest as &$row) unset($row['asked']);
+    unset($row);
+    foreach (glob("$target/rows*.json*") as $file) unlink($file);
+    if (is_dir("$target/own")) {
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$target/own",FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file)
+            $file->isDir() ? rmdir((string)$file) : unlink((string)$file);
+        rmdir("$target/own");
     }
     // `suite` translates again when the configuration says something else.
     if ($config['whole'] ?? false) foreach ($left as $path) $manifest[$path]['untranslated'] = 'php';
@@ -677,15 +674,75 @@ function runWhole(array &$row, array $tests, string $path, string $file): void
     file_put_contents($file,rtrim(substr($written,0,$at))."\n".$code.substr($written,$at));
 }
 
+// Asks Pest for the tests of these files, and for the rows of their data sets (runner/datasets.php).
+function askPest(array $config, array $files, string $rows)
+{
+    file_put_contents("$rows.files",json_encode($files,JSON_THROW_ON_ERROR));
+    $null = ['file','/dev/null','r+'];
+    return proc_open('APP_ENV=testing UNIT_JOBS='.(int)$config['jobs'].' '.escapeshellarg(PHP_BINARY).' -d memory_limit=2G '.escapeshellarg($config['datasets']).' '.
+        escapeshellarg($rows).' '.escapeshellarg("$rows.files").'; : > '.escapeshellarg("$rows.done"),[$null,$null,$null],$pipes);
+}
+
+// What it answered, once it ends: the tests of each file that Pest could load.
+function pestTests(string $rows): array
+{
+    for ($i=0;$i<60_000 && !is_file("$rows.done");++$i) {
+        usleep(2000);
+        clearstatcache(true,"$rows.done");
+    }
+    return array_filter(is_file($rows) ? (json_decode((string)file_get_contents($rows),true) ?: []) : [],is_array(...));
+}
+
+// Whether PHP helps with a file: with its data sets and with what it declares. For another reason, a second translation
+// gives the same.
+function pestHelps(array $row, string $path, array $config): bool
+{
+    return isset($row['review']) && (declaresClass($path,$config) || array_any($row['review'],static fn($item)=>
+        preg_match('/data ?set|data provider|literal collection|test class|namespace|named double|file setup|only application classes|unresolved class/',$item['reason'])));
+}
+
+// PHP loads the file for the tests without a translation, with its classes: the others need the same ones.
+function declaresClass(string $path, array $config): bool
+{
+    return ($config['whole'] ?? false) && preg_match('/^\s*(?:(?:final|abstract|readonly)\s+)*(?:class|interface|trait|enum)\s+\w/m',(string)file_get_contents($path));
+}
+
+// Translates a file with what Pest answered, where it has more tests than before.
+function translateAgain(UnitCompiler $compiler, string $path, array $tests, array $row, array $config, string $root, string $target, array &$enums): array
+{
+    $compiler->ownFile = true;
+    $compiler->knownRows = array_column(array_filter($tests,static fn($test)=>is_array($test[1])),1,0);
+    $names = [];
+    $file = rustFile($path);
+    if (!is_dir("$target/own")) @mkdir("$target/own");
+    $again = translate($compiler,$path,$root,"$target/own",$names);
+    $compiler->ownFile = false;
+    $compiler->knownRows = [];
+    // The first translation needs less of PHP.
+    if (count($again['cases'])<=count($row['cases']) && !declaresClass("$root/$path",$config)) return $row;
+    if (!is_dir(dirname("$target/$file"))) @mkdir(dirname("$target/$file"),0777,true);
+    if (is_file("$target/own/$file")) rename("$target/own/$file","$target/$file");
+    elseif (is_file("$target/$file")) unlink("$target/$file");
+    $enums += $names;
+    return $again;
+}
+
 // Translates the files, several at the same time. Returns their rows of the manifest and the enums they use.
-// $known: the files that PHP loads itself, with the rows of their data sets.
-function translateAll(UnitCompiler $compiler, array $files, array $known, int $jobs, string $root, string $target): array
+// $early: the files that Pest already answers for. Or $known: what it answered, and $manifest, the rows of the first time.
+function translateAll(UnitCompiler $compiler, array $files, array $config, array $early, string $root, string $target, array $known=[], array $manifest=[]): array
 {
     if (!$files) return [[],[]];
-    $jobs = max(1,min($jobs,count($files)));
+    $jobs = max(1,min((int)$config['jobs'],count($files)));
+    $early = array_fill_keys($early,true);
+    $known = $early ? null : $known;
     // Largest first, so that the last process is busy for less time.
     $order = $files;
     usort($order,static fn($a,$b)=>filesize($b)<=>filesize($a));
+    // The processes share the position of this file: each one takes the next number when it ends with a test file.
+    $queue = tmpfile();
+    fwrite($queue,pack('N*',...array_keys($order)));
+    rewind($queue);
+    stream_set_read_buffer($queue,0);
     $children = [];
     for ($job=0;$job<$jobs;++$job) {
         $rows = tempnam(sys_get_temp_dir(),'translate');
@@ -695,16 +752,36 @@ function translateAll(UnitCompiler $compiler, array $files, array $known, int $j
         try {
             $out = fopen($rows,'w');
             $enums = [];
-            foreach ($order as $i=>$path) {
-                if ($i % $jobs !== $job) continue;
-                $compiler->ownFile = isset($known[$path]);
-                $compiler->knownRows = $known[$path] ?? [];
-                fwrite($out,json_encode([$path,translate($compiler,$path,$root,$target,$enums)],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
+            $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
+            // Files that turn out to need Pest: this process asks for them, and goes on with others meanwhile.
+            $later = [];
+            $answered = static function (bool $wait) use (&$later,&$enums,$compiler,$config,$root,$target,$save): void {
+                foreach ($later as $path=>[$asking,$answer,$row]) {
+                    if (!$wait && !is_file("$answer.done")) continue;
+                    if ($tests = pestTests($answer)[$path] ?? null) $row = translateAgain($compiler,$path,$tests,$row,$config,$root,$target,$enums);
+                    $save($path,['asked'=>true]+$row);
+                    proc_close($asking);
+                    unset($later[$path]);
+                }
+            };
+            while (strlen($next=(string)fread($queue,4))===4) {
+                $path = $order[unpack('N',$next)[1]];
+                $row = $manifest[$path] ?? translate($compiler,$path,$root,$target,$enums);
+                if (isset($early[$path]) && pestHelps($row,"$root/$path",$config)) $known ??= pestTests("$target/rows-early.json");
+                if (isset($known[$path]) && pestHelps($row,"$root/$path",$config)) $row = translateAgain($compiler,$path,$known[$path],$row,$config,$root,$target,$enums);
+                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) && count($later)<2 && pestHelps($row,"$root/$path",$config)) {
+                    $answer = "$target/rows-".getmypid().'-'.unpack('N',$next)[1].'.json';
+                    $later[$path] = [askPest($config,[$path],$answer),$answer,$row];
+                    continue;
+                }
+                $save($path,$row);
+                $answered(false);
             }
+            $answered(true);
             fwrite($out,json_encode([null,array_keys($enums)],JSON_THROW_ON_ERROR)."\n");
             exit(0);
         } catch (Throwable $error) {
-            fwrite(STDERR,"$path: ".$error->getMessage().' at '.basename($error->getFile()).':'.$error->getLine()."\n");
+            fwrite(STDERR,($path ?? '').': '.$error->getMessage().' at '.basename($error->getFile()).':'.$error->getLine()."\n");
             exit(1);
         }
     }
