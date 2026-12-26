@@ -36,3 +36,10 @@ function permit(string $directory, string $group, int $maximum)
         usleep(2000);
     }
 }
+
+// A program that the case left running has the handle too, and closing this one would not end the lock.
+function release($permit): void
+{
+    flock($permit,LOCK_UN);
+    fclose($permit);
+}
