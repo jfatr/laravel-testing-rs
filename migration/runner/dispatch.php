@@ -22,6 +22,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
     $success = $more = true;
     try {
         while (true) {
+            if (abandoned()) throw new \RuntimeException('The command of this run has ended');
             $waiting = $poll && $poll();
             if (!$waiting) $poll = null;
             if ($more && count($children)<$slots && array_all($batches,static fn($batch)=>$batch['drained'])) {
@@ -48,11 +49,11 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
             }
             $write = $except = null;
-            $pause = $waiting ? ($poll ? 2000 : 10000) : ($children ? 100_000 : null);
+            $pause = $waiting ? ($poll ? 2000 : 10000) : 100_000;
             if ($ending<100_000) $pause = min($pause,$ending);
             // Every slot that is left can be at its end.
             if (!$read) usleep($pause);
-            elseif (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
+            elseif (stream_select($read,$write,$except,0,$pause)===false) {
                 throw new \RuntimeException('Cannot monitor workers');
             }
             foreach (array_keys($children) as $i) {
@@ -118,12 +119,19 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
         foreach ($children as $child) {
             fclose($child['notify']);
             closeSlot($child,false);
-            // Nobody looks at its clock from here.
-            if ($timeout>0) endProcess($child['pid']);
+            endProcess($child['pid']);
             if (!waitForSlot($child['pid'])) $success = false;
         }
     }
     return $success;
+}
+
+// `cargo laravel-test` can die without a chance to stop its run: nobody would read these results.
+function abandoned(): bool
+{
+    static $process = null;
+    $process ??= (int)getenv('UNIT_SUITE_PROCESS');
+    return $process>0 && !posix_kill($process,0) && posix_get_last_error()===3; // ESRCH
 }
 
 function startBatch(string $dir, int $slots, array $batch): array
@@ -160,6 +168,8 @@ function finishBatch(array $batch): bool
     rmdir($batch['directory']);
     rewind($batch['log']);
     $output = (string)stream_get_contents($batch['log']);
+    // PHP can leave a line without its end: the next batch starts on its own.
+    if ($output!=='' && !str_ends_with($output,"\n")) $output .= "\n";
     if (getenv('UNIT_REPORT_CASES')) $output = "BATCH {$batch['index']}\n".$output;
     // The pools share the run's log, which `cargo laravel-test` shows as it grows.
     // Each batch's output stays in one piece for the result reader.
