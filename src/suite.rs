@@ -1312,8 +1312,15 @@ impl Build<'_> {
             self.suite.asset("unit/adapter.php"),
             dest.join("adapter.php"),
         )?;
-        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
-        fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
+        let report = serde_json::to_vec(&manifest)?;
+        let code = fs::read(source.join("tests.rs"))?;
+        let same = |file: &str, new: &[u8]| fs::read(dest.join(file)).is_ok_and(|old| old == new);
+        if !same("report.json", &report) || !same("tests.rs", &code) {
+            // If this build fails, `suite run` would take the binary of other tests for this one's.
+            let _ = fs::remove_file(dest.join("run"));
+        }
+        fs::write(dest.join("report.json"), report)?;
+        fs::write(dest.join("tests.rs"), code)?;
         let krate = crate_name(&name);
         let library = dest.join(format!("lib{krate}.rlib"));
         let command: Vec<String> = BATCH_COMMAND
@@ -3602,8 +3609,10 @@ fn check_built(suite: &Suite, output: &Path) -> Result<()> {
                 .collect()
         };
         ensure!(
-            files(&planned) == files(&built) && planned["cases"] == built["cases"],
-            "{} was built from other tests: build with the same tests, --shard and --timings",
+            files(&planned) == files(&built)
+                && planned["cases"] == built["cases"]
+                && digest(&batch.join("tests.rs"))? == digest(&folder.join("tests.rs"))?,
+            "{} was built from other tests, or for another folder of the application: build again, with the same tests, --shard and --timings",
             folder.display()
         );
     }
@@ -3612,14 +3621,21 @@ fn check_built(suite: &Suite, output: &Path) -> Result<()> {
 
 // The checks of a build, for all that --shard splits: a part without tests builds nothing.
 fn check_translated(suite: &Suite, only: &[String]) -> Result<()> {
-    let manifest = source::read_manifest(&suite.tests)?;
+    let mut manifest = source::read_manifest(&suite.tests)?;
+    let excluded = suite.excluded()?;
     let mut files: BTreeSet<String> = suite.test_files(only)?.into_iter().collect();
     let known = manifest.keys();
     files.extend(known.filter(|p| source::selected(only, p)).cloned());
     for path in files {
         let row = manifest
-            .get(&path)
+            .get_mut(&path)
             .with_context(|| format!("Not translated: {path}. Run suite translate"))?;
+        // phpunit.xml leaves all its tests out, so no build has it.
+        if let Some(left_out) = excluded.get(&path)
+            && !source::leave_out(row, left_out)
+        {
+            continue;
+        }
         ensure!(
             Some(digest(&suite.root.join(&path))?.as_str()) == row["sha256"].as_str(),
             "Stale translation of {path}: translate the suite again"
@@ -3654,6 +3670,15 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
         }
         Ok(false)
     };
+    let any = suite.test_files(&o.only)?.len()
+        + source::read_manifest(&suite.tests)?
+            .keys()
+            .filter(|p| source::selected(&o.only, p))
+            .count();
+    if any == 0 {
+        // The whole selection has no test file: the plan says so.
+        return Ok(true);
+    }
     if files.is_empty() {
         println!("Nothing to run: there are more parts than test files");
         return nothing(&[]);

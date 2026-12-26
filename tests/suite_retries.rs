@@ -27,7 +27,7 @@ for argument; do case "$argument" in *.rs) source=$argument ;; esac; done
 while [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done
 [ $# -gt 0 ] || { echo "rustc 1.0.0"; exit 0; }
 cases=$(grep -rhoE '"case_f[0-9]+_[0-9]+"' "$source" "$(dirname "$source")" | tr -d '"' | sort -u)
-[ "$(echo $cases | wc -w)" -eq "$BREAKS_WITH" ] && exit 1
+[ "${source##*/}" = tests.rs ] && [ "$(echo $cases | wc -w)" -eq "$BREAKS_WITH" ] && exit 1
 { echo '#!/bin/sh'; for case in $cases; do echo "echo '$case: test'"; done; } > "$2"
 chmod +x "$2"
 "#;
@@ -323,6 +323,63 @@ fn a_part_without_translated_tests_has_nothing_to_run() {
     std::fs::write(&beta, before).unwrap();
     write(&dir.path().join("app/tests/GammaTest.php"), "<?php\n");
     parts("Not translated: tests/GammaTest.php");
+}
+
+#[test]
+fn a_selection_without_tests_fails_in_every_part() {
+    let dir = project();
+    std::fs::create_dir_all(dir.path().join("app/tests/Empty")).unwrap();
+    for part in ["1/2", "2/2"] {
+        let arguments = ["tests/Empty", "--output", "out", "--shard", part];
+        let (success, text, runs) = command_in(dir.path(), "pipeline", "", &arguments, 99);
+        assert!(!success && runs == 0, "{text}");
+        assert!(text.contains("No test matches tests/Empty"), "{text}");
+    }
+}
+
+#[test]
+fn a_part_does_not_check_what_phpunit_leaves_out() {
+    let dir = project();
+    let config = dir.path().join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}contexts = \"contexts.json\"\n")).unwrap();
+    write(&dir.path().join("contexts.json"), "{}");
+    write(
+        &dir.path().join("feature-excluded.json"),
+        r#"{"tests/Beta.php":["three"]}"#,
+    );
+    write(&dir.path().join("app/tests/Beta.php"), "<?php // changed\n");
+    let results = "PASS case_f0_0 0.1;PASS case_f0_1 0.1";
+    let arguments = ["--output", "out", "--shard", "1/1"];
+    let (success, text, _) = command_in(dir.path(), "pipeline", results, &arguments, 99);
+    assert!(success, "{text}");
+}
+
+#[test]
+fn a_build_that_failed_leaves_nothing_to_run() {
+    let dir = project();
+    let command = |phase: &str, breaks| {
+        let arguments = ["tests/Alpha.php", "--output", "out"];
+        command_in(
+            dir.path(),
+            phase,
+            "PASS case_f0_0 0.1;PASS case_f0_1 0.1",
+            &arguments,
+            breaks,
+        )
+    };
+    assert!(command("build", 99).0);
+    let binary = dir.path().join("out/only--1/run");
+    assert!(binary.is_file());
+    let code = dir.path().join("translated/Alpha.rs");
+    let text = std::fs::read_to_string(&code).unwrap();
+    std::fs::write(&code, format!("{text}// changed\n")).unwrap();
+    // Without another build, the old one is not this one's.
+    let (success, text, runs) = command("run", 99);
+    assert!(!success && runs == 0, "{text}");
+    assert!(text.contains("was built from other tests"), "{text}");
+    assert!(!command("build", 2).0);
+    assert!(!binary.exists());
 }
 
 #[test]
