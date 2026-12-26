@@ -154,3 +154,21 @@ fn floats_and_handles() {
     Callback(3).encode(&mut line);
     assert!(Value::decode(&mut line.split(' '), 0).is_err());
 }
+
+// The class alone does not say which query, view or service failed.
+#[test]
+fn an_exception_says_the_first_line_of_its_message() {
+    let error = ServiceException {
+        binding: None,
+        code: None,
+        classes: list![text("PDOException"), text("Exception")],
+        message: text("\nno such table: users\nin a second line"),
+        exception: Null,
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("PDOException") && text.contains("no such table: users"),
+        "{text}"
+    );
+    assert!(!text.contains("second line"), "{text}");
+}

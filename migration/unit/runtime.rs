@@ -1080,6 +1080,15 @@ impl std::fmt::Display for ServiceException {
         {
             write!(out, " ({})", String::from_utf8_lossy(bytes))?;
         }
+        // What PHP says of it, in a line.
+        if let Text(message) = &self.message {
+            let message = String::from_utf8_lossy(message);
+            if let Some(line) = message.lines().find(|line| !line.trim().is_empty()) {
+                let short: String = line.chars().take(300).collect();
+                let more = if short.len() < line.len() { "…" } else { "" };
+                write!(out, ": {}{more}", short.trim())?;
+            }
+        }
         Ok(())
     }
 }
