@@ -2259,6 +2259,8 @@ pub mod rust_backend {
             Text(bytes) => std::str::from_utf8(bytes).map(key_of).unwrap_or_else(|_| value.clone()),
             Null => text(""),
             Bool(flag) => Int(i64::from(*flag)),
+            // PHP warns of a part that is lost.
+            Float(number) if number.fract() == 0.0 && number.abs() < 9.0e18 => Int(*number as i64),
             other => return Err(format!("the array key {}", shown(other)).into()),
         })
     }
@@ -3032,30 +3034,48 @@ pub mod rust_backend {
             self.assignment()
         }
 
+        /// A whole statement, or a part of a for: an assignment, or `++$i`, `--$i` and `$a = ++$i`, the
+        /// variable changed by one. Only here: within an expression, PHP can read the variable before or
+        /// after the change.
+        fn whole(&mut self) -> std::result::Result<Expr, String> {
+            let start = self.at;
+            let mut to = None;
+            if let (Some(Token::Variable(name)), Some(Token::Symbol("="))) = (self.peek().cloned(), self.tokens.get(self.at + 1)) {
+                self.at += 2;
+                to = Some(name);
+            }
+            let op = match self.peek() {
+                Some(Token::Symbol("++")) => "+",
+                Some(Token::Symbol("--")) => "-",
+                _ => {
+                    self.at = start;
+                    return self.assignment();
+                }
+            };
+            self.at += 1;
+            let Some(Token::Variable(name)) = self.peek().cloned() else { return Err("++ or -- of an expression".into()) };
+            self.at += 1;
+            if !matches!(self.peek(), None | Some(Token::Symbol(";" | ")" | "," | "}"))) {
+                return Err("++ or -- within an expression".into());
+            }
+            let assign = |name: String, value| Expr::Assign(Box::new(Expr::Variable(name)), Box::new(value));
+            let changed = Expr::Binary(op, Box::new(Expr::Variable(name.clone())), Box::new(Expr::Literal(Int(1))));
+            let changed = assign(name, changed);
+            Ok(match to {
+                Some(to) => assign(to, changed),
+                None => changed,
+            })
+        }
+
         /// An expression, or an assignment to a variable, a property or an element: `=`, `+=`,
         /// `-=`, `.=`, `??=`.
         fn assignment(&mut self) -> std::result::Result<Expr, String> {
-            // ++$i and --$i: the variable changed by one, and its new value. Only alone: PHP can read the
-            // variable before or after it in the rest of an expression.
-            for (symbol, op) in [("++", "+"), ("--", "-")] {
-                if self.eat(symbol) {
-                    let target = self.unary()?;
-                    if !matches!(target, Expr::Variable(_)) || !matches!(self.peek(), None | Some(Token::Symbol(";" | ")" | ","))) {
-                        return Err(format!("{symbol} within an expression"));
-                    }
-                    let changed = Expr::Binary(op, Box::new(target.clone()), Box::new(Expr::Literal(Int(1))));
-                    return Ok(Expr::Assign(Box::new(target), Box::new(changed)));
-                }
-            }
             let target = self.ternary()?;
             let op = match self.peek() {
                 Some(Token::Symbol(op @ ("=" | "+=" | "-=" | ".=" | "??="))) => *op,
                 _ => return Ok(target),
             };
             self.at += 1;
-            if op != "=" && matches!(self.peek(), Some(Token::Symbol("++" | "--"))) {
-                return Err(format!("++ or -- after {op}"));
-            }
             let value = self.assignment()?;
             let value = match op {
                 "=" => value,
@@ -3105,7 +3125,7 @@ pub mod rust_backend {
         fn list(&mut self, end: &str) -> std::result::Result<Vec<Expr>, String> {
             let mut items = Vec::new();
             while !self.eat(end) {
-                items.push(self.assignment()?);
+                items.push(self.whole()?);
                 if !self.eat(",") {
                     self.expect(end)?;
                     break;
@@ -3125,7 +3145,7 @@ pub mod rust_backend {
                     if self.eat(";") {
                         return Ok(Stmt::Return(None));
                     }
-                    let value = self.assignment()?;
+                    let value = self.whole()?;
                     self.eat(";");
                     Ok(Stmt::Return(Some(value)))
                 }
@@ -3219,7 +3239,7 @@ pub mod rust_backend {
                 }
                 "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
                 _ => {
-                    let expression = self.assignment()?;
+                    let expression = self.whole()?;
                     if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {
                         return Err("expected ;".into());
                     }
@@ -3741,7 +3761,7 @@ pub mod rust_backend {
                                             Some(part_key) => self.eval(part_key)?,
                                             None => Int(position as i64),
                                         };
-                                        let value = item.plain_entry(&part_key).cloned().unwrap_or(Null);
+                                        let value = entry(&item, &part_key)?.cloned().unwrap_or(Null);
                                         self.assign(part, value)?;
                                     }
                                 }
@@ -4715,13 +4735,14 @@ pub mod rust_backend {
                 }
                 Array(out)
             }
-            ("array_key_exists", [key, Array(_)]) => Bool(args[1].plain_entry(&array_key(key)?).is_some()),
+            ("array_key_exists", [key, Array(_)]) => Bool(entry(&args[1], key)?.is_some()),
             ("array_column", [Array(rows), column]) => Array(
                 rows.iter()
-                    .filter_map(|(_, row)| row.plain_entry(column).cloned())
+                    .filter_map(|(_, row)| entry(row, column).transpose())
+                    .map(|found| found.cloned())
                     .enumerate()
-                    .map(|(index, value)| (Int(index as i64), value))
-                    .collect(),
+                    .map(|(index, value)| Ok((Int(index as i64), value?)))
+                    .collect::<Result<_>>()?,
             ),
             ("range", [from, to]) => {
                 let (from, to) = (int_of(from)?, int_of(to)?);
@@ -6520,7 +6541,7 @@ pub mod rust_backend {
                 }
                 ("first", []) => items.first().map_or(Null, |(_, item)| item.clone()),
                 ("last", []) => items.last().map_or(Null, |(_, item)| item.clone()),
-                ("get", [key]) => target.plain_entry(key).cloned().unwrap_or(Null),
+                ("get", [key]) => entry(target, key)?.cloned().unwrap_or(Null),
                 _ => return Err(format!("->{name}() of an array").into()),
             });
         }

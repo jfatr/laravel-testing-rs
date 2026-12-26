@@ -261,6 +261,50 @@ impl Random {
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
     (
+        "(function ($a) { $r=[]; foreach ([['1'=>'x']] as ['1'=>$v]) $r[] = $v; return $r; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { return array_column([['0'=>'x'],[1=>2]], '0'); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = []; $s[2.0] = 'x'; return $s[2.0]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = [1.0 => 'x']; return count($s); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['a','b','c']; return $s[7.0] ?? 'd'; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['a','b','c']; return $s[1.0]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { return array_key_exists('1', ['a','b']); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; ++$i; $x = --$i; return [$x, $i]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; for (;$i < 4; ++$i) $a .= $i; return ++$i; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; if ($a === '') ++$i; else --$i; return $i; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { ['5'=>$x] = [5=>$a]; return $x; })($a)",
+        "s",
+    ),
+    (
         "(function ($a) { $s = []; for ($i = 0, $n = 3; $i < $n; $i++) { for ($j = $i; $j < 3; $j++) { $s[] = $a . $i . $j; } } return [$s, $i]; })($a)",
         "s",
     ),
@@ -527,4 +571,23 @@ fn the_evaluator_gives_what_php_gives() {
         "The evaluator answers too few cases of: {}",
         unread.join(", ")
     );
+}
+
+/// PHP reads the variable before or after the change, depending on the rest of the expression.
+#[test]
+fn an_increment_within_an_expression_needs_php() {
+    for code in [
+        "$s[++$i] = $i; return $s;",
+        "$s[$i - 1] = ++$i; return $s;",
+        "$s[(++$i)] = $i; return $s;",
+        "$s[++$i][] = 1; return $s;",
+        "$i += ++$i; return $i;",
+        "return $i + (++$i);",
+        "return $i + ($x = ++$i);",
+        "return [++$i => $i];",
+    ] {
+        let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
+        let result = rust_backend::php(&step, vec![Int(1)]);
+        assert!(result.is_err(), "{code}: {result:?}");
+    }
 }
