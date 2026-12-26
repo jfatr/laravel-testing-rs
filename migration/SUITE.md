@@ -97,7 +97,8 @@ they take about the same time instead, but every machine then needs the same cop
 different ones, a test file could be in no part. So with `--shard` the command only reads that file; a
 run of the whole suite without `--shard` updates it. Each part prints the name of its split, which
 `--report` has under `shard`: if two parts have different ones, their results are not the whole suite.
-It goes with `test`, `build`, `run` and `pipeline`, and not with `--failed` or `--tia`.
+It goes with `test`, `build`, `run` and `pipeline`, and not with `--failed` or `--tia`. `run` needs what
+`build` made with the same `--shard` and durations, and fails with the build of another part.
 
 For the whole suite:
 

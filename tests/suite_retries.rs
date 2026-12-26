@@ -89,6 +89,17 @@ fn suite_test(results: &str, arguments: &[&str]) -> (bool, String, usize, tempfi
 
 /// The same in a project. `rustc` fails for a batch of `breaks` cases.
 fn suite_in(dir: &Path, results: &str, arguments: &[&str], breaks: usize) -> (bool, String, usize) {
+    command_in(dir, "test", results, arguments, breaks)
+}
+
+/// The same with another command than `suite test`.
+fn command_in(
+    dir: &Path,
+    phase: &str,
+    results: &str,
+    arguments: &[&str],
+    breaks: usize,
+) -> (bool, String, usize) {
     let path = std::env::var("PATH").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
         .current_dir(dir)
@@ -98,7 +109,7 @@ fn suite_in(dir: &Path, results: &str, arguments: &[&str], breaks: usize) -> (bo
         .env("BREAKS_WITH", breaks.to_string())
         .env_remove("LARAVEL_TESTING_CODEGEN")
         .env_remove("GITHUB_STEP_SUMMARY")
-        .args(["suite", "test"])
+        .args(["suite", phase])
         .args(arguments)
         .output()
         .unwrap();
@@ -212,6 +223,11 @@ fn two_cases_with_one_name_pass_only_together() {
     let results = format!("{ONE_FAILS}|PASS case_f0_0 0.1;FAIL case_f0_1 0.1");
     let (success, text, _) = suite_in(dir.path(), &results, &["--retries", "1"], 99);
     assert!(!success && !text.contains("FLAKY"), "{text}");
+    // The one that failed is skipped, and the other passes.
+    std::fs::remove_file(dir.path().join("runs")).unwrap();
+    let results = format!("{ONE_FAILS}|PASS case_f0_0 0.1;SKIP case_f0_1 0.1");
+    let (success, text, _) = suite_in(dir.path(), &results, &["--retries", "1"], 99);
+    assert!(!success && !text.contains("FLAKY"), "{text}");
 }
 
 #[test]
@@ -283,9 +299,46 @@ fn a_part_without_translated_tests_has_nothing_to_run() {
     manifest["tests/Beta.php"]["review"] =
         serde_json::json!([{"name": "three", "line": 2, "reason": "eval"}]);
     std::fs::write(&path, manifest.to_string()).unwrap();
-    let (success, text, runs) = suite_in(dir.path(), "", &["--shard", "2/2"], 99);
+    let arguments = ["--shard", "2/2", "--report", "report.json"];
+    let (success, text, runs) = suite_in(dir.path(), "", &arguments, 99);
     assert!(success && runs == 0, "{text}");
     assert!(text.contains("tests/Beta.php:2: eval"), "{text}");
+    let found = report(dir.path());
+    assert_eq!(found["expected"], 0);
+    let split = found["shard"]["split"].as_str().unwrap();
+    assert!(text.contains(split), "{text}");
+    // `pipeline` does not translate: no part ends well when a test changed or is new.
+    let parts = |expected: &str| {
+        for part in ["1/2", "2/2"] {
+            let arguments = ["--output", "out", "--shard", part];
+            let (success, text, runs) = command_in(dir.path(), "pipeline", "", &arguments, 99);
+            assert!(!success && runs == 0, "{text}");
+            assert!(text.contains(expected), "{text}");
+        }
+    };
+    let beta = dir.path().join("app/tests/Beta.php");
+    let before = std::fs::read(&beta).unwrap();
+    std::fs::write(&beta, "<?php // changed\n").unwrap();
+    parts("Stale translation of tests/Beta.php");
+    std::fs::write(&beta, before).unwrap();
+    write(&dir.path().join("app/tests/GammaTest.php"), "<?php\n");
+    parts("Not translated: tests/GammaTest.php");
+}
+
+#[test]
+fn a_part_does_not_run_the_build_of_another() {
+    let dir = project();
+    let command = |phase: &str, part: &str, results: &str| {
+        let arguments = ["--output", "out", "--shard", part];
+        command_in(dir.path(), phase, results, &arguments, 99)
+    };
+    let (success, text, _) = command("build", "1/2", "");
+    assert!(success, "{text}");
+    let (success, text, runs) = command("run", "2/2", "PASS case_f0_0 0.1");
+    assert!(!success && runs == 0, "{text}");
+    assert!(text.contains("was built from other tests"), "{text}");
+    let (success, text, _) = command("run", "1/2", "PASS case_f0_0 0.1;PASS case_f0_1 0.1");
+    assert!(success, "{text}");
 }
 
 fn report(dir: &Path) -> serde_json::Value {

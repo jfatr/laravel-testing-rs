@@ -2639,6 +2639,7 @@ struct Ended {
     success: bool,
     passed: Cases,
     failed: Cases,
+    skipped: Cases,
     /// The failed cases are all that went wrong.
     whole: bool,
 }
@@ -2684,8 +2685,8 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
         for (file, names) in &ended.passed {
             for name in names {
                 // Another case of the file can have the same name.
-                let failed = ended.failed.get(file);
-                if failed.is_some_and(|failed| failed.contains(name)) {
+                let has = |cases: &Cases| cases.get(file).is_some_and(|names| names.contains(name));
+                if has(&ended.failed) || has(&ended.skipped) {
                     continue;
                 }
                 if left.get_mut(file).is_some_and(|left| left.remove(name)) {
@@ -3072,6 +3073,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         success,
         passed: Cases::new(),
         failed: Cases::new(),
+        skipped: Cases::new(),
         whole,
     };
     for (index, batch) in suite.batches.iter().enumerate() {
@@ -3081,6 +3083,8 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
                 &mut ended.failed
             } else if outcome.passed_case(index, rust) {
                 &mut ended.passed
+            } else if outcome.skips.get(&index).is_some_and(|c| c.contains(rust)) {
+                &mut ended.skipped
             } else {
                 continue;
             };
@@ -3580,11 +3584,56 @@ fn drop_idle(suite: &Suite, only: &mut Vec<String>) -> Result<bool> {
     Ok(!only.is_empty())
 }
 
+// Other tests can have batches and cases of the same names: `run` needs those that it plans.
+fn check_built(suite: &Suite, output: &Path) -> Result<()> {
+    for batch in &suite.batches {
+        let folder = in_output(batch, output);
+        let planned = read_json(&batch.join("report.json"))?;
+        let built = read_json(&folder.join("report.json"))
+            .with_context(|| format!("{} has no build of these tests", output.display()))?;
+        let files = |report: &Value| -> Vec<(PathBuf, Value)> {
+            let files = report["files"].as_array().into_iter().flatten();
+            files
+                .map(|file| {
+                    // The build has the whole path.
+                    let path = suite.root.join(file["path"].as_str().unwrap_or_default());
+                    (path.canonicalize().unwrap_or(path), file["sha256"].clone())
+                })
+                .collect()
+        };
+        ensure!(
+            files(&planned) == files(&built) && planned["cases"] == built["cases"],
+            "{} was built from other tests: build with the same tests, --shard and --timings",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+// The checks of a build, for all that --shard splits: a part without tests builds nothing.
+fn check_translated(suite: &Suite, only: &[String]) -> Result<()> {
+    let manifest = source::read_manifest(&suite.tests)?;
+    let mut files: BTreeSet<String> = suite.test_files(only)?.into_iter().collect();
+    let known = manifest.keys();
+    files.extend(known.filter(|p| source::selected(only, p)).cloned());
+    for path in files {
+        let row = manifest
+            .get(&path)
+            .with_context(|| format!("Not translated: {path}. Run suite translate"))?;
+        ensure!(
+            Some(digest(&suite.root.join(&path))?.as_str()) == row["sha256"].as_str(),
+            "Stale translation of {path}: translate the suite again"
+        );
+    }
+    Ok(())
+}
+
 // Leave the files of --shard. False without any.
 fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
     let Some((part, of)) = o.shard else {
         return Ok(true);
     };
+    check_translated(suite, &o.only)?;
     // Only a profile that the command names: the one of each machine would make other parts.
     let history = read_timings(o.timings.as_deref());
     let (files, split) = shard::files(suite, &o.only, (part, of), &history)?;
@@ -3592,9 +3641,22 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
         "Part {part} of {of}: {} test files. Every part must be of this split: {split}",
         files.len()
     ));
+    // CI can read the report of every part.
+    let nothing = |untranslated: &[String]| -> Result<bool> {
+        if let Some(path) = &o.report {
+            let report = json!({
+                "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION")},
+                "seconds": 0.0, "expected": 0, "passed": 0, "skipped": 0, "failed": [], "slowest": [],
+                "untranslated": untranslated, "completed_batches": 0, "batches": 0, "success": true,
+                "shard": {"part": part, "of": of, "split": split},
+            });
+            fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        }
+        Ok(false)
+    };
     if files.is_empty() {
         println!("Nothing to run: there are more parts than test files");
-        return Ok(false);
+        return nothing(&[]);
     }
     // Without a test in any part, the selection fails as it does whole.
     if suite.has_tests(&o.only)? && !suite.has_tests(&files)? {
@@ -3607,7 +3669,7 @@ fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
                 missing.join("\n- ")
             ));
         }
-        return Ok(false);
+        return nothing(&missing);
     }
     o.only = files;
     o.split = Some(split);
@@ -3825,7 +3887,10 @@ pub fn main(args: &[String]) -> Result<()> {
             build(&suite, &output, jobs, o.cache.clone(), None, None)?;
             return Ok(());
         }
-        "run" => run(&suite, &o, &output, false)?,
+        "run" => {
+            check_built(&suite, &output)?;
+            run(&suite, &o, &output, false)?
+        }
         _ => {
             Build::prepare(&suite, &output)?;
             run(&suite, &o, &output, true)?
