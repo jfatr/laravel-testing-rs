@@ -2432,7 +2432,7 @@ pub fn loosely(actual: &Value, expected: &Value) -> bool {
                 let digits = |value: &Value| matches!(value, Text(bytes) if !bytes.iter().any(|b| matches!(b, b'.' | b'e' | b'E')));
                 match (read(actual), read(expected)) {
                     (Some((Some(a), _)), Some((Some(b), _))) => a == b,
-                    (Some((_, a)), Some((_, b))) if a == b && a.is_infinite() => false,
+                    (Some((_, a)), Some((_, b))) if a == b && a.is_infinite() && matches!((actual, expected), (Text(_), Text(_))) => false,
                     (Some((_, a)), Some((_, b))) => a == b && !(digits(actual) && digits(expected)),
                     _ => false,
                 }

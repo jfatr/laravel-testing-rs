@@ -2196,7 +2196,9 @@ function withoutEntry(mixed $items, array $keys): mixed
 // PHPUnit's "greater than or equal". Its equality is not that of PHP: the text "10.0" is not "10", nor an object 1.
 function atLeast(mixed $a, mixed $b): bool
 {
-    if (\is_int($a) && \is_int($b)) return $a>=$b;
+    if ($a===$b) return true;
+    if ((\is_int($a) || \is_float($a)) && (\is_int($b) || \is_float($b))) return $a>=$b;
+    if (\is_string($a) && \is_string($b)) return $a>$b;
     return $a>$b || (new \PHPUnit\Framework\Constraint\IsEqual($b))->evaluate($a,'',true);
 }
 

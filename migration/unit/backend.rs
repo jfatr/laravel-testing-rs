@@ -6469,15 +6469,17 @@ pub mod rust_backend {
         Err(format!("->{name}() of {}", shown(target)).into())
     }
 
-    // PHP has no single order for numbers with other texts: "10" < "9a" < "9" is not "10" < "9".
+    // PHP has no single order for two numbers and another text: "10" < "9a" < "9" is not "10" < "9".
     fn sorted(items: &[(Value, Value)], descending: bool) -> Result<Vec<(Value, Value)>> {
-        let number = |value: &Value| match value {
-            Int(_) | Float(_) => true,
-            Text(bytes) => Number::read(bytes).is_some_and(|number| !number.overflows),
-            _ => false,
-        };
-        let word = |value: &Value| matches!(value, Text(bytes) if Number::read(bytes).is_none());
-        if !items.iter().all(|(_, item)| number(item)) && !items.iter().all(|(_, item)| word(item)) {
+        let all = |is: &dyn Fn(&Value) -> bool| items.iter().all(|(_, item)| is(item));
+        let read = |value: &Value| if let Text(bytes) = value { Number::read(bytes) } else { None };
+        let known = items.len() < 2
+            || all(&|value| matches!(value, Bool(_)))
+            || all(&|value| matches!(value, Int(_) | Float(_)) || read(value).is_some_and(|number| !number.overflows))
+            // Null is less than a number, but the same as 0.
+            || all(&|value| matches!(value, Null) || matches!(value, Int(n) if *n > 0) || matches!(value, Float(n) if *n > 0.0))
+            || all(&|value| matches!(value, Text(_))) && items.iter().filter(|(_, item)| read(item).is_some()).count() < 2;
+        if !known {
             return Err("the order of these values".into());
         }
         let mut items = items.to_vec();
@@ -6488,8 +6490,15 @@ pub mod rust_backend {
     fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
         match (a, b) {
             (Int(x), Int(y)) => x.cmp(y),
+            (Bool(x), Bool(y)) => x.cmp(y),
             (Text(x), Text(y)) => text_order(x, y).unwrap_or(std::cmp::Ordering::Equal),
-            _ => a.number().ok().partial_cmp(&b.number().ok()).unwrap_or(std::cmp::Ordering::Equal),
+            _ => {
+                let float = |value: &Value| match value {
+                    Text(bytes) => Number::read(bytes).map(|number| number.float),
+                    value => value.number().ok(),
+                };
+                float(a).partial_cmp(&float(b)).unwrap_or(std::cmp::Ordering::Equal)
+            }
         }
     }
 }

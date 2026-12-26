@@ -593,14 +593,38 @@ fn validation_errors_need_a_field_and_a_message() {
 
 #[test]
 fn a_collection_sorts_as_in_php() {
-    let sort = |list: &str| {
-        rust_backend::php(
-            &format!("implode(' ', collect({list})->sort()->all())"),
-            Vec::new(),
-        )
-    };
-    assert_eq!(sort("['10', '9', '9.5']").unwrap(), text("9 9.5 10"));
-    assert_eq!(sort("['b', 'a', '']").unwrap(), text(" a b"));
+    let lists = [
+        "['10', '9', '9.5']",
+        "['b', 'a', '']",
+        "['b', 'a', '1']",
+        "['v2', '10', 'v1']",
+        "['1', '', 'x']",
+        "[3, null, 1]",
+        "[2.5, null, 1, null]",
+        "[true, false]",
+        "[null]",
+        "['3', 2, 1.5]",
+    ];
+    for list in lists {
+        for (rust, php) in [("sort", "asort"), ("sortDesc", "arsort")] {
+            let code =
+                format!("$list = {list}; {php}($list); echo json_encode(array_values($list));");
+            let output = std::process::Command::new("php")
+                .args(["-r", &code])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(output.stdout).unwrap();
+            let code = format!("json_encode(collect({list})->{rust}()->values()->all())");
+            assert_eq!(
+                rust_backend::php(&code, Vec::new()).unwrap(),
+                text(&expected),
+                "{rust} {list}"
+            );
+        }
+    }
     // PHP's order of these depends on where they start.
-    assert!(sort("['10', '9a', '9']").is_err());
+    for list in ["['10', '9a', '9']", "[0, null]"] {
+        let code = format!("collect({list})->sort()");
+        assert!(rust_backend::php(&code, Vec::new()).is_err(), "{list}");
+    }
 }
