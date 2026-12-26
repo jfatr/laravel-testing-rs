@@ -22,6 +22,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
     $success = $more = true;
     try {
         while (true) {
+            if (abandoned()) throw new \RuntimeException('The command of this run has ended');
             $waiting = $poll && $poll();
             if (!$waiting) $poll = null;
             if ($more && count($children)<$slots && array_all($batches,static fn($batch)=>$batch['drained'])) {
@@ -48,11 +49,11 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                 foreach ($batch['listeners'] as $i=>$listener) if (!isset($children[$i])) $read["slot $i $index"] = $listener;
             }
             $write = $except = null;
-            $pause = $waiting ? ($poll ? 2000 : 10000) : ($children ? 100_000 : null);
+            $pause = $waiting ? ($poll ? 2000 : 10000) : 100_000;
             if ($ending<100_000) $pause = min($pause,$ending);
             // Every slot that is left can be at its end.
             if (!$read) usleep($pause);
-            elseif (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
+            elseif (stream_select($read,$write,$except,0,$pause)===false) {
                 throw new \RuntimeException('Cannot monitor workers');
             }
             foreach (array_keys($children) as $i) {
@@ -111,16 +112,17 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             }
         }
     } finally {
-        foreach ($batches as $batch) {
-            proc_terminate($batch['process']);
-            finishBatch($batch);
-        }
-        foreach ($children as $child) {
-            fclose($child['notify']);
-            closeSlot($child,false);
-            // Nobody looks at its clock from here.
-            if ($timeout>0) endProcess($child['pid']);
-            if (!waitForSlot($child['pid'])) $success = false;
+        try {
+            // All of them first: without the run's folder, finishing one can fail.
+            foreach ($batches as $batch) proc_terminate($batch['process']);
+            foreach ($batches as $batch) finishBatch($batch);
+        } finally {
+            foreach ($children as $child) {
+                fclose($child['notify']);
+                closeSlot($child,false);
+                endProcess($child['pid']);
+                if (!waitForSlot($child['pid'])) $success = false;
+            }
         }
     }
     return $success;
@@ -160,7 +162,9 @@ function finishBatch(array $batch): bool
     rmdir($batch['directory']);
     rewind($batch['log']);
     $output = (string)stream_get_contents($batch['log']);
-    if (getenv('UNIT_REPORT_CASES')) $output = "BATCH {$batch['index']}\n".$output;
+    if ($output!=='' && !str_ends_with($output,"\n")) $output .= "\n";
+    // What a case prints is already in the run's log, and its last line can have no end.
+    if (getenv('UNIT_REPORT_CASES')) $output = "\nBATCH {$batch['index']}\n".$output;
     // The pools share the run's log, which `cargo laravel-test` shows as it grows.
     // Each batch's output stays in one piece for the result reader.
     $queue = getenv('UNIT_SUITE_QUEUE');
@@ -183,8 +187,8 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             throw new \RuntimeException('Expected a named test case');
         }
         caseClock($match[1]);
-        // The first of its functions at the end: the others can hang, and the pool does not see that end while
-        // a program that the case left has this process's connections.
+        // Before the functions that the case registers for the end: they can hang, and the pool does not see that
+        // end while a program that the case left has this process's connections.
         $process = getmypid();
         register_shutdown_function(static function () use ($process): void {
             if (getmypid()===$process) caseClock('exit');
