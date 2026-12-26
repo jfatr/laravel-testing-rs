@@ -79,6 +79,27 @@ whose failed case has another name now runs whole, and a case in a group that `p
 excludes does not run.
 `--failed` does not go with `--tia` or `--tia-record`.
 
+`--retries N` runs the failed cases again in the same command, up to `N` times each, alone and after
+the others. When all of them pass, the command succeeds and prints `FLAKY` with their names; with
+`--report`, they are under `flaky`. A case that is skipped then has not passed. A run that breaks, with
+cases that gave no result, is not repeated, and a retry that breaks fails the command. If a PHP process
+breaks in the same batch as a failed case, the runner sees only the failed case. The retries build in
+`retry`, inside the output folder. It also goes with `pipeline`.
+
+To share a suite among machines, give each one a part:
+
+```bash
+cargo laravel-test suite test --shard 1/3
+```
+
+Each part has whole files, and the parts have about the same number of cases. With `--timings FILE`
+they take about the same time instead, but every machine then needs the same copy of the file: with
+different ones, a test file could be in no part. So with `--shard` the command only reads that file; a
+run of the whole suite without `--shard` updates it. Each part prints the name of its split, which
+`--report` has under `shard`: if two parts have different ones, their results are not the whole suite.
+It goes with `test`, `build`, `run` and `pipeline`, and not with `--failed` or `--tia`. `run` needs what
+`build` made with the same `--shard` and durations, and fails with the build of another part.
+
 For the whole suite:
 
 ```bash

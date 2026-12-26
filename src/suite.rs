@@ -4,6 +4,7 @@
 use crate::{codegen, impact, migration, source, tia};
 
 mod rust;
+mod shard;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,6 +243,14 @@ struct Options {
     timeout: Option<u64>,
     /// Overrides the configuration's tia_granularity.
     tia_granularity: Option<String>,
+    /// How many more times a failed case runs until it passes.
+    retries: usize,
+    /// Only this part of the test files, from 1, of so many.
+    shard: Option<(usize, usize)>,
+    /// The split that the part is of.
+    split: Option<String>,
+    /// --timings made the parts: written, the next part would read other durations.
+    fixed_timings: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
@@ -279,6 +288,10 @@ fn options(args: &[String]) -> Result<Options> {
         tia_record: false,
         tia_granularity: None,
         timeout: None,
+        retries: 0,
+        shard: None,
+        split: None,
+        fixed_timings: false,
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -309,6 +322,8 @@ fn options(args: &[String]) -> Result<Options> {
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
             "--timeout" => o.timeout = Some(value.parse()?),
+            "--retries" => o.retries = value.parse()?,
+            "--shard" => o.shard = Some(shard::parse(value)?),
             "--only" => o.only.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
             "--tia-map" => o.tia_map = Some(value.into()),
@@ -325,6 +340,21 @@ fn options(args: &[String]) -> Result<Options> {
         !o.failed || !(o.tia || o.tia_record || o.changed.is_some()),
         "--failed does not go with --tia, --tia-record or --changed"
     );
+    ensure!(
+        o.retries == 0 || ["test", "pipeline"].contains(&o.phase.as_str()),
+        "--retries goes with `suite test` and `suite pipeline`"
+    );
+    ensure!(
+        o.shard.is_none()
+            || !o.failed && ["test", "build", "run", "pipeline"].contains(&o.phase.as_str()),
+        "--shard goes with `suite test`, `build`, `run` and `pipeline`, without --failed"
+    );
+    // What --tia selects depends on the map and the git history of each machine.
+    ensure!(
+        o.shard.is_none() || !o.tia,
+        "--shard does not go with --tia: machines that select other tests would leave some out"
+    );
+    o.fixed_timings = o.shard.is_some() && o.timings.is_some();
     Ok(o)
 }
 
@@ -1282,8 +1312,15 @@ impl Build<'_> {
             self.suite.asset("unit/adapter.php"),
             dest.join("adapter.php"),
         )?;
-        fs::write(dest.join("report.json"), serde_json::to_vec(&manifest)?)?;
-        fs::copy(source.join("tests.rs"), dest.join("tests.rs"))?;
+        let report = serde_json::to_vec(&manifest)?;
+        let code = fs::read(source.join("tests.rs"))?;
+        let same = |file: &str, new: &[u8]| fs::read(dest.join(file)).is_ok_and(|old| old == new);
+        if !same("report.json", &report) || !same("tests.rs", &code) {
+            // If this build fails, `suite run` would take the binary of other tests for this one's.
+            let _ = fs::remove_file(dest.join("run"));
+        }
+        fs::write(dest.join("report.json"), report)?;
+        fs::write(dest.join("tests.rs"), code)?;
         let krate = crate_name(&name);
         let library = dest.join(format!("lib{krate}.rlib"));
         let command: Vec<String> = BATCH_COMMAND
@@ -2131,6 +2168,13 @@ struct Outcome {
     places: BTreeMap<(usize, String), (PathBuf, usize)>,
 }
 
+impl Outcome {
+    fn passed_case(&self, batch: usize, case: &str) -> bool {
+        let skipped = self.skips.get(&batch).is_some_and(|c| c.contains(case));
+        !skipped && self.times.get(&batch).is_some_and(|c| c.contains_key(case))
+    }
+}
+
 // The batches whose PHP ended with an error that no failed case explains.
 fn broken_batches(batches: &[PathBuf], queue: &Path, outcome: &Outcome) -> Vec<String> {
     let name = |batch: &PathBuf| batch.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -2246,7 +2290,8 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
     if o.failures.is_some() && kept.is_ok() && unreached > 0 {
         println!("Cases that did not run: {unreached}. suite test --failed runs them too");
     }
-    let timed = o.timings.as_ref().map_or(Ok(()), |path| {
+    let timings = o.timings.as_ref().filter(|_| !o.fixed_timings);
+    let timed = timings.map_or(Ok(()), |path| {
         replace(path, || {
             let history = load(path).unwrap_or_default();
             Ok(learn(history, learned, &ran.skipped, &manifest))
@@ -2600,7 +2645,104 @@ fn excludes_groups(root: &Path) -> bool {
         })
 }
 
-fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool> {
+/// How a run ended.
+struct Ended {
+    success: bool,
+    passed: Cases,
+    failed: Cases,
+    skipped: Cases,
+    /// The failed cases are all that went wrong.
+    whole: bool,
+}
+
+// Run the failed cases again, alone, until they pass or there are no more retries. The ones that
+// pass are flaky: the run succeeds, and says which they are.
+fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<bool> {
+    let report = o.report.clone();
+    // A map would forget what the other cases of these files run.
+    let o = Options {
+        report: None,
+        tia_record: false,
+        ..o
+    };
+    let mut left = first.failed;
+    let mut flaky = Vec::new();
+    // The last run can break after its cases passed.
+    let mut ended_well = false;
+    let mut error = None;
+    // Beside the build of the whole selection, which `suite run` can use later.
+    let output = output.join("retry");
+    for attempt in 1..=o.retries {
+        let count: usize = left.values().map(BTreeSet::len).sum();
+        println!(
+            "Failed cases to run again: {count} (retry {attempt} of {})",
+            o.retries
+        );
+        let files: Vec<String> = left.keys().cloned().collect();
+        let ended = suite
+            .plan(&files, &left)
+            .and_then(|()| Build::prepare(suite, &output))
+            .and_then(|()| run(suite, &o, &output, true));
+        let ended = match ended {
+            Ok(ended) => ended,
+            // What the retries before it found still counts.
+            Err(found) => {
+                ended_well = false;
+                error = Some(found);
+                break;
+            }
+        };
+        ended_well = ended.success;
+        for (file, names) in &ended.passed {
+            for name in names {
+                // Another case of the file can have the same name.
+                let has = |cases: &Cases| cases.get(file).is_some_and(|names| names.contains(name));
+                if has(&ended.failed) || has(&ended.skipped) {
+                    continue;
+                }
+                if left.get_mut(file).is_some_and(|left| left.remove(name)) {
+                    flaky.push((format!("{file}: {name}"), attempt));
+                }
+            }
+        }
+        left.retain(|_, names| !names.is_empty());
+        if left.is_empty() || !ended.whole {
+            break;
+        }
+    }
+    let success = left.is_empty() && ended_well;
+    if !flaky.is_empty() {
+        let mut text = format!("FLAKY, failed and then passed: {}", flaky.len());
+        for (name, attempt) in &flaky {
+            text.push_str(&format!("\n- {name} (retry {attempt})"));
+        }
+        report_line(&text);
+    }
+    if !left.is_empty() {
+        let count: usize = left.values().map(BTreeSet::len).sum();
+        report_line(&format!("Cases that did not pass in any retry: {count}"));
+    }
+    if let Some(path) = report {
+        let mut report = read_json(&path)?;
+        let passed = report["passed"].as_u64().unwrap_or(0) + flaky.len() as u64;
+        let mut failed: Vec<String> = left
+            .iter()
+            .flat_map(|(file, names)| names.iter().map(move |name| format!("{file}: {name}")))
+            .collect();
+        failed.sort();
+        report["passed"] = json!(passed);
+        report["failed"] = json!(failed);
+        report["success"] = json!(success);
+        report["flaky"] = flaky
+            .iter()
+            .map(|(name, attempt)| json!({"test": name, "retry": attempt}))
+            .collect();
+        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
+    error.map_or(Ok(success), Err)
+}
+
+fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ended> {
     let config = &suite.config;
     let history = read_timings(o.timings.as_deref());
     // How many cases, and how long they take one after another.
@@ -2929,12 +3071,38 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
             "completed_batches": completed,
             "batches": suite.batches.len(),
             "success": success,
+            "shard": o.shard.map(|(part, of)| json!({"part": part, "of": of, "split": o.split})),
         });
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
     // After the results: the next run needs those files, this one does not.
     remembered?;
-    Ok(success)
+    let whole = broken.is_empty()
+        && completed == suite.batches.len()
+        && outcome.passed + outcome.skipped + outcome.failed.len() == expected;
+    let mut ended = Ended {
+        success,
+        passed: Cases::new(),
+        failed: Cases::new(),
+        skipped: Cases::new(),
+        whole,
+    };
+    for (index, batch) in suite.batches.iter().enumerate() {
+        let is = |rust: &str| (index, rust.to_string());
+        for (file, name, rust) in self::cases(&read_json(&batch.join("report.json"))?) {
+            let list = if outcome.failed.contains(&is(rust)) {
+                &mut ended.failed
+            } else if outcome.passed_case(index, rust) {
+                &mut ended.passed
+            } else if outcome.skips.get(&index).is_some_and(|c| c.contains(rust)) {
+                &mut ended.skipped
+            } else {
+                continue;
+            };
+            list.entry(file.into()).or_default().insert(name.into());
+        }
+    }
+    Ok(ended)
 }
 
 fn is_test(path: &str) -> bool {
@@ -3427,6 +3595,116 @@ fn drop_idle(suite: &Suite, only: &mut Vec<String>) -> Result<bool> {
     Ok(!only.is_empty())
 }
 
+// Other tests can have batches and cases of the same names: `run` needs those that it plans.
+fn check_built(suite: &Suite, output: &Path) -> Result<()> {
+    for batch in &suite.batches {
+        let folder = in_output(batch, output);
+        let planned = read_json(&batch.join("report.json"))?;
+        let built = read_json(&folder.join("report.json"))
+            .with_context(|| format!("{} has no build of these tests", output.display()))?;
+        let files = |report: &Value| -> Vec<(PathBuf, Value)> {
+            let files = report["files"].as_array().into_iter().flatten();
+            files
+                .map(|file| {
+                    // The build has the whole path.
+                    let path = suite.root.join(file["path"].as_str().unwrap_or_default());
+                    (path.canonicalize().unwrap_or(path), file["sha256"].clone())
+                })
+                .collect()
+        };
+        ensure!(
+            files(&planned) == files(&built)
+                && planned["cases"] == built["cases"]
+                && digest(&batch.join("tests.rs"))? == digest(&folder.join("tests.rs"))?,
+            "{} was built from other tests, or for another folder of the application: build again, with the same tests, --shard and --timings",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+// The checks of a build, for all that --shard splits: a part without tests builds nothing.
+fn check_translated(suite: &Suite, only: &[String]) -> Result<()> {
+    let mut manifest = source::read_manifest(&suite.tests)?;
+    let excluded = suite.excluded()?;
+    let mut files: BTreeSet<String> = suite.test_files(only)?.into_iter().collect();
+    let known = manifest.keys();
+    files.extend(known.filter(|p| source::selected(only, p)).cloned());
+    for path in files {
+        let row = manifest
+            .get_mut(&path)
+            .with_context(|| format!("Not translated: {path}. Run suite translate"))?;
+        // phpunit.xml leaves all its tests out, so no build has it.
+        if let Some(left_out) = excluded.get(&path)
+            && !source::leave_out(row, left_out)
+        {
+            continue;
+        }
+        ensure!(
+            Some(digest(&suite.root.join(&path))?.as_str()) == row["sha256"].as_str(),
+            "Stale translation of {path}: translate the suite again"
+        );
+    }
+    Ok(())
+}
+
+// Leave the files of --shard. False without any.
+fn take_part(suite: &Suite, o: &mut Options) -> Result<bool> {
+    let Some((part, of)) = o.shard else {
+        return Ok(true);
+    };
+    check_translated(suite, &o.only)?;
+    // Only a profile that the command names: the one of each machine would make other parts.
+    let history = read_timings(o.timings.as_deref());
+    let (files, split) = shard::files(suite, &o.only, (part, of), &history)?;
+    report_line(&format!(
+        "Part {part} of {of}: {} test files. Every part must be of this split: {split}",
+        files.len()
+    ));
+    // CI can read the report of every part.
+    let nothing = |untranslated: &[String]| -> Result<bool> {
+        if let Some(path) = &o.report {
+            let report = json!({
+                "runner": {"name": "laravel-testing-rs", "version": env!("CARGO_PKG_VERSION")},
+                "seconds": 0.0, "expected": 0, "passed": 0, "skipped": 0, "failed": [], "slowest": [],
+                "untranslated": untranslated, "completed_batches": 0, "batches": 0, "success": true,
+                "shard": {"part": part, "of": of, "split": split},
+            });
+            fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        }
+        Ok(false)
+    };
+    let any = suite.test_files(&o.only)?.len()
+        + source::read_manifest(&suite.tests)?
+            .keys()
+            .filter(|p| source::selected(&o.only, p))
+            .count();
+    if any == 0 {
+        // The whole selection has no test file: the plan says so.
+        return Ok(true);
+    }
+    if files.is_empty() {
+        println!("Nothing to run: there are more parts than test files");
+        return nothing(&[]);
+    }
+    // Without a test in any part, the selection fails as it does whole.
+    if suite.has_tests(&o.only)? && !suite.has_tests(&files)? {
+        println!("Nothing to run: no test file of this part has a test that runs in Rust");
+        let missing = untranslated(suite, &files)?;
+        if !missing.is_empty() {
+            report_line(&format!(
+                "Tests that did not run, as they could not be translated: {}\n- {}",
+                missing.len(),
+                missing.join("\n- ")
+            ));
+        }
+        return nothing(&missing);
+    }
+    o.only = files;
+    o.split = Some(split);
+    Ok(true)
+}
+
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
@@ -3585,6 +3863,9 @@ pub fn main(args: &[String]) -> Result<()> {
             if chosen && !drop_idle(&suite, &mut o.only)? {
                 return Ok(());
             }
+            if !take_part(&suite, &mut o)? {
+                return Ok(());
+            }
             fs::create_dir_all(&home)?;
             o.output.get_or_insert_with(|| home.join("out"));
             o.cache.get_or_insert_with(|| home.join("cache"));
@@ -3609,10 +3890,12 @@ pub fn main(args: &[String]) -> Result<()> {
             if chosen && !drop_idle(&suite, &mut o.only)? {
                 return Ok(());
             }
+            if !take_part(&suite, &mut o)? {
+                return Ok(());
+            }
             suite.plan(&o.only, &Cases::new())?
         }
     }
-    let suite = suite;
     let output = o
         .output
         .clone()
@@ -3628,18 +3911,22 @@ pub fn main(args: &[String]) -> Result<()> {
         .map(|c| fs::create_dir_all(c).and_then(|_| c.canonicalize()))
         .transpose()?;
     let o = Options { cache, ..o };
-    let ok = match o.phase.as_str() {
+    let ended = match o.phase.as_str() {
         "build" => {
             build(&suite, &output, jobs, o.cache.clone(), None, None)?;
-            true
+            return Ok(());
         }
-        "run" => run(&suite, &o, &output, false)?,
+        "run" => {
+            check_built(&suite, &output)?;
+            run(&suite, &o, &output, false)?
+        }
         _ => {
             Build::prepare(&suite, &output)?;
             run(&suite, &o, &output, true)?
         }
     };
-    if !ok {
+    let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
+    if !(ended.success || again && retry(&mut suite, o, &output, ended)?) {
         std::process::exit(1);
     }
     Ok(())
