@@ -1719,7 +1719,7 @@ function byValueCall(\Closure $callable, array $passed): \Closure
 }
 
 // Only of the classes that a test may call for being of its packages or of its own namespaces.
-// The compiler knows by itself the variables that an object of App\ fills.
+// The compiler looks by itself at the variables that an object of App\ fills.
 function keepsVariables(\ReflectionMethod $function, array $passed, string $of): void
 {
     $class = $function->class;
