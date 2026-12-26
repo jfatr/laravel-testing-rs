@@ -46,3 +46,18 @@ jobs:
         with:
           name: pest-benchmark
           path: benchmark.json
+  template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3, pdo_pgsql, pcntl
+          coverage: none
+      - run: composer install --working-dir=tenancy --no-interaction --prefer-dist
+      - name: Count the migrations of a suite with [template]
+        run: |
+          PATH="$(pg_config --bindir):$PATH"
+          bash migration/verify-template.sh

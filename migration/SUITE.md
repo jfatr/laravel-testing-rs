@@ -297,8 +297,9 @@ different `database`: the second one on this machine stops.
 what the template held: the case starts with the template's tables and rows. When Laravel is about
 to migrate, once per process, the runner compares every table and the catalogs of each database with
 the template, row version by row version (some milliseconds), and sets the sequences to their first
-values: cases that rolled back changed nothing else. Laravel migrates as always when a case
-committed a change, or when `migrate:fresh` could build something else:
+values: cases that rolled back changed nothing else. After a case that committed a change Laravel
+migrates as always, and the next processes of that worker compare with what it left then, unless a
+case also changed the second database of the suite. It migrates too when `migrate:fresh` could build something else:
 
 - another seeder, `$dropViews` or `$dropTypes`
 - a test case with its own `artisan()` or its own version of the method that migrates, or with a

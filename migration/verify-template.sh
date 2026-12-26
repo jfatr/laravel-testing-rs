@@ -462,7 +462,7 @@ echo 'Verified that the rows a case commits do not reach the next process or tes
 expect forked 1 --workers 1 tests/Feature/Plain # The template.
 expect forked 0 --workers 1 tests/Feature/Plain tests/Feature/Ids tests/Feature/LateSeed
 # The first case commits a row, and the database that Laravel migrates then is no longer the copy.
-expect forked 2 --workers 1 tests/Feature/Mixed
+expect forked 1 --workers 1 tests/Feature/Mixed # The second case. The third finds what that one left.
 expect double 2 --workers 1 tests/Feature/Other # The template and the second case.
 expect direct 2 --workers 1 tests/Feature/Direct # The template and the case.
 expect direct 1 --workers 1 tests/Feature/Direct # The row is not in the copies, which are the same.
