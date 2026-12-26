@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\ParallelTesting;
 // The controller of one suite run: php run.php QUEUE BINARY...
 // It prepares one database per worker, then starts the pools.
 require_once __DIR__.'/suite.php';
+require_once __DIR__.'/compiled.php';
 require_once __DIR__.'/crash.php';
 require_once __DIR__.'/clock.php';
 $config = Suite::config();
@@ -24,7 +25,6 @@ $pools = $config['pools'];
 if ($workers<1 || $workers>64 || $pools<1 || $workers%$pools!==0) throw new \InvalidArgumentException('Invalid worker or pool count');
 $width = intdiv($workers,$pools);
 $ini = [];
-foreach (Suite::config()['ini']+crashSettings(PHP_VERSION) as $name=>$value) array_push($ini,'-d',"$name=$value");
 $runs = [];
 foreach (array_slice($argv,2) as $path) {
     // With a pipelined build, pool.php checks each binary once it is published.
@@ -33,6 +33,8 @@ foreach (array_slice($argv,2) as $path) {
 }
 if (!chdir($root)) throw new \RuntimeException('Cannot enter the application');
 require $root.'/vendor/autoload.php';
+$compiled = isset($config['compiled']) ? compiledSettings($config['compiled'],$root) ?? [] : [];
+foreach ($compiled+$config['ini']+crashSettings(PHP_VERSION) as $name=>$value) array_push($ini,'-d',"$name=$value");
 $app = require $root.'/bootstrap/app.php';
 if ($app->configurationIsCached()) throw new \RuntimeException('Use an uncached testing checkout');
 $app->make(Kernel::class)->bootstrap();

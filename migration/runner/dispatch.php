@@ -250,7 +250,7 @@ function waitForSlot(int $pid, bool $wait = true): ?bool
         // Once for each pool: the results name every test that it stopped. That process of its own
         // shares its OPcache with no other.
         static $warned = false;
-        $warning = $warned ? null : crashWarning($signal,PHP_VERSION,$own && ini_get('opcache.enable_cli'));
+        $warning = $warned ? null : crashWarning($signal,PHP_VERSION,$own && ini_get('opcache.enable_cli') && !ini_get('opcache.file_cache_only'));
         if ($warning) $warned = (bool)fwrite(STDERR,"$warning\n");
     }
     return $done===$pid && pcntl_wifexited($status) && pcntl_wexitstatus($status)===0;

@@ -18,7 +18,7 @@ function crashFix(string $version): ?string
 }
 
 // Without shared strings the second one cannot happen. The first has no setting: a short run
-// leaves OPcache off (src/suite.rs).
+// shares no OPcache (compiled.php).
 function crashSettings(string $version): array
 {
     return crashFix($version) ? ['opcache.interned_strings_buffer'=>'0'] : [];

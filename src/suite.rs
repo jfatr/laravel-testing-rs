@@ -177,7 +177,8 @@ fn shared() -> Vec<String> {
 }
 
 // What the pools run with; a project's [ini] replaces any value. A run of a few seconds of cases
-// starts with an empty OPcache and ends before it, or the JIT, saves what filling it costs. The
+// starts with an empty OPcache and ends before it, or the JIT, saves what filling it costs, so it
+// has none unless compiled() gives it a folder. The
 // processes of a pool fill it at the same time, which crashes PHP on ARM now and then (see
 // crash.php). Tracing JIT: "function" can hang a worker.
 fn ini(config: &BTreeMap<String, String>, millis: u64) -> BTreeMap<String, String> {
@@ -193,6 +194,15 @@ fn ini(config: &BTreeMap<String, String>, millis: u64) -> BTreeMap<String, Strin
     ini
 }
 
+// Where a short run keeps its PHP compiled for the next one (runner/compiled.php): beside what `suite
+// test` keeps. Not with a project that sets OPcache itself.
+fn compiled(config: &BTreeMap<String, String>, millis: u64, home: &Path) -> Option<PathBuf> {
+    let own = config.keys().any(|name| name.starts_with("opcache."));
+    (millis < COMPILED_MILLIS && !own && home.is_dir()).then(|| home.join("compiled"))
+}
+
+/// Up to here, compiled files are as fast as an OPcache in memory with its JIT, or faster.
+const COMPILED_MILLIS: u64 = 40_000;
 /// OPcache starts to pay between 10 and 30 s of cases, and its JIT at about 30 s.
 const SHORT_MILLIS: u64 = 15_000;
 /// What one more process costs a run: the copy of its databases and the first case it runs cold.
@@ -2847,6 +2857,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         "pools": pools,
         "memory": config.memory,
         "ini": ini_with,
+        "compiled": compiled(&config.ini, millis, &suite.base.join(".laravel-test")),
         "reuse_postgres": config.reuse_postgres,
         "parallel_prepare": config.parallel_prepare,
         "template": config.template.as_ref().map(|t| json!({"seed": t.seed, "seeder": t.seeder, "paths": t.paths, "env": template_env})),
@@ -3982,8 +3993,9 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         Cases, Outcome, Owed, Ran, Suite, Timings, broken_batches, case_env, case_millis,
-        case_work, digest, excludes_groups, ini, learn, load, options, parse_size, pools_for,
-        processes, prune_cache, read_results, read_timings, replace, reuse, settle, to_run,
+        case_work, compiled, digest, excludes_groups, ini, learn, load, options, parse_size,
+        pools_for, processes, prune_cache, read_results, read_timings, replace, reuse, settle,
+        to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -4206,6 +4218,13 @@ mod tests {
         assert!(!ini(&none, 60_000).contains_key("opcache.enable_cli"));
         let set = BTreeMap::from([("opcache.enable_cli".to_string(), "1".to_string())]);
         assert_eq!(ini(&set, 2_000)["opcache.enable_cli"], "1");
+        // Only `suite test`, which has a folder for it, keeps what it compiles.
+        let home = tempfile::tempdir().unwrap();
+        let kept = Some(home.path().join("compiled"));
+        assert_eq!(compiled(&none, 2_000, home.path()), kept);
+        assert_eq!(compiled(&none, 60_000, home.path()), None);
+        assert_eq!(compiled(&set, 2_000, home.path()), None);
+        assert_eq!(compiled(&none, 2_000, &home.path().join("none")), None);
     }
 
     fn manifest(files: &[(&str, &[&str])]) -> BTreeMap<String, Value> {

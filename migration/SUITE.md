@@ -291,6 +291,13 @@ The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buf
 15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
+When there is a `.laravel-test/` folder, as `suite test` makes, a run with less than 40 s of cases keeps
+its PHP compiled in `.laravel-test/compiled/` instead, in OPcache files, and the next run starts from
+them: about 100 MB for a large application. What was compiled before the last change of a file goes at the
+start of each run, also when the file kept its date. Other packages, PHP extensions or settings use
+another folder, and one without use for two weeks goes. It can be deleted at any time. An `opcache.*`
+value in `[ini]` turns this off.
+
 PHP looks for unreachable cycles of objects between cases, and not during one: while a case runs, nearly
 all it could look at is in use. A case that holds half of `memory` gets PHP's own collector back at its
 next step. One that fills the rest of it in a single step fails with PHP's `Allowed memory size`: raise
