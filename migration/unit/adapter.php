@@ -16,6 +16,7 @@ final class Registry
 {
     public static ?BrowserFixtureSync $browserSync = null;
     public static ?PageServer $server = null;
+    public static ?\Throwable $failure = null; // of $this->fail(), which a test can expect
     public static array $objects = [];
     public static array $environment = [];
     public static array $queryCounts = [];
@@ -2343,7 +2344,7 @@ function dispatch(string $line): void
         Registry::$browserSync?->afterService($result);
     } catch (\Exception|\ValueError|\UnhandledMatchError|\TypeError $e) {
         // A TypeError can come from the PHP of a test, which stays in the bindings and may expect it.
-        if ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError) throw $e;
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }
@@ -2477,9 +2478,10 @@ final class FixtureEnvironment
     public static function key(string $name): string
     {
         // A credential of the host never reaches a test. One that is missing there, or that
-        // the test itself installed, is only a name.
+        // the test itself installed, is only a name. So is a switch, such as ALLOW_PRIVATE_NETWORKS=false.
         if (!preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/i',$name) &&
-            (Registry::$environment[$name] ?? getenv($name,true))!==false)) {
+            ($value=Registry::$environment[$name] ?? getenv($name,true))!==false &&
+            !in_array(strtolower((string)$value),['','0','1','true','false','on','off','yes','no'],true))) {
             throw new \LogicException('Expected a test variable');
         }
         return $name;
@@ -2846,6 +2848,11 @@ function fixtureStaticMethod(object|string $target,string $method): \Closure
         !($class->isAnonymous() || str_starts_with($class->getName(),'Database\\Seeders\\')))
         throw new \LogicException('Expected a static fixture method');
     return $ref->getClosure();
+}
+
+function testFailure(string $message): never
+{
+    throw Registry::$failure = new \PHPUnit\Framework\AssertionFailedError($message);
 }
 
 function applicationGuard(object $service, string $method,string $returnType='void'): \Closure

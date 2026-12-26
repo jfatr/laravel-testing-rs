@@ -54,7 +54,7 @@ final class PestCompiler
         'CURLE_OPERATION_TIMEDOUT','CURLE_SSL_CACERT','CURLE_SSL_CERTPROBLEM','CURLE_PEER_FAILED_VERIFICATION',
         'COUNT_RECURSIVE','COUNT_NORMAL','PHP_INT_MAX','PHP_INT_MIN','PHP_VERSION_ID','DIRECTORY_SEPARATOR',
                 'CURLOPT_RESOLVE','JSON_FORCE_OBJECT','JSON_PRESERVE_ZERO_FRACTION','LIBXML_NOERROR','JSON_THROW_ON_ERROR','JSON_UNESCAPED_UNICODE','JSON_UNESCAPED_SLASHES','JSON_PRETTY_PRINT',
-                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
+                'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_FRAGMENT','PHP_URL_USER','PHP_URL_PASS','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const PRIVATE_KEY = '/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/';
     private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
@@ -68,7 +68,7 @@ final class PestCompiler
         'array_key_first','is_link','is_writable','array_diff_key','array_intersect','array_chunk','gettype',
         'preg_last_error','preg_last_error_msg','json_last_error','json_last_error_msg','str_word_count',
         'pack','imagecreate','imagefilledrectangle','imagecolorsforindex','imagecreatefromstring','imagecreatetruecolor','imagecolorallocate','imagefill','imagesetpixel','imagecolorat',
-        'imagesx','imagesy','imagedestroy',
+        'imagesx','imagesy','imagedestroy','imagesavealpha','imagealphablending','imagecolorallocatealpha','redirect','cookie','asset','to_route','last','head',
         'bcmod','bcrypt','bcadd','bcsub','bcmul','bcdiv','bccomp','intdiv','session','iterator_to_array','is_subclass_of',
         'trans_choice','serialize','getmypid','class_uses_recursive','trait_uses_recursive',
         'ini_get','simplexml_load_string','libxml_use_internal_errors','libxml_get_errors','libxml_clear_errors',
@@ -526,6 +526,8 @@ final class PestCompiler
             $names[]=(string)$base->name;
         }
         $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
+        // The dispatch() of a component under test sends it an event.
+        if ($this->isComponent($x)) return false;
         if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
         $names[]=(string)$base->name;
         if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
@@ -1737,7 +1739,12 @@ final class PestCompiler
             ksort($args);
             return $this->invoke(($empty?'empty':'isset').'($args[0]'.$access.')',$args,$x->getAttribute('rowIndex'));
         }
-        if ($x instanceof E\Include_ && $x->type===E\Include_::TYPE_REQUIRE &&
+        // The settings of the application, wherever the path starts.
+        if ($x instanceof E\Include_ && in_array($x->type,[E\Include_::TYPE_REQUIRE,E\Include_::TYPE_INCLUDE],true) &&
+            called($x->expr,['base_path']) && ($path=$x->expr->args[0]->value ?? null) instanceof S\String_ &&
+            preg_match('~^config/[a-zA-Z0-9_-]+[.]php$~D',$path->value))
+            return $this->invoke('(static fn() => require \base_path('.var_export($path->value,true).'))()',[]);
+        if ($x instanceof E\Include_ && in_array($x->type,[E\Include_::TYPE_REQUIRE,E\Include_::TYPE_INCLUDE],true) &&
             called($x->expr,['database_path','base_path'])) {
             [$path] = argsOf($x->expr,1);
             if ($path instanceof E\ConstFetch) $path=$this->constants[(string)$path->name] ?? $path;
@@ -2016,6 +2023,9 @@ final class PestCompiler
             }
             if ($x instanceof E\MethodCall && $member==='fail' && $x->args && !($x->var instanceof E\Variable && $x->var->name==='this'))
                 return $this->call('applicationGuard($args[0],"fail")',$x,[$this->value($x->var)]);
+            // What a callback of the application calls to fail the test.
+            if ($x instanceof E\MethodCall && $member==='fail' && $x->var instanceof E\Variable && $x->var->name==='this' && count($x->args)<=1)
+                return $this->invoke('testFailure('.($x->args ? '$args[0]' : '""').')',$x->args ? [$this->value(argsOf($x,1)[0])] : []);
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
                 $x->var->name==='this' && !$x->isFirstClassCallable()) {
@@ -2777,11 +2787,11 @@ final class PestCompiler
                 argsOf($x,1);
                 $this->privateTemp = $this->hasTemporaryFile = true;
             }
-            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+            if ($x instanceof E\StaticCall && $this->isFacade($class) &&
                 in_array((string)$x->name,['shouldHaveReceived','shouldNotHaveReceived'],true)) {
                 return $this->spyCheck($x,$this->invoke($class.'::getFacadeRoot()',[]));
             }
-            if ($x instanceof E\StaticCall && str_starts_with($class,'\\Illuminate\\Support\\Facades\\') &&
+            if ($x instanceof E\StaticCall && $this->isFacade($class) &&
                 in_array((string)$x->name,['shouldReceive','shouldNotReceive','expects'],true)) {
                 return $this->call($symbol,$x);
             }
@@ -5506,7 +5516,7 @@ final class PestCompiler
             }
             if ($verified && $node instanceof E\StaticCall && $node->class instanceof Name &&
                 $node->name instanceof Identifier && (string)$node->name==='shouldReceive' &&
-                str_starts_with($this->name($node->class,true),'\\Illuminate\\Support\\Facades\\'))
+                $this->isFacade($this->name($node->class,true)))
                 $deferred[] = $stmt->getStartLine();
         }
         // Mockery verifies these constraints when app.finish() closes the case.

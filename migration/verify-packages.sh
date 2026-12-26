@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply Composer autoload with Laravel, Livewire, Inertia, Mockery and PHPUnit}")
 dest=$(mktemp -d)
 trap 'rm -rf -- "$dest"' EXIT
-mkdir -p "$dest"/{app,bootstrap/cache,config,resources/views/components,routes,storage/framework/{views,sessions,cache},tests}
+mkdir -p "$dest"/{app,bootstrap/cache,config,resources/views/components,routes,storage/{logs,framework/{views,sessions,cache}},tests}
 ln -s "$(dirname "$autoload")" "$dest/vendor"
 echo '{"autoload":{"psr-4":{"App\\":"app/"}}}' > "$dest/composer.json"
 cat > "$dest/app/Counter.php" <<'PHP'
@@ -15,6 +15,8 @@ namespace App;
 class Counter extends \Livewire\Component {
     public int $count = 0;
     public string $name = '';
+    protected $listeners = ['refresh'=>'again'];
+    public function again(): void { $this->dispatch('refreshed'); }
     public function add(int $by): void { $this->count += $by; $this->dispatch('added',by: $by); }
     public function save(): void { $this->validate(['name'=>'required']); }
     public function render(): string { return '<div>Total {{ $count }}</div>'; }
@@ -40,7 +42,7 @@ final class ExampleCase extends \Illuminate\Foundation\Testing\TestCase {
     public function scenario(): void {}
     public function open(): static { \$this->setUp(); \$this->withoutMiddleware(\Illuminate\Foundation\Http\Middleware\PreventRequestForgery::class); return \$this; }
 }
-// PHPUnit reads its configuration to write what failed. `suite` builds it from phpunit.xml.
+// PHPUnit reads its configuration to write what failed. The suite builds it from phpunit.xml.
 (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','--no-configuration']);
 return (new ExampleCase('scenario'))->open();
 PHP
@@ -114,3 +116,90 @@ if grep -E 'TypeError|ServiceException|must be of type|BadMethodCallException|Ex
 # What each one says is what PHPUnit says in Pest.
 for text in 'matches expected 4' 'Total 0</div>' 'event [added] was not fired' 'Component has no errors' 'status code [403]' \
     'missing expected key [errors]' 'Unexpected Inertia page component' 'unexpected error: name' '[users.0.name] does not match'; do grep -qiF "$text" "$dest/log" || { echo "missing: $text"; cat "$dest/log"; exit 1; }; done
+
+# What the tests of packages lean on: their facades as a mock, $this->fail() in a callback of the application, an
+# event for a component, the files of the application that a test reads, and rows that are declared elsewhere.
+mkdir -p "$dest"/{tests/Datasets,database/migrations}
+echo '<?php namespace App; class Clock { public function now(): string { return "noon"; } }' > "$dest/app/Clock.php"
+echo '<?php namespace App; class Time extends \Illuminate\Support\Facades\Facade { protected static function getFacadeAccessor() { return Clock::class; } }' > "$dest/app/Time.php"
+echo '<?php namespace App; class OldTime extends Time {}' > "$dest/app/OldTime.php"
+echo "<?php return ['limit'=>3];" > "$dest/config/limits.php"
+cat > "$dest/database/migrations/2026_01_01_000000_create_notes.php" <<'PHP'
+<?php
+return new class extends \Illuminate\Database\Migrations\Migration {
+    public function up(): void { cache(['notes'=>'up']); }
+    public function down(): void { cache(['notes'=>'down']); }
+};
+PHP
+cat > "$dest/tests/Datasets/Names.php" <<'PHP'
+<?php
+use App\Clock;
+dataset('names',['ana'=>['Ana',Clock::class],'luis'=>['Luis',Clock::class]]);
+PHP
+echo "<?php dataset('names',['far'=>['Far','Nobody']]);" > "$dest/Datasets.php"
+cat > "$dest/tests/MoreTest.php" <<'PHP'
+<?php
+use App\Counter;
+use App\OldTime;
+use App\Time;
+use Livewire\Livewire;
+use PHPUnit\Framework\AssertionFailedError;
+
+const ROUTES = ['first'=>['a',1],'second'=>['b',2]];
+function validateName(string $name, Closure $fail): void { if ($name==='') $fail('empty name'); }
+
+test('facade',function () {
+    Time::shouldReceive('now')->once()->andReturn('midnight');
+    OldTime::shouldReceive('zone')->with('x')->andReturn(redirect('/zone'));
+    expect(Time::now())->toBe('midnight')->and(OldTime::zone('x')->getTargetUrl())->toEndWith('/zone');
+});
+test('callback that is not called',function () {
+    validateName('Ana',fn (string $message) => $this->fail($message));
+    expect(true)->toBeTrue();
+});
+test('callback that fails',function () { validateName('',fn (string $message) => $this->fail($message)); })->fails('empty name');
+test('failure as an exception',function () { validateName('',fn (string $message) => $this->fail($message)); })->throws(AssertionFailedError::class);
+test('event',function () { Livewire::test(Counter::class)->dispatch('refresh')->assertDispatched('refreshed'); })->skipOnWindows();
+test('files',function () {
+    expect((require base_path('config/limits.php'))['limit'])->toBe(3);
+    $migration = include database_path('migrations/2026_01_01_000000_create_notes.php');
+    $migration->up();
+    expect(cache('notes'))->toBe('up');
+});
+test('cookie',function () { expect(cookie('theme','dark')->getValue())->toBe('dark'); });
+test('rows of a folder',function (string $name,string $class) { expect($name)->toBeIn(['Ana','Luis'])->and($class)->toBe('App\Clock'); })->with('names');
+test('rows of a constant',function (string $name,int $number) { expect(ROUTES['second'])->toBe([$name,$number]); })->with(['b'=>ROUTES['second']]);
+test('rows of a provider',function (array $draft,string $title) { expect($draft['title'])->toBe($title); })->with(function (): array {
+    $draft = ['title'=>'x','tags'=>['a']];
+    return ['same'=>[$draft,'x'],'other'=>[[...$draft,'title'=>'y'],'y']];
+});
+PHP
+translate More
+"$dest/More/run" --test-threads=2 > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
+grep -q '12 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+cat > "$dest/tests/LessTest.php" <<'PHP'
+<?php
+use App\Counter;
+use App\Time;
+use Livewire\Livewire;
+
+const ROUTES = ['first'=>['a',1],'second'=>['b',2]];
+function validateName(string $name, Closure $fail): void { if ($name==='') $fail('empty name'); }
+
+test('facade not called',function () { Time::shouldReceive('now')->once()->andReturn('midnight'); expect(app()->bound('nothing'))->toBeFalse(); });
+test('facade with another argument',function () { Time::shouldReceive('zone')->with('x')->andReturn(1); expect(Time::zone('y'))->toBe(1); });
+test('callback that fails',function () { validateName('',fn (string $message) => $this->fail($message)); expect(true)->toBeTrue(); });
+test('failure that does not come',function () { validateName('Ana',fn (string $message) => $this->fail($message)); })->fails('empty name');
+test('another failure',function () { validateName('',fn (string $message) => $this->fail($message)); })->fails('short name');
+test('event',function () { Livewire::test(Counter::class)->dispatch('refresh')->assertNotDispatched('refreshed'); });
+test('files',function () { expect((require base_path('config/limits.php'))['limit'])->toBe(4); });
+test('rows of a folder',function (string $name,string $class) { expect($class)->toBe('Nobody'); })->with('names');
+test('rows of a constant',function (string $name,int $number) { expect($number)->toBe(1); })->with(['b'=>ROUTES['second']]);
+test('rows of a provider',function (array $draft) { expect($draft['title'])->toBe('x'); })->with(function (): array {
+    $draft = ['title'=>'x'];
+    return ['other'=>[[...$draft,'title'=>'y']]];
+});
+PHP
+translate Less
+if "$dest/Less/run" --test-threads=2 > "$dest/log" 2>&1; then cat "$dest/log"; exit 1; fi
+grep -q '0 passed; 11 failed' "$dest/log" || { cat "$dest/log"; exit 1; }

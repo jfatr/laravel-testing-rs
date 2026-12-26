@@ -229,6 +229,11 @@ trait PestCasePlanning
             } elseif ($modifier==='throwsNoExceptions' && $exception===null) {
                 argsOf($case,0);
                 $exception = [];
+            } elseif ($modifier==='skipOnWindows') {
+                argsOf($case,0); // The runner starts PHP with a Unix shell.
+            } elseif ($modifier==='fails' && $exception===null && $this instanceof UnitCompiler && $this->failsInPhp($case)) {
+                $exception = $this->exceptionSpec(new E\MethodCall($case->var,'throws',[new PhpParser\Node\Arg(
+                    new E\ClassConstFetch(new Name\FullyQualified('PHPUnit\\Framework\\AssertionFailedError'),'class')),...$case->args],$case->getAttributes()));
             } elseif ($modifier==='throws' && $exception===null) {
                 $exception = $this->exceptionSpec($case);
             } elseif (in_array($modifier,['skip','todo'],true)) {
@@ -335,9 +340,11 @@ trait PestCasePlanning
     private function datasetRows($table,array $signature=[]): array
     {
         if ($table instanceof S\String_) {
-            must(isset($this->datasets[$table->value]),$table,'external dataset');
-            $table = $this->datasets[$table->value];
+            $shared = $this->datasets[$table->value] ?? (method_exists($this,'folderDataset') ? $this->folderDataset($table->value) : null);
+            must($shared!==null,$table,'external dataset');
+            $table = $shared;
         }
+        if (method_exists($this,'inlineProvider')) $table = $this->inlineProvider($table);
         if (($table instanceof E\Closure || $table instanceof E\ArrowFunction) &&
             !$table->params && !$table->byRef && !$table->attrGroups &&
             (!$table->returnType || ($table->returnType instanceof Identifier && (string)$table->returnType==='array'))) {
@@ -352,6 +359,15 @@ trait PestCasePlanning
         foreach ($table->items as $item) {
             must($item && !$item->unpack && !$item->byRef,$table,'dataset spread or reference');
             $values = [];
+            // ROUTES['show'] of a constant of the file.
+            if ($item->value instanceof E\ArrayDimFetch && $item->value->var instanceof E\ConstFetch && $item->value->dim instanceof S\String_ &&
+                ($constant=$this->constants[(string)$item->value->var->name] ?? null) instanceof E\Array_ && $this->constantValue($constant)) {
+                foreach ($constant->items as $row) if ($row->key instanceof S\String_ && $row->key->value===$item->value->dim->value) {
+                    $item = clone $item;
+                    $item->value = $row->value;
+                    break;
+                }
+            }
             if ($item->value instanceof E\Array_) {
                 foreach ($item->value->items as $arg) {
                     must($arg && (!$arg->key || ($arg->key instanceof S\String_ &&

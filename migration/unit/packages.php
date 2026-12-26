@@ -44,6 +44,26 @@ trait UnitPackages
         return null;
     }
 
+    // it(...)->fails() of a test that fails with $this->fail(). The failure of an expect() is Rust's.
+    private function failsInPhp(E\MethodCall $case): bool
+    {
+        for ($test=$case->var; $test instanceof E\MethodCall; $test=$test->var);
+        return $test instanceof E\FuncCall && (bool)(new PhpParser\NodeFinder)->findFirst($test->args,static fn($n)=>$n instanceof E\MethodCall &&
+            $n->name instanceof Identifier && (string)$n->name==='fail' && $n->var instanceof E\Variable && $n->var->name==='this');
+    }
+
+    // A facade of Laravel, of a package or of the application.
+    private function isFacade(string $class): bool
+    {
+        for ($class=ltrim($class,'\\'); !str_starts_with($class,'Illuminate\\Support\\Facades\\'); $class=(string)$entry[1]->extends) {
+            if ($this->applicationRoot===null) return false;
+            [$own,$packages] = $this->composer[$this->applicationRoot] ??= self::composerNamespaces($this->applicationRoot);
+            $entry = $this->packageClass($class,$own) ?? $this->packageClass($class,$packages);
+            if (!$entry || !$entry[1] instanceof T\Class_ || !$entry[1]->extends) return false;
+        }
+        return true;
+    }
+
     private function classOrigin(string $class): array
     {
         $unknown = ["only application classes may be called: $class",[],false];

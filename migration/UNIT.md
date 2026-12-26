@@ -593,12 +593,15 @@ in declaration order. Named rows may supply zero-argument arrows for
 explicitly typed parameters. Closure parameters keep the callable.
 Other supported parameters evaluate the expression after setup.
 A parameterless function or arrow returning a literal table with an optional array return type
-can provide rows without running registration code. File constants can
-supply tables directly. The compiler also understands array_keys and
+can provide rows without running registration code. A provider may first
+assign constant values to variables that its rows use. File constants can
+supply tables and rows directly. A dataset that the file does not declare is
+the one of the closest `Datasets.php` or `Datasets/` folder, as in Pest, and
+its digest goes to the manifest. The compiler also understands array_keys and
 array_values on tables with explicit, unique, nonnumeric string keys.
 Named rows may build strings with local helpers that use literal inputs,
 interpolation, concatenation and conditional expressions. Dynamic providers,
-external datasets and labels that require unsupported formatting go to
+unknown datasets and labels that require unsupported formatting go to
 review. Named helper arguments are evaluated in source order before
 binding them to parameters. A variadic parameter collects extra positional
 arguments with zero-based keys and preserves extra named arguments.

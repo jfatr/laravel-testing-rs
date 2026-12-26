@@ -62,7 +62,8 @@ trait UnitTestingApi
         'assertRedirectToSignedRoute','assertSeeHtml','assertSeeHtmlInOrder','assertSeeInOrder','assertSeeTextInOrder','assertSessionDoesntHaveErrors',
         'assertSessionHas','assertSessionHasAll','assertSessionHasErrors','assertSessionHasInput','assertSessionMissing','assertSessionMissingInput',
         'assertSimilarJson','assertStreamed','assertStreamedContent','assertStreamedJsonContent','assertSuccessfulPrecognition','assertValid',
-        'assertViewHasAll','assertViewIs','assertViewMissing','assertInertia','assertInertiaFlash','assertInertiaFlashMissing'];
+        'assertViewHasAll','assertViewIs','assertViewMissing','assertInertia','assertInertiaFlash','assertInertiaFlashMissing',
+        'assertSeeLivewire','assertDontSeeLivewire'];
 
     private const array STATUS_CHECKS = ['assertOk','assertCreated','assertAccepted','assertMovedPermanently','assertFound',
         'assertNotModified','assertTemporaryRedirect','assertPermanentRedirect','assertBadRequest','assertUnauthorized',

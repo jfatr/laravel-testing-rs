@@ -156,10 +156,15 @@ test('a variable with a lower case name',function(){
     putenv('sample_proxy');
     expect(getenv('sample_proxy'))->toBeFalse();
 });
+test('a switch with the name of a credential',function(){
+    expect(getenv('SAMPLE_PRIVATE_NETWORKS'))->toBe('false');
+    $_SERVER['SAMPLE_PRIVATE_NETWORKS'] = 'on';
+    expect($_SERVER['SAMPLE_PRIVATE_NETWORKS'])->toBe('on');
+});
 PHP
 } >> "$dest/specs/fixtures.php"
 compile_fixture fixtures
-"$dest/fixtures/run"
+SAMPLE_PRIVATE_NETWORKS=false "$dest/fixtures/run"
 cat > "$dest/specs/reject.php" <<'PHP'
 <?php
 test('unregistered object',function(){
