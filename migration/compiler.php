@@ -55,6 +55,7 @@ final class PestCompiler
                 'PHP_URL_HOST','PHP_URL_PATH','PHP_URL_QUERY','PHP_URL_SCHEME','PHP_URL_PORT','SORT_REGULAR',
                 'SORT_NUMERIC','SORT_STRING','SORT_ASC','SORT_DESC'];
     private const ARRAY_CALLBACKS = ['is_callable','mb_strtolower','count','basename','str_getcsv','file_exists','is_file','md5_file','is_string','is_numeric','is_array','is_int','is_bool','is_float',
+    private const PRIVATE_KEY = '/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/';
         'array_values','array_keys','class_basename','serialize','is_null','strval','intval','floatval','trim','strtolower','strtoupper','strlen'];
     private const FUNCTIONS = [
         'array_find','array_find_key','constant','escapeshellarg','openssl_x509_export_to_file','openssl_cms_sign','array_any','array_all','levenshtein','gzcompress','gzuncompress','gzdecode','mb_check_encoding','fileperms','hrtime','gc_collect_cycles','function_exists','strstr','scandir',
@@ -1278,7 +1279,7 @@ final class PestCompiler
             if ($key instanceof S\String_ && (preg_match('/^[A-Z0-9_]+_TEST_SECRET$/D',$key->value) ||
                 in_array($key->value,['CODEX_HOME','ALL_PROXY'],true)) && $key->getAttribute('restoreOnly'))
                 return $this->invoke('FixtureEnvironment::reserve($args[0])',[$this->value($key)]);
-            must($key instanceof E\Variable || ($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*$/D',$key->value)),$key,'fixture variable');
+            must($key instanceof E\Variable || ($key instanceof S\String_ && preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D',$key->value)),$key,'fixture variable');
             return $this->invoke('FixtureEnvironment::read($args[0])',[$this->value($key)]);
         }
         if ($x instanceof E\ArrayDimFetch && $x->var instanceof E\Variable && $x->var->name==='_SERVER' && $x->dim) {
@@ -1647,7 +1648,7 @@ final class PestCompiler
                 in_array($setting->left->value,['USER=','HOME=','QUEUE_FAILED_DRIVER=','CLAUDE_CLI_PROXY_URL='],true)) || $setting instanceof S\InterpolatedString || $setting instanceof E\Variable || $setting instanceof E\Ternary) {
                 return $this->invoke('FixtureEnvironment::put($args[0])',[$this->value($setting)]);
             }
-            must($setting instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*(?:=.*)?$/D',$setting->value) &&
+            must($setting instanceof S\String_ && preg_match('/^[A-Za-z][A-Za-z0-9_]*(?:=.*)?$/D',$setting->value) &&
                 !str_contains($setting->value,"\0"),$x,'literal test environment setting');
             return $this->invoke('setTestEnvironment('.var_export($setting->value,true).')',[]);
         }
@@ -2957,6 +2958,10 @@ final class PestCompiler
         $subject = $args[1];
         $read = count($args)===3 && $subject instanceof E\MethodCall &&
             $subject->name instanceof Identifier && (string)$subject->name==='getContents' &&
+        // A key whose text is in the test is no secret. Any other comes from a call of this case.
+        $key = match ($op) { 'openssl_sign'=>1, 'openssl_pkey_get_private'=>0, default=>null };
+        if ($key!==null && $this->writtenKey($args[$key]))
+            $values[$key] = $this->invoke('FixtureCertificates::written($args[0])',[$values[$key]]);
             !$subject->args && $subject->var instanceof E\Variable && is_string($subject->var->name) &&
             $subject->var->name!=='this';
         $values = [$this->value($args[0]),$this->value($read ? $subject->var : $subject)];
@@ -2965,6 +2970,18 @@ final class PestCompiler
         $pair = $this->invoke('(static function($args) { $count = \\'.$call->name.
             '($args[0],'.$source.',$matches,...array_slice($args,2)); return [$count,$matches]; })($args)',$values);
         $local = '_matches_'.count($this->lines);
+    // A private key in PEM text: a literal, a constant of the file or a function that only returns one.
+    private function writtenKey(E $x, int $depth = 0): bool
+    {
+        if ($x instanceof S\String_) return preg_match(self::PRIVATE_KEY,$x->value)===1;
+        if ($depth>3) return false;
+        if ($x instanceof E\BinaryOp\Concat) return $x->right instanceof S\String_ && $this->writtenKey($x->left,$depth+1);
+        if ($x instanceof E\ConstFetch) return isset($this->constants[(string)$x->name]) && $this->writtenKey($this->constants[(string)$x->name],$depth+1);
+        if (!$x instanceof E\FuncCall || !$x->name instanceof Name || $x->args) return false;
+        $body = $this->helpers[(string)$x->name][0]->stmts ?? [];
+        return count($body)===1 && $body[0] instanceof T\Return_ && $body[0]->expr && $this->writtenKey($body[0]->expr,$depth+1);
+    }
+
         $this->lines[] = "let $local = $pair.get(&Int(1))?;";
         $this->assignLocal($target->name,$local);
         return $pair.'.get(&Int(0))?';

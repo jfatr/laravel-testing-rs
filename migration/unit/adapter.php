@@ -132,6 +132,14 @@ final class FixtureCertificates
         return $options;
     }
 
+    // The translator found the text of this key in the test. Never a path, which would read a file.
+    public static function written(string $key): string
+    {
+        if (!preg_match('/^-----BEGIN (?:RSA |EC )?PRIVATE KEY-----\n/',$key)) throw new \Error('Expected a private key in PEM text');
+        self::$exports[hash('sha256',$key)] = true;
+        return $key;
+    }
+
     private static function owned(mixed $value, string $type): object
     {
         if (!$value instanceof $type || !isset(self::$owned[$value]))
@@ -2460,7 +2468,7 @@ final class FixtureEnvironment
     {
         // A credential of the host never reaches a test. One that is missing there, or that
         // the test itself installed, is only a name.
-        if (!preg_match('/^[A-Z][A-Z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/',$name) &&
+        if (!preg_match('/^[A-Za-z][A-Za-z0-9_]*$/D',$name) || (preg_match('/TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|KEY/i',$name) &&
             (Registry::$environment[$name] ?? getenv($name,true))!==false)) {
             throw new \LogicException('Expected a test variable');
         }

@@ -505,7 +505,8 @@ source location constants.
 
 Certificate fixtures require the PHP OpenSSL extension. The adapter tracks
 keys, signing requests and certificates created by this case. It accepts
-only those objects for inspection and export to a local variable.
+only those objects for inspection and export to a local variable, and a private
+key in PEM text that is written in the test.
 An unencrypted export can be re-imported within the same case after
 matching its digest against the local fixture registry. Custom
 OpenSSL config files and caller-supplied keys are unsupported. Use synthetic
