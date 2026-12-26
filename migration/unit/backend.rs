@@ -2275,8 +2275,37 @@ pub mod rust_backend {
             Text(bytes) => std::str::from_utf8(bytes).map(key_of).unwrap_or_else(|_| value.clone()),
             Null => text(""),
             Bool(flag) => Int(i64::from(*flag)),
+            // PHP warns of a part that is lost.
+            Float(number) if number.fract() == 0.0 && number.abs() < 9.0e18 => Int(*number as i64),
             other => return Err(format!("the array key {}", shown(other)).into()),
         })
+    }
+
+    /// The entry of an array at a key. A key that Rust wrote as text stays as it is.
+    fn entry<'a>(array: &'a Value, key: &Value) -> Result<Option<&'a Value>> {
+        Ok(match array.plain_entry(key) {
+            None => array.plain_entry(&array_key(key)?),
+            found => found,
+        })
+    }
+
+    /// `$array[$key] = $value`.
+    fn put_key(array: &mut Value, key: Value, value: Value) -> Result<()> {
+        let key = if array.plain_entry(&key).is_some() { key } else { array_key(&key)? };
+        array.put(key, value)
+    }
+
+    /// `$array[] = $value`: at the key after the highest number, also when the array is not a list.
+    fn append(array: &mut Value, value: Value) -> Result<()> {
+        let Array(items) = &*array else { return Err(format!("[] of {}", shown(array)).into()) };
+        let mut last = None;
+        for (key, _) in items {
+            if let Int(key) = array_key(key)? {
+                last = last.max(Some(key));
+            }
+        }
+        let next = last.map_or(Some(0), |last| last.checked_add(1)).ok_or("an array without a next key")?;
+        array.put(Int(next), value)
     }
 
     const JSON_UNESCAPED_SLASHES: i64 = 64;
@@ -2982,6 +3011,9 @@ pub mod rust_backend {
         Return(Option<Expr>),
         /// foreach ($items as $key => $value): the key's name, the value's target, the body.
         Foreach(Expr, Option<String>, Expr, Vec<Stmt>),
+        /// for ($i = 0; $i < 3; $i++), and while (...): what runs first, the conditions, what follows
+        /// each step, the body.
+        For(Vec<Expr>, Vec<Expr>, Vec<Expr>, Vec<Stmt>),
         If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
     }
 
@@ -3060,6 +3092,39 @@ pub mod rust_backend {
             self.assignment()
         }
 
+        /// A whole statement, or a part of a for: an assignment, or `++$i`, `--$i` and `$a = ++$i`, the
+        /// variable changed by one. Only here: within an expression, PHP can read the variable before or
+        /// after the change.
+        fn whole(&mut self) -> std::result::Result<Expr, String> {
+            let start = self.at;
+            let mut to = None;
+            if let (Some(Token::Variable(name)), Some(Token::Symbol("="))) = (self.peek().cloned(), self.tokens.get(self.at + 1)) {
+                self.at += 2;
+                to = Some(name);
+            }
+            let op = match self.peek() {
+                Some(Token::Symbol("++")) => "+",
+                Some(Token::Symbol("--")) => "-",
+                _ => {
+                    self.at = start;
+                    return self.assignment();
+                }
+            };
+            self.at += 1;
+            let Some(Token::Variable(name)) = self.peek().cloned() else { return Err("++ or -- of an expression".into()) };
+            self.at += 1;
+            if !matches!(self.peek(), None | Some(Token::Symbol(";" | ")" | "," | "}"))) {
+                return Err("++ or -- within an expression".into());
+            }
+            let assign = |name: String, value| Expr::Assign(Box::new(Expr::Variable(name)), Box::new(value));
+            let changed = Expr::Binary(op, Box::new(Expr::Variable(name.clone())), Box::new(Expr::Literal(Int(1))));
+            let changed = assign(name, changed);
+            Ok(match to {
+                Some(to) => assign(to, changed),
+                None => changed,
+            })
+        }
+
         /// An expression, or an assignment to a variable, a property or an element: `=`, `+=`,
         /// `-=`, `.=`, `??=`.
         fn assignment(&mut self) -> std::result::Result<Expr, String> {
@@ -3114,6 +3179,19 @@ pub mod rust_backend {
             Ok(statements)
         }
 
+        /// Expressions between commas until `end`.
+        fn list(&mut self, end: &str) -> std::result::Result<Vec<Expr>, String> {
+            let mut items = Vec::new();
+            while !self.eat(end) {
+                items.push(self.whole()?);
+                if !self.eat(",") {
+                    self.expect(end)?;
+                    break;
+                }
+            }
+            Ok(items)
+        }
+
         fn statement_of_block(&mut self) -> std::result::Result<Stmt, String> {
             let keyword = match self.peek() {
                 Some(Token::Name(name)) => name.to_ascii_lowercase(),
@@ -3125,7 +3203,7 @@ pub mod rust_backend {
                     if self.eat(";") {
                         return Ok(Stmt::Return(None));
                     }
-                    let value = self.assignment()?;
+                    let value = self.whole()?;
                     self.eat(";");
                     Ok(Stmt::Return(Some(value)))
                 }
@@ -3159,6 +3237,34 @@ pub mod rust_backend {
                     self.expect(")")?;
                     Ok(Stmt::Foreach(items, key, target, self.block()?))
                 }
+                "for" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let [first, conditions, step] = [self.list(";")?, self.list(";")?, self.list(")")?];
+                    Ok(Stmt::For(first, conditions, step, self.block()?))
+                }
+                "while" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let condition = self.assignment()?;
+                    self.expect(")")?;
+                    Ok(Stmt::For(Vec::new(), vec![condition], Vec::new(), self.block()?))
+                }
+                // The body once, and then as a while.
+                "do" => {
+                    self.at += 1;
+                    let mut body = self.block()?;
+                    match self.peek() {
+                        Some(Token::Name(word)) if word.eq_ignore_ascii_case("while") => self.at += 1,
+                        _ => return Err("expected while".into()),
+                    }
+                    self.expect("(")?;
+                    let condition = self.assignment()?;
+                    self.expect(")")?;
+                    self.eat(";");
+                    body.push(Stmt::For(Vec::new(), vec![condition], Vec::new(), body.clone()));
+                    Ok(Stmt::If(vec![(Expr::Literal(Bool(true)), body)], Vec::new()))
+                }
                 "if" => {
                     let mut branches = Vec::new();
                     let mut otherwise = Vec::new();
@@ -3189,9 +3295,9 @@ pub mod rust_backend {
                     }
                     Ok(Stmt::If(branches, otherwise))
                 }
-                "for" | "while" | "do" | "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
+                "switch" | "try" | "throw" | "static" | "global" | "echo" => Err(format!("{keyword} in a closure")),
                 _ => {
-                    let expression = self.assignment()?;
+                    let expression = self.whole()?;
                     if !self.eat(";") && !matches!(self.peek(), Some(Token::Symbol("}"))) {
                         return Err("expected ;".into());
                     }
@@ -3554,6 +3660,10 @@ pub mod rust_backend {
                             collect_variables(items, names);
                             collect_variables(&Expr::Block(body.clone()), names);
                         }
+                        Stmt::For(first, conditions, step, body) => {
+                            first.iter().chain(conditions).chain(step).for_each(|part| collect_variables(part, names));
+                            collect_variables(&Expr::Block(body.clone()), names);
+                        }
                         Stmt::If(branches, otherwise) => {
                             for (condition, body) in branches {
                                 collect_variables(condition, names);
@@ -3592,10 +3702,14 @@ pub mod rust_backend {
         };
         for statement in statements {
             match statement {
-                Stmt::Expr(Expr::Assign(to, _)) if matches!(&**to, Expr::Variable(_)) => target(to, names),
+                Stmt::Expr(Expr::Assign(to, _)) if matches!(&**to, Expr::Variable(_) | Expr::Array(_)) => target(to, names),
                 Stmt::Foreach(_, key, value, body) => {
                     names.extend(key.iter().cloned());
                     target(value, names);
+                    assigned_variables(&Expr::Block(body.clone()), names);
+                }
+                Stmt::For(first, _, _, body) => {
+                    assigned_variables(&Expr::Block(first.iter().cloned().map(Stmt::Expr).collect()), names);
                     assigned_variables(&Expr::Block(body.clone()), names);
                 }
                 Stmt::If(branches, otherwise) => {
@@ -3705,7 +3819,7 @@ pub mod rust_backend {
                                             Some(part_key) => self.eval(part_key)?,
                                             None => Int(position as i64),
                                         };
-                                        let value = item.plain_entry(&part_key).cloned().unwrap_or(Null);
+                                        let value = entry(&item, &part_key)?.cloned().unwrap_or(Null);
                                         self.assign(part, value)?;
                                     }
                                 }
@@ -3713,6 +3827,27 @@ pub mod rust_backend {
                             }
                             if let Some(value) = self.run(body)? {
                                 return Ok(Some(value));
+                            }
+                        }
+                    }
+                    Stmt::For(first, conditions, step, body) => {
+                        for part in first {
+                            self.eval(part)?;
+                        }
+                        loop {
+                            // Only the last condition decides, and none is always true.
+                            let mut goes_on = true;
+                            for condition in conditions {
+                                goes_on = self.eval(condition)?.truthy();
+                            }
+                            if !goes_on {
+                                break;
+                            }
+                            if let Some(value) = self.run(body)? {
+                                return Ok(Some(value));
+                            }
+                            for part in step {
+                                self.eval(part)?;
                             }
                         }
                     }
@@ -3771,7 +3906,7 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
-                    current.push_item(value)?;
+                    append(&mut current, value)?;
                     self.assign(array, current)
                 }
                 Expr::Index(array, index) => {
@@ -3780,8 +3915,20 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
-                    current.put(index, value)?;
+                    put_key(&mut current, index, value)?;
                     self.assign(array, current)
+                }
+                // [$a, $b] = ..., ['name' => $name] = ...: PHP warns of a missing key, which fails the test.
+                Expr::Array(parts) if parts.iter().all(|(_, _, spread)| !spread) && matches!(value, Array(_)) => {
+                    for (position, (key, part, _)) in parts.iter().enumerate() {
+                        let key = match key {
+                            Some(key) => self.eval(key)?,
+                            None => Int(position as i64),
+                        };
+                        let item = entry(&value, &key)?.cloned().ok_or_else(|| format!("no key {} to take", shown(&key)))?;
+                        self.assign(part, item)?;
+                    }
+                    Ok(())
                 }
                 _ => Err("an assignment to something other than a variable, $this->property or an element".into()),
             }
@@ -3803,13 +3950,13 @@ pub mod rust_backend {
                     for (key, value, spread) in items {
                         let value = self.eval(value)?;
                         match (key, spread) {
-                            (Some(key), _) => array.put(self.eval(key)?, value)?,
+                            (Some(key), _) => put_key(&mut array, self.eval(key)?, value)?,
                             (None, true) => {
                                 for (key, item) in array_items(value) {
-                                    if let Int(_) = key { array.push_item(item)? } else { array.put(key, item)? }
+                                    if let Int(_) = key { append(&mut array, item)? } else { put_key(&mut array, key, item)? }
                                 }
                             }
-                            (None, false) => array.push_item(value)?,
+                            (None, false) => append(&mut array, value)?,
                         }
                     }
                     array
@@ -4111,7 +4258,11 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Binary(op, left, right) => {
-                    let left = self.eval(left)?;
+                    let left = match &**left {
+                        // A variable that no statement has set yet.
+                        Expr::Variable(name) if *op == "??" && name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Null,
+                        left => self.eval(left)?,
+                    };
                     if *op == "??" {
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
@@ -4178,7 +4329,7 @@ pub mod rust_backend {
                     let (array, index) = (self.eval(array)?, self.eval(index)?);
                     let Array(_) = array else { return Err(format!("[] of {}", shown(&array)).into()) };
                     // PHP warns and reads null.
-                    array.plain_entry(&index).cloned().unwrap_or(Null)
+                    entry(&array, &index)?.cloned().unwrap_or(Null)
                 }
             })
         }
@@ -4642,13 +4793,14 @@ pub mod rust_backend {
                 }
                 Array(out)
             }
-            ("array_key_exists", [key, Array(_)]) => Bool(args[1].plain_entry(&array_key(key)?).is_some()),
+            ("array_key_exists", [key, Array(_)]) => Bool(entry(&args[1], key)?.is_some()),
             ("array_column", [Array(rows), column]) => Array(
                 rows.iter()
-                    .filter_map(|(_, row)| row.plain_entry(column).cloned())
+                    .filter_map(|(_, row)| entry(row, column).transpose())
+                    .map(|found| found.cloned())
                     .enumerate()
-                    .map(|(index, value)| (Int(index as i64), value))
-                    .collect(),
+                    .map(|(index, value)| Ok((Int(index as i64), value?)))
+                    .collect::<Result<_>>()?,
             ),
             ("range", [from, to]) => {
                 let (from, to) = (int_of(from)?, int_of(to)?);
@@ -6458,7 +6610,7 @@ pub mod rust_backend {
                 }
                 ("first", []) => items.first().map_or(Null, |(_, item)| item.clone()),
                 ("last", []) => items.last().map_or(Null, |(_, item)| item.clone()),
-                ("get", [key]) => target.plain_entry(key).cloned().unwrap_or(Null),
+                ("get", [key]) => entry(target, key)?.cloned().unwrap_or(Null),
                 _ => return Err(format!("->{name}() of an array").into()),
             });
         }

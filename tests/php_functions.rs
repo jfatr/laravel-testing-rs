@@ -260,6 +260,82 @@ impl Random {
 
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
+    (
+        "(function ($a) { $r=[]; foreach ([['1'=>'x']] as ['1'=>$v]) $r[] = $v; return $r; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { return array_column([['0'=>'x'],[1=>2]], '0'); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = []; $s[2.0] = 'x'; return $s[2.0]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = [1.0 => 'x']; return count($s); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['a','b','c']; return $s[7.0] ?? 'd'; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['a','b','c']; return $s[1.0]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { return array_key_exists('1', ['a','b']); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; ++$i; $x = --$i; return [$x, $i]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; for (;$i < 4; ++$i) $a .= $i; return ++$i; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i=1; if ($a === '') ++$i; else --$i; return $i; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { ['5'=>$x] = [5=>$a]; return $x; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = []; for ($i = 0, $n = 3; $i < $n; $i++) { for ($j = $i; $j < 3; $j++) { $s[] = $a . $i . $j; } } return [$s, $i]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { foreach ([1, 2] as $i) { foreach ([] as $j) { $t = $j; } if ($i === 3) $u = 1; } return [$i ?? null, $j ?? null, $t ?? $a, $u ?? null]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = []; for ($i = 0; $i < 3; ++$i) { foreach ([['x', $a], [$i, 'y']] as $p) { [$k, $v] = $p; ['z' => $z] = ['z' => $v]; $s[] = [$k, $z]; --$i; $n = ++$i; $s[] = $n; } } return $s; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $n = 0; do { $a .= $n; $n++; } while ($n < 3); do { $n++; } while (false); return [$a, $n]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $a[] = 1; $a[] = 2; return $a; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { $s = ['t' => $a, 7 => 1, 3 => 2]; $s[] = $a; $s[] = 1; $e = ['t' => 1]; $e[] = 2; return [$s, $e]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['0' => $a, true => 'b', '-7' => 1]; $s[] = 'c'; $s['x']['3'] = 1; $s['x'][] = 2; $s['3'] = 4; $s[3] = 5; foreach (explode(',', '8,9') as $k) $s[$k] = $k; $s[] = $s['9'] . $s[8]; return $s; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $n = 5; while ($n > 1) { $n -= 2; $a .= $n; } return [$a, $n]; })($a)",
+        "s",
+    ),
     ("(int) $a", "x"),
     ("(float) $a", "x"),
     ("(bool) $a", "v"),
@@ -406,6 +482,25 @@ fn write_value(value: &Value, out: &mut String) {
             out.push(']');
         }
         other => panic!("{other:?} in a result"),
+    }
+}
+
+/// PHP reads the variable before or after the change, depending on the rest of the expression.
+#[test]
+fn an_increment_within_an_expression_needs_php() {
+    for code in [
+        "$s[++$i] = $i; return $s;",
+        "$s[$i - 1] = ++$i; return $s;",
+        "$s[(++$i)] = $i; return $s;",
+        "$s[++$i][] = 1; return $s;",
+        "$i += ++$i; return $i;",
+        "return $i + (++$i);",
+        "return $i + ($x = ++$i);",
+        "return [++$i => $i];",
+    ] {
+        let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
+        let result = rust_backend::php(&step, vec![Int(1)]);
+        assert!(result.is_err(), "{code}: {result:?}");
     }
 }
 

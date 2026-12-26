@@ -3358,7 +3358,18 @@ final class PestCompiler
         if ($stmt instanceof T\For_ || $stmt instanceof T\Foreach_ || $stmt instanceof T\While_) {
             // A translated suite is there to be read: its loops are of Rust, although each step goes to PHP.
             $copy = $this->prefersRust() ? $this->cloned($stmt) : null;
-            if ($copy && $this->attempt(function () use ($stmt,$owner): true { $this->loop($stmt,$owner); return true; })) return;
+            $before = $copy && $this->onlyNestedWork($copy) ? $this->state() : null;
+            if ($copy && $this->attempt(function () use ($stmt,$owner): true { $this->loop($stmt,$owner); return true; })) {
+                // A loop within another multiplies those steps, so it runs whole in PHP when it checks nothing.
+                // Not one that needs a process or files of its own: only its steps tell that.
+                if ($before && [$this->privateTemp,$this->hasTemporaryFile,$this->fakeDisk,$this->testingLinks]===
+                    [$before['privateTemp'],$before['hasTemporaryFile'],$before['fakeDisk'],$before['testingLinks']]) {
+                    $rust = $this->state();
+                    $this->restore($before);
+                    if (!$this->attempt(fn(): bool => $this->nativeLoop($copy) ?: throw new DomainException('nested loop'))) $this->restore($rust);
+                }
+                return;
+            }
             if (!$this->nativeLoop($copy ?? $stmt)) $this->loop($copy ?? $stmt,$owner);
             return;
         }

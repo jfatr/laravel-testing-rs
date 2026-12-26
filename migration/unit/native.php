@@ -232,10 +232,47 @@ trait UnitNative
         return $visitor->checked ? [$copy,true] : [$loop,false];
     }
 
+    // Whether a loop has another inside and neither checks anything nor uses the test case: Rust says
+    // what was expected at each step, and it makes the requests. PHP works on copies of the locals and
+    // gives them back at the end, so one shared with a closure or with a catch() keeps the loop in Rust.
+    private function onlyNestedWork(T\For_|T\Foreach_|T\While_ $loop): bool
+    {
+        $finder=new PhpParser\NodeFinder;
+        $nested=$finder->findFirst($loop->stmts,static fn($n)=>$n instanceof T\For_ || $n instanceof T\Foreach_ ||
+            $n instanceof T\While_ || $n instanceof T\Do_);
+        return $nested!==null && !$finder->findFirst([$loop],function ($n): bool {
+            // A name with @ is a mark of the translation.
+            if ($n instanceof E\Variable) return !is_string($n->name) || $n->name==='this' || $n->name[0]==='@' ||
+                isset($this->references[$n->name]);
+            if (!$n instanceof E\CallLike || $n instanceof E\New_) return false;
+            if (!$n->name instanceof Name && !$n->name instanceof Identifier) return false;
+            $name=strtolower($n->name instanceof Name ? $n->name->getLast() : $n->name->toString());
+            return in_array($name,['expect','fail','compact','extract','get_defined_vars'],true) || str_starts_with($name,'assert') || str_starts_with($name,'should');
+        });
+    }
+
+    // Whether a break or continue goes to a loop outside of these nodes.
+    private function leaves(array $nodes, int $depth = 0): bool
+    {
+        foreach ($nodes as $node) {
+            if (is_array($node) ? $this->leaves($node,$depth) : false) return true;
+            if (!$node instanceof PhpParser\Node || $node instanceof PhpParser\Node\FunctionLike) continue;
+            if ($node instanceof T\Break_ || $node instanceof T\Continue_) {
+                if (($node->num instanceof S\Int_ ? $node->num->value : 1)>$depth) return true;
+                continue;
+            }
+            $inner=$depth+(int)($node instanceof T\For_ || $node instanceof T\Foreach_ || $node instanceof T\While_ ||
+                $node instanceof T\Do_ || $node instanceof T\Switch_);
+            foreach ($node->getSubNodeNames() as $name) if ($this->leaves([$node->$name],$inner)) return true;
+        }
+        return false;
+    }
+
     private function nativeLoop(T\For_|T\Foreach_|T\While_|T\Block $loop): bool
     {
         if ($this->browser) return false;
         $finder=new PhpParser\NodeFinder;
+        if ($this->leaves([$loop])) return false;
         [$loop,$checked]=$this->nativeChecks($loop);
         if ($checked && $finder->findFirst([$loop],static fn($n)=>$n instanceof T\TryCatch)) return false;
         // A loop whose calls Rust answers by itself stays in Rust. One that calls PHP crosses the

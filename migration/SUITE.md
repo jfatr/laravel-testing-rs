@@ -504,7 +504,10 @@ PHP runs these functions, which `php_fn!` writes:
 - The methods of `php_class!`, whose statements a `php_fn!((...) { ... })` can also have.
 
 What has no form in Rust stays in `php!(app, "...")`: `[$first, $second] = $pair` inside a function
-that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it.
+that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it. A loop
+within another that checks nothing and does not use `$this` stays there too, since each step would go
+to PHP; `suite rust` evaluates it if it has only `foreach`, `for`, `while`, `do` and `if`, and reaches no
+`break` or `continue`.
 
 ## Models in Rust
 

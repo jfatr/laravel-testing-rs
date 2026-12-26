@@ -239,3 +239,73 @@ fn a_changed_helper_translates_only_the_tests_that_use_it() {
     let text = suite(base, "test");
     assert!(!text.contains("Translated"), "{text}");
 }
+
+/// A loop within another runs whole in PHP, unless it checks something, which Rust does step by step, or
+/// PHP's copies of the locals would not be enough.
+#[test]
+fn a_nested_loop_runs_whole_in_php() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base, "");
+    let nested = |body: &str| {
+        format!(
+            "foreach ([1, 2] as $a) {{ foreach ([3, 4] as $b) {{ $seen[] = strrev(md5((string) ($a + $b))); {body} }} }}"
+        )
+    };
+    let plain = nested("");
+    let cases = [
+        ("Plain", plain.clone()),
+        ("Checked", nested("expect($seen)->not->toBeEmpty();")),
+        (
+            "Caught",
+            format!(
+                "try {{ {} }} catch (Throwable $e) {{ expect($e->getMessage())->toBe('a'); }}",
+                nested("intdiv(1, $b - 4);")
+            ),
+        ),
+        (
+            "Shared",
+            format!("$add = function () use (&$seen) {{ $seen[] = 1; }}; $add(); {plain}"),
+        ),
+        (
+            "Files",
+            nested("file_put_contents(sys_get_temp_dir().'/row-'.$a.$b, 'red');"),
+        ),
+        ("Compact", nested("$seen[] = compact('seen');")),
+        (
+            "Outer",
+            format!(
+                "foreach ([5, 6] as $c) {{ expect($c)->toBeGreaterThan(0); foreach ([1, 2] as $d) {{ {plain} if ($d === 2) continue 2; }} $seen[] = $c; }}"
+            ),
+        ),
+        (
+            "Jump",
+            format!(
+                "foreach ([5, 6] as $c) {{ expect($c)->toBeGreaterThan(0); {} }}",
+                nested("if ($b === 4) break 3;")
+            ),
+        ),
+    ];
+    for (name, body) in &cases {
+        write(
+            &base.join(format!("app/tests/Unit/{name}Test.php")),
+            &format!(
+                "<?php\ntest('nested', function () {{\n$seen = [];\n{body}\nexpect($seen)->toBeArray();\n}});\n"
+            ),
+        );
+    }
+
+    let text = suite(base, "translate");
+    assert!(text.contains("Translated 8 files"), "{text}");
+    for (name, _) in &cases {
+        let path = base.join(format!("rust/Unit/{name}Test.rs"));
+        let code = std::fs::read_to_string(path).unwrap_or_default();
+        let whole = code.contains("return [$a ?? null");
+        assert!(!code.contains("$@"), "{name}: {code}");
+        // In the outer loop with checks, the loops inside it.
+        assert_eq!(whole, ["Plain", "Outer"].contains(name), "{name}: {code}");
+    }
+    // The case that writes files keeps the process of its own that its steps ask for.
+    let manifest = std::fs::read_to_string(base.join("rust/manifest.json")).unwrap();
+    assert_eq!(manifest.matches("isolated").count(), 1, "{manifest}");
+}
