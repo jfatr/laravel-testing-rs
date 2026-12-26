@@ -2685,7 +2685,11 @@ if (!isset($octaneStream)) {
     $root = getenv('UNIT_CASE_TEMP');
     if ($root && $root===sys_get_temp_dir() && preg_match('/^unit-[0-9]+-[0-9]+$/D',basename($root)) &&
         realpath($root)===$root && !is_link($root)) define('UNIT_PRIVATE_TEMP',$root);
-    runSession([STDIN,STDOUT],require $argv[1],false);
+    $answers = getenv('UNIT_PROTOCOL_FD')==='3' ? fopen('php://fd/3','wb') : STDOUT;
+    if (!$answers) throw new \RuntimeException('Cannot open the stream of the answers');
+    putenv('UNIT_PROTOCOL_FD');
+    unset($_ENV['UNIT_PROTOCOL_FD'],$_SERVER['UNIT_PROTOCOL_FD']);
+    runSession([STDIN,$answers],require $argv[1],false);
 } elseif (!isset($reuseSession)) {
     // Older launchers run the adapter as part of the first include.
     runSession($octaneStream,$octaneContext,true);

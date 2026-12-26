@@ -245,8 +245,9 @@ no PHP at runtime. By default each service case starts PHP from scratch. A boots
 can load an autoloader or return a prepared test object for cases marked
 context. For uses declarations it must provide the requested class or trait.
 Only public members are accessible. PHP retains object handles for the life
-of a case, including models and HTTP responses. The process uses stdout
-for its data protocol. Send application logs to stderr.
+of a case, including models and HTTP responses. The answers
+travel on a descriptor of their own: what the application, PHP or a process that
+they start writes to stdout goes to stderr.
 
 Only run trusted generated code with isolated testing infrastructure.
 Process isolation alone does not roll back database writes. Supply equivalent

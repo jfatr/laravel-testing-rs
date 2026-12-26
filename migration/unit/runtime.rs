@@ -1843,7 +1843,7 @@ impl Application {
                 .arg(format!("sys_temp_dir={}", dir.0.display()))
                 .env("UNIT_CASE_TEMP", &dir.0);
         }
-        let mut child = command
+        command
             .args(["-d", "display_errors=stderr"])
             .arg(bindings)
             .arg(
@@ -1851,9 +1851,24 @@ impl Application {
                     .ok_or("set UNIT_BOOTSTRAP to a trusted PHP autoloader")?,
             )
             .env("APP_ENV", "testing")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .env("UNIT_PROTOCOL_FD", "3");
+        // The answers have a descriptor of their own. What the application, PHP or a process that
+        // they start writes to the standard output goes to the errors, and never between two answers.
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-c", r#"exec "$0" "$@" 3>&1 1>&2"#])
+            .arg(command.get_program())
+            .args(command.get_args());
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => shell.env(name, value),
+                None => shell.env_remove(name),
+            };
+        }
+        if let Some(path) = command.get_current_dir() {
+            shell.current_dir(path);
+        }
+        let mut child = shell.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
             as Box<dyn std::io::Read + Send>);
         Ok(Self::with(Connection {
