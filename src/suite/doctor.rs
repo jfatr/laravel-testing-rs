@@ -88,7 +88,7 @@ fn configuration(root: &Path) -> String {
     );
     let _ = write!(
         out,
-        "root = \".\"\n# Seconds that a case may take: one that waits for ever, such as for a lock of the database, fails.\ntimeout = 300\n# The tests in Rust, to commit with the others.\ntests = {TESTS:?}\n# {}\ndatabase = {database:?}\n",
+        "root = \".\"\n# Seconds that a case may take: one that waits for ever, such as for a lock of the database, fails.\ntimeout = 300\n# Only the cases that need a process of their own take one, and not the others of their files.\nsplit_isolated = true\n# The tests in Rust, to commit with the others.\ntests = {TESTS:?}\n# {}\ndatabase = {database:?}\n",
         if database == ":memory:" {
             "Each process has its own, in memory."
         } else {
