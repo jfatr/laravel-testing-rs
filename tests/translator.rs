@@ -475,12 +475,13 @@ fn a_variable_that_only_some_paths_assign_is_not_read_after_them() {
 it('and', function () { $r = is_dir('x') && ($v = 3) > 2; expect($v)->toBeNull(); });
 it('coalesce', function () { $r = getenv('X') ?? ($v = 3); expect($v)->toBeNull(); });
 it('match', function () { $r = match (getenv('X')) { 'a' => 2, default => $v = 3 }; expect($v)->toBeNull(); });
+it('native', function () { $l = []; if (is_dir('x')) { $v = 3; } for ($i = 0; $i < 2; $i++) { foreach ([1] as $x) { $l[] = abs($x) + max($i, 1) + min($v, 2); } } expect($l)->toBe([]); });
 it('inside', function () { if (is_dir('x') && ($v = 3) > 2) { expect($v)->toBe(3); } expect(1)->toBe(1); });
 it('ternary', function () { expect(is_dir('x') && ($v = 3) ? $v : 0)->toBe(0); });
 it('always', function () { $l = [1]; while (($v = array_pop($l)) !== null) { expect($v)->toBe(1); } expect($v)->toBeNull(); });
 "#,
     )]);
-    for name in ["it and", "it coalesce", "it match"] {
+    for name in ["it and", "it coalesce", "it match", "it native"] {
         assert!(found[name].contains("unknown variable"), "{found:?}");
     }
     for name in ["it inside", "it ternary", "it always"] {

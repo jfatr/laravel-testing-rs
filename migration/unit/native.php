@@ -298,8 +298,13 @@ trait UnitNative
             while ($target instanceof E\ArrayDimFetch) $target=$target->var;
             return $target instanceof E\Variable && is_string($target->name) ? $target->name : null;
         };
-        $read=$written=[];
+        $read=$written=$needed=$guarded=$caughtNames=$reads=$set=[];
         foreach ($finder->find([$loop],static fn()=>true) as $n) {
+            // isset(), empty() and ?? take a variable without a value. A parameter and the error of a catch have their own.
+            $safe=$n instanceof E\Isset_ ? $n->vars : ($n instanceof E\Empty_ ? [$n->expr] : ($n instanceof E\BinaryOp\Coalesce ? [$n->left] : ($n instanceof E\AssignOp\Coalesce ? [$n->var] :
+                ($n instanceof PhpParser\Node\Param ? [$n->var] : ($n instanceof T\Catch_ && $n->var ? [$n->var] : [])))));
+            if ($n instanceof T\Catch_ && $n->var) $caughtNames[$n->var->name]=true;
+            foreach ($finder->findInstanceOf($safe,E\Variable::class) as $variable) $guarded[spl_object_id($variable)]=true;
             // An arrow function reads the locals around it, so its reads count. Its writes stay inside.
             if ($n instanceof E\Variable) {
                 if (!is_string($n->name)) return false;
@@ -312,6 +317,7 @@ trait UnitNative
                 $read[$argument->value->value]=true;
             }
             if (isset($inner[spl_object_id($n)])) continue;
+            if ($n instanceof E\Variable && !isset($guarded[spl_object_id($n)])) $needed[$n->name]=true;
             $targets=[];
             if ($n instanceof E\Variable) {
             } elseif ($n instanceof E\Assign || $n instanceof E\AssignOp || $n instanceof E\PreInc || $n instanceof E\PostInc ||
@@ -322,15 +328,25 @@ trait UnitNative
             // A call may take an argument by reference, such as array_push($items,...). Bringing back
             // a local the loop did not change costs nothing.
             elseif ($n instanceof E\CallLike && !$n->isFirstClassCallable())
-                foreach ($n->getArgs() as $argument) $targets[]=$argument->value;
+                foreach ($n->getArgs() as $i=>$argument) {
+                    $targets[]=$argument->value;
+                    // One that a function of PHP only reads needs its value.
+                    if ($n instanceof E\FuncCall && $n->name instanceof Name && $argument->value instanceof E\Variable && function_exists((string)$n->name) &&
+                        !((new ReflectionFunction((string)$n->name))->getParameters()[$i] ?? null)?->isPassedByReference()) $reads[$argument->value->name]=true;
+                }
             foreach ($targets as $target) {
                 if ($target instanceof E\List_ || $target instanceof E\Array_) {
-                    foreach ($finder->findInstanceOf([$target],E\Variable::class) as $item) $written[$item->name]=true;
-                } elseif (($name=$root($target))!==null) $written[$name]=true;
+                    foreach ($finder->findInstanceOf([$target],E\Variable::class) as $item) $written[$item->name]=$set[$item->name]=true;
+                } elseif (($name=$root($target))!==null) {
+                    $written[$name]=true;
+                    if (!$n instanceof E\CallLike) $set[$name]=true;
+                }
             }
         }
         unset($read['this'],$written['this']);
         if (isset($read['args'])) return false;
+        // Rust does not have its value: PHP would run the loop without it.
+        if (array_diff_key($needed,$this->variables,array_diff_key($written,$reads)+$set,$caughtNames,['this'=>true])) return false;
         foreach (array_keys($written) as $name) {
             if (str_starts_with($this->variables[$name] ?? '','_promoted_')) return false;
         }
