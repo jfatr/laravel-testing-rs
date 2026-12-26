@@ -2263,6 +2263,33 @@ pub mod rust_backend {
         })
     }
 
+    /// The entry of an array at a key. A key that Rust wrote as text stays as it is.
+    fn entry<'a>(array: &'a Value, key: &Value) -> Result<Option<&'a Value>> {
+        Ok(match array.plain_entry(key) {
+            None => array.plain_entry(&array_key(key)?),
+            found => found,
+        })
+    }
+
+    /// `$array[$key] = $value`.
+    fn put_key(array: &mut Value, key: Value, value: Value) -> Result<()> {
+        let key = if array.plain_entry(&key).is_some() { key } else { array_key(&key)? };
+        array.put(key, value)
+    }
+
+    /// `$array[] = $value`: at the key after the highest number, also when the array is not a list.
+    fn append(array: &mut Value, value: Value) -> Result<()> {
+        let Array(items) = &*array else { return Err(format!("[] of {}", shown(array)).into()) };
+        let mut last = None;
+        for (key, _) in items {
+            if let Int(key) = array_key(key)? {
+                last = last.max(Some(key));
+            }
+        }
+        let next = last.map_or(Some(0), |last| last.checked_add(1)).ok_or("an array without a next key")?;
+        array.put(Int(next), value)
+    }
+
     const JSON_UNESCAPED_SLASHES: i64 = 64;
     const JSON_UNESCAPED_UNICODE: i64 = 256;
     const JSON_PRESERVE_ZERO_FRACTION: i64 = 1024;
@@ -3008,12 +3035,27 @@ pub mod rust_backend {
         /// An expression, or an assignment to a variable, a property or an element: `=`, `+=`,
         /// `-=`, `.=`, `??=`.
         fn assignment(&mut self) -> std::result::Result<Expr, String> {
+            // ++$i and --$i: the variable changed by one, and its new value. Only alone: PHP can read the
+            // variable before or after it in the rest of an expression.
+            for (symbol, op) in [("++", "+"), ("--", "-")] {
+                if self.eat(symbol) {
+                    let target = self.unary()?;
+                    if !matches!(target, Expr::Variable(_)) || !matches!(self.peek(), None | Some(Token::Symbol(";" | ")" | ","))) {
+                        return Err(format!("{symbol} within an expression"));
+                    }
+                    let changed = Expr::Binary(op, Box::new(target.clone()), Box::new(Expr::Literal(Int(1))));
+                    return Ok(Expr::Assign(Box::new(target), Box::new(changed)));
+                }
+            }
             let target = self.ternary()?;
             let op = match self.peek() {
                 Some(Token::Symbol(op @ ("=" | "+=" | "-=" | ".=" | "??="))) => *op,
                 _ => return Ok(target),
             };
             self.at += 1;
+            if op != "=" && matches!(self.peek(), Some(Token::Symbol("++" | "--"))) {
+                return Err(format!("++ or -- after {op}"));
+            }
             let value = self.assignment()?;
             let value = match op {
                 "=" => value,
@@ -3236,14 +3278,6 @@ pub mod rust_backend {
             }
             if self.eat("-") {
                 return Ok(Expr::Negate(Box::new(self.unary()?)));
-            }
-            // ++$i and --$i: the variable changed by one, and its new value.
-            for (symbol, op) in [("++", "+"), ("--", "-")] {
-                if self.eat(symbol) {
-                    let target = self.unary()?;
-                    let changed = Expr::Binary(op, Box::new(target.clone()), Box::new(Expr::Literal(Int(1))));
-                    return Ok(Expr::Assign(Box::new(target), Box::new(changed)));
-                }
             }
             let mut expression = self.primary()?;
             loop {
@@ -3794,11 +3828,7 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
-                    // PHP's next key: after the highest number, also when the array is not a list.
-                    let Array(items) = &current else { return Err(format!("[] of {}", shown(&current)).into()) };
-                    let last = items.iter().filter_map(|(key, _)| if let Int(key) = key { Some(*key) } else { None }).max();
-                    let next = last.map_or(Some(0), |last| last.checked_add(1)).ok_or("an array without a next key")?;
-                    current.put(Int(next), value)?;
+                    append(&mut current, value)?;
                     self.assign(array, current)
                 }
                 Expr::Index(array, index) => {
@@ -3807,7 +3837,7 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
-                    current.put(index, value)?;
+                    put_key(&mut current, index, value)?;
                     self.assign(array, current)
                 }
                 // [$a, $b] = ..., ['name' => $name] = ...: PHP warns of a missing key, which fails the test.
@@ -3817,7 +3847,7 @@ pub mod rust_backend {
                             Some(key) => self.eval(key)?,
                             None => Int(position as i64),
                         };
-                        let item = value.plain_entry(&key).cloned().ok_or_else(|| format!("no key {} to take", shown(&key)))?;
+                        let item = entry(&value, &key)?.cloned().ok_or_else(|| format!("no key {} to take", shown(&key)))?;
                         self.assign(part, item)?;
                     }
                     Ok(())
@@ -3842,13 +3872,13 @@ pub mod rust_backend {
                     for (key, value, spread) in items {
                         let value = self.eval(value)?;
                         match (key, spread) {
-                            (Some(key), _) => array.put(self.eval(key)?, value)?,
+                            (Some(key), _) => put_key(&mut array, self.eval(key)?, value)?,
                             (None, true) => {
                                 for (key, item) in array_items(value) {
-                                    if let Int(_) = key { array.push_item(item)? } else { array.put(key, item)? }
+                                    if let Int(_) = key { append(&mut array, item)? } else { put_key(&mut array, key, item)? }
                                 }
                             }
-                            (None, false) => array.push_item(value)?,
+                            (None, false) => append(&mut array, value)?,
                         }
                     }
                     array
@@ -4221,7 +4251,7 @@ pub mod rust_backend {
                     let (array, index) = (self.eval(array)?, self.eval(index)?);
                     let Array(_) = array else { return Err(format!("[] of {}", shown(&array)).into()) };
                     // PHP warns and reads null.
-                    array.plain_entry(&index).cloned().unwrap_or(Null)
+                    entry(&array, &index)?.cloned().unwrap_or(Null)
                 }
             })
         }

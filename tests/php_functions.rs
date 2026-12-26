@@ -269,7 +269,7 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "s",
     ),
     (
-        "(function ($a) { $s = []; for ($i = 0; $i < 3; ++$i) { foreach ([['x', $a], [$i, 'y']] as $p) { [$k, $v] = $p; ['z' => $z] = ['z' => $v]; $s[] = [$k, $z, --$i, ++$i]; } } return $s; })($a)",
+        "(function ($a) { $s = []; for ($i = 0; $i < 3; ++$i) { foreach ([['x', $a], [$i, 'y']] as $p) { [$k, $v] = $p; ['z' => $z] = ['z' => $v]; $s[] = [$k, $z]; --$i; $n = ++$i; $s[] = $n; } } return $s; })($a)",
         "s",
     ),
     (
@@ -282,6 +282,10 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ),
     (
         "(function ($a) { $s = ['t' => $a, 7 => 1, 3 => 2]; $s[] = $a; $s[] = 1; $e = ['t' => 1]; $e[] = 2; return [$s, $e]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $s = ['0' => $a, true => 'b', '-7' => 1]; $s[] = 'c'; $s['x']['3'] = 1; $s['x'][] = 2; $s['3'] = 4; $s[3] = 5; foreach (explode(',', '8,9') as $k) $s[$k] = $k; $s[] = $s['9'] . $s[8]; return $s; })($a)",
         "s",
     ),
     (
