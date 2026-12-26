@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite test|translate|contexts|impact|build|run|pipeline|rust [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--failed] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +86,9 @@ struct Config {
     fresh: Vec<Fresh>,
     #[serde(default)]
     limits: Vec<Limit>,
+    /// Seconds that a case may run before its PHP process is ended. 0: no limit.
+    #[serde(default)]
+    timeout: u64,
     /// How --tia reads a changed file the map knows: "function" selects the tests that ran the
     /// changed functions; "file", the tests that ran any code of the file, as Pest does.
     #[serde(default = "function")]
@@ -235,6 +238,8 @@ struct Options {
     /// The map of the files each test runs: --tia selects with it, --tia-record writes it.
     tia_map: Option<PathBuf>,
     tia_record: bool,
+    /// Overrides the configuration's timeout.
+    timeout: Option<u64>,
     /// Overrides the configuration's tia_granularity.
     tia_granularity: Option<String>,
 }
@@ -273,6 +278,7 @@ fn options(args: &[String]) -> Result<Options> {
         tia_map: None,
         tia_record: false,
         tia_granularity: None,
+        timeout: None,
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -302,6 +308,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--cache" => o.cache = Some(value.into()),
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
+            "--timeout" => o.timeout = Some(value.parse()?),
             "--only" => o.only.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
             "--tia-map" => o.tia_map = Some(value.into()),
@@ -2369,6 +2376,11 @@ impl Readable {
                     return Some(format!("{state} {seconds:7.3} s  {file}: {name}"));
                 }
             }
+            ["TIMEOUT", rust, seconds] => {
+                if let Some((file, name)) = self.case(rust) {
+                    return Some(format!("TIMEOUT after {seconds} s  {file}: {name}"));
+                }
+            }
             ["AT", ..] => {
                 if let (Some(place), Some((file, _))) = (failed_at(line), self.case(&self.failed)) {
                     return Some(shown_place(&place, file, self.folders.get(self.batch)?));
@@ -2685,6 +2697,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<bool
         "shared": config.shared,
         "fresh": config.fresh,
         "limits": config.limits,
+        "timeout": o.timeout.unwrap_or(config.timeout),
         "contexts": config.contexts.as_ref().map(|p| suite.resolve(p)),
         "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
     });

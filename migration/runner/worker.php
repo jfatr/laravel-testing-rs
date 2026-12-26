@@ -14,6 +14,7 @@ use Laravel\Octane\Octane;
 require_once __DIR__.'/functions.php';
 require_once __DIR__.'/suite.php';
 require_once __DIR__.'/permits.php';
+require_once __DIR__.'/clock.php';
 $slot = getenv('UNIT_OCTANE_SLOT');
 if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
 Suite::useWorkerDatabases($slot);
@@ -52,6 +53,7 @@ $record = static function (string $path) use ($tia): void {
     file_put_contents($tia.'/'.getmypid().'.jsonl',$line."\n",FILE_APPEND|LOCK_EX);
 };
 $context = static function ($sandbox, string $case, string $directory) use ($worker,$shared,$tia,$record): object {
+    caseClock($case);
     if (!$shared) {
         // A child that owns the slot's booted application prepares it like an Octane request.
         $app = $worker->application();
@@ -82,7 +84,13 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
     if ($class===null) return $tia===null ? new \stdClass : new OctaneCase(new \stdClass,static fn () => $record($path));
     static $limits = null;
     $limits ??= json_decode(getenv('UNIT_CASE_LIMITS') ?: '[]',true,flags:JSON_THROW_ON_ERROR);
-    $permit = isset($limits[$case]) ? permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]) : null;
+    $permit = null;
+    if (isset($limits[$case])) {
+        // The time that other cases of its group take is not this one's.
+        caseClock(null);
+        $permit = permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]);
+        caseClock($case);
+    }
     $test = new (Suite::templateClass($class))('scenario');
     try {
         $test->open($path,$shared ? null : $worker->application());
