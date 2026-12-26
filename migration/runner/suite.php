@@ -19,10 +19,13 @@ use Illuminate\Foundation\Bootstrap\RegisterProviders;
 use Illuminate\Foundation\Support\Providers\RouteServiceProvider;
 use Illuminate\Foundation\Testing\CachedState;
 use Illuminate\Foundation\Testing\Concerns\InteractsWithConsole;
+use Illuminate\Foundation\Testing\DatabaseTruncation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\ConfigurationUrlParser;
 use Illuminate\Support\Env;
+
+require_once __DIR__.'/databases.php';
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.
@@ -47,10 +50,14 @@ final class Suite
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
         if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
-        if (!str_ends_with($config['database'],'_testing') && !str_ends_with($config['database'],'_test')) {
-            throw new \RuntimeException('The suite database name must end with _testing or _test');
-        }
+        if (!self::isTestDatabase($config['database'])) throw new \RuntimeException('The suite database name must end with testing or test, or be :memory:');
         return self::$config = $config;
+    }
+
+    // The runner empties it. As in suite.rs.
+    private static function isTestDatabase(string $name): bool
+    {
+        return $name===':memory:' || preg_match('/(?:^|[^a-z0-9])test(?:ing)?(?:\.(?:sqlite3?|db))?$/iD',$name);
     }
 
     public static function root(): string
@@ -174,7 +181,12 @@ final class Suite
     {
         $template = self::config()['template'];
         $connection = $app['db']->connection();
-        if ($connection->getDriverName()!=='pgsql') throw new \RuntimeException('[template] needs a PostgreSQL connection');
+        $driver = $connection->getDriverName();
+        if ($driver==='sqlite') {
+            self::buildSqliteTemplate($app);
+            return;
+        }
+        if (!in_array($driver,['pgsql','mysql','mariadb'],true)) throw new \RuntimeException("[template] does not know the driver $driver");
         // Held until this process ends: a second run would replace the copies this one is using.
         static $lock;
         $server = $connection->getConfig('host').':'.$connection->getConfig('port');
@@ -185,6 +197,10 @@ final class Suite
         register_shutdown_function(static function () use ($lock,$process): void {
             if (getmypid()===$process) flock($lock,LOCK_UN);
         });
+        if ($driver!=='pgsql') {
+            self::buildMysqlTemplate($app);
+            return;
+        }
         $pdo = self::maintenance($app);
         $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
         $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
@@ -201,21 +217,69 @@ final class Suite
         // The role owns what it builds, wherever its name comes from.
         $role = $connection->scalar('select current_user',[],false);
         file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs',self::migrationInputs($app));
-        $options = ['--force'=>true];
-        if ($template['seed'] || $template['seeder']!==null) $options['--seed'] = true;
-        if ($template['seeder']!==null) $options['--seeder'] = $template['seeder'];
-        self::freshTemplate($app,static function () use ($app,$options,$pdo,$quote,$others): void {
+        self::freshTemplate($app,static function () use ($app,$pdo,$quote,$others): void {
             // migrate:fresh empties only the main database: the migrations of another connection start from nothing too.
             foreach ($others as $database) {
                 $pdo->exec('drop database if exists '.$quote($database));
                 $pdo->exec('create database '.$quote($database));
             }
-            $kernel = $app->make(\Illuminate\Contracts\Console\Kernel::class);
-            if ($kernel->call('migrate:fresh',$options)!==0) throw new \RuntimeException("Cannot migrate the suite database:\n".$kernel->output());
+            self::migrateTemplate($app);
         },null,serialize([$template,$role,self::declaredVariables($app)]),$template['paths']);
         if (self::hook('prepare')===null) file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-state',serialize(self::templateStates($app)));
         // PostgreSQL copies a database only while nobody is connected to it.
         foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    }
+
+    private static function migrateTemplate(Application $app): void
+    {
+        $template = self::config()['template'];
+        $options = ['--force'=>true];
+        if ($template['seed'] || $template['seeder']!==null) $options['--seed'] = true;
+        if ($template['seeder']!==null) $options['--seeder'] = $template['seeder'];
+        $kernel = $app->make(\Illuminate\Contracts\Console\Kernel::class);
+        if ($kernel->call('migrate:fresh',$options)!==0) throw new \RuntimeException("Cannot migrate the suite database:\n".$kernel->output());
+    }
+
+    private static function buildMysqlTemplate(Application $app): void
+    {
+        $databases = self::config()['databases'];
+        $main = self::config()['database'];
+        $config = $app['db']->connection()->getConfig();
+        $pdo = self::maintenance($app);
+        TemplateCopies::createMysql($pdo,$config,$databases);
+        file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs',self::migrationInputs($app));
+        $key = serialize([self::config()['template'],$pdo->query('select current_user()')->fetchColumn(),self::declaredVariables($app)]);
+        $current = TemplateCopies::mysqlMark($pdo,$main);
+        $known = json_decode(explode(' ',$current,3)[2] ?? '',true);
+        if (!is_array($known) || $current!==self::templateMark($known,$key,true)) {
+            TemplateCopies::emptyMysql($pdo,$config,$databases);
+            self::migrateTemplate($app);
+            TemplateCopies::markMysql($pdo,$main,self::templateMark([...self::loadedFiles($app),...self::config()['template']['paths']],$key,true));
+        }
+        if (self::hook('prepare')===null) file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-state',serialize(array_map(static fn($name)=>[$name,TemplateCopies::mysqlState($pdo,$name)],$databases)));
+        foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    }
+
+    // A file of the run, which goes away with it: building it takes SQLite as long as checking an older one.
+    private static function buildSqliteTemplate(Application $app): void
+    {
+        if (count(self::config()['databases'])>1) throw new \RuntimeException('[template] with SQLite takes one database');
+        file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs',self::migrationInputs($app));
+        $connection = $app['config']['database.default'];
+        $path = $app['config']["database.connections.$connection.database"];
+        touch(TemplateCopies::sqliteTemplate());
+        $app['db']->purge($connection);
+        $app['config']->set("database.connections.$connection.database",TemplateCopies::sqliteTemplate());
+        try {
+            self::migrateTemplate($app);
+            // The copies are of this file alone.
+            $pdo = $app['db']->connection($connection)->getPdo();
+            $pdo->exec('pragma wal_checkpoint(truncate)');
+            $pdo->exec('pragma journal_mode = delete');
+        } finally {
+            foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+            $app['config']->set("database.connections.$connection.database",$path);
+        }
     }
 
     // The variables that the application's environment files name, with the values that they have: the shell's
@@ -244,11 +308,46 @@ final class Suite
         return $values;
     }
 
+    // Without [template] nor a hook: the databases of a worker that do not exist, empty. Laravel creates one when it
+    // migrates it, but not for a test case that connects before, or that never migrates.
+    public static function createDatabases(Application $app, int $token): void
+    {
+        $driver = $app['db']->connection()->getDriverName();
+        if (!in_array($driver,['pgsql','mysql','mariadb'],true)) return;
+        $names = array_map(static fn($name)=>self::workerDatabase($name,$token),self::config()['databases']);
+        try {
+            $pdo = self::maintenance($app);
+            if ($driver!=='pgsql') {
+                TemplateCopies::createMysql($pdo,$app['db']->connection()->getConfig(),$names);
+                return;
+            }
+            $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
+            foreach ($names as $name) {
+                $exists->execute([$name]);
+                if (!$exists->fetchColumn()) $pdo->exec('create database "'.str_replace('"','""',$name).'"');
+            }
+        } catch (\PDOException $error) {
+            // A role that cannot, whose databases somebody else makes.
+            fwrite(STDERR,'The databases of worker '.$token.' were not created: '.$error->getMessage()."\n");
+        }
+    }
+
     // [template]: one worker's copy of every suite database.
     public static function copyTemplate(Application $app, int $token): void
     {
+        $driver = $app['db']->connection()->getDriverName();
+        if ($driver==='sqlite') {
+            // Each connection in memory takes the template when its case asks for it.
+            $connection = $app['config']['database.default'];
+            $path = self::workerPath($app['config']["database.connections.$connection.database"],$token);
+            if ($path!==':memory:') TemplateCopies::restoreSqliteFile($app,$connection,$path);
+            return;
+        }
         $pdo = self::maintenance($app);
-        foreach (self::config()['databases'] as $database) self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
+        foreach (self::config()['databases'] as $database) {
+            if ($driver==='pgsql') self::copyDatabase($pdo,$database,self::workerDatabase($database,$token));
+            else TemplateCopies::copyMysql($pdo,$app['db']->connection()->getConfig(),$database,self::workerDatabase($database,$token));
+        }
     }
 
     // Null when it could not be read.
@@ -261,12 +360,21 @@ final class Suite
     // Laravel built in them after a case changed that.
     private static function matchesTemplate(Application $app): bool
     {
+        $connection = $app['config']['database.default'];
+        $driver = $app['config']["database.connections.$connection.driver"];
+        if ($driver==='sqlite') {
+            $path = $app['config']["database.connections.$connection.database"];
+            if ($path===':memory:') return TemplateCopies::restoreSqliteMemory($app['db']->connection()->getPdo());
+            TemplateCopies::restoreSqliteFile($app,$connection,$path);
+            return true;
+        }
         $states = self::savedStates('migrated-state-'.getenv('TEST_TOKEN')) ?? self::savedStates('template-state');
         if (!$states) return false;
         require_once __DIR__.'/template.php';
         try {
             foreach ($states as [$database,$state]) {
-                if (!TemplateState::restore(self::session($app,self::workerDatabase($database,(string)getenv('TEST_TOKEN'))),$state)) return false;
+                $copy = self::workerDatabase($database,(string)getenv('TEST_TOKEN'));
+                if (!($driver==='pgsql' ? TemplateState::restore(self::session($app,$copy),$state) : TemplateCopies::restoreMysql(self::maintenance($app),$copy,$state))) return false;
             }
             return true;
         } catch (\PDOException) {
@@ -278,7 +386,7 @@ final class Suite
     // process does not need to do it again unless a case changes them once more.
     public static function keepMigrated(Application $app): void
     {
-        if (!self::$migrates || !($states = self::savedStates('template-state'))) return;
+        if (!self::$migrates || !($states = self::savedStates('template-state')) || $app['db']->connection()->getDriverName()!=='pgsql') return;
         self::$migrates = false;
         require_once __DIR__.'/template.php';
         $token = (string)getenv('TEST_TOKEN');
@@ -327,7 +435,11 @@ final class Suite
         $config = \Illuminate\Support\Arr::dot($app['config']->all());
         // Laravel's parallel testing gives each worker its own, before each case.
         unset($config['cache.prefix'],$config['view.compiled']);
+        // Nor where each process keeps its cache: separateCaches().
+        foreach (array_keys((array)$app['config']->get('cache.stores')) as $name) unset($config["cache.stores.$name.path"],$config["cache.stores.$name.lock_path"]);
         foreach ($config as &$value) {
+            // The file of a SQLite database, by its whole path.
+            if (is_string($value) && $value!==':memory:' && isset($names[$name=basename($value)]) && str_contains($value,'/')) $value = dirname($value).'/'.$names[$name];
             // A slot's temporary directory is inside the run's.
             if (is_string($value)) $value = $names[$value] ?? preg_replace('~/unit-[a-f0-9]{24}(?=/|$)~D','',$value);
             elseif (is_object($value)) {
@@ -350,7 +462,7 @@ final class Suite
     {
         static $classes = [];
         if (isset($classes[$class])) return $classes[$class];
-        if (self::config()['template']===null || !self::$worker || !isset(class_uses_recursive($class)[RefreshDatabase::class]) ||
+        if (self::config()['template']===null || !self::$worker || !array_intersect_key(class_uses_recursive($class),[RefreshDatabase::class=>1,DatabaseTruncation::class=>1]) ||
             (new \ReflectionMethod($class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) {
             return $classes[$class] = $class;
         }
@@ -380,14 +492,14 @@ final class Suite
         // --tia-record: the case is recorded with what its migrations and seeders run.
         if (getenv('UNIT_TIA_DIR')) return false;
         $connection = $app['config']['database.default'];
-        if ($app['config']["database.connections.$connection.database"]!==self::workerDatabase(self::config()['database'],(string)getenv('TEST_TOKEN'))) return false;
+        if (!self::names((string)$app['config']["database.connections.$connection.database"],self::workerDatabase(self::config()['database'],(string)getenv('TEST_TOKEN')))) return false;
         // A connection that names a suite database itself, also in its URL, does not use this worker's copy.
         $copies = true;
         try {
             foreach ($app['config']['database.connections'] as $settings) {
                 $settings = (new ConfigurationUrlParser)->parseConfiguration($settings);
                 array_walk_recursive($settings,static function (mixed $value, int|string $key) use (&$copies): void {
-                    if ($key==='database' && in_array($value,self::config()['databases'],true)) $copies = false;
+                    if ($key==='database' && $value!==':memory:' && in_array($value,self::config()['databases'],true)) $copies = false;
                 });
             }
         } catch (\Throwable) {
@@ -411,7 +523,7 @@ final class Suite
     // A session of its own in the server's maintenance database.
     private static function maintenance(Application $app): \PDO
     {
-        return self::session($app,'postgres');
+        return self::session($app,$app['db']->connection()->getDriverName()==='pgsql' ? 'postgres' : '');
     }
 
     // A session of its own in a database of the default connection's server.
@@ -479,7 +591,21 @@ final class Suite
     // Worker N uses `<name>_test_N` for every suite database, as Laravel's parallel testing does.
     public static function workerDatabase(string $name, int|string $slot): string
     {
-        return $name.'_test_'.$slot;
+        return $name===':memory:' ? $name : $name.'_test_'.$slot;
+    }
+
+    // Whether a connection's database is the one of this name: the application can give SQLite its whole path.
+    public static function names(string $database, string $name): bool
+    {
+        return $database===$name || str_ends_with($database,'/'.$name);
+    }
+
+    // The database of a worker that a connection of this database has, or the same one.
+    private static function workerPath(string $database, int|string $slot): string
+    {
+        foreach (self::config()['databases'] as $name)
+            if (self::names($database,$name)) return substr($database,0,-strlen($name)).self::workerDatabase($name,$slot);
+        return $database;
     }
 
     public static function useWorkerDatabases(int|string $slot): void
@@ -491,13 +617,23 @@ final class Suite
         }
     }
 
+    // Cases of one file run at the same time, and one that empties the cache would empty the others'. Pest
+    // runs them one after another. Each process has the files of its caches for itself.
+    public static function separateCaches(Application $app): void
+    {
+        foreach ($app['config']->get('cache.stores',[]) as $name=>$store) {
+            if (!is_array($store) || ($store['driver'] ?? null)!=='file' || !is_string($store['path'] ?? null)) continue;
+            $directory = self::temporaryDirectory().'/cache-'.hash('xxh32',(string)$name);
+            $app['config']->set("cache.stores.$name.path",$directory);
+            if (isset($store['lock_path'])) $app['config']->set("cache.stores.$name.lock_path",$directory);
+        }
+    }
+
     public static function pointConnections(Application $app, int|string $slot): void
     {
-        $names = self::config()['databases'];
         foreach ($app['config']->get('database.connections',[]) as $connection=>$settings) {
-            if (in_array($settings['database'] ?? null,$names,true)) {
-                $app['config']->set("database.connections.$connection.database",self::workerDatabase($settings['database'],$slot));
-            }
+            if (!is_string($settings['database'] ?? null) || ($database=self::workerPath($settings['database'],$slot))===$settings['database']) continue;
+            $app['config']->set("database.connections.$connection.database",$database);
         }
     }
 

@@ -36,10 +36,14 @@ require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
 if ($app->configurationIsCached()) throw new \RuntimeException('Use an uncached testing checkout');
 $app->make(Kernel::class)->bootstrap();
-if (!$app->environment('testing') || config('database.connections.'.config('database.default').'.database')!==$config['database'] ||
-    config('database.connections.'.config('database.default').'.url')) {
-    throw new \RuntimeException('Refusing unexpected database configuration');
-}
+$default = config('database.default');
+$connection = config("database.connections.$default");
+$refuse = static fn(string $why)=>throw new \RuntimeException("$why. The cases would not use the databases of the suite, so nothing ran");
+if (!$app->environment('testing')) $refuse('The application runs with APP_ENV='.$app->environment().' and not testing');
+if (!is_array($connection)) $refuse("The database connection \"$default\" is not in config/database.php");
+if (!empty($connection['url'])) $refuse("The connection \"$default\" takes its database from a URL: set DB_URL and DATABASE_URL to an empty value in phpunit.xml or in [env]");
+if (!Suite::names((string)($connection['database'] ?? ''),$config['database']))
+    $refuse("The connection \"$default\" uses the database \"".($connection['database'] ?? '').'", and `database` in laravel-testing.toml is "'.$config['database'].'", which the application gets in DB_DATABASE');
 putenv("UNIT_SUITE_QUEUE=$queue");
 $note = static fn(string $what)=>fwrite(STDERR,sprintf("START %6.2f %s\n",microtime(true)-$_SERVER['REQUEST_TIME_FLOAT'],$what));
 $note('application booted');
@@ -53,7 +57,8 @@ $_SERVER['LARAVEL_PARALLEL_TESTING'] = 1;
 putenv('UNIT_OCTANE_DISKS=token');
 // Copies of [template] lock nothing of the application: they are always made at the same time.
 $parallel = Suite::hook('prepare')!==null ? Suite::config()['parallel_prepare'] : $template;
-$prepare = Suite::hook('prepare') ?? ($template ? static fn(int $token) => Suite::copyTemplate($app,$token) : static function (int $token): void {
+$prepare = Suite::hook('prepare') ?? ($template ? static fn(int $token) => Suite::copyTemplate($app,$token) : static function (int $token) use ($app): void {
+    Suite::createDatabases($app,$token);
     ParallelTesting::resolveTokenUsing(static fn()=>$token);
     ParallelTesting::callSetUpProcessCallbacks();
 });
@@ -94,6 +99,13 @@ try {
 } finally {
     foreach ($children as $process) {
         if (proc_close($process)!==0) $status = 1;
+    }
+    // The files of the workers are of no use without their template.
+    if ($connection['driver']==='sqlite' && $connection['database']!==':memory:') {
+        $path = $connection['database'];
+        // As SQLite's connector of Laravel finds a relative path.
+        foreach ($path[0]==='/' ? [$path] : [$path,$app->basePath($path)] as $file)
+            for ($i=1;$i<=$workers;++$i) TemplateCopies::removeSqlite(Suite::workerDatabase($file,$i));
     }
 }
 exit($status);

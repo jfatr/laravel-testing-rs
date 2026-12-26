@@ -146,6 +146,20 @@ struct Limit {
     tests: Vec<String>,
 }
 
+// As in suite.php: app_testing, testing.sqlite or :memory:, and not latest.
+fn is_test_database(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let stem = [".sqlite", ".sqlite3", ".db"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name);
+    name == ":memory:"
+        || ["testing", "test"].iter().any(|end| {
+            stem.strip_suffix(end)
+                .is_some_and(|start| !start.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+}
+
 fn function() -> String {
     "function".into()
 }
@@ -391,8 +405,9 @@ impl Suite {
             root.display()
         );
         ensure!(
-            config.database.ends_with("_testing") || config.database.ends_with("_test"),
-            "The suite database name must end with _testing or _test"
+            is_test_database(&config.database),
+            "The runner empties the database of the suite, so its name must end with testing or test, or be :memory: with SQLite: {:?} does not",
+            config.database
         );
         config.project_trait = config.project_trait.filter(|name| !name.is_empty());
         if config.databases.is_empty() {
@@ -3977,6 +3992,31 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_test_database_says_so_in_its_name() {
+        for name in [
+            "app_testing",
+            "app_test",
+            "testing",
+            "test",
+            ":memory:",
+            "testing.sqlite",
+        ] {
+            assert!(super::is_test_database(name), "{name}");
+        }
+        // The runner empties it.
+        for name in [
+            "app",
+            "latest",
+            "contest",
+            "database.sqlite",
+            "test_app",
+            "",
+        ] {
+            assert!(!super::is_test_database(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_deleted_test_leaves_no_translation() {

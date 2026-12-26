@@ -26,6 +26,7 @@ if (Suite::$worker) {
     Suite::initialize($worker->application(),[]);
 }
 Suite::pointConnections($worker->application(),$slot);
+Suite::separateCaches($worker->application());
 Suite::useConnector($worker->application());
 Suite::hook('application')?->__invoke($worker->application());
 // Cases of a shared batch boot from this slot's configuration, with its own databases.

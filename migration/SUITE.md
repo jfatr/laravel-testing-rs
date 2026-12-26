@@ -270,7 +270,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | --- | --- | --- |
 | `root` | required | The Laravel application. |
 | `tests` | `.` | The folder of the Rust tests. |
-| `database` | required | `DB_DATABASE`. It must end with `_testing` or `_test`. |
+| `database` | required | `DB_DATABASE`. It must be `testing` or `test`, or end with one of them after a `_`, `-`, `.` or `/`, also before `.sqlite`. With `:memory:`, each process has its own SQLite database. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
 | `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
 | `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
@@ -300,8 +300,15 @@ A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($a
 runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
 `Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
 
-With `[template]`, the runner does both without hooks: it builds the PostgreSQL suite database once
-and copies it for each worker.
+With `[template]`, the runner does both without hooks: it builds the suite database once and copies it
+for each worker, on PostgreSQL, MySQL, MariaDB or SQLite. What follows is for PostgreSQL. On MySQL and
+MariaDB the copy is made table by table, and the comparison with the template uses the checksum of each table and
+the definitions of `information_schema`: a schema with thousands of rows takes longer than on PostgreSQL. A SQLite
+file is copied as a file, and `:memory:` from the content of a file that the run keeps. SQLite files of the
+workers are deleted at the end of the run.
+
+Without `[template]` nor a `prepare` hook, the runner creates the worker databases that are missing, and
+Laravel migrates each one. A suite with only `DatabaseTransactions`, which never migrates, needs `[template]`.
 
 ```toml
 [template]

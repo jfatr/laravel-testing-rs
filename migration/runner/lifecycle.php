@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 use Illuminate\Foundation\Testing\CachedState;
+use Illuminate\Foundation\Testing\Concerns\InteractsWithConsole;
+use Illuminate\Foundation\Testing\DatabaseTruncation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Testing\PendingCommand;
@@ -117,7 +119,8 @@ trait UsesTemplateCopy
     public function artisan($command, $parameters = [])
     {
         if ($command!=='migrate:fresh' ||
-            (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null)!==(new \ReflectionClass(RefreshDatabase::class))->getFileName()) return parent::artisan($command,$parameters);
+            !in_array(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null,[(new \ReflectionClass(RefreshDatabase::class))->getFileName(),
+                (new \ReflectionClass(DatabaseTruncation::class))->getFileName()],true)) return parent::artisan($command,$parameters);
         if (Suite::holdsTemplate($this->app,$parameters)) return 0;
         $result = parent::artisan($command,$parameters);
         // Laravel would run it when nobody holds it any more.
