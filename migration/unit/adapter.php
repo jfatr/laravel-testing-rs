@@ -1702,9 +1702,11 @@ function byValue(mixed $object, string $method, array $passed): mixed
     if ($object instanceof \Mockery\LegacyMockInterface) {
         // A mock writes nothing, but a partial one gives the class what the test does not expect.
         $real = $object->mockery_getExpectationsFor($method) ? null :
-            (fn() => $this->_mockery_deferMissing ? $this->_mockery_partial ?? $this->_mockery_parentClass : null)->call($object);
+            (fn() => $this->_mockery_partial ?? ($this->_mockery_deferMissing ? $this->_mockery_parentClass : null))->call($object);
+        // Mockery::mock(Some::class.'[get]') has the other methods of the class as they are.
+        if (method_exists($object,$method) && (new \ReflectionMethod($object,$method))->class!==$object::class) $real = get_parent_class($object);
     }
-    if ($real && method_exists($real,$method)) keepsVariables(new \ReflectionMethod($real,$method),$passed);
+    if ($real && method_exists($real,$method)) keepsVariables(new \ReflectionMethod($real,$method),$passed,is_object($real) ? $real::class : $real);
     return $object;
 }
 
@@ -1712,15 +1714,16 @@ function byValueCall(\Closure $callable, array $passed): \Closure
 {
     $function = new \ReflectionFunction($callable);
     if (!$function->isAnonymous() && ($class=$function->getClosureScopeClass()) && $class->hasMethod($function->name))
-        keepsVariables($class->getMethod($function->name),$passed);
+        keepsVariables($class->getMethod($function->name),$passed,($object=$function->getClosureThis()) ? $object::class : $class->name);
     return $callable;
 }
 
 // Only of the classes that a test may call for being of its packages or of its own namespaces.
-function keepsVariables(\ReflectionMethod $function, array $passed): void
+// The compiler knows by itself the variables that an object of App\ fills.
+function keepsVariables(\ReflectionMethod $function, array $passed, string $of): void
 {
     $class = $function->class;
-    if ($function->isInternal() || !str_contains($class,'\\') || preg_match('/^(?:App|Tests|Illuminate|PestRustUnit)\\\\/',$class)) return;
+    if ($function->isInternal() || !str_contains($class,'\\') || preg_grep('/^\\\\?(?:App|Tests|Illuminate|PestRustUnit)\\\\/',[$class,$of])) return;
     foreach ($function->getParameters() as $i=>$parameter) {
         if (!$parameter->isPassedByReference()) continue;
         foreach ($passed as $at) if ($at===$parameter->name || (is_int($at) &&

@@ -133,6 +133,7 @@ class Box {
 }
 PHP
 echo '<?php namespace App; class Svc { private string $secret = "s"; public function fill(array &$rows): int { $rows[] = 1; return 1; } }' > "$dest/app/Svc.php"
+echo '<?php namespace App; class Child extends \Billing\Box { }' > "$dest/app/Child.php"
 echo '<?php namespace App; class Clock { public function now(): string { return "noon"; } }' > "$dest/app/Clock.php"
 echo '<?php namespace App; class Time extends \Illuminate\Support\Facades\Facade { protected static function getFacadeAccessor() { return Clock::class; } }' > "$dest/app/Time.php"
 echo '<?php namespace App; class OldTime extends Time {}' > "$dest/app/OldTime.php"
@@ -187,6 +188,7 @@ test('mocks beside its own namespace',function () {
     $spy = Mockery::spy(App\Svc::class); $spy->fill($rows);
     expect([$mock->fill($rows),$partial->fill($rows),$partial->put('a',$one)->get('a')])->toBe([9,8,1]);
 });
+test('variable that an inherited method fills',function () { $child = new App\Child; $rows = [1]; expect($child->fill($rows))->toBe(2)->and($rows)->toBe([1,'x']); });
 test('closure of a private property',function () { $suffix = '!'; expect((fn ($end) => $this->secret.$end)->call(new App\Svc,$suffix))->toBe('s!'); });
 test('callables that take values',function () { $box = new Billing\Box; $key = 'a'; $put = $box->put(...); $put($key,$key); expect($box?->get($key))->toBe('a'); });
 test('cookie',function () { expect(cookie('theme','dark')->getValue())->toBe('dark'); });
@@ -212,7 +214,7 @@ echo -n 'Hello?' > "$dest/tests/.pest/snapshots/MoreTest/same_file_name_with_dat
 echo -n 'Hello Luis' > "$dest/tests/.pest/snapshots/LessTest/another_text.snap"
 translate More
 "$dest/More/run" --test-threads=2 2>&1 | cat > "$dest/log" || { cat "$dest/log"; exit 1; }
-grep -q '20 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '21 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 cat > "$dest/tests/LessTest.php" <<'PHP'
 <?php
 use App\Counter;
@@ -239,6 +241,8 @@ test('nullsafe to fill',function () { $box = new Billing\Box; $rows = []; $box?-
 test('callable to fill',function () { $box = new Billing\Box; $fill = $box->fill(...); $rows = []; $fill($rows); expect($rows)->toBe([]); });
 test('pair to fill',function () { $fill = [new Billing\Box,'fill']; $rows = []; $fill($rows); expect($rows)->toBe([]); });
 test('partial mock to fill',function () { $box = Mockery::mock(Billing\Box::class)->makePartial(); $rows = []; $box->fill($rows); expect($rows)->toBe([]); });
+test('mock of an object to fill',function () { $box = Mockery::mock(new Billing\Box); $rows = []; $box->fill($rows); expect($rows)->toBe([]); });
+test('mock of a method beside the one to fill',function () { $box = Mockery::mock(Billing\Box::class.'[get]'); $rows = []; $box->fill($rows); expect($rows)->toBe([]); });
 test('another text',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('missing',function () { expect('Hello Ana')->toMatchSnapshot(); });
 test('rows of a provider',function (array $draft) { expect($draft['title'])->toBe('x'); })->with(function (): array {
@@ -248,5 +252,5 @@ test('rows of a provider',function (array $draft) { expect($draft['title'])->toB
 PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
-grep -q '0 passed; 21 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
-for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 5 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done
+grep -q '0 passed; 23 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 7 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done

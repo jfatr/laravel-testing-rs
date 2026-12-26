@@ -37,7 +37,10 @@ trait UnitSources
         if (!array_key_exists($key,$this->applicationMethods)) {
             $this->applicationMethods[$key]=null;
             $path=$this->applicationRoot.'/app/'.str_replace('\\','/',substr($owner,4)).'.php';
-            if (is_file($path)) {
+            if (!str_starts_with($owner,'App\\')) {
+                [$own,$packages]=$this->composer[$this->applicationRoot] ??= self::composerNamespaces($this->applicationRoot);
+                $this->applicationMethods[$key]=$this->packageClass($owner,$own) ?? $this->packageClass($owner,$packages);
+            } elseif (is_file($path)) {
                 $source=$this->readSource($path,$path);
                 $tree=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($this->sourceTree($source,$path));
                 $node=(new PhpParser\NodeFinder)->findFirst($tree,static fn($n)=>$n instanceof T\ClassLike &&
@@ -56,7 +59,8 @@ trait UnitSources
         $parents=[];
         foreach ($node->getTraitUses() as $use) $parents=[...$parents,...$use->traits];
         if ($node instanceof T\Class_ && $node->extends) $parents[]=$node->extends;
-        foreach ($parents as $parent) if (str_starts_with((string)$parent,'App\\') &&
+        // A class of App\ can take the method from a package. Those of Laravel are not read for it.
+        foreach ($parents as $parent) if (!str_starts_with((string)$parent,'Illuminate\\') &&
             ($signature=$this->applicationMethod((string)$parent,$method))) {
             // The signature is of both files: the caller records the owner's.
             $this->sourceHashes[(string)$parent]=$signature['hash'];
