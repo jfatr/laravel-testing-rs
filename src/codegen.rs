@@ -210,7 +210,9 @@ impl Rustc {
 /// The cargo configuration that gives rustc flags to the crate in `dir`. The backend's flag goes in
 /// the environment, which would replace them.
 pub fn configured_flags(dir: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
     dir.ancestors()
         .map(|dir| dir.join(".cargo"))
         .chain(home)
