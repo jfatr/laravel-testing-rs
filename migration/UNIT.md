@@ -707,6 +707,17 @@ Only PHP knows the class of an object, so a variable that one of its methods tak
 reference fails the case when it runs.
 A test without an application around it has the list only.
 
+A test may also use what PHP and Composer know by name: the constants of PHP, its functions that only compute, the
+functions of the application's packages that touch no files or processes themselves, the aliases of the facades
+without an import, `Facades\App\...` and `use function` of Pest's Laravel plugin or of
+`PHPUnit\Framework`. A function that runs programs, such as `exec()`, or that takes a variable by
+reference stays in review.
+
+`suite` translates PHPUnit classes as well: their test methods, by name, `@test` or `#[Test]`, with their
+`setUp()`, `tearDown()`, data providers and own methods. The rest of the class stays in PHP, where the methods
+of the test see it. `setUpBeforeClass()` and `tearDownAfterClass()` run around the cases of the class that one
+process runs, and not once in the whole run.
+
 `Livewire::test()` and `livewire()` give a component whose checks, and those that a
 package such as Filament adds to it, run in PHP as Livewire's own. So do the checks of
 a response that have no form in Rust: of the session, the view, cookies and Inertia.

@@ -290,6 +290,27 @@ all of `tests/` as well: the tests of a module can be in `modules/*/tests`. The 
 `tests/` keeps its whole path. As in PHPUnit, an `<env>` leaves a variable that the shell has, unless it has
 `force="true"`, and a `<server>` replaces it.
 
+`[translate]` says what the translator reads, and what happens to what it cannot translate:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `helpers` | `[]` | Files with Pest's configuration, data sets and functions of the tests. Globs are allowed. |
+| `sources` | `[]` | Folders of the code whose constants, enums and traits the tests use. |
+| `preserve_inactive` | `false` | Keep the tests that Pest always skips, as skipped ones. |
+| `skip` | `[]` | Test files to leave out of the translation. Globs are allowed. |
+| `untranslated` | `"skip"` | A test without a translation has only its name and the reason in the summary: run it with Pest. With `"php"`, it runs whole in PHP, with the others. |
+
+With `untranslated = "php"` the run has every case of Pest, so it can replace it. Such a test runs in the
+same processes and databases, in Pest's own class of its file and by PHPUnit's `TestCase::run()`: with the hooks,
+data sets and expected exceptions of Pest. It takes what it takes in PHP. `--report` has them under
+`whole_in_php`, and the summary says how many they are. A test with `visit()` stays out: it needs the
+server of Pest's plugin.
+
+A data set that PHP computes, such as `->with(fn () => glob(...))`, has no rows in the source. For the files that
+have one, the translation asks Pest for the names of the rows, and each case takes the values of its row
+from PHP when it runs. When the rows are others by then, the case fails and says to translate the file
+again: `suite translate tests/Feature/ExampleTest.php`.
+
 `[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
 The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
 `[ini]` replaces either value, for example `"opcache.jit" = "disable"`. A run with less than

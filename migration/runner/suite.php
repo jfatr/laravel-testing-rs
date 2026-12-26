@@ -26,6 +26,8 @@ use Illuminate\Support\ConfigurationUrlParser;
 use Illuminate\Support\Env;
 
 require_once __DIR__.'/databases.php';
+require_once __DIR__.'/rows.php';
+require_once __DIR__.'/whole.php';
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.
@@ -462,6 +464,8 @@ final class Suite
     {
         static $classes = [];
         if (isset($classes[$class])) return $classes[$class];
+        // It has the trait already.
+        if (TestClass::has($class)) return $class;
         if (self::config()['template']===null || !self::$worker || !array_intersect_key(class_uses_recursive($class),[RefreshDatabase::class=>1,DatabaseTruncation::class=>1]) ||
             (new \ReflectionMethod($class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) {
             return $classes[$class] = $class;
@@ -862,6 +866,8 @@ final class Suite
         (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','-c',"$root/$configuration"]);
         \Pest\TestSuite::getInstance($root,'tests');
         (new \Pest\Bootstrappers\BootFiles)->boot();
+        require_once __DIR__.'/classes.php';
+        require_once __DIR__.'/loose.php';
         require_once __DIR__.'/lifecycle.php';
         self::hook('boot');
         $map = self::config()['contexts'] ?? null;
@@ -890,13 +896,69 @@ final class Suite
             $fresh['file']===$path && (!isset($fresh['os']) || $fresh['os']===PHP_OS_FAMILY));
     }
 
-    // A case's source file, relative to the application root, from its batch report.
-    public static function source(string $case, string $directory): string
+    private static function file(string $case, string $directory): array
     {
         static $files = [];
         if (!preg_match('/^case_f(\d+)_/D',$case,$match)) throw new \LogicException('Expected a named batch case');
         $files[$directory] ??= json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR)['files'];
-        $path = $files[$directory][(int)$match[1]]['path'] ?? throw new \LogicException("Unknown case $case");
+        return $files[$directory][(int)$match[1]] ?? throw new \LogicException("Unknown case $case");
+    }
+
+    // The object that runs a case.
+    public static function testCase(string $class, string $case, string $directory): object
+    {
+        if (!class_exists($class) || !TestClass::has($class)) return new (self::templateClass($class))('scenario');
+        static $names = [];
+        $names[$directory] ??= array_column(json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR)['cases'],'name','rust');
+        return TestClass::make($class,$names[$directory][$case] ?? '');
+    }
+
+    private static ?string $test = null; // of the case that runs
+
+    public static function currentTest(): string
+    {
+        return self::$test ?? throw new \LogicException('No case runs');
+    }
+
+    // Whether PHP runs the test of a case whole: the test makes its own test case.
+    public static function whole(string $case, string $directory): bool
+    {
+        static $whole = [];
+        $whole[$directory] ??= array_fill_keys(json_decode(file_get_contents($directory.'/report.json'),true,flags:JSON_THROW_ON_ERROR)['whole'] ?? [],true);
+        return isset($whole[$directory][$case]);
+    }
+
+    // The arguments of a case whose data set only PHP can compute. $count: the rows when it was translated.
+    public static function row(string $test, string $label, int $count): array
+    {
+        $context = context();
+        $class = TestClass::has($context::class);
+        $rows = $class ? PestRows::ofMethod($context::class,$context->name()) : PestRows::of(self::root().'/'.self::$test,$test);
+        if (count($rows)!==$count || !isset($rows[$label]))
+            throw new \RuntimeException("The data set of \"$test\" is not the one that was translated: run suite translate ".self::$test);
+        if ($class) return $rows[$label];
+        return PestRows::arguments($rows[$label],new \ReflectionFunction(\Pest\TestSuite::getInstance()->tests->get(self::root().'/'.self::$test)->methods[$test]->closure),$context);
+    }
+
+    // The files that the test file loads itself, before its test case, as PHP does when it reads it.
+    public static function loadSupport(string $case, string $directory): void
+    {
+        $test = self::source($case,$directory);
+        self::$test = $test;
+        foreach (self::file($case,$directory)['loads'] ?? [] as $file) {
+            // The test file itself, whose data sets, functions or classes PHP has.
+            if ($file===$test) {
+                WholeTest::load($file);
+                continue;
+            }
+            (static function (string $path): void { require_once $path; })(self::root().'/'.$file);
+        }
+    }
+
+    // A case's source file, relative to the application root, from its batch report.
+    public static function source(string $case, string $directory): string
+    {
+        $path = self::file($case,$directory)['path'];
         $prefix = self::root().'/';
         if (!str_starts_with($path,$prefix)) throw new \LogicException('Unexpected test source');
         return substr($path,strlen($prefix));

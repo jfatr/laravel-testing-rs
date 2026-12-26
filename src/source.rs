@@ -394,7 +394,7 @@ pub fn leave_out(row: &mut Value, left_out: &[String]) -> bool {
 pub fn excluded_case(name: &str, left_out: &[String]) -> bool {
     left_out.iter().any(|test| {
         name.strip_prefix(test.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with data set \""))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with data set "))
     })
 }
 
@@ -513,6 +513,8 @@ fn write_batch(
     );
     let (mut active, mut ignored) = (String::new(), String::new());
     let (mut cases, mut inactive, mut isolated, mut listed) = (vec![], vec![], vec![], vec![]);
+    // The cases that PHP runs whole.
+    let mut whole = vec![];
     // Functions and class loaders are named after their content, so equal ones are one.
     let mut functions: [BTreeSet<String>; 2] = Default::default();
     let mut loaders: [BTreeSet<String>; 2] = Default::default();
@@ -520,6 +522,10 @@ fn write_batch(
     let mut scopes = Vec::new();
     for (index, file) in files.iter().enumerate() {
         listed.push(json!({"path": file.path, "sha256": file.row["sha256"]}));
+        // The files that it loads itself, which PHP needs before its test case.
+        if !file.row["loads"].is_null() {
+            listed[index]["loads"] = file.row["loads"].clone();
+        }
         let code = file.source.as_ref().map(fs::read_to_string).transpose()?;
         for (n, case) in file.row["cases"]
             .as_array()
@@ -548,8 +554,10 @@ fn write_batch(
             } else {
                 writeln!(active, "        (\"{id}\", || f{index}::{function}()),")?;
             }
-            if case[2].as_str() == Some("isolated") {
-                isolated.push(id.clone());
+            match case[2].as_str() {
+                Some("isolated") => isolated.push(id.clone()),
+                Some("php") => whole.push(id.clone()),
+                _ => {}
             }
             cases.push(json!({"file": index, "name": name, "rust": id, "test": function}));
         }
@@ -614,6 +622,9 @@ fn write_batch(
     let mut report = json!({"cases": cases, "inactive": inactive, "files": listed});
     if !isolated.is_empty() {
         report["isolated"] = json!(isolated);
+    }
+    if !whole.is_empty() {
+        report["whole"] = json!(whole);
     }
     fs::write(dest.join("report.json"), serde_json::to_vec(&report)?)?;
     Ok(dest.to_path_buf())

@@ -8,6 +8,8 @@ declare(strict_types=1);
 // `suite` keeps the answers and writes the map (Answers in suite.rs). A change here asks for all again.
 use Pest\TestSuite;
 
+require_once dirname(__DIR__).'/unit/classes.php';
+
 [,$target,$all,$input]=$argv+[1=>null,null,null];
 if (!$input) exit("Usage: contexts.php ANSWERS ALL FILES\n");
 $root=getcwd();
@@ -25,15 +27,15 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
 {
     $registered=new ReflectionProperty($suite->tests,'uses');
     // Before loading them: a change while Pest works leaves an answer that shows as old.
-    $sums=$elsewhere=[];
-    $load=static function (array $files) use ($suite, $root, $registered, &$sums, &$elsewhere): void {
+    $sums=$elsewhere=$classes=[];
+    $load=static function (array $files) use ($suite, $root, $registered, &$sums, &$elsewhere, &$classes): void {
         // Loading a file declares its tests and does not run them. Pest reads the file name from this loader.
         foreach ($files as $file) {
             $own=[$root.'/'.$file=>true];
             $before=array_diff_key($registered->getValue($suite->tests),$own);
             $sums[$file]=hash_file('sha256',$root.'/'.$file);
-            try { (new PHPUnit\Runner\TestSuiteLoader)->load($root.'/'.$file); }
-            catch (PHPUnit\Runner\Exception) {} // A PHPUnit class.
+            try { $classes[$file]=(new PHPUnit\Runner\TestSuiteLoader)->load($root.'/'.$file); }
+            catch (PHPUnit\Runner\Exception) {} // No tests, or an abstract class.
             if (array_diff_key($registered->getValue($suite->tests),$own)!==$before) $elsewhere[$file]=true;
         }
     };
@@ -52,7 +54,11 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
     foreach ($sums as $file=>$sum) {
         $answers[$file]=['sha256'=>$sum,'elsewhere'=>isset($elsewhere[$file])];
         if (!$case=$suite->tests->get($root.'/'.$file)) {
-            $answers[$file]['phpunit']=true;
+            $class=$classes[$file] ?? null;
+            // A PHPUnit class is its own test case.
+            if ($class && !$class->isAbstract() && $class->isSubclassOf(PHPUnit\Framework\TestCase::class) && $class->getFileName()===$root.'/'.$file)
+                $answers[$file]+=['class'=>true,'base'=>$class->getName(),'excluded'=>excludedMethods($class,$ignored)];
+            else $answers[$file]['phpunit']=true;
             continue;
         }
         $excluded=[];
@@ -74,6 +80,9 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
         }
         $traits=$base ? array_keys($traits) : [];
         sort($traits,SORT_STRING);
+        // Tests\CreatesApplication has the method that the runner's trait has: it goes in a class before it.
+        $first=array_values(array_filter($traits,static fn($trait)=>method_exists($trait,'createApplication')));
+        $traits=array_values(array_diff($traits,$first));
         foreach ($traits as $trait) {
             $declared=(string)(new ReflectionClass($trait))->getFileName();
             if (!str_ends_with($declared,'Test.php')) continue;
@@ -84,9 +93,23 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
             $sources[$source]??=['sha256'=>$sums[$source] ?? hash_file('sha256',$declared),'traits'=>$names,'text'=>$text];
         }
         $answers[$file]+=['base'=>$base,'properties'=>$base ? $properties[$base]??=openProperties($base) : [],
-            'traits'=>$traits,'local'=>(object)$local,'excluded'=>$excluded];
+            'first'=>$first,'traits'=>$traits,'local'=>(object)$local,'excluded'=>$excluded];
     }
     return ['files'=>(object)$answers,'sources'=>(object)$sources];
+}
+
+// The tests of a class in the groups that phpunit.xml excludes, by the name of their method.
+function excludedMethods(ReflectionClass $class, array $ignored): array
+{
+    $groups=static function (ReflectionClass|ReflectionMethod $of): array {
+        preg_match_all('/@group\s+(\S+)/',(string)$of->getDocComment(),$found);
+        foreach ($of->getAttributes(PHPUnit\Framework\Attributes\Group::class) as $attribute) $found[1][]=$attribute->getArguments()[0];
+        return $found[1];
+    };
+    if (!$ignored) return [];
+    $all=array_intersect($groups($class),$ignored);
+    return array_values(array_map(static fn($method)=>phpunitTestName($method->getName()),array_filter($class->getMethods(ReflectionMethod::IS_PUBLIC),
+        static fn($method)=>$all || array_intersect($groups($method),$ignored))));
 }
 
 // Rust reads test properties from outside the class, such as the $user a TenantTestCase keeps protected.

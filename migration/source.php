@@ -11,6 +11,7 @@ require_once __DIR__.'/unit/closures.php';
 // `cargo laravel-test suite` collects those snippets into PHP files when it builds.
 final class RustSource
 {
+    public const string PHP_FUNCTIONS = '// PHP functions of the test file that the steps above call.';
     // Strings and comments first, so that nothing inside them looks like code.
     private const string TOKENS = '~r(#*)".*?"\1|"(?:\\\\.|[^"\\\\])*"|//[^\n]*|/\*.*?\*/|\'(?:\\\\.[^\']*|[^\'\\\\])\'~s';
     private const array RESERVED = ['self','static','parent','string','int','float','bool','null','iterable','void','never',
@@ -513,7 +514,7 @@ final class RustSource
             if ($items==='') continue;
             $tail .= ($mode ? 'php_items_strict!' : 'php_items!').'('.self::literal("\n".$this->rename($items)."\n").");\n";
         }
-        return [$head."\n".trim($code)."\n".($tail==='' ? '' : "\n// PHP functions of the test file that the steps above call.\n$tail"),$names];
+        return [$head."\n".trim($code)."\n".($tail==='' ? '' : "\n".self::PHP_FUNCTIONS."\n$tail"),$names];
     }
 }
 
@@ -559,7 +560,7 @@ function sharedCompiler(array $helpers, ?string $index, int $slow): array
     }];
 }
 
-// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, index, index_millis}
+// php source.php CONFIG.json, from the application root. CONFIG: {target, helpers, options, jobs, only, files, skip, whole, datasets, index, index_millis}
 if (realpath($argv[0])===__FILE__) {
     $config = json_decode(file_get_contents($argv[1]),true,flags:JSON_THROW_ON_ERROR);
     $root = getcwd();
@@ -569,6 +570,10 @@ if (realpath($argv[0])===__FILE__) {
         $found = glob($root.'/'.$pattern) ?: throw new RuntimeException("No helper matches $pattern");
         array_push($helpers,...$found);
     }
+    // The functions that Composer loads with the application.
+    $composer = json_decode((string)@file_get_contents("$root/composer.json"),true) ?: [];
+    foreach (array_unique([...$composer['autoload']['files'] ?? [],...$composer['autoload-dev']['files'] ?? []]) as $file)
+        if (str_ends_with($file,'.php') && is_file("$root/$file") && !in_array("$root/$file",$helpers,true) && !in_array($file,$config['sources'],true)) $config['sources'][] = $file;
     foreach ($config['sources'] as $source) {
         if (!file_exists("$root/$source")) throw new RuntimeException("Missing source $source");
         $helpers[] = "--sources=$root/$source";
@@ -581,7 +586,101 @@ if (realpath($argv[0])===__FILE__) {
     sort($files,SORT_STRING);
     [$compiler,$save] = sharedCompiler($helpers,$config['index'] ?? null,$config['index_millis'] ?? 150);
     $compiler->testingApi = true;
-    $jobs = max(1,min((int)$config['jobs'],count($files)));
+    $compiler->applicationRoot = $root;
+    // The files that the configuration leaves out.
+    $out = array_values(array_intersect($files,$config['skip'] ?? []));
+    [$manifest,$enums] = translateAll($compiler,array_values(array_diff($files,$out)),[],(int)$config['jobs'],$root,$target);
+    foreach ($out as $path) $manifest[$path] = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[],'skip'=>true,'review'=>[['reason'=>'left out by skip in [translate]']]];
+    if ($save) $save();
+    // What the syntax does not say, PHP can: the rows of a computed data set, or the classes of the file.
+    $left = array_keys(array_filter($manifest,static fn($row)=>isset($row['review'])));
+    if ($left && isset($config['datasets'])) {
+        [$rows,$list] = ["$target/rows.json","$target/rows-files.json"];
+        file_put_contents($list,json_encode($left,JSON_THROW_ON_ERROR));
+        exec('APP_ENV=testing UNIT_JOBS='.(int)$config['jobs'].' '.escapeshellarg(PHP_BINARY).' -d memory_limit=2G '.
+            escapeshellarg($config['datasets']).' '.escapeshellarg($rows).' '.escapeshellarg($list).' >/dev/null 2>&1 </dev/null');
+        $known = is_file($rows) ? json_decode((string)file_get_contents($rows),true) : [];
+        @unlink($rows);
+        unlink($list);
+        // The files that PHP could load, and the rows of their data sets.
+        $tests = array_filter($known ?: [],is_array(...));
+        $known = array_map(static fn($all)=>array_column(array_filter($all,static fn($test)=>is_array($test[1])),1,0),$tests);
+        if ($known) {
+            $own = "$target/own";
+            mkdir($own);
+            [$again,$more] = translateAll($compiler,array_values(array_diff(array_intersect($left,array_keys($known)),$out)),$known,(int)$config['jobs'],$root,$own);
+            foreach ($again as $path=>$row) {
+                // Only where it has more tests: the first translation needs less of PHP.
+                if (count($row['cases'])<=count($manifest[$path]['cases'])) continue;
+                $manifest[$path] = $row;
+                $file = rustFile($path);
+                if (!is_dir(dirname("$target/$file"))) mkdir(dirname("$target/$file"),0777,true);
+                rename("$own/$file","$target/$file");
+            }
+            $enums += $more;
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($own,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file)
+                $file->isDir() ? rmdir((string)$file) : unlink((string)$file);
+            rmdir($own);
+        }
+        if ($config['whole'] ?? false) foreach ($tests as $path=>$all) runWhole($manifest[$path],$all,$path,"$target/".rustFile($path));
+    }
+    // `suite` translates again when the configuration says something else.
+    if ($config['whole'] ?? false) foreach ($left as $path) $manifest[$path]['untranslated'] = 'php';
+    ksort($manifest,SORT_STRING);
+    ksort($enums,SORT_STRING);
+    if ($enums) file_put_contents("$target/enums.rs","// Generated by `cargo laravel-test suite translate`: the application's enums that the tests use.\n\n".
+        implode("\n",array_map($compiler->rustEnum(...),array_keys($enums))));
+    // One line per test file keeps two branches that change different tests free of conflicts.
+    $lines = [];
+    foreach ($manifest as $path=>$row) $lines[] = json_encode($path,JSON_UNESCAPED_SLASHES).': '.json_encode($row,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
+    file_put_contents("$target/manifest.json","{\n".implode(",\n",$lines)."\n}\n");
+    $sum = static fn($key)=>array_sum(array_map(static fn($row)=>is_array($row[$key] ?? 0) ? count($row[$key]) : $row[$key],$manifest));
+    $incomplete = array_filter($manifest,static fn($row)=>isset($row['review']));
+    echo count($manifest)," files, ",$sum('cases')," active cases, ",count($incomplete)," incomplete files\n";
+    foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
+}
+
+// tests/Feature/UserTest.php is Feature/UserTest.rs. One that is not below tests/ keeps its whole path.
+function rustFile(string $path): string
+{
+    return preg_replace('~^tests/|\.php$~','',$path).'.rs';
+}
+
+// The tests of a file that have no translation, as cases that PHP runs whole.
+function runWhole(array &$row, array $tests, string $path, string $file): void
+{
+    $have = array_fill_keys([...array_column($row['cases'],1),...$row['inactive']],true);
+    $names = array_fill_keys(array_column($row['cases'],0),true);
+    $code = '';
+    foreach ($tests as [$test,$rows,$browser]) {
+        // One that a browser runs needs the server of Pest's plugin, and false is a data set that PHP could not compute.
+        if ($browser || $rows===false || isset($have[$test])) continue;
+        foreach ($rows ?? [['',0]] as [$label]) {
+            $phpunit = $label!=='' && ($label[0]==='#' || $label[0]==='"');
+            $name = $label==='' ? $test : "$test with data set ".($phpunit ? $label : "\"$label\"");
+            if (isset($have[$name])) continue;
+            $base = 'php_'.trim(substr(preg_replace('~[^a-z0-9]+~','_',strtolower(iconv('UTF-8','ASCII//TRANSLIT//IGNORE',$name) ?: '')),0,76),'_');
+            for ($function=$base,$i=2;isset($names[$function]);++$i) $function = $base.'_'.$i;
+            $names[$function] = true;
+            $row['cases'][] = [$function,$name,'php'];
+            $code .= "\n// ".strtr($name,["\n"=>' ',"\r"=>' '])."\n".'// The translator has no form for it: PHP runs it whole.'."\npub fn $function() -> Result<()> {\n    let mut app = Application::for_case()?;\n".
+                '    let result = php!(app, "WholeTest::run($test, $row)", test = '.quoteRs($test).', row = '.quoteRs($label).")?;\n    whole_case(app, result)\n}\n";
+        }
+    }
+    if ($code==='') return;
+    if (!is_dir(dirname($file))) mkdir(dirname($file),0777,true);
+    $written = is_file($file) ? (string)file_get_contents($file) : "// $path\n";
+    // The functions of PHP are the end of the file.
+    $at = strpos($written,"\n".RustSource::PHP_FUNCTIONS) ?: strlen($written);
+    file_put_contents($file,rtrim(substr($written,0,$at))."\n".$code.substr($written,$at));
+}
+
+// Translates the files, several at the same time. Returns their rows of the manifest and the enums they use.
+// $known: the files that PHP loads itself, with the rows of their data sets.
+function translateAll(UnitCompiler $compiler, array $files, array $known, int $jobs, string $root, string $target): array
+{
+    if (!$files) return [[],[]];
+    $jobs = max(1,min($jobs,count($files)));
     // Largest first, so that the last process is busy for less time.
     $order = $files;
     usort($order,static fn($a,$b)=>filesize($b)<=>filesize($a));
@@ -596,6 +695,8 @@ if (realpath($argv[0])===__FILE__) {
             $enums = [];
             foreach ($order as $i=>$path) {
                 if ($i % $jobs !== $job) continue;
+                $compiler->ownFile = isset($known[$path]);
+                $compiler->knownRows = $known[$path] ?? [];
                 fwrite($out,json_encode([$path,translate($compiler,$path,$root,$target,$enums)],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
             }
             fwrite($out,json_encode([null,array_keys($enums)],JSON_THROW_ON_ERROR)."\n");
@@ -605,7 +706,6 @@ if (realpath($argv[0])===__FILE__) {
             exit(1);
         }
     }
-    if ($save) $save();
     $manifest = $enums = [];
     $failed = false;
     foreach ($children as $pid=>$rows) {
@@ -619,18 +719,7 @@ if (realpath($argv[0])===__FILE__) {
         unlink($rows);
     }
     if ($failed) exit(1);
-    ksort($manifest,SORT_STRING);
-    ksort($enums,SORT_STRING);
-    if ($enums) file_put_contents("$target/enums.rs","// Generated by `cargo laravel-test suite translate`: the application's enums that the tests use.\n\n".
-        implode("\n",array_map($compiler->rustEnum(...),array_keys($enums))));
-    // One line per test file keeps two branches that change different tests free of conflicts.
-    $lines = [];
-    foreach ($manifest as $path=>$row) $lines[] = json_encode($path,JSON_UNESCAPED_SLASHES).': '.json_encode($row,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
-    file_put_contents("$target/manifest.json","{\n".implode(",\n",$lines)."\n}\n");
-    $sum = static fn($key)=>array_sum(array_map(static fn($row)=>is_array($row[$key] ?? 0) ? count($row[$key]) : $row[$key],$manifest));
-    $incomplete = array_filter($manifest,static fn($row)=>isset($row['review']));
-    echo count($manifest)," files, ",$sum('cases')," active cases, ",count($incomplete)," incomplete files\n";
-    foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
+    return [$manifest,$enums];
 }
 
 function translate(UnitCompiler $compiler, string $path, string $root, string $target, array &$enums): array
@@ -659,7 +748,7 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
     foreach ($labels as $id=>$label) {
         $row['cases'][] = in_array($id,$report['isolated'] ?? [],true) ? [$names[$id],$label,'isolated'] : [$names[$id],$label];
     }
-    $file = $target.'/'.preg_replace('~^tests/|\.php$~','',$path).'.rs';
+    $file = $target.'/'.rustFile($path);
     if (!is_dir(dirname($file))) @mkdir(dirname($file),0777,true);
     if (file_put_contents($file,$source)===false) throw new RuntimeException("Cannot write $file");
     return $row;

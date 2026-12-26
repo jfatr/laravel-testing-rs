@@ -1207,6 +1207,23 @@ pub fn skip_case(reason: Value) -> Result<()> {
     Err(Box::new(skipped))
 }
 
+/// The end of a test that PHP ran whole: null, why it was skipped, or a list with why it failed. PHPUnit has
+/// ended the test by then, so its process goes on with the next one, as in Pest.
+#[allow(dead_code)]
+pub fn whole_case(app: Application, result: Value) -> Result<()> {
+    if result.is_list() {
+        app.finish()?;
+        let Text(reason) = result.get(&Int(0))? else {
+            return Err("the reason of a failure must be text".into());
+        };
+        return Err(String::from_utf8_lossy(&reason).into());
+    }
+    if result.truthy() {
+        skip_case(result)?;
+    }
+    app.finish()
+}
+
 thread_local! {
     static SKIPPED: std::cell::RefCell<Option<Application>> = const { std::cell::RefCell::new(None) };
 }

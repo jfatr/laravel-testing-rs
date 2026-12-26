@@ -81,7 +81,8 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         clearstatcache();
         laravel_tia_reset();
     }
-    $class = Suite::contextFor($path);
+    Suite::loadSupport($case,$directory);
+    $class = Suite::whole($case,$directory) ? null : Suite::contextFor($path);
     if ($class===null) return $tia===null ? new \stdClass : new OctaneCase(new \stdClass,static fn () => $record($path));
     static $limits = null;
     $limits ??= json_decode(getenv('UNIT_CASE_LIMITS') ?: '[]',true,flags:JSON_THROW_ON_ERROR);
@@ -92,7 +93,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         $permit = permit(getenv('UNIT_SUITE_QUEUE'),...$limits[$case]);
         caseClock($case);
     }
-    $test = new (Suite::templateClass($class))('scenario');
+    $test = Suite::testCase($class,$case,$directory);
     try {
         $test->open($path,$shared ? null : $worker->application());
     } catch (\Throwable $error) {

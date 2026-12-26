@@ -14,7 +14,9 @@ trait PestCasePlanning
         [$title] = argsOf($case,2);
         $label = ((string)$case->name==='it'?'it ':'').$this->testTitle($title);
         foreach (array_reverse($parents) as $parent) $label = "`$parent` → ".$label;
-        if ($dataset!==null) $label .= ' with data set "'.$dataset.'"';
+        // PHPUnit writes "name" or #0, and Pest, "dataset "name"".
+        if ($dataset!==null && $case->getAttribute('phpunit')) $label .= ' with data set '.preg_replace('~^"(#\d+)"$~D','$1',substr($dataset,strlen('dataset ')));
+        elseif ($dataset!==null) $label .= ' with data set "'.$dataset.'"';
         return $label;
     }
 
@@ -251,6 +253,8 @@ trait PestCasePlanning
             return array_map(static fn($n)=>[$case,"($n)",[],$exception],range(1,$repeat));
         }
         if (!$tables) return [[$case,null,[],$exception]];
+        // A table that PHP computes: Pest gave the names of its rows, and each case asks for its own.
+        if ($this instanceof UnitCompiler && ($known=$this->pestRows($case,$exception))) return $known;
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
             $signature=[];

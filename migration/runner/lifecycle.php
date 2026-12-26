@@ -11,15 +11,49 @@ use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Testing\PendingCommand;
 use Pest\TestSuite;
 
+// A test case whose application boots as the suite's: from the pool's configuration, with its connector and its hook.
+trait BootsFromSuite
+{
+    private bool $booted = false;
+
+    // A shared batch boots each case's application from the configuration and
+    // routes the pool compiled once. A test that reboots gets a normal boot.
+    // The project's own createApplication() always runs.
+    public function createApplication(): \Illuminate\Foundation\Application
+    {
+        $cached = !$this->booted && Suite::$sharedBatch && Suite::config()['cached_boot'];
+        if ($cached) Suite::useCachedBoot();
+        elseif ($this->booted) Suite::forgetCachedBoot();
+        $this->booted = true;
+        Suite::noteReads(false);
+        // With a cached configuration and the WithCachedConfig trait, Laravel replaces the suite's
+        // resolver before the application boots. Hide it until then.
+        $config = CachedState::$cachedConfig;
+        if ($cached) CachedState::$cachedConfig = null;
+        try {
+            $app = parent::createApplication();
+        } finally {
+            CachedState::$cachedConfig = $config;
+        }
+        if ($cached) BootScans::finish($app);
+        Suite::useConnector($app);
+        if (!$cached) Suite::separateCaches($app);
+        Suite::hook('application')?->__invoke($app);
+        Suite::noteReads(true);
+        return $app;
+    }
+}
+
 // Every class of the contexts map uses this trait. Rust reaches the test's
 // properties and methods through it, and each case runs between Pest's
 // beforeEach and afterEach hooks, as `vendor/bin/pest` runs it.
 trait FeatureLifecycle
 {
+    use BootsFromSuite;
+
     // $app is not here: before PHP 8.5 a trait cannot widen the protected one Laravel's test case
     // declares. Each generated class does it (contexts.php).
     protected string $featurePath = '';
-    private bool $booted = false;
 
     public function scenario(): void {}
 
@@ -46,37 +80,15 @@ trait FeatureLifecycle
     public function __call($method,$args)
     {
         if (!method_exists($this,$method)) throw new \BadMethodCallException($method);
-        return $this->$method(...$args);
-    }
-
-    // A shared batch boots each case's application from the configuration and
-    // routes the pool compiled once. A test that reboots gets a normal boot.
-    // The project's own createApplication() always runs.
-    public function createApplication(): \Illuminate\Foundation\Application
-    {
-        $cached = !$this->booted && Suite::$sharedBatch && Suite::config()['cached_boot'];
-        if ($cached) Suite::useCachedBoot();
-        elseif ($this->booted) Suite::forgetCachedBoot();
-        $this->booted = true;
-        Suite::noteReads(false);
-        // With a cached configuration and the WithCachedConfig trait, Laravel replaces the suite's
-        // resolver before the application boots. Hide it until then.
-        $config = CachedState::$cachedConfig;
-        if ($cached) CachedState::$cachedConfig = null;
-        try {
-            $app = parent::createApplication();
-        } finally {
-            CachedState::$cachedConfig = $config;
-        }
-        if ($cached) BootScans::finish($app);
-        Suite::useConnector($app);
-        Suite::hook('application')?->__invoke($app);
-        Suite::noteReads(true);
-        return $app;
+        // The steps of a file with strict_types are in strict.php.
+        $strict = str_ends_with(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? '','/strict.php');
+        return $strict ? $this->$method(...$args) : looseCall($this->$method(...),$args);
     }
 
     private function pestHooks(int $index): void
     {
+        // Pest gives its hooks to its own tests.
+        if (TestClass::has(static::class)) return;
         $repository = TestSuite::getInstance()->tests;
         $rules = (new \ReflectionProperty($repository,'uses'))->getValue($repository);
         $file = Suite::root().'/'.$this->featurePath;
@@ -92,6 +104,7 @@ trait FeatureLifecycle
         $this->featurePath = $path;
         if ($app) $this->app = $app;
         TestSuite::getInstance()->test = $this;
+        if (TestClass::has(static::class)) TestClass::around($this,'setUpBeforeClass');
         $this->setUp();
         $this->pestHooks(1);
         Suite::hook('open')?->__invoke($this,$path);
@@ -100,12 +113,17 @@ trait FeatureLifecycle
     public function close(): void
     {
         try {
-            $this->pestHooks(2);
+            TestClass::verifyMocks($this);
         } finally {
             try {
-                $this->tearDown();
+                $this->pestHooks(2);
             } finally {
-                TestSuite::getInstance()->test = null;
+                try {
+                    $this->tearDown();
+                } finally {
+                    TestSuite::getInstance()->test = null;
+                    if (TestClass::has(static::class)) TestClass::around($this,'tearDownAfterClass');
+                }
             }
         }
     }
@@ -118,7 +136,9 @@ trait UsesTemplateCopy
     // case or at its first query, and does not read the answer. Any other caller runs the command.
     public function artisan($command, $parameters = [])
     {
-        if ($command!=='migrate:fresh' ||
+        // The other test cases with their own artisan() do not have this trait.
+        if ($command!=='migrate:fresh' || ((TestClass::has(static::class) || WholeTest::has(static::class)) &&
+            (new \ReflectionMethod(parent::class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) ||
             !in_array(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null,[(new \ReflectionClass(RefreshDatabase::class))->getFileName(),
                 (new \ReflectionClass(DatabaseTruncation::class))->getFileName()],true)) return parent::artisan($command,$parameters);
         if (Suite::holdsTemplate($this->app,$parameters)) return 0;

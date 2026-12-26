@@ -126,6 +126,21 @@ struct Translate {
     sources: Vec<String>,
     #[serde(default)]
     preserve_inactive: bool,
+    /// Test files that are not translated: globs. `untranslated` says what happens to their tests.
+    #[serde(default)]
+    skip: Vec<String>,
+    /// What happens to a test without a translation: "skip" names it and leaves it to Pest, and
+    /// "php" runs it whole in PHP, with the others.
+    #[serde(default)]
+    untranslated: Untranslated,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Untranslated {
+    #[default]
+    Skip,
+    Php,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -505,6 +520,8 @@ impl Suite {
         } else {
             BTreeMap::new()
         };
+        let whole = self.config.translate.untranslated == Untranslated::Php;
+        let left_out = self.left_out()?;
         let mut stale = Vec::new();
         let translator = crate::migration::translator();
         // Many tests share a source: each one is read once.
@@ -515,7 +532,12 @@ impl Suite {
                 row.is_some_and(|row| row["translator"].as_str() == Some(translator.as_str()));
             let source = row.and_then(|row| row["sha256"].as_str());
             let used = row.and_then(|row| row["sources"].as_object());
+            let other = row.is_some_and(|row| {
+                row["review"].is_array() && (row["untranslated"] == "php") != whole
+                    || row["skip"].is_boolean() != left_out.contains(path)
+            });
             if !current
+                || other
                 || source != Some(digest(&self.root.join(path))?.as_str())
                 || used.into_iter().flatten().any(|(name, hash)| {
                     let found = sources
@@ -575,6 +597,18 @@ impl Suite {
             return Ok(Some(Vec::new()));
         }
         Ok((!ask.is_empty()).then_some(ask))
+    }
+
+    // The test files of [translate] skip.
+    fn left_out(&self) -> Result<Vec<String>> {
+        let mut globs = globset::GlobSetBuilder::new();
+        for pattern in &self.config.translate.skip {
+            globs.add(globset::Glob::new(pattern).context("[translate] skip")?);
+        }
+        let globs = globs.build()?;
+        let mut files = self.test_files(&[])?;
+        files.retain(|file| globs.is_match(file));
+        Ok(files)
     }
 
     // Whether it is a test file out of `tests/`, or a folder with one.
@@ -2612,6 +2646,22 @@ fn untranslated(suite: &Suite, only: &[String]) -> Result<Vec<String>> {
             {
                 continue;
             }
+            // PHP runs it whole.
+            let ran = |case: &Value| {
+                let case_name = case[1].as_str().unwrap_or_default();
+                name.map_or(case[2] == "php", |name| {
+                    case_name
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" with data set "))
+                })
+            };
+            if row["untranslated"] == "php"
+                && row["cases"]
+                    .as_array()
+                    .is_some_and(|cases| cases.iter().any(ran))
+            {
+                continue;
+            }
             let reason = test["reason"].as_str().unwrap_or("unknown reason");
             // A file that is rejected whole has no line.
             let line = test["line"].as_u64().map(|line| format!(":{line}"));
@@ -2986,6 +3036,18 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         pools,
         env!("CARGO_PKG_VERSION")
     ));
+    let whole = suite
+        .batches
+        .iter()
+        .map(|b| {
+            read_json(&b.join("report.json")).map(|m| m["whole"].as_array().map_or(0, Vec::len))
+        })
+        .sum::<Result<usize>>()?;
+    if whole > 0 {
+        report_line(&format!(
+            "{whole} of them have no translation, and PHP ran them whole."
+        ));
+    }
     let broken = broken_batches(&suite.batches, queue.path(), &outcome);
     if !broken.is_empty() {
         report_line(&format!(
@@ -3077,6 +3139,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
             "expected": expected,
             "passed": outcome.passed,
             "skipped": outcome.skipped,
+            "whole_in_php": whole,
             "failed": failed,
             "slowest": slow.iter().take(50).map(|(ms, name)| json!({"test": name, "seconds": *ms as f64 / 1000.0})).collect::<Vec<_>>(),
             "untranslated": untranslated,
@@ -3149,6 +3212,9 @@ struct Answer {
     properties: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     traits: Vec<String>,
+    /// Its traits with a createApplication() of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    first: Vec<String>,
     /// Those of its traits that a test file declares, with that file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     local: BTreeMap<String, String>,
@@ -3158,7 +3224,10 @@ struct Answer {
     /// The file gives uses() to other files too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     elsewhere: bool,
-    /// It has no Pest tests, so it is not in the map.
+    /// The base is the PHPUnit class of the file itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    class: bool,
+    /// It has no tests, so it is not in the map.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     phpunit: bool,
 }
@@ -3250,6 +3319,17 @@ impl Answers {
         let mut classes = BTreeMap::new();
         let mut entries = String::new();
         for (path, answer) in self.files.iter().filter(|(_, answer)| !answer.phpunit) {
+            // A PHPUnit class is its own context, once it has the runner's trait.
+            if answer.class
+                && let Some(class) = &answer.base
+            {
+                let (file, class) = (quoted(path), quoted(class));
+                cases += &format!(
+                    "        case {class}:\n            \\PestRustUnit\\TestClass::load({file},{class});\n            return;\n"
+                );
+                entries += &format!("    {file} => {class},\n");
+                continue;
+            }
             let class = answer.base.as_ref().map(|base| {
                 let traits = ["PestRustUnit\\FeatureLifecycle"]
                     .into_iter()
@@ -3263,7 +3343,18 @@ impl Answers {
                     .chain(answer.properties.iter().map(String::as_str))
                     .map(|property| format!("                public {property};\n"));
                 let body: String = traits.chain(properties).collect();
-                let body = format!("extends \\{base} {{\n{body}            }}");
+                let mut parent = format!("\\{base}");
+                if !answer.first.is_empty() {
+                    let uses: String = answer
+                        .first
+                        .iter()
+                        .map(|name| format!(" use \\{name};"))
+                        .collect();
+                    let between = format!("extends {parent} {{{uses} }}");
+                    parent = format!("{prefix}_{}", hex(&Sha256::digest(&between)));
+                    classes.insert(parent.clone(), between);
+                }
+                let body = format!("extends {parent} {{\n{body}            }}");
                 let name = format!("{prefix}_{}", hex(&Sha256::digest(&body)));
                 classes.insert(name.clone(), body);
                 name
@@ -3504,12 +3595,14 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     // Beside what `suite test` keeps, once it has run.
     let home = suite.base.join(".laravel-test");
     let index = home.is_dir().then(|| home.join("translator.index"));
+    let left_out = suite.left_out()?;
     fs::write(
         &options,
         serde_json::to_vec(
             &json!({"target": stage.path(), "helpers": settings.helpers, "sources": settings.sources,
-            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only, 
-            "files": suite.test_files(only)?, "index": index}),
+            "preserve_inactive": settings.preserve_inactive, "jobs": jobs, "only": only,
+            "whole": settings.untranslated == Untranslated::Php, "skip": left_out,
+            "files": suite.test_files(only)?, "datasets": suite.asset("runner/datasets.php"), "index": index}),
         )?,
     )?;
     // Reading the translator and the parser takes PHP longer than one test does, so it keeps them

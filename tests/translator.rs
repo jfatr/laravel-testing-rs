@@ -734,3 +734,70 @@ fn a_static_method_called_new_is_not_the_constructor() {
     ]);
     assert!(code.contains(r#"= "::new""#), "{code}");
 }
+
+// A PHPUnit class is a file of tests: its methods and the rows of its providers are cases.
+#[test]
+fn the_methods_of_a_phpunit_class_are_cases() {
+    let found = reasons(&[(
+        "",
+        r#"<?php
+namespace Tests;
+use PHPUnit\Framework\Attributes\DataProvider;
+class HomeTest extends TestCase
+{
+    private int $two = 0;
+    protected function setUp(): void { parent::setUp(); $this->two = 2; }
+    public function test_it_adds(): void { $this->assertSame(2, $this->two); }
+    /** @test */
+    public function adds_again(): void { $this->assertSame(2, 1 + 1); }
+    public static function rows(): array { return ['one' => [1], 'two' => [2]]; }
+    #[DataProvider('rows')]
+    public function test_a_row(int $row): void { $this->assertGreaterThan(0, $row); }
+    public function helper(): void {}
+}
+"#,
+    )]);
+    let names: Vec<&str> = found.keys().map(String::as_str).collect();
+    assert_eq!(names.len(), 4, "{found:?}");
+    assert!(
+        found.values().all(|reason| reason == "translated"),
+        "{found:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with(" with data set \"one\"")),
+        "{names:?}"
+    );
+}
+
+// The names that PHP knows without a list of ours.
+#[test]
+fn a_test_uses_what_php_and_the_application_know() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+use App\Models\User;
+it('uses the alias of a facade', function () { Cache::put('a', 1); expect(Cache::get('a'))->toBe(1); });
+it('uses a constant of PHP', function () { expect(json_encode('/', JSON_UNESCAPED_SLASHES))->toBe('"/"'); });
+it('uses a function without effects', function () { expect(array_flip(['a']))->toBe(['a' => 0]); });
+it('compacts', function () { $name = 'a'; expect(compact('name'))->toBe(['name' => 'a']); });
+it('expects two things of an exception', function () {
+    $this->expectException(RuntimeException::class);
+    $this->expectExceptionMessage('no');
+    throw new RuntimeException('no');
+});
+it('runs a program', function () { exec('true'); expect(1)->toBe(1); });
+"#,
+        ),
+        (
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#,
+        ),
+    ]);
+    for (name, reason) in &found {
+        let translated = reason == "translated";
+        assert_eq!(translated, name != "it runs a program", "{name}: {reason}");
+    }
+}

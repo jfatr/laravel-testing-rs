@@ -7,7 +7,7 @@ use PhpParser\Node\{Expr as E, Stmt as T, Scalar as S, Name, Identifier};
 trait UnitSources
 {
     private array $serviceOutputs = [];
-    private ?string $applicationRoot = null;
+    public ?string $applicationRoot = null;
     private array $applicationMethods = [];
 
     // By-reference parameters of an application method, read on demand through

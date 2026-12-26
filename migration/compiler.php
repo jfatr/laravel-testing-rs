@@ -22,6 +22,8 @@ require_once __DIR__.'/unit/testing-api.php';
 
 require_once __DIR__.'/unit/sources.php';
 require_once __DIR__.'/unit/packages.php';
+require_once __DIR__.'/unit/loaded.php';
+require_once __DIR__.'/unit/classes.php';
 require_once __DIR__.'/unit/page-rules.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
@@ -36,7 +38,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi, UnitLoadedNames, UnitTestClasses;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -140,9 +142,17 @@ final class PestCompiler
         if ($class->isUnqualified() && isset($this->namedDoubles[$first])) {
             return '\\'.($this->doubleNamespace!=='' ? $this->doubleNamespace.'\\' : '').$class;
         }
-        if (!$class->isFullyQualified() && $this->namespaced) must(isset($this->imports[$first]),$class,'unresolved class');
-        if (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
+        if (!$class->isFullyQualified() && $this->namespaced && !isset($this->imports[$first])) {
+            // A class of the namespace of the test, unless the code comes from another file.
+            must($this->testingApi && $this->imports===$this->fileImports,$class,'unresolved class');
+            array_unshift($parts,...explode('\\',$this->doubleNamespace));
+        } elseif (!$class->isFullyQualified()) $parts[0] = $this->imports[$first] ?? $parts[0];
         $name = implode('\\',$parts);
+        if (isset($this->loadedClasses[strtolower($name)])) {
+            $this->calledNames['\\'.$name] = true;
+            return '\\'.$name;
+        }
+        if (!isset($this->fixtureClasses[$name]) && !isset($this->namedDoubles[strtolower($name)])) $name = $this->facadeAlias($name);
         if (!$type && in_array($name,['Artisan','Schema','Bus','DB','Http','Queue','Cache','Mail','Storage','Event','Log','Notification'],true)) {
             return '\\Illuminate\\Support\\Facades\\'.$name;
         }
@@ -1997,6 +2007,7 @@ final class PestCompiler
             if ($x instanceof E\MethodCall && preg_match('/^should[A-Z]/D',$member) &&
                 !preg_match('/^should(?:Not)?(?:Receive|HaveReceived|AllowMocking|IgnoreMissing|DeferMissing)$/D',$member) &&
                 $member!=='shouldSend' && !$x->isFirstClassCallable()) {
+                if ($this->testingApi) return $this->call('$args[0]->'.$member,$x,[$this->value($x->var)]);
                 return $this->call('applicationPredicate($args[0],'.var_export($member,true).')',$x,[$this->value($x->var)]);
             }
             if ($x instanceof E\MethodCall && $member==='__invoke' && $x->var instanceof E\MethodCall &&
@@ -2517,6 +2528,9 @@ final class PestCompiler
         if ($x instanceof E\FuncCall && called($x,self::FUNCTIONS)) {
             return $this->call('\\'.$x->name,$x);
         }
+        // compact('name', 'email') is an array of those variables.
+        if (called($x,['compact']) && $x->args && array_all($x->args,static fn($arg)=>$arg instanceof PhpParser\Node\Arg && !$arg->unpack && $arg->value instanceof S\String_ && isset($arg->value->value)))
+            return $this->value(new E\Array_(array_map(static fn($arg)=>new PhpParser\Node\ArrayItem(new E\Variable($arg->value->value,$arg->getAttributes()),$arg->value),$x->args),$x->getAttributes()));
         if ($x instanceof E\Cast\String_) return $this->invoke('(string)$args[0]',[$this->value($x->expr)]);
         if ($x instanceof E\Cast\Bool_) return 'Bool(('.$this->value($x->expr).').truthy())';
         if ($x instanceof E\Cast\Object_) return $this->invoke('(object)$args[0]',[$this->value($x->expr)]);
@@ -2874,6 +2888,8 @@ final class PestCompiler
             argsOf($x,2);
             return $this->call('\\env',$x);
         }
+        if ($x instanceof E\FuncCall && $this->callableFunction($x)) return $this->call('\\'.$x->name->toString(),$x);
+        if ($x instanceof E\ConstFetch && $this->builtInConstant((string)$x->name)) return $this->invoke('\\'.$x->name,[]);
         if ($x instanceof E\FuncCall && $x->name instanceof Name) throw new DomainException('unsupported function '.$x->name);
         throw new DomainException('line '.$x->getStartLine().' unsupported value '.$x->getType().($x instanceof E\ConstFetch ? ' '.$x->name : ''));
     }
@@ -3890,7 +3906,16 @@ final class PestCompiler
                 [$this->value($x)]);
             return;
         }
-        if ($this->fakeCounterCheck($x) || $this->databaseCheck($x) || $this->commandCheck($x) || $this->responseChecks($x)) return;
+        if ($this->fakeCounterCheck($x) || $this->databaseCheck($x) || $this->commandCheck($x)) return;
+        // An assertion of the test case, of its traits or of PHPUnit. It throws when it fails.
+        if ($this->testingApi && $x instanceof E\MethodCall && $x->name instanceof Identifier && self::isTestCase($x->var) &&
+            str_starts_with((string)$x->name,'assert') && !$x->isFirstClassCallable()) {
+            $this->context = true;
+            $this->call('context()->'.$x->name,$x);
+            $this->recordCheck();
+            return;
+        }
+        if ($this->responseChecks($x)) return;
         $base = $x;
         while ($base instanceof E\MethodCall || $base instanceof E\PropertyFetch) $base = $base->var;
         if (!called($base,['expect']) && ($x instanceof E\MethodCall || $x instanceof E\NullsafeMethodCall || $x instanceof E\StaticCall || $x instanceof E\FuncCall)) {
@@ -5396,8 +5421,22 @@ final class PestCompiler
             $this->lines[] = 'assert!(_args.check("toHaveCount",&Int('.count($body->params).'))?);';
         }
         $providerRows = [];
+        if ($known = $x->getAttribute('pestRow')) {
+            $this->context = true;
+            $known = $this->invoke('\\PestRustUnit\\Suite::row('.implode(',',array_map(static fn($v)=>var_export($v,true),$known)).')',[]);
+        }
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
+            if ($known) {
+                must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'computed dataset parameter');
+                if ($param->default) must($this->constantValue($param->default),$param,'constant dataset default');
+                $given = $param->default ? $this->invoke('(array_key_exists('.$j.',$args[0]) ? $args[0]['.$j.'] : $args[1])',[$known.'.clone()',$this->value($param->default)])
+                    : $this->invoke('$args[0]['.$j.']',[$known.'.clone()']);
+                $resolved = $this->checkedType($type,$given);
+                $this->variables[$param->var->name] = '_dataset_'.$j;
+                $this->lines[] = 'let _dataset_'.$j.' = '.$resolved.';';
+                continue;
+            }
             if ($tuple) {
                 must(!$param->byRef && !$param->variadic && !$param->attrGroups,$param,'bound dataset parameter');
                 $resolved = $this->checkedType($type,'_args.get(&Int('.$j.'))?');
@@ -5440,7 +5479,8 @@ final class PestCompiler
                 // Dataset closures are created outside the test's parameter scope.
                 $saved = $this->variables;
                 $this->variables = [];
-                if (($type instanceof Name && $this->name($type,true)==='\\Closure') ||
+                $plain = $type instanceof PhpParser\Node\NullableType ? $type->type : $type;
+                if (($plain instanceof Name && $this->name($plain,true)==='\\Closure') ||
                     ($type instanceof Identifier && ((string)$type==='callable' ||
                         ((string)$type==='mixed' && count($params)>1)))) {
                     $bound = $this->callback($value,ignoreExpectationResult:$this->discardedTraitInput($body,$param->var->name));
@@ -5515,6 +5555,7 @@ final class PestCompiler
         if ($exception) $this->lines[] = 'check_exception((|| -> Result<()> {';
         $this->prepareReferences($body->stmts);
         $deferred = [];
+        $expecting = null;
         $statements=array_values($this->testStatements($body->stmts));
         foreach ($statements as $position=>$stmt) {
             if (!$cleanup && $this->browser?->visited() && $this->localReportDisk($statements,$position)) continue;
@@ -5522,11 +5563,21 @@ final class PestCompiler
             if ($op instanceof E\MethodCall && $op->var instanceof E\Variable && $op->var->name==='this' &&
                 $op->name instanceof Identifier) {
                 if (in_array((string)$op->name,['expectException','expectExceptionMessage'],true)) {
-                    must($exception===null,$op,'multiple exception expectations');
                     [$expected] = argsOf($op,1);
+                    // The class and the message, one after the other.
+                    if ($expecting!==null && $expecting[0]!==(string)$op->name && $expecting[1]===count($this->lines)) {
+                        if ($expecting[0]==='expectException') $exception[1] = 'Some('.$this->value($expected).')';
+                        else $exception[0] = $this->exceptionSpec($op)[0];
+                        must($expecting[1]===count($this->lines),$op,'computed exception expectation');
+                        $exception[2] = 2;
+                        $expecting = null;
+                        continue;
+                    }
+                    must($exception===null,$op,'multiple exception expectations');
                     $exception = (string)$op->name==='expectException' ? $this->exceptionSpec($op)
                         : ['text("Throwable")','Some('.$this->value($expected).')',1];
                     $this->lines[] = 'check_exception((|| -> Result<()> {';
+                    $expecting = [(string)$op->name,count($this->lines)];
                     continue;
                 }
             }
@@ -5721,6 +5772,7 @@ final class PestCompiler
             }
             foreach ($report['inactive'] ?? [] as $case) $summary['inactive'][] = ['file'=>$index]+$case;
             unset($report['cases'],$report['review'],$report['inactive']);
+            if (isset($report['loads'])) $summary['loads'] = [...$summary['loads'] ?? [],...$report['loads']];
             $summary['files'][] = ['path'=>$path]+$report;
             $parts[] = $code;
         }
@@ -5777,10 +5829,17 @@ final class PestCompiler
         }))->traverse($tree);
     }
 
+    private function variantsOf($case, array $parents): array
+    {
+        $this->caseParents = $parents;
+        return $this->variants($case);
+    }
+
     private function compileFile(string $source, string $prefix, ?string $path, ?array $tree = null): array
     {
         global $parser;
         $this->sourceHashes = $this->listedSources = $this->packageNames = $this->calledNames = [];
+        $this->loadedFiles = $this->loadedClasses = $this->fileImports = [];
         $this->snapshots = ['',0,0,''];
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
@@ -5809,11 +5868,17 @@ final class PestCompiler
             $flat = [];
             foreach ($tree as $entry) {
                 if ($entry instanceof T\Namespace_) {
-                    must(!$this->namespaced && $entry->name && $entry->name->getFirst()==='Tests',$entry,'unsupported namespace');
+                    must(!$this->namespaced && $entry->name && ($this->testingApi || $entry->name->getFirst()==='Tests'),$entry,'unsupported namespace');
                     $this->namespaced = true;
                     $this->doubleNamespace = (string)$entry->name;
                     array_push($flat,...$entry->stmts);
                 } else $flat[] = $entry;
+            }
+            if ($this->testingApi && ($tests=$this->classTests($flat,$report['review']))!==$flat) {
+                $flat = $tests;
+                $report['phpunit'] = true;
+                // Those of the class, with the ones that stay in review.
+                $report['declared'] = count($report['review'])+count(array_filter($flat,static fn($stmt)=>$stmt instanceof T\Expression));
             }
             $tree = $this->enumFileRows($this->localTestTraits($this->lowerLaravelImports($this->arrowTests($flat))));
             if (!$this->namespaced) $tree = array_map($this->unwrapGuardedHelper(...),$tree);
@@ -5829,6 +5894,10 @@ final class PestCompiler
                         must(!isset($this->constants[$name]) && $this->constantValue($constant->value),$stmt,'complex constant');
                         $this->constants[$name] = $constant->value;
                     }
+                    continue;
+                }
+                if ($this->ownFile && $stmt instanceof T\ClassLike && $stmt->name) {
+                    $this->loadedClasses[strtolower($name=($this->doubleNamespace!=='' ? $this->doubleNamespace.'\\' : '').$stmt->name)] = [$name,''];
                     continue;
                 }
                 if ($stmt instanceof T\Class_ && $stmt->name) {
@@ -5849,6 +5918,7 @@ final class PestCompiler
                     $x->expr instanceof E\BinaryOp\Concat && $x->expr->left instanceof S\String_ &&
                     $x->expr->left->getAttribute('sourceDirectory') && $x->expr->right instanceof S\String_ &&
                     isset($this->declarationFiles[realpath($x->expr->left->value.$x->expr->right->value)])) continue;
+                if ($x && !$parents && $this->loadsFile($x)) continue;
                 if (called($x,['dataset'])) {
                     $this->registerDataset($x);
                     continue;
@@ -5902,6 +5972,8 @@ final class PestCompiler
                     array_push($report['review'],...$this->reviewRows($x,$parents,$hooks,$locals,'skipped group'));
                     continue;
                 }
+                // Nothing of it registers a test: PHP ran it when it loaded the file.
+                if ($this->ownFile && !called($base,['it','test','describe']) && !(new PhpParser\NodeFinder)->findFirst([$stmt],static fn($node)=>called($node,['it','test','describe','arch','todo']) && $node->args)) continue;
                 must(called($base,['it','test']),$stmt,'file setup or helper');
                 if ($this->preserveInactive && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
                     (string)$x->name==='skip' && ($x->args[0]->value ?? null) instanceof E\Variable &&
@@ -5924,6 +5996,7 @@ final class PestCompiler
                     $this->imports[$alias] = ($stmt instanceof T\GroupUse ? $stmt->prefix.'\\':'').$use->name;
                 }
             }
+            $this->fileImports = $this->imports;
             // A direct call in dataset() runs at registration even if unused.
             // Resolve after indexing all functions, including later declarations.
             foreach ($this->datasets as $key=>$table) {
@@ -5964,7 +6037,7 @@ final class PestCompiler
                         must(!$this->browser,$case,'architecture test in browser suite');
                         $generated[] = $this->architectureCase($case,$parents,$prefix.$i,$hooks,$locals);
                     }
-                    else foreach ($this->variants($case) as $j=>[$node,$dataset,$params,$exception]) {
+                    else foreach ($this->variantsOf($case,$parents) as $j=>[$node,$dataset,$params,$exception]) {
                         $rowLocals = $locals;
                         foreach ($node->getAttribute('rowLocals',[]) as $name=>$expr) {
                             $rowLocals[$name] = new T\Expression(new E\Assign(new E\Variable($name),$expr));
@@ -6008,6 +6081,8 @@ final class PestCompiler
             $report['review'][] = ['reason'=>$error->getMessage()];
         }
         if ($this->sourceHashes) $report['source_sha256'] = $this->sourceHashes;
+        if ($this->loadedFiles) $report['loads'] = array_keys($this->loadedFiles);
+        if ($this->ownFile && !isset($report['phpunit'])) $report['loads'][] = substr($path,strlen($this->applicationRoot)+1);
         return [$report,implode("\n",$code)];
     }
 
