@@ -121,6 +121,8 @@ impl Project {
                 "PATH",
                 format!("{}:{path}", self.base.join("bin").display()),
             )
+            // GitHub sets it for a pull request, and it is the base of --tia.
+            .env_remove("GITHUB_BASE_REF")
             .env("PHP", &self.php)
             .env("TRANSLATOR", self.base.join("translator.php"))
             .env("PARSER", parser())

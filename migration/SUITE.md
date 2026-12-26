@@ -339,10 +339,11 @@ the configuration or `--timeout` in the command:
 timeout = 120
 ```
 
-The runner ends the PHP process of a case that passes it, prints `TIMEOUT` with its name, and the
-case fails at the step it was in. The others go on. The time that a case waits for its `[[limits]]`
-does not count, nor does the start of a PHP process of its own. A program that the case started
-goes on running, and a loop in Rust, which needs no PHP, is not stopped. There is no limit by default.
+The runner ends the PHP process of a case that passes it, with the processes that it started, prints
+`TIMEOUT` with its name, and the case fails at the step it was in. The others go on. The start of a PHP
+process has the same limit, apart. The time that a case waits for its `[[limits]]` does not. A loop in
+Rust, which needs no PHP, is not stopped, and neither is a query that the database is still running: it
+can make the next case of that worker wait. There is no limit by default.
 
 A file that changes constants or other state of the whole process needs a new one:
 

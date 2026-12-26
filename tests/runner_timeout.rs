@@ -21,6 +21,11 @@ function serveBatch($worker, array $streams, $bindings, $context, $suite, string
     do {
         caseClock($case);
         if ($case==='case_hangs') sleep(20);
+        if ($case==='case_forks') {
+            if (!pcntl_fork()) { sleep(2); file_put_contents('forked','it went on'); sleep(20); }
+            pcntl_wait($status);
+        }
+        if ($case==='case_exits') register_shutdown_function(static fn()=>sleep(20));
         caseClock(null);
         fwrite($streams[1],"done $case\n");
     } while (($next = fgets($streams[0]))!==false && ($case = trim(explode(' ',$next)[2])));
@@ -32,6 +37,7 @@ mkdir('pool');
 touch('pool/0.lock');
 $next = static function () use (&$batches): array|false { return array_shift($batches) ?? false; };
 echo json_encode(runPoolBatches(__DIR__.'/pool',1,$next,__DIR__.'/bootstrap.php',timeout:1));
+file_put_contents('took',intdiv(hrtime(true)-(int)file_get_contents('started'),1_000_000_000));
 "#;
 
 /// The slot's bootstrap. With MODE=private, it gives the case a PHP process of its own, which hangs.
@@ -48,6 +54,8 @@ return [null,null,static fn()=>true];
 /// is longer than the limit.
 const BINARY: &str = r#"#!/usr/bin/env php
 <?php
+// From here: macOS can take many seconds to start a new program.
+file_put_contents('started',hrtime(true));
 $lines = [];
 foreach (json_decode(getenv('CASES')) as $cases) {
     $socket = stream_socket_client('unix://'.getenv('UNIT_OCTANE_DIR').'/0.sock');
@@ -62,7 +70,7 @@ foreach (json_decode(getenv('CASES')) as $cases) {
 file_put_contents(getenv('ANSWERS'),implode(', ',$lines));
 "#;
 
-/// A case that hangs would end well after 20 s. What the binary was answered, and the output of the pool.
+/// What the binary was answered, and the output of the pool.
 fn run(mode: &str, cases: &str) -> (String, String) {
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path().canonicalize().unwrap();
@@ -81,6 +89,16 @@ fn run(mode: &str, cases: &str) -> (String, String) {
         .output()
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr).to_string();
+    let took = std::fs::read_to_string(dir.join("took")).unwrap_or_default();
+    assert!(
+        took.parse::<u64>().is_ok_and(|took| took < 15),
+        "{took} s: {errors}"
+    );
+    // Longer than the process that `case_forks` starts needs to write it.
+    if cases.contains("case_forks") {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(!dir.join("forked").exists(), "what the case forked goes on");
+    }
     let answers = std::fs::read_to_string(dir.join("answers")).unwrap_or_default();
     (answers, errors)
 }
@@ -101,4 +119,21 @@ fn a_process_of_its_own_that_hangs_ends() {
     let (answers, errors) = run("private", r#"[["case_hangs"]]"#);
     assert_eq!(answers, "isolated, ended", "{errors}");
     assert!(errors.contains("TIMEOUT case_hangs 1\n"), "{errors}");
+}
+
+#[test]
+fn what_a_late_case_forked_ends_with_it() {
+    let (answers, errors) = run("shared", r#"[["case_forks"]]"#);
+    assert_eq!(answers, "reuse, ended", "{errors}");
+    assert!(errors.contains("TIMEOUT case_forks 1\n"), "{errors}");
+}
+
+#[test]
+fn a_process_that_hangs_at_its_end_does_not_stop_the_others() {
+    let cases = r#"[["case_exits","case_other"],["case_last"]]"#;
+    let (answers, errors) = run("shared", cases);
+    assert_eq!(
+        answers, "reuse, done case_exits, done case_other, reuse, done case_last",
+        "{errors}"
+    );
 }

@@ -14,10 +14,35 @@ function caseClock(?string $case): void
     rename("$file.new",$file);
 }
 
-// The case of this file and its process, when it has run for longer than $seconds.
-function lateCase(string $file, float $seconds): ?array
+// Ends the process of this file's case, and returns the case, when it has run for longer than $seconds.
+function endLateCase(string $file, float $seconds): ?string
 {
-    $words = explode(' ',(string)@file_get_contents($file));
+    $clock = (string)@file_get_contents($file);
+    $words = explode(' ',$clock);
     if (count($words)!==3 || hrtime(true)-(int)$words[2]<$seconds*1e9) return null;
-    return [$words[0],(int)$words[1]];
+    $pid = (int)$words[1];
+    // The case can end now, and its process serve the next one: stop it before the last look.
+    posix_kill($pid,SIGSTOP);
+    if ((string)@file_get_contents($file)!==$clock) {
+        posix_kill($pid,SIGCONT);
+        return null;
+    }
+    unlink($file);
+    endProcess($pid);
+    return $words[0];
+}
+
+// Ends a process and those below it: one that the case forked has its handles, and with them its permit.
+function endProcess(int $pid): void
+{
+    posix_kill($pid,SIGSTOP);
+    $below = [];
+    foreach (explode("\n",(string)shell_exec('ps -A -o pid= -o ppid= 2>/dev/null')) as $line) {
+        if (sscanf($line,'%d %d',$child,$parent)===2) $below[$parent][] = $child;
+    }
+    for ($all = [$pid]; $all; ) {
+        $one = array_pop($all);
+        array_push($all,...($below[$one] ?? []));
+        posix_kill($one,SIGKILL);
+    }
 }
