@@ -801,3 +801,25 @@ it('runs a program', function () { exec('true'); expect(1)->toBe(1); });
         assert_eq!(translated, name != "it runs a program", "{name}: {reason}");
     }
 }
+
+// The runner gives the cases of such a file one at a time: they can use the same path.
+#[test]
+fn a_file_that_writes_in_the_application_says_so() {
+    let writes = |line: &str| {
+        let dir = application(&format!(
+            "<?php\nit('writes', function () {{ {line} expect(1)->toBe(1); }});\n"
+        ));
+        let files = translate(&dir.path().canonicalize().unwrap(), None);
+        let (_, manifest) = files
+            .iter()
+            .find(|(path, _)| path.ends_with("manifest.json"))
+            .unwrap();
+        let manifest: Value = serde_json::from_str(manifest).unwrap();
+        manifest["tests/HomeTest.php"]["writes"] == true
+    };
+    assert!(writes("file_put_contents(resource_path('a.txt'), 'a');"));
+    assert!(!writes(
+        "file_put_contents(sys_get_temp_dir().'/a.txt', 'a');"
+    ));
+    assert!(!writes("$path = resource_path('a.txt');"));
+}

@@ -523,8 +523,11 @@ fn write_batch(
     for (index, file) in files.iter().enumerate() {
         listed.push(json!({"path": file.path, "sha256": file.row["sha256"]}));
         // The files that it loads itself, which PHP needs before its test case.
-        if !file.row["loads"].is_null() {
-            listed[index]["loads"] = file.row["loads"].clone();
+        // Whether it writes in the application's folders.
+        for key in ["loads", "writes"] {
+            if !file.row[key].is_null() {
+                listed[index][key] = file.row[key].clone();
+            }
         }
         let code = file.source.as_ref().map(fs::read_to_string).transpose()?;
         for (n, case) in file.row["cases"]

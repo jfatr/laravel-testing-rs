@@ -726,6 +726,11 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
 {
     [$report,$code,$bindings,$strict] = $compiler->compileBatch(["$root/$path"],true);
     $row = ['sha256'=>hash_file('sha256',"$root/$path"),'cases'=>[],'inactive'=>[]];
+    if ($report['loads'] ?? []) $row['loads'] = $report['loads'];
+    // A test that writes in the application's folders: the cases of its file run one after another, as in Pest.
+    $text = (string)file_get_contents("$root/$path");
+    if ((preg_match('/_path\(|\bconfig\(|\bApp::\w*[pP]ath\(/',$text) || !preg_match('/\b(?:sys_get_temp_dir|tempnam|tmpfile)\(/',$text)) &&
+        preg_match('/\b(?:file_put_contents|unlink|touch|mkdir|rmdir|rename|copy|fopen|symlink)\(|\bFile::(?:put|append|delete|make|ensure|copy|move|clean|replace)\w*\(/',$text)) $row['writes'] = true;
     // `suite test` translates the file again when one of them changes.
     if ($sources = $compiler->usedSources($root,(bool)($report['incomplete'] ?? []))) $row['sources'] = $sources;
     // Dataset names can contain truncated absolute paths.

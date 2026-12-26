@@ -15,6 +15,11 @@ function caseLimits(array $report): array
             if (!$limit['tests'] || in_array($name,$limit['tests'],true)) $limits[$case['rust']] = [$limit['group'],$limit['max']];
         }
     }
+    // The cases of a file that writes in the application's folders run one after another.
+    foreach ($report['cases'] as $case) {
+        $file = $report['files'][$case['file']];
+        if ($file['writes'] ?? false) $limits[$case['rust']] ??= ['writes-'.hash('xxh64',$file['path']),1];
+    }
     return $limits;
 }
 

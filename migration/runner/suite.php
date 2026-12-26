@@ -914,6 +914,7 @@ final class Suite
     }
 
     private static ?string $test = null; // of the case that runs
+    public static bool $writes = false; // whether it can write in the application's folders
 
     public static function currentTest(): string
     {
@@ -945,6 +946,7 @@ final class Suite
     {
         $test = self::source($case,$directory);
         self::$test = $test;
+        self::$writes = self::file($case,$directory)['writes'] ?? false;
         foreach (self::file($case,$directory)['loads'] ?? [] as $file) {
             // The test file itself, whose data sets, functions or classes PHP has.
             if ($file===$test) {

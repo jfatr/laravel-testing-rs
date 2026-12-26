@@ -1469,7 +1469,7 @@ final class TemporaryFiles
         // The suite's own storage directory, outside the application.
         $storage = realpath((string)getenv('LARAVEL_STORAGE_PATH'));
         if ($storage && str_starts_with($path,$storage.'/') && !str_starts_with($storage.'/',realpath((string)getenv('UNIT_LARAVEL_ROOT')).'/')) $dir = $storage;
-        if (self::recent($path)) return;
+        if (self::recent($path) || self::ofApplication($path)) return;
         if ($dir === null || str_contains($path,"\0") || !str_starts_with($path,$dir.'/') ||
             $path !== $parent.'/'.basename($path) || realpath($parent) !== $parent ||
             is_link($dir) || is_link($path) || in_array(basename($path),['.','..'],true) ||
@@ -1477,6 +1477,16 @@ final class TemporaryFiles
             if (self::stored($path)) return;
             throw new \Error("Expected a case-local temporary file, not $path");
         }
+    }
+
+    // A path of the application, for a test file that writes there: no other case of it runs at the same time.
+    private static function ofApplication(string $path): bool
+    {
+        if (!class_exists(Suite::class,false) || !Suite::$writes) return false;
+        $root = realpath(Suite::root()).'/';
+        return str_starts_with($path,$root) && !preg_match('~\A(?:vendor|node_modules|\.git)/|(?:^|/)\.\.?(?:/|$)|\x00~',substr($path,strlen($root))) && !is_link($path) &&
+            // Its folder can be one that the test makes next.
+            (!is_dir(dirname($path)) || realpath(dirname($path))===dirname($path));
     }
 
     // File writes of a helper that stays in PHP. Same roots as the application.
@@ -1488,6 +1498,7 @@ final class TemporaryFiles
             function_exists('storage_path') ? \storage_path() : null]));
         foreach ($paths as $path) {
             $inside = array_filter($roots,static fn($root)=>str_starts_with((string)$path,$root.'/'));
+            if (!$inside && self::ofApplication((string)$path)) continue;
             if (!$inside || preg_match('~(^|/)\.\.(/|$)|\x00~',(string)$path)) throw new \Error('Expected a temporary or storage path');
         }
         return $function(...$args);
