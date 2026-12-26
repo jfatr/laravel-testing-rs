@@ -37,7 +37,13 @@ function endProcess(int $pid): void
 {
     posix_kill($pid,SIGSTOP);
     $below = [];
-    foreach (explode("\n",(string)shell_exec('ps -A -o pid= -o ppid= 2>/dev/null')) as $line) {
+    // Linux images often have no ps, and macOS has no /proc.
+    foreach (glob('/proc/[0-9]*/stat') as $path) {
+        $stat = (string)@file_get_contents($path);
+        // The name of the program, in parentheses, can have any character.
+        if (sscanf(substr($stat,(int)strrpos($stat,')')+1),' %c %d',$state,$parent)===2) $below[$parent][] = (int)basename(dirname($path));
+    }
+    if (!$below) foreach (explode("\n",(string)shell_exec('ps -A -o pid= -o ppid= 2>/dev/null')) as $line) {
         if (sscanf($line,'%d %d',$child,$parent)===2) $below[$parent][] = $child;
     }
     for ($all = [$pid]; $all; ) {

@@ -37,10 +37,11 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             }
             $read = [];
             // One that closed its end runs its last functions: soon there is a result to ask for.
-            $ending = false;
+            // The longer it takes, the longer the pause: a tenth of the time since then, in microseconds.
+            $ending = 100_000;
             foreach ($children as $i=>$child) {
                 if (!$child['ended']) $read["child $i"] = $child['notify'];
-                elseif (hrtime(true)-$child['ended']<50_000_000) $ending = true;
+                else $ending = min($ending,max(200,intdiv(hrtime(true)-$child['ended'],10_000)));
             }
             foreach ($batches as $index=>$batch) {
                 $read["batch $index"] = $batch['signal'];
@@ -48,7 +49,7 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             }
             $write = $except = null;
             $pause = $waiting ? ($poll ? 2000 : 10000) : ($children ? 100_000 : null);
-            if ($ending) $pause = 200;
+            if ($ending<100_000) $pause = min($pause,$ending);
             // Every slot that is left can be at its end.
             if (!$read) usleep($pause);
             elseif (stream_select($read,$write,$except,$pause===null ? null : 0,$pause)===false) {
@@ -182,6 +183,12 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             throw new \RuntimeException('Expected a named test case');
         }
         caseClock($match[1]);
+        // The first of its functions at the end: the others can hang, and the pool does not see that end while
+        // a program that the case left has this process's connections.
+        $process = getmypid();
+        register_shutdown_function(static function () use ($process): void {
+            if (getmypid()===$process) caseClock('exit');
+        });
         $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;

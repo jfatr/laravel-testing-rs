@@ -25,7 +25,9 @@ function serveBatch($worker, array $streams, $bindings, $context, $suite, string
             if (!pcntl_fork()) { sleep(2); file_put_contents('forked','it went on'); sleep(20); }
             pcntl_wait($status);
         }
-        if ($case==='case_exits') register_shutdown_function(static fn()=>sleep(20));
+        // Its end cannot be seen on the connections: the program has them too.
+        if ($case==='case_leaves') exec('sleep 20 > /dev/null 2>&1 &');
+        if ($case==='case_leaves' || $case==='case_exits') register_shutdown_function(static fn()=>sleep(20));
         caseClock(null);
         fwrite($streams[1],"done $case\n");
     } while (($next = fgets($streams[0]))!==false && ($case = trim(explode(' ',$next)[2])));
@@ -130,10 +132,11 @@ fn what_a_late_case_forked_ends_with_it() {
 
 #[test]
 fn a_process_that_hangs_at_its_end_does_not_stop_the_others() {
-    let cases = r#"[["case_exits","case_other"],["case_last"]]"#;
-    let (answers, errors) = run("shared", cases);
-    assert_eq!(
-        answers, "reuse, done case_exits, done case_other, reuse, done case_last",
-        "{errors}"
-    );
+    for case in ["case_exits", "case_leaves"] {
+        let cases = format!(r#"[["{case}","case_other"],["case_last"]]"#);
+        let (answers, errors) = run("shared", &cases);
+        let expected = format!("reuse, done {case}, done case_other, reuse, done case_last");
+        assert_eq!(answers, expected, "{errors}");
+        assert!(errors.contains("TIMEOUT exit 1\n"), "{errors}");
+    }
 }
