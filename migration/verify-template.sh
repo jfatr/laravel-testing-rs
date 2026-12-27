@@ -691,7 +691,7 @@ grep -q 'replacement lock.*Laravel will migrate' run.log || { cat run.log; exit 
 cp traits.json damaged.json
 expect traits 2 --timings traits.json --workers 1 tests/Feature/Traits
 expect traits 0 --timings sequence.json --workers 1 tests/Feature/Sequence
-[[ $(cut -d' ' -f1 traits.migrations.order | paste -sd '') == ABCD ]]
+[[ $(cut -d' ' -f1 traits.migrations.order | tr -d '\n') == ABCD ]]
 [[ $(cut -d' ' -f2 traits.migrations.order | sort -u | wc -l) -eq 1 ]]
 grep -q 'Application::for_body()' translated/Feature/Sequence/ATest.rs
 echo 'Verified refresh, commit, refresh and truncation in order with shared fixture startup'
