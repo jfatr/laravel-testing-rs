@@ -53,7 +53,7 @@ $pages=[new BrowserPages([$panel]),[hash('sha256',$panel)]];
 [$report,$rust]=translatePest($operations,null,$pages);
 check(!$report['review'] && $report['generated_declarations']===8 &&
     str_contains($rust,'browser wait failed at PHP line') && str_contains($rust,'browser_script(') && str_contains($rust,'press_sequentially') &&
-    str_contains($rust,'page_errors()') && str_contains($rust,'browser_capture('),'browser operation fixture');
+    str_contains($rust,'first_document_signals(') && str_contains($rust,'browser_capture('),'browser operation fixture');
 [$timed,$probes]=translatePest(<<<'SOURCE'
 <?php
 it('samples alternatives and requires confirmed disappearance',function(){

@@ -297,7 +297,7 @@ onward. Native `TestApp::visit()` callers keep their existing behavior.
 
 `assertNoConsoleLogs()` checks `console.log` calls. Warnings and informational
 messages are allowed. `assertNoSmoke()` also checks JavaScript errors.
-The first document uses Playwright events. Later top-level navigations
+The first document uses the events that the browser driver recorded. Later top-level navigations
 and reloads start with fresh flags for that document.
 
 `script()` and `evaluate()` require JSON-compatible results.
