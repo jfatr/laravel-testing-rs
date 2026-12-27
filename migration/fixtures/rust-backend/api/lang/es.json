@@ -1,0 +1,4 @@
+{
+    "The :attribute field is required.": "El campo :attribute es obligatorio.",
+    "The :attribute field must be a valid email address.": "El campo :attribute debe ser un correo válido."
+}

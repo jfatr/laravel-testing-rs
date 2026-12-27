@@ -1,0 +1,1195 @@
+# Run a translated suite
+
+`cargo laravel-test suite` translates a project's Pest tests to Rust, builds them and runs them
+against the Laravel application with Octane. The binary carries the runner. The project keeps
+`laravel-testing.toml`, an optional hook file and the translated tests.
+
+## Install
+
+Each version tag after 0.4.2 has a [release](https://github.com/jfatr/laravel-testing-rs/releases) with
+the binary compiled for Macs with Apple silicon (`aarch64-apple-darwin`) and its SHA-256 checksum. The
+binary holds the runner's PHP and Rust files, so it needs no checkout of this repository. It still
+needs what a suite uses: PHP, and `rustc` and `rustfmt` to translate and compile the tests.
+`suite` starts no browser. `cargo laravel-test --reuse-browser` and `--prewarm-browser` do, with the
+Playwright driver that compiling the tool leaves in the user's cache: install the tool with
+`cargo install` on a machine that uses them.
+
+This downloads and checks it, and compiles the same version when the release has no binary for the
+machine or cannot be reached. A file with another checksum stops the installation:
+
+```bash
+(
+  set -euo pipefail
+  version=0.7.0
+  root="$HOME/.cargo"
+  archive=cargo-laravel-test-aarch64-apple-darwin.tar.gz
+  url="https://github.com/jfatr/laravel-testing-rs/releases/download/v$version"
+  cd "$(mktemp -d)"
+  if [ "$(uname -sm)" = "Darwin arm64" ] && curl -fsSL --fail-early --retry 3 --remote-name-all "$url/$archive" "$url/$archive.sha256"; then
+    shasum -a 256 -c "$archive.sha256"
+    tar -xzf "$archive" cargo-laravel-test
+    # Cargo's record of a copy it installed would describe the downloaded file.
+    cargo uninstall laravel-testing-rs --root "$root" 2>/dev/null || true
+    mkdir -p "$root/bin"
+    mv cargo-laravel-test "$root/bin/"
+  else
+    cargo install laravel-testing-rs --version "$version" --locked --force --root "$root"
+  fi
+)
+```
+
+Cargo does not know of a downloaded binary: a later `cargo install` of the tool needs `--force`.
+
+The checksum file comes from the same release as the binary, so it only finds a damaged download. In
+CI, keep the checksum in the workflow, next to the version, and compare with that one: then a file
+replaced in the release does not run either.
+
+```bash
+echo "$RUNNER_SHA256  $archive" | shasum -a 256 -c -
+```
+
+## A new project
+
+Use a disposable checkout and a dedicated PostgreSQL database. Check the connection and the generated
+database name before running tests. Template creation empties the database. PHP fallback runs trusted test
+code with the permissions of your user.
+
+```bash
+composer require --dev laravel/octane nikic/php-parser:^5
+cargo laravel-test suite init
+cargo laravel-test suite doctor
+cargo laravel-test suite test
+```
+
+Octane is only for the tests: its worker boots the application, and no server starts. The application needs
+no `octane:install`.
+
+`init` writes `laravel-testing.toml` from the project's `phpunit.xml` and `.env` files, puts the Rust tests in
+`tests-rust/` and reminds you to ignore `.laravel-test/`. It replaces no configuration. `doctor` boots the application
+and checks PHP, Octane, the parser, `rustc`, `rustfmt`, the application's key, the database configuration and
+the files that Vite builds, and says what to do about each one that fails.
+
+What a new project meets first:
+
+- The suite needs a database of its own, with a name that says so: a PostgreSQL database ending in `_testing` or `_test`.
+  Review the name and connection before running. Template creation empties that database.
+- A test estimated to generate more than 8 MB of Rust goes to PHP when fallback is enabled.
+- A file whose Rust does not compile stops the build, which names it. Leave it out with `skip` in
+  `[translate]` until that is fixed.
+- A test that waits for ever, such as for a lock that its own transaction holds, would stop the run: `init` writes
+  a `timeout` of 300 seconds for each case.
+- `init` turns `split_isolated` on: only cases that need their own process run alone.
+- A page with `@vite` needs `npm run build` before, as in Pest.
+
+## Run
+
+While you work, run one file or folder. Add as many as you need:
+
+```bash
+cargo laravel-test suite test tests/Feature/Invoices
+cargo laravel-test suite test tests/Feature/Invoices/InvoiceCreateTest.php
+```
+
+If a worker reports only the exception class, run `cargo laravel-test suite test FILE`
+with the affected test file. This phase sets `UNIT_SUITE_DETAILS=1` to show exception
+messages. Other phases set it to `0` because messages can contain application data.
+
+`test` translates the selected tests that changed, compiles them and runs them. A test also changed
+when one of the `[translate]` `sources` or `helpers` that its translation used did: a constant or an
+enum whose value it copied, or the file of a function it calls, for example. `manifest.json` keeps
+their digests; a change to another of these files translates nothing. A test with cases that could
+not be translated depends on all the `helpers`. The paths can leave out `tests/` and `.php`, or name
+the Rust file. It keeps binaries, durations and the cases that failed in `.laravel-test/`, next to
+the configuration. Add that folder to `.gitignore`.
+
+After a run with failures, run only the cases that failed:
+
+```bash
+cargo laravel-test suite test --failed
+```
+
+Add files or folders to run only their failures. A case that failed stays in the list until it
+passes, also when it is skipped or other tests run in between. When a run breaks, for example
+because the database is down, the cases it did not reach are in the list too, until they pass or
+are skipped. A run that cannot translate or select the tests leaves the list as it was. A file
+whose failed case has another name now runs whole, and a case in a group that `phpunit.xml`
+excludes does not run.
+`--failed` does not go with `--tia` or `--tia-record`.
+
+`--retries N` runs the failed cases again in the same command, up to `N` times each, alone and after
+the others. When all of them pass, the command succeeds and prints `FLAKY` with their names; with
+`--report`, they are under `flaky`. A case that is skipped then has not passed. A run that breaks, with
+cases that gave no result, is not repeated, and a retry that breaks fails the command. If a PHP process
+breaks in the same batch as a failed case, the runner sees only the failed case. The retries build in
+`retry`, inside the output folder. It also goes with `pipeline`.
+
+The runner checks each result against the active Rust case IDs planned for its batch.
+A repeated ID or one outside that batch fails the command before retries, even when
+the total matches. Different batches can use the same local ID.
+
+Each suite binary writes verdicts to its own temporary file in the run queue. PHP
+output and assertion messages can still look like results on screen. They have no
+effect on the counts, timings, failure list or retries. After upgrading, rebuild
+old binaries before using `suite run`. A missing results file leaves those cases
+unreported and fails the run. If a binary dies during a write, complete records
+still count for `--failed` and the partial record fails the run. The queue assumes
+trusted tests. Code that deliberately edits files can change the results.
+
+### The order of the cases
+
+A run starts the longest cases first, by the durations of the last ones, so the same command can run the
+cases in another order the next day. To find the cases that depend on the others, shuffle them:
+
+```bash
+cargo laravel-test suite test --shuffle
+cargo laravel-test suite test --shuffle --seed 5120 --workers 4
+```
+
+The run prints the second line, which repeats it. The seed gives the order of the batches and of the cases
+in each one. With one worker they run in exactly that order. With more, each one takes the next case when it
+is free, so which cases share a PHP process also depends on how long they take.
+
+The seed gives the numbers that PHP draws too, with or without `--shuffle`: before each case the runner
+calls `mt_srand()` with the seed, test file and full name including the dataset. Faker, `rand()`, `shuffle()` and `array_rand()`
+then give a case the same values whatever ran before it. Each run takes a new seed and prints it, and
+`--seed` repeats a case that failed by chance. `random_int()`, `Str::random()`, UUIDs and the clock are
+not covered. The same seed works with `--failed`. `--retries` draws other numbers each time.
+
+A case that calls `pcntl_fork()` copies the seeded generator into each child. Their first `mt_rand()`
+draws can coincide even when the parent has drawn nothing yet. With Pest this usually happens only
+once the parent has used the generator. Seed each child explicitly if it needs its own sequence.
+
+`--shuffle` and `--seed` go with `test`, `run` and `pipeline`.
+
+### Which case makes another one fail
+
+When a case fails in the suite and passes alone, ask for the reason:
+
+```bash
+cargo laravel-test suite bisect "tests/Http/Api/ApiCaptchaTest.php: registration requires captcha"
+```
+
+```text
+It failed in that run, after 7 cases in its PHP process and 7 in its worker
+  alone: passes (3.5 s)
+  after the 7 cases in its process: fails (4.3 s)
+  after 3 cases: fails (3.9 s)
+  ...
+tests/Http/Api/ApiCaptchaTest.php: registration requires captcha fails after tests/Http/Profile/ShowTest.php: guest does not see captcha, because of static Symfony\Component\HttpFoundation\Request::$trustedHostsRegexps (not set → [0: '{(?|(?:^(.+\\.)?example\\.com$))}i'])
+```
+
+A part of the name is enough when only that case has it. Each run writes what every worker ran, in order, to
+`orders/` in its output folder, which keeps the last 20 runs. The command takes the newest one where the
+case failed, and repeats on one worker what ran before it with fewer cases each time, first those of
+its PHP process and then those of its worker, which share the databases. Then it compares the state of
+the process before the case with the one after a case that does no harm, and gives the old values back, a few at a
+time, until it knows which one matters. What it cannot give back it lists as possible: rows, sequences,
+files under `storage/`, Redis keys, objects in static properties, handlers.
+
+After a failure with preceding cases, the command runs the case alone again. A new PHP process
+can still see committed rows, files or Redis keys. If the result alone changes, or a repetition gives
+no result, the search stops. A failure alone can also come from an earlier run. Check the starting
+state before repeating the search. Different results with different seeds are observations only.
+
+When the order does not repeat the result, the command lists nearby cases on other workers.
+It also looks for an order that made a case pass when it now fails alone. Records made before
+the change to seeding by dataset need a new run.
+
+The tests have to be the same as in that run. After `pipeline` or `run`, give the same `--output`, and
+`--cache` to compile nothing again. `--order FILE` reads the record of another machine, such as one that a CI
+job keeps.
+
+### Shares
+
+To share a suite among machines, give each one a part:
+
+```bash
+cargo laravel-test suite test --shard 1/3
+```
+
+Each part has whole files, and the parts have about the same number of cases. With `--timings FILE`
+they take about the same time instead, but every machine then needs the same copy of the file: with
+different ones, a test file could be in no part. So with `--shard` the command only reads that file; a
+run of the whole suite without `--shard` updates it. Each part prints the name of its split, which
+`--report` has under `shard`: if two parts have different ones, their results are not the whole suite.
+It goes with `test`, `build`, `run` and `pipeline`, and not with `--failed` or `--tia`. `run` needs what
+`build` made with the same `--shard` and durations, and fails with the build of another part.
+
+For the whole suite:
+
+```bash
+cargo laravel-test suite translate
+cargo laravel-test suite contexts
+cargo laravel-test suite pipeline --output out --timings timings.json
+```
+
+Every command reads `laravel-testing.toml` in the current folder, or the file in `--config`,
+and takes the same files and folders.
+
+| Phase | What it does |
+| --- | --- |
+| `test` | Translates what changed, compiles and runs. |
+| `translate` | Writes one Rust file for each test file, and `enums.rs` with the application's enums that they use. |
+| `contexts` | Writes the PHP class that each test file runs in. |
+| `build` | Compiles the tests. `--cache DIR` keeps the binaries of unchanged batches. After each build it drops the entries no run has used for two weeks and, past `LARAVEL_TESTING_CACHE_MAX_SIZE` (20G by default, 0 for no limit), the least recently used ones. |
+| `run` | Runs the compiled tests. |
+| `pipeline` | Compiles and runs at the same time. |
+| `bisect` | Finds the earlier case that makes one fail. |
+| `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |
+
+Larger groups share a binary and cache each batch as a library. A batch running alone
+can link that library when the generated source, compiler, flags and runtime still match,
+even when the partial run uses a different output directory. Otherwise one invocation of
+`rustc` compiles and links the batch directly. This saves work on successive edits, but
+the next grouped build needs to compile the changed batch as a library. In either case
+the runner checks the list of cases in the executable before a worker can take the batch.
+With LLVM the runtime library omits bitcode because batches link without LTO. This reduces
+both the disk space and the bytes verified on a cache hit. Forge keeps its default flags
+because disabling bitcode produced a larger library with Forge 0.2.3 on Linux x86_64.
+The build keeps libraries and their sidecars in a temporary directory until linking
+finishes. The cache keeps its own links or copies of reusable libraries. Count hard links
+once when measuring the output and cache together. Existing output from older versions
+is left alone.
+The embedded translator digest is shared only within one invocation. Application inputs are still checked on every run.
+
+## Only the tests a change affects
+
+`--tia`, with any phase, keeps the test files the change can affect and drops the rest before
+anything is translated, compiled or run. It needs no coverage driver.
+
+### The recorded map
+
+`--tia-record --tia-map FILE` loads the runner's own PHP extension, `laravel_tia`, into the
+processes that run the cases, and writes to `FILE` the application functions each test file ran,
+with their lines. The extension is Rust (`migration/tia`, on ext-php-rs): it watches every call of
+a user function of the application (not of its `vendor/`) through the Zend Observer API, gives each
+function an id the first time the process runs it, and reports the ids each case ran, with the file, lines and name the first time,
+so a call costs a few nanoseconds. The runner builds it for
+the PHP it runs the first time (cargo, `php-config` and libclang, about 20 s) and keeps it in the
+cache, with the `php-config` beside that PHP or the one in `PHP_CONFIG`; when it cannot, or that
+`php-config` is of another PHP version, the run goes on, warns and leaves the map as it was. A run with `--tia-record` replaces what
+the map knew of the test files it ran and keeps the others; the map records the commit it ran on. Of the
+others, it forgets those that ran or read a file that changed since the commit the map had: they run,
+and are recorded, the next time.
+The map has the format of `cargo laravel-test tia` ([TIA.md](../TIA.md)), with one `php` binary
+whose tests are the test files.
+
+The extension also records the files each test reads or asks about (`file_get_contents`, `is_file`, a
+`SplFileInfo`, a view Laravel compiles) and the folders it lists (Finder, `scandir`, `glob`), anywhere
+in the repository but `vendor/` and what git ignores. This is how a test that scans the source as text
+is linked to it. The PHP code that `include` loads is not a read: its functions are recorded. Nor
+is what Composer looks for, or the lines Sentry copies around each call of a stack. The files
+the application opens while it boots are kept apart, since every test repeats it. A test that runs a
+function also depends on what that function read for another test, which a static property can keep
+for the rest of the process.
+
+`--tia --tia-map FILE` selects with the map, by line as `cargo laravel-test tia` does: a changed
+line inside a function selects the test files that ran that function (the innermost one: a closure
+inside a method only selects the tests that ran the closure); a line outside every function (a
+constant, a property, an import) selects the test files that ran any code of the file. The test
+files that name the file's class themselves run as well, since reading a constant runs no code of
+its file. Lines that are blank, comments or namespace imports (`use` at the start of the line; a
+trait's indented `use` counts) run nothing: the code that starts using an import changes too. In a file
+with a string of several lines they count, since they may be part of it.
+
+Whatever the changed lines are, comments included, these test files run too:
+
+- those that read the changed file, inside the application or elsewhere in the repository;
+- when the file is new or deleted, those that listed a folder above it;
+- on any change, those that started a process (`grep`, `git`), which can read any file unseen;
+- those the map does not know, and those with a case that failed or did not run when it was recorded.
+
+`tia_granularity = "file"` in `laravel-testing.toml`, or `--tia-granularity file`, selects by file
+instead, as Pest does: any change to a file the map knows selects every test file that ran code of
+it (imports and comments still select nothing). The default is `"function"`.
+
+### The source graph
+
+A changed file no case ran (an interface, an enum, a class only its constants are read from, a
+view, a fixture), and any change when there is no map, is placed by a graph of the application's
+source, read in Rust:
+
+- A PHP file points at the files of the classes it names (imports, `new`, `::class`, attributes,
+  type hints, class strings), at the views and translation files its strings name, and at what
+  Laravel resolves by convention: a model's factory, policy and observer, an event's listeners.
+- Providers and configuration link the classes they pair, such as an event and its listeners or an
+  interface and its binding.
+- `php artisan route:list --json` links a test to the controllers, middleware and JSON:API schemas
+  of the URIs and route names its strings name (`"api/v1/policies/{$id}"`, `route('claims.index')`).
+- A test that calls `artisan('records:purge')` reaches that command; a file under `tests/` or
+  `resources/` that is not PHP reaches the files whose strings name it.
+
+The graph does not know which files a test reads. Without a map, the tests whose code, or a helper
+under `tests/` that they name, reads files, lists folders or starts processes run on any change; what
+`tests/TestCase.php` or the application itself reads is not seen. The graph also reaches far more than
+the map does: use it as the fallback, not as the selection. A map of version 0.5.0 or earlier has no
+reads and counts as no map, with a warning: record it again.
+
+### What changed
+
+`git diff` from the commit the map was recorded on, when the branch contains it, else from where
+the branch left its base (`TIA_BASE`, else `origin/$GITHUB_BASE_REF`, else the remote's default
+branch), with the uncommitted and untracked files. A changed Rust test stands for its PHP test file.
+Paths given as well narrow the selection. `--changed FILE` gives the changes instead, relative to
+the application: a unified diff (`git diff -U0 --relative`) with its lines, or one path per line,
+each changed on every line.
+
+```text
+TIA: 37 of 4027 test files to run (1.9 s)
+TIA: full suite — the change touches the application's wiring (config/queue.php) (0.1 s)
+TIA: full suite — no recorded test reads production.Dockerfile (0.1 s)
+TIA: the change affects no test; nothing to run
+```
+
+The whole suite runs when nothing can place the change: configuration, providers, bootstrap,
+routes, migrations, seeders, `tests/Pest.php`, composer, `phpunit.xml`, `.env.testing`, the JSON
+translations, a deleted PHP file, a changed file neither the map nor the graph reaches, any other
+file of the application's folder that no recorded test reads (a Dockerfile, a guide), one the
+application reads when it boots, this configuration and its hooks, any other
+file of the Rust tests but `manifest.json` and the answers of Pest, or no common history with the base. The line says which
+file it was. A changed file of the repository outside the application's folder that no recorded test
+reads selects nothing. `suite impact` prints the selection and stops.
+
+The log names each test as Pest does. A failure shows its line of the test file and the PHP of
+that line. The summary lists the tests of one second or more, the longest first, and the tests
+that did not run because they could not be translated, with the reason, but not those that PHP
+would not run either: a `todo()`, a `skip()` without a condition or a group that `phpunit.xml` leaves
+out. A test that is skipped another way, such as from a helper, is in the list. `--report` writes the 50 longest under `slowest` and the others under `untranslated`.
+
+PHP before 8.4.29, 8.5.14 and 8.6.1 can crash, above all on ARM, when several processes fill
+OPcache at the same time: update it. If PHP crashes, the run says so with the signal.
+
+`suite test` of files whose tests are all skipped, or in a group that `phpunit.xml` leaves out,
+says that there is nothing to run and ends well.
+
+`suite test` also keeps what the translator reads from `helpers` and `sources` in
+`.laravel-test/translator.index`, if reading them takes long. Any change to those files, to PHP or
+to the translator makes it anew, and it can be deleted at any time.
+
+PHP keeps the translator and its parser compiled in `.laravel-test/translator/`, in OPcache files of
+that folder alone, about 14 MB. An update of the tool or of the application's packages uses another
+folder, and one without use for two weeks goes. It can be deleted at any time: do it after editing a
+package by hand in a way that keeps the file's date.
+
+`suite test` and `suite rust` keep the contexts map up to date. What Pest answered for each test file
+(its test case, its traits and its tests in excluded groups) is beside the map, in a file with its name
+and `.answers.json`. A run asks again for the tests that changed and writes the map from all the answers, so a
+new test runs without `suite contexts`. Commit both with the tests. Without the answers, as in the first
+run or after an update of the tool that changes the question, the run asks for all the test files, so
+all of them must load.
+
+A change to `phpunit.xml`, to `composer.lock` or, in `tests/`, to `Pest.php`, `TestCase.php`,
+`Helpers.php`, `Expectations.php` or the folders `Helpers/` and `Expectations/` refreshes all the
+answers. The lock file travels with the answers, even when Composer installs the
+packages in a different folder: install them before the run. Run `suite contexts` again after a
+change to another base class, to another file that calls `uses()` for others, such as one that `Pest.php`
+or Composer includes, or to dependencies outside the lock file. `uses()` and groups that depend on the machine, such as
+`if (getenv('CI'))`, are not supported: the answers of one machine are used on the others.
+
+`--timings` keeps each case's duration, so the next run
+starts the longest ones first. Use it: without it, one long case can extend the run. A duration
+belongs to its test file and case, so a run of some files, as `--tia` makes, uses what the whole
+suite learned, and the other way round. A profile written by 0.4.3 or earlier is started over.
+Several runs can share the file: each one adds its durations under a lock, the file `<FILE>.lock`
+that stays beside it.
+
+The run shows each batch's results as it ends. The tests of small folders share a batch when
+they run the same way, so the build compiles and starts fewer of them. Each batch compiles as a
+library, and one binary links about 16 of them: macOS checks every new executable the first time
+it runs, one at a time for the whole machine, which made a binary per batch slow to build. Each
+batch's `run` is a hard link to its binary, which runs the batch named by its folder.
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `root` | required | The Laravel application. |
+| `tests` | `.` | The folder of the Rust tests. |
+| `database` | required | `DB_DATABASE`. Use `test` or `testing` as the last word, optionally followed by `.sqlite`, `.sqlite3` or `.db`. SQLite also accepts `:memory:`. |
+| `databases` | `[database]` | The databases that each worker gets a copy of. |
+| `contexts` | `contexts.php` in `tests` | The map with the PHP class that each test file runs in. The runner writes it. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
+| `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
+| `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
+| `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
+| `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
+| `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (45–71 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.100.1 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
+| `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
+| `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
+| `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
+| `unprepared` | `true` | Send queries without server-side prepared statements. |
+| `hooks` | none | A PHP file that returns `boot`, `prepare`, `pool`, `application` and `open` closures. |
+
+The test files are those of the `<testsuites>` of `phpunit.xml`, `phpunit.dist.xml` or `phpunit.xml.dist`, and
+the usual `tests/**/*Test.php` files. Module paths support `modules/**/tests` (zero or more levels).
+Explicit `<file>` entries and custom suffixes ending in `.php` add files. Absolute paths, `.`,
+parent paths and other suffixes cause an error. The XML must be UTF-8.
+Suite selection ignores `<exclude>`, `prefix`, `phpVersion` and `defaultTestSuite`.
+Naming `tests/Browser` or the entire `tests` directory in the XML includes matching browser files.
+The Rust of a file outside
+`tests/` keeps its whole path. As in PHPUnit, an `<env>` leaves a variable that the shell has, unless it has
+`force="true"`, and a `<server>` replaces it.
+
+`[translate]` says what the translator reads, and what happens to what it cannot translate:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `helpers` | `[]` | Files with Pest's configuration, data sets and functions of the tests. Globs are allowed. |
+| `sources` | `[]` | Folders of the code whose constants, enums and traits the tests use. |
+| `preserve_inactive` | `false` | Keep the tests that Pest always skips, as skipped ones. |
+| `skip` | `[]` | Test files to leave out of the translation. Globs are allowed. |
+| `untranslated` | `"skip"` | A test without a translation has only its name and the reason in the summary: run it with Pest. With `"php"`, it runs whole in PHP, with the others. |
+
+With `untranslated = "php"`, tests left out of translation by `skip` also run in PHP. Each runs in the
+same processes and databases, in Pest's own class of its file and by PHPUnit's `TestCase::run()`: with the hooks,
+data sets and expected exceptions of Pest. It takes what it takes in PHP. `--report` has them under
+`whole_in_php`, and the summary says how many they are. Browser tests need the server of Pest's plugin.
+Check `untranslated` in the report for their names. In this mode Pest inventories every selected file, even when the translator found no problems.
+Missing discovery fails translation. Unreadable data sets and unsupported dependencies produce a failing case so the other tests can run.
+
+A data set that PHP computes, such as `->with(fn () => glob(...))`, has no rows in the source. For the files that
+have one, the translation asks Pest for the names of the rows, and each case takes the values of its row
+from PHP when it runs. When the rows are others by then, the case fails and says to translate the file
+again: `suite translate tests/Feature/ExampleTest.php`.
+
+Cases that change files in the application's folders, such as `resource_path()`, or in a disk of
+`Storage` that is not a fake, run one at a time across test files. Cases acquire their `[[limits]]` permit first. What counts is the code of
+the test, its hooks and its helpers: for files that only the application writes, add a `[[limits]]`.
+
+`[env]` sets environment variables. `[ini]` sets php.ini values for the processes that run cases.
+The runner turns on the tracing JIT (`opcache.jit = "tracing"`, `opcache.jit_buffer_size = "128M"`);
+`[ini]` replaces either value, for example `"opcache.jit" = "disable"`. Before PHP 8.5 both stay off,
+as is said below. A run with less than
+15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
+mode, which can hang PHP 8.5 on ARM.
+
+With PHP 8.5 or later, when there is a `.laravel-test/` folder, as `suite test` makes, a run with less than 40 s of cases keeps
+its PHP compiled in `.laravel-test/compiled/` instead, in OPcache files, and the next run starts from
+them: about 100 MB for a large application. What was compiled before the last change of a file goes at the
+start of each run, also when the file kept its date, and with it what is in a folder that changed: a suite
+that writes directly in `app/` or `database/` has them compiled again in each run. Other packages, PHP extensions or settings use
+another folder, and one without use for two weeks goes. It can be deleted at any time. An `opcache.*`
+value in `[ini]` turns this off. Before PHP 8.5 the first process that compiles a file with
+OPcache misses the warnings of the compiler, which Laravel turns into exceptions: a case could pass
+where Pest fails. The pools run without OPcache there, also in long runs, which can take longer.
+`"opcache.enable_cli" = "1"` in `[ini]` turns it on, with that risk.
+
+PHP looks for unreachable cycles of objects between cases, and not during one: while a case runs, nearly
+all it could look at is in use. A case that holds half of `memory` gets PHP's own collector back at its
+next step. One that fills the rest of it in a single step fails with PHP's `Allowed memory size`: raise
+`memory`, or set `"zend.enable_gc" = "1"` in `[ini]`, which leaves PHP's own collector on for all.
+Until then `gc_enabled()` is false inside a case, where Pest has true.
+
+When `laravel/nightwatch` is installed, the runner sets `NIGHTWATCH_ENABLED=false`, as the `phpunit.xml` of a new Laravel application does:
+Nightwatch would trace every case for an agent that is not there. `phpunit.xml`, `.env.testing` (or `.env`
+without it), `[env]` or the shell can set another value. Pest, when nothing sets it, runs with Nightwatch on.
+
+A `boot` hook can keep the suite database between runs: `Suite::freshTemplate($app, $build, $paths)`
+runs `$build` only when the files under `$paths` changed. A `prepare` hook can copy it with
+`Suite::copyDatabase($pdo, $template, $copy)`, which drops the previous copy once the pools run.
+
+With `[template]`, the runner builds the suite database once and copies it for each worker.
+It supports PostgreSQL, SQLite, MySQL and MariaDB.
+
+```toml
+[template]
+seeder = "Database\\Seeders\\RolesSeeder"
+```
+
+It creates the database when it is missing and runs `migrate:fresh` on it: with that seeder, with
+the default one (`seed = true`) or with none. Everything in `database` is dropped first, and the
+other `databases` are created again where supported. The next runs keep the template while the
+inputs are the same. These include the
+folders of migrations and `database/`, the PHP files loaded by the end of the build, `.env`,
+`config/`, `.env.testing`, `composer.lock`, `vendor/composer/installed.json`, `[env]`, the `<env>` values of `phpunit.xml`, the shell's for the
+names of these files, the PostgreSQL role or MySQL/MariaDB account, the PHP version and the loaded ini files. Of `phpunit.xml` and the shell, not
+what only says how to reach the server: `DB_HOST`, `DB_PORT`, `DB_SOCKET`, `DB_DATABASE` and
+`DB_PASSWORD`. A name whose value is new on every run, such as a CI job's token, builds it again
+each time. Another variable of the shell does not count, nor do these files when they are named
+pipes. Name one that a migration or a seeder reads in `[env]`, which gives it a fixed value, or in
+`phpunit.xml`, where the shell's wins. Name in `paths` what a seeder reads elsewhere, such as a JSON
+file. The runner compares the inputs before and after the build. When a file changed since PHP
+started, including in the same second, it leaves the template unmarked and the next run rebuilds it.
+Dates that a seeder takes from the clock stay as they were built. The copies are made at the
+same time and replace Laravel's parallel testing callbacks: a variable or folder that those prepare
+goes in `[env]` or in a hook. A `prepare` hook replaces the copies.
+
+Without a template or custom preparation hook the runner tries to create missing server
+databases for a worker after project process callbacks and before its first case. It leaves existing databases in place.
+
+#### MySQL and MariaDB
+
+Use a dedicated local test server. Names such as `testing` and `shop_testing` are accepted.
+For example, set `database = "shop_testing"` at the top level and `DB_CONNECTION = "mysql"`
+in `[env]`. Grant the test account all schema privileges on the suite database and on
+`shop_testing_test_1`, `shop_testing_test_2` and so on. The runner replaces these databases.
+Keep other clients away for the whole run, including background jobs started by tests.
+No access to the data directory, global privileges or server plugins is needed.
+With `[template]`, a dedicated session holds a server-wide `GET_LOCK` for the database name
+through the entire run. The controller prints its PID and MySQL session number. A competing
+run reports that session and stops before touching the databases, even through a host alias.
+This advisory lock only coordinates cooperating runners on the same server. If the lock
+session disconnects, the server releases it and a second run can start while the first is
+still using the databases.
+
+Only with `[template]` does the runner redirect named MySQL, MariaDB and SQLite connections
+whose URL selects the suite database. MySQL and MariaDB aliases follow the server's
+`lower_case_table_names` setting. Redirection happens after application boot. Rows inserted
+by a provider at boot through such a URL go into the suite database and can reach other
+workers. Avoid these writes. The default connection must use the configured database without
+a URL.
+
+MySQL and MariaDB migrate the suite database once. Between runs the runner checks the build
+inputs and the database itself against a mark in `storage/framework/testing/mysql-*.template`.
+The mark holds a digest and the names of the files checked. No application table is reserved.
+A missing mark, a changed definition, next id or seed row, or a new configuration causes a rebuild.
+If the directory is unwritable, reuse still works within the run. Each worker uses a private
+connection to replay `SHOW CREATE TABLE` in its own schema. This keeps foreign keys, table
+options, indexes, partitions, comments and column definitions. `CREATE TABLE ... LIKE` loses
+foreign keys. With foreign key checks off in that session, `INSERT ... SELECT` copies the rows,
+including Laravel's migration history, explicit zero ids and invisible columns. Generated columns
+are recomputed. The runner checks the result before letting Laravel skip a migration.
+
+With hundreds of simple tables, copying and checking can take longer than migrating.
+The runner reports once per run if a worker copy with verification or a refresh check with
+repairs takes longer than the measured `migrate:fresh` that built the template. The mark
+keeps this time for reuse. Concurrent load and changes in server speed affect the comparison.
+Measure the full suite without `[template]` before deciding. No extra migration runs for timing.
+
+Use one database, InnoDB tables and small deterministic seeds. Views, triggers, stored routines,
+events, cross-schema foreign keys, external storage, replicas, multiple suite databases and more
+than 1,024 initial rows in any table fall back to Laravel's migrations. The runner remembers
+a seed above the limit until the build inputs change, so subsequent runs migrate only in the
+workers. A diagnostic on stderr
+also explains when the runner cannot verify the schema. In particular, metadata can hide objects
+from an account with limited grants. The runner checks direct grants for SELECT, SHOW VIEW,
+TRIGGER, EVENT and EXECUTE. Grants through roles alone can lead to a conservative fallback.
+Use `[[fresh]]` for migrations that depend on the name of the database, the worker, time or
+random data. As on the other engines, copying shares the values produced by the template build.
+
+A normal `RefreshDatabase` rollback does **not** give back an auto-increment id. The next case
+in that PHP process sees the gap, just as in Pest. Resetting the counter after every case can
+hide failures. A new process, a commit, or an implicit commit from DDL or `TRUNCATE` can make
+Laravel request another migration. At that boundary the runner checks the worker before boot
+and again when Laravel asks to migrate. It compares definitions including next ids, probes the
+initially empty tables with `EXISTS`, and compares the initial rows of populated tables with a
+bounded read, including duplicates. This catches changes from a second session. It replaces
+changed rows with `DELETE` and `INSERT ... SELECT`, resets counters with `ALTER TABLE`, and
+recreates tables whose definitions changed. A different table list or database collation
+requires a new database. A connection already open on a changed copy can carry session state,
+so Laravel migrates instead.
+This follows Laravel's refresh decisions. A case that commits and opens another transaction
+before teardown can fool Laravel itself. As in Pest, cases split between processes cannot depend
+on the same sequence of ids as a single process.
+
+Each process still boots PHP application state and each case still runs Laravel setup, a
+transaction, application queries and teardown. MySQL connections are opened by Laravel. The
+PostgreSQL options `reuse_postgres` and `unprepared` do not change them. More isolated processes
+mean more refresh checks. Measure `shared`, `cached_boot` and the worker count on the actual suite.
+A tiny suite can spend more time building and checking copies than it saves in migrations.
+
+On a disposable server, measure the cost of syncing redo and the binary log. With
+`innodb_flush_log_at_trx_commit=2` a crash can lose recent commits. `sync_binlog=0` leaves flushing
+to the OS. Starting with `skip-log-bin` removes binary logging and its recovery and replication
+history. Do not use those settings on a shared or valuable server. Size `innodb_buffer_pool_size`
+for the active data and indexes across workers, leaving memory for PHP and compilation. Once the
+working set fits, a bigger pool may save nothing. The runner changes none of these settings.
+
+Run `DB_USERNAME=suite bash migration/verify-mysql-template.sh` against a disposable local service
+with privileges on `testing%.*`. Set `DB_SOCKET` or `DB_PORT` and, if needed, `DB_PASSWORD`. The
+script checks both the SQL copier and the number of migrations in a translated Laravel suite.
+
+#### PostgreSQL and SQLite
+
+Use a direct PostgreSQL connection or PgBouncer session pooling. Replacing a copy requires a
+session lock across several commands. The controller waits up to 30 seconds for an interrupted
+copy at startup. Between cases the worker waits up to 5 seconds, then reports the timeout and
+lets Laravel migrate. Cleanup skips a busy copy and continues with the remaining workers.
+
+PostgreSQL waits for the disk at each commit and for each file of a copy, which are some hundreds. The run
+that builds the template measures that wait, and says so when it takes a millisecond or more: then a server that
+has only test databases runs the suite faster with `fsync = off` and `full_page_writes = off` in its
+configuration, a fifth less time in suites of 40 s with waits of 2 ms. If that machine stops, all the
+databases of the server can be lost, so the runner never changes it. With a fast disk they save nothing.
+
+An application can read a part of its configuration from the database as it boots, as with
+`spatie/laravel-settings`. If the one that boots with the new template has another configuration than the
+one that built it, the runner builds it again. Each build runs in a separate child process so that
+the second seeder starts with the same static state and the controller keeps its own Eloquent connections.
+
+The tables of a PostgreSQL template and of its copies have `autovacuum_enabled = false`. While the rows of a
+case are not committed, autovacuum would record that their tables are empty, and PostgreSQL would then
+take a second for a query that joins some hundreds of them.
+
+With `database = ":memory:"`, Laravel owns the single SQLite connection and migrates it in
+each process. A `[template]` section reports that fallback. No file named `:memory:` is created.
+To share a template across processes, give `database` a file path, absolute or in the application, such as
+`/tmp/shop_testing`, with `DB_CONNECTION = "sqlite"` in `[env]`. A suite whose `phpunit.xml` says `:memory:` can
+run on a file this way, and then its processes do not migrate. The copies are beside it, and so is a file
+with its name and `.template`, which tells what built it. The runner compares the files whole, and copies
+the template's again when a case has changed the worker's. The mark includes the contents of every
+SQLite template. The runner excludes its own files when it scans the application's `database/` folder.
+With persistent SQLite connections, including read connections, Laravel migrates. PHP can reuse a
+handle to the previous file even after Laravel disconnects it.
+
+PostgreSQL copies the contents of a database, including large objects and tables with forced row security.
+When the role cannot compare them, the runner requests a new copy for each refresh. If replacement
+fails, Laravel migrates. PostgreSQL does not copy database-level privileges or settings made with
+`GRANT … ON DATABASE` or `ALTER DATABASE … SET`. Avoid `[template]` if your migrations rely on them.
+
+`RefreshDatabase` and `LazilyRefreshDatabase` do not run `migrate:fresh` on a copy that is still
+what the template held: the case starts with the template's tables and rows. On PostgreSQL, once per process, before
+the application of the case boots and again when Laravel is about to migrate, the runner compares every
+table and the catalogs of each database with the template, row version by row version (some
+milliseconds), and sets the sequences to their first values: cases that rolled back changed nothing
+else. It compares them again only when some transaction of the server has committed since the last time.
+After a case that committed a change, the runner replaces the worker's databases with new copies. When it
+cannot, because the case has already connected to them, Laravel migrates as always. It migrates too when
+`migrate:fresh` could build something else:
+
+- another seeder, `$dropViews` or `$dropTypes`
+- a test case with its own `artisan()` or its own version of the method that migrates, or with a
+  trait in `uses()` that has private members
+- a configuration or a folder of migrations that the test case, `setUp` or the `pool` or
+  `application` hook changes before Laravel migrates: the template has those of the application
+  without them
+- a connection that still selects a suite database after redirection, for example a
+  PostgreSQL URL or a connection added later by an application hook
+- a listener of the migration events, but not of `SchemaLoaded` without a `database/schema` folder:
+  Laravel sends it only after loading a schema file
+- a run with `--tia-record`, whose map links each case to what its seeders run
+
+The `[[fresh]]` files always migrate. Put there a file whose test case changes, before Laravel
+migrates, something else that a migration or a seeder reads, such as a static property: the runner
+does not compare it, and the next cases of that worker can start from the database that it built. `bash migration/verify-template.sh` checks it on a PostgreSQL server of its
+own.
+
+On macOS the runner sets `PGGSSENCMODE=disable` unless the variable is set: libpq otherwise asks
+Kerberos at each connection, which can hang a forked process.
+
+Cases of one file can run at the same time, unlike in Pest. Within one run, workers, forked children and
+fresh PHP cases share a locked clock for `uniqid()`. The runner installs it before loading the
+user's `auto_prepend_file`. Limit the cases that share a fixed file or database:
+
+```toml
+[[limits]]
+file = "tests/Feature/ExportTest.php"
+group = "export-file"
+max = 1
+```
+
+Files with the same `group` share the limit. `tests` restricts it to the named tests.
+
+A case that hangs would hold the run for ever. Give the cases a limit in seconds, with `timeout` in
+the configuration or `--timeout` in the command:
+
+```toml
+timeout = 120
+```
+
+The runner ends the PHP process of a case that passes it, with the processes that it started, prints
+`TIMEOUT` with its name, or `exit` for a process that hangs at its end, and the case fails at the step it
+was in. The others go on. The start of a PHP process has the same limit, apart. The time that a case
+waits for its `[[limits]]` does not. A loop in Rust, which needs no PHP, is not stopped, and neither is a
+query that the database is still running: it can make the next case of that worker wait. There is no
+limit by default.
+
+A file that changes constants or other state of the whole process needs a new one:
+
+```toml
+[[fresh]]
+file = "tests/Feature/ConstantsTest.php"
+```
+
+## Slots
+
+The pools boot while the `prepare` hook copies the worker databases, and each slot starts once its
+own database is ready. The environment variables that the hook sets reach the cases, but not the
+pools' own boot.
+
+When a binary has no more cases to start, it gives its PHP processes back and the next binary
+starts on them. A case's duration does not include the time that it waits for a process.
+
+## What a case can leave to the next ones
+
+The cases of a batch share a PHP process, as the tests of a run share one in Pest, and each has its own
+application. What Pest leaves to the next test, a batch leaves too: static properties, macros, `putenv()`,
+`ini_set()`, the umask, global variables, constants, files, rows that were committed and Redis keys. What
+PHPUnit and Laravel put back goes back here as well: the working directory, the output buffers, the error handlers,
+the time zone, Carbon's clock, the configuration, the container, the fakes and Mockery. A case that
+fails ends its process, so the next one starts in a new one, unlike in Pest.
+
+## Two runs at once
+
+Builds take an exclusive lock on the output folder. Two `suite run` commands can read a build
+at once. Only `test` and `pipeline` accept `--retries`. They also lock `retry/` during retries. Give each run a separate
+`--report` path to keep both reports. A shared path keeps the last report published.
+Concurrent runs need separate databases, except for SQLite `:memory:`, which each process owns.
+The controller locks each name in `databases` on the default server, using the real file path for
+SQLite. It stops if another run on this machine holds any of these locks, even under another user.
+
+What a run writes to the temporary directory goes away with it. When a signal kills the command, its
+folders, `laravel-testing-*` and `suite-*`, stay until a run that starts an hour later.
+
+## Requests are Rust
+
+A translated test says what it asks in Rust, and the backend decides who answers. HTTP requests are
+`app.get(...)`, `app.post(...)`..., and those of laravel-json-api are `app.json_api(resource)`:
+
+```rust
+let response = app.json_api("tags").include_paths(["entityable"]).get(&uri).now();
+response.assert_fetched_one(&tag).assert_is_included("companies", &company);
+```
+
+`suite test` sends them to the PHP application, through its own `$this->jsonApi()` builder and
+`assertFetchedOne()`; `suite rust` sends them to the one in Rust.
+
+The rest of the test is Rust too. Each file declares at its start the classes, methods and functions
+of PHP that it uses, and the test calls them with their names in Rust:
+
+```rust
+classes! {
+    App::Models::Company { factory(); }
+    App::Models::Tag { factory(); }
+}
+methods! {
+    create();
+    label();
+    with_company(company);
+}
+
+let company = Company::factory().create().now();
+app.set_attr("tag", Tag::factory().with_company(&company).create()).now(); // $this->tag
+let other = create!(Tag::factory().with_company(&company) { name: "Urgent" }).now();
+checks.expect(other.attr("company").attr("name")).to_be(company.attr("name"))?;
+for tag in company.attr("tags").now().iter() {
+    checks.expect(tag.label()).not().to_be_empty()?;
+}
+```
+
+A chain of calls runs nothing by itself: it is one PHP expression, which PHP runs when `.now()` asks
+for its value. An exception of PHP fails the test there, and `.result()` returns it instead.
+
+| In PHP | In Rust |
+| --- | --- |
+| `$user->name`, `$user->name = 'Ana'` | `user.attr("name")`, `user.set_attr("name", "Ana")` |
+| `$user->team?->name`, `$user->team ?? 'none'` | `.attr_if_any("name")`, `.or("none")` |
+| `$this->user` | `app.attr("user")` |
+| `$total + 1`, `(string) $id` | `total.op("+", 1)`, `id.cast("string")` |
+| `fn (User $user) => $user->name` | `php_fn!((user: User) => user.attr("name"))` |
+| `function () use (&$total) { ... }` | `rust_fn!(() use (&total) { ... })`, whose body is Rust |
+| `new class($user) extends Catalog { ... }` | `php_class!((&user) extends Catalog { ... })` |
+| `$_SERVER['HOME']` | `Php::constant("$_SERVER").entry("HOME")` |
+| `match ($role) { 'a', 'b' => 1, default => 2 }` | `php_match!(role; ["a", "b"] => 1, _ => 2)` |
+| `is_string(...)` | `Php::callable("is_string")` |
+| `foreach ($rows as $key => $row)` | `for (key, row) in rows.entries()` |
+| A closure with loops | A closure of Rust, `app.register(...)`, that PHP calls |
+| `expect($name)->toBe('x')` | `checks.expect(&name).to_be("x")?` |
+
+`create();` calls `create()` and `with_company(company);` calls `withCompany()`. When two forms of a
+call need two names, the second one says which it is: `owned_by_with(company, value) = "ownedBy";`.
+
+### Classes that only the test has
+
+PHP declares an anonymous class, and the test writes it in Rust:
+
+```rust
+let client = php_class!((&answer) extends Client implements Countable {
+    use FormatsRows { format_row as pub };
+    const LIMIT: "int" = 3;
+    pub calls: "array" = list![];
+    pub fn new(this, private answer: ?"string") {}
+    pub fn send(this, message: Message, max_tokens "maxTokens": "int" = 100) -> "array" {
+        this.attr("calls").append(&message);
+        if (this.attr("answer").op("===", Null)) {
+            RuntimeException::new("no answer").throw();
+        }
+        for (index, line) in (message.attr("lines")) {
+            this.attr("calls").append(&line);
+        }
+        list![]
+    }
+}).now();
+```
+
+Its methods run in PHP. They have their parameters and `this`, and no variable of the test: give the
+class what it needs, as `&answer` here. A type is a class or the text of any other, with `?` before it
+when it can be null. The literal after a name is its name in PHP, when camelCase does not give it.
+A condition and a list have parentheses. `let`, `=`, `+=`, `if`, `else if`, `while`, `for`, `try`,
+`catch (error: Type)`, `finally`, `return`, `continue`, `break` and `unset(...)` are PHP's.
+
+A function with statements is a closure of Rust that PHP calls. Its signature is what PHP sees, and
+its body has the variables of the test:
+
+```rust
+let count = Shared::new(0);
+DB::listen(rust_fn!((query) use (&count) {
+    if text_contains(query.attr("sql"), "\"permissions\"") {
+        count += 1;
+    }
+})).now();
+```
+
+`use (&count)` shares the variable, which is a `Shared`: `count.get()`, `count.set(...)`, `+=` and
+`-=`. Without `&` the closure has its value of that moment, and `use (row as other)` gives it another
+name. A body that ends in `()` returns null, and any other ends in `Ok(value)`. A body that uses the
+test takes it first, `rust_fn!(app, (id: "int") { ... })`, and one with expectations has
+`use (checks)`. A parameter `&items` changes the variable of the caller with `items.set(...)`.
+
+PHP runs these functions, which `php_fn!` writes:
+
+- One expression, `php_fn!((user: User) => user.attr("name"))`: it goes to PHP once, and not back to
+  Rust for each row.
+- One that calls `once()`, which remembers its result by the function that calls it.
+- One that uses `unset` or `echo`, or the `$this` of the object that PHP binds to it.
+- The methods of `php_class!`, whose statements a `php_fn!((...) { ... })` can also have.
+
+What has no form in Rust stays in `php!(app, "...")`: `[$first, $second] = $pair` inside a function
+that PHP runs, a `for` with `continue`, and a loop whose variable the test reads after it. A loop
+within another that checks nothing and does not use `$this` stays there too, since each step would go
+to PHP; `suite rust` evaluates it if it has only `foreach`, `for`, `while`, `do` and `if`, and reaches no
+`break` or `continue`.
+
+## Models in Rust
+
+`models` writes the application's Eloquent models as models of laravel-rust:
+
+```bash
+cargo laravel-test models ../backend ../backend-rust/src
+```
+
+It boots the application, so its environment must name a database that is already migrated; it only
+reads from it. It writes `models/`, `enums.rs`, `dates.rs`, `fake.rs` and `report.json`, and adds no
+`mod` lines to your crate. A file without its first line, `// Generated by ...`, is yours: it stays,
+and the report says so.
+
+| From PHP | In Rust |
+| --- | --- |
+| Columns, casts, enums, `$hidden`, `$attributes` | Typed fields, enums and `Hooks::creating` |
+| `belongsTo`, `hasOne`, `hasMany`, `belongsToMany` | Relationship fields, with their filters |
+| `morphMany`, `morphOne` | `#[has_many]` and `#[has_one]` filtered by the type, by any key |
+| `morphTo` | A method that returns a `Morphable`, the enum of the morph map |
+| Through relations, polymorphic many to many | A method that returns the query |
+| Scopes made of `where` | Functions that return a `Condition` |
+| Factories and their states | `#[factory]` and its methods |
+| A state that runs queries or creates rows | An `async` method that returns `laravel::Result<Self>` |
+| `afterCreating` in a state | `after_creating` |
+| Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
+| Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
+| `creating`, `saving` and `updating`, in closures and observers | `Hooks::creating` and `Hooks::updating`, with the methods and services that they call |
+| `afterMaking` in `configure()` | `Hooks::creating`, for the rows of the factory alone |
+
+`report.json` lists what has no translation, each with its reason: observers, casts to classes,
+accessors and factory values that need a service, the configuration or the session, observers of
+what happens after a write, and states that read what earlier states gave. Nothing is left out without a line there. `difference` marks what is translated and behaves otherwise, such as
+a relation without its order.
+
+Eloquent stores dates in `app.timezone`, and laravel-rust reads and writes UTC. The models hold the
+stored text, `Hooks` writes `created_at` and `updated_at` in that timezone, and `dates.rs` converts.
+An `insert`, an `upsert` or an update of a query runs no hooks: give them `dates::now_as_stored()`. A
+column whose default is `CURRENT_TIMESTAMP` takes the timezone of the connection.
+
+When a factory computes a column from another one, overriding only the second stops with
+`... is computed from its ...: give both`: laravel-rust does not say what a value was overridden with.
+`with_subscription_id(id)` on the factory gives such a column and computes the others again.
+`afterCreating` changes the row and not the model that `create` returned: call `refresh()` to see them.
+A factory with `afterMaking` marks its rows with a date that no row has, `dates::MARK`, in
+`created_at`, `updated_at` and `deleted_at`. The hook of the model takes the mark away and completes
+the row. `insert()` runs no hooks, so it fails with such a factory, and a test that gives the three
+dates turns `afterMaking` off.
+
+An observer is translated whole or not at all. In a hook nobody is logged in, so what it takes from
+`Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
+
+## Against the application in Rust
+
+When part of the application moves to Rust (laravel-rust),
+the same translated files run against it:
+
+```bash
+cargo laravel-test suite rust
+```
+
+`suite rust tests/Feature/UserTest.php` runs the cases of those files, and `--workers 1` runs
+them one after another. The crate holds only the files with a case to run, so another choice of
+files builds its tests again (not the application or the other dependencies). With
+`compile = "all"` it always holds every file of `[rust] tests`: another choice builds nothing, and
+a run with a case to run compiles every translated file, but a large suite takes minutes and
+gigabytes. Two `suite rust` of a project run one after the other. `--tia` chooses the files as it does for PHP, with the map or the
+source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
+the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
+`--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
+
+Nothing in a translated file says which backend it runs on. The suite build compiles it against
+PHP; `rust` compiles it again, with `cfg(rust_backend)`, into a cargo crate in
+`.laravel-test/rust/` that depends on the application's crate. Each case runs inside the Rust
+test application (`laravel::Application::scope`): a request step goes through
+`MakesHttpRequests`, and the steps that PHP answered are answered in Rust:
+
+- **Factories.** `runner/factories.php` reads the application's factories with PHP-Parser and its
+  models with Eloquent (table, key, UUID or ULID keys, timestamps, `$attributes`, `belongsToMany`,
+  `hasMany` and `belongsTo` relations, casts of PHP, Sanctum's token model) and writes
+  `factories.rs`. Each column keeps its PHP above it. Faker calls (`randomElement(Type::array())`
+  of a pure expression too, `bothify`), constants, enums, `X::factory()` parents, `Str::`,
+  `Hash::make` and `state()` translate. Other PHP of the definition (`fn (array $attributes) =>
+  ...`, `now()->addHour()`) runs in the evaluator below, after the given columns, as Laravel runs
+  it, with the class constants it reads written as their values; PHP the evaluator cannot do fails
+  the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
+  database's types without a Rust model.
+- **Steps.** `create!`, `models!`, `assert_database_*`, `actingAs` (a Sanctum token row) and the
+  short PHP snippets of a step (`$this->x = …`, model attributes, `update`, `refresh`,
+  `->relation()->attach()`, `->relation()->create()`, `->relation()->associate()`, `$model->parent`
+  of a `belongsTo`, `->is()`, `Model::create` (without the factory, as Eloquent), `new Model([...])`
+  then `save()`, `Model::factory()->count()->state()->for()->create()`, dates, `json()`/`collect()`
+  of a response, collection methods, `match`, `->{$name}`, casts) are evaluated in Rust. Reading an
+  accessor or another relation of a saved model needs PHP. A constraint a write breaks is a
+  `QueryException`, for `toThrow()`; `sole()` or `firstOrFail()` without a row fails the case, as
+  Laravel's `ModelNotFoundException`. `$this->call($method, $uri, $parameters, $cookies, $files,
+  $server, $content)` sends the server's `HTTP_*` and `CONTENT_TYPE` as headers and the content as
+  the raw body; `$closure->call($this, ...)` calls an arrow function or closure the evaluator reads.
+- **The test case's setUp.** Before each case the helper `TestCase::setUp`, when the helpers file
+  has it, does what the PHP test case's `setUp()` does (`$this->user = ...`).
+- **Encrypted casts.** `encrypted` and `encrypted:array` (and the like) columns are written and
+  read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
+  tests: `suite rust` reads them from phpunit.xml's `<env>`/`<server>`, then `.env.testing` (never
+  `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
+  class of the application is the helpers `Class::set` and `Class::get` (given the value and the
+  column); without them, writing or reading that column needs PHP.
+- **Model events.** `factories.php` lists, for each model, the listeners of its events that are
+  the application's code (observers, closures of its models; vendor listeners are left out) and
+  its global scopes (the application's and SoftDeletes). A write runs the helper of each event,
+  `Task::creating`, `Task::saving`, `Task::updating` (given the columns written and the model, and
+  giving the columns back), `Task::created`, `Task::updated`, `Task::saved` (given the model), when
+  the helpers file has it. A listener without one, and a query of a model with global scopes, are
+  noted and not run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: ...);
+  then it failed: ...`, and one that passes passes.
+- **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
+  reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
+  `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
+  are known.
+- **Functions of the files.** The PHP functions a test file declares (and the shared ones of
+  `helpers.php`) run in the evaluator when it reads all they do, unless a helper of the same name
+  exists: `suite rust` lists their PHP in `PHP_FUNCTIONS`. The evaluator also reads `instanceof`,
+  `isset()`, `throw` as an expression, `parse_url()` with its `PHP_URL_*` components,
+  `parse_str()` and `preg_match()` into their variables, `preg_replace()`, `strtok()`, `strtr()`,
+  `array_unique()`, `base64_encode()`/`base64_decode()`, `str_replace()` with lists and the
+  public constants of the application's classes (`TaskEvent::NOTE`), which `factories.php` lists
+  with its enums.
+  Those functions give what PHP 8.4 gives, or need PHP: `cargo test --test php_functions` compares
+  them with the `php` on PATH over random values.
+- **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
+  (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
+  are the helpers `Class->method`. `new` of another class needs PHP.
+- **JSON:API.** `$this->jsonApi('type')` builds a request: `withData`, `withPayload`, `filter`,
+  `page`, `sort`, `includePaths`, `query`, `withHeader(s)`, then `get`/`post`/`patch`/`put`/
+  `delete`, sent with `application/vnd.api+json`.
+- **Closures.** Arrow functions and `function () { ... }` closures are values: a step may keep one
+  in `$this->make` and call it later, `($this->make)(...)`, or give it to `array_map`, `tap`,
+  `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
+  `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, `unset($list[$key])`, use `? :` and strings with
+  `{$variables}`. A closure that the case's Rust registers (`app.register`) is called the same
+  way. `DB::transaction(fn)` runs the closure as committed; one that throws needs PHP.
+- **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
+  database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
+  `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
+  `get`, `update`, `delete`, `create`, `firstOrCreate`, `insert` and `insertGetId`; `toBase()`
+  updates without `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a
+  `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
+  otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
+  helpers `Model::deleting` and `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the
+  catalog, by the index's name or its columns, and
+  `Model::preventLazyLoading()` changes nothing. `$user->createToken($name, $abilities)` writes a
+  Sanctum token: `->plainTextToken`.
+- **Time.** `freezeTime()`, `freezeSecond()`, `travelTo()`, `travel(5)->minutes()`, `travelBack()`
+  and `Carbon::setTestNow()` move the application's clock (laravel-rust's `travel_to`,
+  `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
+  application in Rust; asserting what slept needs PHP. `Storage::fake('disk')` fakes that disk of
+  the application in Rust, which must define it.
+- **Doubles.** The test doubles of a file (classes it declares) exist only in PHP: declaring them
+  changes nothing here, and a step that uses one needs PHP. So do `resolve(Service::class)` of a
+  PHP service and an MCP server (`Server::actingAs()`), which the application in Rust may not have.
+- **Configuration.** The application in Rust reads its configuration once, when it is created.
+  When a case's `config([...])` sets values that its application was not created with, the case
+  runs again, from the start, in an application created with them (`with_config`); its rows roll
+  back in between. The values that count are the ones set before the case's first request; a
+  value that changes after a request needs PHP. The helpers file maps each PHP key to the Rust
+  configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
+  &Value) -> Result<()>`. `config('key')` and `config()->string('key')` read what the case set;
+  `app.timezone` is UTC, as the steps keep their dates; another key is read by the helper
+  `config`, or needs PHP; `config()->set()` sets as `config([...])` does. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
+  the requests after them, and `$this->json($method, $uri, $data)` sends any method.
+- **HTTP client.** `Http::fake()`, with patterns that answer `Http::response(...)`, a status, a
+  body or an array, and `Http::preventStrayRequests()`, use laravel-rust's client fake; the
+  assertions (`assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `recorded`)
+  read the requests it recorded: `url()`, `method()`, `body()`, `data()`, `header()`,
+  `hasHeader()`. A closure (`Http::fake(fn (Request $request) => ...)`) answers each request the
+  application sends from the case's thread, with what it returns or a failed connection when it
+  throws `ConnectionException`; what it cannot answer fails the case.
+- **Mail, notifications and jobs.** `Mail::fake()`, `Notification::fake()`, `Queue::fake()` and
+  `Bus::fake()` use laravel-rust's fakes, which Bus and Queue share, and `dispatch_sync` records
+  too. laravel-rust lists what they recorded only in their `Debug` output (each record's type,
+  whether it was sent or queued, and the addresses of its mail), which the evaluator reads; a
+  listing it can't read needs PHP. A PHP class names the Rust mailable, notification or job whose
+  type or name ends with its short name (`App\Jobs\SyncTask` and `app::jobs::SyncTask`), so two
+  jobs, two mailables or two notifications of `app/` with one short name need PHP, and so does
+  asking `Mail` or a selection of `Queue` for a name that no mailable or job of `app/` has or
+  extends, such as an alias. The class that a test names is read in full, by the imports of its
+  file. Not told apart are a class outside `app/` and a `#[job(name = "...")]` that ends like
+  another class or is one of laravel-rust's own names. A parent class or an interface names the
+  mailables and jobs of `app/` that extend it, where PHP asks for an instance: the assertions of
+  Mail, `Queue::fake([...])` and `fakeExcept([...])`. The assertions count what the fakes recorded:
+  `assertSent`, `assertQueued`, `assertNotSent`, `assertNotQueued`, `assertNothingSent`,
+  `assertNothingQueued`, `assertNothingOutgoing` and the counts of Mail; `assertSentTo`,
+  `assertNotSentTo`, `assertSentToTimes`, `assertSentToOnce`, `assertNothingSentTo`,
+  `assertSentTimes`, `assertNothingSent` and `assertCount` of Notification, whose notifiable is a
+  model matched by its `email` to the notification's mail addresses (after a change of its `email`
+  the notifications it had are not found, so `assertNotSentTo` passes); `assertPushed`,
+  `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
+  `assertNothingPushed` of Queue and Bus. Each recorded job counts for the fake that PHP would have
+  it in: Bus's when both are faked, and Queue's for the jobs of a batch, which Bus's keeps apart.
+  laravel-rust's fake records every job, also those that `Queue::fake([...])` and
+  `fakeExcept([...])` leave out, and names them without saying what they are, so a case needs PHP
+  when its application dispatched a job that PHP would have run (one the selection leaves out or,
+  with `Queue::fake()`, one that isn't `ShouldQueue`); one whose `#[job(name = "...")]` isn't its
+  class, or a listener that is neither its PHP class nor that in snake case (`send_receipt` of
+  `SendReceipt`); mail, a notification or a listener to the queue with `Bus::fake()` alone; or a
+  unique job before another `Bus::fake()`; and when one of the two is faked after a dispatch. With
+  mail, a notification or a listener in the queue, or a chain that starts with a batch, what asks
+  for every job or for a class that isn't a job of `app/` needs PHP. Two differences aren't seen: a
+  job that the PHP application gives to `Queue::push()` itself, which `Bus::fake()` doesn't have,
+  and one dispatched in a transaction that rolls back, which PHP's fakes have and laravel-rust's
+  don't. A closure in an assertion needs PHP: it reads the PHP mailable or notification, or a job's
+  fields, which the fake doesn't list. `Queue::pushed(Job::class)->count()`,
+  `Mail::sent(...)->count()` and `Mail::queued(...)->count()`, which the translation counts with,
+  are read in a test too; anything else of what those list needs PHP.
+- **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
+  `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
+  A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
+  method of the test case (`TestCase::signIn`), or as a model method (`Invoice->number`).
+  `rust_backend` exports `create`, `create_plain`, `update`, `refresh`, `attribute`, `pivot`,
+  `query_json`, `object`, `plain_object`, `url_encode`, `hmac_sha256_hex`, `encrypt_string`,
+  `decrypt_string` and `php` (to evaluate PHP) for them.
+- **Responses.** The assertions the translator leaves to Laravel's TestResponse
+  (`httpResponse($response)->...`): `assertJsonValidationErrors` (keys, and messages contained,
+  under `errors` or another key) and `assertJsonPath` run in Rust, and so do laravel-json-api's
+  (`apiResponse($response)->...`): `assertFetchedOne`, `assertFetchedMany`,
+  `assertFetchedManyInOrder`, `assertFetchedNone`, `assertErrorStatus`,
+  `assertCreatedWithServerId`, `assertIncluded`, `assertDoesntHaveIncluded` and `assertExactMeta`,
+  with the status, the media type and the expected members as subsets of the document's, and a
+  model given as the identifier of `jsonApi('type')`. A failed assertion fails the case; it is
+  not PHP to run.
+
+A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
+the Rust application does not serve answers 404, as it would in production: a case that asserts
+that 404 passes without testing anything, so leave it out of `cases` until the route exists. Use
+`cases` to run the cases that pass. The PHP of a step is evaluated recursively in a debug build,
+so tests run with a 16 MiB stack (`RUST_MIN_STACK`) unless the environment sets one.
+
+```toml
+[rust]
+crate = "../api-rust"
+helpers = "rust/helpers.rs"
+tests = ["tests/Feature/Invoices"]
+cases = ["InvoiceSearchTest__it_finds_"]
+
+[rust.env]
+APP_KEY = "base64:..."
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `crate` | required | The application's crate, relative to the configuration. Its library is `app`. |
+| `application` | `app::testing::configure` | The function that returns its test `ApplicationBuilder`. |
+| `helpers` | none | The Rust helpers file. |
+| `tests` | required | The test files and folders that run against it. |
+| `cases` | all | Only the cases whose Rust test name contains one of these. |
+| `compile` | `"selected"` | The test files in the crate: those with a case to run, or `"all"` of `tests`. |
+| `schema` | `pg_dump --schema-only` of `database`, without `migrations` | SQL that creates the tables of its test database. See below. |
+
+The default schema leaves out Laravel's `migrations` table with its sequence and constraints:
+laravel-rust creates its own, always with that name, before it loads the schema. Laravel's table
+stays when `config/database.php` gives it another name, since nothing collides. A `migrations` table
+with columns other than `id`, `migration` and `batch` is the application's own and stays too: the
+cases then fail with `relation "migrations" already exists`, because laravel-rust needs the name.
+A `schema` file is loaded as it is, so it must not create `migrations`. The raw output of `pg_dump`
+does not load: it has commands for `psql` and empties the `search_path`.
+
+A failure ends with the case's last request, `[last request: GET /api/users]`, which names the
+route when the application in Rust does not serve it.
+
+`[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
+of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
+`Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
+dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
+unoptimized, and a case runs several times faster than in a debug build. The cases share one
+Tokio runtime. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
+laravel-rust rebuilds its test databases whenever the crate that calls `migrations!` recompiles,
+so they last until the schema changes, not until the next translation. The application reaches
+PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
+when a case's application closes its connection, the relay rolls the session back, runs `DISCARD
+ALL` and keeps it for the next connection to the same database, so a case does not start a server
+process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
+Only PostgreSQL is supported.
+
+A case's rows are in a transaction, so they go when the server closes its connection. laravel-rust
+opens another one and, since 0.5, repeats the query that was running, so the application goes on
+with empty tables and no error. The relay sees the server close it, and the case fails instead of
+passing without its rows. With `LARAVEL_TEST_NO_RELAY=1` nothing notices.
+
+The application in Rust answers in its own language: give `APP_LOCALE` in `[rust.env]` when the PHP
+tests expect another than English, and translate laravel-rust's messages in the crate's
+`lang/<locale>.json`.
+
+`bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
+of its own, and checks that the cases with a wrong count of a fake fail on both.
+
+## PHPUnit conditions
+
+A standalone Rust body skips PHP when the file has no mapped class or only inherits
+Laravel's default fixture. Extra traits, custom setup or teardown, PHPUnit conditions,
+Pest hooks and project application or open hooks keep the fixture active.
+Regenerate the translations and context map with `suite test` after upgrading.
+The Rust application backend has no PHP fixture.
+
+The worker uses the installed PHPUnit's ordered lists for `#[Before]`, `#[PreCondition]`,
+`#[PostCondition]` and `#[After]`, including inherited methods and traits in Pest's
+declaration order. It keeps the default positions of `setUp()` and `tearDown()` even
+when older PHPUnit versions list an attribute on the same method again. Forked workers
+inherit the pool's method lists for the classes loaded there.
+
+Pest runs the global and file `beforeEach` inside setup. The runner's project `open`
+hook runs between those two. Preconditions follow setup. Only a successful body reaches
+PHPUnit's checks for unmet expectations and then the postconditions. These can still
+see the body's database rows. Pest's global and file `afterEach` run in that order
+before Laravel's `tearDown()`, including the callbacks that roll transactions back.
+The first cleanup request marks the end of the body, even for a mock created by its
+last call. Objects with destructors lose the bridge's strong reference at this point.
+Objects retained by the test remain available to cleanup. Without an output expectation,
+capture lasts through teardown. Unexpected output goes to stderr and an unbalanced
+buffer alone does not fail the case.
+
+A skipped or incomplete fixture counts as skipped in the batch. Cleanup still runs.
+For skips in teardown the runner follows the installed PHPUnit version. These fail
+in PHPUnit 12 before 12.5.43 and PHPUnit 13 before 13.4.6.
+In those older releases a teardown assertion also replaces an incomplete result.
+Pest runs the parent teardown in a finally block, so an error there replaces an
+error from the global afterEach. A higher-priority After hook can stop the list
+before it reaches that block.
+
+The translated file afterEach reports errors separately from PHP. It can fail a
+case that Pest keeps incomplete, or report a failure that a later skip or incomplete
+in tearDown would replace in recent PHPUnit. The translated cleanup can also run
+after a PHP hook has stopped the native hook list. When a base class calls
+`expectException()` during setup, an exception thrown by the translated body can
+still fail the case even if it matches. The PHP fixture does not catch exceptions
+across the Rust body boundary.
+The worker uses PHPUnit internals for hook
+metadata and expectations.
+This does not run PHPUnit's class-level hooks or its full event and reporting system.
+
+`bash migration/verify-conditions.sh` compares a disposable Laravel application on
+SQLite with Pest, including deliberate failures. Pass `4.7.5` or `5.0.0` to check the
+older PHPUnit versions those releases require. CI also runs
+`php migration/test-lifecycle.php` against the installed PHPUnit, comparing
+single faults and pairs across the PHP hook lists.

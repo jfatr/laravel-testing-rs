@@ -1,0 +1,3 @@
+[[inputs]]
+paths = ["php/**", "tenancy/**", "laravel-test.toml", "migration/**", "baseline/tests/**"]
+tests = ["*::php"]

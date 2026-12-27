@@ -1,0 +1,33 @@
+{
+    "module_roles": [
+        "browsingAsMember"
+    ],
+    "admin_roles": [
+        "browsingAsAdmin"
+    ],
+    "platform_roles": [
+        "browsingAsStaff"
+    ],
+    "platform_enum": [
+        "App\\Enums\\StaffRole",
+        [
+            "ADMIN",
+            "SALES"
+        ]
+    ],
+    "admin_fixtures": [
+        "createAdmin"
+    ],
+    "session_kind": [
+        "frontendSession",
+        [
+            "session",
+            "account",
+            "kind"
+        ]
+    ],
+    "observations": {
+        "frontendActiveAccount": "entity",
+        "frontendOwnsAccount": "owner"
+    }
+}

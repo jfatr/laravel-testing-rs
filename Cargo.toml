@@ -1,0 +1,113 @@
+[package]
+name = "laravel-testing-rs"
+version = "0.8.0"
+edition = "2024"
+license = "MIT"
+description = "Laravel test sessions, Pest migration and a Cargo test runner for PHP and Rust"
+repository = "https://github.com/jfatr/laravel-testing-rs"
+rust-version = "1.99"
+include = [
+    "/src/**", "/README.md", "/TIA.md", "/LICENSE", "php/pool-router.php",
+    "migration/unit/**",
+    "migration/browser-accessibility.rs",
+    "migration/browser-compiler.php",
+    "migration/browser-context.php",
+    "migration/browser-ops.php",
+    "migration/browser-ops.rs",
+    "migration/browser-page.php",
+    "migration/browser-poll.php",
+    "migration/browser-runtime.rs",
+    "migration/compiler.php",
+    "migration/page-amount.php",
+    "migration/page-blobs.php",
+    "migration/page-reads.php",
+    "migration/page-scripts.php",
+    "migration/page-select.php",
+    "migration/pest.php",
+    "migration/audit.php",
+    "migration/batch.php",
+    "migration/browser-setup.php",
+    "migration/cases.php",
+    "migration/compare.php",
+    "migration/groups.php",
+    "migration/junit.php",
+    "migration/known.txt",
+    "migration/migrate.php",
+    "migration/models.php",
+    "migration/models/*.rs",
+    "migration/models/deeds.php",
+    "migration/pages.php",
+    "migration/unit.php",
+    "migration/unit-batch.php",
+    "migration/unit-check.php",
+    "migration/unit-bench.php",
+    "migration/unit-audit.php",
+    "migration/unit-build.php",
+    "migration/mobile.mjs",
+    "migration/mobile/*.mjs",
+    "migration/octane.php",
+    "migration/source.php",
+    "migration/runner/*.php",
+    "migration/tia/extension.toml",
+    "migration/tia/extension.lock",
+    "migration/tia/src/**",
+]
+
+
+[lib]
+name = "laravel_testing"
+
+[[bin]]
+name = "cargo-laravel-test"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite"] }
+laravel-browser-rs = "0.5.0"
+laravel-testing-macros = { path = "macros", version = "0.1.1" }
+tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+toml = "1"
+clap = {version="4", features=["derive", "env"]}
+globset = "0.4.22"
+rustc-demangle = "0.1.28"
+sourcemap = "9.3.2"
+anyhow = "1"
+axum = "0.8"
+reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
+rustls = {version="0.23", default-features=false,features=["aws_lc_rs","std"]}
+
+[dev-dependencies]
+# Stops the clock in the tests that wait.
+tokio = { version = "1", features = ["test-util"] }
+regex = "1"
+
+[features]
+octane-lab = []
+# Compiles tests/mobile.rs, which runs in a simulator or an emulator.
+mobile-lab = []
+
+# The suite build compiles migration/unit as its own crate, which exports the macros.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)"] }
+
+[[test]]
+name = "contract"
+required-features = ["octane-lab"]
+
+[[test]]
+name = "isolated"
+required-features = ["octane-lab"]
+
+[[test]]
+name = "mobile"
+required-features = ["mobile-lab"]
+
+[[test]]
+name = "recovery"
+required-features = ["octane-lab"]

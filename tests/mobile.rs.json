@@ -1,0 +1,2396 @@
+{
+  "sources": {
+    "data.e2e.ts": "64b60032244ebf47612f7c152a333e21e9485eb374d9ebddb1f88e4b50a75a8b",
+    "given.e2e.ts": "f8ebb4ba80b74ff255a839a635d82f47868ce7cd315f5fcab8c3668f80c54891",
+    "groups.e2e.ts": "7faebabd0a9d0f8785c7d0f818520138a215bbb900a4467c403f9275b6d50da8",
+    "hooks.e2e.ts": "ae9f77ca0d61d8bbacc11e719f800c97596915cc3b8e71f375de9c0fa8319543",
+    "loads.e2e.ts": "8f8ec3a46e1b79ea3097032f859e5de1d0006dc58343fee178a1284b2ea65884",
+    "made.e2e.ts": "ac447471b26314328bb8e00d8ab9c8da2a74bd82146aed48de652aa2e0b0f1d2",
+    "needs.e2e.ts": "f6bfceb9e19720f276fed1fa67825ee3853fb0e65a47e74d85d3124155797737",
+    "only.e2e.ts": "0dcfa45d4ca425173132094b98cd5ce0ee22c97247ae1d343f262f4165199fbe",
+    "review.e2e.ts": "55ca38e63979e5d8508f37ba9c5c8e19ebab1050750bffefaf38680e09079304",
+    "skipped.e2e.ts": "70c93ac0625197cb20bd7434283684239d4567a5f4179156eda274138c91628f",
+    "table.e2e.ts": "98eacae5a4397cc7a1bb787eca871bc197c705d047c688ded617ce25c2086ea2"
+  },
+  "by_file": true,
+  "suite": "mobile",
+  "review": 165,
+  "cases": [
+    {
+      "file": "data.e2e.ts",
+      "line": 7,
+      "source": "test('makes its data and reads what the app stored', async ({screen}) => {\n  const api = await openApi();\n  let articleId = '';\n  const created: [string, string][] = [];\n  try {\n    articleId = await api.createArticle('Silla', 12.5);\n    const {id, orderNumber} = await api.createOrder({articleId, paidBy: 'card'});\n    created.push(['orders', id]);\n    await screen.getByText(orderNumber).tap();\n    await screen.getByText('Reembolsar').tap();\n\n    expect(await api.storedOrder(id)).toEqual({status: 'refunded', lines: 1, note: null});\n    const refund = await api.refundOf(id);\n    expect(refund).toMatchObject({total: 12.5});\n    await screen.getByText(refund?.number ?? '').tap();\n    await expect.poll(() => api.hasOrdersIn(2026), {timeout: 20_000, interval: 1_000}).toBe(false);\n  } finally {\n    for (const [type, id] of created.reverse()) await api.remove(type, id).catch(() => {});\n    if (articleId) await api.remove('articles', articleId);\n    await api.close();\n  }\n})",
+      "pest_name": "makes its data and reads what the app stored",
+      "rust": "data_e2e::it_makes_its_data_and_reads_what_the_app_stored",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 30,
+      "source": "test('reads fields of unknown type', async ({screen}) => {\n  const api = await openApi();\n  await screen.getByText('Borrar').tap();\n  const names = (await api.findArticles('Silla', true))\n    .filter((article) => Number(article.attributes?.price) === 12.5)\n    .map((article) => String(article.attributes?.name ?? ''));\n  expect(names).toEqual([]);\n  const any = await api.hasOrdersIn(2026).finally(() => api.close());\n  expect(any).toBe(true);\n})",
+      "pest_name": "reads fields of unknown type",
+      "rust": "data_e2e::it_reads_fields_of_unknown_type",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 41,
+      "source": "test('cancels what it sent', async ({screen}) => {\n  try {\n    await screen.getByText('Enviar').tap();\n    expect(await cancelShipments()).toContain({status: 'sent', branch: 'new'});\n  } finally {\n    await cancelShipments();\n  }\n})",
+      "pest_name": "cancels what it sent",
+      "rust": "data_e2e::it_cancels_what_it_sent",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 50,
+      "source": "test('goes on after it removes something', async ({screen}) => {\n  const api = await openApi();\n  const id = await api.createArticle('Banco', 3);\n  try {\n    await screen.getByText('Banco').tap();\n  } finally {\n    await api.remove('articles', id);\n  }\n  await screen.getByText('Sin artículos').tap();\n})",
+      "pest_name": "goes on after it removes something",
+      "rust": "data_e2e::it_goes_on_after_it_removes_something",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 61,
+      "source": "test('keeps what it reads and makes at the end', async ({screen}) => {\n  const api = await openApi();\n  let left = 0;\n  try {\n    await screen.getByText('Banco').tap();\n  } finally {\n    left = (await api.findArticles('Banco')).length;\n    await api.remove('articles', '2');\n  }\n  expect(left).toBe(1);\n  try {\n    await screen.getByText('Mesa').tap();\n  } finally {\n    await api.createArticle('Mesa', 9);\n  }\n})",
+      "pest_name": "keeps what it reads and makes at the end",
+      "rust": "data_e2e::it_keeps_what_it_reads_and_makes_at_the_end",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 78,
+      "source": "test('tells null from what is not there', async () => {\n  const api = await openApi();\n  const [first, , third] = await api.findArticles('Silla');\n  expect(Number(first.attributes?.price)).toBe(12.5);\n  expect(Number(third.attributes?.price ?? '0')).toBe(0);\n  expect(third.attributes?.name ?? 'ninguno').toBe('ninguno');\n})",
+      "pest_name": "tells null from what is not there",
+      "rust": "data_e2e::it_tells_null_from_what_is_not_there",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 86,
+      "source": "test('takes the first of a search', async ({screen}) => {\n  const api = await openApi();\n  const [one] = await api.findArticles('Silla');\n  if (!one) throw new Error('no chair');\n  await screen.getByText(one.id).tap();\n  const [maybe, other] = await api.findArticles('Mesa');\n  expect(maybe).toBeDefined();\n  expect(Number(maybe?.attributes?.price ?? '0')).toBe(0);\n  await screen.getByText(other?.id ?? 'ninguna').tap();\n  const all = await api.findArticles('');\n  if (!all[0]) throw new Error('no articles');\n  const third = all[2];\n  if (third) await screen.getByText(third.id).tap();\n})",
+      "pest_name": "takes the first of a search",
+      "rust": "data_e2e::it_takes_the_first_of_a_search",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 101,
+      "source": "test('checks what is left at the end', async ({screen}) => {\n  const api = await openApi();\n  try {\n    await screen.getByText('Cerrar').tap();\n  } finally {\n    if (await api.hasOrdersIn(2026)) throw new Error('left over');\n    await api.remove('articles', '3');\n  }\n})",
+      "pest_name": "checks what is left at the end",
+      "rust": "data_e2e::it_checks_what_is_left_at_the_end",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 111,
+      "source": "test('keeps what a block tells the rest', async ({screen}) => {\n  const api = await openApi();\n  const failures: string[] = [];\n  try {\n    await screen.getByText('Cerrar').tap();\n  } finally {\n    failures.push('x');\n    await api.close();\n  }\n  expect(failures).toHaveLength(1);\n})",
+      "pest_name": "keeps what a block tells the rest",
+      "rust": "data_e2e::it_keeps_what_a_block_tells_the_rest",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 123,
+      "source": "test('leaves from the cleanup', async ({screen}) => {\n  let api: Awaited<ReturnType<typeof openApi>> | undefined;\n  try {\n    await screen.getByText('Cerrar').tap();\n    api = await openApi();\n  } finally {\n    if (!api) return;\n    await api.close();\n  }\n  await screen.getByText('Dos').tap();\n})",
+      "pest_name": "leaves from the cleanup",
+      "rust": "data_e2e::it_leaves_from_the_cleanup",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "data.e2e.ts",
+      "line": 141,
+      "test": "data.e2e.ts:135",
+      "reason": ".tap() of loc"
+    },
+    {
+      "status": "review",
+      "file": "data.e2e.ts",
+      "line": 150,
+      "test": "data.e2e.ts:147",
+      "reason": "a change to a list of someone else"
+    },
+    {
+      "status": "review",
+      "file": "data.e2e.ts",
+      "line": 156,
+      "test": "data.e2e.ts:147",
+      "reason": ".forEach() of a list"
+    },
+    {
+      "status": "review",
+      "file": "data.e2e.ts",
+      "line": 167,
+      "test": "data.e2e.ts:172",
+      "reason": "a change to a list of someone else",
+      "helper": "closes"
+    },
+    {
+      "status": "review",
+      "file": "data.e2e.ts",
+      "line": 187,
+      "test": "data.e2e.ts:181",
+      "reason": "a change to a list of someone else"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 193,
+      "source": "test('closes a till', async ({screen}) => {\n  const api = await openApi();\n  await api.close('1');\n  try {\n    await screen.getByText('Mesa').tap();\n  } finally {\n    await api.close('2');\n    await api.close();\n  }\n  await screen.getByText('Caja cerrada').tap();\n})",
+      "pest_name": "closes a till",
+      "rust": "data_e2e::it_closes_a_till",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 205,
+      "source": "test('removes before the last cleanup', async ({screen}) => {\n  const api = await openApi();\n  try {\n    try {\n      await screen.getByText('Mesa').tap();\n    } finally {\n      await api.remove('articles', '4');\n    }\n  } finally {\n    await screen.getByText('Sin artículos').tap();\n  }\n})",
+      "pest_name": "removes before the last cleanup",
+      "rust": "data_e2e::it_removes_before_the_last_cleanup",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 222,
+      "source": "test('makes what it gives beside its fixtures', async ({screen}) => {\n  const api = await openApi();\n  await add({screen, name: await api.createArticle('Mesa', 9)});\n  await add({screen, name: await screen.getByTestId('name').inputValue()});\n})",
+      "pest_name": "makes what it gives beside its fixtures",
+      "rust": "data_e2e::it_makes_what_it_gives_beside_its_fixtures",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 228,
+      "source": "test('looks at what is left when it fails', async ({screen}) => {\n  const api = await openApi();\n  const id = await api.createArticle('Mesa', 9);\n  try {\n    try {\n      await screen.getByText('Mesa').tap();\n    } finally {\n      await api.remove('articles', id);\n    }\n  } catch {\n    expect(await api.findArticles('Mesa')).toHaveLength(0);\n  }\n})",
+      "pest_name": "looks at what is left when it fails",
+      "rust": "data_e2e::it_looks_at_what_is_left_when_it_fails",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 256,
+      "source": "test('makes each thing once, and in its order', async ({screen}) => {\n  const api = await openApi();\n  await api.createOrder({...base(), paidBy: 'card'});\n  await api.createOrder(await make(api));\n  await api.createOrder({...(await make(api)), paidBy: 'card'});\n  await api.createOrder({paidBy: await api.createArticle('Uno', 1), articleId: await api.createArticle('Dos', 2)});\n  await api.createOrder({...base(), paidBy: await api.createArticle('Uno', 1), articleId: await api.createArticle('Dos', 2)});\n  await api.createOrder({paidBy: next(), articleId: next()});\n  await api.createOrder({paidBy: next(), articleId: seen});\n  await api.createOrder({paidBy: ['a'].map(() => next()).join('-'), articleId: next()});\n  await api.createOrder({paidBy: 'card '.trim(), ...one()});\n  await add({screen, ...ARTICLE});\n  await add({screen, ...ARTICLES[1]});\n})",
+      "pest_name": "makes each thing once, and in its order",
+      "rust": "data_e2e::it_makes_each_thing_once_and_in_its_order",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 278,
+      "source": "test('leaves out what has a value by default', async ({screen}) => {\n  await pick(screen);\n  await pick(screen, {name: 'Silla', timeout: 5_000}, ['?'], 'x');\n  await marked(screen);\n  await marked(screen, ['b'], '2', 'y');\n})",
+      "pest_name": "leaves out what has a value by default",
+      "rust": "data_e2e::it_leaves_out_what_has_a_value_by_default",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 293,
+      "source": "test('has a platform of its own, which is a value like the rest', async () => {\n  const shop = {platform: 'web', name: 'shop'};\n  expect(isShop(shop)).toBe(true);\n  expect(SHOPS.some((one) => one.platform === 'web')).toBe(true);\n})",
+      "pest_name": "has a platform of its own, which is a value like the rest",
+      "rust": "data_e2e::it_has_a_platform_of_its_own_which_is_a_value_like_the_rest",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 302,
+      "source": "test('makes a default only when nothing is given', async () => {\n  expect(first([], 5)).toBe(5);\n  expect(first([7])).toBe(7);\n  expect(after(1)).toBe(4);\n})",
+      "pest_name": "makes a default only when nothing is given",
+      "rust": "data_e2e::it_makes_a_default_only_when_nothing_is_given",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 317,
+      "source": "test('makes the default of a field only when it is missing', async () => {\n  const api = await openApi();\n  expect(sized([], {size: 5, name: 'Mesa'})).toBe('5 Mesa');\n  expect(await articleOf(api, {id: 'mesa'})).toBe('mesa');\n})",
+      "pest_name": "makes the default of a field only when it is missing",
+      "rust": "data_e2e::it_makes_the_default_of_a_field_only_when_it_is_missing",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 325,
+      "source": "test('counts a list that may not be there', async () => {\n  expect(countOf()).toBe(0);\n  expect(countOf(['a', 'b'])).toBe(2);\n})",
+      "pest_name": "counts a list that may not be there",
+      "rust": "data_e2e::it_counts_a_list_that_may_not_be_there",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 332,
+      "source": "test('gives the platform of the phone to a helper that only reads it', async ({platform}) => {\n  const where = platform === 'ios' ? {platform} : undefined;\n  if (where) expect(where!.platform === 'ios').toBe(true);\n  expect(reads({platform})).toBe(platform === 'ios');\n  const none = countOf();\n  expect(none > 0 && platform === 'ios').toBe(none === 2);\n})",
+      "pest_name": "gives the platform of the phone to a helper that only reads it",
+      "rust": "data_e2e::it_gives_the_platform_of_the_phone_to_a_helper_that_only_reads_it",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 347,
+      "source": "test('keeps the platform of the phone in a copy', async ({platform}) => {\n  const where: Place = {platform, name: 'Mesa'};\n  expect(named({...where, name: 'Silla'})).toBe(`Silla ${platform}`);\n  expect(apart({...where})).toBe(`Mesa ${platform}`);\n})",
+      "pest_name": "keeps the platform of the phone in a copy",
+      "rust": "data_e2e::it_keeps_the_platform_of_the_phone_in_a_copy",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 355,
+      "source": "test('gives a list that may not be there', async () => {\n  expect(countOf(maybeNames())).toBe(1);\n  const found = maybeNames();\n  expect(countOf(found)).toBe(1);\n})",
+      "pest_name": "gives a list that may not be there",
+      "rust": "data_e2e::it_gives_a_list_that_may_not_be_there",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 363,
+      "source": "test('gives a list written there where it may be missing', async () => {\n  expect((rowsOf(true) ?? []).length).toBe(1);\n})",
+      "pest_name": "gives a list written there where it may be missing",
+      "rust": "data_e2e::it_gives_a_list_written_there_where_it_may_be_missing",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 374,
+      "source": "test('leaves out the last value of a tuple', async () => {\n  expect(pairOf()).toBeDefined();\n  expect(nameAndSize(['Mesa'])).toBe('Mesa none');\n  const [name] = only();\n  expect(name).toBe('Mesa');\n})",
+      "pest_name": "leaves out the last value of a tuple",
+      "rust": "data_e2e::it_leaves_out_the_last_value_of_a_tuple",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 383,
+      "source": "test('gives a function with an empty list, or none', async () => {\n  expect(howMany(() => [])).toBe(0);\n  expect(howMany()).toBe(1);\n})",
+      "pest_name": "gives a function with an empty list, or none",
+      "rust": "data_e2e::it_gives_a_function_with_an_empty_list_or_none",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 392,
+      "source": "test('gives a function on, and by its name', async () => {\n  const twice = (one: string) => `${one}${one}`;\n  expect(spellWith(twice)).toBe('MesaMesa');\n  expect(spell(twice)).toBe('MesaMesa');\n  expect(spell(louder)).toBe('MESA');\n})",
+      "pest_name": "gives a function on, and by its name",
+      "rust": "data_e2e::it_gives_a_function_on_and_by_its_name",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 402,
+      "source": "test('compares with the only nothing that a value has', async () => {\n  expect(noteOf()).toBeNull();\n  expect(noteOf()).toBe(null);\n  expect(isLeftOut()).toBe(true);\n})",
+      "pest_name": "compares with the only nothing that a value has",
+      "rust": "data_e2e::it_compares_with_the_only_nothing_that_a_value_has",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 411,
+      "source": "test('compares a field that only some objects have', async () => {\n  expect(shapeOf()).toMatchObject({size: 1});\n})",
+      "pest_name": "compares a field that only some objects have",
+      "rust": "data_e2e::it_compares_a_field_that_only_some_objects_have",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 417,
+      "source": "test('asks for the first of a list that may be empty', async () => {\n  const one = placesOf()[0]?.branch;\n  expect(one ?? 'none').toBe('none');\n  expect(one).not.toBe('Mesa');\n  expect(placesOf()[0].branch).toBeNull();\n})",
+      "pest_name": "asks for the first of a list that may be empty",
+      "rust": "data_e2e::it_asks_for_the_first_of_a_list_that_may_be_empty",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 429,
+      "source": "test('gives a function that changes nothing, and one that calls another', async () => {\n  let count = 0;\n  const add = () => {\n    count += 1;\n  };\n  const twice = () => {\n    add();\n    add();\n  };\n  doing(twice);\n  expect(count).toBe(2);\n  const all = notesOf();\n  const still = () => {\n    expect(all.length).toBe(1);\n  };\n  doing(still);\n})",
+      "pest_name": "gives a function that changes nothing, and one that calls another",
+      "rust": "data_e2e::it_gives_a_function_that_changes_nothing_and_one_that_calls_another",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 447,
+      "source": "test('compares an object of a list that a call gives', async () => {\n  expect(notesOf()[0]).toMatchObject({id: 'Mesa'});\n})",
+      "pest_name": "compares an object of a list that a call gives",
+      "rust": "data_e2e::it_compares_an_object_of_a_list_that_a_call_gives",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 451,
+      "source": "test('waits for a value that may not be there', async () => {\n  await expect.poll(async () => noteWith('Mesa')?.id).toBe('Mesa');\n})",
+      "pest_name": "waits for a value that may not be there",
+      "rust": "data_e2e::it_waits_for_a_value_that_may_not_be_there",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 462,
+      "source": "test('reads a list where some may be missing', async () => {\n  expect(joined([])).toBe('');\n  expect(countOne([])).toBe(0);\n})",
+      "pest_name": "reads a list where some may be missing",
+      "rust": "data_e2e::it_reads_a_list_where_some_may_be_missing",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 470,
+      "source": "test('compares two kinds of list', async () => {\n  expect(oneOrOther()).not.toEqual(withNothing());\n})",
+      "pest_name": "compares two kinds of list",
+      "rust": "data_e2e::it_compares_two_kinds_of_list",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 476,
+      "source": "test('waits for a number and an object that may not be there', async () => {\n  await expect.poll(() => totalOf()).toBeNull();\n  await expect.poll(() => noteWith('Mesa')).toMatchObject({id: 'Mesa'});\n})",
+      "pest_name": "waits for a number and an object that may not be there",
+      "rust": "data_e2e::it_waits_for_a_number_and_an_object_that_may_not_be_there",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 490,
+      "source": "test('gives a function that a helper calls inside another', async () => {\n  let count = 0;\n  fourTimes(() => {\n    count += 1;\n  });\n  expect(count).toBe(4);\n})",
+      "pest_name": "gives a function that a helper calls inside another",
+      "rust": "data_e2e::it_gives_a_function_that_a_helper_calls_inside_another",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 505,
+      "source": "test('looks for one in a list', async () => {\n  expect(firstThere([])).toBe('none');\n  expect(placeOfOne([3, 1])).toBe(1);\n})",
+      "pest_name": "looks for one in a list",
+      "rust": "data_e2e::it_looks_for_one_in_a_list",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 510,
+      "source": "test('looks at what a function changes after the last call', async () => {\n  let calls = 0;\n  const call = () => {\n    calls += 1;\n  };\n  call();\n  for (const one of ['Mesa', 'Silla']) if (one === 'Mesa') call();\n  expect(calls).toBe(2);\n  calls = 5;\n  expect(calls).toBe(5);\n})",
+      "pest_name": "looks at what a function changes after the last call",
+      "rust": "data_e2e::it_looks_at_what_a_function_changes_after_the_last_call",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 522,
+      "source": "test('denies an object that may not be there', async () => {\n  expect(noteWith('Mesa')).not.toMatchObject({id: 'Silla'});\n  await expect.poll(() => noteWith('Mesa')).not.toMatchObject({id: 'Silla'});\n  expect(noteWith('Silla')).not.toEqual({id: 'Mesa', text: undefined});\n})",
+      "pest_name": "denies an object that may not be there",
+      "rust": "data_e2e::it_denies_an_object_that_may_not_be_there",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 533,
+      "source": "test('gives a function that calls another, and what was there before', async () => {\n  const seen: string[] = [];\n  const see = (one: string) => {\n    seen.push(one);\n  };\n  doing(() => {\n    see('Mesa');\n    see('Silla');\n  });\n  expect(seen).toHaveLength(2);\n  const size = sizeThen(seen.length, () => {\n    seen.push('Barra');\n  });\n  expect(size).toBe(2);\n})",
+      "pest_name": "gives a function that calls another, and what was there before",
+      "rust": "data_e2e::it_gives_a_function_that_calls_another_and_what_was_there_before",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 554,
+      "source": "test('gives what it makes of a list beside a function that changes it', async () => {\n  const seen = ['Mesa', 'Silla'];\n  const before = writeThen(seen.join(','), () => {\n    seen.push('Barra');\n  });\n  expect(before).toBe('Mesa,Silla');\n  expect(seen).toHaveLength(3);\n})",
+      "pest_name": "gives what it makes of a list beside a function that changes it",
+      "rust": "data_e2e::it_gives_what_it_makes_of_a_list_beside_a_function_that_changes_it",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 568,
+      "source": "test('gives another list beside a function that changes the first', async () => {\n  const seen = ['Mesa'];\n  const before = listThen(seen.slice(0), () => {\n    seen.push('Silla');\n  });\n  expect(before).toBe('Mesa');\n})",
+      "pest_name": "gives another list beside a function that changes the first",
+      "rust": "data_e2e::it_gives_another_list_beside_a_function_that_changes_the_first",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 576,
+      "source": "test('gives what a number chooses beside a function that changes it', async () => {\n  const seen = ['Mesa', 'Silla'];\n  let place = 0;\n  const before = writeThen(seen[place], () => {\n    place += 1;\n  });\n  expect(before).toBe('Mesa');\n  expect(place).toBe(1);\n})",
+      "pest_name": "gives what a number chooses beside a function that changes it",
+      "rust": "data_e2e::it_gives_what_a_number_chooses_beside_a_function_that_changes_it",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 588,
+      "source": "test('changes a list after reading it', async () => {\n  const seen = ['Mesa'];\n  const before = loud(seen);\n  const first = seen[0];\n  seen.push('Silla');\n  const alias = seen;\n  expect(before).toEqual(['Mesa!']);\n  expect(first).toBe('Mesa');\n  expect(alias).toHaveLength(2);\n})",
+      "pest_name": "changes a list after reading it",
+      "rust": "data_e2e::it_changes_a_list_after_reading_it",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 599,
+      "source": "test('makes a list each time', async () => {\n  const rows: string[][] = [];\n  for (const one of ['Mesa', 'Silla']) {\n    const row: string[] = [];\n    row.push(one);\n    rows.push(row);\n  }\n  expect(rows).toHaveLength(2);\n})",
+      "pest_name": "makes a list each time",
+      "rust": "data_e2e::it_makes_a_list_each_time",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 609,
+      "source": "test('joins numbers', async () => {\n  const sizes = [1, 2.5];\n  sizes.push(3);\n  expect(sizes.join('-')).toBe('1-2.5-3');\n})",
+      "pest_name": "joins numbers",
+      "rust": "data_e2e::it_joins_numbers",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 615,
+      "source": "test('fills rows in groups', async () => {\n  const rows: string[][] = [];\n  let batch: string[] = [];\n  for (const one of ['Mesa', 'Silla', 'Barra']) {\n    batch.push(one);\n    if (batch.length === 2) {\n      rows.push(batch);\n      batch = [];\n    }\n  }\n  rows.push(batch);\n  expect(rows).toHaveLength(2);\n})",
+      "pest_name": "fills rows in groups",
+      "rust": "data_e2e::it_fills_rows_in_groups",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 629,
+      "source": "test('reads a list through a function before changing it', async () => {\n  const seen = ['Mesa', 'Silla'];\n  const get = () => seen;\n  expect(get()).toHaveLength(2);\n  seen.push('Barra');\n  expect(seen).toHaveLength(3);\n})",
+      "pest_name": "reads a list through a function before changing it",
+      "rust": "data_e2e::it_reads_a_list_through_a_function_before_changing_it",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 637,
+      "source": "test('gives the variable another list each time', async () => {\n  const rows: string[][] = [];\n  let row: string[] = [];\n  for (const one of ['Mesa', 'Silla']) {\n    row = [];\n    for (const end of ['a', 'b']) row.push(`${one} ${end}`);\n    rows.push(row);\n  }\n  expect(rows).toHaveLength(2);\n})",
+      "pest_name": "gives the variable another list each time",
+      "rust": "data_e2e::it_gives_the_variable_another_list_each_time",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 648,
+      "source": "test('takes a list apart before changing it', async () => {\n  const seen = ['Mesa', 'Silla'];\n  const [first] = seen;\n  seen.push('Barra');\n  expect(first).toBe('Mesa');\n  expect(seen).toHaveLength(3);\n})",
+      "pest_name": "takes a list apart before changing it",
+      "rust": "data_e2e::it_takes_a_list_apart_before_changing_it",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 661,
+      "source": "test('changes a list after a helper named it again', async () => {\n  const seen = ['Mesa'];\n  const said = loudAgain(seen);\n  seen.push('Silla');\n  said.push('Barra');\n  expect(said).toEqual(['Mesa!', 'Barra']);\n})",
+      "pest_name": "changes a list after a helper named it again",
+      "rust": "data_e2e::it_changes_a_list_after_a_helper_named_it_again",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 669,
+      "source": "test('writes an amount that ends in half a cent', async () => {\n  const total = 2.5 * 1.25;\n  expect(total.toFixed(2)).toBe('3.13');\n  expect(`${total.toFixed(1)}€`).toBe('3.1€');\n})",
+      "pest_name": "writes an amount that ends in half a cent",
+      "rust": "data_e2e::it_writes_an_amount_that_ends_in_half_a_cent",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 677,
+      "source": "test('changes a copy of a list that may not be there', async () => {\n  const seen = ['Mesa'];\n  const copied = copyOfAny(seen);\n  copied.push('Silla');\n  expect(copied).toEqual(['Mesa', 'Silla']);\n  expect(seen).toHaveLength(1);\n})",
+      "pest_name": "changes a copy of a list that may not be there",
+      "rust": "data_e2e::it_changes_a_copy_of_a_list_that_may_not_be_there",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 685,
+      "source": "test('leaves out what the data can go without', async ({screen}) => {\n  const api = await openApi();\n  const {id} = await api.createOrder({articleId: '1'});\n  await api.noteOrder(id);\n  await api.noteOrder(id, 'Mesa');\n  await api.tagOrder(id, null);\n  await api.moveOrder(id, undefined);\n  await api.noteOrder(id, (await screen.getByTestId('note').textContent())!);\n  const stock = await openStock();\n  expect(await stock.countIn('Barra')).toBe(1);\n})",
+      "pest_name": "leaves out what the data can go without",
+      "rust": "data_e2e::it_leaves_out_what_the_data_can_go_without",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 697,
+      "source": "test('compares numbers that say no type', async ({screen}) => {\n  const shift = -2.5;\n  expect(Math.abs(shift)).toBe(2.5);\n  const rows = await screen.getByTestId('row').allTextContents();\n  const place = [1, 2, 3].indexOf(rows.length);\n  expect([1, 2, 3].includes(place)).toBe(true);\n  expect(Math.max(0, Math.min(place, rows.length, 2))).toBe(2);\n  const shown = [await screen.getByText('Mesa').isVisible(), true];\n  expect(shown.includes(false)).toBe(false);\n})",
+      "pest_name": "compares numbers that say no type",
+      "rust": "data_e2e::it_compares_numbers_that_say_no_type",
+      "assertions": 4,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 708,
+      "source": "test('reads a price that may be no number', async ({screen}) => {\n  const price = async () => Number(await screen.getByTestId('price').textContent() ?? '');\n  const before = await price();\n  if (!before) throw new Error('there is no price');\n  await screen.getByText('Mesa').tap();\n  expect(await price()).not.toBe(before);\n  await expect.poll(() => price()).not.toBe(before);\n  expect(await price()).not.toBe(3);\n})",
+      "pest_name": "reads a price that may be no number",
+      "rust": "data_e2e::it_reads_a_price_that_may_be_no_number",
+      "assertions": 3,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 718,
+      "source": "test('compares lists of every kind', async ({screen}) => {\n  const prices = async () => (await screen.getByTestId('price').allTextContents()).map((one) => Number(one));\n  await expect.poll(() => prices()).toEqual([1, 2.5]);\n  const few = [1, 2.5];\n  expect(few).toEqual(await prices());\n  for (const row of [few, await prices()]) expect(row).toEqual([1, 2.5]);\n  for (const names of [['Silla'], ['Mesa']]) expect(names).not.toEqual(['Banco']);\n})",
+      "pest_name": "compares lists of every kind",
+      "rust": "data_e2e::it_compares_lists_of_every_kind",
+      "assertions": 4,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 728,
+      "source": "test(`orders ${name}`, async () => {\n    const api = await openApi();\n    await api.createOrder({articleId: name});\n  })",
+      "pest_name": "`orders ${name}`",
+      "rust": "data_e2e::it_orders_name",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "data.e2e.ts",
+      "line": 728,
+      "source": "test(`orders ${name}`, async () => {\n    const api = await openApi();\n    await api.createOrder({articleId: name});\n  })",
+      "pest_name": "`orders ${name}`",
+      "rust": "data_e2e::it_orders_name_2",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "given.e2e.ts",
+      "line": 10,
+      "source": "test('opens what an earlier file made and the project makes again', async ({screen}) => {\n  await screen.getByText('Mesa').tap();\n})",
+      "pest_name": "opens what an earlier file made and the project makes again",
+      "rust": "given_e2e::it_opens_what_an_earlier_file_made_and_the_project_makes_again",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 28,
+      "source": "test('opens', {...options, platforms: ['ios']}, opens)",
+      "pest_name": "with a session opens",
+      "rust": "groups_e2e::it_with_a_session_opens",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 30,
+      "source": "test('pays', async ({screen}) => {\n    expect(await itPays(screen, {label: 'Efectivo'})).toEqual({street: 'Efectivo', floor: null});\n  })",
+      "pest_name": "with a session pays",
+      "rust": "groups_e2e::it_with_a_session_pays",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 36,
+      "source": "test('pays', async ({screen}) => {\n    await screen.getByText('Pagar').tap();\n  })",
+      "pest_name": "without one pays",
+      "rust": "groups_e2e::it_without_one_pays",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 39,
+      "source": "test('pays 2', async () => {\n    const api = await openApi();\n    await api.open('Mesa');\n  })",
+      "pest_name": "without one pays 2",
+      "rust": "groups_e2e::it_without_one_pays_2",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 46,
+      "source": "test('is alone', async ({screen}) => {\n    await screen.getByText('Pedir').tap();\n  })",
+      "pest_name": "an order in two steps is alone",
+      "rust": "groups_e2e::it_an_order_in_two_steps_is_alone",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 51,
+      "source": "test('pays', async ({screen}) => {\n  await screen.getByText('Uno').tap();\n})",
+      "pest_name": "pays",
+      "rust": "groups_e2e::it_pays",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 54,
+      "source": "test('pays', async ({screen}) => {\n  await screen.getByText('Dos').tap();\n})",
+      "pest_name": "pays",
+      "rust": "groups_e2e::it_pays_2",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 57,
+      "source": "test('pays 2', async ({screen}) => {\n  await screen.getByText('Tres').tap();\n})",
+      "pest_name": "pays 2",
+      "rust": "groups_e2e::it_pays_2_2",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 65,
+      "source": "test('gives its only test', async ({screen}) => {\n  await screen.getByText('Uno').tap();\n})",
+      "pest_name": "an arrow gives its only test",
+      "rust": "groups_e2e::it_an_arrow_gives_its_only_test",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 69,
+      "source": "test('counts', async ({screen}) => {\n  const rows = screen.getByTestId('row');\n  for (let index = 0; index < 3; index++) await rows.nth(index).tap();\n  const tries = 3;\n  for (let index = 1; index <= tries; index++) await rows.nth(index).tap();\n  for (let pass = 0; pass < PASSES / 2; pass++) await rows.first().tap();\n  for (let index = 0; index <= TAPS.length - 1; index++) await screen.getByText(TAPS[index]).tap();\n  const count = await rows.count();\n  await expect(rows).toHaveCount(count);\n  await expect(rows).toHaveCount(count + 1);\n  const texts = await rows.allTextContents();\n  const length = texts.length;\n  expect(TAPS).toHaveLength(length);\n  expect(length).toBe(TAPS.length);\n})",
+      "pest_name": "counts",
+      "rust": "groups_e2e::it_counts",
+      "assertions": 4,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 85,
+      "source": "test('looks for a position', async ({device, platform, screen}) => {\n  const rows = screen.getByTestId('row');\n  expect(TAPS[TAPS.indexOf('uno')]).toBeDefined();\n  await screen.getByText(TAPS[TAPS.indexOf('dos')]).tap();\n  const count = await rows.count();\n  if (TAPS[count - 1]) await rows.nth(count - 1).tap();\n  if (TAPS[0.5]) await rows.first().tap();\n  const texts = await rows.allTextContents();\n  const label = texts[0] || await rows.first().inputValue();\n  const [first, second] = texts;\n  await screen.getByText(texts[0] ?? texts[1] ?? label).tap();\n  await screen.getByText(first ?? second ?? 'none').tap();\n  await screen.getByText((count > 3 ? texts[0] : texts[1]) ?? 'none').tap();\n  for (const tap of names()) await screen.getByText(tap).tap();\n  expect(sizes()).toHaveLength(2);\n  await screen.getByText(twice('uno')).tap();\n  const {device: phone, platform: target} = {device, platform};\n  if (target === 'ios') await phone.dismissKeyboard();\n})",
+      "pest_name": "looks for a position",
+      "rust": "groups_e2e::it_looks_for_a_position",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 119,
+      "source": "test('copies lists of texts', async ({screen}) => {\n  const copy = TAPS.slice();\n  copy.push('cuatro');\n  const local = ['a', 'b'];\n  const some = local.slice(0, 1);\n  some.push('c');\n  const rest = TAPS.slice(-copy.length);\n  const chosen = await screen.getByTestId('row').isVisible() ? ['a'] : ['b', 'c'];\n  for (const tap of TAPS.slice().reverse()) await screen.getByText(tap).tap();\n  for (const pair of PAIRS) await screen.getByText(pair[0]).tap();\n  expect(TAPS).toContain('uno');\n  expect(chosen).toContain(rest[0] ?? 'a');\n})",
+      "pest_name": "copies lists of texts",
+      "rust": "groups_e2e::it_copies_lists_of_texts",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 133,
+      "source": "test('goes over lists', async ({device, platform, screen}) => {\n  const taps = ['uno'];\n  taps.push('dos', 'tres');\n  taps.reverse();\n  const last = taps.slice().reverse();\n  const [, second] = last;\n  for (const [, tap] of taps.entries()) await screen.getByText(tap).tap();\n  expect(last).toHaveLength(taps.length);\n  if (second === 'dos') await screen.getByText(second).tap();\n  else if (process.env.ONLY_HERE === 'yes') await screen.getByText('Nunca').tap();\n  else await screen.getByText('Otro').tap();\n  await endEditing({device, platform});\n})",
+      "pest_name": "goes over lists",
+      "rust": "groups_e2e::it_goes_over_lists",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 147,
+      "source": "test('calls its variables as the translation does', async ({screen}) => {\n  const texts = await screen.getByTestId('row').allTextContents();\n  for (const one of ['uno', 'dos']) expect(texts).toContain(one);\n  const [name] = texts;\n  const text = 'Mesa';\n  await screen.getByText((name ?? '') || text).tap();\n  const one = 'uno';\n  expect(texts.includes(one)).toBe(true);\n  expect(texts.indexOf(one)).toBe(0);\n  const value = '3';\n  await expect.poll(() => screen.getByTestId('total').inputValue()).toBe(value);\n  const map = 'plano';\n  seen.set('a', map);\n  expect(seen.get(map) ?? 'none').toBe('none');\n  const nameText = 'nombre';\n  const {name: taken, text: other} = {name: one, text};\n  await screen.getByText(`${nameText} ${taken} ${other}`).tap();\n})",
+      "pest_name": "calls its variables as the translation does",
+      "rust": "groups_e2e::it_calls_its_variables_as_the_translation_does",
+      "assertions": 5,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 168,
+      "source": "test('says in a text what looks like code', async ({screen}) => {\n  const states = ['order.awaiting_payment'];\n  expect(states.includes('order.awaiting_payment')).toBe(true);\n  const order = {id: '1', awaitingPayment: 'order.awaiting_payment'};\n  expect(states.includes(order.awaitingPayment)).toBe(true);\n  for (let i = 0; i < 2; i++) await screen.getByText('i').tap();\n})",
+      "pest_name": "says in a text what looks like code",
+      "rust": "groups_e2e::it_says_in_a_text_what_looks_like_code",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 176,
+      "source": "test('looks for quotes, and then goes over rows', async ({screen}) => {\n  const rows = screen.getByTestId('row');\n  for (let i = 0; i < 2; i++) {\n    const said = (await screen.getByTestId('total').inputValue()).replace(/\"/g, '');\n    await rows.nth(i).tap();\n    await screen.getByText(said).tap();\n  }\n})",
+      "pest_name": "looks for quotes, and then goes over rows",
+      "rust": "groups_e2e::it_looks_for_quotes_and_then_goes_over_rows",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "groups.e2e.ts",
+      "line": 185,
+      "source": "test('takes what is between quotes', async ({screen}) => {\n  const name = /\"([^\"]+)\"/.exec('una \"Mesa\"')?.[1] ?? 'ninguna';\n  await screen.getByText(name).tap();\n})",
+      "pest_name": "takes what is between quotes",
+      "rust": "groups_e2e::it_takes_what_is_between_quotes",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "hooks.e2e.ts",
+      "line": 21,
+      "source": "test('removes what it made', async ({screen}) => {\n  const api = await openApi();\n  const id = await api.createArticle('Mesa', 9);\n  try {\n    await screen.getByText('Mesa').tap();\n  } finally {\n    await api.remove('articles', id);\n  }\n})",
+      "pest_name": "removes what it made",
+      "rust": "hooks_e2e::it_removes_what_it_made",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "support/hooks.ts",
+      "line": 4,
+      "test": "loads.e2e.ts:5",
+      "reason": "a hook registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 12,
+      "test": "made.e2e.ts:12",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 17,
+      "test": "made.e2e.ts:17",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 22,
+      "test": "made.e2e.ts:22",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 28,
+      "test": "made.e2e.ts:28",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 33,
+      "test": "made.e2e.ts:33",
+      "reason": "test.skip"
+    },
+    {
+      "file": "made.e2e.ts",
+      "line": 52,
+      "source": "test('is beside them', opens)",
+      "pest_name": "is beside them",
+      "rust": "made_e2e::it_is_beside_them",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 38,
+      "test": "made.e2e.ts:38",
+      "reason": "a statement that runs when the file loads"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 43,
+      "test": "made.e2e.ts:43",
+      "reason": "a statement that runs when the file loads"
+    },
+    {
+      "status": "review",
+      "file": "made.e2e.ts",
+      "line": 49,
+      "test": "made.e2e.ts:49",
+      "reason": "a statement that runs when the file loads"
+    },
+    {
+      "status": "review",
+      "file": "needs.e2e.ts",
+      "line": 3,
+      "test": "needs.e2e.ts:3",
+      "reason": "needs a factory: the article of an earlier file"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:10",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:10",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:10",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 10,
+      "test": "only.e2e.ts:10",
+      "reason": "test.skip"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:14",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:14",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:14",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 14,
+      "test": "only.e2e.ts:14",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:17",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:17",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:17",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 17,
+      "test": "only.e2e.ts:17",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:19",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:19",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:19",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 19,
+      "test": "only.e2e.ts:19",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:23",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:23",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:23",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:25",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:25",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:25",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 22,
+      "test": "only.e2e.ts:27",
+      "reason": "extended.beforeEach"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 23,
+      "test": "only.e2e.ts:27",
+      "reason": "a test with fixtures of its own"
+    },
+    {
+      "status": "review",
+      "file": "only.e2e.ts",
+      "line": 25,
+      "test": "only.e2e.ts:27",
+      "reason": "tests registered in another way"
+    },
+    {
+      "status": "review",
+      "file": "support/api.ts",
+      "line": 6,
+      "test": "review.e2e.ts:10",
+      "reason": "send works outside of the app, with node:https",
+      "helper": "send"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 15,
+      "test": "review.e2e.ts:14",
+      "reason": "a regular expression that looks ahead or behind"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 19,
+      "test": "review.e2e.ts:18",
+      "reason": "expect(locator).not.toBeSelected"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 23,
+      "test": "review.e2e.ts:22",
+      "reason": "getByRole('radio')"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 27,
+      "test": "review.e2e.ts:26",
+      "reason": "device.setAirplaneMode"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 31,
+      "test": "review.e2e.ts:30",
+      "reason": "test.skip"
+    },
+    {
+      "file": "review.e2e.ts",
+      "line": 36,
+      "source": "test('is made', async ({screen}) => {\n    await screen.getByText('Pedir').tap();\n  })",
+      "pest_name": "an order is made",
+      "rust": "review_e2e::it_an_order_is_made",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 39,
+      "test": "review.e2e.ts:39",
+      "reason": "goes on from what the test before it left"
+    },
+    {
+      "file": "review.e2e.ts",
+      "line": 45,
+      "source": "test('is sent', async ({screen}) => {\n    await screen.getByText('Enviar').tap();\n  })",
+      "pest_name": "a receipt is sent",
+      "rust": "review_e2e::it_a_receipt_is_sent",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 48,
+      "test": "review.e2e.ts:48",
+      "reason": "goes on from what the test before it left"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 54,
+      "test": "review.e2e.ts:53",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 58,
+      "test": "review.e2e.ts:57",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 63,
+      "test": "review.e2e.ts:61",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 71,
+      "test": "review.e2e.ts:69",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 67,
+      "test": "review.e2e.ts:74",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 67,
+      "test": "review.e2e.ts:74",
+      "reason": "another platform than the phone's",
+      "helper": "back"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 79,
+      "test": "review.e2e.ts:78",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 85,
+      "test": "review.e2e.ts:84",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 89,
+      "test": "review.e2e.ts:96",
+      "reason": "a parameter taken apart, of type { device: Device; platform?: string | undefined; }"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 89,
+      "test": "review.e2e.ts:96",
+      "reason": "a parameter taken apart, of type { device: Device; platform?: string | undefined; }",
+      "helper": "goBack"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 89,
+      "test": "review.e2e.ts:100",
+      "reason": "a parameter taken apart, of type { device: Device; platform?: string | undefined; }"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 89,
+      "test": "review.e2e.ts:100",
+      "reason": "a parameter taken apart, of type { device: Device; platform?: string | undefined; }",
+      "helper": "goBack"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 92,
+      "test": "review.e2e.ts:104",
+      "reason": "a platform that may not be given"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 92,
+      "test": "review.e2e.ts:104",
+      "reason": "a platform that may not be given",
+      "helper": "hide"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 109,
+      "test": "review.e2e.ts:108",
+      "reason": "the value of parse",
+      "helper": "parse"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 114,
+      "test": "review.e2e.ts:112",
+      "reason": "waiting for a value where Rust can't"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 119,
+      "test": "review.e2e.ts:117",
+      "reason": "waiting for a value where Rust can't"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 124,
+      "test": "review.e2e.ts:123",
+      "reason": "waiting for a value where Rust can't"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 128,
+      "test": "review.e2e.ts:127",
+      "reason": "Math.random"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 133,
+      "test": "review.e2e.ts:135",
+      "reason": "a change to a list of someone else",
+      "helper": "turned"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 143,
+      "test": "review.e2e.ts:141",
+      "reason": "a change to a list of someone else"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 149,
+      "test": "review.e2e.ts:147",
+      "reason": "a change to a list of someone else"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 157,
+      "test": "review.e2e.ts:153",
+      "reason": "the number of a value that may not be there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 161,
+      "test": "review.e2e.ts:160",
+      "reason": "a text split in letters"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 170,
+      "test": "review.e2e.ts:164",
+      "reason": "a loop that gives its values to a variable from outside"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 182,
+      "test": "review.e2e.ts:181",
+      "reason": "the fixtures that a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 187,
+      "test": "review.e2e.ts:186",
+      "reason": ".platform of mobile"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 175,
+      "test": "review.e2e.ts:186",
+      "reason": "another platform than the phone's",
+      "helper": "web"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 191,
+      "test": "review.e2e.ts:190",
+      "reason": "the fixtures that a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 196,
+      "test": "review.e2e.ts:195",
+      "reason": "the fixtures that a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 200,
+      "test": "review.e2e.ts:199",
+      "reason": "the fixtures that a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 205,
+      "test": "review.e2e.ts:203",
+      "reason": "the fixtures that a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 213,
+      "test": "review.e2e.ts:211",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 222,
+      "test": "review.e2e.ts:220",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 233,
+      "test": "review.e2e.ts:232",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 237,
+      "test": "review.e2e.ts:236",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 242,
+      "test": "review.e2e.ts:240",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 248,
+      "test": "review.e2e.ts:246",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 254,
+      "test": "review.e2e.ts:253",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 263,
+      "test": "review.e2e.ts:261",
+      "reason": "a value that another one replaces"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 267,
+      "test": "review.e2e.ts:266",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 271,
+      "test": "review.e2e.ts:277",
+      "reason": "a default for an option that may not be given",
+      "helper": "find"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 282,
+      "test": "review.e2e.ts:281",
+      "reason": "a default for an option that may not be given"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 290,
+      "test": "review.e2e.ts:288",
+      "reason": "a value made before what a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 300,
+      "test": "review.e2e.ts:298",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 309,
+      "test": "review.e2e.ts:308",
+      "reason": "a value that nothing takes"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 315,
+      "test": "review.e2e.ts:312",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 322,
+      "test": "review.e2e.ts:321",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 327,
+      "test": "review.e2e.ts:335",
+      "reason": "a change to what a helper, a loop or a pattern gives",
+      "helper": "longer"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 331,
+      "test": "review.e2e.ts:339",
+      "reason": "a change to what a helper, a loop or a pattern gives",
+      "helper": "trimmed"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 345,
+      "test": "review.e2e.ts:343",
+      "reason": "a change to what a helper, a loop or a pattern gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 353,
+      "test": "review.e2e.ts:352",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 362,
+      "test": "review.e2e.ts:361",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 368,
+      "test": "review.e2e.ts:367",
+      "reason": "a fixture that is written there"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 378,
+      "test": "review.e2e.ts:377",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 382,
+      "test": "review.e2e.ts:381",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 388,
+      "test": "review.e2e.ts:385",
+      "reason": "a value made before what a call gives"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 397,
+      "test": "review.e2e.ts:391",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 404,
+      "test": "review.e2e.ts:403",
+      "reason": "struct where Category goes"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 401,
+      "test": "review.e2e.ts:403",
+      "reason": "a value of type Category",
+      "helper": "open"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 410,
+      "test": "review.e2e.ts:407",
+      "reason": "another platform than the phone's",
+      "helper": "fake"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 416,
+      "test": "review.e2e.ts:415",
+      "reason": "vec where Json goes"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 413,
+      "test": "review.e2e.ts:415",
+      "reason": "a value of type Json",
+      "helper": "print"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 422,
+      "test": "review.e2e.ts:421",
+      "reason": "a value of type mobile"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 419,
+      "test": "review.e2e.ts:421",
+      "reason": "a value of type mobile",
+      "helper": "maybe"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 428,
+      "test": "review.e2e.ts:427",
+      "reason": "the value of platform",
+      "helper": "platform"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 437,
+      "test": "review.e2e.ts:436",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 442,
+      "test": "review.e2e.ts:440",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 446,
+      "test": "review.e2e.ts:445",
+      "reason": "values made in another order than the helper takes them"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 450,
+      "test": "review.e2e.ts:452",
+      "reason": "table where struct goes",
+      "helper": "show"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 459,
+      "test": "review.e2e.ts:458",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 462,
+      "test": "review.e2e.ts:464",
+      "reason": "a default beside null",
+      "helper": "label"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 470,
+      "test": "review.e2e.ts:468",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 477,
+      "test": "review.e2e.ts:476",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 483,
+      "test": "review.e2e.ts:481",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 489,
+      "test": "review.e2e.ts:487",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 496,
+      "test": "review.e2e.ts:494",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 501,
+      "test": "review.e2e.ts:499",
+      "reason": "a function given by its name"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 505,
+      "test": "review.e2e.ts:507",
+      "reason": "another platform than the phone's",
+      "helper": "PLACES"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 505,
+      "test": "review.e2e.ts:507",
+      "reason": "another platform than the phone's",
+      "helper": "PLACES"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 513,
+      "test": "review.e2e.ts:512",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 520,
+      "test": "review.e2e.ts:523",
+      "reason": "another platform than the phone's",
+      "helper": "findWhere"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 505,
+      "test": "review.e2e.ts:529",
+      "reason": "another platform than the phone's",
+      "helper": "PLACES"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 537,
+      "test": "review.e2e.ts:536",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 543,
+      "test": "review.e2e.ts:542",
+      "reason": "another platform than the phone's"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 550,
+      "test": "review.e2e.ts:548",
+      "reason": "the platform of the phone where a value goes"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 553,
+      "test": "review.e2e.ts:557",
+      "reason": "a text or a pattern that may not be given",
+      "helper": "seek"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 564,
+      "test": "review.e2e.ts:566",
+      "reason": "an object that only sometimes has the platform of the phone",
+      "helper": "copyOf"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 571,
+      "test": "review.e2e.ts:570",
+      "reason": "a function inside another that takes a text or a pattern"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 583,
+      "test": "review.e2e.ts:582",
+      "reason": "struct where MaybeWhere goes"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 580,
+      "test": "review.e2e.ts:582",
+      "reason": "a value of type MaybeWhere",
+      "helper": "copyMaybe"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 591,
+      "test": "review.e2e.ts:590",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 596,
+      "test": "review.e2e.ts:600",
+      "reason": "an object that only sometimes has the platform of the phone",
+      "helper": "copyOr"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 604,
+      "test": "review.e2e.ts:606",
+      "reason": "an object that only sometimes has the platform of the phone",
+      "helper": "copyEach"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 613,
+      "test": "review.e2e.ts:612",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 620,
+      "test": "review.e2e.ts:619",
+      "reason": "taking apart [string, ...string[]]"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 616,
+      "test": "review.e2e.ts:619",
+      "reason": "vec where [string, ...string[]] goes",
+      "helper": "oneOrMore"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 626,
+      "test": "review.e2e.ts:624",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 636,
+      "test": "review.e2e.ts:635",
+      "reason": "a list of other things than the ones it goes to"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 642,
+      "test": "review.e2e.ts:641",
+      "reason": "a function that takes or gives other things"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 645,
+      "test": "review.e2e.ts:647",
+      "reason": "a function that takes or gives other things"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 654,
+      "test": "review.e2e.ts:653",
+      "reason": "expect(vec).toEqual"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 661,
+      "test": "review.e2e.ts:660",
+      "reason": "a function that takes fewer things, given by its name"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 665,
+      "test": "review.e2e.ts:670",
+      "reason": "a function of the suite given by its name"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 678,
+      "test": "review.e2e.ts:677",
+      "reason": "a function of the suite given by its name"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 685,
+      "test": "review.e2e.ts:683",
+      "reason": "telling undefined from null"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 688,
+      "test": "review.e2e.ts:690",
+      "reason": "telling undefined from null",
+      "helper": "isNothing"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 697,
+      "test": "review.e2e.ts:696",
+      "reason": "telling undefined from null"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 708,
+      "test": "review.e2e.ts:706",
+      "reason": "a function that changes a variable where Rust lets none"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 717,
+      "test": "review.e2e.ts:720",
+      "reason": "telling undefined from null",
+      "helper": "firstBranch"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 724,
+      "test": "review.e2e.ts:726",
+      "reason": ".includes() of a list where some may be missing",
+      "helper": "isThere"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 733,
+      "test": "review.e2e.ts:732",
+      "reason": "telling undefined from null"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 740,
+      "test": "review.e2e.ts:739",
+      "reason": "telling undefined from null"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 753,
+      "test": "review.e2e.ts:748",
+      "reason": "a function that changes a variable given twice at once"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 761,
+      "test": "review.e2e.ts:760",
+      "reason": "telling undefined from null"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 764,
+      "test": "review.e2e.ts:766",
+      "reason": ".map() with the position of each one",
+      "helper": "numbered"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 770,
+      "test": "review.e2e.ts:772",
+      "reason": ".filter() with a function that gives no true or false",
+      "helper": "written"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 782,
+      "test": "review.e2e.ts:776",
+      "reason": "a variable that a function still holds"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 789,
+      "test": "review.e2e.ts:786",
+      "reason": "a variable that a function still holds"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 803,
+      "test": "review.e2e.ts:802",
+      "reason": "telling a field left out from one that is undefined"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 812,
+      "test": "review.e2e.ts:806",
+      "reason": "a variable that a function still holds"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 825,
+      "test": "review.e2e.ts:823",
+      "reason": "a variable that a function still holds"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 839,
+      "test": "review.e2e.ts:836",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 838,
+      "test": "review.e2e.ts:836",
+      "reason": "a variable that a function still holds"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 847,
+      "test": "review.e2e.ts:844",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 856,
+      "test": "review.e2e.ts:853",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 863,
+      "test": "review.e2e.ts:862",
+      "reason": ".join() of a list of vec"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 872,
+      "test": "review.e2e.ts:869",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 879,
+      "test": "review.e2e.ts:876",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 887,
+      "test": "review.e2e.ts:883",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 899,
+      "test": "review.e2e.ts:896",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 900,
+      "test": "review.e2e.ts:896",
+      "reason": "expect(void).toHaveLength"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 893,
+      "test": "review.e2e.ts:896",
+      "reason": "a change to a list of someone else",
+      "helper": "keepList"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 908,
+      "test": "review.e2e.ts:903",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 921,
+      "test": "review.e2e.ts:918",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 932,
+      "test": "review.e2e.ts:925",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 944,
+      "test": "review.e2e.ts:941",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 954,
+      "test": "review.e2e.ts:951",
+      "reason": "a change to a list that something else keeps"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 960,
+      "test": "review.e2e.ts:958",
+      "reason": "a null given to the data"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 966,
+      "test": "review.e2e.ts:963",
+      "reason": "a null given to the data"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 970,
+      "test": "review.e2e.ts:969",
+      "reason": "openStock with arguments"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 976,
+      "test": "review.e2e.ts:974",
+      "reason": "two functions of the data called findArticles"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 982,
+      "test": "review.e2e.ts:979",
+      "reason": "json inside a text"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 987,
+      "test": "review.e2e.ts:985",
+      "reason": "a null given to the data"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 993,
+      "test": "review.e2e.ts:990",
+      "reason": "a null where a value may be left out"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 999,
+      "test": "review.e2e.ts:996",
+      "reason": "a null where a value may be left out"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 1004,
+      "test": "review.e2e.ts:1003",
+      "reason": ".includes() from a position"
+    },
+    {
+      "status": "review",
+      "file": "review.e2e.ts",
+      "line": 1009,
+      "test": "review.e2e.ts:1007",
+      "reason": "two functions of the data called countIn"
+    },
+    {
+      "status": "review",
+      "file": "support/stock.ts",
+      "line": 7,
+      "test": "review.e2e.ts:1007",
+      "reason": "an object of type data",
+      "helper": "openStock"
+    },
+    {
+      "status": "review",
+      "file": "skipped.e2e.ts",
+      "line": 12,
+      "test": "skipped.e2e.ts:12",
+      "reason": "tests registered in another way"
+    },
+    {
+      "file": "skipped.e2e.ts",
+      "line": 15,
+      "source": "it('is another name for a test', opens)",
+      "pest_name": "is another name for a test",
+      "rust": "skipped_e2e::it_is_another_name_for_a_test",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "skipped.e2e.ts",
+      "line": 17,
+      "source": "it('has a 5\" screen', async ({screen}) => {\n  await expect.poll(() => screen.getByTestId('row').count(), {timeout: 1500}).toBe(2);\n})",
+      "pest_name": "has a 5\" screen",
+      "rust": "skipped_e2e::it_has_a_5_screen",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 10,
+      "source": "test('finds', async ({device, screen}) => {\n  await screen.getByTestId('id').tap();\n  await screen.getByText('Guardar', {visible: true}).tap();\n  await screen.getByText(/^\\d+,\\d{2} €$/i).tap();\n  await screen.getByLabel('Cerrar').tap();\n  await screen.getByPlaceholder('Buscar').tap();\n  await screen.getByDisplayValue('ana@example.test').tap();\n  await screen.getByRole('button', {name: 'Volver'}).tap();\n  await screen.getByRole('switch').tap();\n  await device.locator('role=ScrollView').getByText('Fila').first().tap();\n  await screen.getByTestId('row').filter({hasText: /curso/i}).last().tap();\n  await screen.getByTestId('row').filter({hasText: 'Mesa'}).first().tap();\n  await screen.getByTestId('row').filter({hasText: CUSTOMER.name}).first().tap();\n  await screen.getByTestId('row').nth(2).tap();\n})",
+      "pest_name": "finds",
+      "rust": "table_e2e::it_finds",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 26,
+      "source": "test('acts', {tags: ['smoke']}, async ({app, device, screen, platform}) => {\n  await signIn({app, device, screen, platform});\n  const field = screen.getByTestId('name');\n  await field.clear();\n  await field.fill(`E2E ${suffix(4)}`, {timeout: 10_000});\n  await field.pressSequentially('12,50');\n  await field.press('Enter');\n  await endEditing({device, platform}, field);\n  await field.tap({timeout: 1_500});\n  await field.tap({position: {x: 4, y: 8.5}});\n  await field.tap({position: {x: 4, y: 8.5}, timeout: 2_000});\n  await field.swipe({direction: 'left'});\n  await field.swipe({direction: 'down', momentum: 'slow'});\n  await screen.tapAt({x: 10, y: 20});\n  await screen.swipe({from: {x: 2, y: 420}, to: {x: 320, y: 420}});\n  await screen.swipe({direction: 'up'});\n  await screen.swipe({direction: 'down', momentum: 'fast'});\n  await screen.scrollUntilVisible(field, {timeout: 15_000, direction: 'up'});\n  await screen.scrollUntilVisible(field);\n  await device.dismissKeyboard();\n  await device.openLink('shop:///orders');\n  await device.setPermission('location', 'deny');\n  await app.restart();\n  await app.back();\n})",
+      "pest_name": "acts",
+      "rust": "table_e2e::it_acts",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 54,
+      "source": "test('knows its platform', {platforms: PHONES}, async ({device, screen, platform}) => {\n  if (platform === 'ios') await screen.getByRole('button', {name: 'Confirm'}).tap();\n  else await device.locator('id=android:id/button1').tap();\n  await expect(screen.getByText(platform === 'android' ? 'Atrás' : 'Volver')).toBeVisible();\n  await expect(screen.getByText(`Desde ${platform}`)).toBeVisible();\n})",
+      "pest_name": "knows its platform",
+      "rust": "table_e2e::it_knows_its_platform",
+      "assertions": 2,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 61,
+      "source": "test('reads what iOS says', async ({screen, platform}) => {\n  test.skip(platform !== 'ios', 'only iOS joins the labels of a card');\n  await screen.getByLabel('Silla, 12,50 €').tap();\n})",
+      "pest_name": "reads what iOS says",
+      "rust": "table_e2e::it_reads_what_i_os_says",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 66,
+      "source": "test('asserts', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  await expect(row).toBeVisible();\n  await expect(row).toBeVisible({timeout: 20_000});\n  await expect(row).toBeHidden();\n  await expect(row).not.toBeVisible();\n  await expect(row).toBeEnabled();\n  await expect(row).toBeDisabled();\n  await expect(row).toBeSelected();\n  await expect(row).toHaveCount(0);\n  await expect(row).toHaveText('Efectivo');\n  await expect(row).toHaveValue(/^\\d+$/);\n  await expect(row).toContainText(methodLabel('card'));\n  await expect(row).not.toContainText('Error');\n})",
+      "pest_name": "asserts",
+      "rust": "table_e2e::it_asserts",
+      "assertions": 12,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 82,
+      "source": "test('keeps the name it made', async ({screen}) => {\n  await screen.getByTestId('name').fill(CUSTOMER.name);\n  await expect(screen.getByText(CUSTOMER.name)).toBeVisible();\n})",
+      "pest_name": "keeps the name it made",
+      "rust": "table_e2e::it_keeps_the_name_it_made",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 87,
+      "source": "test('reads', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  const text = (await row.textContent()) ?? '';\n  expect(text.trim().toLowerCase()).toBe('efectivo');\n  expect(text).toMatch(/^\\d{2}\\/\\d{2}$/);\n  expect(await row.inputValue(), `the value of ${text}`).not.toBe('');\n  expect(await row.allTextContents()).toHaveLength(2);\n  expect(await row.count()).toBeGreaterThan(1);\n  if (await row.isVisible()) await row.tap();\n  const box = await row.boundingBox();\n  if (!box) throw new Error('no box');\n  await screen.tapAt({x: box.x + box.width / 2, y: box.y - 4});\n  await expect.poll(() => row.count(), {timeout: 10_000, interval: 250, message: 'the rows'}).toBe(3);\n  await expect.poll(async () => (await row.textContent()) ?? '').toBe(text);\n})",
+      "pest_name": "reads",
+      "rust": "table_e2e::it_reads",
+      "assertions": 7,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 103,
+      "source": "test('tries', async ({screen}) => {\n  const row = screen.getByTestId('row');\n  const save = screen.getByText('Guardar');\n  for (let attempt = 0; attempt < 3 && (await save.isVisible()); attempt++) {\n    await save.tap();\n    try {\n      await expect(row).toBeVisible({timeout: 5_000});\n      break;\n    } catch {\n      // Once more.\n    }\n  }\n  const missing = await row.textContent().catch(() => null);\n  if (missing) await row.tap();\n  await save.tap().catch(() => {});\n  try {\n    await row.tap();\n  } finally {\n    await save.tap();\n  }\n})",
+      "pest_name": "tries",
+      "rust": "table_e2e::it_tries",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 125,
+      "source": "test('waits for the bank', {skip: 'the bank has no test card'}, async ({screen}) => {\n  await screen.getByText('Pagar').tap();\n})",
+      "pest_name": "waits for the bank",
+      "rust": "table_e2e::it_waits_for_the_bank",
+      "assertions": 0,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 135,
+      "source": "test(`cobra ${sale.title}`, {platforms: sale.platforms}, async ({screen}) => {\n    for (const option of sale.taps) await screen.getByText(option).tap();\n    if (sale.paid) await expect(screen.getByText('Pagado')).toBeVisible();\n  })",
+      "pest_name": "`cobra ${sale.title}`",
+      "rust": "table_e2e::it_cobra_saletitle",
+      "assertions": 1,
+      "status": "generated"
+    },
+    {
+      "file": "table.e2e.ts",
+      "line": 135,
+      "source": "test(`cobra ${sale.title}`, {platforms: sale.platforms}, async ({screen}) => {\n    for (const option of sale.taps) await screen.getByText(option).tap();\n    if (sale.paid) await expect(screen.getByText('Pagado')).toBeVisible();\n  })",
+      "pest_name": "`cobra ${sale.title}`",
+      "rust": "table_e2e::it_cobra_saletitle_2",
+      "assertions": 1,
+      "status": "generated"
+    }
+  ],
+  "dropped": {
+    "data.e2e.ts": [
+      {
+        "file": "data.e2e.ts",
+        "line": 23,
+        "reason": "it only removes data, and each test starts with a clean database"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 37,
+        "reason": "it only removes data, and each test starts with a clean database"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 45,
+        "reason": "it only removes data, and each test starts with a clean database"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 118,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 130,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 142,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 157,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 168,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 188,
+        "reason": "there is no session of the API to close"
+      },
+      {
+        "file": "data.e2e.ts",
+        "line": 200,
+        "reason": "there is no session of the API to close"
+      }
+    ],
+    "given.e2e.ts": [
+      {
+        "file": "given.e2e.ts",
+        "line": 4,
+        "reason": "it only removes data, and each test starts with a clean database"
+      }
+    ],
+    "groups.e2e.ts": [
+      {
+        "file": "groups.e2e.ts",
+        "line": 142,
+        "reason": "runs only with ONLY_HERE set"
+      }
+    ],
+    "hooks.e2e.ts": [
+      {
+        "file": "hooks.e2e.ts",
+        "line": 6,
+        "reason": "it only removes data, and each test starts with a clean database"
+      }
+    ],
+    "review.e2e.ts": [
+      {
+        "file": "review.e2e.ts",
+        "line": 171,
+        "reason": "there is no session of the API to close"
+      }
+    ],
+    "table.e2e.ts": [
+      {
+        "file": "table.e2e.ts",
+        "line": 42,
+        "reason": "momentum: a swipe of the whole screen is always the same"
+      },
+      {
+        "file": "support/steps.ts",
+        "line": 56,
+        "reason": "the app is already installed: each test starts with it new"
+      },
+      {
+        "file": "table.e2e.ts",
+        "line": 97,
+        "reason": "the value is always there"
+      }
+    ]
+  }
+}

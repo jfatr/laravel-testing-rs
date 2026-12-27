@@ -1,0 +1,149 @@
+name: Public fixture checks
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        phpunit: ['13.4.2', '13.4.5']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/composer/files
+          key: lifecycle-phpunit-${{ matrix.phpunit }}
+      - name: Compare legacy PHPUnit hook and expectation rules
+        run: |
+          mkdir "$RUNNER_TEMP/lifecycle"
+          # Exact historical versions for this isolated probe only.
+          composer require --working-dir="$RUNNER_TEMP/lifecycle" --no-interaction --no-plugins --no-scripts \
+            --no-security-blocking "phpunit/phpunit:${{ matrix.phpunit }}"
+          php migration/test-lifecycle.php "$RUNNER_TEMP/lifecycle/vendor/autoload.php"
+  conditions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3, pcntl
+          coverage: none
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/composer/files
+          key: lifecycle-pest-${{ runner.os }}-${{ hashFiles('baseline/composer.lock') }}
+      - run: bash migration/verify-conditions.sh
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3
+          coverage: none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: |
+          for dir in php tenancy baseline; do
+            composer install --working-dir="$dir" --no-interaction --prefer-dist
+          done
+          cd baseline
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Compare browser page assertions with Pest
+        run: bash migration/verify-browser-page.sh
+      - run: |
+          php migration/browser-surface.php
+          php migration/test.php
+          php ci/test_junit.php
+          bash migration/verify-library-scopes.sh
+          suite="tests/ci_migration_$$.rs"
+          php migration/migrate.php baseline/tests/ParityTest.php "$suite"
+          bash ci/check-example.sh "$suite"
+      - name: Time the verified PHP fixture
+        env:
+          BUDGET: ${{ vars.PEST_MEDIAN_LIMIT_SECONDS }}
+        run: |
+          args=()
+          if [[ -n "$BUDGET" ]]; then args+=(--max-seconds "$BUDGET"); fi
+          python3 ci/benchmark.py --pest-only --output benchmark.json "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pest-benchmark
+          path: benchmark.json
+  template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3, pdo_pgsql, pcntl
+          coverage: none
+      - run: composer install --working-dir=tenancy --no-interaction --prefer-dist
+      - name: Count the migrations of a suite with [template]
+        run: |
+          PATH="$(pg_config --bindir):$PATH"
+          bash migration/verify-template.sh
+  mysql-template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['mysql:8.4', 'mariadb:11']
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-root
+          MYSQL_ROOT_HOST: '%'
+        ports: [3306]
+        options: >-
+          --health-cmd="bash -c 'true > /dev/tcp/127.0.0.1/3306'"
+          --health-interval=3s --health-timeout=3s --health-retries=40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3, pdo_mysql, pcntl
+          coverage: none
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/composer/files
+          key: composer-template-${{ runner.os }}-${{ hashFiles('tenancy/composer.lock') }}
+      - run: composer install --working-dir=tenancy --no-interaction --prefer-dist
+      - name: Verify MySQL template isolation with a schema-only account
+        env:
+          DB_PORT: ${{ job.services.db.ports[3306] }}
+          DB_PASSWORD: fixture-suite
+        run: |
+          php <<'PHP'
+          <?php
+          $db = new PDO('mysql:host=127.0.0.1;port='.getenv('DB_PORT'), 'root', 'fixture-root');
+          $db->exec("CREATE USER 'suite'@'%' IDENTIFIED BY ".$db->quote(getenv('DB_PASSWORD')));
+          $db->exec("GRANT ALL ON `testing%`.* TO 'suite'@'%'");
+          PHP
+          bash migration/verify-mysql-template.sh

@@ -1,0 +1,308 @@
+//! Keep the installed Cargo subcommand independent of its build directory.
+use anyhow::Result;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+macro_rules! assets {
+    ($($path:literal),* $(,)?) => {
+        &[$(($path, include_bytes!(concat!("../migration/", $path)) as &[u8])),*]
+    };
+}
+
+const FILES: &[(&str, &[u8])] = assets![
+    "audit.php",
+    "batch.php",
+    "browser-accessibility.rs",
+    "browser-compiler.php",
+    "browser-context.php",
+    "browser-ops.php",
+    "browser-ops.rs",
+    "browser-page.php",
+    "browser-poll.php",
+    "browser-runtime.rs",
+    "browser-setup.php",
+    "cases.php",
+    "compare.php",
+    "compiler.php",
+    "groups.php",
+    "junit.php",
+    "known.txt",
+    "migrate.php",
+    "mobile.mjs",
+    "mobile/compiler.mjs",
+    "mobile/names.mjs",
+    "mobile/suite.mjs",
+    "mobile/types.mjs",
+    "mobile/typescript.mjs",
+    "models.php",
+    "models/dates.rs",
+    "models/deeds.php",
+    "models/fake.rs",
+    "octane.php",
+    "page-amount.php",
+    "page-blobs.php",
+    "page-reads.php",
+    "page-scripts.php",
+    "page-select.php",
+    "pages.php",
+    "pest.php",
+    "source.php",
+    "tia/extension.lock",
+    "tia/extension.toml",
+    "tia/src/lib.rs",
+    "unit-audit.php",
+    "unit-batch.php",
+    "unit-bench.php",
+    "unit-build.php",
+    "unit-check.php",
+    "unit.php",
+    "runner/classes.php",
+    "runner/clock.php",
+    "runner/compiled.php",
+    "runner/connection.php",
+    "runner/factories.php",
+    "runner/contexts.php",
+    "runner/crash.php",
+    "runner/datasets.php",
+    "runner/dispatch.php",
+    "runner/functions.php",
+    "runner/lifecycle.php",
+    "runner/doctor.php",
+    "runner/loose.php",
+    "runner/order.php",
+    "runner/memory.php",
+    "runner/permits.php",
+    "runner/pool.php",
+    "runner/ready.php",
+    "runner/rows.php",
+    "runner/run.php",
+    "runner/scanned-commands.php",
+    "runner/scans.php",
+    "runner/state.php",
+    "runner/suite.php",
+    "runner/template.php",
+    "runner/mysql.php",
+    "runner/temporary.php",
+    "runner/whole.php",
+    "runner/worker.php",
+    "unit/adapter.php",
+    "unit/architecture-context.php",
+    "unit/architecture.php",
+    "unit/backend.rs",
+    "unit/batch.rs",
+    "unit/catalogues.php",
+    "unit/classes.php",
+    "unit/closures.php",
+    "unit/control.php",
+    "unit/datasets.php",
+    "unit/fakes.php",
+    "unit/helpers.php",
+    "unit/inactive.php",
+    "unit/json-datasets.php",
+    "unit/loaded.php",
+    "unit/manual.php",
+    "unit/objects.php",
+    "unit/octane-bootstrap.php",
+    "unit/octane-task.php",
+    "unit/page.cjs",
+    "unit/native-steps.php",
+    "unit/native.php",
+    "unit/page.php",
+    "unit/page-server.php",
+    "unit/readable.php",
+    "unit/references.php",
+    "unit/runtime.rs",
+    "unit/sources.php",
+    "unit/packages.php",
+    "unit/page-rules.php",
+    "unit/test-context.php",
+    "unit/testing-api.php",
+    "unit/tidy.php",
+    "unit/testing.rs",
+];
+
+/// The translator's own PHP: a test translated by another one is translated again. The runner's
+/// PHP only runs the binaries and never reaches the translation, and models.php writes no test, so a change to them
+/// keeps the tests.
+pub fn translator() -> &'static str {
+    // All callers in this process see exactly the same embedded bytes.
+    static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(translator_digest);
+    &DIGEST
+}
+
+fn translator_digest() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (name, body) in FILES.iter().filter(|(name, _)| {
+        name.ends_with(".php") && !name.starts_with("runner/") && !name.starts_with("models")
+    }) {
+        hash.update(name.as_bytes());
+        hash.update((body.len() as u64).to_le_bytes());
+        hash.update(body);
+    }
+    hash.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn extract(root: &Path) -> Result<()> {
+    for (name, body) in FILES {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("asset path has a parent"))?;
+        fs::write(path, body)?;
+    }
+    Ok(())
+}
+
+/// The scripts in a folder that stays between runs, so that PHP can keep them compiled. `vendor`:
+/// what identifies the application's packages, which PHP compiles too. A folder without use for two
+/// weeks goes.
+pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let packages: String = Sha256::digest(vendor)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let root = folder.join(format!("{}-{packages}", translator()));
+    let compiled = root.join("opcache");
+    fs::create_dir_all(&compiled)?;
+    // Before the scripts, so that another run does not take the folder for one without use.
+    fs::write(root.join("used"), b"")?;
+    // PHP does not start with a folder it cannot write, nor with one whose path php.ini's syntax changes.
+    tempfile::NamedTempFile::new_in(&compiled)?;
+    let root = root.canonicalize()?;
+    let plain = |path: &str| !path.contains(['"', '$', '\\', ';']);
+    anyhow::ensure!(
+        root.to_str().is_some_and(plain),
+        "a path that php.ini cannot have"
+    );
+    for (name, body) in FILES {
+        let path = root.join(name);
+        // A file that is as it was keeps its date, which PHP looks at.
+        if fs::read(&path).is_ok_and(|text| text == *body) {
+            continue;
+        }
+        let parent = path.parent().expect("asset path has a parent");
+        fs::create_dir_all(parent)?;
+        // Another run can be reading it.
+        let new = tempfile::NamedTempFile::new_in(parent)?;
+        fs::write(new.path(), body)?;
+        new.persist(&path)?;
+    }
+    let limit = std::time::Duration::from_secs(14 * 24 * 3600);
+    for entry in fs::read_dir(folder)?.flatten() {
+        let used = fs::metadata(entry.path().join("used")).and_then(|used| used.modified());
+        if used.is_ok_and(|used| used.elapsed().is_ok_and(|age| age > limit)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FILES, keep};
+
+    #[test]
+    fn the_translator_key_is_the_digest_of_this_binary() {
+        assert_eq!(super::translator(), super::translator_digest());
+        assert!(std::ptr::eq(super::translator(), super::translator()));
+    }
+
+    #[test]
+    fn the_kept_scripts_are_those_of_this_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = keep(dir.path(), b"one").unwrap();
+        let script = root.join("source.php");
+        let date = || std::fs::metadata(&script).unwrap().modified().unwrap();
+        let first = date();
+        assert_eq!(keep(dir.path(), b"one").unwrap(), root);
+        assert_eq!(date(), first);
+        std::fs::write(&script, "<?php // cut").unwrap();
+        std::fs::remove_file(root.join("unit/tidy.php")).unwrap();
+        keep(dir.path(), b"one").unwrap();
+        for (name, body) in FILES {
+            assert!(std::fs::read(root.join(name)).unwrap() == *body, "{name}");
+        }
+        // Other packages have another folder, and one without use goes.
+        let used = std::fs::File::options()
+            .write(true)
+            .open(root.join("used"))
+            .unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 24 * 3600);
+        used.set_modified(old).unwrap();
+        let other = keep(dir.path(), b"two").unwrap();
+        assert!(other.is_dir() && other != root && !root.exists());
+        // PHP would not start with these.
+        assert!(keep(&dir.path().join("a \"b\""), b"one").is_err());
+        assert!(keep(&dir.path().join("${HOME}"), b"one").is_err());
+        std::fs::remove_dir(other.join("opcache")).unwrap();
+        std::fs::write(other.join("opcache"), "").unwrap();
+        assert!(keep(dir.path(), b"two").is_err());
+    }
+
+    // Every file a packaged script loads through __DIR__ must be packaged too:
+    // the installed binary has no repository to fall back on.
+    #[test]
+    fn packaged_scripts_only_load_packaged_files() {
+        let names: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        let mut missing = Vec::new();
+        for (name, body) in FILES {
+            if !name.ends_with(".php") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(body);
+            let dir = name.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for part in text.split("__DIR__.'/").skip(1) {
+                let Some(target) = part.split('\'').next() else {
+                    continue;
+                };
+                if target.is_empty() || target.contains('$') || target.ends_with('/') {
+                    continue;
+                }
+                let mut path: Vec<&str> = if dir.is_empty() {
+                    Vec::new()
+                } else {
+                    dir.split('/').collect()
+                };
+                for piece in target.split('/') {
+                    match piece {
+                        ".." => {
+                            path.pop();
+                        }
+                        "." | "" => {}
+                        piece => path.push(piece),
+                    }
+                }
+                let resolved = path.join("/");
+                // Only files that live in this source tree are packaged.
+                if std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migration")
+                    .join(&resolved)
+                    .is_file()
+                    && !names.contains(&resolved.as_str())
+                {
+                    missing.push(format!("{name} loads {resolved}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not packaged: {missing:#?}");
+    }
+
+    #[test]
+    fn packaged_modules_only_import_packaged_files() {
+        let names: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        for (name, body) in FILES.iter().filter(|(name, _)| name.ends_with(".mjs")) {
+            let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
+            for part in String::from_utf8_lossy(body).split("from './").skip(1) {
+                let target = part.split('\'').next().expect("an import ends");
+                let target = format!("{folder}/{target}");
+                let target = target.trim_start_matches('/');
+                assert!(names.contains(&target), "{name} imports {target}");
+            }
+        }
+    }
+}

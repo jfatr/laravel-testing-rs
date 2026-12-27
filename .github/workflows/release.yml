@@ -1,0 +1,109 @@
+name: Release binaries
+# A version tag (v0.4.3) publishes the binaries. A pull request that changes how they are
+# built builds and tests them, and publishes nothing.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - ci/smoke-binary.sh
+      - Cargo.toml
+      - Cargo.lock
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  # The machines that run the suites are Apple silicon Macs. Elsewhere, cargo install compiles.
+  TARGET: aarch64-apple-darwin
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag is the version of Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          id=$(cargo pkgid)
+          version=${id##*[#@]}
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME and Cargo.toml has $version"
+            exit 1
+          fi
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      # No build cache: a release holds only what this run compiled.
+      - name: Build
+        env:
+          # The driver would stay in this machine's cache: the archive does not carry it.
+          PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: '1'
+        run: cargo build --release --locked --target "$TARGET" --bin cargo-laravel-test
+      - name: Pack with its checksum
+        run: |
+          mkdir dist
+          archive="cargo-laravel-test-$TARGET.tar.gz"
+          tar -czf "dist/$archive" -C "target/$TARGET/release" cargo-laravel-test -C "$PWD" LICENSE
+          cd dist
+          shasum -a 256 "$archive" | tee "$archive.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: dist
+          if-no-files-found: error
+
+  smoke:
+    name: Run a suite outside the checkout
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      # Only the script: the binary must not find the sources that it was built from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/smoke-binary.sh
+          sparse-checkout-cone-mode: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '8.5'
+          extensions: sockets, pcntl, mbstring, simplexml, dom, sqlite3
+          coverage: none
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: dist
+      - run: ci/smoke-binary.sh "dist/cargo-laravel-test-$TARGET.tar.gz"
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: dist
+      # The files of a published release are never replaced: their checksums may be pinned. A draft
+      # of this workflow is what a run that was cut short left: its files are replaced and it is
+      # published. A draft of a person gets the files and stays a draft.
+      - name: Attach the binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          state=$(gh release view "$GITHUB_REF_NAME" --json isDraft,author \
+            --jq 'if .isDraft then .author.login else "published" end' 2> /dev/null || echo none)
+          case "$state" in
+            none) gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes ;;
+            'github-actions[bot]') gh release upload "$GITHUB_REF_NAME" dist/* --clobber && gh release edit "$GITHUB_REF_NAME" --draft=false ;;
+            *) gh release upload "$GITHUB_REF_NAME" dist/* ;;
+          esac
