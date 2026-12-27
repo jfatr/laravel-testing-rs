@@ -820,3 +820,32 @@ check(array_column($scopes->rows,'method')===['assertVisible','assertMissing','a
     && array_column($scopes->rows,'owner')===['test@3','test@3','test@3','test@3',''],
     'inventory respects closure use lists, shadowed parameters and registration scope');
 echo "Verified browser operations, atomic rejection and inventory after unknown calls\n";
+
+// The engine of each test, which only the option chooses, and never by leaving something out.
+$engines=<<<'SOURCE'
+<?php
+it('covered',function(){ visit('/')->click('#save')->fill('name','x')->assertSee('Saved')->assertAttribute('ul > li:has-text("A")','id','a'); });
+it('frame',function(){ visit('/')->withinFrame('#f',fn($page)=>$page->assertSee('X')); });
+it('keys held',function(){ visit('/')->withKeyDown('Shift',fn($page)=>$page->click('#a'))->assertSee('A'); });
+it('second tab',function(){ visit('/'); $page=visit('/other'); $page->assertSee('X'); });
+it('selector',function(){ visit('/')->assertVisible('role=button[name="A"]')->assertSee('role=button'); });
+it('late selector',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click($name)->assertSee('A'); });
+it('upload',function(){ visit('/')->attach('#file','/tmp/file')->assertSee('A'); });
+it('slow click',function(){ visit('/')->click('#a',['delay'=>50])->assertSee('A'); });
+SOURCE;
+[$plain,$off]=translatePest($engines);
+check(!$plain['review'] && !array_filter($plain['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($off,'on_direct') &&
+    BrowserCompiler::engineSummary($plain['cases'])===null,'the direct engine is off by default');
+putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
+[$chosen,$on]=translatePest($engines);
+$reasons=array_column($chosen['cases'],'engine_reason','source');
+check(array_column($chosen['cases'],'engine')===['direct',...array_fill(0,7,'playwright')] && substr_count($on,'use on_direct::{')===1 &&
+    str_contains($reasons['frame'],'content_frame') && str_contains($reasons['keys held'],'keyboard') && $reasons['second tab']==='a second tab' &&
+    $reasons['selector']==='the selector role=button[name="A"]' && $reasons['late selector']==='a selector known only as the test runs' &&
+    str_contains($reasons['upload'],'set_input_files') && $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode($reasons));
+check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 1 tests on the direct engine, 7 on Playwright\n"),'engine summary');
+putenv('LARAVEL_TEST_BROWSER_ENGINE=other');
+try { translatePest($engines); $refused=false; } catch (RuntimeException) { $refused=true; }
+check($refused,'an unknown engine is an error');
+putenv('LARAVEL_TEST_BROWSER_ENGINE');
+echo "Verified the engine of each browser test and its reason\n";

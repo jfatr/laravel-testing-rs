@@ -47,7 +47,7 @@ $existing = file_exists($index) || ($combined && (file_exists("tests/$prefix.rs"
 if (!$files || ($existing && !$reuse) || glob("tests/{$prefix}_*.rs*")) {
     throw new RuntimeException("Empty source or prefix already in use");
 }
-$jobs = $modules = $cases = $sources = [];
+$jobs = $modules = $cases = $sources = $engines = [];
 $review = 0;
 $pageInputs = browserPageInputs();
 foreach ($files as $path) {
@@ -77,6 +77,7 @@ foreach ($files as $path) {
     } else {
         saveSuite($out, $result, $body);
     }
+    array_push($engines,...array_filter($result['cases'],static fn($row)=>isset($row['engine'])));
     $jobs[] = ['source'=>$relative,'suite'=>$body === '' ? null : $suite,
         'manifest'=>"$out.json",'review'=>$result['review']];
 }
@@ -95,5 +96,6 @@ if ($combined) {
         implode("\n", $modules), $existing);
 }
 if (!$existing) saveNew($index, $indexJson);
+fwrite(STDERR,BrowserCompiler::engineSummary($engines) ?? '');
 echo "$index (".count($jobs)." files, $review review items)\n";
 exit($review ? 2 : 0);

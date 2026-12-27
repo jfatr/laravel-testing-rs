@@ -5,10 +5,11 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Identifier, Name};
 
 require_once __DIR__.'/browser-ops.php';
 require_once __DIR__.'/browser-context.php';
+require_once __DIR__.'/browser-direct.php';
 
 final class BrowserCompiler
 {
-    use BrowserOperations, BrowserContextPair;
+    use BrowserOperations, BrowserContextPair, BrowserDirectEngine;
     public bool $known = false;
     private bool $frameScope=false;
     private bool $snapshots=false;
@@ -1479,8 +1480,15 @@ final class BrowserCompiler
         }
         $lines[] = $calls ? 'app.finish()' : 'Ok(())';
         $code = "pub(super) async fn $id(browser: TestApp$parameter) -> Result<()> {\n    let _ = &browser;\n    ".implode("\n    ",$lines)."\n}";
+        $engine=[];
+        if (self::directRequested()) {
+            $gap=$this->directGap($code);
+            if ($gap===null) $code=$this->onDirectEngine($code);
+            $this->direct=$this->direct || $gap===null;
+            $engine=$gap===null ? ['engine'=>'direct'] : ['engine'=>'playwright','engine_reason'=>$gap];
+        }
         return [['line'=>$line,'source'=>$title,'pest_name'=>$label,'rust'=>$id,'assertions'=>$checks,
-            'status'=>'generated','calls'=>$calls]+($this->runtimeSkip ? ['runtime_skip'=>true] : [])+
+            'status'=>'generated','calls'=>$calls]+$engine+($this->runtimeSkip ? ['runtime_skip'=>true] : [])+
             ($this->platform ? ['platform_host'=>true] : [])+($this->routes ? ['frontend_routes'=>array_keys($this->routes)] : [])+
             (array_filter($this->fakes) ? ['backend'=>'php'] : []),$code];
     }
@@ -1518,6 +1526,7 @@ final class BrowserCompiler
                 $runtime .= file_get_contents(__DIR__.'/browser-accessibility.rs');
             }
         }
+        if ($this->direct) $runtime .= $this->directModule(str_contains($runtime,'fn browser_script('));
         if ($services) {
             $runtime .= "\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
                 '    let dir = CaseDirectory::create()?;'."\n";

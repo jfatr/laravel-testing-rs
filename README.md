@@ -339,6 +339,36 @@ and unsupported signatures, and `review` flags unknown operation names.
 Page Object and project calls are counted separately. Use the regular audit
 to measure complete declarations and run the generated suites to check behavior.
 
+### Tests on the direct Chrome engine
+
+Set `LARAVEL_TEST_BROWSER_ENGINE=direct` while migrating to run browser tests
+without Playwright or Node where possible. The test process then drives the
+headless Chrome itself, with `laravel_browser::direct`. It is off by default,
+experimental and for Unix.
+
+```bash
+LARAVEL_TEST_BROWSER_ENGINE=direct php migration/migrate.php tests/Browser/ShopTest.php tests/shop.rs
+```
+
+The translator chooses for each test. One goes to the direct engine when every
+operation and selector it uses is on the list in
+[browser-direct.php](migration/browser-direct.php), and to Playwright otherwise.
+Nothing falls back while a test runs. The translator prints how many tests went
+to each engine and why, and writes `engine` and `engine_reason` in the manifest.
+
+These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
+uploads, accessibility checks, screenshot comparisons, a second `visit()` in one
+test, clicks with a position, delay or time limit, and selectors known only as the
+test runs or beyond standard CSS, `:has-text()` and `:visible`.
+
+Two things differ. Text that is no date fails when filled into a date field, which
+Playwright empties. Screenshots don't stop the animations inside frames.
+`LARAVEL_BROWSER_CHROME` names another Chrome. `--reuse-browser` and
+`--prewarm-browser` start the Chromium of Playwright only.
+
+Run any `migration/verify-browser*.sh` or `verify-webpage.sh` with the variable
+set to check the fixtures on it.
+
 ### Browser page objects
 
 Pass the PHP sources for page classes and their parents in

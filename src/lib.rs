@@ -1,6 +1,9 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
 mod browser_probe;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod direct;
 mod download;
 mod effects;
 mod frontend;
