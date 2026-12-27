@@ -150,6 +150,30 @@ impl crate::TestApp {
         read_count(locator, COUNT, LIMIT).await
     }
 
+    /// Whether the page called `console.log`, and whether an error of it went uncaught.
+    ///
+    /// The lists of playwright-rs can miss the latest events: it handles each in a task of its own.
+    /// The driver writes them down itself, before it answers the navigation or script they came with.
+    #[doc(hidden)]
+    pub async fn first_document_signals(tab: &Page) -> Result<(bool, bool)> {
+        use laravel_browser::playwright_rs::server::channel_owner::ChannelOwner;
+        let all = serde_json::json!({"filter": "all"});
+        let messages: serde_json::Value = tab.channel().send("consoleMessages", &all).await?;
+        let errors: serde_json::Value = tab.channel().send("pageErrors", &all).await?;
+        let list = |reply: &serde_json::Value, key: &str| {
+            reply[key]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| Error::ProtocolError(format!("the driver sent no {key}")))
+        };
+        Ok((
+            list(&messages, "messages")?
+                .iter()
+                .any(|entry| entry["type"] == "log"),
+            !list(&errors, "errors")?.is_empty(),
+        ))
+    }
+
     /// Resolve id before name in one snapshot. An absent id alone must
     /// never delay a name or exact text match during loading.
     #[doc(hidden)]
@@ -543,5 +567,39 @@ mod tests {
         })
         .await;
         browser.close().await;
+    }
+
+    // With 4 pages at a time, the lists of playwright-rs missed one of these in one run of eight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_signals_of_the_first_document_are_complete_once_it_has_loaded() {
+        let runs: usize = std::env::var("SIGNAL_RUNS").map_or(40, |runs| runs.parse().unwrap());
+        let page = "<script>addEventListener('load', () => { console.log('last'); throw new Error('last') })</script>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route("/", get(move || async move { Html(page) }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                tokio::spawn(async move {
+                    let mut wrong = 0;
+                    for _ in 0..runs.div_ceil(4) {
+                        let browser = laravel_browser::Browse::connect(&url).await;
+                        let tab = browser.visit("/").await.playwright().clone();
+                        let seen = laravel_browser::run(async move {
+                            TestApp::first_document_signals(&tab).await.unwrap()
+                        });
+                        wrong += usize::from(seen.await != (true, true));
+                        browser.close().await;
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        let mut wrong = 0;
+        for worker in workers {
+            wrong += worker.await.unwrap();
+        }
+        assert_eq!(wrong, 0, "of {runs} runs");
     }
 }
