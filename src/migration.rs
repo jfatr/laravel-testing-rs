@@ -24,6 +24,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "browser-page.php",
     "browser-poll.php",
     "browser-runtime.rs",
+    "browser-selectors.php",
     "browser-setup.php",
     "cases.php",
     "compare.php",

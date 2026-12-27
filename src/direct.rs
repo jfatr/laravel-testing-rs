@@ -628,10 +628,8 @@ impl Tab {
 }
 
 fn by_text(text: &str, exact: bool) -> String {
-    format!(
-        "by-text={}",
-        serde_json::json!({ "text": text, "exact": exact })
-    )
+    let flag = if exact { 's' } else { 'i' };
+    format!("internal:text={}{flag}", serde_json::Value::from(text))
 }
 
 /// The elements that a selector matches when a step runs.
@@ -706,6 +704,7 @@ steps! {
     input_value(_options: Option<()>) -> String = value();
     get_attribute(name: &str) -> Option<String> = attribute(name);
     all_inner_texts() -> Vec<String> = texts();
+    set_input_files(file: &std::path::PathBuf, _options: Option<()>) -> () = set_input_files(&[file]);
     is_checked() -> bool = is_checked();
     is_enabled() -> bool = is_enabled();
     is_visible() -> bool = is_visible();

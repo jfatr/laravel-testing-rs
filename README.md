@@ -356,18 +356,28 @@ operation and selector it uses is on the list in
 Nothing falls back while a test runs. The translator prints how many tests went
 to each engine and why, and writes `engine` and `engine_reason` in the manifest.
 
-These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
-uploads, accessibility checks, screenshot comparisons, a second `visit()` in one
-test, clicks with a position, delay or time limit, and selectors known only as the
-test runs or beyond standard CSS, `:has-text()` and `:visible`.
+Selectors are Playwright's: CSS with `:has()`, `:has-text()`, `:text-is()` and
+`:visible` anywhere, `text=`, `role=`, XPath, `internal:role=button[name="Save"i]`,
+`internal:label=`, `internal:text=` and the like, joined by `>>`. One that a helper
+builds as the test runs is accepted by its shape: fixed texts, numbers, and any
+other value between quotes, such as `'internal:role=button[name="'.$name.'"i]'`.
+A value outside quotes, such as `'#row-'.$id`, isn't guessed. A selector that the
+engine can't read is an error, never an absence.
 
-Two things differ. Text that is no date fails when filled into a date field, which
-Playwright empties. Screenshots don't stop the animations inside frames.
+These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
+accessibility checks, screenshot comparisons, a second `visit()` in one test,
+clicks with a position, delay or time limit, `:near()` and its kin, and other
+selectors known only as the test runs.
+
+Three things differ. Text that is no date fails when filled into a date field, which
+Playwright empties. A file attached to a text field fails, where Playwright does
+nothing. Screenshots don't stop the animations inside frames.
 `LARAVEL_BROWSER_CHROME` names another Chrome. `--reuse-browser` and
 `--prewarm-browser` start the Chromium of Playwright only.
 
 Run any `migration/verify-browser*.sh` or `verify-webpage.sh` with the variable
-set to check the fixtures on it.
+set to check the fixtures on it. `verify-browser-shop.sh` compares both engines
+and Pest by itself, with page objects that build their selectors.
 
 ### Browser page objects
 

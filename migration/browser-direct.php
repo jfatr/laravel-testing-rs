@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/browser-selectors.php';
+
 // Which engine runs each browser test. With LARAVEL_TEST_BROWSER_ENGINE=direct, a test goes to the direct
 // Chrome engine when everything its Rust uses is listed here. Anything else, a new operation of the
 // translator included, goes to Playwright.
@@ -19,7 +21,7 @@ trait BrowserDirectEngine
         // A locator.
         'first','last','nth','visible','dblclick','hover','focus','clear','press','press_sequentially','check','uncheck',
         'inner_text','inner_html','text_content','input_value','get_attribute','all_inner_texts',
-        'is_checked','is_enabled','is_disabled','is_visible','expect','with_poll_interval','to_be_visible',
+        'set_input_files','is_checked','is_enabled','is_disabled','is_visible','expect','with_poll_interval','to_be_visible',
         // Options.
         'builder','build','default','new','timeout','wait_until','delay','force','click_count','button','modifiers',
         // Functions of browser-ops.rs that DIRECT_FUNCTIONS copies.
@@ -78,17 +80,10 @@ trait BrowserDirectEngine
         $missing=array_values(array_unique(array_filter($used[1],static fn($name)=>!isset($known[$name]))));
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
-        // The selectors, which Playwright reads with a syntax of its own.
-        preg_match_all('/(?:\.locator|\.page\(\)\.locator|\bpage\.(?:click|fill|text)|'.
-            '\bbrowser\.(?:assert_visibility|assert_enabled|first_visible|first_enabled|poll_visibility|wait_until_gone|optional_visibility|'.
-            'sample_visible|sample_count|sample_enabled)\(&page,|\bbrowser_first_number\(&page,|'.
-            '\bbrowser_(?:fields?)\(&tab,|\bbrowser_click\(&page,)\s*\(?\s*([^,)]+)/',$code,$selectors,PREG_SET_ORDER);
-        foreach ($selectors as [$call,$selector]) {
-            if (!preg_match('/^@(\d+)@$/',trim($selector),$text)) return 'a selector known only as the test runs';
-            $selector=$texts[(int)$text[1]];
-            // A name without the signs of a selector is an id, a name or a text.
-            if (preg_match('/browser_(?:fields?|click)/',$call) && !explicitBrowserSelector($selector)) continue;
-            if (!self::directSelector($selector)) return "the selector $selector";
+        foreach ((new BrowserSelectors($code,$texts))->all() as [$call,$ways]) {
+            foreach ($ways as $way) {
+                if ($gap=BrowserSelectors::gap($way,(bool)preg_match('/^browser_(?:fields?|click)/',$call))) return $gap;
+            }
         }
         return null;
     }
@@ -104,25 +99,6 @@ trait BrowserDirectEngine
             return '@'.(count($texts)-1).'@';
         },$rust);
         return [$code,$texts];
-    }
-
-    // The part of Playwright's selectors that both engines read alike: standard CSS, and its own
-    // pseudo-classes at the end. A shorter list than what the engine takes: it leaves out where it
-    // follows Playwright only in part, such as roles and quoted texts.
-    private static function directSelector(string $selector): bool
-    {
-        $quoted='"[^"\\\\]*"|\'[^\'\\\\]*\'';
-        $pseudo='first-child|last-child|only-child|first-of-type|last-of-type|checked|disabled|enabled|empty|required|'.
-            'nth-(?:last-)?(?:child|of-type)\([0-9n+ -]+|even|odd\)';
-        $simple="(?:[#.]?[A-Za-z_][\\w-]*|\\*|\\[[A-Za-z_][\\w-]*(?:\\s*[~|^$*]?=\\s*(?:$quoted|[\\w-]+)(?:\\s+[is])?)?\\]|:(?:$pseudo))";
-        $compound="$simple+(?::not\\($simple+\\))*";
-        $ending="(?::has-text\\((?:$quoted)\\)|:visible)";
-        $complex="$compound(?:\\s*[>+~]\\s*$compound|\\s+$compound)*$ending*";
-        foreach (preg_split('/\s*>>\s*(?=(?:[^"\']|"[^"]*"|\'[^\']*\')*$)/',trim($selector)) as $part) {
-            if (preg_match('/^nth=-?\d+$/D',$part) || preg_match('/^text=[\p{L}\p{N}][\p{L}\p{N} .,!?-]*$/uD',$part)) continue;
-            if (!preg_match("/^$complex(?:\\s*,\\s*$complex)*$/D",$part)) return false;
-        }
-        return true;
     }
 
     // The test, against the names of the direct engine.
