@@ -226,21 +226,16 @@ async fn browser_check_document(
     errors: bool,
 ) -> Result<()> {
     let tab = page.playwright().clone();
-    let observed = laravel_browser::run(async move {
-        tab.evaluate::<(), Option<(bool, bool)>>(
+    let (logged, failed) = laravel_browser::run(async move {
+        let observed = tab.evaluate::<(), Option<(bool, bool)>>(
             "(() => { const flags = window.__laravelTestingSignals; return flags ? [flags.log, flags.error] : null; })()",
             None,
-        ).await
+        ).await?;
+        match observed {
+            Some(flags) => Ok(flags),
+            None => TestApp::first_document_signals(&tab).await,
+        }
     }).await?;
-    let (logged, failed) = observed.unwrap_or_else(|| {
-        (
-            page.playwright()
-                .console_messages()
-                .iter()
-                .any(|entry| entry.type_() == "log"),
-            !page.playwright().page_errors().is_empty(),
-        )
-    });
     if logs && logged {
         return Err("unexpected console.log in current document".into());
     }
