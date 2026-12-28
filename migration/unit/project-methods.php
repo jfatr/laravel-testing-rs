@@ -162,6 +162,26 @@ trait UnitProjectMethods
         return $found;
     }
 
+    // Whether Laravel or a package keeps this method of the test case for its own classes, as withoutExceptionHandling().
+    private array $protectedMethods = [];
+    private function isProtected(string $name): bool
+    {
+        $classes = $this->caseClasses();
+        $key = implode('|',$classes);
+        if (!isset($this->protectedMethods[$key])) {
+            $this->protectedMethods[$key] = $seen = [];
+            for ($pending = $classes; $pending;) {
+                $class = strtolower($from = ltrim(array_shift($pending),'\\'));
+                if (isset($seen[$class]) || !($node = ($this->ownClass($from) ?? $this->projectClass($from))[2] ?? null)) continue;
+                $seen[$class] = true;
+                foreach ($node->getMethods() as $method) $this->protectedMethods[$key][strtolower((string)$method->name)] ??= $method->isProtected();
+                foreach ($node->getTraitUses() as $use) foreach ($use->traits as $trait) $pending[] = (string)$trait;
+                if ($node instanceof T\Class_ && $node->extends) $pending[] = (string)$node->extends;
+            }
+        }
+        return $this->protectedMethods[$key][strtolower($name)] ?? false;
+    }
+
     private function entryOf(E\MethodCall $x): ?array
     {
         if (!$this->drivesPage() || !self::isTestCase($x->var) || !$x->name instanceof Identifier || $x->isFirstClassCallable() || browserRoleName((string)$x->name)) return null;
@@ -595,6 +615,13 @@ trait UnitProjectMethods
         if ($entry=$this->staticEntry($x)) return $this->needsBody($entry,$x->args) ? $this->inlineMethod($entry,$x) : null;
         if (!$x instanceof E\MethodCall) return null;
         if (!$entry=$this->entryOf($x)) {
+            if (self::isTestCase($x->var) && $x->name instanceof Identifier && !$x->isFirstClassCallable() && !browserRoleName((string)$x->name) &&
+                !preg_match('/^(?:assert|expect|mark|fail$|visit$)/',(string)$x->name) && $this->isProtected((string)$x->name)) {
+                $this->context = true;
+                $values = [];
+                $parts = $this->arguments($x,$values);
+                return $this->invoke('Project::call(null,'.var_export((string)$x->name,true).($parts==='' ? '' : ", $parts").')',$values);
+            }
             // $this->open()->text('#total'), a value of a page that the project gives.
             if (!$x->name instanceof Identifier || $x->isFirstClassCallable()) return null;
             for ($base=$x->var; $base instanceof E\MethodCall && !$this->isOwn($base); $base=$base->var);

@@ -35,6 +35,15 @@ it('made the row before the page opened', function () {
     $this->order('Late');
     $page->assertSee('Orders')->assertDontSee('Late');
 });
+it('fails before it leaves the loop', function () {
+    $this->order('Lamp');
+    $page = visit('/orders');
+    $this->seesUntil($page, 'Lamp', 'Nobody has this', 'stop');
+});
+it('leaves the loop in another place', function () {
+    $page = visit('/orders');
+    expect($this->seesUntil($page, 'Orders', 'stop'))->toBe(0);
+});
 // Stays in PHP: a method that calls itself.
 it('calls itself and fails', function () {
     $page = visit('/wizard/1');

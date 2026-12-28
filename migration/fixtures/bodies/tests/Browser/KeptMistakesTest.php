@@ -58,3 +58,12 @@ it('checks each row', function () {
     visit('/orders')->assertSee('Lamp');
     Order::all()->each(fn (Order $order) => expect($order->tenant_id)->not->toBeNull());
 });
+it('stops at an error of the application', function () {
+    $this->withoutExceptionHandling();
+    Event::listen('shop.seen', function (): void { throw new RuntimeException('broken'); });
+    visit('/bound')->assertDontSee('No title');
+});
+it('expects a call that nobody made', function () {
+    $this->mock(ArrayObject::class, function ($mock): void { $mock->shouldReceive('count')->once(); });
+    visit('/bound')->assertSee('No title');
+});

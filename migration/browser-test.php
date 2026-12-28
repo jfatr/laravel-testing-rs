@@ -964,3 +964,40 @@ foreach (['browser_roles'=>true,'operations'=>false,'shapes'=>false,'served_role
     check($one->gap===null && $one->hasStatics===$hasStatics && !str_contains($one->source,'laravel_browser::') && !str_contains($one->source,'crate::'),"the adapter $name fits: ".$one->gap);
 }
 echo "Verified which role adapters fit the direct engine\n";
+
+// Code of the project that takes the page: which tests are Rust whole, and why the others are not.
+$bodies=__DIR__.'/fixtures/bodies';
+putenv('LARAVEL_TEST_BROWSER_SERVER=case');
+putenv("LARAVEL_TEST_BROWSER_HELPERS=$bodies/tests/Pest.php");
+$ownNames=getenv('LARAVEL_TEST_PROJECT_NAMES');
+putenv("LARAVEL_TEST_PROJECT_NAMES=$bodies/names.json");
+$body=static function (string $code) use ($bodies): array {
+    [$report,$rust]=translatePest("<?php\nuse App\\Models\\{Order, User};\nit('one', function () {\n$code\n});\n",filename:"$bodies/tests/Browser/MethodsTest.php");
+    $row=$report['cases'][0];
+    return [$row['page_reason'] ?? (($row['status'] ?? null)==='generated' ? null : $row['reason']),$rust,$report['cases']];
+};
+foreach ([
+    'visit("/wizard/1"); $this->completeWizard(visit("/wizard/1"));',
+    '$p = $this->openOrders(); $q = $this->askHelp($p, false); $q->assertSee("a"); $p->assertSee("b");',
+    '$page = visit($this->portalUrl("/orders/".Order::query()->value("id"))); $page->assertSee("a");',
+    '$look = function ($page) { $page->assertVisible("#a"); }; $page = visit("/"); $look($page);',
+    'Order::query()->exists() || $this->order("Lamp"); visit("/orders")->assertSee("Lamp");',
+] as $code) check(($got=$body($code))[0]===null && str_contains($got[1],'browser.visit'),"Rust whole: $code: ".$got[0]);
+foreach ([
+    ['$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");','recursive'],
+    ['$page = visit("/"); if ($this->order("a")->exists) { $page = visit("/orders"); } $page->assertSee("a");','a page that opens inside of a branch'],
+    ['$page = visit("/"); $page->inDarkMode()->assertSee("a");','inDarkMode'],
+    ['$page = visit("/"); $this->nobodyHasThis($page); $page->assertSee("a");','unknown variable'],
+    ['$look = fn ($page) => $page->assertVisible("#a"); visit("/");','no assertions'],
+    ['$n = 1; $page = visit("/"); $add = function () use ($page, &$n) { $page->assertSee("a"); ++$n; }; $add(); $page->assertSee("b");','changes a variable of the test'],
+] as [$code,$reason]) check(str_contains((string)($got=$body($code))[0],$reason) && !str_contains($got[1],'mod pest_cases_'),"stays in PHP: $code: ".$got[0]);
+[,,$rows]=$body('$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");');
+check(str_starts_with(pageSummary($rows),"Browser tests: 0 are Rust whole, 1 keep their body in PHP\n  1 in PHP: recursive"),'the summary says why');
+check(substr_count(pageSummary([...$rows,['status'=>'generated','line'=>1]]),"1 are Rust whole, 1 keep")===1,'the summary counts both');
+// A URL of the project is asked against the hosts that the names have.
+check(str_contains($body('visit($this->portalUrl())->assertSee("a");')[1],"Project::address("),'hosts of the names file');
+putenv('LARAVEL_TEST_BROWSER_SERVER');
+check(pageSummary($rows)===null,'only a server for each case holds pages in PHP');
+putenv('LARAVEL_TEST_BROWSER_HELPERS');
+putenv($ownNames===false ? 'LARAVEL_TEST_PROJECT_NAMES' : "LARAVEL_TEST_PROJECT_NAMES=$ownNames");
+echo "Verified which browser tests Rust has whole\n";

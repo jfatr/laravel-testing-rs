@@ -43,6 +43,19 @@ it('reads the page after what the test did before looking', function () {
     $this->order('Late');
     $this->seesRows($page, ['Late']);
 });
+it('leaves a method from the middle of a loop', function () {
+    $this->order('Lamp');
+    $page = visit('/orders');
+    expect($this->seesUntil($page, 'Orders', 'Lamp', 'stop', 'Nobody has this'))->toBe(2);
+});
+it('has two names for a page', function () {
+    $page = visit('/wizard/3');
+    $same = $page;
+    $same->fill('value', 'Chair');
+    $page = $page->press('Next');
+    $same->assertSee('Order sent');
+    $page->assertSeeIn('#name', 'Chair');
+});
 // Stays in PHP: a method that calls itself.
 it('calls itself', function () {
     $page = visit('/orders');

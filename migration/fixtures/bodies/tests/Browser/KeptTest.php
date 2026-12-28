@@ -59,3 +59,11 @@ it('reads what PHP says before the page opens', function () {
         $page->assertSee('Lamp');
     }
 });
+it('uses the methods that Laravel keeps for the test case', function () {
+    $this->withoutExceptionHandling();
+    $this->mock(ArrayObject::class, function ($mock): void {
+        $mock->shouldReceive('count')->once()->andReturn(3);
+    });
+    visit('/bound')->assertSee('No title');
+    expect(app(ArrayObject::class)->count())->toBe(3);
+});

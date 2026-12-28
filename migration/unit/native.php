@@ -134,6 +134,8 @@ trait UnitNative
             foreach ((new PhpParser\NodeFinder)->findInstanceOf([$fn->expr],E\Variable::class) as $variable) {
                 if (!is_string($variable->name)) return null;
                 if ($variable->name!=='this' && isset($this->variables[$variable->name])) $captured[$variable->name]=true;
+                // PHP has no page to give it.
+                elseif ($this->isKept && (isset($this->pageNames()[$variable->name]) || isset($this->inlineClosures[$variable->name]))) return null;
             }
             foreach ($fn->params as $param) unset($captured[$param->var->name]);
         }

@@ -56,6 +56,19 @@ trait CompletesWizards
         }
     }
 
+    // It leaves from the middle of a loop.
+    protected function seesUntil($page, string ...$names): int
+    {
+        foreach ($names as $at => $name) {
+            if ($name === 'stop') {
+                return $at;
+            }
+            $page->assertSee($name);
+        }
+
+        return -1;
+    }
+
     protected function lastOrder($page): Order
     {
         $page->assertSee('Order sent');

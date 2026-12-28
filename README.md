@@ -245,8 +245,8 @@ UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php NODE_PATH=/path/to/node_modules \
 There is no second process and no database to share, and fakes are the ones
 that Laravel has. `UNIT_TEST_FILE` tells the bootstrap which file the case is
 of, such as `tests/Browser/LoginTest.php`. Rust drives the page of each case
-that it can translate whole. A case that gives its page to code of the project,
-or needs an operation that the Rust driver lacks, holds its page in PHP
+that it can translate whole, [with the project's own code](#code-of-the-project-that-takes-the-page)
+inside. A case that needs something that has no Rust holds its page in PHP
 instead, through Node and Playwright, as
 [`unit --browser-page`](migration/UNIT.md#browser-cases-with-a-laravel-test-context)
 does. Its row in the manifest has `"page": "php"` and, in `page_reason`, what Rust
@@ -261,6 +261,63 @@ the driver repeats a check for up to 5 seconds, as Pest does.
 
 Run `bash migration/verify-page-server.sh /path/to/vendor/autoload.php` to check
 both kinds of page with cases that pass and cases that must fail.
+
+### Code of the project that takes the page
+
+With a server for each case, Rust also has the project's code that takes the page or
+opens it. Its body is written where the test calls it:
+
+- Methods of the test case, of its traits and of its parents, through any number of
+  levels, with defaults, named arguments, early returns and the page that they give back.
+- Static methods of other classes under the tests' folders, functions of the test file and
+  of `LARAVEL_TEST_BROWSER_HELPERS`, and closures of the test, also when a method takes them.
+- The closure that a class gives, in `OrderCard::check()->call($this)` and
+  `(OrderCard::check())()`. A closure that never runs counts no check.
+
+The translator reads which class has each method from `pest()->extend(...)->in(...)` and
+`uses(...)->in(...)` of the helper files and from Composer. PHP is asked again when the test
+runs: if it would call another method, or the file changed, the test fails and asks for a
+new translation.
+
+A page opens at the first step or check that looks at it, as in Pest, and not where the test
+calls `visit()`. Each `visit()` has a browser context of its own.
+
+What the application keeps, such as a binding, a listener, a model event or the callback of a
+fake, stays in PHP as it is written, with the variables that it shares with the test. PHP can
+call it while Rust waits for the browser.
+
+These keep the whole body in PHP: a method that calls itself, a `try` inside a method that
+has the page, a page that one branch opens and the test uses later, and `on()`, `inDarkMode()`
+and the other options of a browser context.
+
+A project declares these in its [names file](#initial-frontend-visits-roles-and-browser-fakes):
+
+```json
+{
+    "hosts": ["portal.localhost", "*.portal.localhost"],
+    "sign_in_roles": ["signInThrough", "enterAs"],
+    "sign_in_parameters": ["page", "user"],
+    "sign_in_default": {"enterAs": "admin"}
+}
+```
+
+- `hosts`: the hosts of the application besides the case's own server, for tests that visit a
+  URL that a method computes, such as `visit($this->tenantUrl($tenant, '/orders/'.$order->id))`.
+  `*` is one label. PHP computes the URL, and the browser goes to that host, so the application
+  sees the tenant. It has to be `http`, at the port of the case's server, which `config('app.url')`
+  has. Any other host or port fails the test. Names under `localhost` need no DNS.
+- `sign_in_roles`: the methods that sign in with a page and a user, which the
+  [role adapter](#initial-frontend-visits-roles-and-browser-fakes) does with the address of
+  that user. One that isn't listed is written in Rust like any other method. `signInThroughFrontend`
+  and `signInThroughFrontendUi` are always of the list.
+- `sign_in_parameters`: how the project calls the two parameters.
+- `sign_in_default`: the method of the test case that gives the user when a test leaves it out.
+  Without it, the default is what the sign-in method assigns in its first statement, such as
+  `$user ??= $this->member()`. If it does neither, the test stays in PHP.
+
+Run `bash migration/verify-page-bodies.sh /path/to/vendor/autoload.php`, with the Composer
+autoload of a project that has Laravel, Pest Browser, Mockery and Playwright, to run the
+[fixtures](migration/fixtures/bodies) in Pest, on Playwright and on the direct engine.
 
 ### Browser operations and inventory
 
