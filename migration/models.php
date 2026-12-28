@@ -7,6 +7,7 @@ declare(strict_types=1);
 // type of each column) and the PHP of its scopes and factory.
 //
 //   cargo laravel-test models APP_ROOT OUTPUT_DIR [--boot FILE]
+//   cargo laravel-test models --safe OUTPUT_DIR NAME...
 //
 // It reads the databases that the application's environment names, already migrated. What has no
 // Rust form is never left out in silence: it goes to OUTPUT_DIR/report.json with its reason, and
@@ -22,6 +23,22 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T};
 use PhpParser\NodeVisitor\NameResolver;
 
 $given = array_slice($argv, 1); $boot = null;
+require __DIR__.'/models/trust.php';
+// models --safe OUT NAME...: which of those names a test may count on.
+if (($given[0] ?? '')==='--safe') {
+    $names = array_slice($given, 2);
+    if ($names===['-']) $names = array_values(array_filter(array_map(trim(...), explode("\n", (string)stream_get_contents(STDIN)))));
+    $file = is_dir($given[1] ?? '') ? $given[1].'/report.json' : (string)($given[1] ?? '');
+    $report = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+    if (!$names || !isset($report['models'])) {
+        fwrite(STDERR, $names && $report!==null ? ($report['error'] ?? 'an old report.json: write the models again')."\n" : "usage: cargo laravel-test models --safe OUTPUT_DIR NAME...\n");
+        exit(2);
+    }
+    $trusted = new Trusted($report); $answers = [];
+    foreach ($names as $name) $answers[$name] = $trusted->ask($name);
+    echo json_encode($answers, JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES), "\n";
+    exit(array_filter($answers, static fn($one)=>!$one['safe']) ? 1 : 0);
+}
 if (($at=array_search('--boot', $given, true))!==false) { $boot = $given[$at+1] ?? ''; array_splice($given, $at, 2); }
 [$root, $output] = $given + [null, null];
 if (!$root || !$output || count($given)>2 || $boot==='') {
@@ -85,9 +102,10 @@ require __DIR__.'/models/events.php';
 require __DIR__.'/models/methods.php';
 require __DIR__.'/models/queries.php';
 
+
 final class ModelWriter
 {
-    use Deeds, Events, Found, Methods, Queries, Tables;
+    use Deeds, Events, Found, Methods, Queries, Tables, Trust;
 
     private const array KEYWORDS = ['as','async','await','box','break','const','continue','do','dyn','else','enum','extern','false','final','fn','for','gen','if',
         'impl','in','let','loop','macro','match','mod','move','mut','override','priv','pub','ref','return','static','struct','trait','true','try','type',
@@ -227,9 +245,9 @@ final class ModelWriter
         $this->each($this->fields(...));
         $this->each($this->hashed(...));
         // The first pass finds the columns that relations use as keys, which decide other relations' types.
-        [$report, $done] = [$this->report, $this->done];
+        [$report, $done, $facts] = [$this->report, $this->done, $this->facts];
         $this->each($this->relations(...));
-        [$this->report, $this->done] = [$report, $done];
+        [$this->report, $this->done, $this->facts] = [$report, $done, $facts];
         foreach ($this->models as $class=>&$model) {
             $model['relations'] = [];
             foreach ($model['fields'] as $name=>$field) if (isset($field['key'])) $this->skip($class, 'difference', $name, 'the database lets it be null, but relations use it as their key: a row without it fails to load');
@@ -379,6 +397,7 @@ final class ModelWriter
             try {
                 $m['relations'][] = $this->relation($class, $name, $relation);
                 $this->done('relations');
+                $this->good($class, 'relation', $name, self::ident(end($m['relations'])['field']));
             } catch (Throwable $e) {
                 $this->skip($class, 'relation', $name, self::why($e));
             }
@@ -695,6 +714,7 @@ final class ModelWriter
                     try { $made = $this->scope($m, $rust, $method); } catch (NoRust $e) { try { $made = $this->filtering($m, $rust, $method); } catch (NoRust $other) { throw $e->getMessage()==='more than one statement' || str_starts_with($e->getMessage(), 'it calls') ? $other : $e; } }
                     $m['items'][] = $made;
                     $this->done('scopes');
+                    $this->good($class, 'scope', $name, $rust);
                 } catch (Throwable $e) {
                     $this->skip($class, 'scope', $name, self::why($e));
                 }
@@ -710,6 +730,7 @@ final class ModelWriter
                     $column = Str::snake($old[1]);
                     [$this->async, $this->eager, $this->siblings, $this->bound, $this->needs] = [false, false, null, null, []];
                     $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $method), $class);
+                    $this->good($class, 'setter', $column);
                     $this->done('setters');
                 } catch (Throwable $e) {
                     $this->skip($class, 'setter', $column, self::why($e));
@@ -721,6 +742,7 @@ final class ModelWriter
             try {
                 $m['items'][] = $this->method($m, $name, $method);
                 $this->done('methods');
+                $this->good($class, 'method', $name, (str_contains(end($m['items']), '(&mut self') ? '&mut ' : '').$m['functions'][$name]);
             } catch (Throwable $e) {
                 $this->skip($class, 'method', $name, self::why($e));
             }
@@ -757,12 +779,14 @@ final class ModelWriter
             $m['items'][] = '    /// '.($field ? "What Eloquent shows for `$column`, whose field keeps what the row stores." : "`$column` in Eloquent.")."\n    pub fn ".self::ident($rust)."(&self) -> $kind {\n        $value\n    }\n";
             $this->accessors[] = [$m['class'],$column,$m['name'],$rust];
             $this->done('accessors');
+            $this->good($m['class'], 'accessor', $name, $rust);
         } catch (Throwable $e) {
             $why = self::why($e);
         }
         if ($set) try {
             if (!$set instanceof E\ArrowFunction && !$set instanceof E\Closure) throw new NoRust('its setter is no closure');
             $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $set), $m['class']);
+            $this->good($m['class'], 'setter', $column);
             $this->done('setters');
         } catch (Throwable $e) {
             $this->skip($m['class'], 'setter', $column, self::why($e));
@@ -784,6 +808,7 @@ final class ModelWriter
             try {
                 $creating .= $this->set($m, $column, 'const', $value, 'is_none()');
                 $this->done('defaults');
+                $this->good($class, 'default', $column);
             } catch (Throwable $e) {
                 $this->skip($class, 'default', $column, self::why($e));
             }
@@ -800,6 +825,7 @@ final class ModelWriter
                     try {
                         foreach ($this->after($m, $listener, $event) as $moment=>$rust) $acts[$moment] = ($acts[$moment] ?? '').$rust;
                         $this->done('events after a write');
+                        $this->good($class, 'events', $event, null, $where);
                     } catch (Throwable $e) {
                         $this->skip($class, 'events', $event, "$where: ".self::why($e));
                     }
@@ -812,6 +838,7 @@ final class ModelWriter
                         $deeds[$event][0] .= $new; $deeds[$event][1] .= $old;
                         $this->differs($class, $event, $listener);
                         $this->done('observers');
+                        $this->good($class, 'events', $event, null, $listener);
                     } catch (Throwable $e) {
                         $this->skip($class, 'events', $event, "$listener: ".self::why($e));
                     }
@@ -835,6 +862,7 @@ final class ModelWriter
                         $this->differs($class, $event, 'a closure');
                     }
                     $this->done('events');
+                    $this->good($class, 'events', $event, null, substr((string)$function->getFileName(), strlen($this->root)+1).':'.$function->getStartLine());
                 } catch (Throwable $e) {
                     $this->skip($class, 'events', $event, substr((string)$function->getFileName(), strlen($this->root)+1).':'.$function->getStartLine().': '.self::why($e));
                 }
@@ -884,7 +912,7 @@ final class ModelWriter
 
     private function closure(ReflectionFunction $function): E\Closure|E\ArrowFunction
     {
-        if (!$this->own((string)$function->getFileName())) throw new NoRust('of a package');
+        if (!$this->open((string)$function->getFileName())) throw new NoRust('of a package');
         $tree = $this->tree($function->getFileName());
         return (new NodeFinder)->findFirst($tree, fn(Node $node)=>($node instanceof E\Closure || $node instanceof E\ArrowFunction) && $node->getStartLine()===$function->getStartLine() && count($node->params)===1) ?? throw new NoRust('not a closure of the model');
     }
@@ -1613,6 +1641,7 @@ final class ModelWriter
         return match ($end) {
             'first'=>['?model:'.$class, "$query.first().await?"], 'firstOrFail','sole'=>['model:'.$class, "$query.first_or_fail().await?"],
             'exists'=>['bool', "$query.first().await?.is_some()"], 'doesntExist'=>['bool', "$query.first().await?.is_none()"],
+            'max','min'=>$this->moment!==null && ($by=$m['fields'][$this->constant($last->args[0]->value)] ?? null) && in_array($by['type'], ['i16','i32','i64'], true) ? ['?int', "$query.$end({$m['name']}::".self::ident($by['field']).").await?.map(i64::from)"] : null,
             'count'=>$this->moment!==null && !$last->args ? ['int', "i64::try_from($query.count().await?).unwrap_or(i64::MAX)"] : null,
             'get'=>$this->moment!==null ? ['list:model:'.$class, "$query.get().await?"] : null,
             'delete'=>$m['soft'] ? ($this->moment!==null ? ['done', $this->trashes($m, $query)] : throw new NoRust('a soft delete')) : ['done', "$query.delete().await?"],
@@ -1746,6 +1775,8 @@ final class ModelWriter
             if ($on instanceof E\FuncCall && $on->name instanceof Node\Name && class_basename((string)$on->name)==='fake' || $on instanceof E\PropertyFetch && $on->name instanceof Node\Identifier && (string)$on->name==='faker') return $this->typed(new E\MethodCall($x->var, $x->name), $scope);
         }
         // What the database and the configuration say now.
+        // The environment of the tests, whatever the one that writes the models.
+        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && count($x->args)===1 && $this->quietly($x->args[0]->value)===['app.env']) return ['const','testing'];
         if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Schema' && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['hasTable','hasColumn'], true)) return ['const',Illuminate\Support\Facades\Schema::{(string)$x->name}(...array_map(fn($arg)=>$this->constant($arg->value), $x->args))];
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && (is_scalar($set=config($key)) || $set===null && isset($x->args[1]))) return $set===null ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
         // static::$frozen ?: ..., of a property that nothing has set.
@@ -2034,7 +2065,13 @@ final class ModelWriter
                     return ['str','format!('.implode(', ', [quote(preg_replace(['/\{/','/\}/','/%0(\d+)d/','/%[sd]/','/%%/'], ['{{','}}','{:0$1}','{}','%'], $format)),...$values]).')'];
                 case 'md5': return ['str','crate::fake::hex(fake, 32)'];
                 case 'basename': return ['str','std::path::Path::new(&'.$text($args[0]).').file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()'];
-                case 'trim': return count($args)===1 ? ['str', $text($args[0]).'.trim().to_string()'] : $no();
+                case 'trim': case 'ltrim': case 'rtrim':
+                    $how = ['trim'=>'trim_matches','ltrim'=>'trim_start_matches','rtrim'=>'trim_end_matches'][$name];
+                    $marks = isset($args[1]) ? $this->constant($args[1]) : " \n\r\t\v\0";
+                    if (!is_string($marks) || str_contains($marks, '..')) $no();
+                    return ['str', $text($args[0]).($name==='trim' && !isset($args[1]) ? '.trim().to_string()' : ".$how(|mark| ".self::text_($marks).'.contains(mark)).to_string()')];
+                case 'strip_tags': return count($args)===1 ? ['str','crate::fake::without_tags(&'.$text($args[0]).')'] : $no();
+                case 'collect': return !$args ? ['const',[]] : $no();
                 // Characters that a regular expression removes one by one: the ones it removes from the Latin alphabets.
                 case 'preg_replace':
                     $patterns = (array)$this->constant($args[0]);
@@ -2517,6 +2554,12 @@ final class ModelWriter
         };
     }
 
+    // A text of any characters, in Rust.
+    private static function text_(string $text): string
+    {
+        return '"'.implode('', array_map(static fn($mark)=>in_array($mark, ['"','\\'], true) ? "\\$mark" : (mb_ord($mark)<32 ? sprintf('\u{%x}', mb_ord($mark)) : $mark), mb_str_split($text))).'"';
+    }
+
     private function number(string $type): array
     {
         [, $scale, $from, $to] = explode(':', $type);
@@ -2925,6 +2968,7 @@ final class ModelWriter
         unset($m);
         foreach ($this->models as &$m) if (isset($m['factory'])) {
             $this->done('factories');
+            $this->needed[$m['class']] = ['definition'=>array_values(array_unique($m['factory']['definition'][1], SORT_REGULAR)),...array_map(static fn($state)=>array_values(array_unique($state[1], SORT_REGULAR)), $m['factory']['states'])];
             $this->done['factory states'] = ($this->done['factory states'] ?? 0)+count($m['factory']['states']);
             $m['factory'] = "#[factory({$m['name']})]\npub struct {$m['name']}Factory;\n\nimpl {$m['name']}Factory {\n".$m['factory']['definition'][0].implode('', array_column($m['factory']['states'], 0)).implode('', $m['factory']['withs'])."}\n";
         }
@@ -2952,7 +2996,7 @@ final class ModelWriter
             $rust .= "}\n";
         }
         $this->put($output.'/enums.rs', $rust);
-        file_put_contents($output.'/report.json', json_encode(['translated'=>$this->done+['models'=>count($this->models),'enums'=>count($this->enums)],'accessors'=>$this->accessors,'left'=>array_values($this->report)], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR));
+        file_put_contents($output.'/report.json', json_encode(['translated'=>$this->done+['models'=>count($this->models),'enums'=>count($this->enums)],'accessors'=>$this->accessors,'left'=>array_values($this->report),'models'=>$this->trust()], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR));
     }
 
     // The models of the morph map. A morph key is a uuid, which a model holds as its key or in

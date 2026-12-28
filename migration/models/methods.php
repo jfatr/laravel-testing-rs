@@ -90,7 +90,7 @@ trait Methods
     {
         $kept = [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked];
         try {
-            [$this->label, $this->moment, $this->self, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = [["'none"], 'method', $self, false, null, null, [], [], false, [], false, false];
+            [$this->label, $this->moment, $this->self, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = [["'none"], 'method', $self, false, null, null, [], [], false, [], false, false]; $this->cached = false;
             $made = $write();
             if ($this->alone) throw new NoRust('it asks who is logged in');
             if ($this->absent) throw new NoRust('it asks the container for '.array_key_first($this->absent));

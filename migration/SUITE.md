@@ -918,6 +918,20 @@ always: a model that fails is a `failed` line with its error, the others are tra
 command ends with 1. `difference` marks what is translated and behaves otherwise, such as
 a relation without its order.
 
+`models` in `report.json` says of each model its events, defaults, casts, accessors, mutators, methods,
+relations, scopes, factory and states, each with `translated`, its name in Rust and the reason when it
+has none. To ask whether a test may count on some of them:
+
+```bash
+cargo laravel-test models --safe ../backend-rust/src User::factory UserFactory::suspended Order::create Order.total
+```
+
+A name is a model (`User`, every write of it), a write (`User::create`, `update`, `delete`, `restore`,
+`forceDelete`), a factory or a state (with every factory that it creates rows with), a method, a
+relation, a scope (`User::active`) or an attribute (`User.total`); `-` reads one name a line. Each
+answer has `safe`, `why` it is not, and `but`, what a test should mind: who is logged in, a global
+scope, the cache, the log. The command ends with 0 when all are safe and 1 when one is not.
+
 Eloquent stores dates in `app.timezone`, and laravel-rust reads and writes UTC. The models hold the
 stored text, `Hooks` writes `created_at` and `updated_at` in that timezone, and `dates.rs` converts.
 An `insert`, an `upsert` or an update of a query runs no hooks: give them `dates::now_as_stored()`. A

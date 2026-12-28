@@ -104,6 +104,31 @@ pub fn shaped(pattern: &str, marks: &str, number: i64) -> String {
     text.into_iter().collect()
 }
 
+/// PHP's `strip_tags()`: a `<` before a space is no tag.
+pub fn without_tags(text: &str) -> String {
+    let mut kept = String::new();
+    let mut marks = text.chars().peekable();
+    let (mut inside, mut quote) = (false, None);
+    while let Some(mark) = marks.next() {
+        if !inside {
+            if mark == '<' && marks.peek().is_some_and(|next| !next.is_whitespace()) {
+                inside = true;
+            } else {
+                kept.push(mark);
+            }
+        } else if let Some(open) = quote {
+            if mark == open {
+                quote = None;
+            }
+        } else if mark == '"' || mark == '\'' {
+            quote = Some(mark);
+        } else if mark == '>' {
+            inside = false;
+        }
+    }
+    kept
+}
+
 /// PHP's `round()`: a half goes away from zero.
 pub fn rounded(number: f64, places: i32) -> f64 {
     let by = 10_f64.powi(places);

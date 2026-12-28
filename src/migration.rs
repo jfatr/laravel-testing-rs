@@ -46,6 +46,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "models/methods.php",
     "models/queries.php",
     "models/tables.php",
+    "models/trust.php",
     "octane.php",
     "page-amount.php",
     "page-blobs.php",

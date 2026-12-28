@@ -18,6 +18,13 @@ trait Found
         return str_starts_with($file, $this->root.'/') && !str_starts_with($file, $this->vendor.'/');
     }
 
+    // Code that may be read as the application's: its own and its packages', and not Laravel's.
+    private function open(string $file): bool
+    {
+        $file = realpath($file) ?: $file;
+        return $this->own($file) || str_starts_with($file, $this->vendor.'/') && !preg_match('~/vendor/(?:laravel|illuminate|symfony|nesbot)/~', $file);
+    }
+
     private function mine(string $class): bool
     {
         return (class_exists($class) || enum_exists($class) || trait_exists($class)) && ($file=(new ReflectionClass($class))->getFileName()) && $this->own($file);
@@ -148,12 +155,12 @@ trait Found
     }
 
     // The methods of a class that the application wrote: its own, then those of its traits and parents.
-    private function methods(string $class): array
+    private function methods(string $class, bool $packages = false): array
     {
         $type = new ReflectionClass($class);
         $found = $type->getFileName() ? $this->parse($type->getFileName(), $type->getShortName()) : [];
         foreach ($type->getMethods() as $method) {
-            if (isset($found[$method->name]) || !$method->getFileName() || !$this->own($method->getFileName())) continue;
+            if (isset($found[$method->name]) || !$method->getFileName() || !($packages ? $this->open($method->getFileName()) : $this->own($method->getFileName()))) continue;
             foreach ($this->parse($method->getFileName()) as $name=>$node) if ($node->getStartLine()<=$method->getStartLine() && $node->getEndLine()===$method->getEndLine()) { $found[$method->name] = $node; break; }
         }
         return $found;

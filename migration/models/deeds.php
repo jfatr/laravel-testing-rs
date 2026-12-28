@@ -26,7 +26,7 @@ trait Deeds
 
     private function bodies(array $m, array $statements, string $row, string $event): array
     {
-        $this->alone = $this->unlocked = false; $this->absent = []; $this->logs = false;
+        $this->alone = $this->unlocked = false; $this->absent = []; $this->logs = $this->cached = false;
         return [$event==='updating' ? '' : $this->deeds($statements, [$row=>['row:'.$m['class'],'draft']]),$event==='creating' ? '' : $this->deeds($statements, [$row=>['model:'.$m['class'],'self']])];
     }
 
@@ -84,12 +84,23 @@ trait Deeds
         [$this->async, $this->eager, $this->siblings, $this->bound, $this->needs] = [true, false, null, null, []];
         try {
             $rust = $this->labelled(fn()=>$this->acts($this->inPlace($statements), $scope));
-            if (preg_match('/\bfake\b(?!::)/', $rust)) throw new NoRust('a random value');
+            // Faker is there only inside faker().
+            if (preg_match('/(?<![\w:|])fake\b(?!::)/', (string)preg_replace('/crate::fake::faker\(\|fake\| (?:[^()]|(\((?:[^()]|(?1))*\)))*\)/', '', $rust))) throw new NoRust('a random value');
             $this->wanted = $this->needs;
             return $rust;
         } finally {
             [$this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->label] = $kept;
         }
+    }
+
+    private bool $cached = false;
+
+    // Cache::forget(...), Cache::tags(...)->flush() and cache()->forget(...).
+    private function forgets(E $x): bool
+    {
+        if (!$x instanceof E\MethodCall && !$x instanceof E\StaticCall || !$x->name instanceof Node\Identifier || !in_array((string)$x->name, ['forget','flush','delete','deleteMultiple'], true)) return false;
+        for ($on=$x;$on instanceof E\MethodCall;$on=$on->var) if ($on!==$x && !in_array((string)($on->name instanceof Node\Identifier ? $on->name : ''), ['tags','store','driver'], true)) return false;
+        return $on instanceof E\StaticCall && $on->class instanceof Node\Name && class_basename((string)$on->class)==='Cache' && ($on===$x || in_array((string)$on->name, ['tags','store','driver'], true)) || $on instanceof E\FuncCall && $on->name instanceof Node\Name && class_basename((string)$on->name)==='cache' && !$on->args;
     }
 
     private bool $logs = false;
@@ -109,7 +120,8 @@ trait Deeds
     private function differs(string $class, string $event, string $what): void
     {
         if ($this->alone) $this->skip($class, 'difference', $event, "$what asks who is logged in, and here nobody is: give that column");
-        foreach (array_keys($this->absent) as $one) $this->skip($class, 'difference', $event, "$what asks whether the application has `$one`, which only a request gives: here it has not");
+        foreach (array_keys($this->absent) as $one) $this->skip($class, 'difference', $event, "$what asks ".(str_contains($one, '::') ? "`$one`, which nothing has set here" : "whether the application has `$one`, which only a request gives: here it has not"));
+        if ($this->cached) $this->skip($class, 'difference', $event, "$what takes something from the cache, and here it does not");
         if ($this->logs) $this->skip($class, 'difference', $event, "$what writes to the log, and here it does not");
         if ($this->unlocked) $this->skip($class, 'difference', $event, "$what locks the rows that it reads, and laravel-rust does not");
     }
@@ -246,6 +258,8 @@ trait Deeds
 
     private function act(E $x, array &$scope, array $changed): string
     {
+        // What it takes from the cache is not in the cache of the application in Rust.
+        if ($this->forgets($x)) { $this->cached = true; return ''; }
         // What it logs is in no table: the report says that it is not written.
         if (($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Log' || $x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array(class_basename((string)$x->name), ['report','logger','info'], true)
             || $x instanceof E\MethodCall && $x->var instanceof E\FuncCall && $x->var->name instanceof Node\Name && class_basename((string)$x->var->name)==='logger')) { $this->logs = true; return ''; }
@@ -255,6 +269,7 @@ trait Deeds
             $status = $this->constant($x->args[1]->value);
             return 'if '.($test==='abort_if' ? $condition : "!($condition)").' { return Err('.(isset($x->args[2]) ? "laravel::abort_with($status, ".quote((string)$this->constant($x->args[2]->value)).')' : "laravel::abort($status)").'); } ';
         }
+        if (($x instanceof E\Assign || $x instanceof E\AssignOp\Coalesce) && $x->var instanceof E\PropertyFetch && $x->var->name instanceof E && ($known=$this->typed($x->var->name, $scope)) && $known[0]==='const' && is_string($known[1])) $x = $x instanceof E\Assign ? new E\Assign(new E\PropertyFetch($x->var->var, new Node\Identifier($known[1])), $x->expr) : new E\AssignOp\Coalesce(new E\PropertyFetch($x->var->var, new Node\Identifier($known[1])), $x->expr);
         if ($this->moment!==null && ($found=$this->does($x, $scope))!==null) return $found;
         // $row->column = ..., $row->column ??= ..., $row->setAttribute('column', ...) and $row->fill([...]).
         $sets = [];
@@ -262,7 +277,7 @@ trait Deeds
         elseif ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && ($on=$this->held($x->var, $scope))) {
             if ((string)$x->name==='setAttribute') $sets[] = [$this->constant($x->args[0]->value),$x->args[1]->value,false];
             elseif (in_array((string)$x->name, ['fill','forceFill'], true) && $x->args[0]->value instanceof E\Array_) foreach ($x->args[0]->value->items as $item) $sets[] = [$this->constant($item->key),$item->value,false];
-            elseif (!method_exists($on[0], (string)$x->name) || !$this->own((string)(new ReflectionMethod($on[0], (string)$x->name))->getFileName())) throw new NoRust("it calls {$x->name}()");
+            elseif (!method_exists($on[0], (string)$x->name) || !$this->open((string)(new ReflectionMethod($on[0], (string)$x->name))->getFileName())) throw new NoRust("it calls {$x->name}()");
         }
         if ($sets) {
             [$class, $held] = $on; $m = $this->models[$class]; $rust = '';
@@ -335,10 +350,10 @@ trait Deeds
         $static = $x instanceof E\StaticCall && $class && isset($this->models[$class]) && method_exists($class, $name) && ($own=new ReflectionMethod($class, $name))->isStatic() && $own->getFileName() && $this->own($own->getFileName());
         if (!$class || !$row && !$static && isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
         $method = new ReflectionMethod($class, $name);
-        if (!$method->getFileName() || !$this->own($method->getFileName())) return null;
+        if (!$method->getFileName() || !$this->open($method->getFileName())) return null;
         // A relation is what a query starts from.
         if ($row && ($type=$method->getReturnType()) instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Relations\Relation::class, true)) return null;
-        $node = $this->methods($class)[$name] ?? null;
+        $node = $this->methods($class, true)[$name] ?? null;
         $args = [];
         foreach ($x->args as $at=>$arg) {
             if (!$arg instanceof Node\Arg || $arg->unpack) throw new NoRust('an unpacked argument');
@@ -405,6 +420,17 @@ trait Deeds
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && (string)$x->name==='getKey' && ($on=$this->held($x->var, $scope))) return $this->ofRow(new E\PropertyFetch($x->var, $this->models[$on[0]]['key']), $scope);
         $name = $x instanceof E\PropertyFetch && $x->name instanceof Node\Identifier ? (string)$x->name : ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && (string)$x->name==='getAttribute' ? $this->constant($x->args[0]->value) : null);
+        // $this->options['name'] of a list that is known.
+        if ($x instanceof E\ArrayDimFetch && $x->dim && ($x->var instanceof E\PropertyFetch || $x->var instanceof E\ArrayDimFetch) && ($list=$this->ofRowQuietly($x->var, $scope)) && $list[0]==='const' && is_array($list[1]) && ($key=$this->typed($x->dim, $scope)) && $key[0]==='const' && (is_string($key[1]) || is_int($key[1]))) return array_key_exists($key[1], $list[1]) ? ['const',$list[1][$key[1]]] : null;
+        if ($x instanceof E\BinaryOp\Coalesce && $x->left instanceof E\ArrayDimFetch && $x->left->dim && ($list=$this->ofRowQuietly($x->left->var, $scope)) && $list[0]==='const' && is_array($list[1])) return $this->ofRow($x->left, $scope) ?? $this->typed($x->right, $scope);
+        // $model->$column of a name that is known.
+        if ($x instanceof E\PropertyFetch && $x->name instanceof E && ($known=$this->typed($x->name, $scope)) && $known[0]==='const' && is_string($known[1])) return $this->ofRow(new E\PropertyFetch($x->var, new Node\Identifier($known[1])), $scope) ?? $this->typed(new E\PropertyFetch($x->var, new Node\Identifier($known[1])), $scope);
+        // A property of the class, and not of the row: what it is born with.
+        if ($name!==null && $x instanceof E\PropertyFetch && $x->var instanceof E\Variable && ($of=($on=$this->held($x->var, $scope)) ? $on[0] : ($x->var->name==='this' && !isset($scope['this']) ? $this->self : null)) && property_exists($of, $name) && !isset($this->models[$of]['fields'][$name]) && !($property=new ReflectionProperty($of, $name))->isPromoted() && ($property->hasDefaultValue() || isset($this->models[$of]))) {
+            $value = isset($this->models[$of]) ? $property->getValue($this->models[$of]['model']) : $property->getDefaultValue();
+            if (!isset($this->models[$of])) $this->absent["$of::\$$name"] = true;
+            if ($value===null || is_scalar($value) || is_array($value)) return ['const',$value];
+        }
         if ($name!==null && ($on=$this->held($x->var, $scope))) {
             [$class, $held] = $on; $m = $this->models[$class];
             if ($name==='exists' && !isset($m['fields']['exists'])) return ['const',$held!=='draft'];

@@ -21,6 +21,8 @@ trait Events
     {
         if (is_string($listener)) {
             [$class, $name] = [...explode('@', $listener),$event];
+            // It keeps a search index, which no row shows.
+            if ($class==='Laravel\\Scout\\ModelObserver') { $this->skip($m['class'], 'difference', $event, 'Laravel Scout keeps its search index in PHP, and here nothing does'); return []; }
             if (!class_exists($class) || !$this->mine($class)) throw new NoRust("an observer of a package: $class");
             $method = $this->methods($class)[$name] ?? throw new NoRust("an observer: $listener");
             if ((new ReflectionClass($class))->implementsInterface(Illuminate\Contracts\Queue\ShouldQueue::class)) throw new NoRust("$listener is queued");
@@ -35,7 +37,7 @@ trait Events
         try {
             foreach (self::MOMENTS[$event] as $moment) {
                 if (in_array($moment, ['trashing','trashed','restoring','restored'], true) && !$m['soft']) continue;
-                [$this->moment, $this->pending, $this->self, $this->alone, $this->unlocked, $this->absent, $this->logs] = [$moment, [], $self, false, false, [], false];
+                [$this->moment, $this->pending, $this->self, $this->alone, $this->unlocked, $this->absent, $this->logs] = [$moment, [], $self, false, false, [], false]; $this->cached = false;
                 $made[$moment] = $this->deeds($statements, [$row=>['model:'.$m['class'],'row']]);
                 if ($this->pending) throw new NoRust('it sets columns that it does not save');
                 if ($this->wanted) throw new NoRust('it creates rows with a factory');

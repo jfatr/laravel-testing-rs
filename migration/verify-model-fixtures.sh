@@ -85,6 +85,11 @@ for driver in "${@:-pgsql}"; do
     php "$work/app/dump.php" > "$out/rust.json"
     php "$fixture/compare.php" "$out/rust.json" "$out/php-1.json" "$out/php-2.json" || { cat "$out/rust.log"; exit 1; }
     diff <(tr -d ' ' < "$out/php-1.ended") <(tr -d ' ' < "$out/rust.ended"; echo)
+    # What a test may count on, by name.
+    php "$root/migration/models.php" --safe "$work/crate/src" User::factory TicketFactory OrderFactory BookingFactory::enlarged Ticket::close Ticket.urgent Order::delete Order::sortedLines > "$out/safe.json" || { cat "$out/safe.json"; exit 1; }
+    for name in OrderLine::update OrderLine Nobody Ticket::nothing; do
+        if php "$root/migration/models.php" --safe "$work/crate/src" "$name" > /dev/null; then echo "$name is not safe" >&2; exit 1; fi
+    done
     # A model that fails leaves out itself alone, and the report and the exit code say so.
     printf '<?php\nnamespace App\\Models;\nclass Broken extends \\Illuminate\\Database\\Eloquent\\Model { public function __construct() { throw new \\LogicException("no"); } }\n' > "$work/app/app/Models/Broken.php"
     if php "$root/migration/models.php" "$work/app" "$work/broken" > /dev/null 2>&1; then echo "a model that fails ended well" >&2; exit 1; fi
