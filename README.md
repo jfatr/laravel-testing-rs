@@ -259,6 +259,12 @@ the driver repeats a check for up to 5 seconds, as Pest does.
 Run `bash migration/verify-page-server.sh /path/to/vendor/autoload.php` to check
 both kinds of page with cases that pass and cases that must fail.
 
+### The same browser tests against an application in Rust
+
+`cargo laravel-test suite browser compare` runs one translated file, whose models, factories and queries are Rust
+too, against the application in PHP and its port to laravel-rust, and says which cases tell them apart. See
+[Browser tests against both applications](migration/SUITE.md#browser-tests-against-both-applications).
+
 ### Browser operations and inventory
 
 Run `php migration/browser-surface.php` after installing the baseline dependencies.

@@ -875,10 +875,11 @@ impl<'a> Project<'a> {
             }
         }
         // The versions of the application in Rust, on both sides.
-        if let Ok(krate) = self.krate() {
-            if krate.join("Cargo.lock").is_file() && !home.join("Cargo.lock").is_file() {
-                fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;
-            }
+        if let Ok(krate) = self.krate()
+            && krate.join("Cargo.lock").is_file()
+            && !home.join("Cargo.lock").is_file()
+        {
+            fs::copy(krate.join("Cargo.lock"), home.join("Cargo.lock"))?;
         }
         write_if_changed(
             &home.join("tests/suite.rs"),
@@ -1081,7 +1082,7 @@ impl<'a> Project<'a> {
                 self.home.display().to_string()
             )
         } else {
-            format!("format!(\"{{TEMPLATE}}_{{number}}\")")
+            "format!(\"{TEMPLATE}_{number}\")".to_owned()
         };
         let marked = self.database_url("\u{1}");
         let (before, after) = marked.split_once('\u{1}').context("a database URL")?;

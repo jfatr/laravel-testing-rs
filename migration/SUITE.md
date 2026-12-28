@@ -1144,6 +1144,102 @@ tests expect another than English, and translate laravel-rust's messages in the 
 `bash migration/verify-rust.sh` runs a small suite against both applications on a PostgreSQL server
 of its own, and checks that the cases with a wrong count of a fake fail on both.
 
+## Browser tests against both applications
+
+`suite rust` starts no browser. `suite browser` gives browser tests the same property: one translated file,
+whose flow, page and data are Rust, runs against the application in PHP and against its port to laravel-rust.
+Nothing in the file says which: the command that builds it does.
+
+```toml
+[browser]
+crate = "../backend-rust"             # the application in Rust; [rust] crate when it is left out
+application = "app::testing::configure" # what gives its test application
+tests = ["tests/Browser"]             # the default
+helpers = "tests/rust_helpers.rs"     # as in [rust]
+workers = 4
+```
+
+```bash
+cargo laravel-test suite browser php                 # today, with the application in PHP
+cargo laravel-test suite browser rust                # the same files, with the one in Rust
+cargo laravel-test suite browser compare --report comparison.json
+LARAVEL_TEST_BROWSER_ENGINE=direct cargo laravel-test suite browser compare
+```
+
+`compare` runs each case on both, one application after the other, and says one of these with both times:
+
+| Verdict | Meaning |
+| --- | --- |
+| passes on both | The only one that is a pass. |
+| fails on both | Both messages follow: read them, they may be of different steps. |
+| only PHP passes, only Rust passes | The two applications differ. |
+| can't be compared | A step needs PHP, or the test skips itself. The reason follows. |
+| didn't run | No result, or a failure before the first step of the case: no server, no database, old models. |
+
+The command ends with an error unless some case passed and every other one passed or can't be compared, so
+read the count of those too. `--report` also has the SHA-256 of each file in Rust, checked before and after.
+
+### What ties a browser test to PHP
+
+`migration/fixtures/browser-data` has a small application twice, in PHP and in Rust, with 40 cases, 14 of
+which have to fail. `migrate` writes each case of the first column with `only = "php"` and a call to
+a PHP process for each step.
+
+| Step | `migrate` | `suite rust` | `suite browser` |
+| --- | --- | --- | --- |
+| `Model::factory()` with states, `count`, `for`, `has`, `hasTasks`, `forWorkspace`, `hasAttached`, sequences | PHP | evaluator, by the PHP of the factory | the factory of the model in Rust |
+| `create`, `update`, `save`, `refresh`, `fresh`, `delete`, `restore` | PHP | evaluator; events need a helper | the model in Rust, with its observers |
+| Attributes with casts, enums, dates and relations in a text, a selector or a URL | PHP | evaluator, dates in UTC | evaluator, in the application's timezone |
+| Queries, `assertDatabaseHas`, `assertDatabaseCount`, `assertSoftDeleted`, `assertModelMissing` | PHP | evaluator | evaluator |
+| `route()`, `url()` | PHP | needs PHP | the routes of the application in PHP |
+| `actingAs` | PHP | Sanctum | the `web` guard; a page that signs out ends it |
+| `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
+| `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | some | needs PHP |
+| An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating` | PHP | some | needs PHP |
+| A model whose observer, cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
+
+A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
+
+### Where the data comes from
+
+- **Against PHP**, `migration/models.php` writes the models of the application in a crate in `.laravel-test/browser/models`.
+- **Against Rust**, the application's own models and factories are used. What its models lack of a step (a column, a
+  state) is said by the cases that use it, and the others run.
+
+The rows go through the typed models of laravel-rust, so observers and defaults run. Reading, queries and database
+assertions go through the evaluator of `suite rust` (`migration/unit/backend.rs`), with
+`migration/unit/models.rs` for the types, SQLite, MySQL and MariaDB. Dates, enum cases and collections keep their
+type for a matcher: `expect($task->due_at)->toBe('2026-01-15 18:45:00')` fails, as in Pest.
+
+What has no Rust form is found at translation time where the code says it. `manifest.json` has for each case
+`data`: `rust` (whole in Rust), `php` (with `data_reason`) or `none`, and the command prints the totals. What only
+shows when the case runs fails with `needs PHP (...)` and is counted apart too, never as a pass.
+
+### Models that change
+
+The command keeps the digest of `app`, `database`, `config`, `routes`, `bootstrap`, `tests/Pest.php`,
+`tests/TestCase.php`, `.env.testing`, `phpunit.xml` and `composer.lock`. When one is other it migrates and
+writes the models again, and says which file changed. The compiled tests look at the digest too: run by hand
+after a change, every case fails before its first step with the name of the file.
+
+### How the server sees the rows
+
+The browser visits another process when the application is in PHP. The rows are committed in a database that only
+that case has, a copy of a migrated template, with its own server; when the case ends, the next one that takes the
+server gets a new copy. Nothing has to be cleaned: a case that dies leaves rows that no other sees. Against Rust the
+server is in the test's process and answers on the connection of the test, whose transaction goes back.
+
+| Way | SQLite | PostgreSQL | MySQL, MariaDB |
+| --- | --- | --- | --- |
+| **A copy for each case** (used) | 0.2 ms, a file | 12–18 ms, `CREATE DATABASE ... TEMPLATE` | 28 ms for 15 tables, statement by statement |
+| Committed rows, then a clean-up | the copy costs less | 7 ms, and a case that dies skips it | **3.5 ms, only the tables with rows** (used; any doubt makes a new copy) |
+| One shared connection | not possible between processes | needs a proxy of its protocol, and the page waits while the test has a query open | the same |
+
+Every PostgreSQL case starts its sequences at the start on both sides. On MySQL and MariaDB the application in Rust
+goes on counting, as `RefreshDatabase` does: don't write a key by hand in a test.
+
+`bash migration/verify-browser-data.sh` checks all this against Pest, with differences planted in the port.
+
 ## PHPUnit conditions
 
 A standalone Rust body skips PHP when the file has no mapped class or only inherits
