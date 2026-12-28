@@ -182,7 +182,7 @@ trait Deeds
                 $narrow = $this->narrowed($statement->cond, $scope);
                 $on = $statement->cond instanceof E\BinaryOp ? $statement->cond->left : null;
                 $inner = $scope;
-                $then = $this->acts($statement->stmts, $inner);
+                $then = $this->branch($statement->stmts, $inner);
                 // if ($x === null) return; leaves an $x that is there.
                 if ($narrow && !$narrow[2] && !$else && $on instanceof E\Variable && preg_match('/(break \'\w+|return Err\(.*\)); $/s', $then)) {
                     $local = self::ident(Str::snake($on->name));
@@ -193,7 +193,7 @@ trait Deeds
                 }
                 $condition = $this->condition_($statement->cond, $scope);
                 $inner = $scope;
-                $rust .= "if $condition { $then}".($else ? ' else { '.$this->acts($else, $inner).'}' : '').' ';
+                $rust .= "if $condition { $then}".($else ? ' else { '.$this->branch($else, $inner).'}' : '').' ';
                 continue;
             }
             if ($statement instanceof T\Foreach_) {
@@ -212,10 +212,10 @@ trait Deeds
             if ($statement instanceof T\TryCatch) {
                 $catch = $statement->catches[0] ?? null;
                 if ($statement->finally || count($statement->catches)!==1 || !in_array((string)$catch->types[0], ['Throwable','Exception'], true)) throw new NoRust('a try with a finally or an exception of its own');
-                $inner = $scope; $tried = $this->acts($statement->stmts, $inner);
+                $inner = $scope; $tried = $this->branch($statement->stmts, $inner);
                 if (str_contains($tried, "break '") || str_contains($tried, 'return Ok')) throw new NoRust('it returns inside a try');
                 $inner = $scope;
-                $caught = $this->acts($catch->stmts, $inner);
+                $caught = $this->branch($catch->stmts, $inner);
                 $rust .= "let tried: laravel::Result<()> = async { {$tried}Ok(()) }.await; ".($caught==='' ? 'drop(tried); ' : "if tried.is_err() { $caught} ");
                 continue;
             }

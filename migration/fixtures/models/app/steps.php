@@ -1,7 +1,7 @@
 <?php
 // The steps in PHP; those in Rust are in crate/tests/steps.rs, by the same names. Prints how each one ended.
 use App\Domain\Shipping\Parcel;
-use App\Models\{Comment, Invoice, Membership, Order, OrderLine, Reaction, Seat, User};
+use App\Models\{Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Models\Tenant\{Project, User as Member};
 use Illuminate\Support\Facades\DB;
@@ -64,6 +64,10 @@ $steps = [
         OrderLine::query()->firstOrFail()->delete();
         $child->fresh()->forceDelete();
         $order->fresh()->forceDelete();
+    },
+    'casts'=>static function (): void {
+        Listing::factory()->create();
+        Listing::factory()->cheap()->create();
     },
     'keys'=>static function (): void {
         Seat::query()->create(['flight'=>7,'place'=>'1A','passenger'=>'Ana']);

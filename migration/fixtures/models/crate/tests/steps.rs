@@ -78,6 +78,12 @@ async fn events() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn casts() -> laravel::Result<()> {
+    Listing::factory().create().await?;
+    Listing::factory().cheap().create().await?;
+    Ok(())
+}
+
 async fn keys() -> laravel::Result<()> {
     create!(Seat { flight: 7, place: "1A", passenger: "Ana" }).await?;
     create!(Seat { flight: 7, place: "1B", passenger: "Leo" }).await?;
@@ -113,7 +119,7 @@ async fn steps(app: Application) {
     }
     steps! {
         "schemas" => schemas, "connections" => connections, "tenants" => tenants, "folders" => folders,
-        "morphs" => morphs, "events" => events, "keys" => keys, "key refused" => key_refused,
+        "morphs" => morphs, "events" => events, "casts" => casts, "keys" => keys, "key refused" => key_refused,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();

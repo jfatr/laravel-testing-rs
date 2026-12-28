@@ -61,7 +61,7 @@ trait Events
         if (app('events')->hasListeners("eloquent.saved: {$m['class']}") && $body('updated')!=='') $this->skip($m['class'], 'difference', 'saved', 'increment() and decrement() say `updated` alone in PHP, and here what `saved` does too; a save() that changes nothing says `saved` in PHP, and nothing here');
         $snake = Illuminate\Support\Str::snake($name);
         foreach (['created'=>'Created','updated'=>'Updated','deleted'=>'Deleted'] as $moment=>$event) if ($body($moment)!=='')
-            $listen .= "\n#[listener(at_dispatch)]\npub async fn {$snake}_$moment(event: Event<laravel::model::$event<$name>>) -> laravel::Result<()> {\n    $name::on_$moment(event.model.clone()".($moment==='updated' ? ', &event.changes' : '').").await\n}\n";
+            $listen .= "\n#[laravel::event::listener(at_dispatch)]\npub async fn {$snake}_$moment(event: laravel::event::Event<laravel::model::$event<$name>>) -> laravel::Result<()> {\n    $name::on_$moment(event.model.clone()".($moment==='updated' ? ', &event.changes' : '').").await\n}\n";
         if ($m['soft'] && $m['whole']!==[]) {
             $deleted = $m['fields'][$m['soft']];
             if ($deleted['type']==='Timestamp' && $deleted['nullable']) {
@@ -125,7 +125,7 @@ trait Events
             if (isset($m['setters'][$name])) throw new NoRust("it sets $name, which has a mutator");
             $given = $this->cast($m, $name, $x->expr, $scope) ?? $this->typed($x->expr, $scope);
             $local = $field['column'].'_'.(++$this->labels);
-            $this->pending[$x->var->var->name][$name] = $local;
+            $this->pending[$on[1]][$name] = $local;
             return "let $local = ".$this->exact($field, ...$given).'; ';
         }
         if ($x instanceof E\Assign || !$x instanceof E\MethodCall || !$x->name instanceof Node\Identifier) return null;
@@ -151,15 +151,17 @@ trait Events
         [$class, $rust, $before] = $on;
         $m = $this->models[$class]; $quiet = str_ends_with($name, 'Quietly');
         if ($m['whole']!==null) throw new NoRust("it changes a {$m['name']}, which has no single key");
-        $var = $x->var instanceof E\Variable ? $x->var->name : null;
+        $var = $rust;
         $later = $quiet ? $this->quietlyWrites($class) : '';
         switch ($name) {
             case 'update': case 'updateQuietly': case 'save': case 'saveQuietly':
                 $set = '';
-                foreach ($var!==null ? $this->pending[$var] ?? [] : [] as $column=>$local) $set .= '.'.self::ident($m['fields'][$column]['field'])."($local)";
-                if ($var!==null) unset($this->pending[$var]);
+                foreach ($this->pending[$var] ?? [] as $column=>$local) $set .= '.'.self::ident($m['fields'][$column]['field'])."($local)";
+                unset($this->pending[$var]);
                 if (str_starts_with($name, 'update')) $set .= $this->given($class, $x->args[0]->value ?? throw new NoRust('update() of nothing'), $scope)[0];
                 // Laravel writes nothing when nothing changed, and laravel-rust neither.
+                // What it gives may come from the row itself, which is changing.
+                if (str_contains($set, "$rust.")) { $own = 'old_'.(++$this->labels); $before .= "let $own = $rust.clone(); "; $set = preg_replace('/(?<![\w.])'.preg_quote($rust, '/').'\./', "$own.", $set); }
                 return $set==='' ? $before : "$before$rust.update()$set$later.await?; ";
             case 'increment': case 'decrement': case 'incrementQuietly': case 'decrementQuietly':
                 if (count($x->args)>2) throw new NoRust("it calls $name()");
@@ -186,6 +188,15 @@ trait Events
         return "$query.update().".self::ident($deleted['field']).'('.$now($deleted).')'.($stamp ? '.'.self::ident($stamp['field']).'('.$now($stamp).')' : '').'.await?';
     }
 
+    // Writes a branch, which has to save the columns that it sets.
+    private function branch(array $statements, array &$scope): string
+    {
+        $before = $this->pending;
+        $rust = $this->acts($statements, $scope);
+        if ($this->pending!==$before) throw new NoRust('it sets columns in a branch and saves them after it');
+        return $rust;
+    }
+
     // A loop over rows of the database.
     private function loop(E $list, string $variable, array $statements, array $scope): string
     {
@@ -193,7 +204,7 @@ trait Events
         $local = self::ident(Illuminate\Support\Str::snake($variable));
         $inner = [$variable=>["model:$class",$local]]+$scope;
         $body = $this->turn(fn()=>$this->acts($statements, $inner));
-        if (isset($this->pending[$variable])) throw new NoRust('it sets columns that it does not save');
+        if (isset($this->pending[$local])) throw new NoRust('it sets columns that it does not save');
         return "for mut $local in $rows { $body} ";
     }
 

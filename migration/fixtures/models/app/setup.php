@@ -107,6 +107,17 @@ $central->create('tags', static function (Blueprint $table): void {
     $table->integer('used')->default(0);
     $table->timestamps();
 });
+$central->create('listings', static function (Blueprint $table): void {
+    $table->id();
+    $table->integer('price');
+    $table->string('currency');
+    $table->json('title');
+    $table->string('code');
+    $table->json('shape')->nullable();
+    $table->text('secret')->nullable();
+    $table->json('tiers')->nullable();
+    $table->timestamps();
+});
 $central->create('order_tag', static function (Blueprint $table): void {
     $table->foreignId('order_id');
     $table->foreignId('tag_id');

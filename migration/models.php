@@ -13,6 +13,7 @@ declare(strict_types=1);
 // a model that fails goes there with its error, without taking the others with it. --boot names a
 // PHP file that runs once the application has booted, such as one that starts a tenant.
 
+use Illuminate\Database\Eloquent\Casts\{AsArrayObject, AsCollection, AsEnumArrayObject, AsEnumCollection};
 use Illuminate\Database\Eloquent\{Model, SoftDeletes, SoftDeletingScope};
 use Illuminate\Database\Eloquent\Relations as R;
 use Illuminate\Support\Str;
@@ -274,7 +275,7 @@ final class ModelWriter
     {
         $taken = array_column($this->models, 'name');
         $base = $name = class_basename($class);
-        if (in_array($name, ['Json','Value','Date','Time','Uuid','Decimal','Condition','Timestamp','Faker','Encrypted'], true)) $name .= 'Model';
+        if (in_array($name, ['Json','Value','Date','Time','Uuid','Decimal','Condition','Timestamp','Faker','Encrypted','Builder','BelongsTo','BelongsToMany','Changes','Draft','HasMany','HasOne','Hooks','IntoCreate','PasswordHash','IpAddr','Dates','Morphable','Morphed'], true)) $name .= 'Model';
         if (in_array($name, $taken, true) || "App\\Models\\$base"!==$class && isset($this->listed["App\\Models\\$base"])) $name = Str::studly(str_replace('\\', '', str_starts_with($class, 'App\\Models\\') ? substr($class, strlen('App\\Models\\')) : (string)preg_replace('/^App\\\\|\\\\Models(?=\\\\)|\\\\Entities(?=\\\\)/', '', $class)));
         for ($own=$name, $at=2;in_array($name, $taken, true);$at++) $name = $own.$at;
         return $name;
@@ -317,10 +318,12 @@ final class ModelWriter
                     if (is_subclass_of($cast, BackedEnum::class) && (string)(new ReflectionEnum($cast))->getBackingType()==='string' && $type==='String') $type = $this->enum($enum = $cast);
                     else $this->skip($class, 'cast', $name, "$cast on a $type column: it keeps the column's type");
                 } elseif ($plain==='encrypted' && $cast==='encrypted' && $type==='String') $type = 'Encrypted<String>';
+                elseif (in_array($cast, ['encrypted:array','encrypted:json','encrypted:object','encrypted:collection'], true) && $type==='String') $type = 'Encrypted<Value>';
                 elseif ($plain==='hashed') $type = 'PasswordHash';
                 elseif (in_array($plain, ['datetime','immutable_datetime','date','immutable_date','timestamp','custom_datetime'], true)) {
                     if (!in_array($type, ['Timestamp','Date'], true)) $this->skip($class, 'cast', $name, "$cast on a $type column: it keeps the column's type");
-                } elseif (class_exists(explode(':', $cast)[0])) $this->skip($class, 'cast', $name, 'the class '.explode(':', $cast)[0].": it keeps the column's type, $type");
+                } elseif ($type==='Json<Value>' && in_array(explode(':', $cast)[0], [AsArrayObject::class,AsCollection::class,AsEnumCollection::class,AsEnumArrayObject::class], true)) $this->done('casts');
+                elseif (class_exists(explode(':', $cast)[0])) $this->skip($class, 'cast', $name, 'the class '.explode(':', $cast)[0].": it keeps the column's type, $type");
                 elseif (str_starts_with($plain, 'encrypted')) $this->skip($class, 'cast', $name, "$cast: it keeps the column's text");
                 elseif (in_array($plain, ['array','json','object','collection'], true) && $type==='String' && ($text = true)) $this->skip($class, 'cast', $name, "$cast on a text column: it keeps the text");
                 elseif (in_array($plain, ['bool','boolean'], true) && $type!=='bool') $this->skip($class, 'cast', $name, "$cast on a $type column: it keeps the column's type");
@@ -598,6 +601,7 @@ final class ModelWriter
             $type==='Time' && is_string($value) && preg_match('/^\d\d:\d\d(:\d\d)?$/', $value)=>quote($value).'.parse::<Time>().expect("a time")',
             $type==='Timestamp' && is_string($value) && !($field['zone'] ?? true) && preg_match('/^(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d(?::\d\d)?))?$/', $value, $at)=>quote($at[1].'T'.str_pad($at[2] ?? '00:00', 8, ':00').'Z').'.parse::<Timestamp>().expect("a date")',
             $type==='Encrypted<String>' && is_string($value)=>quote($value),
+            $type==='Encrypted<Value>'=>'json!('.self::json($value).')',
             $type==='PasswordHash' && is_string($value)=>quote($value),
             default=>throw new NoRust('a '.get_debug_type($value)." for a $type"),
         };
@@ -855,7 +859,7 @@ final class ModelWriter
     // A value of exactly the column's type.
     private function exact(array $field, string $type, mixed $value): string
     {
-        if (in_array($field['type'], ['PasswordHash','Encrypted<String>'], true)) throw new NoRust("a {$field['type']}");
+        if (in_array($field['type'], ['PasswordHash','Encrypted<String>','Encrypted<Value>'], true)) throw new NoRust("a {$field['type']}");
         $rust = $this->fit($field, $type, $value);
         if ($rust==='None') return $field['nullable'] ? $rust : throw new NoRust("a null for {$field['column']}, which is never null");
         if ($type==='const' && $field['type']==='String' && !$field['enum']) $rust .= '.to_string()';
@@ -1278,10 +1282,11 @@ final class ModelWriter
                 } else {
                     $async = $this->async;
                     $this->async = false;
-                    try { $typed = $this->cast($m, $name, $item->value, $scope) ?? $this->typed($item->value, $scope); $fit = $typed===['const',null] && !$field['nullable'] ? null : $this->fit($field, ...$typed); } finally { $this->async = $async; }
+                    try { $this->also = []; $typed = $this->cast($m, $name, $item->value, $scope) ?? $this->typed($item->value, $scope); $also = $this->also; $fit = $typed===['const',null] && !$field['nullable'] ? null : $this->fit($field, ...$typed); } finally { $this->async = $async; }
                     // A null that the column refuses is a column that the test must give.
                     if ($fit===null) continue;
                     $columns[$name] = [self::ident($field['field']), $fit];
+                    foreach ($also as $other=>$one) { $more = $m['fields'][$other] ?? throw new NoRust("$other is no column"); unset($columns[$other]); $columns[$other] = [self::ident($more['field']), $this->fit($more, 'const', $more['type']==='Json<Value>' && is_string($one) ? json_decode($one) : $one)]; }
                 }
             } catch (NoRust $e) {
                 $count = count($this->needs);
@@ -1289,7 +1294,8 @@ final class ModelWriter
                     $columns[$name] = [self::ident($field['field']), $this->later($m, $field, $item->value, $scope, $columns)];
                 } catch (NoRust $later) {
                     $this->needs = array_slice($this->needs, 0, $count);
-                    throw new NoRust("$name: ".(str_contains($later->getMessage(), 'attributes') || strlen($later->getMessage())<strlen($e->getMessage()) ? $later->getMessage() : $e->getMessage()));
+                    $said = str_contains($later->getMessage(), 'attributes') || strlen($later->getMessage())<strlen($e->getMessage()) && !str_starts_with($e->getMessage(), 'no relation gives') ? $later->getMessage() : $e->getMessage();
+                    throw new NoRust("$name: $said");
                 }
             }
             if ($this->siblings!==null) $this->siblings[$name] = $field;
@@ -2060,26 +2066,81 @@ final class ModelWriter
         return $found ? (bool)$found[0] : null;
     }
 
+    // [the object] that the application makes of constants, such as new Money(1250, 'EUR'), and [] of anything else.
+    private function object(E $x): array
+    {
+        $args = [];
+        if ($x instanceof E\Array_) {
+            foreach ($x->items as $item) {
+                if (!$item || $item->unpack || $item->key && !($key=$this->quietly($item->key))) return [];
+                if (!($one=$this->quietly($item->value) ?: $this->object($item->value))) return [];
+                if ($item->key) $args[$key[0]] = $one[0]; else $args[] = $one[0];
+            }
+            return [$args];
+        }
+        if (!$x instanceof E\New_ && !$x instanceof E\StaticCall || !$x->class instanceof Node\Name || !class_exists((string)$x->class) || is_subclass_of((string)$x->class, Model::class) || !str_contains((string)$x->class, '\\') || str_starts_with((string)$x->class, 'Illuminate\\')) return [];
+        if ($x instanceof E\StaticCall && (!$x->name instanceof Node\Identifier || !$this->mine((string)$x->class) || !method_exists((string)$x->class, (string)$x->name) || !in_array((string)(new ReflectionMethod((string)$x->class, (string)$x->name))->getReturnType(), ['self','static',(string)$x->class], true))) return [];
+        foreach ($x->args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack || !($one=$this->quietly($arg->value) ?: $this->object($arg->value))) return [];
+            if ($arg->name) $args[(string)$arg->name] = $one[0]; else $args[] = $one[0];
+        }
+        try { return [$x instanceof E\New_ ? new ((string)$x->class)(...$args) : [(string)$x->class,(string)$x->name](...$args)]; } catch (Throwable) { return []; }
+    }
+
+    private array $also = [];        // the other columns that the last cast() writes
+    private array $rewritten = [];
+
+    // Whether the model stores another thing than it is given, as translations do: PHP says it.
+    private function rewrites(array $m, string $name): bool
+    {
+        if (str_starts_with((new ReflectionMethod($m['class'], 'setAttribute'))->getDeclaringClass()->name, 'Illuminate\\') && str_contains((string)(new ReflectionMethod($m['class'], 'setAttribute'))->getFileName(), 'laravel/framework')) return false;
+        return $this->rewritten[$m['class']][$name] ??= (static function () use ($m, $name): bool {
+            try { $row = $m['model']->newInstance(); $row->setAttribute($name, 'a B'); $own = $row->getAttributes()[$name] ?? null; return is_string($own) && $own!=='a B' && json_decode($own, true)!=='a B'; } catch (Throwable) { return false; }
+        })();
+    }
+
     // A column whose cast is a class: the JSON that it stores for this value.
     private function cast(array $m, string $name, E $x, array $scope): ?array
     {
-        if ($m['fields'][$name]['type']!=='Json<Value>' || !class_exists(explode(':', (string)($m['model']->getCasts()[$name] ?? ''))[0])) return null;
-        $plain = $this->plain;
-        $stored = static function (mixed $value) use ($m, $name, $plain): mixed {
+        $kind = $m['fields'][$name]['type'];
+        if (str_starts_with($kind, 'Encrypted') || $m['fields'][$name]['enum']) return null;
+        $class = explode(':', (string)($m['model']->getCasts()[$name] ?? ''))[0];
+        // `datetime` is a class for PHP too.
+        if (!(ucfirst($class)===$class && class_exists($class)) && !$this->rewrites($m, $name)) return null;
+        $plain = $this->plain; $this->also = [];
+        $stored = function (mixed $value) use ($m, $name, $plain): mixed {
             $row = $m['model']->newInstance();
             foreach ($plain as $column=>$known) $row->$column = $known;
+            $before = $row->getAttributes();
             $row->$name = $value;
-            return $row->getAttributes()[$name] ?? null;
+            $after = $row->getAttributes();
+            if ($value!==null && !array_key_exists($name, $after)) throw new NoRust('its cast stores it in another place');
+            // A cast may write other columns too, such as the currency of an amount.
+            foreach ($after as $column=>$one) if ($column!==$name && ($before[$column] ?? null)!==$one) $this->also[$column] = $one;
+            return $after[$name] ?? null;
         };
         $value = $x instanceof E\Array_ ? $x : null;
         $known = $this->known;
         $this->known = array_map(static fn($one)=>$one[1], array_filter($scope, static fn($one)=>$one[0]==='const'));
         try {
-            if ($found = $this->quietly($x)) {
+            if ($found = $this->quietly($x) ?: $this->object($x)) {
                 if ($found[0]===null) return null;
                 $json = $stored($found[0] instanceof stdClass ? json_decode(json_encode($found[0]), true) : $found[0]);
+                if ($kind!=='Json<Value>') return is_scalar($json) ? ['const',$json] : null;
                 return is_string($json) ? ['const',json_decode($json)] : null;
             }
+            if ($kind!=='Json<Value>') {
+                // What the cast leaves as it is, whatever the text: a short one, a long one and an empty one.
+                $same = array_all(['  a B-é ',str_repeat('x y', 200),''], static function (string $text) use ($stored): bool { try { return $stored($text)===$text; } catch (Throwable) { return false; } });
+                if ($same) return null;
+                if (in_array($kind, ['i16','i32','i64'], true)) { foreach ([0,1,7,123456] as $number) if ((string)$stored($number)!==(string)$number) throw new NoRust('its cast changes it'); return null; }
+                if ($kind!=='String') throw new NoRust('its cast changes it');
+                [$_, $json] = $this->data($x, $scope, $stored);
+                return ['str',"$json.to_string()"];
+            }
+            if (!$value) return $this->data($x, $scope, $stored);
+        } catch (NoRust $e) {
+            throw $e;
         } catch (Throwable $e) {
             throw new NoRust('its cast needs PHP: '.trim(strtok($e->getMessage(), "\n")));
         } finally {
@@ -2089,7 +2150,7 @@ final class ModelWriter
     }
 
     // new XData(...) whose arguments are not constants: its JSON with them in their place.
-    private function data(E\New_|E\Array_ $x, array $scope, ?Closure $stored = null): array
+    private function data(E $x, array $scope, ?Closure $stored = null): array
     {
         $values = $args = [];
         $given = function (E $value) use (&$given, &$values, $scope): mixed {
@@ -2473,7 +2534,7 @@ final class ModelWriter
             $type==='uuid' && $column==='Uuid', $type==='bool' && $column==='bool', $type==='json' && $column==='Json<Value>', $type==='int' && $column==='i64', $type==='date' && $column==='Date'=>$value,
             $type==='str' && $column==='Uuid', $type==='str' && $column==='Date', $type==='str' && $column==='Time'=>"$value.parse::<$column>().expect(\"a ".strtolower($column).'")',
             $type==='str' && $column==='Timestamp' && !$field['zone']=>"crate::dates::read(&$value)",
-            $type==='str' && $column==='Encrypted<String>'=>$value,
+            $type==='str' && $column==='Encrypted<String>', $type==='json' && $column==='Encrypted<Value>'=>$value,
             $type==='float' && $column==='Decimal'=>"Decimal::try_from($value).expect(\"a decimal\")", $type==='float' && $column==='f64'=>$value,
             $type==='json' && $column==='String' && $field['text']=>"$value.to_string()",
             $type==='str' && $column==='Decimal'=>"$value.parse::<Decimal>().expect(\"a decimal\")", $type==='decimal' && $column==='Decimal'=>$value,
@@ -2676,7 +2737,7 @@ final class ModelWriter
         $has = static fn($word)=>preg_match('/(?<!models::)\b'.preg_quote($word,'/').'\b/', $plain)===1;
         $use = static fn($path, $words)=>($found=array_values(array_filter($words, $has))) ? "use $path::{".implode(', ', $found)."};\n" : '';
         $models = array_column(array_diff_key($this->models, [$m['class']=>0]), 'name');
-        return $use('laravel::auth', []).$use('laravel::crypt', ['Encrypted']).$use('laravel::db', ['Builder','Condition','Json']).$use('laravel::event', ['Event','listener']).$use('laravel::hash', ['PasswordHash']).
+        return $use('laravel::auth', []).$use('laravel::crypt', ['Encrypted']).$use('laravel::db', ['Builder','Condition','Json']).$use('laravel::hash', ['PasswordHash']).
             $use('laravel::model', ['BelongsTo','BelongsToMany','Changes','Draft','Faker','HasMany','HasOne','Hooks','IntoCreate','create','factory','model']).$use('laravel::numeric', ['Decimal']).$use('laravel::str', ['Uuid']).
             $use('laravel::time', ['Dates','Timestamp']).$use('laravel::time::civil', ['Date','Time']).$use('std::net', ['IpAddr']).$use('serde_json', ['Value','json'])."\n".
             $use('crate::enums', array_values($this->enums)).$use('crate::models', [...$models,'Morphable','Morphed'])."\n".$body;

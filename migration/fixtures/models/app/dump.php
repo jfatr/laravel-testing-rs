@@ -14,6 +14,8 @@ foreach (['central','tenant'] as $name) {
     };
     foreach ($tables as $table) {
         $found = array_map(static fn($row)=>array_map(static function (mixed $value): mixed {
+            // What is encrypted is another text each time.
+            if (is_string($value) && str_starts_with($value, 'eyJpdiI6')) $value = Illuminate\Support\Facades\Crypt::decryptString($value);
             // laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00: report.json says so.
             if (is_string($value) && preg_match('/^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)\+00:00$/', $value, $at)) return "$at[1] $at[2]";
             // The spaces and the order of the keys of a JSON are not its value.
