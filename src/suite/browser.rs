@@ -158,6 +158,7 @@ pub(super) fn run(
     project.models()?;
     let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     summary(&cases);
+    let files = project.translated(&cases)?;
     let chosen: Vec<&Case> = cases
         .iter()
         .filter(|case| case.kind == Kind::Rust)
@@ -219,7 +220,7 @@ pub(super) fn run(
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
         fs::write(
             &path,
-            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "cases": list}))?,
+            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
@@ -230,13 +231,21 @@ pub(super) fn run(
             .collect();
         println!("{} cases: {}", rows.len(), line.join(", "));
     }
+    ensure!(
+        project.translated(&cases)? == files,
+        "A translated file changed while it ran: the results are not of one test"
+    );
     // Only a case that passed everywhere it had to is a pass; what can't be compared was said, and isn't one.
-    Ok(rows.iter().all(|row| {
-        matches!(
-            row.verdict,
-            PASSES | "passes" | CANNOT | "needs PHP" | "skipped by the test"
-        )
-    }))
+    let passed = rows
+        .iter()
+        .any(|row| matches!(row.verdict, PASSES | "passes"));
+    Ok(passed
+        && rows.iter().all(|row| {
+            matches!(
+                row.verdict,
+                PASSES | "passes" | CANNOT | "needs PHP" | "skipped by the test"
+            )
+        }))
 }
 
 const PASSES: &str = "passes on both";
@@ -698,6 +707,23 @@ impl<'a> Project<'a> {
             }
         }
         Ok(cases)
+    }
+
+    /// The files in Rust of these cases, which both crates include, by their hash.
+    fn translated(&self, cases: &[Case]) -> Result<BTreeMap<String, String>> {
+        let tests = self.home.join("tests");
+        let manifest: BTreeMap<String, Value> =
+            serde_json::from_slice(&fs::read(tests.join("manifest.json"))?)?;
+        let mut files = BTreeMap::new();
+        for case in cases.iter().filter(|case| case.test.is_some()) {
+            if files.contains_key(&case.file) {
+                continue;
+            }
+            if let Some(file) = manifest[&case.file]["file"].as_str() {
+                files.insert(case.file.clone(), super::digest(&tests.join(file))?);
+            }
+        }
+        Ok(files)
     }
 
     /// Whether the project's Rust helpers do what the class of its tests does before each one.

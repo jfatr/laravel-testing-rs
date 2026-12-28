@@ -136,3 +136,15 @@ it('fakes the mail', function () {
 
     Illuminate\Support\Facades\Mail::assertNothingSent();
 });
+
+it('waits for its page', function () {
+    visit('/')->assertSee('Projects');
+})->skip('its page is not written');
+
+it('skips itself', function () {
+    if (Project::count() === 0) {
+        $this->markTestSkipped('there is no project');
+    }
+
+    visit('/')->assertSee('Projects');
+});
