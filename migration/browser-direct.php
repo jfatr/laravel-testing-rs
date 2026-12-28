@@ -11,7 +11,7 @@ trait BrowserDirectEngine
     // Steps of src/direct.rs, on a page, a locator or the test's application.
     private const DIRECT_STEPS=[
         // The application.
-        'visit','visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url',
+        'serve_from','visit','visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url',
         'assert_visibility','assert_enabled','first_visible','first_enabled','poll_visibility','wait_until_gone',
         'optional_visibility','sample_visible','sample_count','sample_enabled','browser_fakes','browser_fake_plan',
         'locator_count','locator_visible','locator_focused','locator_indeterminate','expect_enabled','expect_hidden',

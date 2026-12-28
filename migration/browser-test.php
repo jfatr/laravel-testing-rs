@@ -852,6 +852,10 @@ check($direct===['covered','role','value in quotes','upload'] && substr_count($o
     $reasons['value as JSON']==='a selector known only as the test runs' &&
     $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
 check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 4 tests on the direct engine, 8 on Playwright\n"),'engine summary');
+putenv('LARAVEL_TEST_BROWSER_SERVER=case');
+[$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
+check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
+putenv('LARAVEL_TEST_BROWSER_SERVER');
 putenv('LARAVEL_TEST_BROWSER_ENGINE=other');
 try { translatePest($engines); $refused=false; } catch (RuntimeException) { $refused=true; }
 check($refused,'an unknown engine is an error');
