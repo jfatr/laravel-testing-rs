@@ -66,4 +66,29 @@ done
 for name in members secret; do
     grep -Fq "Undefined property: ExampleCase::\$$name" "$dest/log" || { cat "$dest/log"; echo "missing: $name"; exit 1; }
 done
+# The same without a browser.
+cat > "$dest/plain.php" <<'PHP'
+<?php
+beforeEach(function () { $this->visits=1; });
+test('calls and reads', function () {
+    $this->actingAs($this->member);
+    expect($this->visits)->toBe(2);
+    expect($this->greeting())->toBe('Hello Ada the editor!');
+    expect($this->jot('a'))->toBe(1);
+    expect($this->notes)->toBe(['a']);
+});
+test('writes', function () {
+    $this->visits++;
+    $this->roles['x']='y';
+    $visits=fn () => $this->visits;
+    expect($visits())->toBe(2);
+    expect($this->roles)->toBe(['editor','x'=>'y']);
+});
+test('is refused what is private to the parent', function () { expect($this->whisper())->toBe('of the parent'); });
+test('is refused what does not exist', function () { expect($this->nothing())->toBeNull(); });
+PHP
+php migration/unit-batch.php "$dest/plain" "$dest/plain.php" > /dev/null
+rustc --edition 2024 "$dest/plain/tests.rs" -o "$dest/plain/run"
+if "$dest/plain/run" > "$dest/log" 2>&1; then echo "Expected two failures without a browser"; exit 1; fi
+grep -q '2 passed; 2 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
 echo "Verified $works tests with members of their case and $fails mistakes in Pest and on both engines"
