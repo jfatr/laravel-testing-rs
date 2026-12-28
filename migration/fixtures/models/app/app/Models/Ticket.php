@@ -2,9 +2,11 @@
 namespace App\Models;
 
 use App\Enums\Tier;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\{BelongsTo, HasMany};
 use Illuminate\Support\Str;
 
 class Ticket extends Model
@@ -59,6 +61,33 @@ class Ticket extends Model
     public function trails()
     {
         return $this->hasMany(Trail::class, 'order_id')->where('event', 'closed');
+    }
+
+    public function logs(): HasMany
+    {
+        return $this->hasMany(Trail::class, 'order_id');
+    }
+
+    // Its key is a text in one table and a number in the other.
+    public function order(): BelongsTo
+    {
+        return $this->belongsTo(Order::class, 'order_ref');
+    }
+
+    public function scopeSearch(Builder $query, ?string $text, int $limit = 10): Builder
+    {
+        if ($text!==null) $query->where('title', 'like', "%$text%");
+        return $query->orderByDesc('id')->limit($limit);
+    }
+
+    public function scopeNoisy(Builder $query): void
+    {
+        $query->where(fn (Builder $any) => $any->where('hits', '>', 1)->orWhere('tier', Tier::Free));
+    }
+
+    public function scopeLogged(Builder $query, string $event): Builder
+    {
+        return $query->noisy()->whereHas('logs', fn (Builder $logs) => $logs->where('event', $event))->latest('id');
     }
 
     public function history(): int

@@ -897,7 +897,9 @@ rows and asks for them; `row.this_row()` is the query of that row alone, to chan
 | `morphMany`, `morphOne` | `#[has_many]` and `#[has_one]` filtered by the type, by any key |
 | `morphTo` | A method that returns a `Morphable`, the enum of the morph map |
 | Through relations, polymorphic many to many | A method that returns the query |
-| Scopes made of `where` | Functions that return a `Condition` |
+| Scopes made of `where` | Functions that return a `Condition`: `User::query().filter(User::active())` |
+| Other scopes: conditions, `when`, `whereHas`, an order, a limit | Functions of the query: `User::recent(User::query(), 5)` |
+| The order of a relation, its pivot columns, its deleted rows | `lines_in_order()`, `tags_pivot()` and `user_not_deleted()` beside the relation |
 | Factories and their states | `#[factory]` and its methods |
 | A state that runs queries or creates rows | An `async` method that returns `laravel::Result<Self>` |
 | `afterCreating` in a state | `after_creating` |

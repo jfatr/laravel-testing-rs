@@ -46,6 +46,11 @@ class Order extends Model
         return $this->hasMany(OrderLine::class);
     }
 
+    public function sortedLines(): HasMany
+    {
+        return $this->hasMany(OrderLine::class)->orderByDesc('note');
+    }
+
     public function parent(): BelongsTo
     {
         return $this->belongsTo(self::class);
@@ -58,7 +63,7 @@ class Order extends Model
 
     public function tags(): BelongsToMany
     {
-        return $this->belongsToMany(Tag::class);
+        return $this->belongsToMany(Tag::class)->withPivot('rank');
     }
 
     // What the observer of its lines calls.

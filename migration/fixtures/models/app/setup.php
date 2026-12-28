@@ -127,6 +127,7 @@ $central->create('tickets', static function (Blueprint $table): void {
     $table->string('tier');
     $table->integer('hits');
     $table->string('closed_by')->nullable();
+    $table->string('order_ref')->nullable();
     $table->timestamps();
 });
 $central->create('bookings', static function (Blueprint $table): void {
@@ -144,6 +145,7 @@ $central->create('bookings', static function (Blueprint $table): void {
 $central->create('order_tag', static function (Blueprint $table): void {
     $table->foreignId('order_id');
     $table->foreignId('tag_id');
+    $table->integer('rank')->default(5);
 });
 $central->create('trails', static function (Blueprint $table): void {
     $table->id();

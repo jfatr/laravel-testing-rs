@@ -83,10 +83,11 @@ require __DIR__.'/models/found.php';
 require __DIR__.'/models/deeds.php';
 require __DIR__.'/models/events.php';
 require __DIR__.'/models/methods.php';
+require __DIR__.'/models/queries.php';
 
 final class ModelWriter
 {
-    use Deeds, Events, Found, Methods, Tables;
+    use Deeds, Events, Found, Methods, Queries, Tables;
 
     private const array KEYWORDS = ['as','async','await','box','break','const','continue','do','dyn','else','enum','extern','false','final','fn','for','gen','if',
         'impl','in','let','loop','macro','match','mod','move','mut','override','priv','pub','ref','return','static','struct','trait','true','try','type',
@@ -402,7 +403,13 @@ final class ModelWriter
         $compared = "$to::".self::ident($column['field']);
         $query = $relation->getQuery()->getQuery();
         if ($query->limit || $query->groups || $query->havings) throw new NoRust('a limit or a group');
-        $where = [$compared.($local['nullable'] && !$column['nullable'] ? '.is_in(' : '.eq(').'self.'.self::ident($local['field']).($local['type']==='String' || $local['enum'] ? '.clone()' : '').')'];
+        if ($local['type']!==$column['type']) {
+            // The same key in two types: a number that the other column has no room for is no key of it.
+            [$from, $to_] = [$local['type'],$column['type']];
+            $as = match (true) { $to_==='String'=>'Some(one.to_string())', $to_==='i64'=>$from==='String' ? 'one.parse::<i64>().ok()' : 'Some(i64::from(one))', $from==='String'=>"one.parse::<$to_>().ok()", default=>"$to_::try_from(one).ok()" };
+            $own_ = 'self.'.self::ident($local['field']).($from==='String' ? '.clone()' : '');
+            $where = ["$compared.is_in(".($local['nullable'] ? $own_ : "Some($own_)").".and_then(|one| $as))"];
+        } else $where = [$compared.($local['nullable'] && !$column['nullable'] ? '.is_in(' : '.eq(').'self.'.self::ident($local['field']).($local['type']==='String' || $local['enum'] ? '.clone()' : '').')'];
         if ($local['nullable'] && $column['nullable']) $where[] = "$compared.is_not_null()";
         if ($soft) $where[] = "$to::".self::ident($related['fields'][$soft]['field']).'.is_null()';
         foreach ($query->wheres as $found) $where[] = $this->whereOf($related, $found);
@@ -442,29 +449,32 @@ final class ModelWriter
         $to = $related['name'];
         $options = [];
         $column = static fn(array $model, string $column)=>$model['fields'][$column] ?? throw new NoRust("no column $column in {$model['table']}");
-        $same = static function (array $a, array $b, string $what): void {
-            if ($a['type']!==$b['type']) throw new NoRust("$what: {$a['type']} against {$b['type']}");
+        $numbers = ['i16','i32','i64'];
+        $same = static function (array $a, array $b, string $what) use ($numbers): bool {
+            if ($a['type']===$b['type']) return true;
+            if (in_array($a['type'], $numbers, true) && in_array($b['type'], $numbers, true) || $a['type']==='String' && in_array($b['type'], [...$numbers,'Uuid'], true) || $b['type']==='String' && in_array($a['type'], [...$numbers,'Uuid'], true)) return false;
+            throw new NoRust("$what: {$a['type']} against {$b['type']}");
         };
         // What the relation itself asks for, as withTrashed() does.
         $soft = in_array(SoftDeletingScope::class, $relation->getQuery()->removedScopes(), true) ? null : $related['soft'];
         if ($relation instanceof R\HasOneOrManyThrough || $relation instanceof R\MorphToMany
-            || $relation instanceof R\BelongsToMany && ($relation->getParentKeyName()!==$m['key'] || $relation->getRelatedKeyName()!==$related['key'])) return $this->joined($m, $related, $name, $field, $relation, $soft);
-        $morph = null;
+            || $relation instanceof R\BelongsToMany && ((new ReflectionProperty(R\BelongsToMany::class, 'pivotWheres'))->getValue($relation) || $relation->getParentKeyName()!==$m['key'] || $relation->getRelatedKeyName()!==$related['key'])) return $this->joined($m, $related, $name, $field, $relation, $soft);
+        $morph = null; $extra = '';
         if ($relation instanceof R\BelongsTo) {
             $foreign = $column($m, $relation->getForeignKeyName());
             $owner = $column($related, $relation->getOwnerKeyName());
-            $same($foreign, $owner, 'its keys have different types');
-            if (!$this->present($related['class'], $relation->getOwnerKeyName())) return $this->compared($m, $related, $name, $field, $relation, $relation->getForeignKeyName(), $relation->getOwnerKeyName(), $soft, []);
+            if (!$same($foreign, $owner, 'its keys have different types') || !$this->present($related['class'], $relation->getOwnerKeyName())) return $this->compared($m, $related, $name, $field, $relation, $relation->getForeignKeyName(), $relation->getOwnerKeyName(), $soft, []);
             if ($foreign['field']!==$field.'_id') $options[] = 'foreign_key = '.quote($foreign['field']);
             if ($relation->getOwnerKeyName()!==$related['key']) $options[] = 'owner_key = '.quote($owner['field']);
             $kind = ['belongs_to','BelongsTo<'.($foreign['nullable'] ? "Option<$to>" : $to).'>'];
             // laravel-rust fails to load a missing parent of a column that is never null.
             if ($soft && !$foreign['nullable']) {
                 $soft = null;
-                $this->skip($class, 'difference', $name, "a deleted $to is null in PHP and its row in Rust, as its key is never null");
+                $extra .= "\n    /// `$name` in PHP: none when it is deleted.\n    pub fn {$field}_not_deleted(&self) -> Builder<$to> {\n        ".$this->plainly($m, $related, $relation, $related['soft'])[0]."\n    }\n";
+                $this->skip($class, 'difference', $name, "a deleted $to is null in PHP and its row in Rust, as its key is never null: ask {$field}_not_deleted()");
             }
         } elseif ($relation instanceof R\BelongsToMany) {
-            if ($relation->getPivotColumns()) $this->skip($class, 'difference', $name, 'without its pivot columns: '.implode(', ', $relation->getPivotColumns()));
+            if ($relation->getPivotColumns()) $extra .= $this->withPivot($m, $name, $field, $relation);
             $options[] = 'table = '.quote($this->place($m, $relation->getTable()));
             $options[] = 'foreign_join_key = '.quote($relation->getForeignPivotKeyName());
             $options[] = 'related_join_key = '.quote($relation->getRelatedPivotKeyName());
@@ -474,23 +484,28 @@ final class ModelWriter
             if (($relation instanceof R\HasOne || $relation instanceof R\MorphOne) && $relation->isOneOfMany()) throw new NoRust('one of many');
             $foreign = $column($related, $relation->getForeignKeyName());
             $local = $column($m, $relation->getLocalKeyName());
-            $same($foreign, $local, 'its keys have different types');
+            $alike = $same($foreign, $local, 'its keys have different types');
             if ($relation->getForeignKeyName()!==Str::snake($m['name']).'_id') $options[] = 'foreign_key = '.quote($foreign['field']);
             if ($relation->getLocalKeyName()!==$m['key']) $options[] = 'local_key = '.quote($local['field']);
             // laravel-rust's own polymorphic relations refer to primary keys alone. This one compares any column,
             // and a row created through it receives the type too.
             if ($relation instanceof R\MorphOneOrMany) $morph = $this->condition($related, 'Basic', $relation->getMorphType(), '=', $relation->getMorphClass());
-            if (!$this->present($class, $relation->getLocalKeyName())) return $this->compared($m, $related, $name, $field, $relation, $relation->getLocalKeyName(), $relation->getForeignKeyName(), $soft, $morph ? [$morph] : []);
+            if (!$alike || !$this->present($class, $relation->getLocalKeyName())) return $this->compared($m, $related, $name, $field, $relation, $relation->getLocalKeyName(), $relation->getForeignKeyName(), $soft, $morph ? [$morph] : []);
             $kind = $relation instanceof R\HasOne || $relation instanceof R\MorphOne ? ['has_one',"HasOne<Option<$to>>"] : ['has_many',"HasMany<$to>"];
         } else throw new NoRust($short);
         $query = $relation->getQuery()->getQuery();
         $filters = $morph ? [$morph] : [];
         if ($soft) $filters[] = $to.'::'.self::ident($related['fields'][$soft]['field']).'.is_null()';
         foreach ($query->wheres as $where) $filters[] = $this->whereOf($related, $where);
-        if ($query->orders) $this->skip($class, 'difference', $name, 'without its order');
+        if ($query->orders) {
+            try {
+                $extra .= "\n    /// `$name()` of PHP, with its order.\n    pub fn {$field}_in_order(&self) -> Builder<$to> {\n        ".$this->plainly($m, $related, $relation, $soft)[0].$this->orders($related, $query->orders)."\n    }\n";
+                $this->skip($class, 'difference', $name, "without its order, which {$field}_in_order() has");
+            } catch (NoRust) { $this->skip($class, 'difference', $name, 'without its order'); }
+        }
         if ($query->limit || $query->groups || $query->havings) throw new NoRust('a limit or a group');
         if ($filters) $options[] = 'filter = '.implode(' & ', $filters);
-        return ['name'=>$name,'field'=>$field,'attribute'=>$kind[0].($options ? '('.implode(', ', $options).')' : ''),'type'=>$kind[1],'model'=>$related['class'],'foreign'=>$relation instanceof R\BelongsTo ? $relation->getForeignKeyName() : null];
+        return ['name'=>$name,'field'=>$field,'method'=>$extra==='' ? null : substr($extra, 1),'attribute'=>$kind[0].($options ? '('.implode(', ', $options).')' : ''),'type'=>$kind[1],'model'=>$related['class'],'foreign'=>$relation instanceof R\BelongsTo ? $relation->getForeignKeyName() : null];
     }
 
     // A polymorphic parent: any model of the morph map, by the type and key that the row holds.
@@ -566,14 +581,24 @@ final class ModelWriter
         $order = $this->orders($related, $query->orders ?? []);
         $rust = '    pub fn '.self::ident($field)."(&self) -> Builder<$to> {\n        let linked = laravel::db::table(".quote($this->place($m, $table)).')'
             ."\n            .select([".quote($select)."])\n            .filter(".implode(' & ', $filters).");\n        ".self::asks($m, $related)."\n            .filter(".implode(' & ', $where).")$order\n    }\n";
-        if ($relation instanceof R\BelongsToMany && $relation->getPivotColumns()) $this->skip($m['class'], 'difference', $name, 'without its pivot columns: '.implode(', ', $relation->getPivotColumns()));
+        if ($relation instanceof R\BelongsToMany && $relation->getPivotColumns()) $rust .= $this->withPivot($m, $name, $field, $relation);
         return ['name'=>$name,'field'=>$field,'method'=>$rust,'model'=>$related['class'],'foreign'=>null];
     }
 
     // A where that Laravel's query builder holds.
     private function whereOf(array $model, array $where): string
     {
-        if (($where['boolean'] ?? 'and')!=='and') throw new NoRust('it filters with or');
+        if (($where['boolean'] ?? 'and')!=='and') throw new NoRust('it filters with or, which in SQL lets in the rows of others');
+        // where(fn ($query) => $query->where(...)->orWhere(...))
+        if ($where['type']==='Nested') {
+            $any = []; $all = [];
+            foreach ($where['query']->wheres as $one) {
+                if (($one['boolean'] ?? 'and')==='or' && $all) { $any[] = implode(' & ', $all); $all = []; }
+                $all[] = $this->whereOf($model, ['boolean'=>'and']+$one);
+            }
+            $any[] = implode(' & ', $all);
+            return '('.implode(' | ', array_map(static fn($one)=>count($any)>1 && str_contains($one, ' & ') ? "($one)" : $one, $any)).')';
+        }
         $name = is_string($where['column'] ?? null) ? $where['column'] : throw new NoRust("it filters with {$where['type']}");
         $name = str_starts_with($name, $model['table'].'.') ? substr($name, strlen($model['table'])+1) : $name;
         return $this->condition($model, $where['type'], $name, $where['operator'] ?? '=', $where['value'] ?? $where['values'] ?? null);
@@ -585,13 +610,22 @@ final class ModelWriter
         $rust = $model['name'].'::'.self::ident($field['field']);
         $write ??= fn($value)=>$this->literal($field, $value);
         return match ($type) {
-            'Null'=>$field['nullable'] ? "$rust.is_null()" : throw new NoRust("$column is never null"),
-            'NotNull'=>$field['nullable'] ? "$rust.is_not_null()" : throw new NoRust("$column is never null"),
+            // Of a column that is never null, the database says it all the same.
+            'Null'=>$field['nullable'] ? "$rust.is_null()" : "$rust.expr().is_null()",
+            'NotNull'=>$field['nullable'] ? "$rust.is_not_null()" : "$rust.expr().is_not_null()",
             'In','InRaw'=>"$rust.is_in([".implode(', ', array_map($write, $value)).'])',
             'NotIn'=>"$rust.is_not_in([".implode(', ', array_map($write, $value)).'])',
-            'Basic'=>$rust.'.'.(['='=>'eq','!='=>'ne','<>'=>'ne','<'=>'lt','<='=>'le','>'=>'gt','>='=>'ge'][$operator] ?? throw new NoRust("the operator $operator")).'('.$write($value).')',
+            'Basic'=>in_array(strtolower($operator), ['like','ilike'], true) ? $this->like($model, $field, $rust, strtolower($operator), $write($value)) : $rust.'.'.(['='=>'eq','!='=>'ne','<>'=>'ne','<'=>'lt','<='=>'le','>'=>'gt','>='=>'ge'][$operator] ?? throw new NoRust("the operator $operator")).'('.$write($value).')',
             default=>throw new NoRust("it filters with $type"),
         };
+    }
+
+    // PostgreSQL's `like` tells capitals apart, and the others do not.
+    private function like(array $model, array $field, string $rust, string $operator, string $pattern): string
+    {
+        if ($field['type']!=='String') throw new NoRust("the operator $operator on a {$field['type']}");
+        $sensitive = $operator==='like' && $this->catalog($model['model']->getConnection())['driver']==='pgsql';
+        return $rust.($sensitive ? '.like_case_sensitive(' : '.like(').$pattern.')';
     }
 
     // A PHP value as an expression of a column's type.
@@ -657,7 +691,9 @@ final class ModelWriter
                 $rust = Str::snake($scope ? $name : substr($name, 5));
                 if (isset($m['fields'][$rust]) || isset($this->generated[$rust]) || in_array($rust, array_column($m['relations'], 'field'), true)) $rust .= '_scope';
                 try {
-                    $m['items'][] = $this->scope($m, $rust, $method);
+                    // A chain of wheres is a condition, and anything else a function of the query.
+                    try { $made = $this->scope($m, $rust, $method); } catch (NoRust $e) { try { $made = $this->filtering($m, $rust, $method); } catch (NoRust $other) { throw $e->getMessage()==='more than one statement' || str_starts_with($e->getMessage(), 'it calls') ? $other : $e; } }
+                    $m['items'][] = $made;
                     $this->done('scopes');
                 } catch (Throwable $e) {
                     $this->skip($class, 'scope', $name, self::why($e));
@@ -944,7 +980,25 @@ final class ModelWriter
             }
             $or = false;
             if (str_starts_with($name, 'orWhere') && $found) { $or = true; $name = lcfirst(substr($name, 2)); }
+            // where(['a'=>1, 'b'=>2]), whereBetween('a', [1, 2]) and whereKey(1).
+            $many = null;
+            if ($name==='where' && count($args)===1 && $args[0] instanceof E\Array_ && !array_filter($args[0]->items, static fn($item)=>!$item?->key)) $many = array_map(static fn($item)=>[new Node\Identifier('where'),[$item->key,$item->value]], $args[0]->items);
+            if ($name==='whereBetween' && ($args[1] ?? null) instanceof E\Array_ && count($args[1]->items)===2) $many = [[new Node\Identifier('where'),[$args[0],new S\String_('>='),$args[1]->items[0]->value]],[new Node\Identifier('where'),[$args[0],new S\String_('<='),$args[1]->items[1]->value]]];
+            if ($name==='whereKey' && count($args)===1) $many = [[new Node\Identifier('where'),[new S\String_($m['key']),$args[0]]]];
+            if ($name==='whereNot' && count($args)===2) $many = [[new Node\Identifier('where'),[$args[0],new S\String_('!='),$args[1]]]];
+            if ($name==='onlyTrashed' && $m['soft']) $many = [[new Node\Identifier('whereNotNull'),[new S\String_($m['soft'])]]];
+            if ($many!==null) {
+                $all = new E\Variable('query');
+                foreach ($many as [$method,$given]) $all = new E\MethodCall($all, $method, array_map(static fn($one)=>new Node\Arg($one), $given));
+                $condition = '('.implode(' & ', $this->conditions($m, $all, 'query', $types)).')';
+                if ($or) { $found = ['('.implode(' & ', $found)." | $condition)"]; $after = true; }
+                elseif (isset($after)) throw new NoRust('and after or');
+                else $found[] = $condition;
+                continue;
+            }
             $kind = ['where'=>'Basic','whereNull'=>'Null','whereNotNull'=>'NotNull','whereIn'=>'In','whereNotIn'=>'NotIn'][$name] ?? throw new NoRust("it calls $name()");
+            // $query->getModel()->qualifyColumn('a') and $query->qualifyColumn('a') are 'a'.
+            if (($args[0] ?? null) instanceof E\MethodCall && $args[0]->name instanceof Node\Identifier && (string)$args[0]->name==='qualifyColumn' && count($args[0]->args)===1) $args[0] = $args[0]->args[0]->value;
             $column = $this->constant($args[0] ?? throw new NoRust('no column'));
             if (!is_string($column)) throw new NoRust('a where of several columns');
             $column = str_starts_with($column, $m['table'].'.') ? substr($column, strlen($m['table'])+1) : $column;
@@ -1495,7 +1549,7 @@ final class ModelWriter
             $relation = in_array($method, array_column($this->models[$class]['relations'], 'name'), true) && method_exists($class, $method) ? R\Relation::noConstraints(static fn()=>(new $class)->$method()) : null;
             if ($relation instanceof R\HasOneOrMany) [$class, $where] = [$relation->getRelated()::class, [[$relation->getForeignKeyName(), $this->models[$class]['fields'][$relation->getLocalKeyName()], "$value.".self::ident($this->models[$class]['fields'][$relation->getLocalKeyName()]['field']).'.clone()'],...($relation instanceof R\MorphOneOrMany ? [[$relation->getMorphType(), null, $relation->getMorphClass()]] : [])]];
             elseif ($relation instanceof R\BelongsTo) [$class, $where] = [$relation->getRelated()::class, [[$relation->getOwnerKeyName(), $this->models[$class]['fields'][$relation->getForeignKeyName()], "$value.".self::ident($this->models[$class]['fields'][$relation->getForeignKeyName()]['field']).'.clone()']]];
-            elseif ($relation && ($made=array_values(array_filter($this->models[$class]['relations'], static fn($one)=>$one['name']===$method && $one['model'] && isset($one['method']) && str_contains($one['method'], '-> Builder<')))[0] ?? null)) [$base, $class, $where] = ["$value.".self::ident($made['field']).'()', $made['model'], []];
+            elseif ($relation && ($made=array_values(array_filter($this->models[$class]['relations'], static fn($one)=>$one['name']===$method && $one['model'] && isset($one['method']) && !isset($one['attribute']) && str_contains($one['method'], '-> Builder<')))[0] ?? null)) [$base, $class, $where] = ["$value.".self::ident($made['field']).'()', $made['model'], []];
             else return null;
             if ($relation instanceof R\HasOne && $relation->isOneOfMany()) throw new NoRust('one of many');
             if (!isset($base)) foreach ($relation->getQuery()->getQuery()->wheres as $asked) $extra[] = $this->whereOf($this->models[$class], $asked);
@@ -1956,6 +2010,9 @@ final class ModelWriter
                     [$type, $on] = $this->typed($args[0], $scope);
                     $on = $type==='const' && is_string($on) ? $on : (preg_match('/^(?:model|row):(.+)$/', $type, $of) ? $of[1] : $no());
                     return ['const',method_exists($on, (string)$this->constant($args[1]))];
+                case 'get_class':
+                    [$type] = $args ? $this->typed($args[0], $scope) : [''];
+                    return preg_match('/^(?:model|row):(.+)$/', $type, $of) ? ['const',$of[1]] : $no();
                 case 'rand': case 'mt_rand': return count($args)===2 && is_int($from=$this->constant($args[0])) && is_int($to=$this->constant($args[1])) ? ['int',"fake.number::<i64>($from..=$to)"] : $no();
                 case 'bcrypt': return ['password', quote((string)$this->constant($args[0]))];
                 case 'round':
@@ -2960,7 +3017,7 @@ final class ModelWriter
         }
         foreach ($m['relations'] as $relation) if (isset($relation['attribute'])) $body .= "    #[{$relation['attribute']}]\n    pub ".self::ident($relation['field']).": {$relation['type']},\n";
         $body .= "}\n";
-        $items = [...array_column($m['relations'], 'method'),...$m['items']];
+        $items = [...array_filter(array_column($m['relations'], 'method')),...$m['items']];
         if ($m['soft']) $items = ['    /// `SoftDeletes`: laravel-rust has none, so a query asks for the rows that are not deleted.'."\n    pub fn not_deleted() -> Condition {\n        $name::".self::ident($m['fields'][$m['soft']]['field']).".is_null()\n    }\n",...$items];
         if ($m['whole']) {
             $by = array_map(function (string $column) use ($m, $name): string { $field = $m['fields'][$column] ?? throw new NoRust("no column $column"); $own = self::ident($field['field']); return "$name::$own.eq(".(in_array($field['type'], ['Uuid','i64','i32','i16','bool'], true) || isset($field['enum']) ? '' : '&')."self.$own)"; }, $m['whole']);

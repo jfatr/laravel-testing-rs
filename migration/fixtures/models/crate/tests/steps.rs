@@ -108,6 +108,34 @@ async fn factories() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn queries() -> laravel::Result<()> {
+    let mut order = Order::factory().create().code("Q-1").await?;
+    for note in ["a", "c", "b"] {
+        OrderLine::factory().for_(OrderLine::order, &order).create().note(note).await?;
+    }
+    let notes: Vec<String> = order.sorted_lines_in_order().get().await?.into_iter().map(|line| line.note).collect();
+    assert_eq!(vec!["c", "b", "a"], notes);
+    let ranks: Vec<i64> = order.tags_pivot().pluck("rank").await?;
+    assert_eq!(vec![5], ranks);
+    let one = Ticket::factory().create().title("Red door").order_ref(order.id.to_string()).await?;
+    let mut two = Ticket::factory().create().title("red Window").hits(4).await?;
+    two.close("Leo").await?;
+    assert_eq!("Q-1", one.order().first_or_fail().await?.code);
+    assert!(two.order().first().await?.is_none());
+    async fn ids(query: laravel::db::Builder<Ticket>) -> laravel::Result<Vec<i64>> {
+        Ok(query.get().await?.into_iter().map(|ticket| ticket.id).collect())
+    }
+    assert_eq!(vec![two.id, one.id], ids(Ticket::search(Ticket::query(), None, 2)).await?);
+    assert_eq!(vec![one.id], ids(Ticket::search(Ticket::query(), Some("door".into()), 10)).await?);
+    assert_eq!(vec![two.id], ids(Ticket::query().filter(Ticket::noisy() & Ticket::id.ge(one.id))).await?);
+    assert_eq!(two.id, ids(Ticket::logged(Ticket::query(), "closed")).await?[0]);
+    assert!(ids(Ticket::logged(Ticket::query(), "opened")).await?.is_empty());
+    let line = OrderLine::query().order_by(OrderLine::id.desc()).first_or_fail().await?;
+    order.trash().await?;
+    assert!(line.order_not_deleted().first().await?.is_none());
+    Ok(())
+}
+
 async fn keys() -> laravel::Result<()> {
     create!(Seat { flight: 7, place: "1A", passenger: "Ana" }).await?;
     create!(Seat { flight: 7, place: "1B", passenger: "Leo" }).await?;
@@ -143,7 +171,7 @@ async fn steps(app: Application) {
     }
     steps! {
         "schemas" => schemas, "connections" => connections, "tenants" => tenants, "folders" => folders,
-        "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "factories" => factories, "keys" => keys, "key refused" => key_refused,
+        "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "factories" => factories, "queries" => queries, "keys" => keys, "key refused" => key_refused,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();

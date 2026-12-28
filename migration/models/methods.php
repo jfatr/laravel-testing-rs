@@ -31,10 +31,10 @@ trait Methods
             $type = $param->type; $null = $type instanceof Node\NullableType;
             if ($null) $type = $type->type;
             // Company|int $company: the key, which is all that a row takes of it.
-            if ($type instanceof Node\UnionType && count($type->types)===2 && !$param->variadic) {
+            if ($type instanceof Node\UnionType && !$param->variadic) {
                 $names = array_map(strval(...), $type->types); $model = array_values(array_filter($names, fn($one)=>isset($this->models[$one])))[0] ?? null;
                 $key = $model ? $this->models[$model]['fields'][$this->models[$model]['key']]['type'] : null;
-                if ($model && array_intersect($names, ['int','string']) && in_array($key, ['i64','i32','Uuid','String'], true)) {
+                if ($model && count($names)>1 && !array_diff($names, ['int','string',$model]) && in_array($key, ['i64','i32','Uuid','String'], true)) {
                     if ($param->default) throw new NoRust("the type of its parameter $name");
                     $scope[$name] = ["column:$key",$key==='String' ? "$rust.clone()" : $rust];
                     $params[] = "$rust: ".($key==='String' ? 'String' : $key);

@@ -85,6 +85,26 @@ $steps = [
         check(2, User::query()->where('tier', 'free')->whereKey([$user->id, 1])->count());
         foreach (Booking::query()->get() as $one) check(1, preg_match('/^BK-[a-z]{2}\d{3}$/', $one->code));
     },
+    'queries'=>static function (): void {
+        $order = Order::factory()->create(['code'=>'Q-1']);
+        foreach (['a','c','b'] as $note) OrderLine::factory()->for($order)->create(['note'=>$note]);
+        check(['c','b','a'], $order->sortedLines->pluck('note')->all());
+        check([5], $order->tags->map(static fn ($tag) => $tag->pivot->rank)->all());
+        $one = Ticket::factory()->create(['title'=>'Red door','order_ref'=>(string)$order->id]);
+        $two = Ticket::factory()->create(['title'=>'red Window','hits'=>4]);
+        $two->close('Leo');
+        check('Q-1', $one->order->code);
+        check(null, $two->order);
+        check([$two->id,$one->id], Ticket::query()->search(null, 2)->pluck('id')->all());
+        check([$one->id], Ticket::query()->search('door')->pluck('id')->all());
+        check([$two->id], Ticket::query()->noisy()->where('id', '>=', $one->id)->pluck('id')->all());
+        check($two->id, Ticket::query()->logged('closed')->value('id'));
+        check(null, Ticket::query()->logged('opened')->value('id'));
+        // Another one of the row is gone in PHP once it is deleted.
+        $line = OrderLine::query()->latest('id')->first();
+        $order->delete();
+        check(null, $line->fresh()->order);
+    },
     'keys'=>static function (): void {
         Seat::query()->create(['flight'=>7,'place'=>'1A','passenger'=>'Ana']);
         Seat::query()->create(['flight'=>7,'place'=>'1B','passenger'=>'Leo']);
