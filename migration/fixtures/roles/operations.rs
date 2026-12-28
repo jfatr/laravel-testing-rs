@@ -192,6 +192,27 @@ async fn elsewhere(tab: &Tab, notes: &mut Notes, url: &str) -> Answer {
     ] {
         notes.fails(glob, tab.wait_for_url(glob, Some(short())).await);
     }
+    // Its own limit, or else the one of the tab, which counts no other wait.
+    let slow = format!("{url}/sleep");
+    tab.set_default_navigation_timeout(100.0).await;
+    notes.fails("a slow page", tab.goto(&slow, None).await);
+    // Playwright lets that navigation go on, and it would break the next one.
+    let arrives = Duration::from_millis(800);
+    tokio::time::sleep(arrives).await;
+    let longer = GotoOptions::new().timeout(Duration::from_secs(9));
+    notes.fails(
+        "a slow page with its own limit",
+        tab.goto(&slow, Some(longer)).await,
+    );
+    notes.fails("a slow page again", tab.reload(None).await);
+    tokio::time::sleep(arrives).await;
+    tab.set_default_navigation_timeout(0.0).await;
+    notes.fails("a slow page without a limit", tab.goto(&slow, None).await);
+    let forever = GotoOptions::new().timeout(Duration::ZERO);
+    tab.set_default_navigation_timeout(100.0).await;
+    notes.fails("without its own", tab.goto(&slow, Some(forever)).await);
+    tab.set_default_navigation_timeout(90_000.0).await;
+    tab.goto(&format!("{url}/login"), None).await?;
     let whole = format!("{url}/login");
     notes.fails("the whole url", tab.wait_for_url(&whole, None).await);
     tab.goto(

@@ -48,7 +48,8 @@ trait BrowserDirectEngine
         'if','while','for','match','in','return','let','loop','else','catch_unwind','AssertUnwindSafe','Text','Int','Float','Bool','Array','Object','pin','lock',
     ];
     // The functions of the project's role adapter, once RoleAdapter finds that it fits.
-    private const ROLE_STEPS=['sign_in','observe_entity','prepare_panel_admin'];
+    // prepare_panel_admin opens another tab, so it isn't one of them.
+    private const ROLE_STEPS=['sign_in','observe_entity'];
     private const ROLE_MODULE='/^ *mod browser_roles \{.*\}$/m';
     private const LATE='a selector known only as the test runs';
     // Whether a test of this file is on the direct engine, and signs in there.

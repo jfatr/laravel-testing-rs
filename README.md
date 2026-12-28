@@ -394,13 +394,15 @@ includes, with the names of the direct engine in the place of
 `laravel_browser::Page`, `playwright()`, `playwright_rs` and `crate::TestApp`. It
 can use:
 
-- of the application, `url`, `request` and the assertions that take a page;
+- of the application, `url`, `request` and the assertions that take a page, and
+  `visit` in `prepare_panel_admin` alone, whose tests stay on Playwright;
 - of `Page`, all of it: `visit`, `click`, `press`, `fill`, `text`, `url`,
   `assert_see`, `assert_dont_see` and `assert_path`;
 - of `playwright()`, `goto`, `reload`, `go_back`, `go_forward`, `evaluate`, `title`,
   `content`, `wait_for_url`, `wait_for_function`, `wait_for_load_state`, `locator`,
   `get_by_role`, `label`, `text`, `placeholder` and `test_id`, `local_storage`,
-  `session_storage`, `add_init_script` and `set_extra_http_headers`;
+  `session_storage`, `add_init_script`, `set_extra_http_headers` and
+  `set_default_navigation_timeout`;
 - of a locator, its usual actions and reads, `count`, `wait_for`, and `expect` with
   `to_be_visible`, `to_be_hidden` and `to_contain_text`;
 - of the context, `cookies`, `add_cookies`, `clear_cookies`, `storage_state`,

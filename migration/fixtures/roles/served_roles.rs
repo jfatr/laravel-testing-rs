@@ -57,7 +57,9 @@ pub async fn sign_in(
     let state = laravel_browser::run(async move { context.storage_state(None).await })
         .await
         .map_err(text)?;
-    let part = kept().with_extension(std::process::id().to_string());
+    // Cases of one process write at once.
+    let own = (std::process::id(), std::thread::current().id());
+    let part = kept().with_extension(format!("{own:?}"));
     std::fs::write(&part, serde_json::to_string(&state).map_err(text)?).map_err(text)?;
     std::fs::rename(&part, kept()).map_err(text)
 }

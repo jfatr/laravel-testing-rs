@@ -17,7 +17,8 @@ final class RoleAdapter
             'assert_path'=>'Page','text'=>'','url'=>'','playwright'=>'Tab'],
         'Tab'=>['url'=>'','title'=>'','content'=>'','goto'=>'Response','reload'=>'Response','go_back'=>'Response','go_forward'=>'Response',
             'evaluate'=>'','wait_for_function'=>'Handle','wait_for_load_state'=>'','wait_for_url'=>'','context'=>'Context',
-            'set_extra_http_headers'=>'','add_init_script'=>'','local_storage'=>'Storage','session_storage'=>'Storage',...self::FINDERS],
+            'set_extra_http_headers'=>'','add_init_script'=>'','set_default_navigation_timeout'=>'',
+            'local_storage'=>'Storage','session_storage'=>'Storage',...self::FINDERS],
         'Locator'=>['first'=>'Locator','last'=>'Locator','nth'=>'Locator','visible'=>'Locator',...self::FINDERS,
             'click'=>'','dblclick'=>'','fill'=>'','clear'=>'','press'=>'','press_sequentially'=>'','check'=>'','uncheck'=>'','hover'=>'','focus'=>'',
             'inner_text'=>'','inner_html'=>'','text_content'=>'','input_value'=>'','get_attribute'=>'','all_inner_texts'=>'','is_checked'=>'',
@@ -79,6 +80,8 @@ final class RoleAdapter
     private array $imports=[];
     private array $implementations=[];
     private array $busy=[];
+    // The words of prepare_panel_admin.
+    private ?array $panel=null;
 
     public static function at(string $path): self
     {
@@ -519,6 +522,7 @@ final class RoleAdapter
         $name=$this->text($i+1);
         $this->functions[$name]=isset($this->functions[$name]) && $this->functions[$name]!==$type ? self::UNKNOWN : $type;
         if ($this->text($body)!=='{') return;
+        if ($name==='prepare_panel_admin') $this->panel=[$body,$this->pairs[$body]];
         foreach ($this->pieces($open+1,$close) as [$from,$to]) {
             $colon=$this->find([':'],$from,$to);
             if ($colon!==null) $this->bind($from,$colon,$this->named($colon+1,$to),$body,$this->pairs[$body]);
@@ -789,6 +793,7 @@ final class RoleAdapter
         if ($type===self::UNKNOWN) {
             self::leave("$name, on a value whose type the translator can't follow");
         }
+        if ("$type.$name"==='TestApp.visit' && $this->isForPanel($dot)) return 'Page';
         $gives=self::METHODS[$type][$name] ?? $this->functions[$name] ?? self::leave((self::LABELS[$type] ?? $type).".$name");
         if (in_array("$type.$name",self::WITHOUT_OPTIONS,true)) {
             [$from,$to]=end($pieces) ?: [$open,$open];
@@ -797,9 +802,23 @@ final class RoleAdapter
         return $gives;
     }
 
+    // prepare_panel_admin opens a tab of its own. Only a page kept for the next test calls it, which stays on
+    // Playwright, so its copy has to compile and never runs, unless the adapter calls it too.
+    private function isForPanel(int $at): bool
+    {
+        if ($this->panel===null || $at<$this->panel[0] || $at>$this->panel[1]) return false;
+        return count(array_filter($this->tokens,static fn($word)=>$word[1]==='prepare_panel_admin'))===1;
+    }
+
     // Look at every method, and at every field of a value of the browser.
     private function check(): void
     {
+        // The words of #[allow(dead_code)] and the like are no calls.
+        $attributes=[];
+        foreach ($this->tokens as $i=>[$kind,$text]) {
+            $open=$this->text($i+1)==='!' ? $i+2 : $i+1;
+            if ($kind==='sign' && $text==='#' && $this->text($open)==='[') $attributes+=array_fill_keys(range($i,$this->pairs[$open]),true);
+        }
         foreach ($this->tokens as $i=>[$kind,$text]) {
             if ($text!=='.' || $kind!=='sign' || $this->text($i+1)==='await') continue;
             $type=$this->value($this->start($i),$i);
@@ -809,6 +828,7 @@ final class RoleAdapter
         }
         // A page that goes to a function of another crate, or to a macro that is given one.
         foreach ($this->tokens as $i=>[$kind,$text]) {
+            if (isset($attributes[$i])) continue;
             if ($kind==='name' && $this->beginsPath($i) || $text===self::DIRECT) {
                 $last=$i;
                 while ($this->text($last+1)==='::' && $this->isName($last+2)) $last+=2;

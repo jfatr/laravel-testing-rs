@@ -655,6 +655,18 @@ impl Tab {
         }
     }
 
+    /// How many milliseconds a navigation without a limit of its own waits from now on, or 0 for no limit.
+    #[allow(
+        clippy::unused_async,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub async fn set_default_navigation_timeout(&self, milliseconds: f64) {
+        // Whole ones, as Playwright takes them.
+        let limit = Duration::from_millis(milliseconds as u64);
+        self.page().set_navigation_timeout(limit);
+    }
+
     /// Load a URL.
     ///
     /// # Errors
@@ -665,7 +677,9 @@ impl Tab {
         options: impl Into<Option<GotoOptions>>,
     ) -> Result<Option<Response>> {
         let options = options.into().unwrap_or_default();
-        let limit = options.timeout.unwrap_or(Duration::from_secs(30));
+        let limit = options
+            .timeout
+            .unwrap_or_else(|| self.page().navigation_timeout());
         let ready = options.until.unwrap_or(WaitUntil::Load).into();
         let before = self.url();
         self.page().goto_until(url, ready, limit).await?;

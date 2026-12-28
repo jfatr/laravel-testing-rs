@@ -949,6 +949,16 @@ foreach ([
     check($gap!==null && str_contains($gap,"the role adapter uses ") && str_contains($gap,$reason),"an adapter with $reason: ".json_encode($gap));
 }
 check($adapter('page.click("#a").await;')===null,'an adapter that fits');
+check($adapter('page.playwright().set_default_navigation_timeout(90_000.0).await;')===null,'an adapter with a limit to navigate');
+foreach (['#[allow(dead_code)]','#[expect(clippy::unused_async, reason = "one")]','#[cfg(any(unix, windows))]','#[doc = "Signs in (a role)"]','#![allow(dead_code)]'] as $attribute) {
+    check($adapter('page.click("#a").await;',"$attribute\nfn other() {}\n")===null,"an adapter with $attribute");
+}
+// The panel's own tab: only when nothing that a test on this engine runs can open it.
+$panel=static fn(string $name): string=>"pub async fn $name(app: &crate::TestApp, email: &str) -> Result<(), String> {\nlet login = app.visit(\"/login\").await;\nlogin.fill(\"#email\", email).await;\nOk(())\n}\n";
+check($adapter('page.click("#a").await;',$panel('prepare_panel_admin'))===null,'an adapter that prepares a panel');
+foreach ([['prepare_panel_admin(app, "a").await?;','prepare_panel_admin'],['other(app, "a").await?;','other'],['app.visit("/x").await;','prepare_panel_admin']] as [$body,$name]) {
+    check(str_contains((string)$adapter($body,$panel($name)),'TestApp.visit'),"a second tab of $name: $body");
+}
 foreach (['browser_roles'=>true,'operations'=>false,'shapes'=>false,'served_roles'=>false] as $name=>$hasStatics) {
     $one=RoleAdapter::at(__DIR__."/fixtures/roles/$name.rs");
     check($one->gap===null && $one->hasStatics===$hasStatics && !str_contains($one->source,'laravel_browser::') && !str_contains($one->source,'crate::'),"the adapter $name fits: ".$one->gap);
