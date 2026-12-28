@@ -99,3 +99,11 @@ it('counts among the elements of a list', function () {
         ->assertMissing('li:nth-child(9 of :has(b), :has(button))')
         ->assertCount('form > :nth-child(n of input, label > input, button)', 7);
 });
+
+it('has a window as large as its page', function () {
+    $page = visit($this->base.'/');
+    $page->script('window.size = () => [innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.availHeight, devicePixelRatio, screen.orientation.type].join()');
+    expect($page->script('size()'))->toBe('1728,1117,1728,1117,1728,1117,2,landscape-primary');
+    $page->resize(500, 900);
+    expect($page->script('size()'))->toBe('500,900,500,900,500,900,2,landscape-primary');
+});
