@@ -61,3 +61,41 @@ it('uploads a file to a hidden field', function () {
     $page->attach('internal:label="Photo"s', 'SAMPLE_FILE');
     expect($page->script('document.querySelector("#photo").files[0].text()'))->toBe("name\nLamp");
 });
+
+it('takes selectors from lists, keys and formats', function () {
+    $page = visit($this->base.'/');
+    $page->script('SHOP_PAGE');
+    foreach (['#save', 'li:has(b:text-is("Apple")) button', 'text=Offer'] as $selector) {
+        $page->assertVisible($selector);
+    }
+    $fields = ['title' => '#title', 'price' => 'internal:label="price"i'];
+    foreach (['title', 'price'] as $field) {
+        $page->assertVisible($fields[$field]);
+    }
+    $page->fill('#title', 'Lamp')->fill('#price', '12');
+    $none = null;
+    $page->assertVisible(sprintf('button:text-is("%s")', $page->script('"Save product"')))->click($none ?? '#save');
+    $page->assertSeeIn('#done', 'Lamp 12');
+    $page->assertVisible(implode(' ', ['form', '#title']));
+});
+
+it('takes whole selectors that only the page knows', function () {
+    $page = visit($this->base.'/');
+    $page->script('SHOP_PAGE');
+    $row = $page->script('"li:has(b:text-is(\\"Apple pie\\"))"');
+    $name = $page->text('li:first-child b');
+    $page->assertVisible($row)->click($row.' >> internal:role=button[name="Remove"i]');
+    $page->assertMissing($row)->assertVisible('ul '.$page->script('"li"').':has-text("'.$name.'")');
+    $page->fill('title', 'Lamp')->assertVisible($page->script('"form:has(#title)"'));
+    $page->click('text='.$page->script('"Offer"'));
+    $page->assertSeeIn('#done', 'offer');
+});
+
+it('counts among the elements of a list', function () {
+    $page = visit($this->base.'/');
+    $page->script('SHOP_PAGE');
+    $page->assertVisible('li:nth-child(1 of :has(b), .none):has-text("Apple")')
+        ->assertVisible('li:nth-last-child(1 of li:has(button)):has-text("Apple pie")')
+        ->assertMissing('li:nth-child(9 of :has(b), :has(button))')
+        ->assertCount('form > :nth-child(n of input, label > input, button)', 7);
+});

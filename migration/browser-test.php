@@ -839,6 +839,14 @@ it('value in a button',function(){ $page=visit('/'); $name=$page->text('#name');
 it('each row',function(){ $rows=array_map(strtoupper(...),['a','b']); $page=visit('/'); foreach ($rows as $row) { $page->assertSee($row); } });
 it('upload',function(){ visit('/')->attach('#file','/tmp/file')->assertSee('A'); });
 it('slow click',function(){ visit('/')->click('#a',['delay'=>50])->assertSee('A'); });
+it('each selector',function(){ $page=visit('/'); $all=['a'=>'#a','b'=>'text=B']; foreach ($all as $selector) { $page->assertVisible($selector); } $page->click($all['b'])->click(sprintf('li:has-text("%s")',$page->text('#name'))); });
+it('late selector in a frame',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('iframe >> internal:control=enter-frame >> '.$name)->assertSee('A'); });
+it('late selector whose failure is expected',function(){ $page=visit('/'); $name=$page->text('#name'); try { $page->click($name); } finally { $page->assertSee('A'); } });
+it('asked for',function(){
+    // Not yet: browser-engine: playwright
+    visit('/')->assertSee('A');
+});
+it('asked for in a text',function(){ visit('/')->assertSee('browser-engine: playwright'); });
 SOURCE;
 [$plain,$off]=translatePest($engines);
 check(!$plain['review'] && !array_filter($plain['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($off,'on_direct') &&
@@ -847,15 +855,14 @@ putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
 [$chosen,$on]=translatePest($engines);
 $reasons=array_column($chosen['cases'],'engine_reason','source');
 $direct=array_column(array_filter($chosen['cases'],static fn($row)=>$row['engine']==='direct'),'source');
-check($direct===['covered','role','value in quotes','value outside quotes','each row','upload'] && substr_count($on,'use on_direct::{')===6 &&
+check($direct===['covered','late selector','role','value in quotes','value as JSON','value outside quotes','value in a text','value in a button','each row','upload',
+        'each selector','late selector whose failure is expected','asked for in a text'] && substr_count($on,'use on_direct::{')===13 &&
     substr_count($on,'direct::checked(')===1 && str_contains($on,'direct::checked(&_selector, &["(?s)^#row-[A-Za-z0-9_-]+$"])') &&
+    substr_count($on,'direct::read(')===5 && str_contains($on,'direct::read(&_selector, &[], Some(browser_explicit))') &&
     str_contains($reasons['frame'],'content_frame') && str_contains($reasons['keys held'],'keyboard') && $reasons['second tab']==='a second tab' &&
-    $reasons['selector']==='the selector p:near(b)' && $reasons['late selector']==='a selector known only as the test runs' &&
-    $reasons['value in a text']==='a selector known only as the test runs' && $reasons['value in a button']==='a selector known only as the test runs' &&
-    // PHP makes this one, so the Rust doesn't show its quotes.
-    $reasons['value as JSON']==='a selector known only as the test runs' &&
-    $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
-check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 6 tests on the direct engine, 9 on Playwright\n"),'engine summary');
+    $reasons['selector']==='the selector p:near(b)' && $reasons['late selector in a frame']==='a selector such as iframe >> internal:control=enter-frame >> x' &&
+    $reasons['asked for']==='a comment of the test' && $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
+check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 13 tests on the direct engine, 7 on Playwright\n"),'engine summary');
 putenv('LARAVEL_TEST_BROWSER_SERVER=case');
 [$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
 check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
@@ -869,12 +876,14 @@ putenv('LARAVEL_TEST_BROWSER_ENGINE');
 foreach (['#a','.a.b > li:nth-child(2n + 1), p ~ a','[data-x="a]b" i]','.md\\:flex','li:has(> b:text-is("A")):visible a:not(:has-text("B, C"))','div:has(:scope > p)',
     ':nth-match(li a, 2)','internal:role=button[name="a >> \\"b\\""i] >> nth=-1','role=checkbox[checked=mixed][name="A"]','role=heading[level=2]',
     'internal:text="a"s','internal:label="a \\"b\\""i','internal:testid=[data-testid="a"s]','internal:attr=[placeholder="a"i]','data-testid=a',
+    'li:nth-child(1 of .a, p > b:hover)','li:nth-last-child(even of :is(.a, :not([title="x"i])):first-child):visible','p:nth-child(-n + 3 of :has(> b))',
     'li >> internal:has-text="a"i >> internal:has="internal:role=link[name=\\"b\\"i]" >> visible=true','text="a"','text=it\'s here >> b','"a"','//p/..','xpath=./p'] as $selector) {
     check(BrowserSelectors::reads($selector),'the direct engine reads '.$selector);
 }
 foreach (['p:near(b)','P:HAS-TEXT("a")','p:contains("a")','p::before','p:has-text(a)','p:has()','p >','p[[','css:light=p','foo=bar','internal:control=enter-frame >> p','*css=p >> b','role=buton',
     'role=heading[checked]','role=button[name=a]','role=button[level=1]','role=button[name="a"][name="b"]','internal:role=button[name="a]','nth=1','visible=true','p >> nth=a',
-    'p >> visible=yes','internal:text=a','p >> internal:has=b','p >> internal:has="p:near(b)"','p:has-text("a','internal:has-text="a"i','text=',"p:has-text(\"a\nb\")"] as $selector) {
+    'p >> visible=yes','internal:text=a','p >> internal:has=b','p >> internal:has="p:near(b)"','p:has-text("a','internal:has-text="a"i','text=','li:nth-child(1 of :visible)','li:nth-child(1 of b:has-text("a"))','li:nth-child(1 of :scope)','li:nth-child(1 of)','li:nth-child(1of .a)','li:nth-of-type(1 of .a)',
+    'li:nth-child(1 of :has(b:has(i)))','[a=1]','[a="b" s]','-->b','.\\-','.a\\0','text=/a/ii',"p:has-text(\"a\nb\")"] as $selector) {
     check(!BrowserSelectors::reads($selector),'the direct engine leaves '.$selector);
 }
 // What a selector can be, from the Rust that makes it.
@@ -896,16 +905,32 @@ foreach ([
     ['{ let s = text(@0@); } page.click(&s)',['a'],[[$text]]],
     ['for i in names { page.click(&i) }',[],[[$text]]],
     ['page.click(&unknown(@0@))',['a'],[[$text]]],
+    // The items of a list, one by one or by their key, and a list that changes.
+    ['let Array(e) = Array(vec![(Int(0), text(@0@)), (Int(1), text(@1@))]) else { return Err(@2@.into()); }; for (k, v) in e { page.click(&v.clone()) }',['#a','#b',''],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); let Array(e) = l.clone() else { return Err(@0@.into()); }; for (k, v) in e { page.click(&k) }',['#a','b'],[['#a']]],
+    ['for (k, v) in other { page.click(&v) }',[],[[$text]]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b','#b'],[['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&unknown())?)?)',['a','#a','b','#b'],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b'],[[$text]]],
+    ['let mut l = Array(vec![(text(@0@), text(@1@))]); l.put(a, b)?; page.click(&browser_string(l.get(&text(@0@))?)?)',['a','#a'],[[$text]]],
+    ['let l = Array(vec![(text(@0@), Array(vec![(Int(0), text(@1@))]))]); page.click(&browser_string(l.get(&text(@0@))?.get(&Int(0))?)?)',['a','#a'],[['#a']]],
+    ['let c = match Null { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[['#a']]],
+    ['let c = match x.clone() { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[[$text],['#a']]],
+    ['let r = app.scalar(@0@, 3, vec![text(@1@), Array(vec![(Int(0), text(@2@)), (Int(1), Int(3))])])?; page.click(&r)',['implode',' ','#a'],[['#a',' ','3']]],
 ] as [$rust,$texts,$ways]) check($shapes($rust,$texts)===$ways,'what a selector can be: '.$rust.' '.json_encode($shapes($rust,$texts)));
 foreach ([[['internal:role=button[name="',$text,'"i]'],true],[['li:has(b:text-is(\'',$text,'\')) >> nth=',$number],true],[['internal:text=',$quoted,'i'],true],[['#item-',$number],true],
     [['#',$text],true],[['[data-id="row-',$text,'"]'],true],[['li:nth-child(',$text,')'],true],[['p:not(',$text,')'],false],[['#a ',$text],false],[[$text,' b'],false],[[$text],false],[['text=it\'s ',$text],false],[['p:has-text("a") >> ',$text],false],[['p:has-text("a\\',$text,'")'],false],
     [['internal:role=button[name=/',$text,'/]'],false],[['p:near("',$text,'")'],false]] as [$way,$isRead]) {
     check((BrowserSelectors::gap($way,false)===null)===$isRead,'a value inside a selector: '.json_encode($way));
 }
-foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'(?:-?[A-Za-z_][A-Za-z0-9_-]*|[0-9]+)'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
+foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
     [$expression,$isChecked]=BrowserSelectors::expression($way);
     check($isChecked && str_contains($expression,$allowed),'a value outside of quotes: '.json_encode($way).' '.$expression);
 }
+// PHP writes these ones.
+$printed=static fn(string $format,string $php='\sprintf($args[0], $args[1])'): array=>(new BrowserSelectors('let r = app.call(4, vec![text(@0@), x.clone()])?; page.click(&r)',[$format],[4=>'0'.$php]))->all()[0][1][0];
+check($printed('p:text("%s")')===['p:text("',$text,'")'] && $printed('#a%d')===['#a',$number] && $printed('#a%05d')===[$text] && $printed('#%s%s')===[$text] && $printed('#a%d','other($args[0], $args[1])')===[$text],
+    'what sprintf writes: '.json_encode($printed('p:text("%s")')));
 echo "Verified the engine of each browser test and its reason\n";
 
 // Role adapters that only fit Playwright, and why.

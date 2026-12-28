@@ -5893,6 +5893,7 @@ final class PestCompiler
         $this->lines[] = 'if std::env::var_os("UNIT_REPORT_CHECKS").is_some() { eprintln!("case_'.$i.': {} checks", _checks.get()); }';
         must(!$this->usesHelperCells || $this->calls,$x,'static helper requires an application');
         if ($this->browser) {
+            $this->browser->services=array_flip($this->bindings);
             $rendered=$this->browser->render($this->testTitle($title),$label,$i,$x->getStartLine(),
                 $this->lines,$this->checks,$this->calls,$this->fakeDisk);
             $rendered[2] ??= [];

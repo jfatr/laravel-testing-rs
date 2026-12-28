@@ -364,19 +364,39 @@ to each engine and why, and writes `engine` and `engine_reason` in the manifest.
 
 Selectors are Playwright's: CSS with `:has()`, `:has-text()`, `:text-is()` and
 `:visible` anywhere, `text=`, `role=`, XPath, `internal:role=button[name="Save"i]`,
-`internal:label=`, `internal:text=` and the like, joined by `>>`. One that a helper
-builds as the test runs is accepted by its shape: fixed texts, numbers, and any
-other value between quotes, such as `'internal:role=button[name="'.$name.'"i]'`.
-A value outside quotes, such as `'#row-'.$id`, is checked when the test runs: it
-can only be a name or a number there, of letters, digits, `-` and `_`. Any other
-fails the test with an error that says so, where Playwright might read a different
-selector and go on. A selector that the engine can't read is an error, never an
-absence.
+`internal:label=`, `internal:text=` and the like, joined by `>>`. What both engines
+are known to read alike is written in
+[browser-selectors.grammar](migration/browser-selectors.grammar), and nothing else is
+taken. A selector that the engine can't read is an error, never an absence.
+
+The translator follows a selector to where it is written: variables, helpers,
+conditions, the items of a list or a dataset, `??`, `sprintf()` and `implode()`. One
+that a helper builds is accepted by its shape: fixed texts, numbers, and any other
+value between quotes, such as `'internal:role=button[name="'.$name.'"i]'`. A value
+outside quotes, such as `'#row-'.$id`, is checked when the test runs: it can only be a
+name or a number there, of letters, digits, `-` and `_`.
+
+A selector that only the test knows, such as one that comes whole from the page or
+`'text='.$name`, is read with the same grammar just before its step. If it isn't in
+it, the test fails there, where Playwright might read it and go on. The error says so,
+with the place where the selector stops being known:
+
+> the direct engine didn't run this step: the test built the selector "i:near(#one)",
+> and from "near(#one)" on it isn't one that this engine is known to read as
+> Playwright does
+
+To run one test on Playwright whatever it uses, put this comment anywhere in it and
+translate the file again. Pest ignores it, and the other tests stay as they are:
+
+```php
+it('finds the nearest price', function () {
+    // browser-engine: playwright
+```
 
 These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
 accessibility checks, screenshot comparisons, a second `visit()` in one test,
-clicks with a position, delay or time limit, `:near()` and its kin, and selectors
-that come whole from the page or end in any text, such as `'text='.$name`.
+clicks with a position, delay or time limit, `:near()` and its kin, and a selector
+known only as the test runs where the test expects a failure.
 Tests with `LARAVEL_TEST_BROWSER_SERVER=case` and tests that sign in through a
 [role adapter](#role-adapters-on-the-direct-engine) can go to the direct engine too.
 

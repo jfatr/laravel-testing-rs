@@ -52,8 +52,13 @@ trait BrowserDirectEngine
     private const ROLE_STEPS=['sign_in','observe_entity'];
     private const ROLE_MODULE='/^ *mod browser_roles \{.*\}$/m';
     private const LATE='a selector known only as the test runs';
+    // A comment in a test that keeps it on Playwright.
+    private const ASKED='~browser-engine:\s*playwright\b~i';
     // Whether a test of this file is on the direct engine, and signs in there.
     private bool $direct=false;
+    private bool $asksForPlaywright=false;
+    // The PHP that each app.call(id, ...) of the case runs.
+    public array $services=[];
     private bool $directRoles=false;
 
     private static function directRequested(): bool
@@ -74,10 +79,18 @@ trait BrowserDirectEngine
         return $names=$found[1];
     }
 
-    // Null when the direct engine has all that this Rust uses, or what it lacks. A selector whose value outside
-    // of quotes the translator can't prove to be a name or a number is checked when the test runs.
+    private static function commentAsks(PhpParser\Node $body): bool
+    {
+        return (new PhpParser\NodeFinder)->findFirst([$body],static fn(PhpParser\Node $node)=>
+            array_any($node->getComments(),static fn($comment)=>preg_match(self::ASKED,$comment->getText())===1))!==null;
+    }
+
+    // Null when the direct engine has all that this Rust uses, or what it lacks. A selector that the translator
+    // can't prove, or whose value outside of quotes it can't prove to be a name or a number, is checked when the
+    // test runs.
     private function directGap(string &$rust): ?string
     {
+        if ($this->asksForPlaywright) return 'a comment of the test';
         if ($this->contextPair) return 'a page kept for the next test';
         if ($this->snapshots) return 'a screenshot comparison';
         $roles=[];
@@ -96,26 +109,33 @@ trait BrowserDirectEngine
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
         $checks=[];
-        foreach ((new BrowserSelectors($code,$texts))->all() as [$call,$ways,$argument]) {
+        foreach ((new BrowserSelectors($code,$texts,$this->services))->all() as [$call,$ways,$argument]) {
             $expressions=[];
+            $isLate=false;
+            $isField=(bool)preg_match('/^browser_(?:fields?|click)/',$call);
             foreach ($ways as $way) {
-                if ($gap=BrowserSelectors::gap($way,(bool)preg_match('/^browser_(?:fields?|click)/',$call))) return $gap;
-                $expressions[]=BrowserSelectors::expression($way);
+                $gap=BrowserSelectors::gap($way,$isField);
+                if ($gap===self::LATE && $argument && BrowserSelectors::canBeRead($way,$isField)) $isLate=true;
+                elseif ($gap) return $gap===self::LATE ? BrowserSelectors::unreadable($way) : $gap;
+                else $expressions[]=BrowserSelectors::expression($way);
             }
-            if (array_any($expressions,static fn($one)=>$one[1])) $checks[$argument[0]]=[$argument[1],array_column($expressions,0)];
+            $forms=array_unique(array_filter(array_column($expressions,0)));
+            // The names that the function takes besides selectors are the same on both engines.
+            if ($isLate) $checks[$argument[0]]=[$argument[1],'read',$forms,$isField ? ', Some(browser_explicit)' : ', None'];
+            elseif (array_any($expressions,static fn($one)=>$one[1])) $checks[$argument[0]]=[$argument[1],'checked',$forms,''];
         }
         if (!$checks) return null;
         // A test that expects a failure would take the one of the check for it.
         if (preg_match('/\b(?:catch_unwind|expect_err)\b/',$code)) return self::LATE.' where a failure is expected';
         krsort($checks);
         $last=strlen($code);
-        foreach ($checks as $from=>[$end,$expressions]) {
+        foreach ($checks as $from=>[$end,$check,$forms,$names]) {
             if ($end>$last) return self::LATE.' inside another';
             $last=$from;
             $from+=strspn($code," \n",$from);
             $argument=rtrim(substr($code,$from,$end-$from));
-            $list=implode(', ',array_map(quoteRs(...),$expressions));
-            $code=substr_replace($code,"laravel_testing::direct::checked($argument, &[$list])",$from,$end-$from);
+            $list=implode(', ',array_map(quoteRs(...),$forms));
+            $code=substr_replace($code,"laravel_testing::direct::$check($argument, &[$list]$names)",$from,$end-$from);
         }
         $rust=$title.preg_replace_callback('/@(\d+)@/',static fn($at)=>$written[(int)$at[1]],$code);
         return null;

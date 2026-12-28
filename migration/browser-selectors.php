@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/browser-grammar.php';
+
 // The selectors of a browser test's Rust: what each one can be when the test runs, and whether the direct
 // engine reads it as Playwright does.
 final class BrowserSelectors
@@ -13,8 +15,8 @@ final class BrowserSelectors
     private array $closes=[];
     private array $opens=[];
 
-    // Rust without the content of its strings, and those.
-    public function __construct(private string $code,private array $texts)
+    // Rust without the content of its strings, those, and the PHP that each `app.call` runs.
+    public function __construct(private string $code,private array $texts,private array $services=[])
     {
         preg_match_all("/'(?:\\\\.|[^'\\\\])'|[()\\[\\]{}]/",$code,$found,PREG_OFFSET_CAPTURE);
         $open=[];
@@ -42,7 +44,7 @@ final class BrowserSelectors
             $open=$at+strlen($call);
             $arguments=isset($this->closes[$open]) ? $this->arguments($open) : [];
             $argument=$arguments[preg_match('/^(?:\.locator|page\.)/',$call) ? 0 : 1] ?? null;
-            $selectors[]=[$call,$argument ? $this->ways(...$argument) : [[self::TEXT]],$argument];
+            $selectors[]=[$call,$argument ? $this->ways(...$argument) ?: [[self::TEXT]] : [[self::TEXT]],$argument];
         }
         return $selectors;
     }
@@ -74,6 +76,14 @@ final class BrowserSelectors
         if (preg_match('/^-?\d+(?:i64)?$/D',$source)) return [[(string)(int)$source]];
         if (preg_match('/^[a-z_]\w*$/D',$source)) return $this->named($source,$from,$depth);
         if (preg_match('/^if\b/',$source)) return $this->branches($from,$end,$depth);
+        // `$a ?? $b`. A null gives nothing here.
+        if (preg_match('/^match\s+([^{}]+?)\s*\{\s*Null\s*=>\s*(?=\{)/',$source,$match,PREG_OFFSET_CAPTURE)) {
+            $other=$from+strlen($match[0][0]);
+            if (!preg_match('/\G,\s*found\s*=>\s*found\s*\}$/AD',$source,$rest,0,$this->closes[$other]+1-$from)) return $unknown;
+            [$first,$second]=[$this->ways(...$this->source($from+$match[1][1],$from+$match[1][1]+strlen($match[1][0])),depth:$depth+1),$this->last($other,$depth)];
+            return count($first)+count($second)>self::MOST ? $unknown : [...$first,...$second];
+        }
+        if ($source==='Null') return [];
         if ($source!=='' && ($this->closes[$from] ?? null)===$end-1) {
             if ($source[0]==='(') return $read($from+1,$end-1);
             if ($source[0]==='{') return $this->last($from,$depth);
@@ -82,6 +92,7 @@ final class BrowserSelectors
         if ($open===null || $open<=$from || $source[-1]!==')') return $unknown;
         $head=substr($this->code,$from,$open-$from);
         $arguments=$this->arguments($open);
+        if (preg_match('/\.get$/D',$head) && count($arguments)===1) return $this->oneOf($from,$from+strlen($head)-4,$arguments[0],$depth) ?? $unknown;
         if (preg_match('/^(.*\S)\s*\.(?:clone|as_str|to_owned|into|to_string|concat_bytes)$/sD',$head,$value) && !$arguments) {
             return $read($from,$from+strlen($value[1]));
         }
@@ -95,12 +106,105 @@ final class BrowserSelectors
         if (str_ends_with($head,'.binary') && $operation==='concat' && count($arguments)===2) {
             return $this->joined([$read($from,$open-strlen('.binary')),$read(...$arguments[1])]);
         }
-        if ($head==='app.scalar' && in_array($operation,['concat','cast_string'],true) && count($arguments)===3) {
-            [$values,$end]=$arguments[2];
-            while ($values<$end && $this->code[$values]!=='[') $values++;
-            if (isset($this->closes[$values])) return $this->joined(array_map(static fn($part)=>$read(...$part),$this->arguments($values)));
+        if (!in_array($head,['app.scalar','app.call'],true) || count($arguments)!==($head==='app.call' ? 2 : 3)) return $unknown;
+        [$values,$end]=end($arguments);
+        while ($values<$end && $this->code[$values]!=='[') $values++;
+        if (!isset($this->closes[$values])) return $unknown;
+        $given=$this->arguments($values);
+        if ($head==='app.call') return $this->printed((int)trim(substr($this->code,...[$arguments[0][0],$arguments[0][1]-$arguments[0][0]])),$given,$read) ?? $unknown;
+        if (in_array($operation,['concat','cast_string'],true) || ($operation==='string' && count($given)===1)) {
+            // PHP writes a null as nothing.
+            return $this->joined(array_map(static fn($part)=>$read(...$part) ?: [['']],$given));
         }
+        if ($operation==='implode' && count($given)===2 && ($items=$this->items(...$given[1],depth:$depth))!==null) {
+            $parts=[];
+            foreach ($items as $n=>[,$item]) array_push($parts,...($n ? [$read(...$given[0])] : []),...[$read(...$item) ?: [['']]]);
+            return $this->joined($parts);
+        }
+        if ($operation==='lookup' && count($given)===2) return $this->oneOf(...$given[0],key:$given[1],depth:$depth,orNull:true) ?? $unknown;
         return $unknown;
+    }
+
+    // Where a name gets its value, or the same place for anything else.
+    private function source(int $from,int $end): array
+    {
+        while ($from<$end && str_contains(" \n\t&*(",$this->code[$from]) && ($this->code[$from]!=='(' || ($this->closes[$from] ?? 0)===$end-1)) {
+            if ($this->code[$from]==='(') $end--;
+            $from++;
+        }
+        while ($end>$from && str_contains(" \n\t?",$this->code[$end-1])) $end--;
+        if (preg_match('/^([a-z_]\w*)(?:\.clone\(\))?$/D',substr($this->code,$from,$end-$from),$name) && ($value=$this->given($name[1],$from))) return $this->source(...$value);
+        return [$from,$end];
+    }
+
+    // Each key and value of an array that the code writes down, as offsets, or null.
+    private function items(int $from,int $end,int $depth): ?array
+    {
+        if ($depth>60) return null;
+        [$from,$end]=$this->source($from,$end);
+        $source=substr($this->code,$from,$end-$from);
+        if (preg_match('/^Array\(vec!(?=\[)/',$source,$start)) {
+            $open=$from+strlen($start[0]);
+            if ($this->closes[$from+5]!==$end-1 || $this->closes[$open]!==$end-2) return null;
+            $items=[];
+            foreach ($this->arguments($open) as [$at,$to]) {
+                while ($this->code[$at]===' ' || $this->code[$at]==="\n") $at++;
+                $pair=$this->code[$at]==='(' ? $this->arguments($at) : [];
+                if (count($pair)!==2) return null;
+                $items[]=$pair;
+            }
+            return $items;
+        }
+        // An array inside another: that of a literal key.
+        $open=$this->opens[$end-1] ?? null;
+        if ($open===null || !str_ends_with(substr($this->code,$from,max(0,$open-$from)),'.get')) return null;
+        $chosen=$this->chosen($from,$open-4,$this->arguments($open)[0],$depth+1);
+        return $chosen && count($chosen)===1 ? $this->items(...$chosen[0],depth:$depth+1) : null;
+    }
+
+    // The values that a key can choose from an array, as offsets: one if it is known, or any of them.
+    private function chosen(int $from,int $end,array $key,int $depth): ?array
+    {
+        $items=$this->items($from,$end,$depth);
+        if ($items===null) return null;
+        $wanted=$this->ways(...$key,depth:$depth+1);
+        $found=[];
+        foreach ($items as [$name,$value]) {
+            $names=$this->ways(...$name,depth:$depth+1);
+            if (count($names)!==1 || count($names[0])!==1 || !is_string($names[0][0])) return null;
+            // The last of two with the same key is the one that PHP keeps.
+            $found[$names[0][0]]=$value;
+        }
+        if (array_any($wanted,static fn($way)=>(bool)array_filter($way,'is_int'))) return array_values($found);
+        $wanted=array_unique(array_map(static fn($way)=>implode('',$way),$wanted));
+        return array_values(array_intersect_key($found,array_flip($wanted)));
+    }
+
+    private function oneOf(int $from,int $end,array $key,int $depth,bool $orNull=false): ?array
+    {
+        $chosen=$this->chosen($from,$end,$key,$depth);
+        if ($chosen===null || (!$chosen && !$orNull)) return null;
+        $ways=[];
+        foreach ($chosen as $value) array_push($ways,...$this->ways(...$value,depth:$depth+1));
+        return count($ways)>self::MOST ? null : $ways;
+    }
+
+    // What sprintf() writes with a format that the code shows.
+    private function printed(int $id,array $given,Closure $read): ?array
+    {
+        if (!preg_match('/^[01]\\\\sprintf\(\$args\[0\](?:, \$args\[\d+\])*\)$/D',$this->services[$id] ?? '')) return null;
+        $format=$read(...array_shift($given));
+        if (count($format)!==1 || count($format[0])!==1 || !is_string($format[0][0])) return null;
+        $parts=[];
+        foreach (preg_split('/(%.)/s',$format[0][0],-1,PREG_SPLIT_DELIM_CAPTURE) as $part) {
+            if ($part==='') continue;
+            if ($part[0]!=='%') { $parts[]=[[$part]]; continue; }
+            if ($part==='%%') { $parts[]=[['%']]; continue; }
+            if (!in_array($part,['%s','%d'],true) || !$given) return null;
+            $value=$read(...array_shift($given));
+            $parts[]=$part==='%d' ? [[self::NUMBER]] : ($value ?: [['']]);
+        }
+        return $this->joined($parts);
     }
 
     // Every way of each part, one after another.
@@ -149,24 +253,19 @@ final class BrowserSelectors
         return trim(substr($this->code,$from,$end-$from))==='' ? [[self::TEXT]] : $this->ways($from,$end,$depth+1);
     }
 
-    // What a name holds where it is used: the value of the last `let` in sight, if nothing else gives it one.
+    // What a name holds where it is used.
     private function named(string $name,int $at,int $depth): array
     {
         $unknown=[[self::TEXT]];
+        if ($this->isChanged($name)) return $unknown;
         $word='(?<![\w.])'.$name.'\b';
-        $range='/\bfor\s+'.$name.'\s+in\s+0\.\./';
-        if (preg_match("/&mut\\s+$name\\b|$word\\s*(?:[-+*\\/%|&^]|<<|>>)=|$word\\.(?:push|push_str|insert|insert_str|clear|truncate|pop|remove|retain|extend|replace_range|take)\\b/",$this->code) ||
-            preg_match("/\\|[^|;{}()]*$word"."[^|;{}()]*\\||\\b[A-Z]\\w*\\((?:ref\\s+|mut\\s+)*$name\\)\\s*(?:=>|=(?!=)|\\||if\\b)|\\blet\\s*\\([^)]*$word/",$this->code)) return $unknown;
         $loops=preg_match_all('/\bfor\s+[^;{}]*?'.$word.'[^;{}]*?\bin\b/',$this->code);
-        preg_match_all("/$word\\s*(?::[^=;]+)?=(?!=)/",$this->code,$given,PREG_OFFSET_CAPTURE);
-        if ($loops) return !$given[0] && $loops===preg_match_all($range,$this->code) ? [[self::NUMBER]] : $unknown;
-        $value=null;
-        foreach ($given[0] as [$text,$start]) {
-            if (!preg_match('/\blet\s+(?:mut\s+)?$/D',substr($this->code,max(0,$start-20),min(20,$start)))) return $unknown;
-            $from=$start+strlen($text);
-            for ($end=$from;$end<strlen($this->code) && $this->code[$end]!==';';$end++) $end=$this->closes[$end] ?? $end;
-            if ($end<$at && $this->isInSight($start,$at)) $value=[$from,$end];
+        if ($loops) {
+            if (preg_match("/$word\\s*(?::[^=;]+)?=(?!=)/",$this->code)) return $unknown;
+            if ($loops===preg_match_all('/\bfor\s+'.$name.'\s+in\s+0\.\./',$this->code)) return [[self::NUMBER]];
+            return $loops===1 ? $this->looped($name,$at,$depth) ?? $unknown : $unknown;
         }
+        $value=$this->given($name,$at);
         if (!$value) return $unknown;
         [$from,$end]=$value;
         if (preg_match('/\bas i64\s*$/D',substr($this->code,$from,$end-$from))) return [[self::NUMBER]];
@@ -174,6 +273,48 @@ final class BrowserSelectors
         // The test stops here when it isn't a number.
         if ($ways===$unknown && preg_match('/\G;\s*if !matches!\(&'.$name.', Int\(_\)\) \{ return Err/A',$this->code,$check,0,$end)) return [[self::NUMBER]];
         return $ways;
+    }
+
+    // Whether anything but a `let` can give a name its value, or change it.
+    private function isChanged(string $name): bool
+    {
+        $word='(?<![\w.])'.$name.'\b';
+        return preg_match("/&mut\\s+$name\\b|$word\\s*(?:[-+*\\/%|&^]|<<|>>)=|$word\\.(?:push|push_str|push_item|put|set_path|insert|insert_str|clear|truncate|pop|remove|retain|extend|replace_range|take)\\b/",$this->code) ||
+            preg_match("/\\|[^|;{}()]*$word"."[^|;{}()]*\\||\\b[A-Z]\\w*\\((?:ref\\s+|mut\\s+)*$name\\)\\s*(?:=>|\\||if\\b)|\\b(?!Array\\()[A-Z]\\w*\\((?:ref\\s+|mut\\s+)*$name\\)\\s*=(?!=)|\\blet\\s*\\([^)]*$word/",$this->code);
+    }
+
+    // The value of the last `let` in sight, as offsets, if nothing else gives the name one.
+    private function given(string $name,int $at): ?array
+    {
+        if ($this->isChanged($name) || preg_match('/\bfor\s+[^;{}]*?(?<![\w.])'.$name.'\b[^;{}]*?\bin\b/',$this->code)) return null;
+        // `let Array(_entries) = ... else { ... };` is the array itself.
+        preg_match_all('/(?<![\w.])(?:Array\('.$name.'\)|'.$name.'\b)\s*(?::[^=;]+)?=(?!=)/',$this->code,$found,PREG_OFFSET_CAPTURE);
+        $value=null;
+        foreach ($found[0] as [$text,$start]) {
+            if (!preg_match('/\blet\s+(?:mut\s+)?$/D',substr($this->code,max(0,$start-20),min(20,$start)))) return null;
+            $from=$start+strlen($text);
+            for ($end=$from;$end<strlen($this->code) && $this->code[$end]!==';';$end++) $end=$this->closes[$end] ?? $end;
+            if (str_starts_with($text,'Array(')) {
+                if (!preg_match('/^(.*\S)\s+else\s*\{[^{}]*\}$/sD',substr($this->code,$from,$end-$from),$array)) return null;
+                $end=$from+strlen($array[1]);
+            }
+            if ($end<$at && $this->isInSight($start,$at)) $value=[$from,$end];
+        }
+        return $value;
+    }
+
+    // The keys or the values that a loop over an array takes one by one.
+    private function looped(string $name,int $at,int $depth): ?array
+    {
+        if (!preg_match('/\bfor \((?:'.$name.', \w+|\w+, '.$name.')\) in (\w+) (?=\{)/',$this->code,$loop,PREG_OFFSET_CAPTURE)) return null;
+        $open=$loop[0][1]+strlen($loop[0][0]);
+        if ($at<$open || $at>$this->closes[$open]) return null;
+        $items=$this->items($loop[1][1],$loop[1][1]+strlen($loop[1][0]),$depth+1);
+        if (!$items) return null;
+        $isKey=(bool)preg_match('/^for \('.$name.',/',$loop[0][0]);
+        $ways=[];
+        foreach ($items as $item) array_push($ways,...$this->ways(...$item[$isKey ? 0 : 1],depth:$depth+1));
+        return count($ways)>self::MOST ? null : $ways;
     }
 
     // Whether no block that holds one place ends before the other.
@@ -210,7 +351,22 @@ final class BrowserSelectors
             if ($part===self::TEXT && !self::isQuoted($before)) return $late;
             $before.=self::example($part);
         }
-        return "a selector such as $example";
+        return self::unreadable($way);
+    }
+
+    public static function unreadable(array $way): string
+    {
+        return 'a selector such as '.implode('',array_map(self::example(...),$way));
+    }
+
+    // Whether some value makes a selector that both engines read alike of one that the translator can't prove, or
+    // a name of a field or a button. It is checked when the test runs.
+    public static function canBeRead(array $way,bool $isField): bool
+    {
+        return array_any(['x','#x','1','"x"','x=true'],static function (string $value) use ($way,$isField): bool {
+            $selector=implode('',array_map(static fn($part)=>$part===self::TEXT ? $value : self::example($part),$way));
+            return ($isField && !explicitBrowserSelector($selector)) || self::reads($selector);
+        });
     }
 
     private static function example(int|string $part): string
@@ -290,99 +446,11 @@ final class BrowserSelectors
         return [array_map('trim',$parts),$quote];
     }
 
-    private const ROLES='alert|alertdialog|application|article|banner|blockquote|button|caption|cell|checkbox|code|columnheader|combobox|complementary|'.
-        'contentinfo|definition|deletion|dialog|document|emphasis|feed|figure|form|generic|grid|gridcell|group|heading|img|insertion|link|list|listbox|'.
-        'listitem|log|main|mark|marquee|math|menu|menubar|menuitem|menuitemcheckbox|menuitemradio|meter|navigation|none|note|option|paragraph|'.
-        'presentation|progressbar|radio|radiogroup|region|row|rowgroup|rowheader|scrollbar|search|searchbox|separator|slider|spinbutton|status|strong|'.
-        'subscript|superscript|switch|tab|table|tablist|tabpanel|term|textbox|time|timer|toolbar|tooltip|tree|treegrid|treeitem';
-    // The states that only some roles have.
-    private const STATES=[
-        'checked'=>'checkbox|menuitemcheckbox|option|radio|switch|menuitemradio|treeitem',
-        'pressed'=>'button',
-        'selected'=>'gridcell|option|row|tab|rowheader|columnheader|treeitem',
-        'expanded'=>'application|button|checkbox|combobox|gridcell|link|listbox|menuitem|row|rowheader|tab|treeitem|columnheader|menuitemcheckbox|menuitemradio|switch',
-        'level'=>'heading|listitem|row|treeitem',
-    ];
-    // CSS with the pseudo-classes that the engine reads as Playwright does. The browser reads the others
-    // here by itself, for both.
-    private const CSS=<<<'REGEX'
-        (?(DEFINE)
-          (?<string> "(?:[^"\\\n\r\f]|\\.)*+" | '(?:[^'\\\n\r\f]|\\.)*+' )
-          (?<name> (?:[A-Za-z_]|[^\x00-\x7F]|--|-(?=[A-Za-z_])|\\[^\n\r\f]) (?:[\w-]|[^\x00-\x7F]|\\[^\n\r\f])*+ )
-          (?<native> (?i: first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|empty|required|optional|
-            read-only|read-write|focus|focus-within|focus-visible|hover|active|target|root|link|any-link|visited|indeterminate|placeholder-shown|valid|invalid|
-            user-valid|user-invalid|default|in-range|out-of-range|autofill|open|modal | lang\([\w-]+\) | dir\((?:ltr|rtl)\) |
-            nth-(?:last-)?of-type\(\s*(?:[0-9n+\ -]+|even|odd)\s*\) |
-            nth-(?:last-)?child\(\s*(?:[0-9n+\ -]+|even|odd)(?:\ of\ [\w.\#-]+)?\s*\) ) )
-          (?<own> scope|visible | (?:has-text|text|text-is)\(\s*(?&string)\s*\) | text-matches\(\s*(?&string)(?:\s*,\s*(?&string))?\s*\) |
-            (?:not|is|where|has)\((?&list)\) | nth-match\((?&list),\s*[1-9]\d*\s*\) )
-          (?<simple> [#.](?&name) | \[\s*(?&name)\s*(?:[~|^$*]?=\s*(?:(?&string)|(?&name)|\d+)\s*[isIS]?)?\s*\] | :(?:(?&own)|(?&native))(?![\w(-]) )
-          (?<compound> (?:(?&name)|\*)(?&simple)*+ | (?&simple)++ )
-          (?<complex> \s*+(?:[>+~]\s*+)?(?&compound)(?:(?:\s*[>+~]\s*|\s+)(?&compound))*+\s*+ )
-          (?<list> (?&complex)(?:,(?&complex))*+ )
-        )
-        REGEX;
-
     // Whether the direct engine reads a selector, which it does as Playwright.
     public static function reads(string $selector): bool
     {
-        [$parts,$quote]=self::split($selector);
-        if ($quote!==null || !mb_check_encoding($selector,'UTF-8')) return false;
-        $string='(?:"(?:[^"\\\\]|\\\\.)*+"|\'(?:[^\'\\\\]|\\\\.)*+\')';
-        // Both engines give an expression to the browser. Quotes and brackets would end a part.
-        $expression='\/(?:[^\/\\\\"\'`\[\]\n]|\\\\[\w.$^*+?|(){}\/-])+\/[imsu]*';
-        $isExpression=static fn(string $body): bool=>preg_match("/^$expression$/D",$body)===1;
-        foreach ($parts as $index=>$part) {
-            // The engine's name is read as Playwright reads it.
-            $engine=preg_match('/^([a-zA-Z_0-9+:*-]+)\s*=(.*)$/Ds',$part,$named) ? $named[1] : null;
-            $body=$named[2] ?? $part;
-            $isRead=match(true) {
-                $engine==='nth'=>$index>0 && preg_match('/^-?\d+$/D',$body),
-                $engine==='visible'=>$index>0 && in_array($body,['true','false'],true),
-                in_array($engine,['role','internal:role'],true)=>self::readsRole($body,$string,$expression),
-                in_array($engine,['internal:text','internal:label'],true)=>self::json($body,'[is]?')!==null || $isExpression($body),
-                in_array($engine,['internal:has-text','internal:has-not-text'],true)=>$index>0 && (self::json($body,'[is]?')!==null || $isExpression($body)),
-                in_array($engine,['internal:attr','internal:testid'],true)=>preg_match("/^\\[[A-Za-z][\\w-]*=(?:$string\\s*[is]?|$expression)\\]$/Ds",$body),
-                in_array($engine,['internal:has','internal:has-not','internal:and','internal:or','internal:chain'],true)=>
-                    $index>0 && ($inner=self::json($body,''))!==null && self::reads($inner),
-                in_array($engine,['id','data-testid','data-test-id','data-test'],true)=>preg_match('/^[^\\\\"\'`\n]+$/D',$body),
-                $engine==='text','xpath'===$engine=>trim($body)!=='',
-                $engine!==null && $engine!=='css'=>false,
-                $engine===null && preg_match("/^(?:$string$|\\(*\\/\\/|\\.\\.)/Ds",$body)===1=>true,
-                default=>preg_match('/'.self::CSS.'^(?&list)$/xDsu',$body),
-            };
-            unset($named);
-            if (!$isRead) return false;
-        }
-        return true;
-    }
-
-    // A role with names and states, each once.
-    private static function readsRole(string $body,string $string,string $expression): bool
-    {
-        if (!preg_match('/^('.self::ROLES.")((?:\\[(?:(?:name|description)=(?:$string\\s*[is]?|$expression)|[a-z-]+(?:=\\w+)?)\\])*)$/Ds",$body,$role)) return false;
-        preg_match_all("/\\[([a-z-]+)(?:=($string|$expression|\\w+))?/s",$role[2],$given,PREG_SET_ORDER);
-        if (count(array_unique(array_column($given,1)))<count($given)) return false;
-        foreach ($given as $one) {
-            [$name,$value]=[$one[1],$one[2] ?? null];
-            if (isset(self::STATES[$name]) && !in_array($role[1],explode('|',self::STATES[$name]),true)) return false;
-            $isValid=match($name) {
-                'name','description'=>$value!==null && in_array($value[0],['"',"'",'/'],true),
-                'level'=>preg_match('/^[1-9]$/D',$value ?? ''),
-                'checked','pressed'=>in_array($value,[null,'true','false','mixed'],true),
-                'selected','expanded','disabled','include-hidden'=>in_array($value,[null,'true','false'],true),
-                default=>false,
-            };
-            if (!$isValid) return false;
-        }
-        return true;
-    }
-
-    // The text of a JSON string with a flag after it, or null.
-    private static function json(string $body,string $flag): ?string
-    {
-        if (!preg_match('/^("(?:[^"\\\\]|\\\\.)*+")'.$flag.'$/Ds',$body,$text)) return null;
-        $value=json_decode($text[1]);
-        return is_string($value) ? $value : null;
+        static $known=[];
+        if (count($known)>5000) $known=[];
+        return $known[$selector] ??= BrowserGrammar::selectors()->reads($selector);
     }
 }

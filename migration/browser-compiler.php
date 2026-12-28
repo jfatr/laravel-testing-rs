@@ -198,6 +198,7 @@ final class BrowserCompiler
         $this->snapshots=false;
         $this->pollsFixture=false;
         $this->frontend = null;
+        $this->asksForPlaywright = self::commentAsks($body);
         $this->scope();
 
         // Only page handles live in Rust. Ordinary $this properties stay on
