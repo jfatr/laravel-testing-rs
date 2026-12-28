@@ -14,16 +14,57 @@ pub mod rust_backend {
     use std::collections::{HashMap, HashSet};
     use std::future::Future;
 
+    /// The application's own models, casts and databases, for the data of a browser test.
+    #[cfg(rust_data)]
+    pub mod data {
+        use super::*;
+        include!("models.rs");
+    }
+
     // --- Cases ----------------------------------------------------------------
 
     /// Run one case inside the application, as `#[laravel::test]` runs a test. `uses`: the PHP
     /// classes its file imports.
     pub fn run(name: &'static str, application: fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: fn() -> Result<()>) {
+        match outcome(name, &application, uses, &case) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<Skipped>() => println!("{name}: {error}"),
+            // The framework's panic hook may keep quiet on this thread, so the failure is said here.
+            Ok(Err(error)) => {
+                eprintln!("{name}: {}{error}{}", skipped_php(&error.to_string()), last_request());
+                std::panic::resume_unwind(Box::new(error.to_string()))
+            }
+            Err(panic) => {
+                let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+                let message = message.as_deref().unwrap_or("panicked");
+                eprintln!("{name}: {}{message}{}", skipped_php(message), last_request());
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// A case of a browser test: its outcome, with what a failure owes to PHP that didn't run.
+    #[cfg(rust_data)]
+    pub fn served(name: &'static str, application: &dyn Fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: &dyn Fn() -> Result<()>) -> Outcome {
+        match outcome(name, application, uses, case) {
+            Ok(Err(error)) if !error.is::<Skipped>() => Ok(Err(format!("{}{error}", skipped_php(&error.to_string())).into())),
+            other => other,
+        }
+    }
+
+    /// Waits outside of any case, on the runtime of all of them.
+    #[cfg(rust_data)]
+    pub fn block_on<F: Future>(future: F) -> F::Output {
+        RUNTIME.block_on(future)
+    }
+
+    /// The outcome of a case, in the application that its configuration asks for.
+    fn outcome(name: &'static str, application: &dyn Fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: &dyn Fn() -> Result<()>) -> Outcome {
         let runtime = &*RUNTIME;
         // config([...]) runs the case again in an application created with those values: the
         // application in Rust reads its configuration once. The case's rows roll back between runs.
         let mut overrides: Vec<(String, Value)> = Vec::new();
-        let outcome = loop {
+        loop {
             let outcome = attempt(runtime, name, application, uses, case, &overrides);
             match outcome {
                 Ok(Err(error)) if error.is::<Restart>() => {
@@ -37,21 +78,6 @@ pub mod rust_backend {
                     overrides = restart.0;
                 }
                 other => break other,
-            }
-        };
-        match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if error.is::<Skipped>() => println!("{name}: {error}"),
-            // The framework's panic hook may keep quiet on this thread, so the failure is said here.
-            Ok(Err(error)) => {
-                eprintln!("{name}: {}{error}{}", skipped_php(&error.to_string()), last_request());
-                std::panic::resume_unwind(Box::new(error.to_string()))
-            }
-            Err(panic) => {
-                let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
-                let message = message.as_deref().unwrap_or("panicked");
-                eprintln!("{name}: {}{message}{}", skipped_php(message), last_request());
-                std::panic::resume_unwind(panic)
             }
         }
     }
@@ -338,7 +364,7 @@ pub mod rust_backend {
         }
     }
 
-    type Outcome = std::thread::Result<Result<()>>;
+    pub type Outcome = std::thread::Result<Result<()>>;
 
     /// The PHP the evaluator passed over before a failure, said first: the case needs it.
     fn skipped_php(failure: &str) -> String {
@@ -356,9 +382,9 @@ pub mod rust_backend {
     fn attempt(
         runtime: &tokio::runtime::Runtime,
         name: &'static str,
-        application: fn(&[(String, Value)]) -> laravel::Application,
+        application: &dyn Fn(&[(String, Value)]) -> laravel::Application,
         uses: &'static [&'static str],
-        case: fn() -> Result<()>,
+        case: &dyn Fn() -> Result<()>,
         overrides: &[(String, Value)],
     ) -> Outcome {
         CONFIG_ERROR.with_borrow_mut(Option::take);
@@ -386,7 +412,7 @@ pub mod rust_backend {
                         case()
                     };
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
-                    let outcome = std::panic::catch_unwind(set_up).or_else(|payload| raised(payload).map(Err));
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(set_up)).or_else(|payload| raised(payload).map(Err));
                     // A closure of Http::fake() that could not answer: the case's failure.
                     let case = std::thread::current().id();
                     let handler_error = {
@@ -591,6 +617,10 @@ pub mod rust_backend {
 
     /// Wait for a future of the application, inside its case.
     pub fn wait<F: Future>(future: F) -> F::Output {
+        // A step of a browser test runs while the test itself is polled.
+        #[cfg(rust_data)]
+        return tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future));
+        #[cfg(not(rust_data))]
         tokio::runtime::Handle::current().block_on(future)
     }
 
@@ -744,6 +774,8 @@ pub mod rust_backend {
     /// `$model->name`: a column, or the model of a belongsTo relation. Anything else (an accessor,
     /// another relation) is PHP of the model's.
     fn model_property(value: &Value, name: &str) -> Result<Value> {
+        #[cfg(rust_data)]
+        return data::model_property(value, name);
         let found = model(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
         let info = info(&found.class)?;
         if let Some((_, value)) = found.attributes.iter().find(|(key, _)| key == name) {
@@ -1116,6 +1148,8 @@ pub mod rust_backend {
     }
 
     fn insert_model(class: &str, factory_states: Option<&[&str]>, attributes: Vec<(Value, Value)>) -> Result<Value> {
+        #[cfg(rust_data)]
+        return data::insert_model(class, factory_states.is_some(), factory_states.unwrap_or_default().iter().map(|state| data::Layer::State((*state).to_owned(), Vec::new())).collect(), attributes);
         let states = factory_states.unwrap_or_default();
         let info = info(class)?;
         let mut row: Vec<(String, Value)> = Vec::new();
@@ -1294,6 +1328,10 @@ pub mod rust_backend {
     /// The value a column with a cast of PHP stores: `encrypted` and `encrypted:array` (JSON) are
     /// Laravel's; a cast class is the helper `Class::set`, given the value and the column.
     fn cast_set(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
+        #[cfg(rust_data)]
+        if !info.php_casts.iter().any(|(name, cast)| *name == column && !cast.starts_with("encrypted")) {
+            return data::cast_set(info, column, value);
+        }
         let Some(&(_, cast)) = info.php_casts.iter().find(|(name, _)| *name == column) else { return Ok(value) };
         if value == Null {
             return Ok(Null);
@@ -1315,6 +1353,10 @@ pub mod rust_backend {
 
     /// What `$model->column` reads for a column with a cast of PHP.
     fn cast_get(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
+        #[cfg(rust_data)]
+        if !info.php_casts.iter().any(|(name, cast)| *name == column && !cast.starts_with("encrypted")) {
+            return data::cast_get(info, column, value);
+        }
         let Some(&(_, cast)) = info.php_casts.iter().find(|(name, _)| *name == column) else { return Ok(value) };
         // A cast that only sets (CastsInboundAttributes): PHP reads the stored value.
         if cast.starts_with("inbound:") {
@@ -1376,6 +1418,8 @@ pub mod rust_backend {
     /// Eloquent's originalIsEquivalent: the same value, or, for a column without a PHP cast, two
     /// numbers with the same PHP string (`1` and `'1'`, `1.5` and `'1.5'`, not `1.0E-5` and `'0.00001'`).
     fn equivalent(info: &ModelInfo, column: &str, before: &Value, value: &Value) -> bool {
+        #[cfg(rust_data)]
+        return data::equivalent(info, column, before, value);
         before == value
             || (!info.php_casts.iter().any(|(name, _)| *name == column)
                 && before.numeric()
@@ -1397,6 +1441,8 @@ pub mod rust_backend {
     /// in; a saved one's dirty attributes are written, and nothing when none is. A failed write
     /// leaves the model as it was, its changes still dirty.
     pub fn save(value: &Value, events: bool) -> Result<()> {
+        #[cfg(rust_data)]
+        return data::save(value, events);
         let found = model(value).ok_or("expected a model")?;
         let info = info(&found.class)?;
         if !found.exists {
@@ -1454,6 +1500,8 @@ pub mod rust_backend {
 
     /// `$model->refresh()`: its attributes as the database has them now.
     pub fn refresh(value: &Value) -> Result<Value> {
+        #[cfg(rust_data)]
+        return data::refresh(value);
         let mut found = model(value).ok_or("expected a model")?;
         let info = info(&found.class)?;
         let mut key_json = String::new();
@@ -1471,6 +1519,8 @@ pub mod rust_backend {
     /// The rows of `table` with these column values, as `assertDatabaseHas` counts them.
     /// $model->relation()->attach/detach/sync/syncWithoutDetaching(...) on a belongsToMany pivot.
     pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) -> Result<Value> {
+        #[cfg(rust_data)]
+        return data::pivot(parent, relation, operation, args);
         let found = model(parent).ok_or("expected a model")?;
         let info = info(&found.class)?;
         let Some(&(_, table, foreign, related, parent_key, related_key, created, updated, timestamps)) =
@@ -1573,6 +1623,8 @@ pub mod rust_backend {
     }
 
     pub fn count_rows(table: &str, columns: &[(Value, Value)]) -> Result<i64> {
+        #[cfg(rust_data)]
+        return data::count_rows(table, columns);
         let table = quote(table)?;
         // assertDatabaseCount / assertDatabaseEmpty: every row, with nothing to match.
         if columns.is_empty() {
@@ -1961,6 +2013,8 @@ pub mod rust_backend {
 
     /// Model::factory(): `["__factory" => [class, states, attribute arrays, count]]`.
     fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Value> {
+        #[cfg(rust_data)]
+        return data::factory_method(factory, name, args);
         let Some(Array(parts)) = factory.plain_entry(&text("__factory")) else { return Err("expected a factory".into()) };
         let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
         let [class, states, layers, count] = parts.as_slice() else { return Err("expected a factory".into()) };
@@ -2472,8 +2526,20 @@ pub mod rust_backend {
         format_time(laravel::now().timestamp())
     }
 
+    /// The timezone of the dates that the steps keep as text: UTC, or that of the application in PHP.
+    fn zone() -> laravel::time::tz::TimeZone {
+        #[cfg(rust_data)]
+        return data::zone();
+        #[cfg(not(rust_data))]
+        laravel::time::tz::TimeZone::UTC
+    }
+
+    fn clock(time: laravel::time::Timestamp) -> laravel::time::ZonedDateTime {
+        time.to_zoned_datetime(zone())
+    }
+
     pub fn format_time(time: laravel::time::Timestamp) -> String {
-        time.strftime("%Y-%m-%d %H:%M:%S").to_string()
+        clock(time).strftime("%Y-%m-%d %H:%M:%S").to_string()
     }
 
     /// A format of PHP's date() as strftime writes it. A letter it has no answer for needs PHP.
@@ -2524,6 +2590,11 @@ pub mod rust_backend {
             return Ok(time);
         }
         let value = if value.len() == 10 { format!("{value}T00:00:00") } else { value };
+        #[cfg(rust_data)]
+        if let Ok(local) = value.parse::<laravel::time::civil::DateTime>() {
+            // PHP reads an hour that the change of the clocks repeats as the first one.
+            return Ok(zone().to_ambiguous_timestamp(local).compatible()?);
+        }
         Ok(format!("{value}Z").parse::<laravel::time::Timestamp>().map_err(|_| format!("{value:?} is not a date"))?)
     }
 
@@ -4635,6 +4706,10 @@ pub mod rust_backend {
         if let Some(helper) = helper(name) {
             return helper(args);
         }
+        #[cfg(rust_data)]
+        if let Some(value) = data::function(name, &args)? {
+            return Ok(value);
+        }
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
@@ -5038,6 +5113,10 @@ pub mod rust_backend {
     }
 
     fn static_call(class: &str, name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        if let Some(value) = data::static_call(class, name, &args)? {
+            return Ok(value);
+        }
         Ok(match (short(class), name, args.as_slice()) {
             // Memoized values live in PHP; the Rust application keeps none between steps.
             ("Once", "flush", []) => Null,
@@ -6139,7 +6218,7 @@ pub mod rust_backend {
     // Some months or years later. PHP keeps the day: a month after January 31 is March 3, or 2 in a leap year.
     fn on_the_calendar(start: laravel::time::Timestamp, span: laravel::time::Span) -> Result<laravel::time::Timestamp> {
         use laravel::time::ToSpan;
-        let start = start.to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
+        let start = clock(start);
         let days = (i64::from(start.day()) - 1).days();
         Ok(start.checked_sub(days)?.checked_add(span)?.checked_add(days)?.timestamp())
     }
@@ -6149,7 +6228,7 @@ pub mod rust_backend {
         let parsed = parse_time(time)?;
         match (name, args) {
             ("getTimestamp", []) => return Ok(Int(parsed.as_second())),
-            ("toIso8601String", []) => return Ok(text(&parsed.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string())),
+            ("toIso8601String", []) => return Ok(text(&clock(parsed).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())),
             ("toDateTimeString", []) => return Ok(text(&format_time(parsed))),
             ("toDateString", []) => return Ok(text(&format_time(parsed)[..10])),
             ("copy" | "clone" | "toImmutable" | "toMutable", []) => return Ok(text(&format_time(parsed))),
@@ -6179,6 +6258,14 @@ pub mod rust_backend {
             None => 1,
             Some(other) => return Err(format!("->{name}({})", shown(other)).into()),
         };
+        #[cfg(rust_data)]
+        if matches!(unit, "Day" | "Week") && (name.starts_with("sub") || name.starts_with("add")) {
+            // A day later is the same time of the next day, also when the clocks change.
+            use laravel::time::ToSpan;
+            let days = if unit == "Week" { amount * 7 } else { amount };
+            let days = if name.starts_with("sub") { -days } else { days };
+            return Ok(text(&format_time(clock(parsed).checked_add(days.days())?.timestamp())));
+        }
         let seconds = match name.trim_start_matches("sub").trim_start_matches("add").trim_end_matches('s') {
             "Second" => 1,
             "Minute" => 60,
@@ -6201,6 +6288,10 @@ pub mod rust_backend {
     }
 
     fn method(target: &Value, source: &Expr, name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        if let Some(value) = data::method(target, name, &args)? {
+            return Ok(value);
+        }
         // $this->...: the test case.
         if *target == Object(u64::MAX) {
             return Ok(match (name, args.as_slice()) {
@@ -6432,7 +6523,7 @@ pub mod rust_backend {
             }
             if name == "format" {
                 let format = string(args.first().ok_or("->format() needs a format")?)?;
-                return Ok(text(&parse_time(&String::from_utf8_lossy(time))?.strftime(&strftime_of(&format)?).to_string()));
+                return Ok(text(&clock(parse_time(&String::from_utf8_lossy(time))?).strftime(&strftime_of(&format)?).to_string()));
             }
             return time_method(&String::from_utf8_lossy(time), name, &args);
         }
@@ -6445,6 +6536,9 @@ pub mod rust_backend {
             }
             if let [(key, _)] = items.as_slice() {
                 if *key == text("__query") {
+                    #[cfg(rust_data)]
+                    return data::query_method(target, name, &args);
+                    #[cfg(not(rust_data))]
                     return query_method(target, name, &args);
                 }
                 if *key == text("__factory") {

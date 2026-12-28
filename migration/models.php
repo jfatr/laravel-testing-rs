@@ -148,14 +148,16 @@ final class ModelWriter
 
     public function read(): void
     {
-        $columns = [];
-        foreach (DB::select("select c.table_name, c.column_name, c.udt_name, c.is_nullable='YES' as nullable,
-            c.column_default is not null or c.is_identity='YES' as has_default, c.is_generated='ALWAYS' as generated
-            from information_schema.columns c where c.table_schema='public' order by c.table_name, c.ordinal_position") as $row) {
-            $columns[$row->table_name][$row->column_name] = $row;
+        $columns = DB::getDriverName()==='pgsql' ? [] : $this->catalog();
+        if (!$columns) {
+            foreach (DB::select("select c.table_name, c.column_name, c.udt_name, c.is_nullable='YES' as nullable,
+                c.column_default is not null or c.is_identity='YES' as has_default, c.is_generated='ALWAYS' as generated
+                from information_schema.columns c where c.table_schema='public' order by c.table_name, c.ordinal_position") as $row) {
+                $columns[$row->table_name][$row->column_name] = $row;
+            }
+            foreach (DB::select("select t.relname as table_name, a.attname as column_name from pg_index i join pg_class t on t.oid=i.indrelid join pg_attribute a on a.attrelid=t.oid and a.attnum=i.indkey[0]
+                where i.indisunique and i.indnkeyatts=1 and i.indpred is null and i.indexprs is null and t.relnamespace='public'::regnamespace") as $row) $this->unique[$row->table_name][$row->column_name] = true;
         }
-        foreach (DB::select("select t.relname as table_name, a.attname as column_name from pg_index i join pg_class t on t.oid=i.indrelid join pg_attribute a on a.attrelid=t.oid and a.attnum=i.indkey[0]
-            where i.indisunique and i.indnkeyatts=1 and i.indpred is null and i.indexprs is null and t.relnamespace='public'::regnamespace") as $row) $this->unique[$row->table_name][$row->column_name] = true;
         $names = [];
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root.'/app/Models', FilesystemIterator::SKIP_DOTS)) as $file) {
             if ($file->getExtension()!=='php') continue;
@@ -198,6 +200,38 @@ final class ModelWriter
         foreach ($this->models as $class=>$_) $this->hooks($class);
     }
 
+    // The columns of SQLite, MySQL and MariaDB, with the names that PostgreSQL gives to their types.
+    private function catalog(): array
+    {
+        $types = ['varchar'=>'varchar','char'=>'bpchar','enum'=>'varchar','set'=>'varchar','tinytext'=>'text','text'=>'text','mediumtext'=>'text','longtext'=>'text','tinyint'=>'int2','smallint'=>'int2',
+            'mediumint'=>'int4','int'=>'int4','integer'=>DB::getDriverName()==='sqlite' ? 'int8' : 'int4','bigint'=>'int8','decimal'=>'numeric','numeric'=>'numeric','float'=>'float4','real'=>'float8','double'=>'float8',
+            'datetime'=>'timestamp','timestamp'=>'timestamp','date'=>'date','time'=>'time','json'=>'json','uuid'=>'uuid','blob'=>'bytea','longblob'=>'bytea','binary'=>'bytea','varbinary'=>'bytea'];
+        $schema = DB::connection()->getSchemaBuilder();
+        $columns = $keys = [];
+        $tables = array_column($schema->getTables(DB::getDriverName()==='sqlite' ? null : DB::getDatabaseName()), 'name');
+        foreach ($tables as $table) {
+            foreach ($schema->getColumns($table) as $column) {
+                $type = strtolower($column['type_name']);
+                $columns[$table][$column['name']] = (object)['table_name'=>$table,'column_name'=>$column['name'],'nullable'=>$column['nullable'],'has_default'=>!in_array($column['default'], [null,'NULL'], true) || $column['auto_increment'],
+                    'generated'=>$column['generation']!==null,'udt_name'=>match (true) { str_starts_with(strtolower($column['type']), 'tinyint(1)')=>'bool', strtolower($column['type'])==='char(36)'=>'uuid', default=>$types[$type] ?? $type }];
+            }
+            foreach ($schema->getIndexes($table) as $index) if ($index['unique'] && count($index['columns'])===1) $this->unique[$table][$index['columns'][0]] = true;
+            foreach ($schema->getForeignKeys($table) as $key) if (count($key['columns'])===1) $keys[] = [$table, $key['columns'][0], $key['foreign_table'], $key['foreign_columns'][0]];
+        }
+        // SQLite has no type for a UUID: it is the key of a model that makes them, and what refers to one.
+        if (DB::getDriverName()==='sqlite') foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root.'/app/Models', FilesystemIterator::SKIP_DOTS)) as $file) {
+            $class = 'App\\'.str_replace('/', '\\', substr((string)$file, strlen($this->root.'/app/'), -4));
+            if (!class_exists($class) || !is_subclass_of($class, Model::class) || (new ReflectionClass($class))->isAbstract()) continue;
+            if (!in_array(Illuminate\Database\Eloquent\Concerns\HasUuids::class, class_uses_recursive($class), true)) continue;
+            foreach (($model = new $class)->uniqueIds() as $column) if (isset($columns[$model->getTable()][$column])) $columns[$model->getTable()][$column]->udt_name = 'uuid';
+        }
+        do {
+            $changed = false;
+            foreach ($keys as [$table,$column,$to,$other]) if (($columns[$to][$other]->udt_name ?? '')==='uuid' && $columns[$table][$column]->udt_name!=='uuid') [$columns[$table][$column]->udt_name, $changed] = ['uuid', true];
+        } while ($changed);
+        return $columns;
+    }
+
     private function fields(string $class): void
     {
         $m = &$this->models[$class];
@@ -208,6 +242,8 @@ final class ModelWriter
             if ($type===null) { $this->skip($class, 'column', $name, "type {$column->udt_name}"); continue; }
             $cast = $casts[$name] ?? null;
             $enum = null; $text = false;
+            // SQLite has no type for JSON either: the cast says it.
+            if ($type==='String' && DB::getDriverName()==='sqlite' && is_string($cast) && in_array(strtolower($cast), ['array','json','object','collection'], true)) $type = 'Json<Value>';
             if (is_string($cast)) {
                 $plain = strtolower(explode(':', $cast)[0]);
                 if (enum_exists($cast)) {

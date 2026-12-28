@@ -6,10 +6,11 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Identifier, Name};
 require_once __DIR__.'/browser-ops.php';
 require_once __DIR__.'/browser-context.php';
 require_once __DIR__.'/browser-direct.php';
+require_once __DIR__.'/browser-portable.php';
 
 final class BrowserCompiler
 {
-    use BrowserOperations, BrowserContextPair, BrowserDirectEngine;
+    use BrowserOperations, BrowserContextPair, BrowserDirectEngine, BrowserPortable;
     public bool $known = false;
     private bool $frameScope=false;
     private bool $snapshots=false;
@@ -1481,7 +1482,8 @@ final class BrowserCompiler
         $lines[] = $calls ? 'app.finish()' : 'Ok(())';
         $code = "pub(super) async fn $id(browser: TestApp$parameter) -> Result<()> {\n    let _ = &browser;\n    ".implode("\n    ",$lines)."\n}";
         $engine=[];
-        if (self::directRequested()) {
+        if ($this->portable) $engine=$this->bothEngines($code);
+        elseif (self::directRequested()) {
             $gap=$this->directGap($code);
             if ($gap===null) $code=$this->onDirectEngine($code);
             $this->direct=$this->direct || $gap===null;
@@ -1496,6 +1498,7 @@ final class BrowserCompiler
     public function suite(string $body, string $bindings, string $strict, array &$cases): string
     {
         if ($body==='') return '';
+        if ($this->portable) return $this->portableSuite($body,$bindings,$strict,$cases);
         $module = 'pest_cases_'.substr(hash('sha256',$body),0,12);
         $wrappers = [];
         $services = false;

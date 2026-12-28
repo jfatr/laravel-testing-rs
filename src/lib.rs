@@ -22,6 +22,9 @@ use laravel::{
 };
 use laravel_browser::{Browse, Mobile, MobileApp, Page, TestServer};
 pub use laravel_testing_macros::laravel_test;
+// The crate that `cargo laravel-test browser` writes names it as this one does.
+#[doc(hidden)]
+pub use laravel_browser;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -290,6 +293,12 @@ pub fn run_served(module: &str, test: fn(TestApp) -> std::pin::Pin<Box<dyn Futur
         let _timer = Timer::start(module, "php");
         exercise(None, "", None, Effects::External, test).await;
     });
+}
+
+/// A browser case of `cargo laravel-test browser`, whose application answers at `url`.
+#[doc(hidden)]
+pub async fn run_at(url: &str, test: impl AsyncFn(TestApp)) {
+    exercise(None, url, None, Effects::External, test).await;
 }
 
 async fn exercise(

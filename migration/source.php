@@ -62,6 +62,12 @@ final class RustSource
         return ($loaders==='' ? '' : "//loaders\n$loaders\n//functions\n").$items;
     }
 
+    // The PHP of each step: strict or not => id => code.
+    public function steps(): array
+    {
+        return $this->bindings;
+    }
+
     private function rename(string $php): string
     {
         return $this->natives ? preg_replace_callback('~\bnative_\w+~',fn($m)=>$this->natives[$m[0]] ?? $m[0],$php) : $php;

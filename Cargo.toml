@@ -12,16 +12,19 @@ include = [
     "migration/browser-accessibility.rs",
     "migration/browser-compiler.php",
     "migration/browser-context.php",
+    "migration/browser-data.php",
     "migration/browser-direct.php",
     "migration/browser-direct.rs",
     "migration/browser-ops.php",
     "migration/browser-ops.rs",
     "migration/browser-page.php",
     "migration/browser-poll.php",
+    "migration/browser-portable.php",
     "migration/browser-roles.php",
     "migration/browser-runtime.rs",
     "migration/browser-selectors.php",
     "migration/compiler.php",
+    "migration/data-steps.php",
     "migration/page-amount.php",
     "migration/page-blobs.php",
     "migration/page-reads.php",
@@ -98,7 +101,7 @@ mobile-lab = []
 
 # The suite build compiles migration/unit as its own crate, which exports the macros.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)", "cfg(rust_data)", "cfg(php_application)"] }
 
 [[test]]
 name = "contract"

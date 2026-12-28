@@ -54,6 +54,7 @@ trait BrowserOperations
     private function field(E $selector): string
     {
         $name=lit($this->argument($selector));
+        if (self::isLate($name)) return 'browser_field(&tab,'.quoteRs($name).').await?';
         if (explicitBrowserSelector($name)) return $this->target($selector);
         if (str_starts_with($name,'@')) {
             $id=json_encode(substr($name,1),JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
@@ -246,9 +247,11 @@ trait BrowserOperations
     // Pest repeats a check until it holds or its time ends: a page renders after the request ends.
     private function operation(E\MethodCall $call, string $handle, callable $value): string
     {
+        [$call,$late]=$this->portable ? $this->lateArguments($call,$value) : [$call,''];
         $step=$this->stepCode($call,$handle,$value);
-        if (!preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)) return $step;
-        return $this->untilHeld($step);
+        if ($late!=='') $step=$this->withLate($step,$call);
+        if (!preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)) return $late.$step;
+        return $late.$this->untilHeld($step);
     }
 
     private function untilHeld(string $step): string
