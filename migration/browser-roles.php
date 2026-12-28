@@ -293,7 +293,7 @@ final class RoleAdapter
             return $end+1;
         }
         if ($this->text($i)==='*') {
-            if ($isBrowser) self::leave('a use of everything in '.implode('::',$names));
+            if ($isBrowser) self::leave(implode('::',$names).'::*');
             return $i+1;
         }
         $isSelf=end($names)==='self' && count($names)>1;
@@ -447,10 +447,12 @@ final class RoleAdapter
                 in_array($this->text($i+1),['::','(','{','!'],true) || $this->text($i-1)==='::') continue;
             // Foo { page: tab } names tab.
             if ($this->text($i+1)===':' && $i+2<$to) continue;
-            $given=$this->fields[$name] ?? null;
-            $inFields=false;
-            for ($n=$from; $n<$i; $n++) if ($this->text($n)==='{' && $this->pairs[$n]>$i) $inFields=true;
-            $this->bindings[$name][]=[$start,$end,$inFields ? ($given ?? self::UNKNOWN) : $type];
+            $given=$type;
+            for ($n=$from; $n<$i; $n++) {
+                if ($this->text($n)==='{' && $this->pairs[$n]>$i) $given=$this->fields[$name] ?? self::UNKNOWN;
+                if ($this->text($n)==='Err' && ($this->pairs[$n+1] ?? 0)>$i) $given='';
+            }
+            $this->bindings[$name][]=[$start,$end,$given];
         }
     }
 
@@ -591,7 +593,7 @@ final class RoleAdapter
         foreach ($this->bindings[$name] ?? [] as $n=>[$start,$end]) {
             if ($start<$i && $i<=$end && ($found===null || $start>=$this->bindings[$name][$found][0])) $found=$n;
         }
-        if ($found===null) return preg_match('/^[A-Z]/',$name) || in_array($name,['true','false'],true) || isset($this->functions[$name]) ? '' : self::UNKNOWN;
+        if ($found===null) return preg_match('/^[A-Z]/',$name) || in_array($name,['true','false','_'],true) || isset($this->functions[$name]) ? '' : self::UNKNOWN;
         [,,$type]=$this->bindings[$name][$found];
         if (is_string($type)) return $type;
         $key=$name.$found;
@@ -611,6 +613,7 @@ final class RoleAdapter
             $open=$this->pairs[$open];
         }
         if ($this->text($open)!=='(' || !$this->isName($open-1)) return self::UNKNOWN;
+        if ($this->text($open-2)==='.' && in_array($this->text($open-1),['map_err','unwrap_or_else','or_else','inspect_err','ok_or_else'],true)) return '';
         if ($this->text($open-2)==='.') return $this->value($this->start($open-2),$open-2);
         return isset($this->functions[$this->text($open-1)]) ? self::UNKNOWN : '';
     }
@@ -761,7 +764,7 @@ final class RoleAdapter
         // A struct of the adapter holds it, and its field says so.
         if (count($names)===1 && preg_match('/^[A-Z]/',$name)) return '';
         if (in_array($names[0],['std','core','tokio','futures','futures_util','Box','Arc','Rc','Mutex','RefCell','Option','Result','size_of_val'],true)) return self::UNKNOWN;
-        self::leave('a page in '.implode('::',$names));
+        self::leave('a page in the arguments of '.implode('::',$names));
     }
 
     // What the method after the dot gives on a value of $type, or a reason to stay on Playwright.
@@ -772,8 +775,8 @@ final class RoleAdapter
         $close=$this->pairs[$open];
         $pieces=$this->pieces($open+1,$close);
         $isResult=$this->text($dot-1)==='await' && $this->text($dot-2)==='.';
-        // Result has an ok too.
-        $isSame=in_array($name,self::SAME,true) && !($name==='ok' && $type==='Answer' && !$isResult) || $name==='context' && $pieces;
+        // A result has an ok, and what it holds here another one.
+        $isSame=in_array($name,self::SAME,true) && !($name==='ok' && in_array($type,['Answer','Response'],true) && !$isResult) || $name==='context' && $pieces;
         if ($type!=='' && $isSame) return $type;
         if ($type!=='' && in_array($name,self::PLAIN,true)) return '';
         if ($type!=='' && in_array($name,['map','and_then','map_or','map_or_else','is_ok_and','is_some_and','then'],true)) {

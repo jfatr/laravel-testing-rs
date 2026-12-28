@@ -42,6 +42,23 @@ if ($path==='/login' && $_SERVER['REQUEST_METHOD']==='POST') {
 } elseif ($path==='/expire') {
     if ($session) file_put_contents($file($_COOKIE['session']),json_encode(['ends'=>1]+$session));
     $page('<p>Expired</p>');
+} elseif ($path==='/echo') {
+    // What a request brought, without the cookie that every visitor gets.
+    $cookies=$_COOKIE;
+    unset($cookies['token']);
+    ksort($cookies);
+    echo json_encode([$_SERVER['REQUEST_METHOD'],$_SERVER['HTTP_X_ROLE'] ?? null,$_SERVER['CONTENT_TYPE'] ?? null,$_SERVER['HTTP_ACCEPT'] ?? null,
+        $_SERVER['HTTP_USER_AGENT'] ?? null,$_SERVER['CONTENT_LENGTH'] ?? null,bin2hex(file_get_contents('php://input')),$cookies]);
+} elseif ($path==='/hop') {
+    $times=(int)($_GET['times'] ?? 1)-1;
+    header('Location: '.($times ? "/hop?times=$times" : 'echo'),true,(int)($_GET['code'] ?? 302));
+} elseif ($path==='/sleep') {
+    usleep(400_000);
+} elseif ($path==='/give') {
+    setcookie('given','a b',['path'=>'/','expires'=>time()+600]);
+    setcookie('hidden','1',['path'=>'/account','httponly'=>true,'samesite'=>'Strict']);
+    setcookie('gone','1',['path'=>'/','expires'=>1]);
+    header('Set-Cookie: other=1; domain=example.test',false);
 } elseif ($path==='/open') {
     $page('<p>Open page</p>');
 } elseif (!$session) {

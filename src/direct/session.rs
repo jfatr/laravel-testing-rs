@@ -369,6 +369,9 @@ impl APIRequestContext {
             request = request.headers(headers.clone());
             if let Some(body) = &body {
                 request = request.body(body.clone());
+            } else if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+                // Node says that there is no body when the method could have one.
+                request = request.header(header::CONTENT_LENGTH, 0);
             }
             let failed = |error: reqwest::Error| other(format!("the request to {url}: {error}"));
             let answer = request.send().await.map_err(failed)?;
