@@ -17,7 +17,39 @@ mod helpers {
     }
 }
 mod factories {
-    pub static MODELS: &[super::rust_backend::ModelInfo] = &[];
+    use super::rust_backend::ModelInfo;
+    const MODEL: ModelInfo = ModelInfo {
+        class: "",
+        table: "",
+        key: "id",
+        route_key: None,
+        key_type: "int",
+        created_at: None,
+        updated_at: None,
+        defaults: &[],
+        relations: &[],
+        children: &[],
+        parents: &[],
+        events: &[],
+        scopes: &[],
+        php_casts: &[],
+        factory: None,
+        states: &[],
+    };
+    pub static MODELS: &[ModelInfo] = &[
+        ModelInfo {
+            class: "App\\Models\\Author",
+            table: "authors",
+            children: &[("posts", "App\\Models\\Post", "author_id", "id")],
+            ..MODEL
+        },
+        ModelInfo {
+            class: "App\\Models\\Post",
+            table: "posts",
+            parents: &[("author", "App\\Models\\Author", "author_id", "id")],
+            ..MODEL
+        },
+    ];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[];
     pub static ANCESTORS: &[(&str, &[&str])] = &[];
@@ -748,4 +780,35 @@ fn a_session_of_the_web_guard_signs_in_as_a_token_does() {
             .contains("needs PHP (actingAs(..., \"admin\")"),
         "{other}"
     );
+}
+
+#[test]
+fn a_relation_kept_in_a_variable_writes_as_the_whole_chain_does() {
+    let author = || rust_backend::php("new \\App\\Models\\Author(['id' => 7])", vec![]).unwrap();
+    let key = |post: Value| rust_backend::php("$value0->author_id", vec![post]).unwrap();
+
+    let posts = rust_backend::php("$value0->posts()", vec![author()]).unwrap();
+    let split =
+        rust_backend::php("$value0->make(['title' => 'One'])", vec![posts.clone()]).unwrap();
+    let chained =
+        rust_backend::php("$value0->posts()->make(['title' => 'One'])", vec![author()]).unwrap();
+    assert_eq!((key(split), key(chained)), (Int(7), Int(7)));
+
+    let post = rust_backend::php("new \\App\\Models\\Post([])", vec![]).unwrap();
+    let relation = rust_backend::php("$value0->author()", vec![post]).unwrap();
+    let post = rust_backend::php("$value0->associate($value1)", vec![relation, author()]).unwrap();
+    assert_eq!(key(post), Int(7));
+
+    let read = rust_backend::php("$value0->count()", vec![posts]).unwrap_err();
+    assert!(
+        read.to_string()
+            .contains(r"needs PHP (->posts() of App\Models\Author)"),
+        "{read}"
+    );
+}
+
+#[test]
+fn no_double_expects_a_call_without_php() {
+    let expected = rust_backend::php("mockExpectations()", vec![]).unwrap();
+    assert_eq!(expected, Int(0));
 }
