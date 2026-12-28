@@ -94,6 +94,20 @@ async fn methods() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn factories() -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    Booking::factory().create().await?;
+    Booking::factory().enlarged(2).create().await?;
+    Booking::factory().enlarged(2).enlarged(3).special().create().await?;
+    Booking::factory().by(user.id).create().await?;
+    let free = User::query().filter(User::tier.eq(app::enums::Tier::Free) & User::id.is_in([user.id, 1]));
+    assert_eq!(2, free.count().await?);
+    for one in Booking::query().get().await? {
+        assert!(one.code.starts_with("BK-") && one.code.len() == 8, "{}", one.code);
+    }
+    Ok(())
+}
+
 async fn keys() -> laravel::Result<()> {
     create!(Seat { flight: 7, place: "1A", passenger: "Ana" }).await?;
     create!(Seat { flight: 7, place: "1B", passenger: "Leo" }).await?;
@@ -129,7 +143,7 @@ async fn steps(app: Application) {
     }
     steps! {
         "schemas" => schemas, "connections" => connections, "tenants" => tenants, "folders" => folders,
-        "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "keys" => keys, "key refused" => key_refused,
+        "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "factories" => factories, "keys" => keys, "key refused" => key_refused,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();

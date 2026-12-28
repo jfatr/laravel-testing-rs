@@ -331,7 +331,9 @@ trait Deeds
         $row = $x instanceof E\MethodCall ? $this->held($x->var, $scope) : null;
         $class = $row ? $row[0] : ($x instanceof E\StaticCall ? ($x->class instanceof Node\Name ? (in_array((string)$x->class, ['self','static'], true) ? $this->self : (string)$x->class) : null) : $this->service($x->var));
         $name = (string)$x->name;
-        if (!$class || !$row && isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
+        // A static method that the application gives to a model is no query.
+        $static = $x instanceof E\StaticCall && $class && isset($this->models[$class]) && method_exists($class, $name) && ($own=new ReflectionMethod($class, $name))->isStatic() && $own->getFileName() && $this->own($own->getFileName());
+        if (!$class || !$row && !$static && isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
         $method = new ReflectionMethod($class, $name);
         if (!$method->getFileName() || !$this->own($method->getFileName())) return null;
         // A relation is what a query starts from.
@@ -371,6 +373,8 @@ trait Deeds
     private function ofRow(E $x, array $scope): ?array
     {
         if ($found = $this->known($x, $scope)) return $found;
+        // $model::method() of a variable that holds a model.
+        if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && ($on=$this->held($x->class, $scope))) return $this->ofRow(new E\StaticCall(new Node\Name\FullyQualified($on[0]), $x->name, $x->args), $scope);
         if ($this->login($x, ['user','id'])) { $this->alone = true; return ['const',null]; }
         if ($this->login($x, ['check','guest','hasUser'])) { $this->alone = true; return ['const',(string)$x->name==='guest']; }
         // What a request leaves in the container is not there when a row is created by itself.
@@ -497,7 +501,7 @@ trait Deeds
         if ($x instanceof E\PropertyFetch || $x instanceof E\Variable || $x instanceof E\NullsafePropertyFetch) return $this->truth($x, $scope);
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='array_key_exists' && $x->args[1]->value instanceof E\MethodCall && (string)$x->args[1]->value->name==='getAttributes' && ($on=$this->held($x->args[1]->value->var, $scope))) {
             $field = $this->models[$on[0]]['fields'][$this->constant($x->args[0]->value)] ?? throw new NoRust('no such column');
-            return $on[1]==='self' ? 'true' : "draft.get({$this->models[$on[0]]['name']}::".self::ident($field['field']).').is_some()';
+            return $on[1]!=='draft' ? 'true' : "draft.get({$this->models[$on[0]]['name']}::".self::ident($field['field']).').is_some()';
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array($test=class_basename((string)$x->name), ['blank','filled'], true)) {
             [$type, $value] = $this->typed($x->args[0]->value, $scope);

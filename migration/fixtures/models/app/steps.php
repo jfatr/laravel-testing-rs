@@ -1,7 +1,7 @@
 <?php
 // The steps in PHP; those in Rust are in crate/tests/steps.rs, by the same names. Prints how each one ended.
 use App\Domain\Shipping\Parcel;
-use App\Models\{Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, Ticket, User};
+use App\Models\{Booking, Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, Ticket, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Models\Tenant\{Project, User as Member};
 use Illuminate\Support\Facades\DB;
@@ -75,6 +75,15 @@ $steps = [
         $ticket->close('Ana');
         check([true,true,'T1 closed by Ana',1], [$ticket->isClosed(),$ticket->urgent,$ticket->summary('T'),$ticket->history()]);
         $ticket->update(['title'=>'Two Lamps','code'=>'y-1']);
+    },
+    'factories'=>static function (): void {
+        $user = User::factory()->create();
+        Booking::factory()->create();
+        Booking::factory()->enlarged(2)->create();
+        Booking::factory()->enlarged(2)->enlarged(3)->special()->create();
+        Booking::factory()->by($user)->create();
+        check(2, User::query()->where('tier', 'free')->whereKey([$user->id, 1])->count());
+        foreach (Booking::query()->get() as $one) check(1, preg_match('/^BK-[a-z]{2}\d{3}$/', $one->code));
     },
     'keys'=>static function (): void {
         Seat::query()->create(['flight'=>7,'place'=>'1A','passenger'=>'Ana']);

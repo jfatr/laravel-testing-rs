@@ -30,6 +30,17 @@ trait Methods
             $name = $param->var->name; $rust = self::ident(Str::snake($name));
             $type = $param->type; $null = $type instanceof Node\NullableType;
             if ($null) $type = $type->type;
+            // Company|int $company: the key, which is all that a row takes of it.
+            if ($type instanceof Node\UnionType && count($type->types)===2 && !$param->variadic) {
+                $names = array_map(strval(...), $type->types); $model = array_values(array_filter($names, fn($one)=>isset($this->models[$one])))[0] ?? null;
+                $key = $model ? $this->models[$model]['fields'][$this->models[$model]['key']]['type'] : null;
+                if ($model && array_intersect($names, ['int','string']) && in_array($key, ['i64','i32','Uuid','String'], true)) {
+                    if ($param->default) throw new NoRust("the type of its parameter $name");
+                    $scope[$name] = ["column:$key",$key==='String' ? "$rust.clone()" : $rust];
+                    $params[] = "$rust: ".($key==='String' ? 'String' : $key);
+                    continue;
+                }
+            }
             $models = $type instanceof Node\UnionType ? array_map(strval(...), $type->types) : ((string)($type instanceof Node\Name ? $type : '')===Illuminate\Database\Eloquent\Model::class ? ['*'] : []);
             if (!$null && !$param->variadic && $models && !array_filter($models, fn($one)=>$one!=='*' && !isset($this->models[$one]))) {
                 $scope[$name] = ['morph',$rust,$models];

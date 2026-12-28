@@ -1,4 +1,7 @@
 //! What PHP's Faker makes and laravel-rust's does not.
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,6 +47,80 @@ pub fn hex(fake: &mut Faker, length: usize) -> String {
 pub fn among(fake: &mut Faker, marks: &str, length: usize) -> String {
     let marks: Vec<char> = marks.chars().collect();
     (0..length).map(|_| *fake.pick(&marks)).collect()
+}
+
+/// `fake()->sentence($words)`.
+pub fn sentence(fake: &mut Faker, words: usize) -> String {
+    let text = fake.words(words.max(1));
+    let mut marks = text.chars();
+    marks.next().map(|first| first.to_uppercase().chain(marks).collect::<String>()).unwrap_or_default() + "."
+}
+
+/// `fake()->text($length)`: words of at most `length` characters, and different each time when `unique`.
+pub fn lorem(fake: &mut Faker, length: usize, unique: bool) -> String {
+    let mut text = if unique { fake.unique().alphanumeric(length.clamp(1, 8)) } else { fake.word() };
+    loop {
+        let word = fake.word();
+        if text.chars().count() + word.chars().count() + 2 > length {
+            break;
+        }
+        text = format!("{text} {word}");
+    }
+    text.chars().take(length).collect()
+}
+
+/// A number in as many digits of `base`; those of 26 are letters.
+pub fn digits(number: i64, length: usize, base: i64) -> String {
+    let marks: &[u8] = if base == 26 { b"abcdefghijklmnopqrstuvwxyz" } else { b"0123456789abcdef" };
+    let mut left = number;
+    let mut text: Vec<char> = (0..length)
+        .map(|_| {
+            let mark = usize::try_from(left % base).unwrap_or(0);
+            left /= base;
+            char::from(marks[mark])
+        })
+        .collect();
+    text.reverse();
+    text.into_iter().collect()
+}
+
+/// The text of `pattern` whose marks, a digit for each `#` and a letter for each `?`, spell `number`.
+pub fn shaped(pattern: &str, marks: &str, number: i64) -> String {
+    let mut left = number;
+    let mut text: Vec<char> = pattern
+        .chars()
+        .rev()
+        .map(|mark| {
+            if !marks.contains(mark) || !"#?".contains(mark) {
+                return mark;
+            }
+            let base = if mark == '#' { 10 } else { 26 };
+            let place = u8::try_from(left % base).unwrap_or(0);
+            left /= base;
+            char::from(place + if mark == '#' { b'0' } else { b'a' })
+        })
+        .collect();
+    text.reverse();
+    text.into_iter().collect()
+}
+
+/// PHP's `round()`: a half goes away from zero.
+pub fn rounded(number: f64, places: i32) -> f64 {
+    let by = 10_f64.powi(places);
+    // 1.005 * 100 is 100.49999999999999, and PHP rounds what it shows.
+    let near = number * by;
+    let near = if (near - near.round()).abs() < 1e-9 { near.round() } else { format!("{near:.9}").parse().unwrap_or(near) };
+    near.round() / by
+}
+
+/// A number as PHP writes it in a query: with 14 digits.
+pub fn shown(number: f64) -> f64 {
+    format!("{number:.13e}").parse().unwrap_or(number)
+}
+
+/// A decimal in PHP's arithmetic.
+pub fn real(decimal: &laravel::numeric::Decimal) -> f64 {
+    decimal.to_string().parse().unwrap_or(0.0)
 }
 
 /// The text that PHP keeps for a case of an enum.
@@ -142,7 +219,16 @@ impl<T: Send + 'static> FillValue<Option<T>> for Later<T> {
 }
 
 /// What a column of a definition ends up with, for the columns that are computed from it.
-pub struct Kept<T>(Arc<Mutex<Option<T>>>);
+pub struct Kept<T>(Arc<Mutex<Slot<T>>>);
+
+struct Slot<T> {
+    value: Option<T>,
+    waiting: Option<Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>>,
+    /// Whether the row took another value for the column: a test, or a state that keeps none here.
+    gone: bool,
+    /// What a later state gives to the column.
+    newer: Option<Kept<T>>,
+}
 
 impl<T> Clone for Kept<T> {
     fn clone(&self) -> Self {
@@ -150,23 +236,98 @@ impl<T> Clone for Kept<T> {
     }
 }
 
+impl<T> Kept<T> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot<T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn newest(&self) -> Self {
+        let mut one = self.clone();
+        loop {
+            let next = one.slot().newer.clone();
+            match next {
+                Some(newer) => one = newer,
+                None => return one,
+            }
+        }
+    }
+}
+
 impl<T: Clone> Kept<T> {
-    /// The value, unless a test or a state gave the column another one: this one cannot know it.
-    pub fn get(&self, missing: &'static str) -> laravel::Result<T> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or_else(|| laravel::Error::msg(missing))
+    /// The value that the row ends up with, unless a test gave the column another one: this one cannot know it.
+    pub async fn get(&self, missing: &'static str) -> laravel::Result<T> {
+        let newest = self.newest();
+        if newest.slot().gone {
+            return Err(laravel::Error::msg(missing));
+        }
+        newest.so_far().await
+    }
+
+    /// The value that this definition or state gave, whatever comes after it.
+    pub async fn so_far(&self) -> laravel::Result<T> {
+        let waiting = self.slot().waiting.take();
+        if let Some(waiting) = waiting {
+            let value = waiting.await?;
+            self.slot().value = Some(value);
+        }
+        let value = self.slot().value.clone();
+        value.ok_or_else(|| laravel::Error::msg("a column of a factory that is computed from itself"))
+    }
+}
+
+/// Tells the columns that are computed from this one that the row does not take its value.
+struct Given<T>(Kept<T>, bool);
+
+impl<T> Given<T> {
+    fn done(&mut self) {
+        self.1 = true;
+    }
+}
+
+impl<T> Drop for Given<T> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.slot().gone = true;
+        }
     }
 }
 
 /// A column's value, and what the columns computed from it read.
 pub fn shared<T: Clone + Send + 'static>(value: impl FillValue<T>) -> (Later<T>, Kept<T>) {
-    let kept = Kept(Arc::new(Mutex::new(None)));
-    let (inside, value) = (kept.clone(), value.fill());
-    let given = later(async move {
-        let value = value.await?;
-        *inside.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value.clone());
+    let kept = Kept(Arc::new(Mutex::new(Slot { value: None, waiting: Some(Box::pin(value.fill())), gone: false, newer: None })));
+    let mut given = Given(kept.clone(), false);
+    let value = later(async move {
+        let value = given.0.so_far().await?;
+        given.done();
         Ok(value)
     });
-    (given, kept)
+    (value, kept)
+}
+
+thread_local! {
+    /// What the last definition or state gave to the columns that a later state reads. A factory builds
+    /// a row at once: its definition and then its states, on one thread.
+    static LEFT: RefCell<HashMap<&'static str, Box<dyn Any>>> = RefCell::new(HashMap::new());
+}
+
+/// Keeps a column of a new row for the states of its factory.
+pub fn begin<T: 'static>(column: &'static str, kept: &Kept<T>) {
+    LEFT.with_borrow_mut(|left| left.insert(column, Box::new(kept.clone())));
+}
+
+/// Keeps what a state gives to that column for the ones after it, and for what is computed from it.
+pub fn leave<T: 'static>(column: &'static str, kept: &Kept<T>) {
+    let before = LEFT.with_borrow(|left| left.get(column).and_then(|kept| kept.downcast_ref::<Kept<T>>()).cloned());
+    if let Some(before) = before {
+        before.slot().newer = Some(kept.clone());
+    }
+    begin(column, kept);
+}
+
+/// What the row has for that column so far.
+pub fn left<T: 'static>(column: &'static str) -> Kept<T> {
+    LEFT.with_borrow(|left| left.get(column).and_then(|kept| kept.downcast_ref::<Kept<T>>()).cloned())
+        .expect("a definition gives the columns that its states read")
 }
 
 /// A model without a table, whose factory lends the application's Faker.

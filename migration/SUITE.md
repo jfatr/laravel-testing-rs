@@ -911,7 +911,7 @@ rows and asks for them; `row.this_row()` is the query of that row alone, to chan
 | `afterMaking` in `configure()` | `Hooks::creating`, for the rows of the factory alone |
 
 `report.json` lists what has no translation, each with its reason: observers, casts to classes,
-accessors and factory values that need a service, the configuration or the session, and states that read what earlier states gave. Nothing is left out without a line there. It is written
+accessors and factory values that need a service, the configuration or the session, and what `configure()` does to a row after creating it. Nothing is left out without a line there. It is written
 always: a model that fails is a `failed` line with its error, the others are translated, and the
 command ends with 1. `difference` marks what is translated and behaves otherwise, such as
 a relation without its order.
@@ -921,7 +921,9 @@ stored text, `Hooks` writes `created_at` and `updated_at` in that timezone, and 
 An `insert`, an `upsert` or an update of a query runs no hooks: give them `dates::now_as_stored()`. A
 column whose default is `CURRENT_TIMESTAMP` takes the timezone of the connection.
 
-When a factory computes a column from another one, overriding only the second stops with
+A state may read what the definition and the states before it gave (`fn (array $attributes) => ...`),
+and a parameter that is a model or its key (`User|int $user`) takes the key.
+When a factory computes a column from another one, overriding only the second in a test stops with
 `... is computed from its ...: give both`: laravel-rust does not say what a value was overridden with.
 `with_subscription_id(id)` on the factory gives such a column and computes the others again.
 `afterCreating` changes the row and not the model that `create` returned: call `refresh()` to see them.

@@ -224,6 +224,7 @@ final class ModelWriter
         unset($model);
         $this->makers();
         $this->each($this->fields(...));
+        $this->each($this->hashed(...));
         // The first pass finds the columns that relations use as keys, which decide other relations' types.
         [$report, $done] = [$this->report, $this->done];
         $this->each($this->relations(...));
@@ -336,6 +337,19 @@ final class ModelWriter
                 'hidden'=>isset($hidden[$name]) || $type==='PasswordHash' || str_starts_with($type, 'Encrypted'),'enum'=>$enum];
             $this->done('columns');
             if ($enum) $this->done('enum columns');
+        }
+    }
+
+    // What the factory hashes is a password hash, whatever its cast says.
+    private function hashed(string $class): void
+    {
+        $m = &$this->models[$class];
+        $body = $this->making($class)['definition']->stmts ?? [];
+        $array = end($body) instanceof T\Return_ ? end($body)->expr : null;
+        foreach ($array instanceof E\Array_ ? $array->items : [] as $item) {
+            $value = $item?->value instanceof E\AssignOp\Coalesce ? $item->value->expr : $item?->value;
+            $hash = $value instanceof E\StaticCall && $value->class instanceof Node\Name && class_basename((string)$value->class)==='Hash' && $value->name instanceof Node\Identifier && (string)$value->name==='make' || $value instanceof E\FuncCall && $value->name instanceof Node\Name && class_basename((string)$value->name)==='bcrypt';
+            if ($hash && $item->key && is_string($name=$this->quietly($item->key)[0] ?? null) && ($m['fields'][$name]['type'] ?? '')==='String') $m['fields'][$name] = ['type'=>'PasswordHash','hidden'=>true]+$m['fields'][$name];
         }
     }
 
@@ -611,10 +625,20 @@ final class ModelWriter
 
     // --- PHP of the model ---------------------------------------------------
 
+    private array $trees = [];
+
+    // The syntax tree of a file. Only the last ones stay: a large application has thousands.
+    private function tree(string $file): array
+    {
+        if (isset($this->trees[$file])) return $this->trees[$file];
+        if (count($this->trees)>40) array_shift($this->trees);
+        return $this->trees[$file] = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($file)) ?? []);
+    }
+
     private function parse(string $file, ?string $of = null): array
     {
         if (isset($this->files[$file.'#'.$of])) return $this->files[$file.'#'.$of];
-        $tree = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($file)) ?? []);
+        $tree = $this->tree($file);
         $class = (new NodeFinder)->findFirst($tree, static fn(Node $node)=>$node instanceof T\ClassLike && ($of===null || (string)$node->name===$of));
         $methods = [];
         foreach ($class?->getMethods() ?? [] as $method) $methods[(string)$method->name] = $method;
@@ -825,7 +849,7 @@ final class ModelWriter
     private function closure(ReflectionFunction $function): E\Closure|E\ArrowFunction
     {
         if (!$this->own((string)$function->getFileName())) throw new NoRust('of a package');
-        $tree = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($function->getFileName())));
+        $tree = $this->tree($function->getFileName());
         return (new NodeFinder)->findFirst($tree, fn(Node $node)=>($node instanceof E\Closure || $node instanceof E\ArrowFunction) && $node->getStartLine()===$function->getStartLine() && count($node->params)===1) ?? throw new NoRust('not a closure of the model');
     }
 
@@ -988,17 +1012,13 @@ final class ModelWriter
             $scope = [];
             $lines = '        '.$this->statements(array_splice($body, 0, -1), $scope, 'definition', $early)."\n";
             if ($early) throw new NoRust('a definition with several returns');
-            $array = ($body[0] ?? null) instanceof T\Return_ ? $body[0]->expr : null;
+            $array = ($body[0] ?? null) instanceof T\Return_ ? $this->whole($body[0]->expr, $this->makers[$class]) : null;
             if (!$array instanceof E\Array_) throw new NoRust('the definition returns no array');
-            // What the factory hashes is a password hash, whatever its cast says.
-            foreach ($array->items as $item) {
-                $value = $item?->value instanceof E\AssignOp\Coalesce ? $item->value->expr : $item?->value;
-                if ($value instanceof E\StaticCall && class_basename((string)$value->class)==='Hash' && (string)$value->name==='make' && ($m['fields'][$name=$this->constant($item->key)]['type'] ?? '')==='String') $m['fields'][$name] = ['type'=>'PasswordHash','hidden'=>true]+$m['fields'][$name];
-            }
             [$this->siblings, $this->shared, $this->needs, $this->async, $this->eager, $this->derived] = [[], [], [], false, false, []];
             try { [$columns, $needs, $more] = $this->attributes($m, $array, $scope); $shared = $this->shared; } finally { $this->siblings = null; }
             $lines .= $more;
-            $lines .= $this->share($m, $columns, array_keys($shared));
+            $m['read'] = array_values(array_intersect($this->readings($methods), array_keys($columns)));
+            $lines .= $this->share($m, $columns, array_values(array_unique([...array_keys($shared),...$m['read']]))).$this->leave($m, $m['read'], 'begin');
             $m['derived'] = $this->derived;
             // PHP leaves a column that the definition does not give to the test, or to the database's error.
             $rest = false;
@@ -1019,6 +1039,43 @@ final class ModelWriter
             if (is_string($found)) $this->skip($class, 'state', $state, $found);
         }
         foreach ($this->states[$class] ?? [] as $state=>$found) if (is_array($found)) $m['factory']['states'][$state] = $found;
+    }
+
+    // The columns that the states of a factory read from what was given before them.
+    private function readings(array $methods): array
+    {
+        $found = [];
+        foreach ($methods as $name=>$method) foreach ($name==='definition' ? [] : (new NodeFinder)->find($method->stmts ?? [], static fn(Node $node)=>($node instanceof E\Closure || $node instanceof E\ArrowFunction) && $node->params && $node->params[0]->type instanceof Node\Identifier && (string)$node->params[0]->type==='array') as $closure)
+            foreach ((new NodeFinder)->find($closure instanceof E\ArrowFunction ? [$closure->expr] : $closure->stmts, static fn(Node $node)=>$node instanceof E\ArrayDimFetch && $node->var instanceof E\Variable && $node->var->name===$closure->params[0]->var->name && $node->dim instanceof S\String_) as $read) $found[$read->dim->value] = true;
+        return array_keys($found);
+    }
+
+    // Keeps the values of some columns where the states that come after find them.
+    private function leave(array $m, array $names, string $how = 'leave'): string
+    {
+        return implode('', array_map(static fn($name)=>"crate::fake::$how(".quote("{$m['name']}.$name").", &{$name}_kept); ", $names));
+    }
+
+    // [...parent::definition(), ...] and array_merge(parent::definition(), [...]) as one array.
+    private function whole(E $x, string $factory): ?E
+    {
+        if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && strtolower((string)$x->class)==='parent' && (string)$x->name==='definition') {
+            $parent = get_parent_class($factory) ?: '';
+            $body = $this->mine($parent) ? $this->methods($parent)['definition']->stmts ?? [] : [];
+            return count($body)===1 && $body[0] instanceof T\Return_ ? $this->whole($body[0]->expr, (new ReflectionMethod($parent, 'definition'))->getDeclaringClass()->name) : throw new NoRust('the definition of its parent is more than an array');
+        }
+        $parts = $x instanceof E\Array_ ? null : ($x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array(class_basename((string)$x->name), ['array_merge','array_replace'], true) ? array_map(static fn($arg)=>$arg->value, $x->args) : null);
+        if ($parts!==null) return $this->whole(new E\Array_(array_map(static fn($one)=>new Node\ArrayItem($one, null, false, [], true), $parts)), $factory);
+        if (!$x instanceof E\Array_) return $x;
+        $items = [];
+        foreach ($x->items as $item) {
+            $inner = $item?->unpack ? $this->whole($item->value, $factory) : null;
+            if ($inner instanceof E\Array_) array_push($items, ...$inner->items); else $items[] = $item;
+        }
+        // The last one of a key is the one that counts.
+        $last = [];
+        foreach ($items as $at=>$item) if ($item?->key && ($key=$this->quietly($item->key))) { if (isset($last[$key[0]])) unset($items[$last[$key[0]]]); $last[$key[0]] = $at; }
+        return count($items)===count($x->items) ? $x : new E\Array_(array_values($items));
     }
 
     // The columns that are computed from the ones that change here: they are computed again.
@@ -1146,7 +1203,26 @@ final class ModelWriter
                 continue;
             }
             $array = count($call->args)===1 ? $call->args[0]->value : throw new NoRust('state() without its array');
-            if (($array instanceof E\ArrowFunction || $array instanceof E\Closure) && $this->reads($array)) throw new NoRust('it reads the attributes');
+            $given_ = null;
+            if (($array instanceof E\ArrowFunction || $array instanceof E\Closure) && $this->reads($array)) {
+                // fn (array $attributes) => ['ends_at'=>$attributes['starts_at']...]: what the definition and the states before it gave.
+                $given_ = $array->params[0]->var->name;
+                $body_ = $array instanceof E\ArrowFunction ? [new T\Return_($array->expr)] : $array->stmts;
+                $reads = (new NodeFinder)->find($body_, static fn(Node $node)=>$node instanceof E\Variable && $node->name===$given_);
+                $dims = (new NodeFinder)->find($body_, static fn(Node $node)=>$node instanceof E\ArrayDimFetch && $node->dim && $node->var instanceof E\Variable && $node->var->name===$given_);
+                if (count($reads)!==count($dims) || isset($array->params[1]) && (new NodeFinder)->findFirst($body_, static fn(Node $node)=>$node instanceof E\Variable && $node->name===$array->params[1]->var->name)) throw new NoRust('it reads all the attributes');
+                $end = array_pop($body_);
+                if (!$end instanceof T\Return_ || !$end->expr instanceof E\Array_) throw new NoRust('it is not an array');
+                // Each value is a closure of its own, which the row waits for, with the statements before it.
+                $items = [];
+                foreach ($end->expr->items as $item) {
+                    if (!$item?->key) throw new NoRust('an array without keys');
+                    $uses = (new NodeFinder)->findFirst([...$body_,$item->value], static fn(Node $node)=>$node instanceof E\Variable && $node->name===$given_);
+                    $items[] = $uses && !$this->quietly($item->value) ? new Node\ArrayItem(new E\Closure(['params'=>[$array->params[0]],'stmts'=>[...$body_,new T\Return_($item->value)]]), $item->key) : $item;
+                }
+                $array = new E\Array_($items);
+                $this->siblings = array_intersect_key($m['fields'], array_flip($m['read'] ?? [])); $this->shared = [];
+            }
             // What PHP evaluates once, before any row. A closure of several statements does too here.
             $this->eager = $waits; $here = $scope;
             if ($array instanceof E\ArrowFunction) [$array, $this->eager] = [$array->expr, false];
@@ -1159,8 +1235,15 @@ final class ModelWriter
                 $array = $return instanceof T\Return_ ? $return->expr : null;
             }
             if (!$array instanceof E\Array_) throw new NoRust('it is not an array');
-            [$columns, $more, $lines] = $this->attributes($m, $array, $here);
+            $this->left = $given_!==null;
+            try { [$columns, $more, $lines] = $this->attributes($m, $array, $here); } finally { $this->left = false; if ($given_!==null) $this->siblings = null; }
             $needs = [...$needs,...$more];
+            if ($given_!==null) {
+                foreach (array_keys($this->shared) as $name_) $lines = "let {$name_}_left = crate::fake::left::<".($m['fields'][$name_]['nullable'] ? "Option<{$m['fields'][$name_]['type']}>" : $m['fields'][$name_]['type']).'>('.quote("{$m['name']}.$name_").'); '.$lines;
+                $this->shared = []; $given = true;
+            }
+            // Columns that a later state may read.
+            if ($again_ = array_values(array_intersect(array_keys($columns), $m['read'] ?? []))) $lines .= $this->share($m, $columns, $again_).$this->leave($m, $again_);
             if ($this->eager) foreach ($columns as $column=>[$field,$value]) if (str_contains($value, '.await')) {
                 $owned .= "        let {$column}_given = $value;\n";
                 $columns[$column][1] = "{$column}_given.clone()"; $given = true;
@@ -1288,6 +1371,7 @@ final class ModelWriter
         return [$columns, $needs, $lines];
     }
 
+    private bool $left = false;      // whether it reads what was given before a state, and not what the row ends up with
     private array $needs = [];
     private array $inside = [];
     private int $marks = 0;
@@ -1306,6 +1390,14 @@ final class ModelWriter
                 $fields = $this->models[$class]['fields']; $key = $this->models[$class]['key'];
                 $owner ??= $field['type']==='Uuid' && $fields[$key]['type']!=='Uuid' && isset($fields['uuid']) ? 'uuid' : $key;
                 [$type, $value] = ['column:'.($fields[$owner]['nullable'] ? '?' : '').$fields[$owner]['type'], "crate::models::$value.create().await?.".self::ident($fields[$owner]['field'])];
+            } elseif ($x instanceof E\BinaryOp\Coalesce && ($parent=$this->parent($x->right, $scope))) {
+                // X::query()->value('id') ?? X::factory()
+                [$class, $value, $more, $owner] = $parent;
+                array_push($this->needs, ...$more);
+                [$left, $asked] = $this->typed($x->left, $scope);
+                $key = $this->models[$class]['fields'][$owner ?? $this->models[$class]['key']];
+                if ($left!=='column:?'.$key['type']) throw new NoRust("a $left or the key of a {$this->models[$class]['name']}");
+                [$type, $value] = ['column:'.$key['type'],"match $asked { Some(value) => value, None => crate::models::$value.create().await?.".self::ident($key['field']).' }'];
             } elseif ($x instanceof E\ArrowFunction || $x instanceof E\Closure) {
                 if ($this->reads($x)) {
                     if ($this->siblings===null || $this->eager) throw new NoRust('it reads the attributes');
@@ -1318,8 +1410,8 @@ final class ModelWriter
             if ($this->eager) return $rust;
             $before = $this->clones($rust, $scope); $inside = '';
             foreach ($this->shared as $name=>$_) {
-                $before .= 'let '.self::ident($name)." = {$name}_kept.clone(); ";
-                $inside .= 'let '.self::ident($name).' = '.self::ident($name).'.get('.quote("{$field['field']} of a {$m['name']} is computed from its {$name}: give both, or use with_{$name}()").')?; ';
+                $before .= 'let '.self::ident($name)." = {$name}_".($this->left ? 'left' : 'kept').'.clone(); ';
+                $inside .= 'let '.self::ident($name).' = '.self::ident($name).($this->left ? '.so_far().await?; ' : '.get('.quote("{$field['field']} of a {$m['name']} is computed from its {$name}: give both, or use with_{$name}()").').await?; ');
             }
             $rust = "crate::fake::later(async move { {$inside}Ok({$rust}) })";
             $shared += $this->shared;
@@ -1594,8 +1686,22 @@ final class ModelWriter
             if ($this->label && ($found=$this->ofRow($x, $scope))) return $found;
             $why = $e->getMessage();
         }
-        // A comparison is a value too, for what is not a factory.
-        if ($this->label && ($x instanceof E\BooleanNot || $x instanceof E\Instanceof_ || $x instanceof E\Isset_ || $x instanceof E\Empty_ || $x instanceof E\BinaryOp && in_array($x->getOperatorSigil(), ['&&','||','===','!==','==','!=','<','<=','>','>='], true)
+        // fake()->sentence is fake()->sentence().
+        if ($x instanceof E\PropertyFetch && $x->name instanceof Node\Identifier) {
+            $on = $x->var instanceof E\MethodCall && $x->var->name instanceof Node\Identifier && in_array((string)$x->var->name, ['unique','optional'], true) ? $x->var->var : $x->var;
+            if ($on instanceof E\FuncCall && $on->name instanceof Node\Name && class_basename((string)$on->name)==='fake' || $on instanceof E\PropertyFetch && $on->name instanceof Node\Identifier && (string)$on->name==='faker') return $this->typed(new E\MethodCall($x->var, $x->name), $scope);
+        }
+        // What the database and the configuration say now.
+        if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Schema' && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['hasTable','hasColumn'], true)) return ['const',Illuminate\Support\Facades\Schema::{(string)$x->name}(...array_map(fn($arg)=>$this->constant($arg->value), $x->args))];
+        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && (is_scalar($set=config($key)) || $set===null && isset($x->args[1]))) return $set===null ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
+        // static::$frozen ?: ..., of a property that nothing has set.
+        if (($x instanceof E\Ternary && !$x->if || $x instanceof E\BinaryOp\Coalesce) && ($on=$x instanceof E\Ternary ? $x->cond : $x->left) instanceof E\StaticPropertyFetch && $on->class instanceof Node\Name && $on->name instanceof Node\VarLikeIdentifier) {
+            $class = in_array((string)$on->class, ['static','self'], true) ? $this->self : (string)$on->class;
+            if (property_exists($class, (string)$on->name) && ((new ReflectionProperty($class, (string)$on->name))->getDefaultValue())===null) return $this->typed($x instanceof E\Ternary ? $x->else : $x->right, $scope);
+        }
+        if ($x instanceof E\Clone_) return $this->typed($x->expr, $scope);
+        // A comparison is a value too.
+        if (($x instanceof E\BooleanNot || $x instanceof E\Instanceof_ || $x instanceof E\Isset_ || $x instanceof E\Empty_ || $x instanceof E\BinaryOp && in_array($x->getOperatorSigil(), ['&&','||','===','!==','==','!=','<','<=','>','>='], true)
             || $x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array(class_basename((string)$x->name), ['is_null','blank','filled'], true)) && !isset($this->inside[spl_object_id($x)])) {
             $this->inside[spl_object_id($x)] = true;
             try { $test = $this->condition_($x, $scope); } finally { unset($this->inside[spl_object_id($x)]); }
@@ -1664,6 +1770,13 @@ final class ModelWriter
             $list = $this->quiet($x->var);
             if ($x->dim instanceof E\FuncCall && class_basename((string)$x->dim->name)==='array_rand' && is_array($list) && $list==$this->quiet($x->dim->args[0]->value)) return $this->picked(array_values($list)) ?? $no();
             $index = $this->typed($x->dim, $scope);
+            // A list by name: ['ES'=>'EUR', ...][$country]
+            $names = is_array($list) ? $list : ($this->label && ($found=$this->typed($x->var, $scope))[0]==='const' && is_array($found[1]) ? $found[1] : null);
+            if ($names && !array_is_list($names) && !array_filter($names, static fn($one)=>!is_string($one)) && !array_filter(array_keys($names), is_int(...)) && $index[0]!=='const') {
+                $arms = '';
+                foreach ($names as $key=>$one) $arms .= quote($key).' => '.quote($one).'.to_string(), ';
+                return ['str','match '.$text($x->dim).".as_str() { {$arms}other => panic!(\"no `{other}` in the list\") }"];
+            }
             $at = $index[0]==='int' ? "usize::try_from({$index[1]}).expect(\"an index\")" : ($index[0]==='const' && is_int($index[1]) && $index[1]>=0 ? (string)$index[1] : $no());
             if (is_array($list) && array_is_list($list) && $list && !array_filter($list, static fn($one)=>!is_string($one))) return ['str','['.implode(', ', array_map(quote(...), $list))."][$at].to_string()"];
             $of = $this->typed($x->var, $scope);
@@ -1719,7 +1832,8 @@ final class ModelWriter
             if ($right[0]==='const') return [$type, $type==='str' ? "{$left[1]}.unwrap_or_else(|| ".$text($x->right).')' : (in_array($type, ['int','bool'], true) && is_scalar($right[1]) ? "{$left[1]}.unwrap_or(".var_export($right[1], true).')' : $no())];
             return $right[0]===$type ? [$type, "{$left[1]}.unwrap_or_else(|| {$right[1]})"] : $no();
         }
-        if ($x instanceof E\Cast\Int_) { $found = $this->typed($x->expr, $scope); return in_array($found[0], ['int','column:i64','column:i32'], true) || str_starts_with($found[0], 'found:') ? ($found[0]==='column:i32' ? ['int',"i64::from({$found[1]})"] : ($found[0]==='column:i64' ? ['int',$found[1]] : $found)) : ($found[0]==='str' ? ['int',"{$found[1]}.parse::<i64>().unwrap_or(0)"] : $no()); }
+        if ($x instanceof E\Cast\Int_) { $found = $this->typed($x->expr, $scope); return in_array($found[0], ['int','column:i64','column:i32'], true) || str_starts_with($found[0], 'found:') ? ($found[0]==='column:i32' ? ['int',"i64::from({$found[1]})"] : ($found[0]==='column:i64' ? ['int',$found[1]] : $found)) : ($found[0]==='str' ? ['int',"{$found[1]}.parse::<i64>().unwrap_or(0)"] : ($found[0]==='float' ? ['int',"({$found[1]}) as i64"] : $no())); }
+        if ($x instanceof E\Cast\Bool_ && ($found=$this->typed($x->expr, $scope)) && in_array($found[0], ['bool','column:bool','int','column:i64'], true)) return ['bool',str_contains($found[0], 'bool') ? $found[1] : "({$found[1]}) != 0"];
         if ($x instanceof E\PropertyFetch && $x->var instanceof E\Variable && $x->name instanceof Node\Identifier && isset($scope[$x->var->name])) {
             [$type, $rust] = $scope[$x->var->name];
             if (str_starts_with($type, 'enum:') && (string)$x->name==='value') return [$type, $rust];
@@ -1788,10 +1902,14 @@ final class ModelWriter
             return ['str', 'format!('.implode(', ', [quote($format),...$values]).')'];
         }
         if ($x instanceof E\BinaryOp\Plus || $x instanceof E\BinaryOp\Minus || $x instanceof E\BinaryOp\Mul) {
-            $sides = [];
+            $sides = []; $kinds = [];
+            foreach ([$x->left,$x->right] as $side) $kinds[] = $this->typed($side, $scope);
+            if (array_filter($kinds, static fn($one)=>in_array($one[0], ['float','decimal','column:Decimal','column:f64'], true) || str_starts_with($one[0], 'decimal:') || $one[0]==='const' && is_float($one[1]))) return ['float','('.implode(' '.$x->getOperatorSigil().' ', array_map(fn($one)=>$this->real(...$one), $kinds)).')'];
             foreach ([$x->left,$x->right] as $side) { [$type, $value] = $this->typed($side, $scope); $sides[] = in_array($type, ['int','column:i64'], true) ? $value : ($type==='column:i32' ? "i64::from($value)" : ($type==='const' && is_int($value) ? "{$value}_i64" : $no())); }
             return ['int', '('.implode(' '.$x->getOperatorSigil().' ', $sides).')'];
         }
+        if ($x instanceof E\BinaryOp\Div && !$this->quietly($x->right)) return ['float','('.$this->real(...$this->typed($x->left, $scope)).' / '.$this->real(...$this->typed($x->right, $scope)).')'];
+        if ($x instanceof E\BinaryOp\Div && ($by=$this->quietly($x->right)) && is_numeric($by[0]) && $by[0]!=0) return ['float','('.$this->real(...$this->typed($x->left, $scope)).' / '.var_export((float)$by[0], true).')'];
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && ($x->var instanceof E\Variable && isset($scope[$x->var->name])) && in_array((string)$x->name, ['getAttribute','getKey'], true) && $scope[$x->var->name][0]==='morph') {
             // The column says which of its keys it holds.
             if ((string)$x->name==='getKey') return ['key',$scope[$x->var->name][1]];
@@ -1810,6 +1928,10 @@ final class ModelWriter
         }
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name) {
             $args = array_map(static fn($arg)=>$arg->value, $x->args);
+            // Of what the application's own methods give as constants.
+            if (in_array($pure=class_basename((string)$x->name), self::PURE, true) && $args && !array_filter($x->args, static fn($arg)=>$arg->unpack || $arg->name)) {
+                try { $all = array_map(fn($arg)=>$this->typed($arg, $scope), $args); if (!array_filter($all, static fn($one)=>$one[0]!=='const')) return ['const',$pure(...array_column($all, 1))]; } catch (Throwable) {}
+            }
             switch ($name = class_basename((string)$x->name)) {
                 case 'now': return $args ? $no() : ['zoned','crate::dates::now()'];
                 case 'today': return $args ? $no() : ['zoned','crate::dates::start_of_day(crate::dates::now())'];
@@ -1830,10 +1952,26 @@ final class ModelWriter
                     if (!is_array($list) || !$list || array_filter($list, static fn($one)=>!is_string($one))) $no();
                     return ['bool','['.implode(', ', array_map(quote(...), $list)).'].contains(&'.$text($args[0]).'.as_str())'];
                 case 'str_replace': return is_string($gone=$this->constant($args[0])) && is_string($new=$this->constant($args[1])) ? ['str',$text($args[2]).'.replace('.quote($gone).', '.quote($new).')'] : $no();
-                case 'uniqid': return $args ? $no() : ['str','crate::fake::hex(fake, 13)'];
+                case 'method_exists':
+                    [$type, $on] = $this->typed($args[0], $scope);
+                    $on = $type==='const' && is_string($on) ? $on : (preg_match('/^(?:model|row):(.+)$/', $type, $of) ? $of[1] : $no());
+                    return ['const',method_exists($on, (string)$this->constant($args[1]))];
+                case 'rand': case 'mt_rand': return count($args)===2 && is_int($from=$this->constant($args[0])) && is_int($to=$this->constant($args[1])) ? ['int',"fake.number::<i64>($from..=$to)"] : $no();
+                case 'bcrypt': return ['password', quote((string)$this->constant($args[0]))];
+                case 'round':
+                    [$type, $value] = $this->typed($args[0], $scope);
+                    $places = isset($args[1]) ? $this->constant($args[1]) : 0;
+                    return ['float','crate::fake::rounded('.$this->real($type, $value).", $places)"];
+                case 'max': case 'min':
+                    if (count($args)!==2) $no();
+                    return ['float','('.$this->real(...$this->typed($args[0], $scope)).')'.".$name(".$this->real(...$this->typed($args[1], $scope)).')'];
+                case 'time': return ['int','laravel::now().timestamp().as_second()'];
+                case 'number_format': return ['str','format!("{:.'.(int)$this->constant($args[1]).'}", '.$this->real(...$this->typed($args[0], $scope)).')'];
+                case 'uniqid': ['str','crate::fake::hex(fake, 13)'];
                 case 'sprintf':
                     // %s, %d and numbers with zeros before them.
                     $format = $this->constant($args[0]); $values = [];
+                    if (preg_match('/^([^%]*)%0(\d+)([xX])([^%]*)$/', $format, $hex) && isset($args[1])) return ['str','format!('.quote(strtr($hex[1], ['{'=>'{{','}'=>'}}']).'{:0'.$hex[2].$hex[3].'}'.strtr($hex[4], ['{'=>'{{','}'=>'}}'])).', '.(($number=$this->typed($args[1], $scope))[0]==='int' ? $number[1] : $no()).')'];
                     if (preg_match('/%(?!s|d|0\d+d|%)/', $format)) $no();
                     foreach (array_slice($args, 1) as $arg) { [$type, $value] = $this->typed($arg, $scope); $values[] = $type==='const' ? (is_int($value) ? "{$value}_i64" : quote((string)$value)) : (in_array($type, ['int','column:i64','column:i32'], true) ? $value : $text($arg)); }
                     return ['str','format!('.implode(', ', [quote(preg_replace(['/\{/','/\}/','/%0(\d+)d/','/%[sd]/','/%%/'], ['{{','}}','{:0$1}','{}','%'], $format)),...$values]).')'];
@@ -1862,12 +2000,24 @@ final class ModelWriter
                         foreach ($list->items as $item) { $known = $this->quietly($item->value); $format[] = $known ? strtr((string)$known[0], ['{'=>'{{','}'=>'}}']) : '{}'; if (!$known) $values[] = $text($item->value); }
                         return ['str','format!('.implode(', ', [quote(implode(strtr($by, ['{'=>'{{','}'=>'}}']), $format)),...$values]).')'];
                     }
+                    // implode(', ', fake()->words(5))
+                    $words = $args[1] ?? null;
+                    if ($words instanceof E\MethodCall && $words->name instanceof Node\Identifier && (string)$words->name==='words' && count($words->args)<2 && is_string($by=$this->quietly($args[0])[0] ?? null)) return ['str','(0..'.(int)(isset($words->args[0]) ? $this->constant($words->args[0]->value) : 3).').map(|_| fake.word()).collect::<Vec<String>>().join('.quote($by).')'];
                     // implode(' ', array_map(fn () => fake()->word(), range(1, 3)))
                     $map = $args[1] ?? null;
                     if ($this->constant($args[0])===' ' && $map instanceof E\FuncCall && class_basename((string)$map->name)==='array_map' && $map->args[0]->value instanceof E\ArrowFunction && $map->args[1]->value instanceof E\FuncCall && class_basename((string)$map->args[1]->value->name)==='range') {
                         $each = $map->args[0]->value->expr;
                         if ($each instanceof E\MethodCall && (string)$each->name==='word' && $this->constant($map->args[1]->value->args[0]->value)===1) return ['str','fake.words('.(int)$this->constant($map->args[1]->value->args[1]->value).')'];
                     }
+            }
+            // A function that the application declares.
+            foreach ([(string)$x->name,class_basename((string)$x->name)] as $function) if (function_exists($function) && ($at=new ReflectionFunction($function))->getFileName() && $this->own($at->getFileName())) {
+                $node = (new NodeFinder)->findFirst($this->tree($at->getFileName()), static fn(Node $node)=>$node instanceof T\Function_ && $node->getStartLine()===$at->getStartLine());
+                if (!$node || $this->depth>4) $no();
+                $inner = [];
+                foreach ($node->params as $place=>$param) $inner[$param->var->name] = $this->typed($args[$place] ?? $param->default ?? throw new NoRust("$function() without an argument"), $scope);
+                ++$this->depth;
+                try { return $this->block($node->stmts, $inner, $function); } finally { --$this->depth; }
             }
             $no();
         }
@@ -1885,8 +2035,8 @@ final class ModelWriter
                 'slug'=>count($args)===1 ? ['str', 'laravel::str::Str::slug(laravel::str::Str::ascii('.$text($args[0]).'.as_str()).as_str())'] : $no(), default=>$no(),
             };
             if (in_array($on, ['Carbon','CarbonImmutable'], true) && $name==='parse' && count($args)===1 && !$this->quietly($args[0])) return ['zoned','crate::dates::parse(&'.$text($args[0]).')'];
-            if ($on==='Hash' && $name==='make') return ['password', quote((string)$this->constant($args[0]))];
-            if ($this->async && isset($this->models[(string)$x->class]) && method_exists((string)$x->class, $name) && !in_array($name, ['factory','query'], true) && (new ReflectionMethod((string)$x->class, $name))->getDeclaringClass()->name===(string)$x->class) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
+            if ($on==='Hash' && $name==='make' && isset($args[0])) return ['password', quote((string)$this->constant($args[0]))];
+            if (isset($this->models[(string)$x->class]) && method_exists((string)$x->class, $name) && ($this->async || (new ReflectionMethod((string)$x->class, $name))->isStatic()) && !in_array($name, ['factory','query'], true) && (new ReflectionMethod((string)$x->class, $name))->getDeclaringClass()->name===(string)$x->class) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
             if (in_array($on, ['self','static'], true)) return $this->inlined($this->self, $name, $args, $scope) ?? $no();
             if ($found = $this->queried($x)) return $found;
             if ($this->mine((string)$x->class) && !is_subclass_of((string)$x->class, Model::class)) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
@@ -1901,7 +2051,9 @@ final class ModelWriter
         [$unique, $base] = ['fake', $x->var];
         if ($base instanceof E\MethodCall && (string)$base->name==='optional' && ($base->var instanceof E\FuncCall || $base->var instanceof E\PropertyFetch)) {
             [$type, $value] = $this->typed(new E\MethodCall($base->var, $x->name, $x->args), $scope);
-            if (!in_array($type, ['str','int','bool','uuid','zoned'], true)) $no();
+            if ($type==='pick') [$type, $value] = ['str','fake.pick(&['.implode(', ', array_map(quote(...), $value)).']).to_string()'];
+            if (str_starts_with($type, 'decimal:')) { try { [$type, $value] = $this->number($type); } catch (NoRust) { $type = 'float'; } }
+            if (!in_array($type, ['str','int','bool','uuid','zoned','date','decimal','float'], true)) $no();
             return ["?$type", 'if fake.boolean('.(int)(100*($base->args ? $this->constant($base->args[0]->value) : 0.5)).") { Some($value) } else { None }"];
         }
         if ($base instanceof E\MethodCall && (string)$base->name==='unique') [$unique, $base] = ['fake.unique()', $base->var];
@@ -2031,6 +2183,8 @@ final class ModelWriter
                 if (is_a((string)$x->class, DateTimeInterface::class, true) && in_array($type, ['str','column:String','const'], true)) return false;
                 if (str_starts_with($type, 'model:')) return is_a(substr($type, 6), (string)$x->class, true);
                 if ((string)$x->class==='Stringable') return false;
+                // A parameter that takes a model or its key is its key here.
+                if (is_a((string)$x->class, Model::class, true) && in_array($type, ['column:i64','column:i32','column:Uuid','column:String'], true)) return false;
                 if ($this->label && isset($this->enums[(string)$x->class]) && in_array($type, ['column:'.$this->enums[(string)$x->class],'column:?'.$this->enums[(string)$x->class]], true)) return true;
             }
             if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && count($x->args)===1 && in_array($test=class_basename((string)$x->name), ['is_string','is_scalar','is_int','is_numeric','is_array'], true)) {
@@ -2296,6 +2450,16 @@ final class ModelWriter
         return 'let '.($again || $this->moment!==null && str_starts_with($type, 'model:') ? 'mut ' : '')."$local = $value; ";
     }
 
+    // A number as PHP's arithmetic takes it once one of its sides has decimals.
+    private function real(string $type, mixed $value): string
+    {
+        return match (true) {
+            $type==='const' && (is_int($value) || is_float($value))=>var_export((float)$value, true).'_f64', $type==='float', $type==='column:f64'=>$value,
+            str_starts_with($type, 'decimal:')=>'crate::fake::rounded('.$value.', '.explode(':', $type)[1].')', $type==='decimal' || $type==='column:Decimal'=>"crate::fake::real(&$value)",
+            $type==='int' || $type==='column:i64'=>"($value) as f64", in_array($type, ['column:i32','column:i16'], true)=>"f64::from($value)", default=>throw new NoRust("arithmetic with a $type"),
+        };
+    }
+
     private function number(string $type): array
     {
         [, $scale, $from, $to] = explode(':', $type);
@@ -2313,11 +2477,12 @@ final class ModelWriter
         if ($x instanceof E\BinaryOp && ($sign=$x->getOperatorSigil()) && in_array($sign, ['<','<=','>','>='], true)) {
             [$left, $right] = [$this->typed($x->left, $scope), $this->typed($x->right, $scope)];
             if (($left[0]==='int' || is_int($left[1])) && ($right[0]==='int' || is_int($right[1]))) return "{$left[1]} $sign {$right[1]}";
-            if ($this->label) {
+            {
                 $number = static fn(array $one)=>match (true) { $one[0]==='int'=>$one[1], is_int($one[1])=>"{$one[1]}_i64", $one[0]==='column:i64'=>$one[1], in_array($one[0], ['column:i32','column:i16'], true)=>"i64::from({$one[1]})", default=>null };
                 if (($a=$number($left))!==null && ($b=$number($right))!==null) return "($a) $sign ($b)";
                 $kind = static fn(array $one)=>['column:Decimal'=>'Decimal','decimal'=>'Decimal','column:f64'=>'f64','float'=>'f64','column:Date'=>'Date','date'=>'Date'][$one[0]] ?? null;
                 if ($kind($left) && $kind($left)===$kind($right)) return "({$left[1]}) $sign ({$right[1]})";
+                if (array_filter([$left,$right], static fn($one)=>in_array($one[0], ['float','decimal','column:Decimal','column:f64'], true) || str_starts_with($one[0], 'decimal:'))) return '('.$this->real(...$left).") $sign (".$this->real(...$right).')';
             }
         }
         // == of two numbers, of two cases or with a text that is no number is ===.
@@ -2453,6 +2618,7 @@ final class ModelWriter
             return $of[0]==='int' ? ['int',"$fake.number::<i64>(".(int)$this->constant($nodes[0])."..=({$of[1]} * ".(int)round($part*$by)." / $by))"] : null;
         }
         $args = array_map(fn($node)=>$this->constant($node), $nodes);
+        if ($found = $this->more($name, $fake!=='fake', $args)) return $found;
         if ($name==='format' && count($args)===1) return $this->faked((string)$args[0], $fake, [], $scope);
         $float = static fn($value)=>var_export((float)$value, true);
         return match (true) {
@@ -2477,6 +2643,58 @@ final class ModelWriter
         };
     }
 
+    // What Faker gives and laravel-rust's has no function for: of the same type, length and range.
+    private function more(string $name, bool $unique, array $args): ?array
+    {
+        $one = 'fake.unique().alphanumeric(8)';
+        $between = static fn(string $from, string $to)=>['zoned',"crate::dates::between(fake, $from, $to)"];
+        $ago = static fn(int $months)=>"crate::dates::overflowing(crate::dates::now(), -$months)";
+        $count = static fn(int $at, int $else)=>is_int($args[$at] ?? null) ? $args[$at] : $else;
+        if ($unique) {
+            // The words of a text that is unique end in some characters of their own.
+            if (in_array($name, ['words','sentence','paragraph','text','city','streetAddress','catchPhrase','jobTitle','realText'], true)) {
+                $found = $name==='words' && ($args[1] ?? false)!==true ? null : ($this->more($name, false, $args) ?? $this->faked($name, 'fake', array_map(static fn($value)=>new E\ConstFetch(new Node\Name(var_export($value, true))), []), []));
+                return $name==='words' && ($args[1] ?? false)===true ? ['str','format!("{} {}", fake.words('.$count(0, 3)."), $one)"] : ($found && $found[0]==='str' && $name!=='text' ? ['str',"format!(\"{} {}\", {$found[1]}, $one)"] : ($name==='text' ? ['str',"crate::fake::lorem(fake, {$count(0, 200)}, true)"] : null));
+            }
+            if (in_array($name, ['numerify','lexify','bothify'], true)) {
+                $shape = (string)($args[0] ?? ['numerify'=>'###','lexify'=>'????','bothify'=>'## ??'][$name]);
+                [$tens, $letters] = [$name==='lexify' ? 0 : substr_count($shape, '#'),$name==='numerify' ? 0 : substr_count($shape, '?')];
+                return ['str','crate::fake::shaped('.quote($shape).', '.quote(($tens ? '#' : '').($letters ? '?' : '')).', fake.unique().number::<i64>(0..='.(int)min(9e18, 10**$tens*26**$letters-1).'))'];
+            }
+            return match ($name) {
+                'randomNumber'=>['int','fake.unique().number::<i64>(0..='.(10**$count(0, 6)-1).')'],
+                'ean13'=>['str','fake.unique().number::<i64>(1_000_000_000_000..=9_999_999_999_999).to_string()'], 'ean8'=>['str','fake.unique().number::<i64>(10_000_000..=99_999_999).to_string()'],
+                'hexColor'=>['str','format!("#{}", crate::fake::digits(fake.unique().number::<i64>(0..=16_777_215), 6, 16))'],
+                'countryCode','stateAbbr'=>['str','crate::fake::digits(fake.unique().number::<i64>(0..=675), 2, 26).to_uppercase()'], 'currencyCode'=>['str','crate::fake::digits(fake.unique().number::<i64>(0..=17575), 3, 26).to_uppercase()'],
+                'domainName'=>['str',"format!(\"{}.com\", $one.to_lowercase())"], 'domainWord'=>['str',"$one.to_lowercase()"], 'postcode'=>['str','format!("{:05}", fake.unique().number::<i64>(0..=99_999))'],
+                'ipv4','localIpv4'=>['str','std::net::Ipv4Addr::from_bits(fake.unique().number::<u32>(0x0b00_0000..=0xdfff_ffff)).to_string()'],
+                'ipv6'=>['str','std::net::Ipv6Addr::from_bits(0x2001_0db8_u128 << 96 | u128::from(fake.unique().number::<u32>(1..=0xffff_ffff))).to_string()'],
+                // One that laravel-rust does not keep apart.
+                'uuid','sha256','sha1','md5','name','firstName','lastName','userName','word','slug','company','url','email','safeEmail','companyEmail','freeEmail','phoneNumber','numberBetween'=>null,
+                default=>throw new NoRust("fake()->unique()->$name()"),
+            };
+        }
+        return match ($name) {
+            'words'=>($args[1] ?? false)===true ? null : ['json','json!((0..'.$count(0, 3).').map(|_| fake.word()).collect::<Vec<String>>())'],
+            'text','realText'=>['str',"crate::fake::lorem(fake, {$count(0, 200)}, false)"], 'sentence'=>count($args)<1 ? null : ['str',"crate::fake::sentence(fake, {$count(0, 6)})"],
+            'paragraphs'=>($args[1] ?? false)===true ? ['str',"fake.paragraphs({$count(0, 3)})"] : null, 'catchPhrase','bs'=>['str','fake.words(3)'], 'title'=>['pick',['Mr.','Mrs.','Ms.','Dr.']],
+            'randomNumber'=>['int','fake.number::<i64>('.(($args[1] ?? false) ? 10**($count(0, 1)-1) : 0).'..='.(10**$count(0, 6)-1).')'], 'randomDigit'=>['int','fake.number::<i64>(0..=9)'], 'randomDigitNotNull'=>['int','fake.number::<i64>(1..=9)'],
+            'hexColor','safeHexColor'=>['str','format!("#{}", crate::fake::hex(fake, 6))'], 'colorName','safeColorName'=>['pick',['black','navy','green','teal','red','purple','olive','gray','blue','lime','aqua','yellow']],
+            'date'=>count($args)===0 || $args===['Y-m-d'] ? ['date','crate::dates::between(fake, '.$ago(360).', crate::dates::now()).date()'] : null,
+            'time'=>count($args)===0 || $args===['H:i:s'] ? ['str','format!("{:02}:{:02}:{:02}", fake.number::<i64>(0..=23), fake.number::<i64>(0..=59), fake.number::<i64>(0..=59))'] : ($args===['H:i'] ? ['str','format!("{:02}:{:02}", fake.number::<i64>(0..=23), fake.number::<i64>(0..=59))'] : null),
+            'dateTime','dateTimeAD'=>$args ? null : $between($ago(360), 'crate::dates::now()'), 'dateTimeThisDecade'=>$args ? null : $between($ago(120), 'crate::dates::now()'), 'dateTimeThisYear'=>$args ? null : $between($ago(12), 'crate::dates::now()'), 'dateTimeThisMonth'=>$args ? null : $between($ago(1), 'crate::dates::now()'),
+            'year'=>$args ? null : ['str','fake.number::<i64>(1990..=2025).to_string()'], 'unixTime'=>$args ? null : ['int','fake.number::<i64>(0..=1_700_000_000)'], 'dayOfMonth'=>$args ? null : ['str','format!("{:02}", fake.number::<i64>(1..=28))'], 'month'=>$args ? null : ['str','format!("{:02}", fake.number::<i64>(1..=12))'], 'dayOfWeek'=>$args ? null : ['pick',['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']],
+            'latitude'=>['float','fake.float('.var_export((float)($args[0] ?? -90), true).'..='.var_export((float)($args[1] ?? 90), true).')'], 'longitude'=>['float','fake.float('.var_export((float)($args[0] ?? -180), true).'..='.var_export((float)($args[1] ?? 180), true).')'],
+            'ean13','isbn13'=>['str','fake.number::<i64>(1_000_000_000_000..=9_999_999_999_999).to_string()'], 'ean8'=>['str','fake.number::<i64>(10_000_000..=99_999_999).to_string()'], 'buildingNumber'=>['str','fake.number::<i64>(1..=9999).to_string()'],
+            'localIpv4'=>['str','format!("192.168.{}.{}", fake.number::<i64>(0..=255), fake.number::<i64>(1..=254))'], 'macAddress'=>['str','(0..6).map(|_| crate::fake::hex(fake, 2).to_uppercase()).collect::<Vec<String>>().join(":")'],
+            'domainName'=>['str','format!("{}.com", fake.word())'], 'domainWord'=>['str','fake.word()'], 'currencyCode'=>['pick',['EUR','USD','GBP','CHF','JPY','CAD','AUD','SEK']], 'languageCode'=>['pick',['en','es','fr','de','it','pt','nl','pl']], 'locale'=>['pick',['en_US','es_ES','fr_FR','de_DE','it_IT']],
+            'stateAbbr'=>['pick',['AL','CA','FL','GA','NY','OH','TX','WA']], 'streetSuffix'=>['pick',['Street','Avenue','Road','Lane']], 'timezone'=>['pick',['Europe/Madrid','Europe/Paris','America/New_York','Asia/Tokyo','UTC']], 'fileExtension'=>['pick',['pdf','png','jpg','txt','zip']], 'mimeType'=>['pick',['application/pdf','image/png','image/jpeg','text/plain']],
+            'userAgent'=>['str','format!("Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/{}.0", fake.number::<i64>(90..=140))'], 'swiftBicNumber'=>['str','format!("{}ESMM", crate::fake::among(fake, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 4))'], 'bankAccountNumber'=>['str','fake.number::<i64>(1_000_000_000..=9_999_999_999).to_string()'], 'iban'=>['str','format!("ES{}", (0..22).map(|_| char::from(b\'0\' + fake.number::<u8>(0..=9))).collect::<String>())'],
+            'creditCardNumber'=>['str','fake.number::<i64>(4_000_000_000_000_000..=4_999_999_999_999_999).to_string()'], 'creditCardType'=>['pick',['Visa','MasterCard','American Express']], 'emoji'=>['str','"\u{1F600}".to_string()'], 'imageUrl'=>['str','format!("https://via.placeholder.com/640x480.png/{}", crate::fake::hex(fake, 6))'], 'e164PhoneNumber'=>['str','format!("+{}", fake.number::<i64>(10_000_000_000..=99_999_999_999))'],
+            'companySuffix'=>['pick',['Inc','Ltd','LLC','Group']], 'streetName'=>null, 'address'=>['str','format!("{}, {} {}", fake.street_address(), fake.postal_code(), fake.city())'], default=>null,
+        };
+    }
+
     // A text of the shape of a simple regular expression: (a|b), [a-z]{3}, \d and plain characters.
     private static function shape(string $pattern): ?string
     {
@@ -2495,6 +2713,9 @@ final class ModelWriter
     private function picked(array $values): ?array
     {
         if (array_all($values, static fn($value)=>is_string($value))) return ['pick',$values];
+        if ($values && $values[0] instanceof BackedEnum && is_string($values[0]->value) && array_all($values, static fn($value)=>$value instanceof $values[0])) return ['enum:'.$values[0]::class,'*fake.pick(&['.implode(', ', array_map(fn($value)=>$this->enum($value::class).'::'.self::variant($value->name), $values)).'])'];
+        if ($values && array_all($values, static fn($value)=>is_bool($value))) return ['bool','*fake.pick(&['.implode(', ', array_map(static fn($value)=>var_export($value, true), $values)).'])'];
+        if ($values && array_all($values, static fn($value)=>is_int($value) || is_float($value)) && array_filter($values, is_float(...))) return ['float','*fake.pick(&['.implode(', ', array_map(static fn($value)=>var_export((float)$value, true).'_f64', $values)).'])'];
         return array_all($values, static fn($value)=>is_int($value)) ? ['int','*fake.pick(&['.implode(', ', array_map(static fn($value)=>"{$value}_i64", $values)).'])'] : null;
     }
 
@@ -2525,7 +2746,8 @@ final class ModelWriter
             [, $scale, $from, $to] = explode(':', $type);
             return match (true) {
                 $column==='Decimal' && (float)$from===floor((float)$from) && (float)$to===floor((float)$to)=>'fake.decimal('.(int)$from.'..='.(int)$to.", $scale)",
-                $column==='f64'=>"(($value) * 1e$scale).round() / 1e$scale", default=>throw new NoRust("randomFloat() for a $column"),
+                $column==='Decimal'=>"Decimal::try_from(crate::fake::rounded($value, $scale)).expect(\"a decimal\")",
+                $column==='f64'=>"(($value) * 1e$scale).round() / 1e$scale", $column==='f32'=>"crate::fake::rounded($value, $scale) as f32", in_array($column, ['i16','i32','i64'], true)=>"($value) as $column", $column==='String'=>"crate::fake::rounded($value, $scale).to_string()", default=>throw new NoRust("randomFloat() for a $column"),
             };
         }
         if (str_starts_with($type, 'enum:') && $column==='String') return "crate::fake::text(&$value)";
@@ -2533,6 +2755,7 @@ final class ModelWriter
         if (str_starts_with($type, 'column:')) {
             $from = substr($type, 7);
             if ($from==='Uuid' && $column==='String') return "$value.to_string()";
+            if ($from==='i64' && in_array($column, ['i32','i16'], true)) return "$column::try_from($value).expect(\"it fits the column\")";
             if ($column==='String' && in_array($from, $this->enums, true)) return "crate::fake::text(&$value)";
             if (in_array($from, ['i16','i32','i64'], true) && $column==='Decimal') return "Decimal::from($value)";
             if (in_array($from, ['i16','i32'], true) && $column==='i64') return "i64::from($value)";
@@ -2552,7 +2775,7 @@ final class ModelWriter
             $type==='str' && $column==='Uuid', $type==='str' && $column==='Date', $type==='str' && $column==='Time'=>"$value.parse::<$column>().expect(\"a ".strtolower($column).'")',
             $type==='str' && $column==='Timestamp' && !$field['zone']=>"crate::dates::read(&$value)",
             $type==='str' && $column==='Encrypted<String>', $type==='json' && $column==='Encrypted<Value>'=>$value,
-            $type==='float' && $column==='Decimal'=>"Decimal::try_from($value).expect(\"a decimal\")", $type==='float' && $column==='f64'=>$value,
+            $type==='float' && $column==='Decimal'=>str_contains($value, ' / ') || str_contains($value, ' * ') ? "Decimal::try_from(crate::fake::shown($value)).expect(\"a decimal\")" : "Decimal::try_from($value).expect(\"a decimal\")", $type==='float' && $column==='f64'=>str_contains($value, ' / ') || str_contains($value, ' * ') ? "crate::fake::shown($value)" : $value,
             $type==='json' && $column==='String' && $field['text']=>"$value.to_string()",
             $type==='str' && $column==='Decimal'=>"$value.parse::<Decimal>().expect(\"a decimal\")", $type==='decimal' && $column==='Decimal'=>$value,
             $type==='zoned' && $column==='String'=>"$value.strftime(\"%Y-%m-%d %H:%M:%S\").to_string()",
@@ -2563,7 +2786,10 @@ final class ModelWriter
             $type==='json' && $column==='Json<Value>'=>$value,
             $type==='zoned' && $column==='Timestamp'=>($field['zone'] ? 'crate::dates::instant(' : 'crate::dates::stored(')."&$value)",
             $type==='zoned' && $column==='Date'=>"$value.date()",
-            $type==='date' && $column==='Timestamp' && !$field['zone']=>"crate::dates::midnight($value)",
+            $type==='date' && $column==='Timestamp' && (!$field['zone'] || config('app.timezone')==='UTC')=>"crate::dates::midnight($value)",
+            $type==='int' && $column==='f64'=>"($value) as f64", $type==='int' && $column==='bool'=>"($value) != 0", $type==='uuid' && $column==='Json<Value>'=>"json!($value)",
+            $type==='bool' && $column==='String'=>"if $value { \"1\" } else { \"0\" }.to_string()", $type==='bool' && in_array($column, ['i16','i32','i64'], true)=>"$column::from($value)",
+            $type==='float' && $column==='String'=>"$value.to_string()", $type==='float' && $column==='f32'=>"$value as f32",
             default=>throw new NoRust("a $type for a $column"),
         };
     }

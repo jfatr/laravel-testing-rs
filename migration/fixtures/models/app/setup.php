@@ -129,6 +129,18 @@ $central->create('tickets', static function (Blueprint $table): void {
     $table->string('closed_by')->nullable();
     $table->timestamps();
 });
+$central->create('bookings', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('user_id');
+    $table->decimal('price', 10, 2);
+    $table->integer('quantity');
+    $table->decimal('total', 10, 2);
+    $table->string('kind');
+    $table->string('code')->unique();
+    $table->string('color');
+    $table->date('day');
+    $table->timestamps();
+});
 $central->create('order_tag', static function (Blueprint $table): void {
     $table->foreignId('order_id');
     $table->foreignId('tag_id');

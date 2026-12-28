@@ -9,7 +9,7 @@ class ListingFactory extends Factory
 {
     public function definition(): array
     {
-        return ['price'=>new Money(1250, 'EUR'),'title'=>'A flat','code'=>'ab-1','shape'=>['width'=>fake()->numberBetween(1, 9)],'secret'=>['pin'=>1234],'tiers'=>[Tier::Free,Tier::Paid]];
+        return ['price'=>new Money(1250, 'EUR'),'title'=>'A flat','code'=>'ab-1','shape'=>['width'=>fake()->numberBetween(1, 999999)],'secret'=>['pin'=>1234],'tiers'=>[Tier::Free,Tier::Paid]];
     }
 
     public function cheap(): static
