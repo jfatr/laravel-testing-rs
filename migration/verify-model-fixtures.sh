@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Writes the models of migration/fixtures/models, runs the same steps in PHP and in Rust and compares
+# every row that they leave, on PostgreSQL, SQLite and MariaDB or MySQL.
+#   migration/verify-model-fixtures.sh [pgsql|sqlite|mysql]...
+# It needs PHP 8.4 with the PDO of each database, Composer, cargo and rustfmt. PostgreSQL and MariaDB are
+# servers of its own (initdb and pg_ctl, mariadb-install-db and mariadbd), unless PG_SERVER or MYSQL_SERVER
+# says user:password@host:port, whose databases models_fixture, models_tenant and billing it replaces.
+# WORK=folder keeps what it installs and builds for the next run; STEPS=name,name runs those steps alone.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+fixture=$root/migration/fixtures/models
+if [[ -n "${WORK:-}" ]]; then mkdir -p "$WORK"; work=$(cd "$WORK" && pwd); else work=$(mktemp -d); fi
+servers=()
+cleanup() {
+    for server in ${servers[@]+"${servers[@]}"}; do kill "$server" 2> /dev/null || true; done
+    [[ -f $work/pg/postmaster.pid ]] && pg_ctl -D "$work/pg" -m immediate stop > /dev/null || true
+    [[ -n "${WORK:-}" ]] || rm -rf -- "$work"
+}
+trap cleanup EXIT
+free() { php -r '$s=stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s,false),":"),1);'; }
+
+mkdir -p "$work/app" "$work/crate" "$work/out"
+cp -R "$fixture/app/." "$work/app"
+mkdir -p "$work/app/bootstrap/cache" "$work/app/storage/logs" "$work/app/storage/framework/cache" "$work/app/storage/framework/views"
+(cd "$work/app" && if [[ -d vendor ]]; then composer dump-autoload --quiet; else composer install --no-interaction --prefer-dist --quiet; fi)
+
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
+for driver in "${@:-pgsql}"; do
+    unset DB_BILLING
+    export FIXTURE_DRIVER=$driver DB_DATABASE=models_fixture DB_TENANT=models_tenant
+    case "$driver" in
+        pgsql)
+            if [[ -z "${PG_SERVER:-}" ]]; then
+                port=$(free)
+                initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 > /dev/null
+                pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port" -w start > /dev/null
+                PG_SERVER=suite:suite@127.0.0.1:$port
+            fi
+            server=$PG_SERVER
+            PGPASSWORD=$(cut -d: -f2 <<< "${server%@*}") psql -qh "$(cut -d: -f1 <<< "${server#*@}")" -p "${server##*:}" -U "${server%%:*}" -d postgres -c 'drop database if exists models_fixture' -c 'create database models_fixture' 2> /dev/null
+            export DATABASE_URL=postgres://$server/models_fixture TENANT_URL=postgres://$server/models_fixture ;;
+        mysql)
+            if [[ -z "${MYSQL_SERVER:-}" ]]; then
+                port=$(free)
+                mariadb-install-db --no-defaults --user="$(id -un)" --datadir="$work/mysql" --auth-root-authentication-method=normal > /dev/null
+                mariadbd --no-defaults --user="$(id -un)" --datadir="$work/mysql" --port="$port" --bind-address=127.0.0.1 --socket="$work/mysql.sock" > "$work/mysql.log" 2>&1 &
+                servers+=($!)
+                for _ in $(seq 60); do mariadb-admin --no-defaults --socket="$work/mysql.sock" -uroot ping > /dev/null 2>&1 && break; sleep 0.5; done
+                mariadb --no-defaults --socket="$work/mysql.sock" -uroot -e "create or replace user suite@'%' identified by 'suite'; grant all on *.* to suite@'%'"
+                MYSQL_SERVER=suite:suite@127.0.0.1:$port
+            fi
+            server=$MYSQL_SERVER
+            php -r '[$user, $password, $host, $port] = preg_split("/[:@]/", $argv[1]); (new PDO("mysql:host=$host;port=$port", $user, $password))->exec("create database if not exists models_fixture");' "$server"
+            export DATABASE_URL=mysql://$server/models_fixture TENANT_URL=mysql://$server/models_tenant ;;
+        sqlite)
+            server=
+            export DB_DATABASE=$work/central.sqlite DB_TENANT=$work/tenant.sqlite DB_BILLING=$work/billing.sqlite
+            export DATABASE_URL=sqlite://$DB_DATABASE TENANT_URL=sqlite://$DB_TENANT ;;
+        *) echo "No driver $driver" >&2; exit 2 ;;
+    esac
+    if [[ -n "$server" ]]; then
+        export DB_USERNAME=${server%%:*} DB_PASSWORD DB_HOST DB_PORT=${server##*:}
+        DB_PASSWORD=$(cut -d: -f2 <<< "${server%@*}"); DB_HOST=$(cut -d: -f1 <<< "${server#*@}")
+    fi
+    fresh() { if [[ $driver == sqlite ]]; then for file in "$DB_DATABASE" "$DB_TENANT" "$DB_BILLING"; do rm -f "$file"; touch "$file"; done; fi; php "$work/app/setup.php"; }
+    out=$work/out/$driver
+    mkdir -p "$out"
+    fresh
+    rm -rf "$work/crate/src" "$work/crate/tests"
+    cp -R "$fixture/crate/." "$work/crate"
+    php "$root/migration/models.php" "$work/app" "$work/crate/src" > "$out/models.log"
+    cp "$work/crate/src/report.json" "$out/report.json"
+    cargo test --quiet --no-run --manifest-path "$work/crate/Cargo.toml"
+    # shellcheck disable=SC2086
+    IFS=, read -ra only <<< "${STEPS:-}"
+    # Twice, to know which values are random.
+    for run in 1 2; do
+        fresh
+        php "$work/app/steps.php" ${only[@]+"${only[@]}"} > "$out/php-$run.ended"
+        php "$work/app/dump.php" > "$out/php-$run.json"
+    done
+    fresh
+    STEPS_OUT=$out/rust.ended cargo test --quiet --manifest-path "$work/crate/Cargo.toml" > "$out/rust.log" 2>&1 || { cat "$out/rust.log"; exit 1; }
+    php "$work/app/dump.php" > "$out/rust.json"
+    php "$fixture/compare.php" "$out/rust.json" "$out/php-1.json" "$out/php-2.json" || { cat "$out/rust.log"; exit 1; }
+    diff <(tr -d ' ' < "$out/php-1.ended") <(tr -d ' ' < "$out/rust.ended"; echo)
+    # A model that fails leaves out itself alone, and the report and the exit code say so.
+    printf '<?php\nnamespace App\\Models;\nclass Broken extends \\Illuminate\\Database\\Eloquent\\Model { public function __construct() { throw new \\LogicException("no"); } }\n' > "$work/app/app/Models/Broken.php"
+    if php "$root/migration/models.php" "$work/app" "$work/broken" > /dev/null 2>&1; then echo "a model that fails ended well" >&2; exit 1; fi
+    rm "$work/app/app/Models/Broken.php"
+    php -r '[$broken, $report] = array_map(fn($file)=>json_decode(file_get_contents($file), true), array_slice($argv, 1));
+        if ($broken["translated"]!==$report["translated"] || !array_filter($broken["left"], fn($one)=>$one["kind"]==="failed" && $one["model"]==="App\\Models\\Broken" && str_contains($one["why"], "LogicException: no"))) exit(1);' "$work/broken/report.json" "$out/report.json"
+    echo "models on $driver: $(grep -c '": "' "$out/rust.ended") steps leave the same rows"
+done

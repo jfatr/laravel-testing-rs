@@ -18,7 +18,7 @@ trait Deeds
     private function observed(array $m, string $listener, string $event): array
     {
         [$class, $name] = [...explode('@', $listener),$event];
-        if (!class_exists($class) || !str_starts_with((string)(new ReflectionClass($class))->getFileName(), $this->root.'/app/')) throw new NoRust("an observer of a package: $class");
+        if (!class_exists($class) || !$this->mine($class)) throw new NoRust("an observer of a package: $class");
         $method = $this->parse((new ReflectionClass($class))->getFileName())[$name] ?? throw new NoRust("an observer: $listener");
         $this->self = $class;
         return $this->bodies($m, $method->stmts, $method->params[0]->var->name ?? throw new NoRust('it receives no model'), $event);
@@ -52,8 +52,8 @@ trait Deeds
                 $this->alone = false;
                 $rust = $this->deeds($does->stmts, [$does->params[0]->var->name=>['row:'.$m['class'],'draft']]);
                 $making[] = [$rust,$this->wanted];
-            } catch (NoRust $e) {
-                $this->skip($m['class'], 'state', 'configure', 'it completes each row before saving it: '.$e->getMessage());
+            } catch (Throwable $e) {
+                $this->skip($m['class'], 'state', 'configure', 'it completes each row before saving it: '.self::why($e));
             }
         }
         if ($making) $m['making'] = $making;
@@ -293,9 +293,9 @@ trait Deeds
         if (!$x instanceof E\MethodCall && !$x instanceof E\StaticCall || !$x->name instanceof Node\Identifier) return null;
         $class = $x instanceof E\StaticCall ? ($x->class instanceof Node\Name ? (in_array((string)$x->class, ['self','static'], true) ? $this->self : (string)$x->class) : null) : $this->service($x->var);
         $name = (string)$x->name;
-        if (!$class || isset($this->models[$class]) || !str_starts_with($class, 'App\\') && !str_starts_with($class, 'Database\\') || !method_exists($class, $name)) return null;
+        if (!$class || isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
         $method = new ReflectionMethod($class, $name);
-        if (!str_starts_with((string)$method->getFileName(), $this->root.'/') || str_contains((string)$method->getFileName(), '/vendor/')) return null;
+        if (!$method->getFileName() || !$this->own($method->getFileName())) return null;
         $node = $this->parse($method->getFileName())[$name] ?? null;
         $args = [];
         foreach ($x->args as $at=>$arg) {

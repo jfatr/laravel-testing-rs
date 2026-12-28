@@ -1,0 +1,102 @@
+<?php
+// Creates the tables of the fixture, empty: the central ones, those of the schema `billing` and those of two tenants.
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\{DB, Schema};
+
+require __DIR__.'/vendor/autoload.php';
+(require __DIR__.'/bootstrap/app.php')->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$driver = DB::connection()->getDriverName();
+$central = Schema::connection('central');
+if ($driver==='pgsql') foreach (['public','billing','tenant_a','tenant_b'] as $schema) DB::statement("drop schema if exists $schema cascade") && DB::statement("create schema $schema");
+elseif ($driver!=='sqlite') foreach ([env('DB_DATABASE'),'billing',env('DB_TENANT')] as $schema) DB::statement("drop database if exists $schema") && DB::statement("create database $schema");
+DB::purge('central');
+DB::purge('tenant');
+
+$central = Schema::connection('central');
+$central->create('users', static function (Blueprint $table): void {
+    $table->id();
+    $table->string('name');
+    $table->string('email')->unique();
+    $table->string('password');
+    $table->string('tier');
+    $table->boolean('active')->default(true);
+    $table->json('settings')->nullable();
+    $table->timestamps();
+});
+$central->create('invoices', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('user_id');
+    $table->string('reference');
+    $table->timestamps();
+});
+$central->create('billing.invoices', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('user_id');
+    $table->string('number');
+    $table->decimal('total', 10, 2);
+    $table->boolean('settled')->default(false);
+    $table->timestamps();
+});
+$central->create('comments', static function (Blueprint $table): void {
+    $table->id();
+    $table->string('commentable_type');
+    $table->unsignedBigInteger('commentable_id');
+    $table->string('body');
+    $table->timestamps();
+});
+$central->create('reactions', static function (Blueprint $table): void {
+    $table->id();
+    $table->smallInteger('subject_type');
+    $table->unsignedBigInteger('subject_id');
+    $table->string('kind');
+    $table->timestamps();
+});
+$central->create('parcels', static function (Blueprint $table): void {
+    $table->id();
+    $table->integer('weight');
+    $table->string('code');
+    $table->timestamps();
+});
+$central->create('posts', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('author_id');
+    $table->string('title');
+    $table->timestamps();
+});
+$central->create('seats', static function (Blueprint $table): void {
+    $table->integer('flight');
+    $table->string('place');
+    $table->string('passenger')->nullable();
+    $table->primary(['flight','place']);
+});
+$central->create('memberships', static function (Blueprint $table): void {
+    $table->foreignId('user_id');
+    $table->string('team');
+    $table->string('level');
+    $table->unique(['user_id','team']);
+});
+$central->create('personal_access_tokens', static function (Blueprint $table): void {
+    $table->id();
+    $table->morphs('tokenable');
+    $table->text('name');
+    $table->string('token', 64)->unique();
+    $table->text('abilities')->nullable();
+    $table->timestamp('last_used_at')->nullable();
+    $table->timestamp('expires_at')->nullable();
+    $table->timestamps();
+});
+foreach ($driver==='pgsql' ? ['tenant_a','tenant_b'] : [null] as $schema) {
+    if ($schema) { config(['database.connections.tenant.search_path'=>$schema]); DB::purge('tenant'); }
+    $tenant = Schema::connection('tenant');
+    $tenant->create('users', static function (Blueprint $table): void {
+        $table->id();
+        $table->string('nick');
+        $table->timestamps();
+    });
+    $tenant->create('projects', static function (Blueprint $table): void {
+        $table->id();
+        $table->foreignId('owner_id');
+        $table->string('title');
+        $table->timestamps();
+    });
+}

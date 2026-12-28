@@ -6,10 +6,12 @@ declare(strict_types=1);
 // (table, key, casts, hidden columns and the relations themselves), the migrated database (the
 // type of each column) and the PHP of its scopes and factory.
 //
-//   cargo laravel-test models APP_ROOT OUTPUT_DIR
+//   cargo laravel-test models APP_ROOT OUTPUT_DIR [--boot FILE]
 //
-// It reads the database that the application's environment names, already migrated. What has no
-// Rust form is never left out in silence: it goes to OUTPUT_DIR/report.json with its reason.
+// It reads the databases that the application's environment names, already migrated. What has no
+// Rust form is never left out in silence: it goes to OUTPUT_DIR/report.json with its reason, and
+// a model that fails goes there with its error, without taking the others with it. --boot names a
+// PHP file that runs once the application has booted, such as one that starts a tenant.
 
 use Illuminate\Database\Eloquent\{Model, SoftDeletes, SoftDeletingScope};
 use Illuminate\Database\Eloquent\Relations as R;
@@ -18,9 +20,15 @@ use PhpParser\{ConstExprEvaluator, Node, NodeFinder, NodeTraverser, ParserFactor
 use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T};
 use PhpParser\NodeVisitor\NameResolver;
 
-[$script, $root, $output] = $argv + [null, null, null];
-if (!$root || !$output) {
-    fwrite(STDERR, "usage: cargo laravel-test models APP_ROOT OUTPUT_DIR\n");
+$given = array_slice($argv, 1); $boot = null;
+if (($at=array_search('--boot', $given, true))!==false) { $boot = $given[$at+1] ?? ''; array_splice($given, $at, 2); }
+[$root, $output] = $given + [null, null];
+if (!$root || !$output || count($given)>2 || $boot==='') {
+    fwrite(STDERR, "usage: cargo laravel-test models APP_ROOT OUTPUT_DIR [--boot FILE]\n");
+    exit(2);
+}
+if ($boot!==null && !($boot=realpath($boot))) {
+    fwrite(STDERR, "No file for --boot\n");
     exit(2);
 }
 if (!is_file("$root/bootstrap/app.php")) {
@@ -31,26 +39,51 @@ $root = realpath($root);
 if (!is_dir($output)) mkdir($output, 0o777, true);
 $output = realpath($output);
 chdir($root);
+// The report says how it ended, whatever ends it: an application that does not boot, or a class that PHP cannot load.
+$ended = 'PHP stopped before it finished';
+register_shutdown_function(static function () use (&$ended, $output): void {
+    if ($ended===null) return;
+    $last = error_get_last();
+    if ($last && in_array($last['type'], [E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR], true)) $ended = "{$last['message']} at {$last['file']}:{$last['line']}";
+    file_put_contents($output.'/report.json', json_encode(['error'=>$ended,'translated'=>(object)[],'accessors'=>[],'left'=>[]], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE));
+    fwrite(STDERR, "$ended\n");
+    exit(1);
+});
 require $root.'/vendor/autoload.php';
 if (!class_exists(PhpParser\ParserFactory::class)) {
     if (!is_file($parser=(string)getenv('LARAVEL_TEST_PARSER_AUTOLOAD'))) { fwrite(STDERR, "Install nikic/php-parser ^5 in the application or set LARAVEL_TEST_PARSER_AUTOLOAD\n"); exit(2); }
     require $parser;
 }
-$app = require $root.'/bootstrap/app.php';
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+try {
+    $app = require $root.'/bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $central = Illuminate\Support\Facades\DB::getDefaultConnection();
+    if ($boot!==null) (static function () use ($boot, $app): void { require $boot; })();
+} catch (Throwable $e) {
+    $ended = 'the application does not boot: '.$e::class.': '.$e->getMessage()." at {$e->getFile()}:{$e->getLine()}";
+    exit(1);
+}
 
 final class NoRust extends RuntimeException {}
+
+// A model that could not be read or written: everything starts again without it.
+final class Failed extends RuntimeException
+{
+    public function __construct(public readonly string $class, Throwable $why) { parent::__construct($why->getMessage(), 0, $why); }
+}
 
 function quote(string $text): string
 {
     return '"'.addcslashes($text, "\"\\\n\r\t").'"';
 }
 
+require __DIR__.'/models/tables.php';
+require __DIR__.'/models/found.php';
 require __DIR__.'/models/deeds.php';
 
 final class ModelWriter
 {
-    use Deeds;
+    use Deeds, Found, Tables;
 
     private const array KEYWORDS = ['as','async','await','box','break','const','continue','do','dyn','else','enum','extern','false','final','fn','for','gen','if',
         'impl','in','let','loop','macro','match','mod','move','mut','override','priv','pub','ref','return','static','struct','trait','true','try','type',
@@ -80,10 +113,15 @@ final class ModelWriter
     private array $states = [];      // class => state => [Rust, needs, whether it waits], or why it has none
     // PHP functions that give the same for the same arguments.
     private const array PURE = ['array_fill_keys','array_values','array_keys','array_merge','array_column','str_repeat','strtoupper','strtolower','mb_strtoupper','mb_strtolower','ucfirst','sprintf','implode','explode','range','md5','sha1','hash','count','trim','str_pad','json_encode','max','min','round','abs','substr','array_flip','array_unique'];
-    private array $unique = [];     // table => column => true, for the columns that alone identify a row
+    private string $vendor;
+    private array $listed = [];     // every class that may be a model => its file
+    private array $built = [];      // class => its relations, or why PHP cannot build one
 
-    public function __construct(private string $root)
+    // $failed: the models that an earlier attempt could not write. $central: the default connection before --boot.
+    public function __construct(private string $root, private array $failed = [], private string $central = '')
     {
+        $this->vendor = realpath($root.'/vendor') ?: $root.'/vendor';
+        foreach ($failed as $class=>$why) $this->skip($class, 'failed', $class, $why);
         $this->generated = array_fill_keys(explode(' ', 'query all find find_or_fail find_many first_where create destroy first_or_create update_or_create insert upsert update increment decrement delete fresh refresh is is_not load load_where load_missing load_count load_exists load_sum load_max load_min load_avg without_relations replicate delete_quietly fill quietly factory'), true);
         $this->constants = new ConstExprEvaluator(function (E $x) {
             $class = static fn(Node\Name $name, string $self)=>in_array(strtolower((string)$name), ['self','static'], true) ? ($self ?: throw new NoRust('not a constant')) : (string)$name;
@@ -129,9 +167,17 @@ final class ModelWriter
         try { return $this->constants->evaluateDirectly($x); } catch (Throwable) { return null; }
     }
 
-    public function skip(string $class, string $kind, string $name, string $why): void
+    // A name may be a number: an alias of the morph map.
+    public function skip(string $class, string $kind, string|int $name, string $why): void
     {
+        $name = (string)$name;
         $this->report[] = ['model'=>$class,'kind'=>$kind,'name'=>$name,'why'=>$why];
+    }
+
+    // Why something has no Rust. Anything but a NoRust is a fault of the generator, which costs that one thing alone.
+    private static function why(Throwable $e): string
+    {
+        return $e instanceof NoRust ? $e->getMessage() : 'the generator fails: '.strtok($e->getMessage(), "\n").' at '.basename($e->getFile()).":{$e->getLine()}";
     }
 
     private function done(string $kind): void
@@ -146,56 +192,108 @@ final class ModelWriter
 
     // --- Reading ------------------------------------------------------------
 
+    // Each model in turn: one that fails is left out, and the others start again without it.
+    private function each(Closure $work, ?array $classes = null): void
+    {
+        foreach ($classes ?? array_keys($this->models) as $class) {
+            try { $work($class); } catch (Failed $e) { throw $e; } catch (Throwable $e) { throw new Failed($class, $e); }
+        }
+    }
+
     public function read(): void
     {
-        $columns = [];
-        foreach (DB::select("select c.table_name, c.column_name, c.udt_name, c.is_nullable='YES' as nullable,
-            c.column_default is not null or c.is_identity='YES' as has_default, c.is_generated='ALWAYS' as generated
-            from information_schema.columns c where c.table_schema='public' order by c.table_name, c.ordinal_position") as $row) {
-            $columns[$row->table_name][$row->column_name] = $row;
+        $this->index();
+        $this->listed = $names = array_diff_key($this->models(), $this->failed);
+        $this->each(fn($class)=>$this->take($class, $names[$class]), array_keys($names));
+        // The models of packages that relations refer to, and theirs.
+        for ($known=[];$new=array_diff(array_keys($this->models), $known);) {
+            $known = array_keys($this->models);
+            foreach ($new as $class) foreach ($this->built($class) as $relation) {
+                if (!$relation instanceof R\Relation) continue;
+                foreach ([$relation->getRelated()::class,$relation instanceof R\BelongsToMany ? $relation->getPivotClass() : null] as $other)
+                    if ($other!==null && !isset($this->models[$other]) && !isset($names[$other]) && !isset($this->failed[$other]) && !str_starts_with($other, 'Illuminate\\') && !(new ReflectionClass($other))->isAbstract()) { $names[$other] = null; $this->each(fn($class)=>$this->take($class, $this->classes[$class][0] ?? null), [$other]); }
+            }
         }
-        foreach (DB::select("select t.relname as table_name, a.attname as column_name from pg_index i join pg_class t on t.oid=i.indrelid join pg_attribute a on a.attrelid=t.oid and a.attnum=i.indkey[0]
-            where i.indisunique and i.indnkeyatts=1 and i.indpred is null and i.indexprs is null and t.relnamespace='public'::regnamespace") as $row) $this->unique[$row->table_name][$row->column_name] = true;
-        $names = [];
-        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root.'/app/Models', FilesystemIterator::SKIP_DOTS)) as $file) {
-            if ($file->getExtension()!=='php') continue;
-            $class = 'App\\'.str_replace('/', '\\', substr((string)$file, strlen($this->root.'/app/'), -4));
-            if (!class_exists($class) || !is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
-            $names[$class] = (string)$file;
-        }
-        // A package's model that the application names, such as a role.
-        foreach (R\Relation::morphMap() as $class) if (!isset($names[$class]) && class_exists($class) && !str_starts_with($class, 'App\\')) $names[$class] = null;
-        ksort($names);
-        $taken = [];
-        foreach ($names as $class=>$file) {
-            $model = new $class;
-            $table = $model->getTable();
-            $found = $columns[$table] ?? null;
-            if ($found===null) { $this->skip($class, 'model', $class, "no table $table"); continue; }
-            $key = $model->getKeyName();
-            if (!is_string($key) || !isset($found[$key])) { $this->skip($class, 'model', $class, 'no single key column'); continue; }
-            if ($model->getConnection()->getName()!==DB::getDefaultConnection()) { $this->skip($class, 'model', $class, 'another connection'); continue; }
-            $name = class_basename($class);
-            if (in_array($name, ['Json','Value','Date','Time','Uuid','Decimal','Condition','Timestamp','Faker','Encrypted'], true)) $name .= 'Model';
-            if (isset($taken[$name])) $name = Str::studly(str_replace('\\', '', substr($class, strlen('App\\Models\\'))));
-            $taken[$name] = true;
-            $this->models[$class] = ['class'=>$class,'name'=>$name,'file'=>$file,'model'=>$model,'table'=>$table,'key'=>$key,'columns'=>$found,
-                'soft'=>in_array(SoftDeletes::class, class_uses_recursive($class), true) ? $model->getDeletedAtColumn() : null,'fields'=>[],'relations'=>[],'items'=>[]];
-        }
-        foreach ($this->models as $class=>$_) $this->fields($class);
+        foreach ($this->catalogs as $name=>$catalog) if ($catalog['driver']==='sqlite') $this->skip("connection $name", 'difference', 'dates', 'laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00 and Eloquent as 2026-03-31 10:20:30: both read either, but a query that compares them as text tells them apart');
+        $several = $this->tenants!==[] || $this->central!==DB::getDefaultConnection();
+        foreach ($this->models as &$model) $model['on'] = $model['named']!==null && ($several || $model['named']!==DB::getDefaultConnection()) ? $model['named'] : null;
+        unset($model);
+        $this->makers();
+        $this->each($this->fields(...));
         // The first pass finds the columns that relations use as keys, which decide other relations' types.
         [$report, $done] = [$this->report, $this->done];
-        foreach ($this->models as $class=>$_) $this->relations($class);
+        $this->each($this->relations(...));
         [$this->report, $this->done] = [$report, $done];
         foreach ($this->models as $class=>&$model) {
             $model['relations'] = [];
             foreach ($model['fields'] as $name=>$field) if (isset($field['key'])) $this->skip($class, 'difference', $name, 'the database lets it be null, but relations use it as their key: a row without it fails to load');
         }
         unset($model);
-        foreach ($this->models as $class=>$_) $this->relations($class);
-        foreach ($this->models as $class=>$m) if ($m['file']) $this->code($class);
-        foreach ($this->models as $class=>$_) $this->factory($class);
-        foreach ($this->models as $class=>$_) $this->hooks($class);
+        $this->each($this->relations(...));
+        $this->each(function (string $class): void { if ($this->models[$class]['file']) $this->code($class); });
+        $this->each($this->factory(...));
+        $this->each($this->hooks(...));
+    }
+
+    // A model whose table is there and that a row can be told by.
+    private function take(string $class, ?string $file): void
+    {
+        $model = new $class;
+        $table = $model->getTable();
+        $named = $model->getConnectionName();
+        try {
+            $place = $this->located($model->getConnection(), $table);
+        } catch (NoRust $e) {
+            $this->skip($class, 'model', $class, $e->getMessage());
+            return;
+        } catch (InvalidArgumentException|PDOException $e) {
+            $this->skip($class, 'model', $class, 'its connection '.($named ?? DB::getDefaultConnection()).': '.strtok($e->getMessage(), "\n"));
+            return;
+        }
+        if ($place===null) { $this->skip($class, 'model', $class, "no table $table"); return; }
+        $key = $model->getKeyName();
+        $whole = null;
+        $types = array_filter(array_map(static fn($column)=>self::TYPES[$column->udt_name] ?? '', $place['columns']), static fn($type)=>in_array($type, ['Uuid','String','i64','i32','i16'], true));
+        if (!is_string($key) || !isset($types[$key])) {
+            // laravel-rust tells a row by one column. Without one, the columns that do are kept apart.
+            $whole = array_values(array_filter(is_array($key) && $key ? $key : $place['keys'][0] ?? [], static fn($one)=>isset($place['columns'][$one])));
+            $key = array_values(array_intersect($whole ?: array_keys(array_filter($place['columns'], static fn($column)=>!$column->nullable)), array_keys($types)))[0] ?? null;
+            if ($key===null) { $this->skip($class, 'model', $class, 'no column that laravel-rust can take as its key'); return; }
+            $this->skip($class, 'difference', 'key', $whole ? 'no single key column: '.implode(' and ', $whole).' tell a row, so one that is there changes and goes by this_row()' : 'no column tells one of its rows from another: rows are created and asked for, never changed or deleted one by one');
+            // MySQL gives no row back from an insert: laravel-rust asks for it by the key.
+            if ($this->catalog($model->getConnection())['driver']==='mysql') $this->skip($class, 'difference', 'create', "on MySQL, the row that create() returns may be another one of the same $key");
+        }
+        $this->models[$class] = ['class'=>$class,'name'=>$this->name($class),'file'=>$file,'model'=>$model,'table'=>$table,'place'=>$place['place'],'named'=>$named,'tenant'=>$place['tenant'],'schema'=>$place['schema'],'key'=>$key,'whole'=>$whole,'columns'=>$place['columns'],'unique'=>$place['unique'],
+            'soft'=>in_array(SoftDeletes::class, class_uses_recursive($class), true) ? $model->getDeletedAtColumn() : null,'fields'=>[],'relations'=>[],'items'=>[]];
+    }
+
+    // The name of a model in Rust: its own, unless another model or Rust has it.
+    private function name(string $class): string
+    {
+        $taken = array_column($this->models, 'name');
+        $base = $name = class_basename($class);
+        if (in_array($name, ['Json','Value','Date','Time','Uuid','Decimal','Condition','Timestamp','Faker','Encrypted'], true)) $name .= 'Model';
+        if (in_array($name, $taken, true) || "App\\Models\\$base"!==$class && isset($this->listed["App\\Models\\$base"])) $name = Str::studly(str_replace('\\', '', str_starts_with($class, 'App\\Models\\') ? substr($class, strlen('App\\Models\\')) : (string)preg_replace('/^App\\\\|\\\\Models(?=\\\\)|\\\\Entities(?=\\\\)/', '', $class)));
+        for ($own=$name, $at=2;in_array($name, $taken, true);$at++) $name = $own.$at;
+        return $name;
+    }
+
+    // The relations of a model: what PHP builds for each method that says it returns one.
+    private function built(string $class): array
+    {
+        if (isset($this->built[$class])) return $this->built[$class];
+        $found = [];
+        foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+            $type = $method->getReturnType();
+            if ($method->isStatic() || $method->getNumberOfRequiredParameters() || !$type instanceof ReflectionNamedType || !is_a($type->getName(), R\Relation::class, true)) continue;
+            if ($method->getNumberOfParameters()) { $found[$method->name] = null; continue; }
+            try {
+                $found[$method->name] = R\Relation::noConstraints(static fn()=>(new $class)->{$method->name}());
+            } catch (Throwable $e) {
+                $found[$method->name] = 'PHP cannot build it without a row: '.strtok($e->getMessage(), "\n");
+            }
+        }
+        return $this->built[$class] = $found;
     }
 
     private function fields(string $class): void
@@ -210,6 +308,9 @@ final class ModelWriter
             $enum = null; $text = false;
             if (is_string($cast)) {
                 $plain = strtolower(explode(':', $cast)[0]);
+                // SQLite and MySQL keep a JSON as text and a boolean as a number: the cast says what it is.
+                if ($column->text && $type==='String' && in_array($plain, ['array','json','object','collection'], true)) $type = 'Json<Value>';
+                if ($column->text && in_array($type, ['i16','i32','i64'], true) && in_array($plain, ['bool','boolean'], true)) $type = 'bool';
                 if (enum_exists($cast)) {
                     if (is_subclass_of($cast, BackedEnum::class) && (string)(new ReflectionEnum($cast))->getBackingType()==='string' && $type==='String') $type = $this->enum($enum = $cast);
                     else $this->skip($class, 'cast', $name, "$cast on a $type column: it keeps the column's type");
@@ -223,6 +324,7 @@ final class ModelWriter
                 elseif (in_array($plain, ['bool','boolean'], true) && $type!=='bool') $this->skip($class, 'cast', $name, "$cast on a $type column: it keeps the column's type");
             }
             $field = isset($this->generated[$name]) ? $name.'_' : $name;
+            if (!preg_match('/^[a-z_]\w*$/i', $field)) $field = 'n'.preg_replace('/\W+/', '_', $field);
             $m['fields'][$name] = ['column'=>$name,'text'=>$text,'zone'=>$column->udt_name==='timestamptz' || config('app.timezone')==='UTC','field'=>$field,'type'=>$type,'nullable'=>(bool)$column->nullable && $name!==$m['key'],'default'=>(bool)$column->has_default || $column->generated,
                 'hidden'=>isset($hidden[$name]) || $type==='PasswordHash' || str_starts_with($type, 'Encrypted'),'enum'=>$enum];
             $this->done('columns');
@@ -249,18 +351,14 @@ final class ModelWriter
     private function relations(string $class): void
     {
         $m = &$this->models[$class];
-        foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
-            $type = $method->getReturnType();
-            if ($method->isStatic() || $method->getNumberOfRequiredParameters() || !$type instanceof ReflectionNamedType || !is_a($type->getName(), R\Relation::class, true)) continue;
-            if ($method->getNumberOfParameters()) { $this->skip($class, 'method', $method->name, 'it makes relations, and is none'); continue; }
+        foreach ($this->built($class) as $name=>$relation) {
+            if ($relation===null) { $this->skip($class, 'method', $name, 'it makes relations, and is none'); continue; }
+            if (is_string($relation)) { $this->skip($class, 'relation', $name, $relation); continue; }
             try {
-                $relation = R\Relation::noConstraints(static fn()=>(new $class)->{$method->name}());
-                $m['relations'][] = $this->relation($class, $method->name, $relation);
+                $m['relations'][] = $this->relation($class, $name, $relation);
                 $this->done('relations');
-            } catch (NoRust $e) {
-                $this->skip($class, 'relation', $method->name, $e->getMessage());
             } catch (Throwable $e) {
-                $this->skip($class, 'relation', $method->name, 'PHP cannot build it without a row: '.strtok($e->getMessage(), "\n"));
+                $this->skip($class, 'relation', $name, self::why($e));
             }
         }
     }
@@ -271,8 +369,9 @@ final class ModelWriter
     {
         $field = &$this->models[$class]['fields'][$column];
         if (!$field['nullable']) return true;
-        if (!isset($this->unique[$this->models[$class]['table']][$column])) return false;
-        return [$field['nullable'], $field['key']] = [false, true];
+        if (!isset($this->models[$class]['unique'][$column])) return false;
+        [$field['nullable'], $field['key']] = [false, true];
+        return true;
     }
 
     // A relation by a column that may be null: its query, which finds nothing for a null.
@@ -282,13 +381,19 @@ final class ModelWriter
         $compared = "$to::".self::ident($column['field']);
         $query = $relation->getQuery()->getQuery();
         if ($query->limit || $query->groups || $query->havings) throw new NoRust('a limit or a group');
-        $where = ["$compared.eq(self.".self::ident($local['field']).($local['type']==='String' || $local['enum'] ? '.clone()' : '').')'];
+        $where = [$compared.($local['nullable'] && !$column['nullable'] ? '.is_in(' : '.eq(').'self.'.self::ident($local['field']).($local['type']==='String' || $local['enum'] ? '.clone()' : '').')'];
         if ($local['nullable'] && $column['nullable']) $where[] = "$compared.is_not_null()";
         if ($soft) $where[] = "$to::".self::ident($related['fields'][$soft]['field']).'.is_null()';
         foreach ($query->wheres as $found) $where[] = $this->whereOf($related, $found);
         $order = $this->orders($related, $query->orders ?? []);
-        $rust = '    pub fn '.self::ident($field)."(&self) -> Builder<$to> {\n        $to::query().filter(".implode(' & ', [...$where,...$filters]).")$order\n    }\n";
+        $rust = '    pub fn '.self::ident($field)."(&self) -> Builder<$to> {\n        ".self::asks($m, $related).".filter(".implode(' & ', [...$where,...$filters]).")$order\n    }\n";
         return ['name'=>$name,'field'=>$field,'method'=>$rust,'model'=>$related['class'],'foreign'=>null];
+    }
+
+    // The query of a related model, which goes to its parent's connection when it names none.
+    private static function asks(array $m, array $related): string
+    {
+        return $related['name'].'::query()'.($m['on']!==null && $related['on']===null ? '.connection('.quote($m['on']).')' : '');
     }
 
     private function orders(array $related, array $orders): string
@@ -308,6 +413,9 @@ final class ModelWriter
         $short = class_basename($relation);
         if ($relation instanceof R\MorphTo) return $this->morphTo($m, $name, $relation);
         $related = $this->models[$relation->getRelated()::class] ?? throw new NoRust('its model '.$relation->getRelated()::class.' is not generated');
+        // PHP runs the query of a model without a connection on its parent's.
+        if (!$relation instanceof R\BelongsTo && !$relation instanceof R\HasOneOrMany && $related['on']!==null && $related['on']!==$m['on']) throw new NoRust("it joins a table of the connection {$related['on']}");
+        if ($relation instanceof R\BelongsTo || $relation instanceof R\HasOneOrMany) foreach ([$relation instanceof R\BelongsTo ? $relation->getOwnerKeyName() : $relation->getLocalKeyName(),$relation->getForeignKeyName()] as $one) if (!is_string($one)) throw new NoRust('its key is several columns');
         $field = Str::snake($name);
         if (isset($m['fields'][$field]) || isset($this->generated[$field])) $field .= '_relation';
         $to = $related['name'];
@@ -336,7 +444,7 @@ final class ModelWriter
             }
         } elseif ($relation instanceof R\BelongsToMany) {
             if ($relation->getPivotColumns()) $this->skip($class, 'difference', $name, 'without its pivot columns: '.implode(', ', $relation->getPivotColumns()));
-            $options[] = 'table = '.quote($relation->getTable());
+            $options[] = 'table = '.quote($this->place($m, $relation->getTable()));
             $options[] = 'foreign_join_key = '.quote($relation->getForeignPivotKeyName());
             $options[] = 'related_join_key = '.quote($relation->getRelatedPivotKeyName());
             if ((new ReflectionProperty($relation, 'pivotWheres'))->getValue($relation) || (new ReflectionProperty($relation, 'pivotWhereIns'))->getValue($relation)) throw new NoRust('it filters its pivot');
@@ -369,7 +477,9 @@ final class ModelWriter
     {
         $type = $m['fields'][$relation->getMorphType()] ?? throw new NoRust("no column {$relation->getMorphType()}");
         $id = $m['fields'][$relation->getForeignKeyName()] ?? throw new NoRust("no column {$relation->getForeignKeyName()}");
-        if ($type['type']!=='String') throw new NoRust("its type is a {$type['type']}");
+        // A morph map of numbers may be kept in a column of numbers.
+        $number = in_array($type['type'], ['i16','i32','i64'], true);
+        if ($type['type']!=='String' && !$number) throw new NoRust("its type is a {$type['type']}");
         $find = ['Uuid'=>'by_uuid','i64'=>'by_id'][$id['type']] ?? throw new NoRust("its key is a {$id['type']}");
         $macros = array_column((new ReflectionProperty(R\MorphTo::class, 'macroBuffer'))->getValue($relation), 'method');
         $trashed = array_intersect($macros, ['withTrashed','withoutGlobalScopes']) || $relation->getQuery()->removedScopes();
@@ -378,12 +488,12 @@ final class ModelWriter
         if (isset($m['fields'][$field]) || isset($this->generated[$field])) $field .= '_relation';
         [$kind, $key] = [self::ident($type['field']), self::ident($id['field'])];
         $some = [];
-        if ($type['nullable']) $some["Some($kind)"] = "self.$kind.as_deref()";
+        if ($type['nullable']) $some["Some($kind)"] = "self.$kind".($number ? '' : '.as_deref()');
         if ($id['nullable']) $some["Some($key)"] = "self.$key";
         $rust = '    pub async fn '.self::ident($field)."(&self) -> laravel::Result<Option<Morphable>> {\n";
         if (count($some)===1) $rust .= '        let '.key($some).' = '.current($some)." else { return Ok(None) };\n";
         elseif ($some) $rust .= '        let ('.implode(', ', array_keys($some)).') = ('.implode(', ', $some).") else { return Ok(None) };\n";
-        $rust .= "        Morphable::$find(".($type['nullable'] ? $kind : "&self.$kind").', '.($id['nullable'] ? $key : "self.$key").', '.($trashed ? 'true' : 'false').").await\n    }\n";
+        $rust .= "        Morphable::$find(".($number ? '&'.($type['nullable'] ? $kind : "self.$kind").'.to_string()' : ($type['nullable'] ? $kind : "&self.$kind")).', '.($id['nullable'] ? $key : "self.$key").', '.($trashed ? 'true' : 'false').").await\n    }\n";
         return ['name'=>$name,'field'=>$field,'method'=>$rust,'model'=>null,'foreign'=>null];
     }
 
@@ -404,7 +514,7 @@ final class ModelWriter
             if (isset($scopes['SoftDeletableHasManyThrough'])) $filters[] = 'laravel::db::col('.quote($through->getDeletedAtColumn()).').is_null()';
         } else {
             [$table, $own, $local, $select, $key] = [$relation->getTable(), $relation->getForeignPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedPivotKeyName(), $relation->getRelatedKeyName()];
-            if ($relation instanceof R\MorphToMany) $filters[] = 'laravel::db::col('.quote($relation->getMorphType()).').eq('.quote($relation->getMorphClass()).')';
+            if ($relation instanceof R\MorphToMany) $filters[] = 'laravel::db::col('.quote($relation->getMorphType()).').eq('.(in_array($this->typeOf($m, $relation->getTable(), $relation->getMorphType()), ['i16','i32','i64'], true) ? (int)$relation->getMorphClass().'i64' : quote((string)$relation->getMorphClass())).')';
             foreach ((new ReflectionProperty(R\BelongsToMany::class, 'pivotWheres'))->getValue($relation) as $where) {
                 [$column, $operator, $expected, $boolean] = $where+[1=>null,2=>null,3=>'and'];
                 if ($expected===null) [$operator, $expected] = ['=',$operator];
@@ -433,8 +543,8 @@ final class ModelWriter
             };
         }
         $order = $this->orders($related, $query->orders ?? []);
-        $rust = '    pub fn '.self::ident($field)."(&self) -> Builder<$to> {\n        let linked = laravel::db::table(".quote($table).')'
-            ."\n            .select([".quote($select)."])\n            .filter(".implode(' & ', $filters).");\n        $to::query()\n            .filter(".implode(' & ', $where).")$order\n    }\n";
+        $rust = '    pub fn '.self::ident($field)."(&self) -> Builder<$to> {\n        let linked = laravel::db::table(".quote($this->place($m, $table)).')'
+            ."\n            .select([".quote($select)."])\n            .filter(".implode(' & ', $filters).");\n        ".self::asks($m, $related)."\n            .filter(".implode(' & ', $where).")$order\n    }\n";
         if ($relation instanceof R\BelongsToMany && $relation->getPivotColumns()) $this->skip($m['class'], 'difference', $name, 'without its pivot columns: '.implode(', ', $relation->getPivotColumns()));
         return ['name'=>$name,'field'=>$field,'method'=>$rust,'model'=>$related['class'],'foreign'=>null];
     }
@@ -493,14 +603,14 @@ final class ModelWriter
 
     // --- PHP of the model ---------------------------------------------------
 
-    private function parse(string $file): array
+    private function parse(string $file, ?string $of = null): array
     {
-        if (isset($this->files[$file])) return $this->files[$file];
+        if (isset($this->files[$file.'#'.$of])) return $this->files[$file.'#'.$of];
         $tree = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($file)) ?? []);
-        $class = (new NodeFinder)->findFirstInstanceOf($tree, T\ClassLike::class);
+        $class = (new NodeFinder)->findFirst($tree, static fn(Node $node)=>$node instanceof T\ClassLike && ($of===null || (string)$node->name===$of));
         $methods = [];
         foreach ($class?->getMethods() ?? [] as $method) $methods[(string)$method->name] = $method;
-        return $this->files[$file] = $methods;
+        return $this->files[$file.'#'.$of] = $methods;
     }
 
     private function code(string $class): void
@@ -517,14 +627,14 @@ final class ModelWriter
                 try {
                     $m['items'][] = $this->scope($m, $rust, $method);
                     $this->done('scopes');
-                } catch (NoRust $e) {
-                    $this->skip($class, 'scope', $name, $e->getMessage());
+                } catch (Throwable $e) {
+                    $this->skip($class, 'scope', $name, self::why($e));
                 }
             } elseif (is_a($return, Illuminate\Database\Eloquent\Casts\Attribute::class, true) || preg_match('/^get\w+Attribute$/', $name)) {
                 try {
                     $this->accessor($m, $name, $method);
-                } catch (NoRust $e) {
-                    $this->skip($class, 'accessor', $name, $e->getMessage());
+                } catch (Throwable $e) {
+                    $this->skip($class, 'accessor', $name, self::why($e));
                 }
             }
             elseif (!in_array($name, [...$relations,'casts','boot','booted'], true) && !is_a($return, R\Relation::class, true)) $this->skip($class, 'method', $name, 'other methods are not translated yet');
@@ -566,8 +676,8 @@ final class ModelWriter
             $m['items'][] = '    /// '.($field ? "What Eloquent shows for `$column`, whose field keeps what the row stores." : "`$column` in Eloquent.")."\n    pub fn ".self::ident($rust).'(&self) -> '.($maybe ? "Option<$kind>" : $kind)." {\n        $value\n    }\n";
             $this->accessors[] = [$m['class'],$column,$m['name'],$rust];
             $this->done('accessors');
-        } catch (NoRust $e) {
-            $why = $e->getMessage();
+        } catch (Throwable $e) {
+            $why = self::why($e);
         }
         if ($set) try {
             if (!$field) throw new NoRust("it stores other columns than $column");
@@ -576,8 +686,8 @@ final class ModelWriter
             [$type, $value] = $this->typed($set->expr, [$set->params[0]->var->name=>[$type,'value.clone()']]);
             $m['setters'][$column] = $this->exact($field, $type, $value);
             $this->done('setters');
-        } catch (NoRust $e) {
-            $this->skip($m['class'], 'setter', $column, $e->getMessage());
+        } catch (Throwable $e) {
+            $this->skip($m['class'], 'setter', $column, self::why($e));
         }
         if ($why!==null) throw new NoRust($why);
     }
@@ -596,8 +706,8 @@ final class ModelWriter
             try {
                 $creating .= $this->set($m, $column, 'const', $value, 'is_none()');
                 $this->done('defaults');
-            } catch (NoRust $e) {
-                $this->skip($class, 'default', $column, $e->getMessage());
+            } catch (Throwable $e) {
+                $this->skip($class, 'default', $column, self::why($e));
             }
         }
         // The factory completes the row before it is saved.
@@ -613,8 +723,8 @@ final class ModelWriter
                         $deeds[$event][0] .= $new; $deeds[$event][1] .= $old;
                         $this->differs($class, $event, $listener);
                         $this->done('observers');
-                    } catch (NoRust $e) {
-                        $this->skip($class, 'events', $event, "$listener: ".$e->getMessage());
+                    } catch (Throwable $e) {
+                        $this->skip($class, 'events', $event, "$listener: ".self::why($e));
                     }
                     continue;
                 }
@@ -635,8 +745,8 @@ final class ModelWriter
                         $this->differs($class, $event, 'a closure');
                     }
                     $this->done('events');
-                } catch (NoRust $e) {
-                    $this->skip($class, 'events', $event, substr((string)$function->getFileName(), strlen($this->root)+1).':'.$function->getStartLine().': '.$e->getMessage());
+                } catch (Throwable $e) {
+                    $this->skip($class, 'events', $event, substr((string)$function->getFileName(), strlen($this->root)+1).':'.$function->getStartLine().': '.self::why($e));
                 }
             }
         }
@@ -656,10 +766,18 @@ final class ModelWriter
             $creating .= "        if draft.get($rust).is_none() {\n            draft.set($rust, $now);\n        }\n";
             if ($stamp==='updated_at') $updating .= "        if !changes.has($rust) {\n            self.".self::ident($field['field'])." = $now;\n        }\n";
         }
-        if ($creating==='' && $updating==='') return;
-        $m['hooks'] = "impl Hooks for $name {\n"
-            .($creating==='' ? '' : "    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {\n$creating        Ok(())\n    }\n")
-            .($updating==='' ? '' : ($creating==='' ? '' : "\n")."    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {\n$updating        Ok(())\n    }\n")."}\n";
+        $ok = "        Ok(())\n"; $deleting = '';
+        // By its key alone, a write of this row would reach others.
+        if ($m['whole']!==null) {
+            $refuses = '        Err(laravel::Error::msg('.quote($m['whole'] ? "a $name has no single key: change or delete it with this_row()" : "a $name has no key: ask for the rows to change or delete with query()")."))\n";
+            [$updating, $deleting] = [[$refuses],$refuses];
+        }
+        $parts = array_filter([
+            $creating==='' ? '' : "    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {\n$creating$ok    }\n",
+            $updating==='' ? '' : (is_array($updating) ? "    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {\n{$updating[0]}    }\n" : "    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {\n$updating$ok    }\n"),
+            $deleting==='' ? '' : "    async fn deleting(&self) -> laravel::Result<()> {\n$deleting    }\n",
+        ]);
+        if ($parts) $m['hooks'] = "impl Hooks for $name {\n".implode("\n", $parts)."}\n";
     }
 
     // The columns that a closure of the application gives to the model it receives.
@@ -672,7 +790,7 @@ final class ModelWriter
 
     private function closure(ReflectionFunction $function): E\Closure
     {
-        if (!str_starts_with((string)$function->getFileName(), $this->root.'/app/')) throw new NoRust('of a package');
+        if (!$this->own((string)$function->getFileName())) throw new NoRust('of a package');
         $tree = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($function->getFileName())));
         return (new NodeFinder)->findFirst($tree, static fn(Node $node)=>$node instanceof E\Closure && $node->getStartLine()===$function->getStartLine() && count($node->params)===1) ?? throw new NoRust('not a closure of the model');
     }
@@ -723,7 +841,7 @@ final class ModelWriter
     {
         if (in_array($field['type'], ['PasswordHash','Encrypted<String>'], true)) throw new NoRust("a {$field['type']}");
         $rust = $this->fit($field, $type, $value);
-        if ($rust==='None') return $rust;
+        if ($rust==='None') return $field['nullable'] ? $rust : throw new NoRust("a null for {$field['column']}, which is never null");
         if ($type==='const' && $field['type']==='String' && !$field['enum']) $rust .= '.to_string()';
         $maybe = $field['nullable'] && ($type[0]==='?' || str_starts_with($type, 'column:?'));
         if ($field['type']==='Json<Value>' && !str_starts_with($type, 'column:')) $rust = $maybe ? "$rust.map(Json)" : "Json($rust)";
@@ -828,11 +946,9 @@ final class ModelWriter
     private function factory(string $class): void
     {
         $m = &$this->models[$class];
-        $file = $this->root.'/database/factories/'.class_basename($class).'Factory.php';
-        $factory = 'Database\\Factories\\'.class_basename($class).'Factory';
-        if (!is_file($file) || !class_exists($factory)) return;
-        $methods = $this->parse($file);
-        $this->self = $factory;
+        if (!isset($this->makers[$class])) return;
+        $methods = $this->making($class);
+        $this->self = $this->makers[$class];
         try {
             $body = $methods['definition']->stmts ?? throw new NoRust('no definition');
             $scope = [];
@@ -853,8 +969,8 @@ final class ModelWriter
             // PHP leaves a column that the definition does not give to the test, or to the database's error.
             $rest = false;
             foreach ($m['fields'] as $name=>$field) if (!$field['nullable'] && !$field['default'] && $name!==$m['key'] && !isset($columns[$name]) && !in_array($name, ['created_at','updated_at'], true)) $rest = true;
-        } catch (NoRust $e) {
-            $this->skip($class, 'factory', $class, $e->getMessage());
+        } catch (Throwable $e) {
+            $this->skip($class, 'factory', $class, self::why($e));
             return;
         }
         $rust = "    fn definition(fake: &mut Faker) -> impl IntoCreate<{$m['name']}> {\n        let _ = &fake;\n$lines        create!({$m['name']} {\n";
@@ -930,19 +1046,19 @@ final class ModelWriter
     private function translated(string $class, string $state): array|string
     {
         if (isset($this->states[$class][$state])) return $this->states[$class][$state];
-        $method = $this->parse($this->root.'/database/factories/'.class_basename($class).'Factory.php')[$state] ?? null;
+        $method = $this->making($class)[$state] ?? null;
         if (!$method) return $this->states[$class][$state] = 'no such state';
         $this->states[$class][$state] = 'it calls itself';
         $kept = [$this->self, $this->async, $this->eager, $this->siblings, $this->shared, $this->bound, $this->known, $this->needs];
         try {
-            $this->self = 'Database\\Factories\\'.class_basename($class).'Factory';
+            $this->self = $this->makers[$class];
             $first = null;
             foreach ([false,true] as $waits) {
                 [$this->async, $this->eager, $this->siblings, $this->shared, $this->bound, $this->needs] = [$waits, false, null, [], null, []];
                 try {
                     return $this->states[$class][$state] = $this->state($this->models[$class], $state, $method, $waits);
-                } catch (NoRust $e) {
-                    $first ??= $e->getMessage();
+                } catch (Throwable $e) {
+                    $first ??= self::why($e);
                 }
             }
             return $this->states[$class][$state] = $first;
@@ -1082,8 +1198,7 @@ final class ModelWriter
     private function stated(string $class, E\MethodCall $call, array $scope): array
     {
         $name = $call->name instanceof Node\Identifier ? (string)$call->name : throw new NoRust('a dynamic method');
-        $file = $this->root.'/database/factories/'.class_basename($class).'Factory.php';
-        $method = is_file($file) ? $this->parse($file)[$name] ?? null : null;
+        $method = $this->making($class)[$name] ?? null;
         if (!$method) throw new NoRust("it calls $name()");
         $given = [];
         foreach ($call->args as $at=>$arg) {
@@ -1141,7 +1256,7 @@ final class ModelWriter
             try {
                 if ($parent = $this->parent($item->value, $scope)) {
                     [$class, $value, $more, $owner] = $parent;
-                    if (!is_file($this->root.'/database/factories/'.class_basename($class).'Factory.php')) throw new NoRust("$class has no factory");
+                    if (!isset($this->makers[$class])) throw new NoRust("$class has no factory");
                     $columns[$name] = [self::ident($this->parentField($m, $name, $class, $owner)), $value];
                     $needs = [...$needs,...$more];
                 } else {
@@ -1264,7 +1379,7 @@ final class ModelWriter
         if ($at instanceof E\StaticCall && $at->class instanceof Node\Name && $at->name instanceof Node\Identifier) {
             $class = in_array(strtolower((string)$at->class), ['self','static'], true) ? $this->self : (string)$at->class;
             // \Database\Factories\XFactory::new()
-            if ((string)$at->name==='new' && preg_match('/^Database\\\\Factories\\\\(\w+)Factory$/', $class, $made)) foreach ($this->models as $one=>$_) if (class_basename($one)===$made[1]) { $class = $one; $at = new E\StaticCall(new Node\Name\FullyQualified($one), 'factory', $at->args); break; }
+            if ((string)$at->name==='new' && ($one=array_search($class, $this->makers, true))!==false) { $class = $one; $at = new E\StaticCall(new Node\Name\FullyQualified($one), 'factory', $at->args); }
             if (!isset($this->models[$class])) return null;
             if ((string)$at->name==='factory') return $calls && !$at->args ? $this->created($class, $calls, $scope) : null;
             array_unshift($calls, new E\MethodCall(new E\Variable('query'), $at->name, $at->args));
@@ -1756,12 +1871,12 @@ final class ModelWriter
             if ($this->async && isset($this->models[(string)$x->class]) && method_exists((string)$x->class, $name) && !in_array($name, ['factory','query'], true) && (new ReflectionMethod((string)$x->class, $name))->getDeclaringClass()->name===(string)$x->class) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
             if (in_array($on, ['self','static'], true)) return $this->inlined($this->self, $name, $args, $scope) ?? $no();
             if ($found = $this->queried($x)) return $found;
-            if (str_starts_with((string)$x->class, 'App\\') && !is_subclass_of((string)$x->class, Model::class)) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
+            if ($this->mine((string)$x->class) && !is_subclass_of((string)$x->class, Model::class)) return $this->inlined((string)$x->class, $name, $args, $scope) ?? $no();
             $no();
         }
         if ($found = $this->queried($x)) return $found;
         // app(Service::class)->method(): its code, when it is only expressions.
-        if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && $x->var instanceof E\FuncCall && $x->var->name instanceof Node\Name && class_basename((string)$x->var->name)==='app' && count($x->var->args)===1 && is_string($service=$this->quietly($x->var->args[0]->value)[0] ?? null) && str_starts_with($service, 'App\\') && class_exists($service)) return $this->inlined($service, (string)$x->name, array_map(static fn($arg)=>$arg->value, $x->args), $scope) ?? $no();
+        if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && $x->var instanceof E\FuncCall && $x->var->name instanceof Node\Name && class_basename((string)$x->var->name)==='app' && count($x->var->args)===1 && is_string($service=$this->quietly($x->var->args[0]->value)[0] ?? null) && class_exists($service) && $this->mine($service)) return $this->inlined($service, (string)$x->name, array_map(static fn($arg)=>$arg->value, $x->args), $scope) ?? $no();
         if (!$x instanceof E\MethodCall || !$x->name instanceof Node\Identifier) $no($why==='not a constant' ? null : $why);
         $name = (string)$x->name;
         if ($x->var instanceof E\Variable && $x->var->name==='this') return $this->inlined($this->self, $name, array_map(static fn($arg)=>$arg->value, $x->args), $scope) ?? $no();
@@ -2096,7 +2211,7 @@ final class ModelWriter
         if (str_starts_with($type, 'decimal:')) [$type, $value] = $this->number($type);
         $local = self::ident(Str::snake($x->var->name));
         $old = $scope[$x->var->name] ?? null;
-        $scope[$x->var->name] = [$type, in_array(ltrim($type, '?'), ['str','json','zoned'], true) || str_starts_with(ltrim($type, '?'), 'model:') || str_starts_with($type, 'column:') ? "$local.clone()" : $local];
+        $scope[$x->var->name] = [$type, in_array(ltrim($type, '?'), ['str','json','zoned','decimal'], true) || str_starts_with(ltrim($type, '?'), 'model:') || str_starts_with($type, 'column:') ? "$local.clone()" : $local];
         if ($again && $old && $old[0]===$type) return "$local = $value; ";
         return 'let '.($again ? 'mut ' : '')."$local = $value; ";
     }
@@ -2114,7 +2229,7 @@ final class ModelWriter
         if ($this->label && ($found=$this->test($x, $scope))!==null) return $found;
         if ($x instanceof E\BooleanNot) return '!('.$this->condition_($x->expr, $scope).')';
         if ($x instanceof E\BinaryOp\BooleanAnd || $x instanceof E\BinaryOp\BooleanOr) return '('.$this->condition_($x->left, $scope).($x instanceof E\BinaryOp\BooleanAnd ? ' && ' : ' || ').$this->condition_($x->right, $scope).')';
-        if ($x instanceof E\Instanceof_ && $x->class instanceof Node\Name && ($on=$this->typed($x->expr, $scope))[0]==='morph' && isset($this->models[(string)$x->class])) return "{$on[1]}.kind == ".quote($this->models[(string)$x->class]['model']->getMorphClass());
+        if ($x instanceof E\Instanceof_ && $x->class instanceof Node\Name && ($on=$this->typed($x->expr, $scope))[0]==='morph' && isset($this->models[(string)$x->class])) return "{$on[1]}.kind == ".quote((string)$this->models[(string)$x->class]['model']->getMorphClass());
         if ($x instanceof E\BinaryOp && ($sign=$x->getOperatorSigil()) && in_array($sign, ['<','<=','>','>='], true)) {
             [$left, $right] = [$this->typed($x->left, $scope), $this->typed($x->right, $scope)];
             if (($left[0]==='int' || is_int($left[1])) && ($right[0]==='int' || is_int($right[1]))) return "{$left[1]} $sign {$right[1]}";
@@ -2323,6 +2438,8 @@ final class ModelWriter
             $type==='key' && in_array($column, ['i64','i32'], true)=>"$value.id".($column==='i32' ? '.and_then(|id| i32::try_from(id).ok())' : '').'.expect("a model with a number for its key")',
             $type==='password' && $column==='PasswordHash'=>$value,
             $type==='str' && $column==='String'=>$value,
+            // The morph name of a model, in a column of numbers.
+            $type==='str' && in_array($column, ['i64','i32','i16'], true) && str_ends_with($value, '.kind.to_string()')=>substr($value, 0, -12).".parse::<$column>().expect(\"a morph name that is a number\")",
             $type==='str' && $field['enum']!==null=>"serde_json::from_value::<$column>(json!($value)).expect(\"a case\")",
             $type==='uuid' && $column==='Uuid', $type==='bool' && $column==='bool', $type==='json' && $column==='Json<Value>', $type==='int' && $column==='i64', $type==='date' && $column==='Date'=>$value,
             $type==='str' && $column==='Uuid', $type==='str' && $column==='Date', $type==='str' && $column==='Time'=>"$value.parse::<$column>().expect(\"a ".strtolower($column).'")',
@@ -2424,6 +2541,7 @@ final class ModelWriter
         unset($m);
         $this->put($output.'/dates.rs', strtr(file_get_contents(__DIR__.'/models/dates.rs'), ['APP_TIMEZONE_NAME'=>config('app.timezone')]));
         $this->put($output.'/fake.rs', file_get_contents(__DIR__.'/models/fake.rs'));
+        $this->connections($output);
         if (!is_dir($output.'/models')) mkdir($output.'/models');
         $mods = $uses = '';
         foreach ($this->models as $class=>$m) {
@@ -2452,7 +2570,7 @@ final class ModelWriter
     private function morphable(): string
     {
         $aliases = [];
-        foreach (R\Relation::morphMap() as $alias=>$class) if (isset($this->models[$class])) $aliases[$class][] = $alias;
+        foreach (R\Relation::morphMap() as $alias=>$class) if (isset($this->models[$class])) $aliases[$class][] = (string)$alias;
             else $this->skip($class, 'morph', $alias, 'its model is not generated');
         ksort($aliases);
         $find = function (string $type) use ($aliases): string {
@@ -2483,7 +2601,7 @@ final class ModelWriter
             $column = isset($m['fields']['uuid']) ? 'uuid' : $m['key'];
             if ($m['fields'][$column]['type']!=='Uuid') continue;
             $uuid = 'model.'.self::ident($m['fields'][$column]['field']).($m['fields'][$column]['nullable'] ? '.expect("a uuid")' : '');
-            $rust .= "\nimpl From<&{$m['name']}> for Morphed {\n    fn from(model: &{$m['name']}) -> Self {\n        Self { kind: ".quote($m['model']->getMorphClass()).", uuid: $uuid, id: ".(in_array($m['fields'][$m['key']]['type'], ['i64','i32','i16'], true) ? 'Some(i64::from(model.'.self::ident($m['fields'][$m['key']]['field']).'))' : 'None')." }\n    }\n}\n";
+            $rust .= "\nimpl From<&{$m['name']}> for Morphed {\n    fn from(model: &{$m['name']}) -> Self {\n        Self { kind: ".quote((string)$m['model']->getMorphClass()).", uuid: $uuid, id: ".(in_array($m['fields'][$m['key']]['type'], ['i64','i32','i16'], true) ? 'Some(i64::from(model.'.self::ident($m['fields'][$m['key']]['field']).'))' : 'None')." }\n    }\n}\n";
         }
         return $rust;
     }
@@ -2491,14 +2609,15 @@ final class ModelWriter
     private function model(array $m): string
     {
         $name = $m['name'];
-        $options = ['table = '.quote($m['table'])];
+        $options = ['table = '.quote($m['place'])];
+        if ($m['on']!==null) $options[] = 'connection = '.quote($m['on']);
         $route = $m['model']->getRouteKeyName();
         if ($route!==$m['key'] && isset($m['fields'][$route]) && !$m['fields'][$route]['nullable']) $options[] = 'route_key = '.quote($m['fields'][$route]['field']);
-        elseif ($route!==$m['key']) $this->skip($m['class'], 'difference', 'route key', "$route can be null, so laravel-rust routes by the key");
+        elseif ($route!==$m['key'] && $m['whole']===null) $this->skip($m['class'], 'difference', 'route key', "$route can be null, so laravel-rust routes by the key");
         try { $morph = $m['model']->getMorphClass(); } catch (Throwable) { $morph = $m['class']; }
-        if ($morph!==Str::snake($name)) $options[] = 'morph = '.quote($morph);
+        if ((string)$morph!==Str::snake($name)) $options[] = 'morph = '.quote((string)$morph);
         if (isset($m['hooks'])) $options[] = 'hooks';
-        $body = "/// `{$m['class']}`\n#[model(".implode(', ', $options).")]\npub struct $name {\n";
+        $body = "/// `{$m['class']}`".($m['on']!==null ? ", on the connection `{$m['on']}`: see `connections`" : ($m['tenant'] ? ', in the schema of a tenant: see `connections`' : ''))."\n#[model(".implode(', ', $options).")]\npub struct $name {\n";
         foreach ($m['fields'] as $column=>$field) {
             if ($column===$m['key'] && $column!=='id') $body .= "    #[key]\n";
             if ($field['field']!==$column) $body .= '    #[column('.quote($column).")]\n";
@@ -2510,6 +2629,10 @@ final class ModelWriter
         $body .= "}\n";
         $items = [...array_column($m['relations'], 'method'),...$m['items']];
         if ($m['soft']) $items = ['    /// `SoftDeletes`: laravel-rust has none, so a query asks for the rows that are not deleted.'."\n    pub fn not_deleted() -> Condition {\n        $name::".self::ident($m['fields'][$m['soft']]['field']).".is_null()\n    }\n",...$items];
+        if ($m['whole']) {
+            $by = array_map(function (string $column) use ($m, $name): string { $field = $m['fields'][$column] ?? throw new NoRust("no column $column"); $own = self::ident($field['field']); return "$name::$own.eq(".(in_array($field['type'], ['Uuid','i64','i32','i16','bool'], true) || isset($field['enum']) ? '' : '&')."self.$own)"; }, $m['whole']);
+            $items = ['    /// The query of this row alone, by the columns that tell it: laravel-rust has no key of several, and'."\n    /// `update`, `delete`, `fresh` and `refresh` go by one.\n    pub fn this_row(&self) -> Builder<Self> {\n        Self::query().filter(".implode(' & ', $by).")\n    }\n",...$items];
+        }
         if ($items) $body .= "\nimpl $name {\n".implode("\n", $items)."}\n";
         if (isset($m['hooks'])) $body .= "\n".$m['hooks'];
         if (isset($m['factory'])) $body .= "\n".$m['factory'];
@@ -2533,14 +2656,27 @@ final class ModelWriter
 use Illuminate\Support\Facades\DB;
 
 // Laravel's own handler prints an exception and ends as if nothing had happened.
+$failed = [];
 try {
-    $writer = new ModelWriter($root);
-    $writer->read();
-    $writer->write($output);
+    do {
+        $writer = new ModelWriter($root, $failed, $central);
+        try {
+            $writer->read();
+            $writer->write($output);
+            $again = false;
+        } catch (Failed $e) {
+            $why = $e->getPrevious();
+            $failed[$e->class] = $why::class.': '.strtok($why->getMessage(), "\n")." at ".basename($why->getFile()).":{$why->getLine()}";
+            fwrite(STDERR, "{$e->class}: {$failed[$e->class]}\n");
+            $again = true;
+        }
+    } while ($again);
 } catch (Throwable $e) {
-    fwrite(STDERR, $e::class.': '.$e->getMessage()."\n  at {$e->getFile()}:{$e->getLine()}\n");
+    $ended = $e::class.': '.$e->getMessage()." at {$e->getFile()}:{$e->getLine()}";
     exit(1);
 }
+$ended = null;
 exec('rustfmt --edition 2024 '.implode(' ', array_map(escapeshellarg(...), array_filter($writer->written, static fn($path)=>basename($path)!=='mod.rs'))).' 2>/dev/null');
 $left = array_count_values(array_column($writer->report, 'kind'));
 echo json_encode(['translated'=>json_decode(file_get_contents($output.'/report.json'), true)['translated'],'left'=>$left], JSON_PRETTY_PRINT), "\n";
+if ($failed) exit(1);
