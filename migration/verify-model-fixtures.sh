@@ -93,6 +93,11 @@ for driver in "${@:-pgsql}"; do
     # A model that fails leaves out itself alone, and the report and the exit code say so.
     printf '<?php\nnamespace App\\Models;\nclass Broken extends \\Illuminate\\Database\\Eloquent\\Model { public function __construct() { throw new \\LogicException("no"); } }\n' > "$work/app/app/Models/Broken.php"
     if php "$root/migration/models.php" "$work/app" "$work/broken" > /dev/null 2>&1; then echo "a model that fails ended well" >&2; exit 1; fi
+    # One that PHP cannot load does too.
+    printf '<?php\nnamespace App\\Models;\nclass Broken extends \\Illuminate\\Database\\Eloquent\\Model { public function save(int $other) {} }\n' > "$work/app/app/Models/Broken.php"
+    if php "$root/migration/models.php" "$work/app" "$work/unloaded" > /dev/null 2>&1; then echo "a model that does not load ended well" >&2; exit 1; fi
+    grep -q 'must be compatible' "$work/unloaded/report.json"
+    diff -r -x report.json "$work/broken" "$work/unloaded"
     rm "$work/app/app/Models/Broken.php"
     php -r '[$broken, $report] = array_map(fn($file)=>json_decode(file_get_contents($file), true), array_slice($argv, 1));
         if ($broken["translated"]!==$report["translated"] || !array_filter($broken["left"], fn($one)=>$one["kind"]==="failed" && $one["model"]==="App\\Models\\Broken" && str_contains($one["why"], "LogicException: no"))) exit(1);' "$work/broken/report.json" "$out/report.json"

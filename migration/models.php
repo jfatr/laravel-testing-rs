@@ -22,7 +22,7 @@ use PhpParser\{ConstExprEvaluator, Node, NodeFinder, NodeTraverser, ParserFactor
 use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T};
 use PhpParser\NodeVisitor\NameResolver;
 
-$given = array_slice($argv, 1); $boot = null;
+$given = array_slice($argv, 1); $boot = null; $folder = getcwd();
 require __DIR__.'/models/trust.php';
 // models --safe OUT NAME...: which of those names a test may count on.
 if (($given[0] ?? '')==='--safe') {
@@ -62,7 +62,17 @@ $ended = 'PHP stopped before it finished';
 register_shutdown_function(static function () use (&$ended, $output): void {
     if ($ended===null) return;
     $last = error_get_last();
-    if ($last && in_array($last['type'], [E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR], true)) $ended = "{$last['message']} at {$last['file']}:{$last['line']}";
+    if ($last && in_array($last['type'], [E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR], true)) {
+        $ended = "{$last['message']} at {$last['file']}:{$last['line']}";
+        // A class that PHP cannot even load ends the process: another one goes on without it.
+        $class = isset($GLOBALS['writer']) ? $GLOBALS['writer']->classOf($last['file']) : null;
+        if ($class!==null && !isset($GLOBALS['failed'][$class])) {
+            putenv('LARAVEL_TEST_MODELS_FAILED='.json_encode([$class=>strtok($last['message'], "\n").' at '.basename($last['file']).":{$last['line']}"]+$GLOBALS['failed'], JSON_INVALID_UTF8_SUBSTITUTE));
+            chdir($GLOBALS['folder']);
+            passthru(implode(' ', array_map(escapeshellarg(...), [PHP_BINARY,'-d','memory_limit='.ini_get('memory_limit'),...$GLOBALS['argv']])), $code);
+            exit($code);
+        }
+    }
     file_put_contents($output.'/report.json', json_encode(['error'=>$ended,'translated'=>(object)[],'accessors'=>[],'left'=>[]], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE));
     fwrite(STDERR, "$ended\n");
     exit(1);
@@ -3091,7 +3101,7 @@ final class ModelWriter
 use Illuminate\Support\Facades\DB;
 
 // Laravel's own handler prints an exception and ends as if nothing had happened.
-$failed = [];
+$failed = json_decode((string)getenv('LARAVEL_TEST_MODELS_FAILED'), true) ?: [];
 try {
     do {
         $writer = new ModelWriter($root, $failed, $central);

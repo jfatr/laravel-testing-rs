@@ -47,8 +47,10 @@ trait Found
         ksort($files);
         foreach (array_keys($files) as $file) {
             $text = (string)file_get_contents($file);
-            if (!preg_match('/^\s*(?:(?:final|abstract|readonly)\s+)*class\s+(\w+)(?:\s+extends\s+([\w\\\\]+))?/m', $text, $of)) continue;
-            $space = preg_match('/^\s*namespace\s+([\w\\\\]+)\s*[;{]/m', $text, $at) ? $at[1].'\\' : '';
+            // At the start of its line, or else after an attribute or another statement.
+            $class = '(?:(?:final|abstract|readonly)\s+)*class\s+(\w+)(?:\s+extends\s+([\w\\\\]+))?';
+            if (!preg_match("/^\\s*$class/m", $text, $of) && !preg_match("/[;{}\\]]\\s*$class/", $text, $of)) continue;
+            $space = preg_match('/^(?:\s*<\?php)?\s*namespace\s+([\w\\\\]+)\s*[;{]/m', $text, $at) ? $at[1].'\\' : '';
             $names = [];
             preg_match_all('/^\s*use\s+([\w\\\\]+)(?:\s+as\s+(\w+))?\s*;/m', $text, $uses, PREG_SET_ORDER);
             foreach ($uses as $use) $names[$use[2] ?? class_basename($use[1])] = ltrim($use[1], '\\');
@@ -61,6 +63,13 @@ trait Found
             }
             $this->classes[$space.$of[1]] ??= [$file,$parent,$names];
         }
+    }
+
+    // The class that a file of the application declares.
+    public function classOf(string $file): ?string
+    {
+        foreach ($this->classes as $class=>[$own]) if ($own===$file) return (string)$class;
+        return null;
     }
 
     // The application's classes that extend one, themselves or by others.
@@ -81,6 +90,7 @@ trait Found
     {
         $own = $names = [];
         foreach ($this->children(Model::class) as $class) {
+            if (isset($this->failed[$class])) continue;
             try {
                 if (!class_exists($class) || (new ReflectionClass($class))->isAbstract()) continue;
             } catch (Throwable $e) {
