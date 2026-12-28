@@ -34,6 +34,7 @@ final class BrowserCompiler
     // LARAVEL_TEST_BROWSER_SERVER=case: the PHP process of the case serves the application, with
     // its fakes and its open transaction, so nothing of the test has to cross to another process.
     public readonly bool $served;
+    public int $blocks=0; // branches and loops around what is being written
     public int $visits=0; // pages that the test has opened
     public ?string $pageKind=null; // whether the variable of the page is what visit() gives or what a step gives
 
@@ -203,7 +204,7 @@ final class BrowserCompiler
     public function begin(array $hooks, E\Closure $body, array $cleanup): array
     {
         $this->page = $this->pageKind = null;
-        $this->visits = 0;
+        $this->visits = $this->blocks = 0;
         $this->objects = [];
         $this->setup = [];
         $this->routes = [];
@@ -911,7 +912,7 @@ final class BrowserCompiler
             }
             $frontend = $nextFrontend;
             // Each visit() of Pest has a browser context of its own: the second one is nobody's session.
-            $isApart=$this->served && !$frontend && ($this->visits>0 || $this->hosts() && $path!==null && str_starts_with($path,'&browser_string('));
+            $isApart=$this->served && !$frontend && ($this->visits>0 || $this->blocks || $this->hosts() && $path!==null && str_starts_with($path,'&browser_string('));
             $out[]='let page = browser.'.($frontend?'visit_frontend':($isApart?'visit_at':'visit')).'('.$target.').await;';
             $out[]='let _pest_desktop = browser.pest_desktop(&page).await?;';
             $page=$dest;
@@ -1436,6 +1437,13 @@ final class BrowserCompiler
             if(str_starts_with($method,'assert'))$checks++;
             if ($method==='assertPathIs' && $args[0] instanceof S\String_ && str_contains($args[0]->value,'*')) {
                 $out[]=$this->awaitPattern('location.pathname',lit($args[0]));
+                continue;
+            }
+            if ($method==='assertUrlIs' && $this->served && !$args[0] instanceof S\String_) {
+                $this->written=[];
+                $step=$this->computedLocation($method,$this->computed($args[0]));
+                $out[]=$this->withValues($step,$input);
+                $this->written=null;
                 continue;
             }
             if($method==='assertUrlIs'){

@@ -41,6 +41,9 @@ trait UnitNative
     private const FILE_READERS = ['allFiles','files','directories','get','exists','missing','isFile','isDirectory','isReadable',
         'glob','lines','json','hash','size','lastModified','extension','name','basename','dirname','mimeType','type'];
 
+    // What needs the test itself, or the scope where the closure is written.
+    private const NOT_KEPT = ['expect','visit','test','it','extract','get_defined_vars','func_get_args','func_get_arg','func_num_args','eval','exit','die'];
+
     private int $fuseFloor = 0;
     private array $issued = [];
 
@@ -104,13 +107,27 @@ trait UnitNative
         return false;
     }
 
+    // The closure of a case that serves its application, as PHP has it: a request, an event or a fake can call it
+    // while Rust waits for the browser. It takes no page and makes no check that the test has to count.
+    private bool $isKept = false;
+    private function keptClosure(E\Closure|E\ArrowFunction $fn): ?string
+    {
+        $this->isKept=true;
+        try { return $this->nativeClosure($fn); } finally { $this->isKept=false; }
+    }
+
     private function nativeClosure(E\Closure|E\ArrowFunction $fn): ?string
     {
-        if ($this->browser || $fn->byRef || $fn->attrGroups) return null;
-        $captured=[];
+        if ($this->browser && !$this->isKept || $fn->byRef || $fn->attrGroups) return null;
+        $captured=$shared=[];
         if ($fn instanceof E\Closure) {
             foreach ($fn->uses as $use) {
-                if ($use->byRef || !isset($this->variables[$use->var->name])) return null;
+                if (!isset($this->variables[$use->var->name])) return null;
+                if ($use->byRef) {
+                    // The variable of the test and that of the closure are the same property of a PHP object.
+                    if (!$this->isKept || !str_starts_with($this->references[$use->var->name] ?? '','_promoted_')) return null;
+                    $shared[$use->var->name]=true;
+                }
                 $captured[$use->var->name]=true;
             }
         } else {
@@ -126,8 +143,8 @@ trait UnitNative
         $setup='';
         $values=[];
         foreach (array_keys($captured) as $name) {
-            $setup.='$'.$name.' = $args['.count($values).']; ';
-            $values[]=$this->localValue($name);
+            $setup.='$'.$name.(isset($shared[$name]) ? ' = &$args['.count($values).']->value; ' : ' = $args['.count($values).']; ');
+            $values[]=isset($shared[$name]) ? $this->references[$name].'.clone()' : $this->localValue($name);
         }
         if ($self) {
             $this->context=true;
@@ -510,7 +527,7 @@ trait UnitNative
             if ($n instanceof S\String_ && isset($this->helpers[ltrim($n->value,'\\')])) return null;
             // Other passes mark nodes with lowerings that only Rust applies, such as a projected
             // capture that moved a statement of the body into the loop. Keep any such node in Rust.
-            if (array_diff_key($n->getAttributes(),self::NATIVE_ATTRIBUTES)) return null;
+            if (array_diff_key($n->getAttributes(),self::NATIVE_ATTRIBUTES,$this->isKept ? ['projectScope'=>1,'resolvedName'=>1,'namespacedName'=>1] : [])) return null;
             if ($n instanceof E\Variable) {
                 if (!is_string($n->name) || in_array($n->name,['GLOBALS','_SERVER','_ENV','_GET','_POST','_SESSION'],true)) return null;
                 if ($n->name==='this') $self=true;
@@ -529,11 +546,18 @@ trait UnitNative
                     $names[$called]='TemporaryFiles::nativeWrite';
                 } elseif ($called==='tempnam') {
                     if (!called($n->args[0]->value ?? null,['sys_get_temp_dir'])) return null;
-                } elseif (!preg_match(self::NATIVE_FUNCTIONS,strtolower($called))) return null;
+                } elseif ($this->isKept ? in_array(strtolower($called),self::NOT_KEPT,true) : !preg_match(self::NATIVE_FUNCTIONS,strtolower($called))) return null;
             } elseif ($n instanceof E\MethodCall || $n instanceof E\NullsafeMethodCall) {
                 // $case->$method() runs through the guard of the regular translation.
                 if (self::enumMethod($n)) continue;
                 if (!$n->name instanceof Identifier) return null;
+                if ($this->isKept) {
+                    if (preg_match('/^(?:assert|expect|visit$|markTest|fail$)/i',(string)$n->name)) return null;
+                    // The case can only call what its own class can.
+                    if ($n instanceof E\MethodCall && self::isTestCase($n->var) && $n->getAttribute('projectScope')!==null &&
+                        !$this->contextMethod((string)$n->name)) return null;
+                    continue;
+                }
                 if ($n->var instanceof E\Variable && $n->var->name==='this') return null;
                 if (preg_match('/^(?:assert|expect|should|mock|spy|partialMock|artisan|fake$|persistentFake|dispatch|call$|bindTo|newInstanceWithoutConstructor)/i',(string)$n->name)) return null;
             } elseif ($n instanceof E\StaticCall || $n instanceof E\New_ || $n instanceof E\ClassConstFetch ||
@@ -552,6 +576,10 @@ trait UnitNative
                 // File reads, never its writes, which only the guarded functions may do.
                 if ($class==='\Illuminate\Support\Facades\File' && $n instanceof E\StaticCall && $n->name instanceof Identifier &&
                     in_array((string)$n->name,self::FILE_READERS,true)) continue;
+                if ($this->isKept) {
+                    if ($n instanceof E\StaticCall && (!$n->name instanceof Identifier || preg_match('/^(?:assert|expect|fail$)/i',(string)$n->name))) return null;
+                    continue;
+                }
                 if (!preg_match(self::NATIVE_CLASSES,$class)) return null;
                 // Http::fake() only registers responses. Its recorder answers for PHP and for Rust.
                 if ($class==='\Illuminate\Support\Facades\Http' && $n instanceof E\StaticCall && $n->name instanceof Identifier && (string)$n->name==='fake') continue;

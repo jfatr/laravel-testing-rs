@@ -275,6 +275,11 @@ trait BrowserOperations
         $given=$own='';
         foreach ($this->written as $id=>[$x,$isNumber]) {
             $code=$value($x);
+            if ($isNumber===null) {
+                $given.='let Int(_'.$id.') = '.$code.' else { return Err("expected a whole number for the browser".into()); }; let _'.$id.' = usize::try_from(_'.$id.')?; ';
+                $own.='let '.$id.' = _'.$id.'; ';
+                continue;
+            }
             $given.='let _'.$id.' = '.($isNumber ? 'match '.$code.' { value @ (Text(_) | Int(_) | Float(_)) => String::from_utf8(value.concat_bytes()?)?, '.
                 '_ => return Err("expected a text or a number for the browser".into()) }' : 'browser_string('.$code.')?').'; ';
             $own.='let '.$id.' = _'.$id.'.clone(); ';
@@ -454,7 +459,12 @@ trait BrowserOperations
             if ($method==='assertDontSeeIn') $handle.='.get_by_text('.$get(0).', false)';
             $count=$this->driver("TestApp::locator_count(&$handle).await");
             if ($method==='assertCount') $count.='.min(100)';
-            return 'hold_eq!('.$count.', '.($method==='assertCount'?$this->integer($args[0]):'0').');';
+            $wanted='0';
+            if ($method==='assertCount' && $this->written!==null && !$args[0] instanceof S\Int_ && !$args[0] instanceof E\UnaryMinus && !$args[0] instanceof S\String_) {
+                $wanted='browser_count_'.count($this->written);
+                $this->written[$wanted]=[$args[0],null];
+            } elseif ($method==='assertCount') $wanted=$this->integer($args[0]);
+            return 'hold_eq!('.$count.', '.$wanted.');';
         }
         if (in_array($method,['assertChecked','assertNotChecked','assertSeeIn'],true)) {
             [$read,$want]=match($method) {

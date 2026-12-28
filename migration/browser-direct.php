@@ -88,7 +88,7 @@ trait BrowserDirectEngine
         // Its first line only names the test.
         $title=substr($rust,0,strpos($rust,"\n"));
         [$code,$texts,$written]=self::withoutTexts(substr($rust,strlen($title)));
-        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1) return 'a second tab';
+        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
         $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
@@ -119,6 +119,19 @@ trait BrowserDirectEngine
         }
         $rust=$title.preg_replace_callback('/@(\d+)@/',static fn($at)=>$written[(int)$at[1]],$code);
         return null;
+    }
+
+    // Whether a visit is inside of a loop.
+    private static function repeatsVisit(string $code): bool
+    {
+        if (!preg_match_all('/\b(?:for|while|loop)\b[^{};]*\{|[{}]|\bbrowser\.visit(?:_frontend|_at)?\(/',$code,$found)) return false;
+        $open=[];
+        foreach ($found[0] as $token) {
+            if ($token==='}') array_pop($open);
+            elseif (str_ends_with($token,'{')) $open[]=$token!=='{';
+            elseif (in_array(true,$open,true)) return true;
+        }
+        return false;
     }
 
     // Rust without the content of its strings, each in the place of a number, their content, and as they were.

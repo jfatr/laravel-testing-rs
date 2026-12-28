@@ -27,6 +27,12 @@ trait UnitProjectMethods
         return $this->browser!==null && $this->browser->served;
     }
 
+    // The recorders of the fakes are here, and not in the process of another server.
+    private function otherProcess(): bool
+    {
+        return $this->browser!==null && !$this->browser->served && $this->browser->visited();
+    }
+
     // pest()->extend(A::class)->use(B::class)->in('Browser') and uses(A::class, B::class)->in('Browser').
     private function indexCaseClasses(E $x, array $imports, string $path): void
     {
@@ -767,11 +773,18 @@ trait UnitProjectMethods
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='each' && count($x->args)===1 && ($x->args[0] ?? null) instanceof Arg &&
             (called($x->var,['collect']) || ($x->var instanceof E\MethodCall || $x->var instanceof E\StaticCall) && $x->var->name instanceof Identifier &&
-                in_array((string)$x->var->name,$x->var instanceof E\StaticCall ? ['all'] : ['get'],true)) && ($closure=$this->boundClosure($x->args[0]->value))) {
+                in_array((string)$x->var->name,$x->var instanceof E\StaticCall ? ['all'] : ['get'],true)) && ($closure=$this->boundClosure($x->args[0]->value,
+                (new PhpParser\NodeFinder)->findFirst([$x->args[0]->value],static fn($n)=>called($n,['expect']))!==null))) {
             // A callback that gives false stops, and one that gives the page or nothing goes on.
             $returns = (new PhpParser\NodeFinder)->findInstanceOf($closure['fn']->stmts,T\Return_::class);
-            must(count($closure['fn']->params)<=2 && (!array_filter($returns,static fn($return)=>$return->expr!==null) ||
-                $this->returnsPage($closure['fn'],$closure['pages'],1)),$x,'what the callback of each() gives');
+            $expects = static function ($return): bool {
+                for ($base=$return->expr; $base instanceof E\MethodCall || $base instanceof E\PropertyFetch; $base=$base->var);
+                return $base===null || called($base,['expect']);
+            };
+            $isKnown = count($closure['fn']->params)<=2 && (array_all($returns,$expects) || $this->returnsPage($closure['fn'],$closure['pages'],1));
+            // One that only makes rows is as any other callback of PHP.
+            if (!$isKnown && !$closure['pages'] && !$this->opensPage($closure['fn']->stmts)) return false;
+            must($isKnown,$x,'what the callback of each() gives');
             $id = count($this->lines).'_'.$this->calls;
             $this->inlineClosures["@each:$id"] = $closure;
             $row = [new E\Variable("@row:$id"),new E\Variable("@key:$id")];
@@ -829,6 +842,12 @@ trait UnitProjectMethods
             return 'Null';
         }
         $this->pageReturn[2][] = null;
+        for ($base=$expr; $base instanceof E\MethodCall || $base instanceof E\PropertyFetch; $base=$base->var);
+        if ($expr && $expr!==$base && !$fn->returnType && called($base,['expect'])) {
+            // What an expectation gives has no use here.
+            $this->caseStatement(new T\Expression($expr,$expr->getAttributes()));
+            return 'Null';
+        }
         return $this->functionResult($fn,$expr ? $this->named($expr) : null);
     }
 
@@ -860,7 +879,8 @@ trait UnitProjectMethods
             $this->lines[] = "let $id: Value = '$id: {";
             must(!$this->wantsClosure,$fn,'a closure that only some paths give');
             [$visits,$kind] = [$this->browser->visits,$this->browser->pageKind];
-            $result = $write();
+            ++$this->browser->blocks;
+            try { $result = $write(); } finally { --$this->browser->blocks; }
             // A page that opens here ends here too: nothing after the block can name it.
             must($this->browser->visits===$visits || !array_filter($this->pageReturn[2]),$fn,'a page that opens inside of a branch or a loop');
             if ($this->browser->pageKind!==$kind) $this->browser->pageKind = null;
@@ -898,8 +918,16 @@ trait UnitProjectMethods
         if (!$this->drivesPage()) return $write();
         $before = [$this->browser->visits,$this->pageAliases,$this->inlineClosures];
         $kind = $this->browser->pageKind;
-        $result = $write();
-        must($this->browser->visits===$before[0],$node,'a page that opens inside of a branch or a loop');
+        $isAlone = $this->browser->page()===null && !$this->pageAliases && !$this->browser->sharedPage();
+        ++$this->browser->blocks;
+        try { $result = $write(); } finally { --$this->browser->blocks; }
+        if ($this->browser->visits!==$before[0]) {
+            // Nothing had a page before, and nothing after can name this one.
+            must($isAlone,$node,'a page that opens inside of a branch or a loop');
+            $this->browser->namePage(null,null);
+            $this->pageAliases = [];
+            $kind = null;
+        }
         must($this->pageAliases===$before[1] && $this->inlineClosures===$before[2],$node,'a page with another name inside of a branch or a loop');
         if ($this->browser->pageKind!==$kind) $this->browser->pageKind = null;
         return $result;

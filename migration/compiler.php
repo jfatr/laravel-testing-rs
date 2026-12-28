@@ -4042,7 +4042,7 @@ final class PestCompiler
         // Query that instance, never the default facade or the browser server.
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
             in_array((string)$x->name,['assertSentCount','assertNothingSent','assertSent','assertSentInOrder'],true) &&
-            !$this->browser?->visited() && ($key=$this->callbackKey($x->var))!==null &&
+            !$this->otherProcess() && ($key=$this->callbackKey($x->var))!==null &&
             ($this->fixtureReceivers[$key] ?? null)==='Illuminate\Http\Client\Factory') {
             must(!$x->isFirstClassCallable(),$x,'HTTP assertion callable');
             $this->call('(static fn(\Illuminate\Http\Client\Factory $client)=>$client)($args[0])->'.$x->name,$x,[$this->value($x->var)]);

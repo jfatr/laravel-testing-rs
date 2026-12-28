@@ -5,7 +5,7 @@ namespace Tests;
 
 use App\Models\{Order, Tenant, User};
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\{DB, Route, Schema};
+use Illuminate\Support\Facades\{DB, Http, Route, Schema};
 
 // An invented shop: a portal on a host of its own, and one host for each tenant.
 abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase
@@ -52,6 +52,11 @@ abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase
                 Order::query()->create(['name'=>$request->input('value') ?: 'Unnamed']);
                 return redirect('/sent');
             });
+            Route::get('/bound',static function () use ($page) {
+                event('shop.seen',['bound']);
+                return $page('<h1>'.e(app()->bound('shop.title') ? app('shop.title') : 'No title').'</h1>');
+            });
+            Route::get('/price',static fn()=>$page('<p id="price">'.e(Http::get('http://prices.invalid/price')->body()).'</p>'));
             Route::get('/sent',static fn()=>$page('<h1>Order sent</h1><p id="name">'.e(Order::query()->latest('id')->value('name')).'</p>'));
         });
         Route::getRoutes()->refreshNameLookups();

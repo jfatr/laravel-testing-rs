@@ -98,27 +98,33 @@ if problems:
     raise SystemExit("\n".join(problems))
 print(f"{whole} of {total} tests are Rust whole")
 PYTHON
-status=0
-cargo test --locked --no-fail-fast "${targets[@]}" > "$dest/log" 2>&1 || status=$?
+cargo test --locked --no-run --message-format=json "${targets[@]}" > "$dest/built" 2> "$dest/log" || { cat "$dest/log"; exit 1; }
 python3 - "$dest" "$prefix" "${topics[@]}" <<'PYTHON'
-import re, sys
+import json, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 dest, prefix, topics = sys.argv[1], sys.argv[2], sys.argv[3:]
-log = Path(dest, "log").read_text()
-runs = {name: text for name, text in re.findall(r"Running tests/(\w+)\.rs.*?\n(.*?test result: [^\n]*)", log, re.S)}
-problems = []
-for topic in topics:
-    for kind in ["", "Mistakes"]:
-        count = len(re.findall(r"^it\(", Path(dest, "tests/Browser", f"{topic}{kind}Test.php").read_text(), re.M))
-        for engine in ["playwright", "direct"]:
-            name = f"{prefix}_{topic.lower()}{'_mistakes' if kind else ''}_{engine}"
-            wanted = f"0 passed; {count} failed" if kind else f"{count} passed; 0 failed"
-            text = runs.get(name, "it did not run")
-            # A mistake has to fail as a test, and not because its own machinery stopped.
-            broken = re.findall(r"translate again|Uncaught|unknown page|threw Error|\(Error\)|\(TypeError\)", text)
-            if wanted not in text or broken:
-                problems.append(f"== {name}: expected {wanted} {broken}\n{text}")
+programs = {}
+for line in Path(dest, "built").read_text().splitlines():
+    row = json.loads(line)
+    if row.get("executable") and row["target"]["name"].startswith(prefix):
+        programs[row["target"]["name"]] = row["executable"]
+
+def problem(job):
+    topic, kind, engine = job
+    count = len(re.findall(r"^it\(", Path(dest, "tests/Browser", f"{topic}{kind}Test.php").read_text(), re.M))
+    name = f"{prefix}_{topic.lower()}{'_mistakes' if kind else ''}_{engine}"
+    run = subprocess.run([programs[name], "--test-threads=2"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
+    wanted = f"0 passed; {count} failed" if kind else f"{count} passed; 0 failed"
+    # A mistake has to fail as a test, and not because its own machinery stopped.
+    broken = re.findall(r"translate again|Uncaught|unknown page|threw Error|\(Error\)|\(TypeError\)", run.stdout)
+    if wanted not in run.stdout or broken:
+        return f"== {name}: expected {wanted} {broken}\n{run.stdout}"
+
+jobs = [(topic, kind, engine) for topic in topics for kind in ["", "Mistakes"] for engine in ["playwright", "direct"]]
+with ThreadPoolExecutor(3) as pool:
+    problems = [found for found in pool.map(problem, jobs) if found]
 if problems:
-    raise SystemExit("\n".join(problems) if len(runs) else log)
+    raise SystemExit("\n".join(problems))
 PYTHON
 echo "Verified ${topics[*]} in Pest, on Playwright and on the direct engine"

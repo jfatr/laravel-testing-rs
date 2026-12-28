@@ -317,7 +317,7 @@ trait UnitControl
     private function nestedStatement(T $inner, $owner): void
     {
         if (!$owner && $this->drivesPage()) {
-            $this->withinBlock(fn()=>$this->caseStatement($inner),$inner);
+            $this->caseStatement($inner);
             return;
         }
         if ($this->browser && !$owner && $inner instanceof T\Expression && $inner->expr instanceof E\MethodCall) {
@@ -353,7 +353,9 @@ trait UnitControl
                 $this->assumeTrue($branch->cond);
             }
             $this->lines[] = $head.'{';
-            foreach ($branch->stmts ?? [] as $inner) $this->nestedStatement($inner,$owner);
+            $this->withinBlock(function () use ($branch,$owner): void {
+                foreach ($branch->stmts ?? [] as $inner) $this->nestedStatement($inner,$owner);
+            },$stmt);
             $ends[count($this->lines)] = $this->variables;
             $this->lines[] = '}';
             $this->variables = $saved;
@@ -752,7 +754,9 @@ trait UnitControl
             $tail[] = $inner;
         }
         if ($flag !== null) $this->variables[$flag] = 'Bool(false)';
-        foreach (array_reverse($tail) as $inner) $this->nestedStatement($inner,$owner);
+        $this->withinBlock(function () use ($tail,$owner): void {
+            foreach (array_reverse($tail) as $inner) $this->nestedStatement($inner,$owner);
+        },$tail[0] ?? new T\Nop);
         if ($terminal) return 'Bool(true)';
         return $flag === null ? null : $this->localValue($flag);
     }
@@ -1315,6 +1319,8 @@ PHP;
         foreach ($body as $stmt) {
             if (!$stmt instanceof T\Expression || !$stmt->expr instanceof E\Assign ||
                 !$stmt->expr->var instanceof E\Variable || !is_string($name=$stmt->expr->var->name)) break;
+            // A page is no value that Rust keeps from one turn to the next.
+            if ($this->drivesPage() && $this->givesPage($stmt->expr->expr,$this->pageNames())) continue;
             foreach ($finder->findInstanceOf($stmt->expr->expr,E\Variable::class) as $read) {
                 if (!is_string($read->name)) break 2;
                 $seen[$read->name] = true;
@@ -2065,6 +2071,7 @@ PHP;
     private function callback(E\ArrowFunction|E\Closure $callback, bool $ignoreExpectationResult = false,bool $outputParameters = false): string
     {
         must(!$callback->byRef && !$callback->attrGroups,$callback,'callback signature');
+        if ($this->drivesPage() && ($kept=$this->keptClosure($callback))!==null) return $kept;
         $before = $this->prefersRust() ? $this->state() : null;
         $copy = $before ? $this->cloned($callback) : null;
         if (($native=$this->nativeClosure($callback))!==null) {

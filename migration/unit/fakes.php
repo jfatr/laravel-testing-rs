@@ -132,7 +132,7 @@ trait UnitFakes
             return;
         }
         if (in_array($method,$methods,true) || $this->agentAssertion($class,$method)) {
-            must(!$this->browser?->visited(),$call,'unrecorded browser fake assertion');
+            must(!$this->otherProcess(),$call,'unrecorded browser fake assertion');
             $this->call($class.'::'.$method,$call);
             $this->recordCheck();
             return;
@@ -140,7 +140,7 @@ trait UnitFakes
         must(str_starts_with($class,$prefix),$call,'test helper');
         $facade = substr($class,strlen($prefix));
         $args = argsOf($call,count($call->args));
-        $browser = $this->browser?->visited();
+        $browser = $this->otherProcess();
         if ($browser && $facade==='Http' && $this->browser->hasFake('Http') &&
             (($method==='assertNothingSent' && !$args) || ($method==='assertSentCount' && count($args)===1 &&
                 $args[0] instanceof PhpParser\Node\Scalar\Int_))) {
