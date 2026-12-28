@@ -14,12 +14,14 @@ include = [
     "migration/browser-context.php",
     "migration/browser-direct.php",
     "migration/browser-direct.rs",
+    "migration/browser-grammar.php",
     "migration/browser-ops.php",
     "migration/browser-ops.rs",
     "migration/browser-page.php",
     "migration/browser-poll.php",
     "migration/browser-roles.php",
     "migration/browser-runtime.rs",
+    "migration/browser-selectors.grammar",
     "migration/browser-selectors.php",
     "migration/compiler.php",
     "migration/page-amount.php",
@@ -69,7 +71,7 @@ path = "src/main.rs"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = { version = "0.5.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "7423e2c6cdd38a21e46538454c7a12a66c8fb5fb", features = ["direct-chrome"] }
+laravel-browser-rs = { version = "0.5.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "43671a30ec1b912b9077af1af76b565d09d16d3e", features = ["direct-chrome"] }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
