@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # The pages of `unit --browser-page`: a synthetic context, and the same file in Pest Browser and translated.
+# A generated file of this mode stands alone, so its pages are always of Node. With
+# LARAVEL_TEST_BROWSER_ENGINE=direct this puts the host of the direct engine in the place of Node, to compare
+# with Pest what the suites of `migrate` get with that option.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dest=$(mktemp -d)
@@ -9,6 +12,16 @@ trap 'if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi; rm -rf
 NODE_PATH=$(printenv NODE_PATH || true)
 export NODE_PATH="$PWD/baseline/node_modules:$NODE_PATH"
 node -e 'require("playwright")'
+direct=
+if [[ "${LARAVEL_TEST_BROWSER_ENGINE:-}" == direct ]]; then
+    direct=1
+    cargo build --quiet --locked --example page-host
+    host=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')/debug/examples/page-host
+    mkdir "$dest/bin"
+    printf '#!/bin/sh\ncase "$1" in */page.cjs) exec "%s" "$2";; esac\nexec "%s" "$@"\n' "$host" "$(command -v node)" > "$dest/bin/node"
+    chmod +x "$dest/bin/node"
+fi
+unset LARAVEL_TEST_BROWSER_ENGINE
 cat > "$dest/server.cjs" <<'JS'
 const pages={
     '/sample':'<input id="name"><button onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value">Send</button><output></output>',
@@ -54,7 +67,9 @@ server=$!
 for i in {1..100}; do if [[ -s "$dest/url" ]]; then break; fi; sleep .05; done
 test -s "$dest/url"
 export UNIT_BROWSER_URL=$(cat "$dest/url")
+# It interrupts the reads of Playwright itself.
 node migration/verify-page-queries.cjs
+if [[ -n "$direct" ]]; then PATH="$dest/bin:$PATH"; fi
 export UNIT_BOOTSTRAP="$dest/context.php"
 cat > "$dest/context.php" <<'PHP'
 <?php
@@ -152,9 +167,11 @@ for turn in {1..5}; do
     "$dest/state/run" --test-threads=4 > "$dest/state/log" 2>&1 || { cat "$dest/state/log"; exit 1; }
 done
 # The control: a clipboard with something left in it does reach the next cases, so they share its browser.
-sed -i.bak "s/setData('text\/plain', '')/setData('text\/plain', 'left by a case')/" "$dest/state/page.cjs"
-"$dest/state/run" > "$dest/state/log" 2>&1 && { echo 'the cases do not share a browser'; exit 1; }
-grep -q '1 passed; 3 failed' "$dest/state/log" && ! grep -q '^case_f0_0: ' "$dest/state/log" || { cat "$dest/state/log"; exit 1; }
+if [[ -z "$direct" ]]; then
+    sed -i.bak "s/setData('text\/plain', '')/setData('text\/plain', 'left by a case')/" "$dest/state/page.cjs"
+    "$dest/state/run" > "$dest/state/log" 2>&1 && { echo 'the cases do not share a browser'; exit 1; }
+    grep -q '1 passed; 3 failed' "$dest/state/log" && ! grep -q '^case_f0_0: ' "$dest/state/log" || { cat "$dest/state/log"; exit 1; }
+fi
 
 # Every method, against Pest Browser itself: both have to agree case by case.
 sed "s|BASE|'$UNIT_BROWSER_URL'|g" migration/fixtures/BrowserPageRules.php > "$reference/RulesTest.php"
@@ -164,7 +181,7 @@ echo '<?php pest()->browser()->inChrome()->timeout(1_500);' > "$reference/Pest.p
 php migration/unit-batch.php "$dest/rules" --browser-page --helper="$reference/Pest.php" "$reference/RulesTest.php" || { cat "$dest/rules/report.json"; exit 1; }
 rustc --edition 2021 -Dwarnings "$dest/rules/tests.rs" -o "$dest/rules/run"
 ("$dest/rules/run" --test-threads=4 2>&1 || true) | cat > "$dest/rules/log" # one writer
-python3 - "$dest" <<'PYTHON'
+python3 - "$dest" "$direct" <<'PYTHON'
 import json, re, sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -181,9 +198,13 @@ total = re.search(r"(\d+) passed; (\d+) failed", log)
 if len(pest) != 56 or pest.keys() != rust.keys() or not total or int(total[1]) + int(total[2]) != len(rust) or int(total[2]) != len(failed):
     raise SystemExit(f"incomplete comparison: {len(pest)} in Pest, {len(rust)} translated\n{pest.keys() ^ rust.keys()}\n{log[-2000:]}")
 wrong = [name for name, passed in pest.items() if passed != name.startswith("accepts")]
-different = [name for name in pest if pest[name] != rust[name]]
+# In a suite of `migrate` these begin again on Playwright. This host has nothing to begin them again.
+lacking = {"accepts a selector entering a visible frame", "accepts inside a frame"} if sys.argv[2] else set()
+if len(re.findall("The direct engine lacks", log)) < len(lacking) or any(rust[name] for name in lacking):
+    raise SystemExit("the direct engine has frames now")
+different = [name for name in pest if pest[name] != rust[name] and name not in lacking]
 if wrong or different:
     print((directory / "pest.log").read_text()[-6000:], log[-6000:], sep="\n")
     raise SystemExit(f"unexpected in Pest: {wrong}\ndifferent when translated: {different}")
-print(f"Verified {len(pest)} cases of a page against Pest Browser")
+print(f"Verified {len(pest) - len(lacking)} cases of a page against Pest Browser")
 PYTHON

@@ -56,7 +56,7 @@ trait BrowserDirectEngine
     private bool $direct=false;
     private bool $directRoles=false;
 
-    private static function directRequested(): bool
+    public static function directRequested(): bool
     {
         $engine=getenv('LARAVEL_TEST_BROWSER_ENGINE');
         if ($engine===false || in_array($engine,['','playwright'],true)) return false;

@@ -859,6 +859,45 @@ check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser 
 putenv('LARAVEL_TEST_BROWSER_SERVER=case');
 [$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
 check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
+// The page of a case that gives it to code of the project is in PHP. Its engine depends on all that it can reach.
+$project=sys_get_temp_dir().'/page-direct-'.getmypid();
+mkdir("$project/tests/Browser",0700,true);
+file_put_contents("$project/tests/Shop.php",<<<'SOURCE'
+<?php
+abstract class ShopCase {
+    protected function open(string $path) { return $this->visit($path); }
+    protected function framed($page) { return $this->deep($page); }
+    private function deep($page) { return $page->withinFrame('#a',fn ($frame) => $frame->assertSee('A')); }
+    protected function near(string $name) { return "li:near($name)"; }
+    protected function unused($page) { return $page->locator('li')->evaluateAll('items => items.length'); }
+}
+SOURCE);
+$pages=<<<'SOURCE'
+<?php
+beforeEach(fn () => cache(['a'=>1]));
+test('plain',function () { $this->open('/')->click('Go',['button'=>'right'])->assertSee('A'); });
+test('helpers',function () { $this->framed($this->open('/')->assertSee('A')); });
+test('text',function () { $page = $this->open('/')->assertSee('A'); $page->assertVisible($this->near('b')); });
+describe('group',function () { test('option',function () { $this->open('/')->click('Go',['position'=>['x'=>1,'y'=>1]])->assertSee('A'); }); });
+SOURCE;
+$file="$project/tests/Browser/ShopTest.php";
+file_put_contents($file,$pages);
+[$held,$code]=translatePest($pages,filename:$file);
+$driven=array_map(static fn($row)=>($row['page'] ?? 'rust').' '.($row['engine_reason'] ?? $row['engine']),array_column($held['cases'],null,'source'));
+check($driven===['plain'=>'php direct','helpers'=>'php withinFrame','text'=>'php the selector li:near(','`group` → option'=>'php a click with position'] &&
+    substr_count($code,'laravel_testing::direct::pages::run_case("plain", super::case_0)')===1 && substr_count($code,'pages::run_case(')===1 &&
+    substr_count($code,'laravel_testing::direct::pages::socket(&dir.0)')===1,'a page of PHP has an engine too: '.json_encode($driven));
+check(BrowserCompiler::engineSummary($held['cases'])==="Browser engines: 1 tests on the direct engine, 3 on Playwright\n".
+    "  1 on Playwright: withinFrame\n  1 on Playwright: the selector li:near(\n  1 on Playwright: a click with position\n",'the summary counts the pages of PHP');
+// A hook of the file is of every test.
+file_put_contents($file,$hooked=str_replace('cache([\'a\'=>1])','$this->unused(null)',$pages));
+[$held]=translatePest($hooked,filename:$file);
+check(array_unique(array_column($held['cases'],'engine'))===['playwright'],'a hook counts for every test');
+putenv('LARAVEL_TEST_BROWSER_ENGINE');
+[$held,$code]=translatePest($pages,filename:$file);
+check(!array_filter($held['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($code,'direct::pages'),'without the option a page of PHP is as before');
+array_map(unlink(...),["$project/tests/Shop.php",$file]);
+array_map(rmdir(...),["$project/tests/Browser","$project/tests",$project]);
 putenv('LARAVEL_TEST_BROWSER_SERVER');
 putenv('LARAVEL_TEST_BROWSER_ENGINE=other');
 try { translatePest($engines); $refused=false; } catch (RuntimeException) { $refused=true; }

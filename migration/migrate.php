@@ -6,6 +6,7 @@ require_once __DIR__.'/compiler.php';
 require_once __DIR__.'/browser-compiler.php';
 require_once __DIR__.'/pages.php';
 require_once __DIR__.'/browser-setup.php';
+require_once __DIR__.'/page-direct.php';
 
 function baseUrl($s){
     return $s instanceof E\PropertyFetch && $s->var instanceof E\Variable && $s->var->name==='this' && $s->name instanceof Identifier && (string)$s->name==='base';
@@ -80,6 +81,9 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     $sources=array_map(static fn($dir)=>"--sources=$root/$dir",array_filter($root===null ? [] : ['app','tests'],static fn($dir)=>is_dir("$root/$dir")));
     $options=['--browser-page',...($preserveInactive ? ['--preserve-inactive'] : []),...$sources,...$helpers];
     $compiler=clone ($compilers[json_encode($options)] ??= new PestCompiler($options));
+    global $parser;
+    $needs=BrowserCompiler::directRequested() ? PageNeeds::of(array_map(static fn($dir)=>substr($dir,10),$sources),$helpers,$parser->parse($source) ?? []) : null;
+    $onDirect=false;
     [$result,$body,$bindings,$strict]=$compiler->compile($source,$filename);
     $known=$reviewed=$pages=[];
     foreach ($report['cases'] as $row) {
@@ -100,9 +104,16 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     foreach ($result['cases'] as $case) {
         if ($settled($case['line'],$case['name'])) continue;
         $id=$case['rust'];
+        $gap=$needs?->gap($case['line']);
+        $engine=match (true) { !$needs=>[], $gap===null=>['engine'=>'direct'], default=>['engine'=>'playwright','engine_reason'=>$gap] };
         $rows[]=['line'=>$case['line'],'source'=>$case['name'],'pest_name'=>$case['name'],'rust'=>"$module::$id",'assertions'=>$case['checks'],
-            'status'=>'generated','backend'=>'php','page'=>'php'];
-        $tests[]="mod $id {\n    #[test]\n    fn php() -> super::Result<()> { super::$id() }\n}";
+            'status'=>'generated','backend'=>'php','page'=>'php']+$engine;
+        $run="super::$id()";
+        if ($engine===['engine'=>'direct']) {
+            $onDirect=true;
+            $run='laravel_testing::direct::pages::run_case('.quoteRs($case['name']).", super::$id)";
+        }
+        $tests[]="mod $id {\n    #[test]\n    fn php() -> super::Result<()> { $run }\n}";
     }
     foreach ($result['review'] as $row) if (!$settled($row['line'] ?? 0)) $rows[]=['status'=>'review']+$row;
     usort($rows,static fn($a,$b)=>($a['line'] ?? 0)<=>($b['line'] ?? 0));
@@ -127,7 +138,12 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     $start.='    let bindings = dir.0.join("bindings.php");'."\n    let mut command = Command::new(\"php\");\n".
         '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n".
         // The library, and not this module: every file of the suite has one of its own.
-        "    #[cfg(unix)]\n    command.env(\"UNIT_PAGE_HOST\", laravel_testing::page_host(&dir.0.join(\"page.cjs\"), true)?);\n    Application::spawn(Some(dir), bindings, command)\n}\n";
+        "    #[cfg(unix)]\n".($onDirect ?
+            // None on Playwright, for the cases that need it and for one that begins again there.
+            "    match laravel_testing::direct::pages::socket(&dir.0) {\n        Some(socket) => command.env(\"UNIT_PAGE_HOST\", socket),\n".
+            "        None => command.env(\"UNIT_PAGE_HOST\", laravel_testing::page_host(&dir.0.join(\"page.cjs\"), true)?),\n    };\n" :
+            "    command.env(\"UNIT_PAGE_HOST\", laravel_testing::page_host(&dir.0.join(\"page.cjs\"), true)?);\n").
+        "    Application::spawn(Some(dir), bindings, command)\n}\n";
     return "\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code, unused_variables, unused_assignments)]\n\n".
         file_get_contents(__DIR__.'/unit/runtime.rs')."\n$start\n$body\n".implode("\n",$tests)."\n}";
 }
