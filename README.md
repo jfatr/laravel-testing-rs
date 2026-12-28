@@ -372,7 +372,8 @@ accessibility checks, screenshot comparisons, a second `visit()` in one test,
 clicks with a position, delay or time limit, `:near()` and its kin, and selectors
 that come whole from the page or end in any text, such as `'text='.$name`.
 Tests with `LARAVEL_TEST_BROWSER_SERVER=case` and tests that sign in through a
-[role adapter](#role-adapters-on-the-direct-engine) can go to the direct engine too.
+[role adapter](#role-adapters-on-the-direct-engine) can go to the direct engine too,
+and so can the ones whose [page is in PHP](#pages-in-php-on-the-direct-engine).
 
 Three things differ. Text that is no date fails when filled into a date field, which
 Playwright empties. A file attached to a text field fails, where Playwright does
@@ -385,6 +386,39 @@ set to check the fixtures on it. `verify-browser-shop.sh` compares both engines
 and Pest by itself, with page objects that build their selectors, and
 `verify-browser-roles.sh /path/to/vendor/autoload.php` does with role sign-ins, with
 and without a server for each case.
+
+#### Pages in PHP on the direct engine
+
+A case with `"page": "php"` in the manifest calls its page through a socket. On
+Playwright a Node process answers there. On the direct engine the test process
+does, so that case starts neither Node nor Playwright. Neither PHP nor the test
+changes. Held keys, drag and drop, devices, dark mode, languages, time zones,
+geolocation, dialogs, several pages in one test, screenshots, locators and
+accessibility checks all work.
+
+The body of such a case is PHP that can call any code of the project, so its
+engine is chosen in two steps:
+
+1. While translating, [page-direct.php](migration/page-direct.php) follows what the
+   case can reach in `app` and `tests`, by the names it calls or writes. If it finds
+   something that the direct engine lacks, the case is for Playwright and the manifest
+   says why, such as `withinFrame`.
+2. While running, a page may still ask for something missing that a package or the data
+   brought. The case then has no result. It begins again on Playwright, whole, and only
+   that run counts. A line on the standard error says so. The first run ended like any
+   test that fails, so what it left outside of its transaction is still there.
+
+A case that fails for any other reason isn't run again: that could hide its failure.
+
+These stay on Playwright: `withinFrame` and selectors that enter a frame, `evaluateAll`,
+`selectText` and `tap` of a locator, `:near()` and its kin, clicks with a position or a
+delay, and context options other than those that Pest's own methods set. A selector that
+isn't valid begins again there too, so its error is Playwright's. Other messages of a
+failed step are worded differently. Checks have the same messages.
+
+`bash migration/verify-page-engines.sh` compares every operation on both.
+`verify-page-direct.sh /path/to/vendor/autoload.php` runs whole cases without Node, and
+others that must fail or begin again.
 
 #### Role adapters on the direct engine
 
