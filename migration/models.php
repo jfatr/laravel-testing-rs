@@ -242,6 +242,8 @@ final class ModelWriter
             if ($type===null) { $this->skip($class, 'column', $name, "type {$column->udt_name}"); continue; }
             $cast = $casts[$name] ?? null;
             $enum = null; $text = false;
+            // Eloquent writes the day of a date cast with a time, and SQLite keeps what it is given.
+            if ($type==='Date' && DB::getDriverName()==='sqlite' && is_string($cast) && in_array(strtolower(explode(':', $cast)[0]), ['date','immutable_date'], true)) $type = 'Timestamp';
             // SQLite has no type for JSON either: the cast says it.
             if ($type==='String' && DB::getDriverName()==='sqlite' && is_string($cast) && in_array(strtolower($cast), ['array','json','object','collection'], true)) $type = 'Json<Value>';
             if (is_string($cast)) {

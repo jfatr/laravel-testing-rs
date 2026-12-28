@@ -222,7 +222,15 @@ pub mod browser_data {
                     .with_envs([("DATABASE_URL", url.as_str()), ("APP_KEY", crate::php_env::APP_KEY.unwrap_or_default()), ("DB_MAX_CONNECTIONS", "2")])
                     .create()
             };
-            let outcome = rust_backend::served(name, &application, uses, &|| drive(&lane.url, case));
+            let outcome = rust_backend::served(name, &application, uses, &|| {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&lane.url, case)));
+                // Before the lane goes to another case: a connection of SQLite that closes later writes what
+                // it still had over the copy of that one.
+                if let Ok(connection) = laravel::db::default_connection() {
+                    rust_backend::wait(connection.close());
+                }
+                outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
             let failed = !matches!(outcome, Ok(Ok(())));
             if failed {
                 for line in lane.errors() {

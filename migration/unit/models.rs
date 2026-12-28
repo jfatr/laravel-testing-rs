@@ -397,6 +397,33 @@ fn column_type(table: &str, column: &str) -> Result<ColumnType> {
     columns(table)?.iter().find(|known| known.name == plain).cloned().ok_or_else(|| Box::new(Failed(format!("the table {table} has no column {plain}"))) as Box<dyn std::error::Error>)
 }
 
+/// SQLite keeps a date as the text that it is given: laravel-rust gives `2026-01-15T18:45:00+00:00`, with the
+/// time of the application's timezone, and Eloquent `2026-01-15 18:45:00`.
+fn day_and_time(column: &str) -> String {
+    format!("CASE WHEN {column} LIKE '____-__-__T%' THEN replace(substr({column}, 1, 19), 'T', ' ') ELSE {column} END")
+}
+
+/// The dates that a model in Rust wrote in SQLite as Eloquent writes them, for the application in PHP.
+#[cfg(php_application)]
+fn eloquent_dates() -> Result<()> {
+    if driver()? != Driver::Sqlite {
+        return Ok(());
+    }
+    for model in MODELS {
+        let table = info(model.class)?.table;
+        for column in columns(table)?.iter().filter(|column| column.kind == Kind::Date) {
+            let (table, name) = (quoted(table)?, quoted(&column.name)?);
+            execute(&format!("UPDATE {table} SET {name} = replace(substr({name}, 1, 19), 'T', ' ') WHERE {name} LIKE '____-__-__T%'"), Vec::new())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(php_application))]
+fn eloquent_dates() -> Result<()> {
+    Ok(())
+}
+
 /// An expression with a row of `t` as JSON, each column as PDO gives it to PHP: numbers of a decimal
 /// column, dates and JSON are text.
 fn row_json(table: &str) -> Result<String> {
@@ -408,6 +435,7 @@ fn row_json(table: &str) -> Result<String> {
             (Driver::Postgres, Kind::Bool | Kind::Int | Kind::Float) => format!("t.{name}"),
             (Driver::Postgres, _) => format!("t.{name}::text"),
             (Driver::Sqlite, Kind::Decimal) => format!("CAST(t.{name} AS TEXT)"),
+            (Driver::Sqlite, Kind::Date) => day_and_time(&format!("t.{name}")),
             (Driver::Sqlite, _) => format!("t.{name}"),
             (_, Kind::Bool | Kind::Int | Kind::Float) => format!("t.{name}"),
             (_, _) => format!("CAST(t.{name} AS CHAR)"),
@@ -460,7 +488,10 @@ fn bound(table: &str, column: &str, value: &Value, binds: &mut Vec<Value>) -> Re
 }
 
 fn condition(table: &str, column: &str, op: &str, value: &Value, binds: &mut Vec<Value>) -> Result<String> {
-    let name = format!("t.{}", quoted(column.rsplit('.').next().unwrap_or(column))?);
+    let mut name = format!("t.{}", quoted(column.rsplit('.').next().unwrap_or(column))?);
+    if cfg!(not(php_application)) && driver()? == Driver::Sqlite && column_type(table, column)?.kind == Kind::Date {
+        name = day_and_time(&name);
+    }
     let op = op.to_ascii_lowercase();
     Ok(match (op.as_str(), value) {
         ("=" | "is", Null) => format!("{name} IS NULL"),
@@ -497,7 +528,12 @@ pub fn decoded(table: &str, row: &Array_) -> Result<Row> {
         let name = quoted(column)?;
         parts.push(match driver()? {
             Driver::Postgres => format!("{} AS {name}", bound(table, column, value, &mut binds)?),
-            Driver::Sqlite => format!("{} AS {name}", bound(table, column, value, &mut binds)?),
+            Driver::Sqlite => {
+                let given = bound(table, column, value, &mut binds)?;
+                // Eloquent writes a day with a time in SQLite. The application's own model keeps the day alone.
+                let day = cfg!(not(php_application)) && column_type(table, column)?.declared == "date";
+                if day { format!("substr({given}, 1, 10) AS {name}") } else { format!("{given} AS {name}") }
+            }
             driver => {
                 let mark = bound(table, column, value, &mut binds)?;
                 let base = known.declared.split(' ').next().unwrap_or_default();
@@ -514,7 +550,7 @@ pub fn decoded(table: &str, row: &Array_) -> Result<Row> {
         });
     }
     if parts.is_empty() {
-        parts.push("1 AS nothing".to_owned());
+        parts.push("1 AS no_column".to_owned());
     }
     select(&format!("SELECT {}", parts.join(", ")), binds)?.into_iter().next().ok_or_else(|| "a row of values".into())
 }
@@ -734,6 +770,7 @@ pub fn insert_model(class: &str, factory: bool, states: Vec<Layer>, attributes: 
     whole(model.gap)?;
     let row = stored(info, attributes)?;
     let key = (model.create)(states, factory, &row)?;
+    eloquent_dates()?;
     fresh_model(info, &key)
 }
 
@@ -748,6 +785,7 @@ pub fn save(value: &Value, events: bool) -> Result<()> {
         }
         whole(typed.gap)?;
         let key = (typed.create)(Vec::new(), false, &found.attributes)?;
+        eloquent_dates()?;
         let attributes = read_key(info, &key)?.ok_or("the row that was saved is not there")?;
         replace(value, Model { class: found.class, original: attributes.clone(), attributes, exists: true });
         return Ok(());
@@ -760,6 +798,7 @@ pub fn save(value: &Value, events: bool) -> Result<()> {
     if events {
         whole(typed.updates)?;
         (typed.update)(&key, &changed)?;
+        eloquent_dates()?;
     } else {
         // Without its events nothing of the model runs: the columns, and updated_at.
         if let Some(updated) = info.updated_at.filter(|updated| !changed.iter().any(|(name, _)| name == updated)) {
@@ -809,6 +848,7 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
         return Ok(Bool(true));
     }
     (typed.delete)(&key)?;
+    eloquent_dates()?;
     replace(value, Model { exists: false, ..found });
     Ok(Bool(true))
 }
