@@ -220,6 +220,12 @@ for case-local resources, such as a SQLite file opened by both processes.
 In-memory SQLite, uncommitted transactions and CLI authentication do not
 cross process boundaries. Configure browser authentication separately.
 
+The body of a test reads, writes and calls the members of that context as Pest's
+does: the protected ones, and the private ones that its own class or its traits
+declare. A private member of the parent, or one that doesn't exist, is an error. So
+return an object of a class of its own that extends the test case and has the traits
+of `uses()`, as Pest makes for each file.
+
 A page assigned to a property such as `$this->screen` in a setup hook
 remains available to the body and cleanup. Local variables stay scoped
 to their closures. Cleanup runs even when a browser assertion fails.

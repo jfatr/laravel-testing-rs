@@ -6356,12 +6356,14 @@ final class PestCompiler
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
             $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;
-            $bindings .= "function $fn(int \$id,#[\\SensitiveParameter] array \$args): mixed {\n    return match (\$id) {\n";
+            $inTest = array_any(array_keys($this->bindings),static fn($symbol)=>(int)$symbol[0]===$mode && str_contains($symbol,'context()'));
+            $parameters = 'int $id,#[\SensitiveParameter] array $args';
+            $bindings .= "function $fn($parameters): mixed {\n    return ".($inTest ? "inTest(static fn($parameters): mixed => " : '')."match (\$id) {\n";
             foreach ($this->bindings as $symbol=>$id) {
                 if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
             }
             $default = $mode || !$strict ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
-            $sources[] = $bindings."        default => $default,\n    };\n}\n".
+            $sources[] = $bindings."        default => $default,\n    }".($inTest ? ')($id,$args)' : '').";\n}\n".
                 implode("\n",$this->nativeFunctions[$mode] ?? []).($loaders ? "}\n" : "\n");
         }
         return $sources;
