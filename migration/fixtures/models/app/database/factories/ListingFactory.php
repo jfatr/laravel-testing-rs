@@ -14,6 +14,6 @@ class ListingFactory extends Factory
 
     public function cheap(): static
     {
-        return $this->state(['price'=>new Money(100, 'USD'),'title'=>fake()->word()]);
+        return $this->state(['price'=>new Money(100, 'USD'),'title'=>fake()->sentence()]);
     }
 }
