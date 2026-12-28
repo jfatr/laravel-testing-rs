@@ -80,10 +80,11 @@ function quote(string $text): string
 require __DIR__.'/models/tables.php';
 require __DIR__.'/models/found.php';
 require __DIR__.'/models/deeds.php';
+require __DIR__.'/models/events.php';
 
 final class ModelWriter
 {
-    use Deeds, Found, Tables;
+    use Deeds, Events, Found, Tables;
 
     private const array KEYWORDS = ['as','async','await','box','break','const','continue','do','dyn','else','enum','extern','false','final','fn','for','gen','if',
         'impl','in','let','loop','macro','match','mod','move','mut','override','priv','pub','ref','return','static','struct','trait','true','try','type',
@@ -171,7 +172,8 @@ final class ModelWriter
     public function skip(string $class, string $kind, string|int $name, string $why): void
     {
         $name = (string)$name;
-        $this->report[] = ['model'=>$class,'kind'=>$kind,'name'=>$name,'why'=>$why];
+        $line = ['model'=>$class,'kind'=>$kind,'name'=>$name,'why'=>$why];
+        $this->report[json_encode($line, JSON_INVALID_UTF8_SUBSTITUTE)] ??= $line;
     }
 
     // Why something has no Rust. Anything but a NoRust is a fault of the generator, which costs that one thing alone.
@@ -714,8 +716,19 @@ final class ModelWriter
         if (isset($m['making'])) $creating .= "/*MADE*/";
         $listeners = app('events')->getRawListeners();
         $deeds = ['saving'=>['',''],'creating'=>['',''],'updating'=>['','']];
-        foreach (['creating','created','saving','saved','updating','updated','deleting','deleted','restoring','restored','forceDeleting','forceDeleted'] as $event) {
+        $acts = [];
+        foreach (['creating','created','saving','updating','updated','saved','forceDeleting','deleting','trashed','deleted','restoring','restored','forceDeleted'] as $event) {
             foreach ($listeners["eloquent.$event: $class"] ?? [] as $listener) {
+                if (isset(self::MOMENTS[$event]) && (is_string($listener) || $listener instanceof Closure)) {
+                    $where = is_string($listener) ? $listener : (static function (ReflectionFunction $one, string $root): string { return (str_starts_with((string)$one->getFileName(), $root) ? substr((string)$one->getFileName(), strlen($root)+1) : basename((string)$one->getFileName())).':'.$one->getStartLine(); })(new ReflectionFunction($listener), $this->root);
+                    try {
+                        foreach ($this->after($m, $listener, $event) as $moment=>$rust) $acts[$moment] = ($acts[$moment] ?? '').$rust;
+                        $this->done('events after a write');
+                    } catch (Throwable $e) {
+                        $this->skip($class, 'events', $event, "$where: ".self::why($e));
+                    }
+                    continue;
+                }
                 if (is_string($listener) && isset($deeds[$event])) {
                     try {
                         [$new, $old] = $this->observed($m, $listener, $event);
@@ -739,7 +752,8 @@ final class ModelWriter
                         $deeds[$event][0] .= $event==='creating' ? $this->filling($m, $function) : throw new NoRust($event);
                     } catch (NoRust) {
                         $closure = $this->closure($function);
-                        [$new, $old] = $this->bodies($m, $closure->stmts, $closure->params[0]->var->name, $event);
+                        $this->self = $class;
+                        [$new, $old] = $this->bodies($m, $closure instanceof E\ArrowFunction ? [new T\Expression($closure->expr)] : $closure->stmts, $closure->params[0]->var->name, $event);
                         if ($this->wanted) throw new NoRust('it creates rows with a factory');
                         $deeds[$event][0] .= $new; $deeds[$event][1] .= $old;
                         $this->differs($class, $event, 'a closure');
@@ -766,7 +780,9 @@ final class ModelWriter
             $creating .= "        if draft.get($rust).is_none() {\n            draft.set($rust, $now);\n        }\n";
             if ($stamp==='updated_at') $updating .= "        if !changes.has($rust) {\n            self.".self::ident($field['field'])." = $now;\n        }\n";
         }
-        $ok = "        Ok(())\n"; $deleting = '';
+        $ok = "        Ok(())\n"; $deleting = isset($acts['deleting']) && trim($acts['deleting'])!=='' ? "        Self::on_deleting(self.clone()).await\n" : '';
+        $m['moments'] = $this->moments($m, $acts);
+        foreach (array_keys($m['model']->getGlobalScopes()) as $scope) if ($scope!==SoftDeletingScope::class) $this->skip($class, 'difference', 'global scope', 'every query in PHP has the scope '.preg_replace('/^.*\\\\/', '', (string)$scope).', and none here');
         // By its key alone, a write of this row would reach others.
         if ($m['whole']!==null) {
             $refuses = '        Err(laravel::Error::msg('.quote($m['whole'] ? "a $name has no single key: change or delete it with this_row()" : "a $name has no key: ask for the rows to change or delete with query()")."))\n";
@@ -785,14 +801,14 @@ final class ModelWriter
     {
         $closure = $this->closure($function);
         $this->self = $m['class'];
-        return $this->fills($m, $closure->stmts, $closure->params[0]->var->name);
+        return $this->fills($m, $closure instanceof E\ArrowFunction ? [new T\Expression($closure->expr)] : $closure->stmts, $closure->params[0]->var->name);
     }
 
-    private function closure(ReflectionFunction $function): E\Closure
+    private function closure(ReflectionFunction $function): E\Closure|E\ArrowFunction
     {
         if (!$this->own((string)$function->getFileName())) throw new NoRust('of a package');
         $tree = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($function->getFileName())));
-        return (new NodeFinder)->findFirst($tree, static fn(Node $node)=>$node instanceof E\Closure && $node->getStartLine()===$function->getStartLine() && count($node->params)===1) ?? throw new NoRust('not a closure of the model');
+        return (new NodeFinder)->findFirst($tree, fn(Node $node)=>($node instanceof E\Closure || $node instanceof E\ArrowFunction) && $node->getStartLine()===$function->getStartLine() && count($node->params)===1) ?? throw new NoRust('not a closure of the model');
     }
 
     private function fills(array $m, array $statements, string $model): string
@@ -1405,6 +1421,8 @@ final class ModelWriter
         } else return null;
         if (!$calls) return null;
         $m = $this->models[$class] ?? throw new NoRust("$class is not generated");
+        // X::query()->create(...) is X::create(...).
+        while (count($calls)>1 && (string)$calls[0]->name==='query' && !$calls[0]->args) array_shift($calls);
         $last = array_pop($calls); $end = (string)$last->name;
         // What the relation itself gives to a row.
         $own = [];
@@ -1459,7 +1477,10 @@ final class ModelWriter
         return match ($end) {
             'first'=>['?model:'.$class, "$query.first().await?"], 'firstOrFail','sole'=>['model:'.$class, "$query.first_or_fail().await?"],
             'exists'=>['bool', "$query.first().await?.is_some()"], 'doesntExist'=>['bool', "$query.first().await?.is_none()"],
-            'delete'=>$m['soft'] ? throw new NoRust('a soft delete') : ['done', "$query.delete().await?"],
+            'count'=>$this->moment!==null && !$last->args ? ['int', "i64::try_from($query.count().await?).unwrap_or(i64::MAX)"] : null,
+            'get'=>$this->moment!==null ? ['list:model:'.$class, "$query.get().await?"] : null,
+            'delete'=>$m['soft'] ? ($this->moment!==null ? ['done', $this->trashes($m, $query)] : throw new NoRust('a soft delete')) : ['done', "$query.delete().await?"],
+            'forceDelete'=>$this->moment!==null ? ['done', "$query.delete().await?"] : null,
             'update'=>['done', "$query.update()".$this->given($class, $last->args[0]->value, $scope)[0].'.await?'],
             'firstOrCreate'=>['model:'.$class, "match $query.first().await? { Some(row) => row, None => crate::models::{$m['name']}::create()".$this->given($class, $last->args[0]->value, $scope)[0].(isset($last->args[1]) ? $this->given($class, $last->args[1]->value, $scope)[0] : '').'.await? }'],
             default=>null,
@@ -1990,6 +2011,11 @@ final class ModelWriter
         return [($null ? '?' : '').$kind, $written];
     }
 
+    private function ofRowQuietly(E $x, array $scope): ?array
+    {
+        try { return $this->ofRow($x, $scope); } catch (NoRust) { return null; }
+    }
+
     // A condition whose answer the types already give.
     private function folded(E $x, array $scope): ?bool
     {
@@ -2025,6 +2051,8 @@ final class ModelWriter
         } catch (NoRust) {
             return null;
         }
+        // What a hook knows of the application and of the row.
+        if ($this->label && ($x instanceof E\MethodCall || $x instanceof E\StaticCall || $x instanceof E\PropertyFetch) && ($asked=$this->ofRowQuietly($x, $scope)) && $asked[0]==='const') return (bool)$asked[1];
         $known = $this->known;
         $this->known = array_map(static fn($value)=>$value[1], array_filter($scope, static fn($value)=>$value[0]==='const'));
         $found = $this->quietly($x);
@@ -2213,7 +2241,7 @@ final class ModelWriter
         $old = $scope[$x->var->name] ?? null;
         $scope[$x->var->name] = [$type, in_array(ltrim($type, '?'), ['str','json','zoned','decimal'], true) || str_starts_with(ltrim($type, '?'), 'model:') || str_starts_with($type, 'column:') ? "$local.clone()" : $local];
         if ($again && $old && $old[0]===$type) return "$local = $value; ";
-        return 'let '.($again ? 'mut ' : '')."$local = $value; ";
+        return 'let '.($again || $this->moment!==null && str_starts_with($type, 'model:') ? 'mut ' : '')."$local = $value; ";
     }
 
     private function number(string $type): array
@@ -2259,6 +2287,7 @@ final class ModelWriter
         }
         $found = $this->typed($x, $scope);
         if (in_array($found[0], ['column:?Uuid','column:?i32','column:?i64'], true) || str_starts_with($found[0], '?model:')) return preg_replace('/\.clone\(\)$/', '', $found[1]).'.is_some()';
+        if ($found[0]==='const' && $this->label) return $found[1] ? 'true' : 'false';
         return $found[0]==='bool' ? $found[1] : throw new NoRust('a condition');
     }
 
@@ -2562,7 +2591,7 @@ final class ModelWriter
             $rust .= "}\n";
         }
         $this->put($output.'/enums.rs', $rust);
-        file_put_contents($output.'/report.json', json_encode(['translated'=>$this->done+['models'=>count($this->models),'enums'=>count($this->enums)],'accessors'=>$this->accessors,'left'=>$this->report], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR));
+        file_put_contents($output.'/report.json', json_encode(['translated'=>$this->done+['models'=>count($this->models),'enums'=>count($this->enums)],'accessors'=>$this->accessors,'left'=>array_values($this->report)], JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR));
     }
 
     // The models of the morph map. A morph key is a uuid, which a model holds as its key or in
@@ -2635,6 +2664,7 @@ final class ModelWriter
         }
         if ($items) $body .= "\nimpl $name {\n".implode("\n", $items)."}\n";
         if (isset($m['hooks'])) $body .= "\n".$m['hooks'];
+        if (($m['moments'] ?? '')!=='') $body .= "\n".$m['moments'];
         if (isset($m['factory'])) $body .= "\n".$m['factory'];
         // #[model] declares BulkExportRow beside BulkExport: the model of that name needs its path.
         foreach (['Row','Create','Update','MassUpdate'] as $suffix) {
@@ -2646,7 +2676,7 @@ final class ModelWriter
         $has = static fn($word)=>preg_match('/(?<!models::)\b'.preg_quote($word,'/').'\b/', $plain)===1;
         $use = static fn($path, $words)=>($found=array_values(array_filter($words, $has))) ? "use $path::{".implode(', ', $found)."};\n" : '';
         $models = array_column(array_diff_key($this->models, [$m['class']=>0]), 'name');
-        return $use('laravel::auth', []).$use('laravel::crypt', ['Encrypted']).$use('laravel::db', ['Builder','Condition','Json']).$use('laravel::hash', ['PasswordHash']).
+        return $use('laravel::auth', []).$use('laravel::crypt', ['Encrypted']).$use('laravel::db', ['Builder','Condition','Json']).$use('laravel::event', ['Event','listener']).$use('laravel::hash', ['PasswordHash']).
             $use('laravel::model', ['BelongsTo','BelongsToMany','Changes','Draft','Faker','HasMany','HasOne','Hooks','IntoCreate','create','factory','model']).$use('laravel::numeric', ['Decimal']).$use('laravel::str', ['Uuid']).
             $use('laravel::time', ['Dates','Timestamp']).$use('laravel::time::civil', ['Date','Time']).$use('std::net', ['IpAddr']).$use('serde_json', ['Value','json'])."\n".
             $use('crate::enums', array_values($this->enums)).$use('crate::models', [...$models,'Morphable','Morphed'])."\n".$body;

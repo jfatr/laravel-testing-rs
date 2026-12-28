@@ -85,6 +85,38 @@ $central->create('personal_access_tokens', static function (Blueprint $table): v
     $table->timestamp('expires_at')->nullable();
     $table->timestamps();
 });
+$central->create('orders', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('user_id');
+    $table->foreignId('parent_id')->nullable();
+    $table->string('code');
+    $table->string('state');
+    $table->integer('total_lines')->default(0);
+    $table->timestamps();
+    $table->softDeletes();
+});
+$central->create('order_lines', static function (Blueprint $table): void {
+    $table->id();
+    $table->foreignId('order_id');
+    $table->string('note');
+    $table->timestamps();
+});
+$central->create('tags', static function (Blueprint $table): void {
+    $table->id();
+    $table->string('name');
+    $table->integer('used')->default(0);
+    $table->timestamps();
+});
+$central->create('order_tag', static function (Blueprint $table): void {
+    $table->foreignId('order_id');
+    $table->foreignId('tag_id');
+});
+$central->create('trails', static function (Blueprint $table): void {
+    $table->id();
+    $table->string('event');
+    $table->string('about');
+    $table->unsignedBigInteger('order_id');
+});
 foreach ($driver==='pgsql' ? ['tenant_a','tenant_b'] : [null] as $schema) {
     if ($schema) { config(['database.connections.tenant.search_path'=>$schema]); DB::purge('tenant'); }
     $tenant = Schema::connection('tenant');

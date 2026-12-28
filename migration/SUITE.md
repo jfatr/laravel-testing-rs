@@ -904,11 +904,12 @@ rows and asks for them; `row.this_row()` is the query of that row alone, to chan
 | Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
 | Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
 | `creating`, `saving` and `updating`, in closures and observers | `Hooks::creating` and `Hooks::updating`, with the methods and services that they call |
+| `created`, `updated` and `saved`, in closures and observers | Listeners of `Created` and `Updated` that run at once, with what they call |
+| `deleting`, `deleted`, `trashed`, `restoring`, `restored`, `forceDeleting` and `forceDeleted` | `Hooks::deleting`, a listener of `Deleted`, and the methods `trash()` and `restore()` of a model with `SoftDeletes` |
 | `afterMaking` in `configure()` | `Hooks::creating`, for the rows of the factory alone |
 
 `report.json` lists what has no translation, each with its reason: observers, casts to classes,
-accessors and factory values that need a service, the configuration or the session, observers of
-what happens after a write, and states that read what earlier states gave. Nothing is left out without a line there. It is written
+accessors and factory values that need a service, the configuration or the session, and states that read what earlier states gave. Nothing is left out without a line there. It is written
 always: a model that fails is a `failed` line with its error, the others are translated, and the
 command ends with 1. `difference` marks what is translated and behaves otherwise, such as
 a relation without its order.
@@ -927,7 +928,18 @@ A factory with `afterMaking` marks its rows with a date that no row has, `dates:
 the row. `insert()` runs no hooks, so it fails with such a factory, and a test that gives the three
 dates turns `afterMaking` off.
 
-An observer is translated whole or not at all. In a hook nobody is logged in, so what it takes from
+What a listener does for an event is translated whole or not at all: in part it is left out, with the
+first thing that has no Rust. It may write columns, create, change and delete rows by queries and
+relations, attach and detach, loop over rows, call methods of the application and ask
+`wasChanged()`, `getOriginal()`, `trashed()` or `isForceDeleting()`. Its listeners are in the file of
+the model: an application whose library is not called `app` calls
+`events.discover(env!("CARGO_CRATE_NAME"))` in `with_events`. The row that the test holds does not see
+what they change: `refresh()` it.
+
+`delete()` of laravel-rust takes the row away, as `forceDelete()` does. A model with `SoftDeletes` has
+`trash()` for PHP's `delete()`, and `restore()`, each with its events in PHP's order.
+
+In a hook nobody is logged in, so what it takes from
 `Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
 
 ## Against the application in Rust

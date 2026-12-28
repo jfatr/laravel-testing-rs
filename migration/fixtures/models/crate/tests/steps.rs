@@ -61,6 +61,23 @@ async fn morphs() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn events() -> laravel::Result<()> {
+    let order = Order::factory().create().await?;
+    OrderLine::factory().count(2).for_(OrderLine::order, &order).create().await?;
+    let mut order = order.fresh().await?.expect("it is there");
+    order.update().state("paid").await?;
+    let child = Order::factory().create().parent_id(order.id).state("child").code("C-1").await?;
+    order.trash().await?;
+    let trashed = || Order::query().filter(!Order::deleted_at.is_null()).count();
+    assert_eq!(2, trashed().await?);
+    order.restore().await?;
+    assert_eq!(0, trashed().await?);
+    OrderLine::query().first_or_fail().await?.delete().await?;
+    child.fresh().await?.expect("it is back").delete().await?;
+    order.fresh().await?.expect("it is back").delete().await?;
+    Ok(())
+}
+
 async fn keys() -> laravel::Result<()> {
     create!(Seat { flight: 7, place: "1A", passenger: "Ana" }).await?;
     create!(Seat { flight: 7, place: "1B", passenger: "Leo" }).await?;
@@ -96,7 +113,7 @@ async fn steps(app: Application) {
     }
     steps! {
         "schemas" => schemas, "connections" => connections, "tenants" => tenants, "folders" => folders,
-        "morphs" => morphs, "keys" => keys, "key refused" => key_refused,
+        "morphs" => morphs, "events" => events, "keys" => keys, "key refused" => key_refused,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();

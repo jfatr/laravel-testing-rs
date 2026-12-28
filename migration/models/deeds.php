@@ -26,7 +26,7 @@ trait Deeds
 
     private function bodies(array $m, array $statements, string $row, string $event): array
     {
-        $this->alone = $this->unlocked = false;
+        $this->alone = $this->unlocked = false; $this->absent = []; $this->logs = false;
         return [$event==='updating' ? '' : $this->deeds($statements, [$row=>['row:'.$m['class'],'draft']]),$event==='creating' ? '' : $this->deeds($statements, [$row=>['model:'.$m['class'],'self']])];
     }
 
@@ -92,10 +92,25 @@ trait Deeds
         }
     }
 
+    private bool $logs = false;
+    private array $absent = [];    // what it asks the container for, and only a request puts there
+
+    // auth()->user(), Auth::id(), Filament::auth()->user(), auth('web')->check() and request()->user().
+    private function login(E $x, array $names): bool
+    {
+        if (!$x instanceof E\MethodCall && !$x instanceof E\StaticCall && !$x instanceof E\NullsafeMethodCall || !$x->name instanceof Node\Identifier || !in_array((string)$x->name, $names, true)) return false;
+        if ($x instanceof E\StaticCall) return $x->class instanceof Node\Name && class_basename((string)$x->class)==='Auth';
+        $on = $x->var;
+        if (($on instanceof E\MethodCall || $on instanceof E\StaticCall) && $on->name instanceof Node\Identifier && in_array((string)$on->name, ['guard','auth'], true)) return $on instanceof E\StaticCall ? $on->class instanceof Node\Name && in_array(class_basename((string)$on->class), ['Auth','Filament'], true) : $on->var instanceof E\FuncCall && $on->var->name instanceof Node\Name && in_array(class_basename((string)$on->var->name), ['auth','filament'], true);
+        return $on instanceof E\FuncCall && $on->name instanceof Node\Name && (class_basename((string)$on->name)==='auth' || class_basename((string)$on->name)==='request' && (string)$x->name==='user' && !$on->args);
+    }
+
     // What a hook does otherwise than Eloquent goes to the report.
     private function differs(string $class, string $event, string $what): void
     {
         if ($this->alone) $this->skip($class, 'difference', $event, "$what asks who is logged in, and here nobody is: give that column");
+        foreach (array_keys($this->absent) as $one) $this->skip($class, 'difference', $event, "$what asks whether the application has `$one`, which only a request gives: here it has not");
+        if ($this->logs) $this->skip($class, 'difference', $event, "$what writes to the log, and here it does not");
         if ($this->unlocked) $this->skip($class, 'difference', $event, "$what locks the rows that it reads, and laravel-rust does not");
     }
 
@@ -182,6 +197,7 @@ trait Deeds
                 continue;
             }
             if ($statement instanceof T\Foreach_) {
+                if ($this->moment!==null && !$this->quietly($statement->expr) && $statement->valueVar instanceof E\Variable && !$statement->keyVar) { $rust .= $this->loop($statement->expr, $statement->valueVar->name, $statement->stmts, $scope); continue; }
                 $list = $this->quietly($statement->expr)[0] ?? throw new NoRust('a loop over a list that is not constant');
                 if (!is_array($list) || count($list)>12) throw new NoRust('a loop over a list that is not constant');
                 foreach ($list as $key=>$value) {
@@ -190,6 +206,17 @@ trait Deeds
                     $inner[$statement->valueVar->name] = ['const',$value];
                     $rust .= $this->turn(fn()=>$this->acts($statement->stmts, $inner));
                 }
+                continue;
+            }
+            // try { ... } catch (Throwable) { ... }
+            if ($statement instanceof T\TryCatch) {
+                $catch = $statement->catches[0] ?? null;
+                if ($statement->finally || count($statement->catches)!==1 || !in_array((string)$catch->types[0], ['Throwable','Exception'], true)) throw new NoRust('a try with a finally or an exception of its own');
+                $inner = $scope; $tried = $this->acts($statement->stmts, $inner);
+                if (str_contains($tried, "break '") || str_contains($tried, 'return Ok')) throw new NoRust('it returns inside a try');
+                $inner = $scope;
+                $caught = $this->acts($catch->stmts, $inner);
+                $rust .= "let tried: laravel::Result<()> = async { {$tried}Ok(()) }.await; ".($caught==='' ? 'drop(tried); ' : "if tried.is_err() { $caught} ");
                 continue;
             }
             if (!$statement instanceof T\Expression) throw new NoRust('a '.basename(str_replace('\\', '/', $statement::class)));
@@ -214,24 +241,28 @@ trait Deeds
         [$type, $rust] = $x instanceof E\Variable && is_string($x->name) ? $scope[$x->name] ?? [null,null] : [null,null];
         if (!is_string($type)) return null;
         if (str_starts_with($type, 'row:')) return [substr($type, 4),'draft'];
-        return str_starts_with($type, 'model:') && $rust==='self' ? [substr($type, 6),'self'] : null;
+        return str_starts_with($type, 'model:') && ($rust==='self' || $this->moment!==null && preg_match('/^(?:r#)?\w+$/', $rust=preg_replace('/\.clone\(\)$/', '', $rust))) ? [substr($type, 6),$rust] : null;
     }
 
     private function act(E $x, array &$scope, array $changed): string
     {
+        // What it logs is in no table: the report says that it is not written.
+        if (($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Log' || $x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array(class_basename((string)$x->name), ['report','logger','info'], true)
+            || $x instanceof E\MethodCall && $x->var instanceof E\FuncCall && $x->var->name instanceof Node\Name && class_basename((string)$x->var->name)==='logger')) { $this->logs = true; return ''; }
         if ($x instanceof E\Throw_) return 'return Err('.$this->refusal($x->expr, $scope).'); ';
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array($test=class_basename((string)$x->name), ['abort_if','abort_unless'], true)) {
             $condition = $this->condition_($x->args[0]->value, $scope);
             $status = $this->constant($x->args[1]->value);
             return 'if '.($test==='abort_if' ? $condition : "!($condition)").' { return Err('.(isset($x->args[2]) ? "laravel::abort_with($status, ".quote((string)$this->constant($x->args[2]->value)).')' : "laravel::abort($status)").'); } ';
         }
+        if ($this->moment!==null && ($found=$this->does($x, $scope))!==null) return $found;
         // $row->column = ..., $row->column ??= ..., $row->setAttribute('column', ...) and $row->fill([...]).
         $sets = [];
         if (($x instanceof E\Assign || $x instanceof E\AssignOp\Coalesce) && $x->var instanceof E\PropertyFetch && ($on=$this->held($x->var->var, $scope))) $sets[] = [(string)$x->var->name,$x->expr,$x instanceof E\AssignOp\Coalesce];
         elseif ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && ($on=$this->held($x->var, $scope))) {
             if ((string)$x->name==='setAttribute') $sets[] = [$this->constant($x->args[0]->value),$x->args[1]->value,false];
             elseif (in_array((string)$x->name, ['fill','forceFill'], true) && $x->args[0]->value instanceof E\Array_) foreach ($x->args[0]->value->items as $item) $sets[] = [$this->constant($item->key),$item->value,false];
-            else throw new NoRust("it calls {$x->name}()");
+            elseif (!method_exists($on[0], (string)$x->name) || !$this->own((string)(new ReflectionMethod($on[0], (string)$x->name))->getFileName())) throw new NoRust("it calls {$x->name}()");
         }
         if ($sets) {
             [$class, $held] = $on; $m = $this->models[$class]; $rust = '';
@@ -256,6 +287,8 @@ trait Deeds
             [$class, $method, $args] = $found;
             if ($this->depth>5) throw new NoRust("it calls {$method->name}()");
             $inner = []; $rust = '';
+            // A method of the row itself.
+            if ($x instanceof E\MethodCall && $this->held($x->var, $scope)) $inner['this'] = $scope[$x->var->name];
             foreach ($method->params as $at=>$param) {
                 $name = $param->var->name; $value = $args[$at] ?? $param->default ?? throw new NoRust("{$method->name}() without an argument");
                 if ($this->held($value, $scope)) { $inner[$name] = $scope[$value->name]; continue; }
@@ -277,7 +310,11 @@ trait Deeds
             $scope[$x->var->name] = ['bool',$local];
             return "let $local = $condition; ";
         }
-        return $this->statement($x, $scope, $changed, 'the observer');
+        try {
+            return $this->statement($x, $scope, $changed, 'the observer');
+        } catch (NoRust $e) {
+            throw $e->getMessage()==='it calls the observer()' ? new NoRust(Illuminate\Support\Str::limit(preg_replace('/\s+/', ' ', (new PhpParser\PrettyPrinter\Standard)->prettyPrintExpr($x)), 90)) : $e;
+        }
     }
 
     private static function write_(array $m, array $field, string $held, string $written, bool $missing): string
@@ -291,18 +328,21 @@ trait Deeds
     private function called(E $x, array $scope): ?array
     {
         if (!$x instanceof E\MethodCall && !$x instanceof E\StaticCall || !$x->name instanceof Node\Identifier) return null;
-        $class = $x instanceof E\StaticCall ? ($x->class instanceof Node\Name ? (in_array((string)$x->class, ['self','static'], true) ? $this->self : (string)$x->class) : null) : $this->service($x->var);
+        $row = $x instanceof E\MethodCall ? $this->held($x->var, $scope) : null;
+        $class = $row ? $row[0] : ($x instanceof E\StaticCall ? ($x->class instanceof Node\Name ? (in_array((string)$x->class, ['self','static'], true) ? $this->self : (string)$x->class) : null) : $this->service($x->var));
         $name = (string)$x->name;
-        if (!$class || isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
+        if (!$class || !$row && isset($this->models[$class]) || !class_exists($class) || !method_exists($class, $name)) return null;
         $method = new ReflectionMethod($class, $name);
         if (!$method->getFileName() || !$this->own($method->getFileName())) return null;
-        $node = $this->parse($method->getFileName())[$name] ?? null;
+        // A relation is what a query starts from.
+        if ($row && ($type=$method->getReturnType()) instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Relations\Relation::class, true)) return null;
+        $node = $this->methods($class)[$name] ?? null;
         $args = [];
         foreach ($x->args as $at=>$arg) {
             if (!$arg instanceof Node\Arg || $arg->unpack) throw new NoRust('an unpacked argument');
             if ($arg->name) { foreach ($node->params as $place=>$param) if ($param->var->name===(string)$arg->name) $args[$place] = $arg->value; } else $args[$at] = $arg->value;
         }
-        return $node ? [$method->getDeclaringClass()->name,$node,$args] : null;
+        return $node ? [$row ? $class : $method->getDeclaringClass()->name,$node,$args] : null;
     }
 
     // The class of $this, of a service that the constructor receives and of app(Service::class).
@@ -330,7 +370,18 @@ trait Deeds
     // What only these bodies ask of the row, or null.
     private function ofRow(E $x, array $scope): ?array
     {
-        if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Auth' && in_array((string)$x->name, ['user','id'], true)) { $this->alone = true; return ['const',null]; }
+        if ($found = $this->known($x, $scope)) return $found;
+        if ($this->login($x, ['user','id'])) { $this->alone = true; return ['const',null]; }
+        if ($this->login($x, ['check','guest','hasUser'])) { $this->alone = true; return ['const',(string)$x->name==='guest']; }
+        // What a request leaves in the container is not there when a row is created by itself.
+        if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && (string)$x->name==='bound' && $x->var instanceof E\FuncCall && $x->var->name instanceof Node\Name && class_basename((string)$x->var->name)==='app' && !$x->var->args && is_string($bound=$this->quietly($x->args[0]->value)[0] ?? null)) {
+            if (!($is=app()->bound($bound))) $this->absent[$bound] = true;
+            return ['const',$is];
+        }
+        if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && !$x->args && ($on=$this->held($x->var, $scope))) {
+            if ((string)$x->name==='getKeyName') return ['const',$this->models[$on[0]]['model']->getKeyName()];
+            if ((string)$x->name==='getTable') return ['const',$this->models[$on[0]]['table']];
+        }
         if ($x instanceof E\BinaryOp\Coalesce && $x->right instanceof E\Throw_) {
             [$type, $value] = $this->typed($x->left, $scope);
             $maybe = $type[0]==='?' ? substr($type, 1) : (str_starts_with($type, 'column:?') ? 'column:'.substr($type, 8) : null);
@@ -352,10 +403,10 @@ trait Deeds
         $name = $x instanceof E\PropertyFetch && $x->name instanceof Node\Identifier ? (string)$x->name : ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && (string)$x->name==='getAttribute' ? $this->constant($x->args[0]->value) : null);
         if ($name!==null && ($on=$this->held($x->var, $scope))) {
             [$class, $held] = $on; $m = $this->models[$class];
-            if ($name==='exists' && !isset($m['fields']['exists'])) return ['const',$held==='self'];
+            if ($name==='exists' && !isset($m['fields']['exists'])) return ['const',$held!=='draft'];
             if (!isset($m['fields'][$name])) return method_exists($class, $name) ? $this->owner($class, $name, $held, false) : (isset($x->var->name) && $x instanceof E\MethodCall ? ['const',null] : null);
             $field = $m['fields'][$name];
-            if ($held==='self') return ['column:'.($field['nullable'] ? '?' : '').$field['type'],'self.'.self::ident($field['field']).'.clone()'];
+            if ($held!=='draft') return ['column:'.($field['nullable'] ? '?' : '').$field['type'],"$held.".self::ident($field['field']).'.clone()'];
             return ['column:?'.$field['type'],"draft.get({$m['name']}::".self::ident($field['field']).').cloned()'.($field['nullable'] ? '.flatten()' : '')];
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && ($on=$this->held($x->var, $scope)) && $on[1]==='draft') {
@@ -386,25 +437,60 @@ trait Deeds
     private function owner(string $class, string $name, string $held, bool $trashed): ?array
     {
         $relation = Illuminate\Database\Eloquent\Relations\Relation::noConstraints(static fn()=>(new $class)->$name());
-        if (!$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo) throw new NoRust("it loads $name");
         $m = $this->models[$class];
-        $read = fn(string $column)=>$this->ofRow(new E\PropertyFetch(new E\Variable('row'), $column), ['row'=>[$held==='self' ? "model:$class" : "row:$class",$held]]);
+        if ($relation instanceof Illuminate\Database\Eloquent\Relations\BelongsTo && !$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo && $held==='draft') {
+            // The parent of a row that is not there yet, by the key that it is given.
+            $parent = $this->models[$relation->getRelated()::class] ?? throw new NoRust("it loads $name");
+            [$foreign, $owner] = [$m['fields'][$relation->getForeignKeyName()] ?? null,$parent['fields'][$relation->getOwnerKeyName()] ?? null];
+            if (!$foreign || !$owner || $foreign['type']!==$owner['type'] || $relation->getQuery()->getQuery()->wheres) throw new NoRust("it loads $name");
+            $soft = $parent['soft'] && !$trashed && !in_array(Illuminate\Database\Eloquent\SoftDeletingScope::class, $relation->getQuery()->removedScopes(), true) ? " & {$parent['name']}::".self::ident($parent['fields'][$parent['soft']]['field']).'.is_null()' : '';
+            return ['?model:'.$parent['class'],"match draft.get({$m['name']}::".self::ident($foreign['field']).').cloned()'.($foreign['nullable'] ? '.flatten()' : '')." { Some(key) => crate::models::{$parent['name']}::query().filter({$parent['name']}::".self::ident($owner['field']).".eq(key)$soft).first().await?, None => None }"];
+        }
+        if (!$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo) return $held==='draft' ? throw new NoRust("it loads $name") : null;
+        $read = fn(string $column)=>$this->ofRow(new E\PropertyFetch(new E\Variable('row'), $column), ['row'=>[$held!=='draft' ? "model:$class" : "row:$class",$held]]);
         [$kind, $key] = [$read($relation->getMorphType()),$read($relation->getForeignKeyName())];
         $by = ['Uuid'=>'by_uuid','i64'=>'by_id'][ltrim(substr($key[0], 7), '?')] ?? throw new NoRust("it loads $name");
         $some = static fn(array $one)=>str_starts_with($one[0], 'column:?') ? $one[1] : "Some({$one[1]})";
         return ['?morphable',"match ({$some($kind)}, {$some($key)}) { (Some(kind), Some(key)) => crate::models::Morphable::$by(&kind, key, ".($trashed ? 'true' : 'false').').await?, _ => None }'];
     }
 
+    // What PHP takes for true, of a value whose type says it.
+    private function truth(E $x, array $scope): ?string
+    {
+        [$type, $value] = $this->typed($x, $scope);
+        if ($type==='const') return $value ? 'true' : 'false';
+        if (!is_string($value)) return null;
+        $maybe = $type[0]==='?' || str_starts_with($type, 'column:?');
+        $kind = str_starts_with($type, 'column:') ? substr($type, $maybe ? 8 : 7) : ltrim($type, '?');
+        $kind = ['String'=>'str','bool'=>'bool','i64'=>'int','i32'=>'int','i16'=>'int'][$kind] ?? $kind;
+        $test = match (true) {
+            $kind==='str'=>'!one.is_empty() && one != "0"', $kind==='bool'=>'one', $kind==='int'=>'one != 0',
+            str_starts_with($kind, 'model:') || in_array($kind, ['Uuid','uuid','Timestamp','Date','zoned'], true) || str_starts_with($kind, 'enum:') || in_array($kind, $this->enums, true)=>null,
+            default=>throw new NoRust("whether a $kind is empty"),
+        };
+        if ($maybe) return $test===null ? preg_replace('/\.clone\(\)$/', '', $value).'.is_some()' : "($value).is_some_and(|one| $test)";
+        return $test===null ? 'true' : ($kind==='bool' ? $value : "{ let one = $value; $test }");
+    }
+
     // The tests that only these bodies make, or null.
     private function test(E $x, array $scope): ?string
     {
+        if ($found = $this->known($x, $scope)) return $found[0]==='const' ? ($found[1] ? 'true' : 'false') : ($found[0]==='bool' ? $found[1] : null);
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['isDirty','trashed'], true) && ($on=$this->held($x->var, $scope))) {
             [$class, $held] = $on; $m = $this->models[$class];
-            if ((string)$x->name==='trashed') { $deleted = $m['fields'][$m['soft'] ?: throw new NoRust('it calls trashed()')]; return $held==='self' ? 'self.'.self::ident($deleted['field']).'.is_some()' : "draft.get({$m['name']}::".self::ident($deleted['field']).').is_some_and(Option::is_some)'; }
+            if ((string)$x->name==='isDirty' && !in_array($held, ['draft','self','row'], true)) throw new NoRust('it asks isDirty() of another row');
+            if ((string)$x->name==='trashed') { $deleted = $m['fields'][$m['soft'] ?: throw new NoRust('it calls trashed()')]; return $held!=='draft' ? "$held.".self::ident($deleted['field']).'.is_some()' : "draft.get({$m['name']}::".self::ident($deleted['field']).').is_some_and(Option::is_some)'; }
             if (!$x->args) throw new NoRust('it asks whether anything changed');
             $columns = array_filter((array)$this->constant($x->args[0]->value), static fn($one)=>isset($m['fields'][$one]));
             return $columns ? '('.implode(' || ', array_map(static fn($one)=>$held==='self' ? "changes.has({$m['name']}::".self::ident($m['fields'][$one]['field']).')' : "draft.get({$m['name']}::".self::ident($m['fields'][$one]['field']).').is_some()', $columns)).')' : 'false';
         }
+        // Whether a value is there and is not empty, as PHP takes it.
+        if ($x instanceof E\Empty_) return ($found=$this->truth($x->expr, $scope))===null ? null : "!($found)";
+        if ($x instanceof E\Isset_ && count($x->vars)===1 && ($x->vars[0] instanceof E\PropertyFetch || $x->vars[0] instanceof E\Variable)) {
+            [$type, $value] = $this->typed($x->vars[0], $scope);
+            return $type==='const' ? ($value===null ? 'false' : 'true') : ($type[0]==='?' || str_starts_with($type, 'column:?') ? preg_replace('/\.clone\(\)$/', '', $value).'.is_some()' : 'true');
+        }
+        if ($x instanceof E\PropertyFetch || $x instanceof E\Variable || $x instanceof E\NullsafePropertyFetch) return $this->truth($x, $scope);
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='array_key_exists' && $x->args[1]->value instanceof E\MethodCall && (string)$x->args[1]->value->name==='getAttributes' && ($on=$this->held($x->args[1]->value->var, $scope))) {
             $field = $this->models[$on[0]]['fields'][$this->constant($x->args[0]->value)] ?? throw new NoRust('no such column');
             return $on[1]==='self' ? 'true' : "draft.get({$this->models[$on[0]]['name']}::".self::ident($field['field']).').is_some()';

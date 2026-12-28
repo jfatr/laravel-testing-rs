@@ -1,7 +1,7 @@
 <?php
 // The steps in PHP; those in Rust are in crate/tests/steps.rs, by the same names. Prints how each one ended.
 use App\Domain\Shipping\Parcel;
-use App\Models\{Comment, Invoice, Membership, Reaction, Seat, User};
+use App\Models\{Comment, Invoice, Membership, Order, OrderLine, Reaction, Seat, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Models\Tenant\{Project, User as Member};
 use Illuminate\Support\Facades\DB;
@@ -50,6 +50,20 @@ $steps = [
         check('B-3', $on->fresh()->commentable->number);
         check('Eva', Reaction::query()->sole()->subject->name);
         check(2, Comment::query()->count());
+    },
+    'events'=>static function (): void {
+        $order = Order::factory()->create();
+        OrderLine::factory()->count(2)->for($order)->create();
+        $order = $order->fresh();
+        $order->update(['state'=>'paid']);
+        $child = Order::factory()->create(['parent_id'=>$order->id,'state'=>'child','code'=>'C-1']);
+        $order->delete();
+        check(2, Order::onlyTrashed()->count());
+        $order->restore();
+        check(0, Order::onlyTrashed()->count());
+        OrderLine::query()->firstOrFail()->delete();
+        $child->fresh()->forceDelete();
+        $order->fresh()->forceDelete();
     },
     'keys'=>static function (): void {
         Seat::query()->create(['flight'=>7,'place'=>'1A','passenger'=>'Ana']);

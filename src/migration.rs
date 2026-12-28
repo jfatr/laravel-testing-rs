@@ -40,6 +40,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "models/connections.rs",
     "models/dates.rs",
     "models/deeds.php",
+    "models/events.php",
     "models/fake.rs",
     "models/found.php",
     "models/tables.php",

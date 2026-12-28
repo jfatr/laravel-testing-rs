@@ -27,6 +27,7 @@ mkdir -p "$work/app/bootstrap/cache" "$work/app/storage/logs" "$work/app/storage
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
 for driver in "${@:-pgsql}"; do
     unset DB_BILLING
+    export CACHE_STORE=array
     export FIXTURE_DRIVER=$driver DB_DATABASE=models_fixture DB_TENANT=models_tenant
     case "$driver" in
         pgsql)
