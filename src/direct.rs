@@ -627,11 +627,10 @@ impl Tab {
     }
 }
 
+/// The selector that Playwright writes for `getByText`.
 fn by_text(text: &str, exact: bool) -> String {
-    format!(
-        "by-text={}",
-        serde_json::json!({ "text": text, "exact": exact })
-    )
+    let flag = if exact { 's' } else { 'i' };
+    format!("internal:text={}{flag}", serde_json::Value::from(text))
 }
 
 /// The elements that a selector matches when a step runs.
