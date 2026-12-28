@@ -88,6 +88,26 @@ impl From<engine::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A selector that a test built, once it has one of the forms that the translator found for it. A value that it
+/// put outside of quotes can only be a name or a number there, which both engines read alike.
+///
+/// # Panics
+/// Panics when it holds anything else.
+#[doc(hidden)]
+pub fn checked<S: AsRef<str>>(selector: S, forms: &[&str]) -> S {
+    let is = |form: &&str| {
+        let form = ::laravel_browser::Regex::new(form).expect("the translator wrote it");
+        form.is_match(selector.as_ref())
+    };
+    assert!(
+        forms.iter().any(is),
+        "the selector {:?} has a value outside of quotes that isn't a name or a number: quote it, or translate \
+         without LARAVEL_TEST_BROWSER_ENGINE",
+        selector.as_ref()
+    );
+    selector
+}
+
 /// Whether these bytes are the ones that the translator read. It gives the same number to them.
 #[doc(hidden)]
 pub const fn is_source(bytes: &[u8], sum: u64) -> bool {

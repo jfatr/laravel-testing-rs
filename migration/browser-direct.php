@@ -50,6 +50,7 @@ trait BrowserDirectEngine
     // The functions of the project's role adapter, once RoleAdapter finds that it fits.
     private const ROLE_STEPS=['sign_in','observe_entity','prepare_panel_admin'];
     private const ROLE_MODULE='/^ *mod browser_roles \{.*\}$/m';
+    private const LATE='a selector known only as the test runs';
     // Whether a test of this file is on the direct engine, and signs in there.
     private bool $direct=false;
     private bool $directRoles=false;
@@ -72,44 +73,65 @@ trait BrowserDirectEngine
         return $names=$found[1];
     }
 
-    // Null when the direct engine has all that this Rust uses, or what it lacks.
-    private function directGap(string $rust): ?string
+    // Null when the direct engine has all that this Rust uses, or what it lacks. A selector whose value outside
+    // of quotes the translator can't prove to be a name or a number is checked when the test runs.
+    private function directGap(string &$rust): ?string
     {
         if ($this->contextPair) return 'a page kept for the next test';
         if ($this->snapshots) return 'a screenshot comparison';
         $roles=[];
         if (preg_match(self::ROLE_MODULE,$rust)) {
             if ($gap=RoleAdapter::at(browserRoleSource())->gap) return $gap;
-            $rust=preg_replace(self::ROLE_MODULE,'',$rust);
             $roles=self::ROLE_STEPS;
         }
         // Its first line only names the test.
-        [$code,$texts]=self::withoutTexts(substr($rust,strpos($rust,"\n")));
+        $title=substr($rust,0,strpos($rust,"\n"));
+        [$code,$texts,$written]=self::withoutTexts(substr($rust,strlen($title)));
         if (preg_match_all('/\bbrowser\.visit(?:_frontend)?\(/',$code)>1) return 'a second tab';
-        preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',$code,$used);
+        // A foreach of PHP takes its items one by one.
+        preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
         $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
         $missing=array_values(array_unique(array_filter($used[1],static fn($name)=>!isset($known[$name]))));
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
-        foreach ((new BrowserSelectors($code,$texts))->all() as [$call,$ways]) {
+        $checks=[];
+        foreach ((new BrowserSelectors($code,$texts))->all() as [$call,$ways,$argument]) {
+            $expressions=[];
             foreach ($ways as $way) {
                 if ($gap=BrowserSelectors::gap($way,(bool)preg_match('/^browser_(?:fields?|click)/',$call))) return $gap;
+                $expressions[]=BrowserSelectors::expression($way);
             }
+            if (array_any($expressions,static fn($one)=>$one[1])) $checks[$argument[0]]=[$argument[1],array_column($expressions,0)];
         }
+        if (!$checks) return null;
+        // A test that expects a failure would take the one of the check for it.
+        if (preg_match('/\b(?:catch_unwind|expect_err)\b/',$code)) return self::LATE.' where a failure is expected';
+        krsort($checks);
+        $last=strlen($code);
+        foreach ($checks as $from=>[$end,$expressions]) {
+            if ($end>$last) return self::LATE.' inside another';
+            $last=$from;
+            $from+=strspn($code," \n",$from);
+            $argument=rtrim(substr($code,$from,$end-$from));
+            $list=implode(', ',array_map(quoteRs(...),$expressions));
+            $code=substr_replace($code,"laravel_testing::direct::checked($argument, &[$list])",$from,$end-$from);
+        }
+        $rust=$title.preg_replace_callback('/@(\d+)@/',static fn($at)=>$written[(int)$at[1]],$code);
         return null;
     }
 
-    // Rust without the content of its strings, each in the place of a number.
+    // Rust without the content of its strings, each in the place of a number, their content, and as they were.
     private static function withoutTexts(string $rust): array
     {
-        $texts=[];
-        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]|\\\\.)*)"/s',static function ($m) use (&$texts) {
+        $texts=$written=[];
+        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]|\\\\.)*)"/s',static function ($m) use (&$texts,&$written) {
+            $written[]=$m[0];
             $texts[]=isset($m[3]) ? preg_replace_callback('/\\\\(u\{([0-9a-f]+)\}|.)/i',static fn($e)=>match (true) {
                 isset($e[2])=>mb_chr(hexdec($e[2])), $e[1]==='n'=>"\n", $e[1]==='t'=>"\t", $e[1]==='r'=>"\r", $e[1]==='0'=>"\0", default=>$e[1],
             },$m[3]) : $m[2];
             return '@'.(count($texts)-1).'@';
         },$rust);
-        return [$code,$texts];
+        return [$code,$texts,$written];
     }
 
     // The test, against the names of the direct engine.

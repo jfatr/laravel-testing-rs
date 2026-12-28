@@ -834,6 +834,9 @@ it('role',function(){ visit('/')->click('internal:role=button[name="A"i]')->asse
 it('value in quotes',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('internal:role=button[name="'.$name.'"i]')->assertSee('A'); });
 it('value as JSON',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('internal:label='.json_encode($name).'s')->assertSee('A'); });
 it('value outside quotes',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('#row-'.$name)->assertSee('A'); });
+it('value in a text',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('text=Delete '.$name)->assertSee('A'); });
+it('value in a button',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('Delete '.$name)->assertSee('A'); });
+it('each row',function(){ $rows=array_map(strtoupper(...),['a','b']); $page=visit('/'); foreach ($rows as $row) { $page->assertSee($row); } });
 it('upload',function(){ visit('/')->attach('#file','/tmp/file')->assertSee('A'); });
 it('slow click',function(){ visit('/')->click('#a',['delay'=>50])->assertSee('A'); });
 SOURCE;
@@ -844,14 +847,15 @@ putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
 [$chosen,$on]=translatePest($engines);
 $reasons=array_column($chosen['cases'],'engine_reason','source');
 $direct=array_column(array_filter($chosen['cases'],static fn($row)=>$row['engine']==='direct'),'source');
-check($direct===['covered','role','value in quotes','upload'] && substr_count($on,'use on_direct::{')===4 &&
+check($direct===['covered','role','value in quotes','value outside quotes','each row','upload'] && substr_count($on,'use on_direct::{')===6 &&
+    substr_count($on,'direct::checked(')===1 && str_contains($on,'direct::checked(&_selector, &["(?s)^#row-[A-Za-z0-9_-]+$"])') &&
     str_contains($reasons['frame'],'content_frame') && str_contains($reasons['keys held'],'keyboard') && $reasons['second tab']==='a second tab' &&
     $reasons['selector']==='the selector p:near(b)' && $reasons['late selector']==='a selector known only as the test runs' &&
-    $reasons['value outside quotes']==='a selector known only as the test runs' &&
+    $reasons['value in a text']==='a selector known only as the test runs' && $reasons['value in a button']==='a selector known only as the test runs' &&
     // PHP makes this one, so the Rust doesn't show its quotes.
     $reasons['value as JSON']==='a selector known only as the test runs' &&
     $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
-check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 4 tests on the direct engine, 8 on Playwright\n"),'engine summary');
+check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 6 tests on the direct engine, 9 on Playwright\n"),'engine summary');
 putenv('LARAVEL_TEST_BROWSER_SERVER=case');
 [$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
 check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
@@ -894,8 +898,59 @@ foreach ([
     ['page.click(&unknown(@0@))',['a'],[[$text]]],
 ] as [$rust,$texts,$ways]) check($shapes($rust,$texts)===$ways,'what a selector can be: '.$rust.' '.json_encode($shapes($rust,$texts)));
 foreach ([[['internal:role=button[name="',$text,'"i]'],true],[['li:has(b:text-is(\'',$text,'\')) >> nth=',$number],true],[['internal:text=',$quoted,'i'],true],[['#item-',$number],true],
-    [['#',$text],false],[[$text],false],[['text=it\'s ',$text],false],[['p:has-text("a") >> ',$text],false],[['p:has-text("a\\',$text,'")'],false],
+    [['#',$text],true],[['[data-id="row-',$text,'"]'],true],[['li:nth-child(',$text,')'],true],[['p:not(',$text,')'],false],[['#a ',$text],false],[[$text,' b'],false],[[$text],false],[['text=it\'s ',$text],false],[['p:has-text("a") >> ',$text],false],[['p:has-text("a\\',$text,'")'],false],
     [['internal:role=button[name=/',$text,'/]'],false],[['p:near("',$text,'")'],false]] as [$way,$isRead]) {
     check((BrowserSelectors::gap($way,false)===null)===$isRead,'a value inside a selector: '.json_encode($way));
 }
+foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'(?:-?[A-Za-z_][A-Za-z0-9_-]*|[0-9]+)'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
+    [$expression,$isChecked]=BrowserSelectors::expression($way);
+    check($isChecked && str_contains($expression,$allowed),'a value outside of quotes: '.json_encode($way).' '.$expression);
+}
 echo "Verified the engine of each browser test and its reason\n";
+
+// Role adapters that only fit Playwright, and why.
+$adapter=static function (string $body,string $more=''): ?string {
+    $file=tempnam(sys_get_temp_dir(),'adapter');
+    file_put_contents($file,$more."pub async fn sign_in(app: &crate::TestApp, page: &laravel_browser::Page, helper: &str, email: Option<&str>, modules: &[&str]) -> Result<(), String> {\n$body\nOk(())\n}\n");
+    try { return RoleAdapter::at($file)->gap; } finally { unlink($file); }
+};
+$use='use laravel_browser::playwright_rs::protocol::';
+foreach ([
+    ['page.playwright().close().await.unwrap();','playwright().close'],
+    ['let tab = page.playwright(); tab.keyboard().press("a").await.unwrap();','playwright().keyboard'],
+    ['let c = page.playwright().context().unwrap(); c.new_page().await.unwrap();','BrowserContext.new_page'],
+    ['let r = page.playwright().goto("x", None).await.unwrap().unwrap(); r.status();','Response.status'],
+    ['if let Some(r) = page.playwright().goto("x", None).await.unwrap() { r.ok(); }','Response.ok'],
+    ['page.playwright().goto("x", None).await.unwrap().map(|r| r.status());','Response.status'],
+    ['match page.playwright().goto("x", None).await { Ok(Some(answer)) if answer.ok() => {}, _ => {} }','Response.ok'],
+    ['let f = |p: &laravel_browser::playwright_rs::protocol::Page| p.keyboard();','playwright().keyboard'],
+    ['page.playwright().locator("a").fill("b", Some(Default::default())).await.unwrap();','Locator.fill with options'],
+    ['page.playwright().locator("a").screenshot(None).await.unwrap();','Locator.screenshot'],
+    ['let o = laravel_browser::playwright_rs::protocol::FillOptions::default();','protocol::FillOptions'],
+    ['',"protocol::*",$use."*;\n"],
+    ['','laravel_browser::Browse',"use laravel_browser::{Browse, Page};\n"],
+    ['crate::helpers::login(page).await;','crate::helpers::login'],
+    ['app.visit("/x").await;','TestApp.visit'],
+    ['my_support::login(page).await;','a page in the arguments of my_support::login'],
+    ['login(page).await;','a page in the arguments of login',"use my_support::login;\n"],
+    ['for one in vec![page.playwright().locator("a")] { one.evaluate::<(),()>("x", None).await.unwrap(); }',"evaluate, on a value whose type"],
+    ['let (a, b) = (page.playwright(), 1); a.pdf(None).await.unwrap();','pdf, on a value whose type'],
+    ['let h = Holder { tab: page.playwright().clone() }; h.tab.pdf(None).await.unwrap();','playwright().pdf',"struct Holder { tab: laravel_browser::playwright_rs::protocol::Page }\n"],
+    ['let tab = page.playwright(); let tab = tab.clone(); { let tab = 1; } tab.mouse();','playwright().mouse'],
+    ['page.playwright().on_dialog(|d| async move { d.accept(None).await }).await.unwrap();','playwright().on_dialog'],
+    ['let x = include_str!("a.json");','include_str!'],
+    ['super::thing();','super'],
+    ['match page.playwright().title().await { Err(laravel_browser::playwright_rs::Error::ServerNotFound) => {}, _ => {} }','Error::ServerNotFound'],
+    ['tokio::join!(page.playwright().close(), async {});','playwright().close'],
+    ['laravel_browser::playwright_rs::expect(page.playwright().locator("a")).not().to_be_visible().await.unwrap();','Expectation.not'],
+] as $row) {
+    [$body,$reason]=$row;
+    $gap=$adapter($body,$row[2] ?? '');
+    check($gap!==null && str_contains($gap,"the role adapter uses ") && str_contains($gap,$reason),"an adapter with $reason: ".json_encode($gap));
+}
+check($adapter('page.click("#a").await;')===null,'an adapter that fits');
+foreach (['browser_roles'=>true,'operations'=>false,'shapes'=>false,'served_roles'=>false] as $name=>$hasStatics) {
+    $one=RoleAdapter::at(__DIR__."/fixtures/roles/$name.rs");
+    check($one->gap===null && $one->hasStatics===$hasStatics && !str_contains($one->source,'laravel_browser::') && !str_contains($one->source,'crate::'),"the adapter $name fits: ".$one->gap);
+}
+echo "Verified which role adapters fit the direct engine\n";

@@ -30,8 +30,8 @@ final class BrowserSelectors
 
     // --- What a selector can be ------------------------------------------------------------------
 
-    // The selectors in the code, each as [the call before it, the ways it can be]. A way is a list of
-    // texts and of the parts above.
+    // The selectors in the code, each as [the call before it, the ways it can be, where its argument is]. A
+    // way is a list of texts and of the parts above.
     public function all(): array
     {
         preg_match_all('/(?:\.locator|\bpage\.(?:click|fill|text)|'.
@@ -42,7 +42,7 @@ final class BrowserSelectors
             $open=$at+strlen($call);
             $arguments=isset($this->closes[$open]) ? $this->arguments($open) : [];
             $argument=$arguments[preg_match('/^(?:\.locator|page\.)/',$call) ? 0 : 1] ?? null;
-            $selectors[]=[$call,$argument ? $this->ways(...$argument) : [[self::TEXT]]];
+            $selectors[]=[$call,$argument ? $this->ways(...$argument) : [[self::TEXT]],$argument];
         }
         return $selectors;
     }
@@ -200,14 +200,69 @@ final class BrowserSelectors
             return ($isField && !explicitBrowserSelector($selector)) || self::reads($selector) ? null : "the selector $selector";
         }
         if (count($way)===count($holes)) return $late;
-        // Any text can stand between quotes, as it would for Playwright: one that closes them makes the same
-        // other selector on both, or an error of the direct engine. Outside of quotes it isn't guessed.
+        $example=implode('',array_map(self::example(...),$way));
+        [$expression,$isChecked]=self::expression($way);
+        // The words of a button can be any.
+        if ($isChecked && $isField && !explicitBrowserSelector($example)) return $late;
+        if ($expression!==null) return null;
         $before='';
         foreach ($way as $part) {
             if ($part===self::TEXT && !self::isQuoted($before)) return $late;
-            $before.=match($part) { self::NUMBER=>'1', self::QUOTED=>'"x"', self::TEXT=>'x', default=>$part };
+            $before.=self::example($part);
         }
-        return self::reads($before) ? null : "a selector such as $before";
+        return "a selector such as $example";
+    }
+
+    private static function example(int|string $part): string
+    {
+        return match($part) { self::NUMBER=>'1', self::QUOTED=>'"x"', self::TEXT=>'x', default=>$part };
+    }
+
+    // What a value outside of quotes can be, and examples of it: any part of a name, a whole one, or digits.
+    private const OUTSIDE=[
+        ['[A-Za-z0-9_-]+',['x','1','-','_','x-1','1x','--']],
+        ['(?:-?[A-Za-z_][A-Za-z0-9_-]*|[0-9]+)',['x','_','-x','x-1','1','23']],
+        ['-?[A-Za-z_][A-Za-z0-9_-]*',['x','_','-x','x-1']],
+        ['[0-9]+',['0','1','23']],
+    ];
+
+    // The expression that a selector matches when the test runs, or null when both engines may not read it alike,
+    // and whether the test has to check it. Any text can stand between quotes, as it would for Playwright: one that
+    // closes them makes the same other selector on both, or an error of the direct engine. Outside of them only a
+    // name or a number can, and any other value is an error.
+    public static function expression(array $way): array
+    {
+        $before=$expression='';
+        $isChecked=false;
+        foreach ($way as $n=>$part) {
+            if ($part!==self::TEXT || self::isQuoted($before)) {
+                // Rust reads \< as the beginning of a word, so only what has a meaning is escaped.
+                $expression.=match($part) { self::NUMBER=>'-?[0-9]+', self::QUOTED=>'".*"', self::TEXT=>'.*',
+                    default=>preg_replace('/[.\\\\+*?()|\[\]{}^$]/','\\\\$0',$part) };
+                $before.=self::example($part);
+                continue;
+            }
+            // A text or a path takes any value, and most of them are more than a name.
+            [$parts]=self::split($before);
+            if (preg_match('/^(?:(?:text|xpath)\s*=|["\'(\/.]{2}|["\'])/',end($parts))) return [null,false];
+            // What begins a part, or follows a space, can be a selector itself.
+            if (!preg_match('/[\w#.=(-]$/D',$before)) return [null,false];
+            $after=implode('',array_map(self::example(...),array_slice($way,$n+1)));
+            $allowed=null;
+            foreach (self::OUTSIDE as $kind=>[$given,$examples]) {
+                // Only after the beginning of a name can a value be any part of it.
+                if ($kind===0 && !preg_match('/[\w-]$/D',$before)) continue;
+                if ($kind<3 && str_ends_with($before,'(')) continue;
+                if (!array_all($examples,static fn($value)=>self::reads($before.$value.$after))) continue;
+                $allowed=$given;
+                break;
+            }
+            if ($allowed===null) return [null,false];
+            $expression.=$allowed;
+            $before.=$examples[0];
+            $isChecked=true;
+        }
+        return self::reads($before) ? ["(?s)^$expression$",$isChecked] : [null,false];
     }
 
     // Whether what follows is inside the quotes of the selector's last part.
@@ -254,9 +309,11 @@ final class BrowserSelectors
         (?(DEFINE)
           (?<string> "(?:[^"\\\n\r\f]|\\.)*+" | '(?:[^'\\\n\r\f]|\\.)*+' )
           (?<name> (?:[A-Za-z_]|[^\x00-\x7F]|--|-(?=[A-Za-z_])|\\[^\n\r\f]) (?:[\w-]|[^\x00-\x7F]|\\[^\n\r\f])*+ )
-          (?<native> first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|empty|required|optional|
-            read-only|read-write|focus|focus-within|focus-visible|hover|active|target|root|link|any-link|indeterminate|placeholder-shown|valid|invalid|
-            (?:nth-(?:last-)?(?:child|of-type))\(\s*(?:[0-9n+\ -]+|even|odd)\s*\) )
+          (?<native> (?i: first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|empty|required|optional|
+            read-only|read-write|focus|focus-within|focus-visible|hover|active|target|root|link|any-link|visited|indeterminate|placeholder-shown|valid|invalid|
+            user-valid|user-invalid|default|in-range|out-of-range|autofill|open|modal | lang\([\w-]+\) | dir\((?:ltr|rtl)\) |
+            nth-(?:last-)?of-type\(\s*(?:[0-9n+\ -]+|even|odd)\s*\) |
+            nth-(?:last-)?child\(\s*(?:[0-9n+\ -]+|even|odd)(?:\ of\ [\w.\#-]+)?\s*\) ) )
           (?<own> scope|visible | (?:has-text|text|text-is)\(\s*(?&string)\s*\) | text-matches\(\s*(?&string)(?:\s*,\s*(?&string))?\s*\) |
             (?:not|is|where|has)\((?&list)\) | nth-match\((?&list),\s*[1-9]\d*\s*\) )
           (?<simple> [#.](?&name) | \[\s*(?&name)\s*(?:[~|^$*]?=\s*(?:(?&string)|(?&name)|\d+)\s*[isIS]?)?\s*\] | :(?:(?&own)|(?&native))(?![\w(-]) )
@@ -272,6 +329,9 @@ final class BrowserSelectors
         [$parts,$quote]=self::split($selector);
         if ($quote!==null || !mb_check_encoding($selector,'UTF-8')) return false;
         $string='(?:"(?:[^"\\\\]|\\\\.)*+"|\'(?:[^\'\\\\]|\\\\.)*+\')';
+        // Both engines give an expression to the browser. Quotes and brackets would end a part.
+        $expression='\/(?:[^\/\\\\"\'`\[\]\n]|\\\\[\w.$^*+?|(){}\/-])+\/[imsu]*';
+        $isExpression=static fn(string $body): bool=>preg_match("/^$expression$/D",$body)===1;
         foreach ($parts as $index=>$part) {
             // The engine's name is read as Playwright reads it.
             $engine=preg_match('/^([a-zA-Z_0-9+:*-]+)\s*=(.*)$/Ds',$part,$named) ? $named[1] : null;
@@ -279,13 +339,13 @@ final class BrowserSelectors
             $isRead=match(true) {
                 $engine==='nth'=>$index>0 && preg_match('/^-?\d+$/D',$body),
                 $engine==='visible'=>$index>0 && in_array($body,['true','false'],true),
-                in_array($engine,['role','internal:role'],true)=>self::readsRole($body,$string),
-                in_array($engine,['internal:text','internal:label'],true)=>self::json($body,'[is]?')!==null,
-                in_array($engine,['internal:has-text','internal:has-not-text'],true)=>$index>0 && self::json($body,'[is]?')!==null,
-                in_array($engine,['internal:attr','internal:testid'],true)=>preg_match("/^\\[[A-Za-z][\\w-]*=$string\\s*[is]?\\]$/Ds",$body),
+                in_array($engine,['role','internal:role'],true)=>self::readsRole($body,$string,$expression),
+                in_array($engine,['internal:text','internal:label'],true)=>self::json($body,'[is]?')!==null || $isExpression($body),
+                in_array($engine,['internal:has-text','internal:has-not-text'],true)=>$index>0 && (self::json($body,'[is]?')!==null || $isExpression($body)),
+                in_array($engine,['internal:attr','internal:testid'],true)=>preg_match("/^\\[[A-Za-z][\\w-]*=(?:$string\\s*[is]?|$expression)\\]$/Ds",$body),
                 in_array($engine,['internal:has','internal:has-not','internal:and','internal:or','internal:chain'],true)=>
                     $index>0 && ($inner=self::json($body,''))!==null && self::reads($inner),
-                in_array($engine,['id','data-testid','data-test-id','data-test'],true)=>preg_match('/^[\w-]+$/D',$body),
+                in_array($engine,['id','data-testid','data-test-id','data-test'],true)=>preg_match('/^[^\\\\"\'`\n]+$/D',$body),
                 $engine==='text','xpath'===$engine=>trim($body)!=='',
                 $engine!==null && $engine!=='css'=>false,
                 $engine===null && preg_match("/^(?:$string$|\\(*\\/\\/|\\.\\.)/Ds",$body)===1=>true,
@@ -298,16 +358,16 @@ final class BrowserSelectors
     }
 
     // A role with names and states, each once.
-    private static function readsRole(string $body,string $string): bool
+    private static function readsRole(string $body,string $string,string $expression): bool
     {
-        if (!preg_match('/^('.self::ROLES.")((?:\\[(?:(?:name|description)=$string\\s*[is]?|[a-z-]+(?:=\\w+)?)\\])*)$/Ds",$body,$role)) return false;
-        preg_match_all("/\\[([a-z-]+)(?:=($string|\\w+))?/s",$role[2],$given,PREG_SET_ORDER);
+        if (!preg_match('/^('.self::ROLES.")((?:\\[(?:(?:name|description)=(?:$string\\s*[is]?|$expression)|[a-z-]+(?:=\\w+)?)\\])*)$/Ds",$body,$role)) return false;
+        preg_match_all("/\\[([a-z-]+)(?:=($string|$expression|\\w+))?/s",$role[2],$given,PREG_SET_ORDER);
         if (count(array_unique(array_column($given,1)))<count($given)) return false;
         foreach ($given as $one) {
             [$name,$value]=[$one[1],$one[2] ?? null];
             if (isset(self::STATES[$name]) && !in_array($role[1],explode('|',self::STATES[$name]),true)) return false;
             $isValid=match($name) {
-                'name','description'=>$value!==null && in_array($value[0],['"',"'"],true),
+                'name','description'=>$value!==null && in_array($value[0],['"',"'",'/'],true),
                 'level'=>preg_match('/^[1-9]$/D',$value ?? ''),
                 'checked','pressed'=>in_array($value,[null,'true','false','mixed'],true),
                 'selected','expanded','disabled','include-hidden'=>in_array($value,[null,'true','false'],true),

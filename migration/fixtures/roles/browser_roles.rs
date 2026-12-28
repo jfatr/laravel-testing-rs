@@ -133,7 +133,8 @@ async fn by_request(
         let request = context.request().await?;
         let answer = request.get(&format!("{base}/token"), None).await?;
         let token: serde_json::Value = answer.json().await?;
-        let body = serde_json::json!({"email": email, "password": "secret", "token": token["token"]});
+        let body =
+            serde_json::json!({"email": email, "password": "secret", "token": token["token"]});
         let options = FetchOptions::builder()
             .headers(HashMap::from([(
                 "Content-Type".to_owned(),
@@ -141,7 +142,9 @@ async fn by_request(
             )]))
             .post_data(body.to_string())
             .build();
-        let answer = request.post(&format!("{base}/login"), Some(options)).await?;
+        let answer = request
+            .post(&format!("{base}/login"), Some(options))
+            .await?;
         Ok::<_, laravel_browser::playwright_rs::Error>((answer.status(), answer.url().to_owned()))
     })
     .await
