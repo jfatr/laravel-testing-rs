@@ -1684,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "laravel-browser-rs"
 version = "0.5.0"
-source = "git+https://github.com/jfatr/laravel-browser-rs?rev=c0d213297c272948e54b533de4999f67311607a2#c0d213297c272948e54b533de4999f67311607a2"
+source = "git+https://github.com/jfatr/laravel-browser-rs?rev=3770e3abeb80894fdceb81de29e14e572f1ddebe#3770e3abeb80894fdceb81de29e14e572f1ddebe"
 dependencies = [
  "axum",
  "base64",

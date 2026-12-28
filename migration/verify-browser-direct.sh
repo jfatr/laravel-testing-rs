@@ -15,8 +15,8 @@ cp "$dest/$roles" "$roles"
     echo 'use ::laravel_browser;'
     sed '/^include!("support/d' "$dest/page.rs" "$dest/roles.rs" "$dest/mixed.rs" "$dest/shared.rs"
 } > "tests/$suite.rs"
-# The panel of the stub, and a note of each cleanup. Every case has a context of its own here, without the
-# choice that the first one leaves in the stub's only tab.
+# The panel of the stub, and a note of each cleanup, which the server has before the click ends. Every case
+# has a context of its own here, without the choice that the first one leaves in the stub's only tab.
 mkdir "$dest/site/panel"
 python3 - "$dest" <<'PY'
 from pathlib import Path
@@ -26,7 +26,7 @@ script = Path('migration/verify-browser.sh').read_text()
 panel = script.split('tab.set_content(r#"')[1].split('"#, None)')[0]
 cleaned = "this.textContent='cleaned'"
 assert cleaned in panel
-(dest/'site/panel/index.html').write_text(panel.replace(cleaned, cleaned + ";navigator.sendBeacon('/cleaned')"))
+(dest/'site/panel/index.html').write_text(panel.replace(cleaned, cleaned + ";const note=new XMLHttpRequest();note.open('GET','/cleaned',false);note.send()"))
 details = dest/'site/details.html'
 details.write_text(details.read_text().replace('sessionStorage.choice', "(sessionStorage.choice ?? 'second')"))
 router = dest/'router.php'
