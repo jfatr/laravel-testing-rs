@@ -1195,7 +1195,7 @@ a PHP process for each step.
 | `actingAs` | PHP | Sanctum | the `web` guard; a page that signs out ends it |
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
 | `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | some | needs PHP |
-| An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating` | PHP | some | needs PHP |
+| An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in another timezone (`utc()`) | PHP | some | needs PHP |
 | A model whose observer, cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
@@ -1237,6 +1237,20 @@ server is in the test's process and answers on the connection of the test, whose
 
 Every PostgreSQL case starts its sequences at the start on both sides. On MySQL and MariaDB the application in Rust
 goes on counting, as `RefreshDatabase` does: don't write a key by hand in a test.
+
+### Time and memory
+
+The 19 cases of `browser-data` that pass on both, on PostgreSQL, a machine of 4 cores and Playwright. 12 rounds,
+one way after the other in each; the median, and the quartiles of the time. The memory is the peak of the processes
+of the tests, browsers and PHP included, without the database.
+
+| Data and application | 1 at once | 4 at once |
+| --- | --- | --- |
+| Data by PHP, application in PHP (`migrate`, a server for each case) | 9.24 s (8.92–9.65), 519 MiB | 4.66 s (4.44–4.90), 736 MiB |
+| Data by Rust, application in PHP | 6.27 s (5.87–6.65), 402 MiB | 3.82 s (3.41–4.05), 590 MiB |
+| Data by Rust, application in Rust | 4.25 s (4.06–4.55), 342 MiB | 2.26 s (2.18–2.70), 393 MiB |
+
+The first build of the two crates takes about 4 to 6 minutes; after a change of a test, some seconds.
 
 `bash migration/verify-browser-data.sh` checks all this against Pest, with differences planted in the port.
 
