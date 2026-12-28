@@ -734,3 +734,18 @@ fn a_collection_sorts_as_in_php() {
         assert!(rust_backend::php(&code, Vec::new()).is_err(), "{list}");
     }
 }
+
+#[test]
+fn a_session_of_the_web_guard_signs_in_as_a_token_does() {
+    for guard in ["", ", 'web'", ", 'sanctum'"] {
+        let code = format!("$this->actingAs($user{guard})");
+        rust_backend::php(&code, vec![Int(1)]).unwrap();
+    }
+    let other = rust_backend::php("$this->actingAs($user, 'admin')", vec![Int(1)]).unwrap_err();
+    assert!(
+        other
+            .to_string()
+            .contains("needs PHP (actingAs(..., \"admin\")"),
+        "{other}"
+    );
+}

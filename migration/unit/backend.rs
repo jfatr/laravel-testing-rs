@@ -1003,9 +1003,11 @@ pub mod rust_backend {
     // --- Authentication -------------------------------------------------------
 
     /// `Sanctum::actingAs($user, $abilities)` and `actingAs($user)`: the requests after it carry a
-    /// Sanctum token of the user, as the application in Rust reads them from the database.
+    /// Sanctum token of the user, as the application in Rust reads them from the database. So do
+    /// those of `actingAs($user, 'web')`: `auth:sanctum` takes the user of a session as one whose
+    /// token has every ability. What the application only does for a session differs.
     pub fn acting_as(user: Value, abilities: Value, guard: &Value) -> Result<()> {
-        if !matches!(guard, Null) && string(guard).ok().as_deref() != Some("sanctum") {
+        if !matches!(guard, Null) && !matches!(string(guard).ok().as_deref(), Some("sanctum" | "web")) {
             return Err(format!("needs PHP (actingAs(..., {}): the application in Rust authenticates the requests with Sanctum tokens)", shown(guard)).into());
         }
         STATE.with_borrow_mut(|state| {
