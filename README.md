@@ -249,7 +249,10 @@ that it can translate whole. A case that gives its page to code of the project,
 or needs an operation that the Rust driver lacks, holds its page in PHP
 instead, through Node and Playwright, as
 [`unit --browser-page`](migration/UNIT.md#browser-cases-with-a-laravel-test-context)
-does. Its row in the manifest has `"page": "php"`.
+does. Its row in the manifest has `"page": "php"` and, in `page_reason`, what Rust
+could not translate. `migrate` and `batch` end with how many tests are Rust whole and
+how many keep their body in PHP, with those reasons, so a suite that passes in Rust is
+not taken for one that was translated.
 
 In both modes `visit()`, `navigate()` and `goto()` take a path or a URL that PHP
 computes, such as `route('login')`. A URL of another site fails. A field or a
