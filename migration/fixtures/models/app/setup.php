@@ -118,6 +118,17 @@ $central->create('listings', static function (Blueprint $table): void {
     $table->json('tiers')->nullable();
     $table->timestamps();
 });
+$central->create('tickets', static function (Blueprint $table): void {
+    $table->id();
+    $table->string('title');
+    $table->string('slug');
+    $table->string('code');
+    $table->string('code_hash');
+    $table->string('tier');
+    $table->integer('hits');
+    $table->string('closed_by')->nullable();
+    $table->timestamps();
+});
 $central->create('order_tag', static function (Blueprint $table): void {
     $table->foreignId('order_id');
     $table->foreignId('tag_id');

@@ -406,6 +406,8 @@ trait Deeds
             if ($name==='exists' && !isset($m['fields']['exists'])) return ['const',$held!=='draft'];
             if (!isset($m['fields'][$name])) return method_exists($class, $name) ? $this->owner($class, $name, $held, false) : (isset($x->var->name) && $x instanceof E\MethodCall ? ['const',null] : null);
             $field = $m['fields'][$name];
+            // What it has set and not saved yet.
+            if (isset($this->pending[$held][$name])) return ['column:'.($field['nullable'] ? '?' : '').$field['type'],$this->pending[$held][$name].'.clone()'];
             if ($held!=='draft') return ['column:'.($field['nullable'] ? '?' : '').$field['type'],"$held.".self::ident($field['field']).'.clone()'];
             return ['column:?'.$field['type'],"draft.get({$m['name']}::".self::ident($field['field']).').cloned()'.($field['nullable'] ? '.flatten()' : '')];
         }
@@ -475,6 +477,8 @@ trait Deeds
     // The tests that only these bodies make, or null.
     private function test(E $x, array $scope): ?string
     {
+        if ($this->moment==='method' && $x instanceof E\MethodCall && $x->name instanceof Node\Identifier && (string)$x->name==='isDirty') throw new NoRust('it asks isDirty(), which a row does not know here');
+        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='is_null' && count($x->args)===1) $x = new E\BinaryOp\Identical($x->args[0]->value, new E\ConstFetch(new Node\Name('null')));
         if ($found = $this->known($x, $scope)) return $found[0]==='const' ? ($found[1] ? 'true' : 'false') : ($found[0]==='bool' ? $found[1] : null);
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['isDirty','trashed'], true) && ($on=$this->held($x->var, $scope))) {
             [$class, $held] = $on; $m = $this->models[$class];

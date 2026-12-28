@@ -1,0 +1,68 @@
+<?php
+namespace App\Models;
+
+use App\Enums\Tier;
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
+
+class Ticket extends Model
+{
+    use HasFactory;
+
+    protected $guarded = [];
+    protected $casts = ['tier'=>Tier::class];
+
+    // Two columns by one.
+    protected function title(): Attribute
+    {
+        return Attribute::make(set: fn (string $value) => ['title'=>trim($value),'slug'=>Str::slug($value)]);
+    }
+
+    public function setCodeAttribute(string $value): void
+    {
+        $this->attributes['code'] = strtoupper($value);
+        $this->attributes['code_hash'] = hash('sha256', $value);
+    }
+
+    protected function urgent(): Attribute
+    {
+        return Attribute::get(fn () => $this->tier===Tier::Paid && $this->hits>1);
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed_by!==null;
+    }
+
+    public function summary(string $prefix = '#'): string
+    {
+        if ($this->isClosed()) return $prefix.$this->id.' closed by '.$this->closed_by;
+        return $prefix.$this->id.' '.$this->slug;
+    }
+
+    public function close(string $by): void
+    {
+        $this->closed_by = $by;
+        $this->hits = $this->hits + 1;
+        $this->save();
+        $this->log('closed');
+    }
+
+    public function log(string $event): void
+    {
+        Trail::query()->create(['event'=>$event,'about'=>$this->summary(),'order_id'=>$this->id]);
+    }
+
+    // No type says that it is a relation, and it is one.
+    public function trails()
+    {
+        return $this->hasMany(Trail::class, 'order_id')->where('event', 'closed');
+    }
+
+    public function history(): int
+    {
+        return $this->trails()->count();
+    }
+}

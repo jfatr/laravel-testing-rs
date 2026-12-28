@@ -902,7 +902,9 @@ rows and asks for them; `row.this_row()` is the query of that row alone, to chan
 | A state that runs queries or creates rows | An `async` method that returns `laravel::Result<Self>` |
 | `afterCreating` in a state | `after_creating` |
 | Accessors that only read the row | Methods, `name_attribute()` when a column has that name |
-| Setters that are one expression | `Hooks::creating` and `Hooks::updating` |
+| Mutators, also those that write other columns | `Hooks::creating` and `Hooks::updating` |
+| Other public methods | Methods: plain when they read the row, `async` when they ask the database or change the row |
+| Casts of the application and of packages | What PHP stores for each value of a factory or of an event; the field holds what the row does |
 | `creating`, `saving` and `updating`, in closures and observers | `Hooks::creating` and `Hooks::updating`, with the methods and services that they call |
 | `created`, `updated` and `saved`, in closures and observers | Listeners of `Created` and `Updated` that run at once, with what they call |
 | `deleting`, `deleted`, `trashed`, `restoring`, `restored`, `forceDeleting` and `forceDeleted` | `Hooks::deleting`, a listener of `Deleted`, and the methods `trash()` and `restore()` of a model with `SoftDeletes` |

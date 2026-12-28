@@ -126,7 +126,7 @@ trait Events
             $given = $this->cast($m, $name, $x->expr, $scope) ?? $this->typed($x->expr, $scope);
             $local = $field['column'].'_'.(++$this->labels);
             $this->pending[$on[1]][$name] = $local;
-            return "let $local = ".$this->exact($field, ...$given).'; ';
+            return "let $local: ".($field['nullable'] ? "Option<{$field['type']}>" : $field['type']).' = '.$this->exact($field, ...$given).'; ';
         }
         if ($x instanceof E\Assign || !$x instanceof E\MethodCall || !$x->name instanceof Node\Identifier) return null;
         $name = (string)$x->name;
@@ -259,6 +259,7 @@ trait Events
         }
         if (!$x instanceof E\MethodCall && !$x instanceof E\PropertyFetch || !$x->name instanceof Node\Identifier || $this->moment===null || !($on=$this->held($x->var, $scope)) || $on[1]!=='row') return null;
         $name = (string)$x->name; $m = $this->models[$on[0]];
+        if ($this->moment==='method') return in_array($name, ['wasRecentlyCreated','wasChanged','isDirty','getOriginal','getRawOriginal'], true) ? throw new NoRust("it asks $name, which a row does not know here") : null;
         if ($x instanceof E\PropertyFetch) return match ($name) { 'wasRecentlyCreated'=>$this->moment==='created' ? ['const',true] : throw new NoRust('it asks wasRecentlyCreated of a row that changes, which is true too when the same object was created before'), 'exists'=>['const',!in_array($this->moment, ['deleted'], true)], default=>null };
         if ($name==='isForceDeleting') return ['const',in_array($this->moment, ['deleting','deleted'], true)];
         if (in_array($name, ['wasChanged','isDirty'], true)) {

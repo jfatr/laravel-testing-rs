@@ -1,7 +1,7 @@
 <?php
 // The steps in PHP; those in Rust are in crate/tests/steps.rs, by the same names. Prints how each one ended.
 use App\Domain\Shipping\Parcel;
-use App\Models\{Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, User};
+use App\Models\{Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, Ticket, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Models\Tenant\{Project, User as Member};
 use Illuminate\Support\Facades\DB;
@@ -68,6 +68,13 @@ $steps = [
     'casts'=>static function (): void {
         Listing::factory()->create();
         Listing::factory()->cheap()->create();
+    },
+    'methods'=>static function (): void {
+        $ticket = Ticket::factory()->create()->fresh();
+        check([false,false,'#1 a-broken-lamp'], [$ticket->isClosed(),$ticket->urgent,$ticket->summary()]);
+        $ticket->close('Ana');
+        check([true,true,'T1 closed by Ana',1], [$ticket->isClosed(),$ticket->urgent,$ticket->summary('T'),$ticket->history()]);
+        $ticket->update(['title'=>'Two Lamps','code'=>'y-1']);
     },
     'keys'=>static function (): void {
         Seat::query()->create(['flight'=>7,'place'=>'1A','passenger'=>'Ana']);

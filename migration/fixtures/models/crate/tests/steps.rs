@@ -84,6 +84,16 @@ async fn casts() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn methods() -> laravel::Result<()> {
+    let mut ticket = Ticket::factory().create().await?;
+    assert_eq!((false, false, "#1 a-broken-lamp"), (ticket.is_closed(), ticket.urgent(), ticket.summary("#").as_str()));
+    ticket.close("Ana").await?;
+    assert_eq!((true, true, "T1 closed by Ana"), (ticket.is_closed(), ticket.urgent(), ticket.summary("T").as_str()));
+    assert_eq!(1, ticket.history().await?);
+    ticket.update().title("Two Lamps").code("y-1").await?;
+    Ok(())
+}
+
 async fn keys() -> laravel::Result<()> {
     create!(Seat { flight: 7, place: "1A", passenger: "Ana" }).await?;
     create!(Seat { flight: 7, place: "1B", passenger: "Leo" }).await?;
@@ -119,7 +129,7 @@ async fn steps(app: Application) {
     }
     steps! {
         "schemas" => schemas, "connections" => connections, "tenants" => tenants, "folders" => folders,
-        "morphs" => morphs, "events" => events, "casts" => casts, "keys" => keys, "key refused" => key_refused,
+        "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "keys" => keys, "key refused" => key_refused,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();
