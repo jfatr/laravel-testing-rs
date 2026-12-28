@@ -17,9 +17,9 @@ class OrderLine extends Model
         static::deleted(function (OrderLine $line): void {
             Tag::query()->first()?->increment('used', 2);
         });
-        // This one asks the cache, which has no Rust: the report says it.
+        // This one writes to the cache, which has no Rust: the report says it.
         static::updated(function (OrderLine $line): void {
-            cache()->forget('lines');
+            cache()->put('lines', $line->id);
         });
     }
 
