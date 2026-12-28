@@ -1439,7 +1439,7 @@ final class BrowserCompiler
                 $out[]=$this->awaitPattern('location.pathname',lit($args[0]));
                 continue;
             }
-            if ($method==='assertUrlIs' && $this->served && !$args[0] instanceof S\String_) {
+            if ($method==='assertUrlIs' && $this->served && !$hook && !$args[0] instanceof S\String_) {
                 $this->written=[];
                 $step=$this->computedLocation($method,$this->computed($args[0]));
                 $out[]=$this->withValues($step,$input);
