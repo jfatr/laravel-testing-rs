@@ -13,7 +13,7 @@ trait UnitControl
     private function block($expr): string
     {
         $offset = count($this->lines);
-        $value = $this->value($expr);
+        $value = $this->withinBlock(fn()=>$this->value($expr),$expr);
         $body = array_splice($this->lines,$offset);
         return "{\n".implode("\n",$body)."\n".$value."\n}";
     }
@@ -316,6 +316,10 @@ trait UnitControl
     // conditional scope would leak it to paths that never constructed it.
     private function nestedStatement(T $inner, $owner): void
     {
+        if (!$owner && $this->drivesPage()) {
+            $this->withinBlock(fn()=>$this->caseStatement($inner),$inner);
+            return;
+        }
         if ($this->browser && !$owner && $inner instanceof T\Expression && $inner->expr instanceof E\MethodCall) {
             $root=$inner->expr;
             while ($root instanceof E\MethodCall) $root=$root->var;

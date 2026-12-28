@@ -60,6 +60,9 @@ trait BrowserPageOperations
             return $this->frontendNavigation(quoteRs($path),$options);
         }
         $path=$this->computedVisit($url,$input) ?? quoteRs(pathOf($url,$hook));
+        // From the page of another host, a path is still one of the case's own server, as in Pest.
+        if ($this->hosts() || $this->served && $this->visits>1) return '{ let target=browser.address('.$path.'); let _ = '.
+            $this->driver('tab.goto(&target, '.$settings.').await').'; }';
         if ($options===null) return 'page.visit('.$path.').await;';
         if ($this->frontend) return $this->frontendNavigation($path,$options);
         return '{ let target=format!("{}{}", browser.url(), '.$path.'); let _ = '.
