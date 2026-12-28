@@ -90,7 +90,7 @@ impl Host {
     /// Close a page and lend its browser again. This waits for the page, and for nothing else.
     async fn give(&self, idle: Idle, context: Option<Context>) {
         if let Some(context) = context {
-            match tokio::time::timeout(LIMIT, context.close()).await {
+            match tokio::time::timeout(LIMIT, context.close_and_wait()).await {
                 Ok(Ok(())) => {}
                 // Without its last handle the browser quits.
                 _ => return,
