@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/browser-selectors.php';
+require_once __DIR__.'/browser-roles.php';
 
 // Which engine runs each browser test. With LARAVEL_TEST_BROWSER_ENGINE=direct, a test goes to the direct
 // Chrome engine when everything its Rust uses is listed here. Anything else, a new operation of the
@@ -46,8 +47,12 @@ trait BrowserDirectEngine
         'expect_err','lines','remove','format','vec','assert','assert_eq','assert_ne','eprint','eprintln','panic','json','stringify','matches','async','move',
         'if','while','for','match','in','return','let','loop','else','catch_unwind','AssertUnwindSafe','Text','Int','Float','Bool','Array','Object','pin','lock',
     ];
-    // Whether a test of this file is on the direct engine.
+    // The functions of the project's role adapter, once RoleAdapter finds that it fits.
+    private const ROLE_STEPS=['sign_in','observe_entity','prepare_panel_admin'];
+    private const ROLE_MODULE='/^ *mod browser_roles \{.*\}$/m';
+    // Whether a test of this file is on the direct engine, and signs in there.
     private bool $direct=false;
+    private bool $directRoles=false;
 
     private static function directRequested(): bool
     {
@@ -72,11 +77,17 @@ trait BrowserDirectEngine
     {
         if ($this->contextPair) return 'a page kept for the next test';
         if ($this->snapshots) return 'a screenshot comparison';
+        $roles=[];
+        if (preg_match(self::ROLE_MODULE,$rust)) {
+            if ($gap=RoleAdapter::at(browserRoleSource())->gap) return $gap;
+            $rust=preg_replace(self::ROLE_MODULE,'',$rust);
+            $roles=self::ROLE_STEPS;
+        }
         // Its first line only names the test.
         [$code,$texts]=self::withoutTexts(substr($rust,strpos($rust,"\n")));
         if (preg_match_all('/\bbrowser\.visit(?:_frontend)?\(/',$code)>1) return 'a second tab';
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',$code,$used);
-        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...self::runtimeFunctions()]);
+        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
         $missing=array_values(array_unique(array_filter($used[1],static fn($name)=>!isset($known[$name]))));
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
@@ -105,6 +116,12 @@ trait BrowserDirectEngine
     private function onDirectEngine(string $code): string
     {
         $used=array_filter(self::DIRECT_FUNCTIONS,static fn($name)=>str_contains($code,"$name("));
+        // Without statics one copy serves every test. With them each test has its own, as on Playwright.
+        $code=preg_replace_callback(self::ROLE_MODULE,function (): string {
+            $this->directRoles=true;
+            $adapter=RoleAdapter::at(browserRoleSource());
+            return $adapter->hasStatics ? "    #[allow(dead_code, unused_imports)]\n    mod browser_roles {\n{$adapter->source}}" : '    use on_direct::browser_roles;';
+        },$code);
         return preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp\) -> Result<\(\)> \{\n)    let _ = &browser;\n/',
             "$1    #[allow(unused_imports)]\n    use on_direct::{".implode(', ',['laravel_browser','pw','TestApp',...$used])."};\n    let browser = TestApp::new(browser);\n",$code,1);
     }
@@ -119,6 +136,11 @@ trait BrowserDirectEngine
                 if (!preg_match('/^async (fn '.$name.'\(.*?^\}\n)/ms',$source,$found)) throw new RuntimeException("Missing $name");
                 $module.='pub(super) async '.$found[1];
             }
+        }
+        if ($this->directRoles) {
+            $adapter=RoleAdapter::at(browserRoleSource());
+            $module.=$adapter->guard();
+            if (!$adapter->hasStatics) $module.="#[allow(dead_code)]\npub(super) mod browser_roles {\n{$adapter->source}}\n";
         }
         return $module."}\n";
     }

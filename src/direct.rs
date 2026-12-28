@@ -9,21 +9,43 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel_browser::direct as engine;
-use laravel_browser::{Browse, CaseProxy};
+use ::laravel_browser::direct as engine;
+use ::laravel_browser::playwright_rs::protocol as pw;
+use ::laravel_browser::{Browse, CaseProxy};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+mod session;
+mod url;
+
+pub use session::{APIRequestContext, APIResponse, BrowserContext, Session, WebStorage};
+
+// A role adapter names the crate from the root of the tests too.
+#[doc(hidden)]
+pub use crate::direct as laravel_browser;
+
 /// The paths of the Playwright client in translated code.
 pub mod playwright_rs {
     pub use super::{Error, Result, expect};
+    pub use protocol::{
+        APIRequestContext, APIResponse, AriaRole, BrowserContext, ClickOptions, Cookie,
+        FetchOptions, GetByRoleOptions, GotoOptions, LocalStorageItem, Locator, Origin, Page,
+        PressSequentiallyOptions, StorageState, WaitForOptions, WaitForState, WaitUntil,
+        WebStorage,
+    };
     /// Its handles and options.
     pub mod protocol {
         pub use crate::direct::{
-            Animations, Caret, ClickOptions, Desktop as CDPSession, GotoOptions, KeyboardModifier,
-            Locator, MouseButton, PressSequentiallyOptions, Scale, ScreenshotOptions, Tab as Page,
-            WaitForFunctionOptions, WaitUntil,
+            APIRequestContext, APIResponse, Animations, BrowserContext, Caret, ClickOptions,
+            Desktop as CDPSession, GotoOptions, KeyboardModifier, Locator, MouseButton,
+            PressSequentiallyOptions, Scale, ScreenshotOptions, Tab as Page,
+            WaitForFunctionOptions, WaitUntil, WebStorage,
+        };
+        // They hold data only, so a value of one engine is one of the other.
+        pub use ::laravel_browser::playwright_rs::protocol::{
+            AriaRole, ClearCookiesOptions, Cookie, FetchOptions, GetByRoleOptions,
+            LocalStorageItem, Origin, StorageState, WaitForOptions, WaitForState,
         };
     }
 }
@@ -66,6 +88,18 @@ impl From<engine::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether these bytes are the ones that the translator read. It gives the same number to them.
+#[doc(hidden)]
+pub const fn is_source(bytes: &[u8], sum: u64) -> bool {
+    let mut read = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        read = (read * 257 + bytes[at] as u64) % 9_007_199_254_740_881;
+        at += 1;
+    }
+    read == sum
+}
+
 /// The engine works from any runtime, so a step runs where the test does.
 pub async fn run<F: Future>(future: F) -> F::Output {
     future.await
@@ -74,7 +108,7 @@ pub async fn run<F: Future>(future: F) -> F::Output {
 /// A test's application, with a browser of the direct engine.
 pub struct TestApp {
     app: crate::TestApp,
-    browser: OnceCell<(Arc<engine::Context>, Option<CaseProxy>)>,
+    browser: OnceCell<(Arc<Session>, Option<CaseProxy>)>,
 }
 
 impl std::ops::Deref for TestApp {
@@ -110,6 +144,7 @@ impl TestApp {
                 };
                 let mut options = engine::ContextOptions::default();
                 options.proxy = proxy.as_ref().map(|proxy| proxy.url().to_owned());
+                let through = options.proxy.clone();
                 let context = async {
                     engine::Browser::shared()?
                         .context_with(&base, options)
@@ -118,7 +153,7 @@ impl TestApp {
                 let context = context
                     .await
                     .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));
-                (Arc::new(context), proxy)
+                (Arc::new(Session::new(context, through)), proxy)
             })
             .await;
         Page(Tab(Arc::clone(context)))
@@ -188,7 +223,8 @@ impl TestApp {
     pub async fn assert_visibility(&self, page: &Page, selector: &str, visible: bool) {
         let locator = page.0.locator(selector);
         let held = if visible {
-            expect(locator).to_be_visible().await
+            let shown = page.0.page().assert_visibility(selector, true).await;
+            shown.map_err(Error::from)
         } else {
             Self::expect_hidden(&locator).await
         };
@@ -425,22 +461,32 @@ impl Page {
     }
 
     /// Go to a path of the application.
-    pub async fn visit(&self, path: &str) {
+    pub async fn visit(&self, path: &str) -> &Self {
         let url = format!("{}{path}", self.0.0.url());
         let result = self.0.page().goto(&url).await;
         self.check("visit", &url, result);
+        self
     }
 
     /// Click an element.
-    pub async fn click(&self, selector: &str) {
+    pub async fn click(&self, selector: &str) -> &Self {
         let result = self.0.page().click(selector).await;
         self.check("click", selector, result);
+        self
+    }
+
+    /// Click the button or link whose accessible name contains `text`.
+    pub async fn press(&self, text: &str) -> &Self {
+        let result = self.0.page().press(text).await;
+        self.check("press", text, result);
+        self
     }
 
     /// Replace the content of a field.
-    pub async fn fill(&self, selector: &str, value: &str) {
+    pub async fn fill(&self, selector: &str, value: &str) -> &Self {
         let result = self.0.page().fill(selector, value).await;
         self.check("fill", selector, result);
+        self
     }
 
     /// The text of an element.
@@ -449,10 +495,25 @@ impl Page {
         self.check("text", selector, result)
     }
 
+    /// Wait until the page shows `text`.
+    pub async fn assert_see(&self, text: &str) -> &Self {
+        let result = self.0.page().assert_see(text).await;
+        self.check("assert_see", text, result);
+        self
+    }
+
+    /// Wait until the page no longer shows `text`.
+    pub async fn assert_dont_see(&self, text: &str) -> &Self {
+        let result = self.0.page().assert_dont_see(text).await;
+        self.check("assert_dont_see", text, result);
+        self
+    }
+
     /// Wait for the page's path.
-    pub async fn assert_path(&self, path: &str) {
+    pub async fn assert_path(&self, path: &str) -> &Self {
         let result = self.0.page().assert_path(path).await;
         self.check("assert_path", path, result);
+        self
     }
 
     fn check<T>(
@@ -469,7 +530,7 @@ impl Page {
 
 /// The handle of a page.
 #[derive(Debug, Clone)]
-pub struct Tab(Arc<engine::Context>);
+pub struct Tab(Arc<Session>);
 
 impl Tab {
     fn page(&self) -> &engine::Page {
@@ -487,6 +548,43 @@ impl Tab {
     /// The deepest elements that contain `text`, or whose whole text it is.
     pub fn get_by_text(&self, text: &str, exact: bool) -> Locator {
         self.locator(by_text(text, exact))
+    }
+
+    /// The current URL.
+    pub fn url(&self) -> String {
+        self.page().url()
+    }
+
+    /// Wait until the URL is one that a glob such as `**/home` matches.
+    ///
+    /// # Errors
+    /// Returns a timeout, or why the glob can't be read.
+    pub async fn wait_for_url(
+        &self,
+        glob: &str,
+        options: impl Into<Option<GotoOptions>>,
+    ) -> Result<()> {
+        let options = options.into().unwrap_or_default();
+        let limit = options.timeout.unwrap_or(Duration::from_secs(30));
+        let Some(wanted) = url::matcher(glob) else {
+            return Err(Error::Other(format!(
+                "wait_for_url: invalid glob pattern \"{glob}\""
+            )));
+        };
+        let deadline = Instant::now() + limit;
+        while !wanted.is_match(&self.url()) {
+            if !pause(deadline, INTERVAL).await {
+                return Err(Error::Timeout(format!(
+                    "wait_for_url({glob}) timed out after {}ms, current URL: {}",
+                    limit.as_millis(),
+                    self.url()
+                )));
+            }
+        }
+        match options.until {
+            Some(until) => self.wait_for_load_state(Some(until)).await,
+            None => Ok(()),
+        }
     }
 
     /// Run a script and await its value.
@@ -541,35 +639,46 @@ impl Tab {
     ///
     /// # Errors
     /// Returns why it didn't load.
-    pub async fn goto(&self, url: &str, options: impl Into<Option<GotoOptions>>) -> Result<()> {
+    pub async fn goto(
+        &self,
+        url: &str,
+        options: impl Into<Option<GotoOptions>>,
+    ) -> Result<Option<Response>> {
         let options = options.into().unwrap_or_default();
         let limit = options.timeout.unwrap_or(Duration::from_secs(30));
         let ready = options.until.unwrap_or(WaitUntil::Load).into();
-        Ok(self.page().goto_until(url, ready, limit).await?)
+        let before = self.url();
+        self.page().goto_until(url, ready, limit).await?;
+        // Another place of the same document answers nothing, nor does an empty one.
+        let is_within = url.contains('#') && before.split('#').next() == url.split('#').next();
+        Ok((!is_within && self.url().starts_with("http")).then_some(Response(())))
     }
 
     /// Load the page again.
     ///
     /// # Errors
     /// Returns why it didn't load.
-    pub async fn reload(&self, _options: Option<()>) -> Result<()> {
-        Ok(self.page().reload().await?)
+    pub async fn reload(&self, _options: Option<()>) -> Result<Option<Response>> {
+        self.page().reload().await?;
+        Ok(Some(Response(())))
     }
 
     /// Go back in the history.
     ///
     /// # Errors
     /// Returns why the page didn't load.
-    pub async fn go_back(&self, _options: Option<()>) -> Result<()> {
-        Ok(self.page().back().await?)
+    pub async fn go_back(&self, _options: Option<()>) -> Result<Option<Response>> {
+        self.page().back().await?;
+        Ok(Some(Response(())))
     }
 
     /// Go forward in the history.
     ///
     /// # Errors
     /// Returns why the page didn't load.
-    pub async fn go_forward(&self, _options: Option<()>) -> Result<()> {
-        Ok(self.page().forward().await?)
+    pub async fn go_forward(&self, _options: Option<()>) -> Result<Option<Response>> {
+        self.page().forward().await?;
+        Ok(Some(Response(())))
     }
 
     /// Wait until the document is this far.
@@ -606,16 +715,8 @@ impl Tab {
     ///
     /// # Errors
     /// Never, but Playwright's can.
-    pub fn context(&self) -> Result<Self> {
-        Ok(self.clone())
-    }
-
-    /// Cut the context off from the network.
-    ///
-    /// # Errors
-    /// Returns the engine's error when Chrome refuses.
-    pub async fn set_offline(&self, offline: bool) -> Result<()> {
-        Ok(self.page().set_offline(offline).await?)
+    pub fn context(&self) -> Result<BrowserContext> {
+        Ok(BrowserContext(self.clone()))
     }
 
     /// A picture of the window or of the whole page.
@@ -625,6 +726,72 @@ impl Tab {
     pub async fn screenshot(&self, options: ScreenshotOptions) -> Result<Vec<u8>> {
         Ok(self.page().still_screenshot(options.full).await?)
     }
+}
+
+/// The answer to a navigation, of which this engine knows only that it came.
+#[derive(Debug, Clone, Copy)]
+pub struct Response(());
+
+/// The ways of finding elements that a page and a locator share, with the selectors that Playwright gives
+/// each one.
+macro_rules! finders {
+    ($($type:ident),*) => {$(
+        #[allow(missing_docs)]
+        impl $type {
+            pub fn get_by_label(&self, text: &str, exact: bool) -> Locator {
+                self.locator(format!("internal:label={}", quoted(text, exact)))
+            }
+            pub fn get_by_placeholder(&self, text: &str, exact: bool) -> Locator {
+                self.locator(format!("internal:attr=[placeholder={}]", quoted(text, exact)))
+            }
+            pub fn get_by_test_id(&self, id: &str) -> Locator {
+                self.locator(format!("internal:testid=[data-testid={}]", quoted(id, true)))
+            }
+            pub fn get_by_role(&self, role: pw::AriaRole, options: Option<pw::GetByRoleOptions>) -> Locator {
+                self.locator(by_role(role, options.unwrap_or_default()))
+            }
+        }
+    )*};
+}
+finders!(Tab, Locator);
+
+fn quoted(text: &str, exact: bool) -> String {
+    let flag = if exact { 's' } else { 'i' };
+    format!("{}{flag}", serde_json::Value::from(text))
+}
+
+fn by_role(role: pw::AriaRole, options: pw::GetByRoleOptions) -> String {
+    use std::fmt::Write as _;
+    let mut selector = format!("internal:role={}", role.as_str());
+    let mut add = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            write!(selector, "[{name}={value}]").expect("a string takes it");
+        }
+    };
+    let flag = |value: Option<bool>| value.map(|value| value.to_string());
+    let escaped = |text: Option<String>| {
+        let mark = if options.exact == Some(true) {
+            's'
+        } else {
+            'i'
+        };
+        text.map(|text| {
+            format!(
+                "\"{}\"{mark}",
+                text.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        })
+    };
+    add("checked", flag(options.checked));
+    add("disabled", flag(options.disabled));
+    add("selected", flag(options.selected));
+    add("expanded", flag(options.expanded));
+    add("include-hidden", flag(options.include_hidden));
+    add("level", options.level.map(|level| level.to_string()));
+    add("name", escaped(options.name.clone()));
+    add("description", escaped(options.description.clone()));
+    add("pressed", flag(options.pressed));
+    selector
 }
 
 fn by_text(text: &str, exact: bool) -> String {
@@ -711,6 +878,64 @@ steps! {
 }
 
 impl Locator {
+    /// How many there are.
+    ///
+    /// # Errors
+    /// Returns why they can't be read.
+    pub async fn count(&self) -> Result<usize> {
+        Ok(self.tab.page().count(&self.selector).await?)
+    }
+
+    /// Whether it isn't visible, or isn't there.
+    ///
+    /// # Errors
+    /// Returns an error when two match.
+    pub async fn is_hidden(&self) -> Result<bool> {
+        Ok(!self.is_visible().await?)
+    }
+
+    /// Wait until it is visible, hidden, there or gone. For 30 seconds unless told otherwise.
+    ///
+    /// # Errors
+    /// Returns a timeout, or an error when two match.
+    pub async fn wait_for(&self, options: impl Into<Option<pw::WaitForOptions>>) -> Result<()> {
+        let options = options.into().unwrap_or_default();
+        let limit = options.timeout.unwrap_or(30_000.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(limit.max(0.0) / 1000.0);
+        let state = options.state.unwrap_or(pw::WaitForState::Visible);
+        loop {
+            let holds = match state {
+                pw::WaitForState::Visible => self.is_visible().await?,
+                pw::WaitForState::Hidden => self.is_hidden().await?,
+                pw::WaitForState::Attached => self.is_attached().await?,
+                pw::WaitForState::Detached => !self.is_attached().await?,
+                state => return Err(Error::Other(format!("no state {state:?}"))),
+            };
+            if holds {
+                return Ok(());
+            }
+            // Playwright waits without end at zero.
+            if limit > 0.0 && Instant::now() >= deadline {
+                return Err(Error::Timeout(format!(
+                    "Timeout {limit}ms exceeded, waiting for {} to be {state:?}",
+                    self.selector
+                )));
+            }
+            sleep(INTERVAL).await;
+        }
+    }
+
+    async fn is_attached(&self) -> Result<bool> {
+        match self.count().await? {
+            0 => Ok(false),
+            1 => Ok(true),
+            count => Err(Error::Other(format!(
+                "strict mode violation: {} resolved to {count} elements",
+                self.selector
+            ))),
+        }
+    }
+
     /// Whether it is disabled.
     ///
     /// # Errors
@@ -773,17 +998,30 @@ impl Locator {
     }
 }
 
-/// An assertion about a locator, which waits five seconds.
+/// An assertion about a locator, which waits five seconds unless told otherwise.
 #[derive(Debug)]
-pub struct Expectation(Locator);
+pub struct Expectation {
+    locator: Locator,
+    limit: Duration,
+}
 
 /// Assert something about `locator`.
 pub const fn expect(locator: Locator) -> Expectation {
-    Expectation(locator)
+    Expectation {
+        locator,
+        limit: LIMIT,
+    }
 }
 
 impl Expectation {
-    /// Nothing: the engine looks when the page changes.
+    /// Wait this long.
+    #[must_use]
+    pub const fn with_timeout(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Nothing: the engine looks more often.
     #[must_use]
     pub const fn with_poll_interval(self, _interval: Duration) -> Self {
         self
@@ -792,10 +1030,51 @@ impl Expectation {
     /// Wait until it is visible.
     ///
     /// # Errors
-    /// Returns a timeout.
+    /// Returns a timeout, or an error as soon as two match.
     pub async fn to_be_visible(self) -> Result<()> {
-        let page = self.0.tab.page();
-        Ok(page.assert_visibility(&self.0.selector, true).await?)
+        let Locator { tab, selector } = &self.locator;
+        // The engine waits inside the page, and through two matches, which one of them can't have.
+        if self.limit == LIMIT && selector.ends_with(">> nth=0") {
+            return Ok(tab.page().assert_visibility(selector, true).await?);
+        }
+        self.holds("be visible", async || self.locator.is_visible().await)
+            .await
+    }
+
+    /// Wait until it is hidden, or isn't there.
+    ///
+    /// # Errors
+    /// Returns a timeout, or an error as soon as two match.
+    pub async fn to_be_hidden(self) -> Result<()> {
+        self.holds("be hidden", async || self.locator.is_hidden().await)
+            .await
+    }
+
+    /// Wait until its text contains `text`, whatever the spaces.
+    ///
+    /// # Errors
+    /// Returns a timeout, or an error as soon as two match.
+    pub async fn to_contain_text(self, text: &str) -> Result<()> {
+        let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let wanted = plain(text);
+        self.holds(&format!("contain {text:?}"), async || {
+            Ok(plain(&self.locator.inner_text().await?).contains(&wanted))
+        })
+        .await
+    }
+
+    async fn holds(&self, what: &str, check: impl AsyncFn() -> Result<bool>) -> Result<()> {
+        let deadline = Instant::now() + self.limit;
+        while !check().await? {
+            if Instant::now() >= deadline {
+                return Err(Error::AssertionTimeout(format!(
+                    "expected {} to {what} within {:?}",
+                    self.locator.selector, self.limit
+                )));
+            }
+            sleep(INTERVAL).await;
+        }
+        Ok(())
     }
 }
 

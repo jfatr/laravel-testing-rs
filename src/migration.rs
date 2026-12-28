@@ -18,6 +18,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "browser-compiler.php",
     "browser-context.php",
     "browser-direct.php",
+    "browser-roles.php",
     "browser-direct.rs",
     "browser-ops.php",
     "browser-ops.rs",

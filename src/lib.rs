@@ -86,6 +86,12 @@ fn needs_system_roots(url: &str) -> bool {
     !url.starts_with("http://")
 }
 fn http_client(url: &str) -> reqwest::Client {
+    http_builder(url, None)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+fn http_builder(url: &str, proxy: Option<&str>) -> reqwest::ClientBuilder {
     // PHP-only tests can run before Laravel Rust initializes the process.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -95,12 +101,13 @@ fn http_client(url: &str) -> reqwest::Client {
         // Linux reads and parses every system certificate for each new client.
         builder = builder.tls_certs_only(std::iter::empty());
     }
-    builder
+    builder = builder
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap()
+        .redirect(reqwest::redirect::Policy::none());
+    match proxy {
+        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy).expect("expected a proxy URL")),
+        None => builder,
+    }
 }
 
 pub struct TestApp {
