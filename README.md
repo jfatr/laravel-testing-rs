@@ -32,7 +32,7 @@ The runner embeds the translator and uses laravel-browser-rs 0.5.0 from crates.i
 Both projects use Laravel Rust 0.7.0.
 
 ```sh
-cargo install laravel-testing-rs --version 0.9.0 --locked
+cargo install laravel-testing-rs --version 0.9.1 --locked
 cargo laravel-test unit-check /tmp/new-inventory tests/Unit tests/Feature
 cargo laravel-test unit-bench /tmp/new-benchmark tests/Unit tests/Feature
 ```
