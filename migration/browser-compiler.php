@@ -198,7 +198,7 @@ final class BrowserCompiler
         $this->snapshots=false;
         $this->pollsFixture=false;
         $this->frontend = null;
-        $this->asksForPlaywright = self::commentAsks($body);
+        $this->asksForPlaywright = $this->pairAsks || self::commentAsks($body);
         $this->scope();
 
         // Only page handles live in Rust. Ordinary $this properties stay on
@@ -1484,6 +1484,7 @@ final class BrowserCompiler
         $engine=[];
         if (self::directRequested()) {
             $gap=$this->directGap($code);
+            if ($this->contextPair) $this->pairGap=$gap;
             if ($gap===null) $code=$this->onDirectEngine($code);
             $this->direct=$this->direct || $gap===null;
             $engine=$gap===null ? ['engine'=>'direct'] : ['engine'=>'playwright','engine_reason'=>$gap];

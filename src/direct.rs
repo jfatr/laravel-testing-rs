@@ -177,6 +177,15 @@ impl std::ops::Deref for TestApp {
     }
 }
 
+/// The test ended, so its tab goes nowhere any more, whoever kept it.
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        if let Some((session, _)) = self.browser.get() {
+            session.close();
+        }
+    }
+}
+
 impl TestApp {
     #[doc(hidden)]
     pub fn new(app: crate::TestApp) -> Self {

@@ -57,6 +57,8 @@ trait BrowserDirectEngine
     // Whether a test of this file is on the direct engine, and signs in there.
     private bool $direct=false;
     private bool $asksForPlaywright=false;
+    // What the engine lacks for the first of two tests that share a page, or false before it.
+    private string|null|false $pairGap=false;
     // The PHP that each app.call(id, ...) of the case runs.
     public array $services=[];
     private bool $directRoles=false;
@@ -91,7 +93,8 @@ trait BrowserDirectEngine
     private function directGap(string &$rust): ?string
     {
         if ($this->asksForPlaywright) return 'a comment of the test';
-        if ($this->contextPair) return 'a page kept for the next test';
+        // The two tests hold the same page, so they share an engine: the first one chooses it.
+        if ($this->contextPair && $this->pairGap!==false) return $this->pairGap;
         if ($this->snapshots) return 'a screenshot comparison';
         $roles=[];
         if (preg_match(self::ROLE_MODULE,$rust)) {
@@ -165,7 +168,9 @@ trait BrowserDirectEngine
             $adapter=RoleAdapter::at(browserRoleSource());
             return $adapter->hasStatics ? "    #[allow(dead_code, unused_imports)]\n    mod browser_roles {\n{$adapter->source}}" : '    use on_direct::browser_roles;';
         },$code);
-        return preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp\) -> Result<\(\)> \{\n)    let _ = &browser;\n/',
+        // A page that the next test takes is of this engine.
+        $code=preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp, retained: &std::sync::OnceLock<)(?=laravel_browser::)/','$1on_direct::',$code,1);
+        return preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp(?:, retained: [^)]*)?\) -> Result<\(\)> \{\n)    let _ = &browser;\n/',
             "$1    #[allow(unused_imports)]\n    use on_direct::{".implode(', ',['laravel_browser','pw','TestApp',...$used])."};\n    let browser = TestApp::new(browser);\n",$code,1);
     }
 
