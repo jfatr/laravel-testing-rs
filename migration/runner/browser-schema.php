@@ -6,6 +6,18 @@ declare(strict_types=1);
 require getcwd().'/vendor/autoload.php';
 $app = require getcwd().'/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+if (($argv[1] ?? '') === 'create') {
+    // The template's database, when the server has none of its name.
+    $config = Illuminate\Support\Facades\DB::connection()->getConfig();
+    $pgsql = $config['driver'] === 'pgsql';
+    $pdo = new PDO(($pgsql ? 'pgsql' : 'mysql').":host={$config['host']};port={$config['port']}".($pgsql ? ';dbname=postgres' : ''), $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    if (! $pgsql) {
+        $pdo->exec('create database if not exists `'.str_replace('`', '``', $config['database']).'`');
+    } elseif (! $pdo->query('select 1 from pg_database where datname = '.$pdo->quote($config['database']))->fetchColumn()) {
+        $pdo->exec('create database "'.str_replace('"', '""', $config['database']).'"');
+    }
+    exit(0);
+}
 $pdo = Illuminate\Support\Facades\DB::connection()->getPdo();
 $driver = Illuminate\Support\Facades\DB::connection()->getDriverName();
 $name = static fn (string $name): string => $driver === 'sqlite' ? '"'.str_replace('"', '""', $name).'"' : '`'.str_replace('`', '``', $name).'`';

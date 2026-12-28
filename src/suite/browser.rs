@@ -286,6 +286,7 @@ impl<'a> Row<'a> {
                     "passed" => ("passes", String::new()),
                     "skipped" => ("skipped by the test", one.message.clone()),
                     "needs_php" => ("needs PHP", one.message.clone()),
+                    "not_run" => (LOST, one.message.clone()),
                     _ => ("fails", one.message.clone()),
                 },
             }
@@ -321,6 +322,15 @@ fn compared(php: Option<&Outcome>, rust: Option<&Outcome>) -> (&'static str, Str
         };
         return (LOST, lost.to_owned());
     };
+    let mut lost = Vec::new();
+    for (one, side) in [(php, Side::Php), (rust, Side::Rust)] {
+        if one.status == "not_run" {
+            lost.push(format!("against {}: {}", side.application(), one.message));
+        }
+    }
+    if !lost.is_empty() {
+        return (LOST, lost.join("; "));
+    }
     let apart = |one: &Outcome| matches!(one.status.as_str(), "needs_php" | "skipped");
     if apart(php) || apart(rust) {
         let mut said = Vec::new();
@@ -560,6 +570,11 @@ impl<'a> Project<'a> {
         if self.driver == "sqlite" {
             let _ = fs::remove_file(&self.template);
             fs::write(&self.template, b"")?;
+        } else {
+            self.done(
+                self.php("runner/browser-schema.php").arg("create"),
+                "create the database of the browser tests",
+            )?;
         }
         let output = Command::new("php")
             .current_dir(&self.suite.root)
@@ -1223,7 +1238,7 @@ impl<'a> Project<'a> {
         // The exit of the tests and their results say the same, or something isn't counted.
         let failed = found
             .values()
-            .any(|one| matches!(one.status.as_str(), "failed" | "needs_php"));
+            .any(|one| matches!(one.status.as_str(), "failed" | "needs_php" | "not_run"));
         if status.success() == failed || found.len() < known.len() {
             println!(
                 "The run against {} ended with {status}: its output is in {}",
@@ -1417,6 +1432,8 @@ mod tests {
         };
         assert_eq!(of(Some("passed"), Some("passed")), PASSES);
         assert_eq!(of(Some("failed"), Some("failed")), FAILS);
+        assert_eq!(of(Some("passed"), Some("not_run")), LOST);
+        assert_eq!(of(Some("not_run"), Some("failed")), LOST);
         assert_eq!(of(Some("passed"), Some("failed")), ONLY_PHP);
         assert_eq!(of(Some("failed"), Some("passed")), ONLY_RUST);
         for (php, rust) in [(None, Some("passed")), (Some("passed"), None), (None, None)] {

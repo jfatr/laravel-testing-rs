@@ -153,7 +153,7 @@ foreach (array_unique($classes) as $class) {
         'accessors' => array_values(array_diff($accessors, $columns)), 'columns' => $columns];
     foreach ($model->getCasts() as $column => $cast) {
         if (!is_string($cast)) continue;
-        $casts[] = '    ('.rust($class).', '.rust((string) $column).', '.rust(enum_exists($cast) ? 'enum' : $cast).'),';
+        $casts[] = '    ('.rust($class).', '.rust((string) $column).', '.rust(enum_exists($cast) ? "enum:$cast" : $cast).'),';
     }
 }
 // A factory that makes rows of a model with a gap has it too.

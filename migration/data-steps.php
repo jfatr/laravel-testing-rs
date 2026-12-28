@@ -100,6 +100,8 @@ final class DataSteps
             if (($model['afterCreating'] ?? false) && in_array($method,['has','hasAttached'],true)) return "$class::factory()->$method() before its afterCreating()";
             return isset($this->known[$method]) ? null : "$class::factory()->$method() has no Rust form";
         }
+        if (preg_match('/^(add|sub)(Second|Minute|Hour|Day|Week|Month|Year)s?$/',$method)) return null;
+        if (in_array($method,['utc','setTimezone','tz','timezone','shiftTimezone'],true)) return "->$method() of a date, which the evaluator keeps in the application's timezone";
         // $project->tasks()->create(): the class that the relation makes.
         if (in_array($method,self::CREATES,true) && $x->var instanceof E\MethodCall && $x->var->name instanceof Identifier) {
             foreach ($this->models as $model) if ($related=$model['relations'][(string)$x->var->name] ?? null) if ($gap=$this->models[$related]['gap'] ?? null) return $gap;

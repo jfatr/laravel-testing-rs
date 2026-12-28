@@ -43,3 +43,10 @@ Route::post('/login', function (Request $request) {
 
     return redirect()->route('me');
 });
+
+Route::post('/logout', function (Request $request) {
+    Auth::logout();
+    $request->session()->invalidate();
+
+    return redirect()->route('login');
+})->name('logout');

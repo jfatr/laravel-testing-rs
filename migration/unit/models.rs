@@ -21,6 +21,9 @@ pub struct TypedModel {
     pub update: fn(&Value, &Array_) -> Result<()>,
     pub delete: fn(&Value) -> Result<()>,
     pub sign_in: Option<fn(&Value) -> Result<()>>,
+    /// Hears the application sign its users in and out by itself, which ends `actingAs()`.
+    #[cfg(not(php_application))]
+    pub signed: Option<fn(&mut laravel::event::Dispatcher, crate::browser_data::Signed)>,
 }
 
 /// The columns of a row and what each one stores.
@@ -162,7 +165,18 @@ macro_rules! typed_model {
 
             typed_model!(@sign_in $signs_in $name);
 
-            pub static MODEL: TypedModel = TypedModel { class: $class, gap: $gap, updates: $updates, columns, create, update: change, delete, sign_in: SIGN_IN };
+            pub static MODEL: TypedModel = TypedModel {
+                class: $class,
+                gap: $gap,
+                updates: $updates,
+                columns,
+                create,
+                update: change,
+                delete,
+                sign_in: SIGN_IN,
+                #[cfg(not(php_application))]
+                signed: SIGNED,
+            };
         }
     };
     (@create yes $name:ident $class:literal [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*]) => {
@@ -188,7 +202,11 @@ macro_rules! typed_model {
             Err(format!("{} has no factory in Rust", short($class)).into())
         }
     };
-    (@sign_in no $name:ident) => { const SIGN_IN: Option<fn(&Value) -> Result<()>> = None; };
+    (@sign_in no $name:ident) => {
+        const SIGN_IN: Option<fn(&Value) -> Result<()>> = None;
+        #[cfg(not(php_application))]
+        const SIGNED: Option<fn(&mut laravel::event::Dispatcher, crate::browser_data::Signed)> = None;
+    };
     (@sign_in yes $name:ident) => {
         // The generated models have no guard: the application in PHP signs its own users in.
         #[cfg(php_application)]
@@ -197,6 +215,18 @@ macro_rules! typed_model {
         const SIGN_IN: Option<fn(&Value) -> Result<()>> = Some(|key| {
             let user = find::<$name>(key)?;
             crate::browser_data::sign_in(std::sync::Arc::new(move |extensions| laravel_http::auth::RequestUser::acting_as(extensions, user.clone())))
+        });
+        #[cfg(not(php_application))]
+        const SIGNED: Option<fn(&mut laravel::event::Dispatcher, crate::browser_data::Signed)> = Some(|events, signed| {
+            use laravel::auth::events::{CurrentDeviceLoggedOut, LoggedIn, LoggedOut};
+            let forget = |signed: &crate::browser_data::Signed| {
+                let signed = signed.clone();
+                move || std::future::ready(drop(signed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()))
+            };
+            let (left, went, came) = (forget(&signed), forget(&signed), forget(&signed));
+            events.listen_at_dispatch(move |_: laravel::event::Event<LoggedOut<$name>>| left());
+            events.listen_at_dispatch(move |_: laravel::event::Event<CurrentDeviceLoggedOut<$name>>| went());
+            events.listen_at_dispatch(move |_: laravel::event::Event<LoggedIn<$name>>| came());
         });
     };
 }
@@ -249,6 +279,24 @@ fn query(sql: &str, binds: Vec<Value>) -> Result<laravel::db::Query<'static>> {
         };
     }
     Ok(query)
+}
+
+/// The keys start again in each case, as in the copy of the template that a case has with the application
+/// in PHP. The transaction gives back the rows and not what PostgreSQL counted.
+#[cfg(not(php_application))]
+pub fn restart_sequences() -> Result<()> {
+    if driver()? != Driver::Postgres {
+        return Ok(());
+    }
+    let used = "SELECT format('SELECT setval(%L::regclass, COALESCE(MAX(%I), 0) + 1, false)::text FROM %s', s.oid::regclass, a.attname, d.refobjid::regclass) \
+        FROM pg_class s JOIN pg_depend d ON d.objid = s.oid AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
+        JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+        WHERE CASE WHEN s.relkind = 'S' THEN pg_sequence_last_value(s.oid) END IS NOT NULL";
+    for row in select(used, Vec::new())? {
+        let restart: String = row.try_get(0).map_err(|error| error.to_string())?;
+        select(&restart, Vec::new())?;
+    }
+    Ok(())
 }
 
 fn select(sql: &str, binds: Vec<Value>) -> Result<Vec<Row>> {
@@ -1125,10 +1173,15 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
     let found = model(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
     let info = info(&found.class)?;
     if let Some((_, stored)) = found.attributes.iter().find(|(column, _)| column == name) {
-        return cast_get(info, name, stored.clone());
+        let read = cast_get(info, name, stored.clone())?;
+        objects::read(cast_of(info, name), &read);
+        return Ok(read);
     }
     if let Some(query) = relation_query(value, name)? {
-        return query_method(&query, if relation_is_one(info.class, name) { "first" } else { "get" }, &[]);
+        let one = relation_is_one(info.class, name);
+        let read = query_method(&query, if one { "first" } else { "get" }, &[])?;
+        objects::read((!one).then_some("collection"), &read);
+        return Ok(read);
     }
     if name == "exists" {
         return Ok(Bool(found.exists));
@@ -1514,4 +1567,206 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (relation, []) if relation_kind(info, relation).is_some() => relation_query(target, relation)?.ok_or("a relation")?,
         _ => return Ok(None),
     }))
+}
+
+/// What PHP has as an object and the evaluator as its text or its rows: a date, a case of an enum and a
+/// collection. The test gets a handle, so that `expect($task->due_at)->toBe('2026-01-15 18:45:00')` and
+/// `expect($project->status)->toBe('draft')` fail as they do in Pest, and its steps give the handle back.
+pub mod objects {
+    use super::*;
+
+    const HANDLES: u64 = 1 << 50;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Held {
+        Date(String),
+        Case(String, Value),
+        Collection(Value),
+    }
+
+    /// The kind of what `$model->name` read last.
+    #[derive(Clone, PartialEq)]
+    enum Kind {
+        Plain,
+        Date,
+        Case(String),
+        Collection,
+    }
+
+    thread_local! {
+        static HELD: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
+        static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
+        /// The dates and the cases that the step read, as the evaluator has them.
+        static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub fn begin() {
+        LAST.set(Kind::Plain);
+        SEEN.take();
+    }
+
+    pub fn read(cast: Option<&str>, value: &Value) {
+        let cast = cast.unwrap_or_default();
+        let (kind, rest) = cast.split_once(':').unwrap_or((cast, ""));
+        let lower = kind.to_ascii_lowercase();
+        let kind = match lower.as_str() {
+            _ if *value == Null => Kind::Plain,
+            "enum" => Kind::Case(rest.trim_start_matches('\\').to_owned()),
+            "timestamp" => Kind::Plain,
+            name if DATES.contains(&name) => Kind::Date,
+            "collection" => Kind::Collection,
+            _ => Kind::Plain,
+        };
+        if matches!(kind, Kind::Date | Kind::Case(_)) {
+            SEEN.with_borrow_mut(|seen| seen.push(value.clone()));
+        }
+        LAST.set(kind);
+    }
+
+    fn hold(object: Held) -> Value {
+        HELD.with_borrow_mut(|held| {
+            // An enum has one object for each case; two dates and two collections are never the same one.
+            let known = matches!(object, Held::Case(..)).then(|| held.iter().position(|one| *one == object)).flatten();
+            let index = known.unwrap_or_else(|| {
+                held.push(object);
+                held.len() - 1
+            });
+            Object(HANDLES + index as u64)
+        })
+    }
+
+    fn held(value: &Value) -> Option<Held> {
+        let Object(id) = value else { return None };
+        if *id == u64::MAX {
+            return None;
+        }
+        HELD.with_borrow(|held| held.get(usize::try_from(id.checked_sub(HANDLES)?).ok()?).cloned())
+    }
+
+    pub fn date(value: &Value) -> Option<String> {
+        if let Some(Held::Date(date)) = held(value) { Some(date) } else { None }
+    }
+
+    pub fn collection(value: &Value) -> Option<Value> {
+        if let Some(Held::Collection(items)) = held(value) { Some(items) } else { None }
+    }
+
+    /// The value as the evaluator has it.
+    pub fn opened(value: &Value) -> Value {
+        match (value, held(value)) {
+            (_, Some(Held::Date(date))) => text(&date),
+            (_, Some(Held::Case(_, case))) => case,
+            (_, Some(Held::Collection(items))) => items,
+            (Array(items), _) => Array(items.iter().map(|(key, item)| (key.clone(), opened(item))).collect()),
+            _ => value.clone(),
+        }
+    }
+
+    fn enum_case(class: &str, case: &str) -> Option<String> {
+        let class = class.trim_start_matches('\\');
+        let named = |exact: bool| crate::factories::ENUMS.iter().find(move |(owner, name, _)| *name == case && if exact { *owner == class } else { short(owner) == short(class) });
+        named(true).or_else(|| named(false)).map(|(owner, ..)| (*owner).to_owned())
+    }
+
+    // What answers a text or an array of PHP's own.
+    const TEXTS: &[&str] = &[
+        "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
+        "name", "implode", "join", "getKey", "getRouteKey",
+    ];
+    const ARRAYS: &[&str] = &["all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated"];
+
+    fn kind_of(expression: &super::super::Expr, value: &Value) -> Option<Kind> {
+        use super::super::Expr;
+        let last = || LAST.with_borrow(Clone::clone);
+        let date = |name: &str| ["add", "sub", "startOf", "endOf", "set"].iter().any(|start| name.strip_prefix(start).is_some_and(|rest| rest.starts_with(|letter: char| letter.is_ascii_uppercase()))) || matches!(name, "copy" | "clone" | "toImmutable" | "toMutable" | "utc");
+        let is_array = matches!(value, Array(_));
+        Some(match expression {
+            Expr::Constant(class, case) => enum_case(class, case).map_or(Kind::Plain, Kind::Case),
+            Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
+            Expr::Property(..) => last(),
+            Expr::Method(_, name, ..) if is_array => {
+                if ARRAYS.contains(&name.as_str()) {
+                    Kind::Plain
+                } else if matches!(name.as_str(), "only" | "except") {
+                    return None;
+                } else {
+                    Kind::Collection
+                }
+            }
+            Expr::Method(_, name, ..) if TEXTS.contains(&name.as_str()) => Kind::Plain,
+            Expr::Method(_, name, ..) if date(name) => Kind::Date,
+            Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
+            Expr::Static(_, name, _) if is_array && matches!(name.as_str(), "all" | "get" | "pluck" | "find" | "findMany" | "create" | "createMany") => Kind::Collection,
+            Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => Kind::Date,
+            Expr::Call(name, _) if name.trim_start_matches('\\') == "collect" => Kind::Collection,
+            Expr::Assign(_, value_of) => return kind_of(value_of, value),
+            // An array that is written in the test, or that a function of PHP gives.
+            Expr::Array(_) | Expr::Call(..) | Expr::Literal(_) | Expr::Variable(_) if is_array => Kind::Plain,
+            _ => return None,
+        })
+    }
+
+    /// What the step gives to the test. Where a date or a case could pass for its text, it needs PHP.
+    pub fn sealed(expression: &super::super::Expr, value: Value) -> Result<Value> {
+        // The evaluator's own: a query, a factory, a response.
+        let own = matches!(&value, Array(items) if matches!(items.as_slice(), [(Text(key), _)] if key.starts_with(b"__")));
+        if own || !matches!(value, Text(_) | Int(_) | Array(_)) {
+            return Ok(value);
+        }
+        let seen = |value: &Value| SEEN.with_borrow(|seen| seen.contains(value));
+        let kind = kind_of(expression, &value);
+        Ok(match (kind, value) {
+            (Some(Kind::Date), Text(date)) => hold(Held::Date(String::from_utf8(date)?)),
+            (Some(Kind::Case(class)), case) => hold(Held::Case(class, case)),
+            (kind, Array(items)) => {
+                if items.iter().any(|(_, item)| seen(item)) {
+                    return Err("needs PHP (an array of dates or of cases of an enum)".into());
+                }
+                match kind {
+                    Some(Kind::Collection) => hold(Held::Collection(Array(items))),
+                    Some(_) => Array(items),
+                    None if items.iter().any(|(_, item)| matches!(item, Object(_))) => return Err("needs PHP (an array or a collection: the expression doesn't say)".into()),
+                    None => Array(items),
+                }
+            }
+            (None | Some(Kind::Collection), value) if seen(&value) => return Err("needs PHP (a date or a case of an enum: the expression doesn't say)".into()),
+            (Some(Kind::Plain), value) if !matches!(expression, super::super::Expr::Property(..)) && seen(&value) && !matches!(expression, super::super::Expr::Method(..)) => {
+                return Err("needs PHP (a date or a case of an enum: the expression doesn't say)".into());
+            }
+            (_, value) => value,
+        })
+    }
+
+    /// The matchers of Pest for these objects. None: the evaluator answers with their values.
+    pub fn expectation(args: &[Value]) -> Result<Option<bool>> {
+        let [subject, matcher, want] = args else { return Ok(None) };
+        let matcher = string(matcher)?;
+        let (one, other) = (held(subject), held(want));
+        if one.is_none() && other.is_none() {
+            return Ok(None);
+        }
+        Ok(match (matcher.as_str(), one, other) {
+            ("toEqual", Some(Held::Date(date)), None) if matches!(want, Text(_)) => Some(text(&date) == *want),
+            ("toEqual", None, Some(Held::Date(date))) if matches!(subject, Text(_)) => Some(text(&date) == *subject),
+            ("toEqual", Some(one), Some(other)) => match (one, other) {
+                (Held::Collection(_), Held::Collection(_)) => None,
+                (one, other) => Some(one == other),
+            },
+            ("toEqual", ..) => Some(false),
+            ("toBeInstanceOf", Some(one), _) => {
+                let class = string(want)?;
+                let class = class.trim_start_matches('\\');
+                Some(match (one, class) {
+                    (Held::Date(_), "DateTimeInterface" | "Carbon\\CarbonInterface") => true,
+                    (Held::Case(..), "UnitEnum" | "BackedEnum") => true,
+                    (Held::Case(own, _), class) => own == class,
+                    (Held::Collection(_), "Illuminate\\Support\\Collection" | "Illuminate\\Contracts\\Support\\Arrayable") => true,
+                    _ => return Err(format!("needs PHP (toBeInstanceOf {class})").into()),
+                })
+            }
+            ("toContain" | "toHaveCount" | "toBeEmpty" | "toBeIterable", Some(Held::Collection(_)), _) => None,
+            ("toBeGreaterThan" | "toBeLessThan" | "toBeGreaterThanOrEqual" | "toBeLessThanOrEqual", Some(Held::Date(_)), Some(Held::Date(_))) => None,
+            (matcher, ..) => return Err(format!("needs PHP ({matcher} of a date, of a case of an enum or of a collection)").into()),
+        })
+    }
 }

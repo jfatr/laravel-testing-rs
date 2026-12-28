@@ -15,9 +15,16 @@ pub mod browser_data {
     pub type Case = fn(TestApp) -> Pin<Box<dyn Future<Output = Result<()>>>>;
     pub type SignIn = Arc<dyn Fn(&mut laravel::axum::http::Extensions) + Send + Sync>;
 
+    /// Who `actingAs()` signed in, until the page signs out or signs somebody else in.
+    pub type Signed = Arc<Mutex<Option<SignIn>>>;
+
     thread_local! {
         static ORIGIN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-        static SIGNED: std::cell::RefCell<Arc<Mutex<Option<SignIn>>>> = std::cell::RefCell::new(Arc::default());
+        static SIGNED: std::cell::RefCell<Signed> = std::cell::RefCell::new(Arc::default());
+        /// Whether the steps of the case began. What fails before says nothing of the application.
+        static BEGAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What the application said of the case, for the message of its failure.
+        static REPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// The origin of the application under test, as its URLs start.
@@ -44,8 +51,17 @@ pub mod browser_data {
     /// there didn't run.
     pub fn run(id: &'static str, name: &'static str, uses: &'static [&'static str], case: Case) {
         let start = std::time::Instant::now();
+        BEGAN.set(false);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| served(name, uses, case))).unwrap_or_else(Err);
-        let (status, message) = verdict(&outcome);
+        let (mut status, mut message) = verdict(&outcome);
+        if status == "failed" && !BEGAN.get() {
+            status = "not_run";
+        }
+        let mut reported = REPORTED.take();
+        reported.dedup();
+        if status == "failed" && !reported.is_empty() {
+            message.push_str(&format!("\nthe application reported: {}", reported.join("\nthe application reported: ")));
+        }
         if let Some(path) = std::env::var_os("LARAVEL_TEST_RESULTS") {
             use std::io::Write;
             let line = serde_json::json!({"case": id, "status": status, "message": message, "seconds": start.elapsed().as_secs_f64()});
@@ -68,6 +84,7 @@ pub mod browser_data {
         ORIGIN.with_borrow_mut(|origin| *origin = url.trim_end_matches('/').to_owned());
         let outcome = Mutex::new(None);
         rust_backend::wait(laravel_testing::run_at(url, async |app: TestApp| {
+            BEGAN.set(true);
             let result = case(app).await;
             *locked(&outcome) = Some(result);
         }));
@@ -78,7 +95,7 @@ pub mod browser_data {
 
     /// Signs the user of `actingAs()` in on each request of the page.
     #[cfg(not(php_application))]
-    pub struct ActingAs(Arc<Mutex<Option<SignIn>>>);
+    pub struct ActingAs(Signed);
 
     #[cfg(not(php_application))]
     impl laravel::http::Middleware for ActingAs {
@@ -98,10 +115,10 @@ pub mod browser_data {
 
     #[cfg(not(php_application))]
     fn served(name: &'static str, uses: &'static [&'static str], case: Case) -> std::thread::Result<Result<()>> {
-        let signed: Arc<Mutex<Option<SignIn>>> = Arc::default();
+        let signed: Signed = Arc::default();
         SIGNED.with_borrow_mut(|current| *current = signed.clone());
         let application = |_: &[(String, Value)]| {
-            let signed = signed.clone();
+            let (signed, heard) = (signed.clone(), signed.clone());
             crate::application()
                 .with_providers(|providers| {
                     if !providers.names().any(|name| name == std::any::type_name::<laravel_testing::laravel_browser::BrowserServiceProvider>()) {
@@ -111,10 +128,18 @@ pub mod browser_data {
                 .with_middleware(move |middleware, _| {
                     middleware.prepend(ActingAs(signed));
                 })
+                .with_events(move |events, _| {
+                    for model in rust_backend::data::MODELS {
+                        if let Some(hear) = model.signed {
+                            hear(events, heard.clone());
+                        }
+                    }
+                })
                 .create()
         };
         rust_backend::served(name, &application, uses, &|| {
             let app = rust_backend::app()?;
+            rust_backend::data::restart_sequences()?;
             let server = rust_backend::wait(laravel_testing::laravel_browser::TestServer::start(&app));
             let outcome = drive(&server.url(), case);
             match outcome {
@@ -122,7 +147,7 @@ pub mod browser_data {
                 // The first failure is the one to show.
                 Err(_) => {
                     for report in server.take_reports() {
-                        eprintln!("{name}: the application reported {report:#}");
+                        REPORTED.with_borrow_mut(|all| all.push(format!("{report:#}")));
                     }
                 }
             }
@@ -142,7 +167,7 @@ pub mod browser_data {
         match at {
             Some(at) => app.travel_to(at),
             None => app.travel_back(),
-        }
+        };
         Ok(())
     }
 
@@ -201,7 +226,7 @@ pub mod browser_data {
             let failed = !matches!(outcome, Ok(Ok(())));
             if failed {
                 for line in lane.errors() {
-                    eprintln!("{name}: the application in PHP: {line}");
+                    REPORTED.with_borrow_mut(|all| all.push(line));
                 }
             }
             match lane.release() {

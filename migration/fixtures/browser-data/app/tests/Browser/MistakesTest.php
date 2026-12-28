@@ -78,3 +78,24 @@ it('goes on signed in as somebody else', function () {
 
     visit('/me')->assertSee('Hello Grace');
 });
+
+it('takes an enum for its value', function () {
+    $project = Project::factory()->create();
+    visit('/')->assertSee('Projects');
+
+    expect($project->status)->toBe('draft');
+});
+
+it('takes a date for its text', function () {
+    $task = Task::factory()->create();
+    visit('/')->assertSee('Projects');
+
+    expect($task->due_at)->toBe('2026-01-15 18:45:00');
+});
+
+it('takes a collection for an array', function () {
+    $task = Task::factory()->create(['title' => 'One']);
+    visit('/')->assertSee('Projects');
+
+    expect($task->project->tasks->pluck('title'))->toEqual(['One']);
+});

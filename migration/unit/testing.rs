@@ -1941,6 +1941,10 @@ impl Value {
     #[track_caller]
     pub fn at(&self, key: impl Into<Value>) -> Result<Value> {
         let key = key.into();
+        #[cfg(rust_data)]
+        if let Some(items) = rust_backend::data::objects::collection(self) {
+            return items.get(&key);
+        }
         match self {
             Object(_) => Php::function("offsetValue", vec![("", Php::from(self)), ("", Php::from(key))]).result(),
             _ => self.get(&key),
@@ -1952,7 +1956,13 @@ impl Value {
     }
     /// The keys with their items: `for (name, value) in columns.entries() { ... }`
     pub fn entries(&self) -> impl Iterator<Item = (Value, Value)> + use<> {
-        let (items, pull) = match self {
+        #[cfg(rust_data)]
+        let opened = rust_backend::data::objects::collection(self);
+        #[cfg(rust_data)]
+        let this = opened.as_ref().unwrap_or(self);
+        #[cfg(not(rust_data))]
+        let this = self;
+        let (items, pull) = match this {
             Array(items) => (items.clone(), None),
             Object(_) => (Vec::new(), Some(Php::function("iteration", vec![("", Php::from(self))]).now())),
             _ => raise("expected iterable for foreach".into()),

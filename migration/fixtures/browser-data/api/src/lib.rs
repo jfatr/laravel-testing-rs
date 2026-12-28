@@ -211,6 +211,12 @@ async fn enter(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect
     Ok(Redirect::to("/me"))
 }
 
+async fn leave(auth: Auth<User>) -> laravel::Result<Redirect> {
+    auth.logout().await?;
+
+    Ok(Redirect::to("/login"))
+}
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_auth(|auth, _| {
@@ -227,6 +233,7 @@ pub fn configure() -> ApplicationBuilder {
                 route.get("/me", me).middleware(Authenticate);
                 route.get("/login", login);
                 route.post("/login", enter);
+                route.post("/logout", leave);
             });
         })
 }

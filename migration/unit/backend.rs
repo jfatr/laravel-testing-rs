@@ -814,6 +814,14 @@ pub mod rust_backend {
     // --- Steps of testing.rs --------------------------------------------------
 
     pub fn step(step: usize, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        if step == 21 {
+            if let Some(holds) = data::objects::expectation(&args)? {
+                return Ok(Bool(holds));
+            }
+        }
+        #[cfg(rust_data)]
+        let args: Vec<Value> = args.iter().map(data::objects::opened).collect();
         match step {
             0 => request(args),
             2 => {
@@ -2173,6 +2181,8 @@ pub mod rust_backend {
             Float(number) => Ok(php_float(*number)),
             Bool(true) => Ok("1".into()),
             Bool(false) | Null => Ok(String::new()),
+            #[cfg(rust_data)]
+            object @ Object(_) if data::objects::date(object).is_some() => Ok(data::objects::date(object).unwrap_or_default()),
             other => Err(format!("expected text, got {}", shown(other)).into()),
         }
     }
@@ -2877,7 +2887,12 @@ pub mod rust_backend {
             locals.push(("args".to_owned(), all));
         }
         let mut scope = Scope { locals };
-        scope.eval(&expression).map_err(|error| -> Box<dyn std::error::Error> {
+        #[cfg(rust_data)]
+        data::objects::begin();
+        let value = scope.eval(&expression);
+        #[cfg(rust_data)]
+        let value = value.and_then(|value| data::objects::sealed(&expression, value));
+        value.map_err(|error| -> Box<dyn std::error::Error> {
             if error.is::<Restart>() || error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
         })
     }
@@ -6518,6 +6533,10 @@ pub mod rust_backend {
             });
         }
         if let Text(time) = target {
+            #[cfg(rust_data)]
+            if name == "utc" && zone() != laravel::time::tz::TimeZone::UTC {
+                return Err("needs PHP (->utc() of a date of another timezone)".into());
+            }
             if name == "toDateTimeString" || name == "copy" || name == "utc" || name == "toImmutable" {
                 return Ok(target.clone());
             }
