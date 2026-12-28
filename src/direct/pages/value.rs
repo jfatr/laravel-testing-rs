@@ -1,6 +1,7 @@
 //! The values of JavaScript that `page.cjs` has in its hands: what a script of the test gives, with the types
 //! that JSON lacks, and what PHP sends. A check compares both as PHP's `===`, so a date is not the text it is
 //! written as, and `undefined` is not `null`.
+use base64::Engine as _;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -53,8 +54,8 @@ impl Js {
                     // Its name is the only one that Playwright writes into a new error.
                     "e" => Map(vec![("name".into(), Self::from_wire(&value["n"]))]),
                     "a" => List(items().map(Self::from_wire).collect()),
-                    "ta" => Map((items().enumerate())
-                        .map(|(at, item)| (at.to_string(), Self::from_wire(item)))
+                    "ta" => Map((numbers(&value["b"], &value["k"]).into_iter().enumerate())
+                        .map(|(at, item)| (at.to_string(), item))
                         .collect()),
                     "o" => Map(items()
                         .map(|field| (text(&field["k"]), Self::from_wire(&field["v"])))
@@ -211,6 +212,34 @@ impl Js {
     }
 }
 
+/// The numbers of a typed array, from its bytes in base 64 and the name that Playwright gives to its kind.
+fn numbers(bytes: &Value, kind: &Value) -> Vec<Js> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes.as_str().unwrap_or_default())
+        .unwrap_or_default();
+    // In the order of bytes of every machine that Chrome runs on.
+    macro_rules! read {
+        ($type:ty, $make:expr) => {
+            bytes
+                .chunks_exact(size_of::<$type>())
+                .filter_map(|bytes| Some($make(<$type>::from_le_bytes(bytes.try_into().ok()?))))
+                .collect()
+        };
+    }
+    match kind.as_str() {
+        Some("i8") => read!(i8, |one| Number(f64::from(one))),
+        Some("i16") => read!(i16, |one| Number(f64::from(one))),
+        Some("ui16") => read!(u16, |one| Number(f64::from(one))),
+        Some("i32") => read!(i32, |one| Number(f64::from(one))),
+        Some("ui32") => read!(u32, |one| Number(f64::from(one))),
+        Some("f32") => read!(f32, |one| Number(f64::from(one))),
+        Some("f64") => read!(f64, Number),
+        Some("bi64") => read!(i64, |one: i64| Big(one.to_string())),
+        Some("bui64") => read!(u64, |one: u64| Big(one.to_string())),
+        _ => read!(u8, |one| Number(f64::from(one))),
+    }
+}
+
 /// A number as JavaScript writes it.
 fn number(value: f64) -> String {
     let size = value.abs();
@@ -345,6 +374,15 @@ mod tests {
             Ok(Some(r#"{"name":"TypeError"}"#.into()))
         );
         assert!(json(r#"{"bi":"1"}"#).is_err());
+        let array =
+            |bytes: &str, kind: &str| json(&format!(r#"{{"ta":{{"b":"{bytes}","k":"{kind}"}}}}"#));
+        assert_eq!(array("Af8=", "ui8"), Ok(Some(r#"{"0":1,"1":255}"#.into())));
+        assert_eq!(array("/v8=", "i16"), Ok(Some(r#"{"0":-2}"#.into())));
+        assert_eq!(array("AADAPw==", "f32"), Ok(Some(r#"{"0":1.5}"#.into())));
+        assert_eq!(array("", "f64"), Ok(Some("{}".into())));
+        assert!(array("AQAAAAAAAAA=", "bi64").is_err());
+        assert_eq!(json(r#"{"ab":{"b":"AQ=="}}"#), Ok(Some("{}".into())));
+        assert_eq!(json(r#"{"r":{"p":"a","f":"g"}}"#), Ok(Some("{}".into())));
         assert_eq!(php("[1,null,[2.5,true]]").string(), "1,,2.5,true");
         assert_eq!(php("1e-7").string(), "1e-7");
         assert_eq!(php("1e21").string(), "1e+21");

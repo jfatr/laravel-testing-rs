@@ -403,6 +403,8 @@ pub const CASES: &[Case] = &[
 ["script",["new Promise(done => done([1]))"]]
 ["script",["({ d: new Date(0), i: new Date(NaN), r: /a/g, u: new URL('http://a.test/'), m: new Map([[1, 2]]), s: new Set([1]), t: new Uint8Array([1, 2]), b: new ArrayBuffer(2) })"]]
 ["script",["new Error('no')"]]
+["script",["[new Int8Array([-1]), new Uint8ClampedArray([300]), new Int16Array([-2]), new Uint16Array([65535]), new Int32Array([-3]), new Uint32Array([4294967295]), new Float32Array([0.1]), new Float64Array([0.1, NaN]), new Uint8Array(0), new Uint8Array([1, 2, 3]).subarray(1), new DataView(new ArrayBuffer(1))]"]]
+["script",["new BigInt64Array([1n])"]]
 ["script",["[document.body, document, window]"]]
 ["script",["10n"]]
 ["script",["(() => { const b = {x: 1}; return [b, b] })()"]]
@@ -456,6 +458,8 @@ pub const CASES: &[Case] = &[
 ["assertScript",["return 3",3]]
 ["assertScript",["missing.name",null]]
 ["assertScript",["({})",[]]]
+["assertScript",["new Uint8Array([1, 2])",[1,2]]]
+["assertScript",["new Uint8Array([1, 2])",[]]]
 "####,
     },
     Case {
