@@ -67,7 +67,7 @@ path = "src/main.rs"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = { version = "0.5.0", git = "https://github.com/jfatr/laravel-browser-rs", rev = "7a40959ef5d2c9d3caecd90d5e9b9e4fc984a448", features = ["direct-chrome"] }
+laravel-browser-rs = { version = "0.5.1", features = ["direct-chrome"] }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"
