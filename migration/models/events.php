@@ -109,6 +109,18 @@ trait Events
         return '.quietly()';
     }
 
+    // A column that is set, and saved after it.
+    private function pend(array $m, array $field, string $row, string $value, bool $missing): string
+    {
+        $name = $field['column'];
+        if (isset($m['setters'][$name])) throw new NoRust("it sets $name, which has a mutator");
+        if ($missing && !$field['nullable']) return '';
+        $own = $this->pending[$row][$name] ?? "$row.".self::ident($field['field']);
+        $local = preg_replace('/\W+/', '_', $name).'_'.(++$this->labels);
+        $this->pending[$row][$name] = $local;
+        return "let $local: ".($field['nullable'] ? "Option<{$field['type']}>" : $field['type']).' = '.($missing ? "if $own.is_some() { $own.clone() } else { $value }" : $value).'; ';
+    }
+
     // A statement of these bodies, or null for the ones that others know.
     private function does(E $x, array &$scope): ?string
     {
@@ -126,9 +138,7 @@ trait Events
             $field = $m['fields'][$name] ?? throw new NoRust("$name is no column");
             if (isset($m['setters'][$name])) throw new NoRust("it sets $name, which has a mutator");
             $given = $this->cast($m, $name, $x->expr, $scope) ?? $this->typed($x->expr, $scope);
-            $local = $field['column'].'_'.(++$this->labels);
-            $this->pending[$on[1]][$name] = $local;
-            return "let $local: ".($field['nullable'] ? "Option<{$field['type']}>" : $field['type']).' = '.$this->exact($field, ...$given).'; ';
+            return $this->pend($m, $field, $on[1], $this->exact($field, ...$given), false);
         }
         if ($x instanceof E\Assign || !$x instanceof E\MethodCall || !$x->name instanceof Node\Identifier) return null;
         $name = (string)$x->name;

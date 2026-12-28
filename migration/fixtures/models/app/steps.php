@@ -75,6 +75,8 @@ $steps = [
         $ticket->close('Ana');
         check([true,true,'T1 closed by Ana',1], [$ticket->isClosed(),$ticket->urgent,$ticket->summary('T'),$ticket->history()]);
         $ticket->update(['title'=>'Two Lamps','code'=>'y-1']);
+        $ticket->claim('Eva');
+        Ticket::factory()->create()->claim('Eva');
     },
     'factories'=>static function (): void {
         $user = User::factory()->create();

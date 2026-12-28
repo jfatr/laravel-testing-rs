@@ -288,12 +288,13 @@ trait Deeds
                     $new = $m['model']->newInstance(); $new->$name = $new->$name;
                     $json = $new->getAttributes()[$name] ?? null;
                     if (!is_string($json) || $field['type']!=='Json<Value>') throw new NoRust("it sets $name to itself");
+                    if (!in_array($held, ['draft','self'], true)) throw new NoRust("it sets $name to itself");
                     $rust .= self::write_($m, $field, $held, $this->exact($field, 'json', 'json!('.self::json(json_decode($json)).')'), true);
                     continue;
                 }
                 $given = $this->cast($m, $name, $value, $scope) ?? $this->typed($value, $scope);
                 $written = $this->exact($field, ...$given);
-                $rust .= self::write_($m, $field, $held, $written, $missing);
+                $rust .= in_array($held, ['draft','self'], true) ? self::write_($m, $field, $held, $written, $missing) : $this->pend($m, $field, $held, $written, $missing);
             }
             return $rust;
         }

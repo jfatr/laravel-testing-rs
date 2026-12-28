@@ -52,6 +52,13 @@ class Ticket extends Model
         $this->log('closed');
     }
 
+    public function claim(string $by): void
+    {
+        $this->closed_by ??= $by;
+        $this->setAttribute('hits', 9);
+        $this->save();
+    }
+
     public function log(string $event): void
     {
         Trail::query()->create(['event'=>$event,'about'=>$this->summary(),'order_id'=>$this->id]);

@@ -1774,11 +1774,11 @@ final class ModelWriter
             $on = $x->var instanceof E\MethodCall && $x->var->name instanceof Node\Identifier && in_array((string)$x->var->name, ['unique','optional'], true) ? $x->var->var : $x->var;
             if ($on instanceof E\FuncCall && $on->name instanceof Node\Name && class_basename((string)$on->name)==='fake' || $on instanceof E\PropertyFetch && $on->name instanceof Node\Identifier && (string)$on->name==='faker') return $this->typed(new E\MethodCall($x->var, $x->name), $scope);
         }
-        // What the database and the configuration say now.
+        // What the database and the configuration say now, but for what is secret.
         // The environment of the tests, whatever the one that writes the models.
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && count($x->args)===1 && $this->quietly($x->args[0]->value)===['app.env']) return ['const','testing'];
         if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Schema' && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['hasTable','hasColumn'], true)) return ['const',Illuminate\Support\Facades\Schema::{(string)$x->name}(...array_map(fn($arg)=>$this->constant($arg->value), $x->args))];
-        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && (is_scalar($set=config($key)) || $set===null && isset($x->args[1]))) return $set===null ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
+        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && !preg_match('/key|secret|password|token|salt|credential/i', $key) && (is_scalar($set=config($key)) || $set===null && isset($x->args[1]))) return $set===null ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
         // static::$frozen ?: ..., of a property that nothing has set.
         if (($x instanceof E\Ternary && !$x->if || $x instanceof E\BinaryOp\Coalesce) && ($on=$x instanceof E\Ternary ? $x->cond : $x->left) instanceof E\StaticPropertyFetch && $on->class instanceof Node\Name && $on->name instanceof Node\VarLikeIdentifier) {
             $class = in_array((string)$on->class, ['static','self'], true) ? $this->self : (string)$on->class;

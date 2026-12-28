@@ -91,6 +91,8 @@ async fn methods() -> laravel::Result<()> {
     assert_eq!((true, true, "T1 closed by Ana"), (ticket.is_closed(), ticket.urgent(), ticket.summary("T").as_str()));
     assert_eq!(1, ticket.history().await?);
     ticket.update().title("Two Lamps").code("y-1").await?;
+    ticket.claim("Eva").await?;
+    Ticket::factory().create().await?.claim("Eva").await?;
     Ok(())
 }
 
