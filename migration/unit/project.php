@@ -28,8 +28,31 @@ final class Project
         return $method->getClosure($method->isStatic() ? null : context());
     }
 
+    // A private property of a class of the test case, which only that class can see.
+    public static function read(string $class,string $name): mixed
+    {
+        return (new \ReflectionProperty($class,$name))->getValue(context());
+    }
+
+    // As read(), for $this->name ?? $other: a typed property without a value yet is null here.
+    public static function peek(string $class,string $name): mixed
+    {
+        $property = new \ReflectionProperty($class,$name);
+        return $property->isInitialized(context()) ? $property->getValue(context()) : null;
+    }
+
+    // $strict: whether the file of the class has strict types, as this one does. Reflection converts the value.
+    public static function write(string $class,string $name,mixed $value,bool $strict): mixed
+    {
+        $property = new \ReflectionProperty($class,$name);
+        if ($strict) \Closure::bind(function () use ($name,$value): void { $this->$name = $value; },context(),$class)();
+        else $property->setValue(context(),$value);
+        // As the class would have it, with its type.
+        return $property->getValue(context());
+    }
+
     // Where the browser goes for a URL that the project computes: a path of this case's server, or a whole URL
-    // of a host that the project declares, which this same server answers. Any other one stops the test.
+    // of a host that the project declares, which this same server answers unless it has a port. Any other one stops the test.
     public static function address(string $url,array $hosts): string
     {
         if (!preg_match('~^https?://~i',$url)) return applicationPath($url);
@@ -39,7 +62,13 @@ final class Project
         if (strtolower($parts['scheme'] ?? '')!=='http' || $host==='' || isset($parts['user']) || isset($parts['pass']) || str_contains($url,'\\'))
             throw new \LogicException("Expected a URL of the application: $url");
         $own = $host===($server['host'] ?? null);
-        foreach ($hosts as $pattern) $own = $own || self::matches($host,strtolower($pattern));
+        foreach ($hosts as $pattern) {
+            [$name,$port] = explode(':',strtolower($pattern))+[1=>null];
+            if (!self::matches($host,$name)) continue;
+            // A host with a port is of another server of the project, as its frontend.
+            if ($port===null) $own = true;
+            elseif ($port==='*' || (int)$port===($parts['port'] ?? 80)) return $url;
+        }
         // The browser would reach another server, or none.
         if ($own && ($parts['port'] ?? 80)===($server['port'] ?? null)) return $url;
         throw new \LogicException($own ? "Expected the port of the case's server ({$server['port']}): $url" :

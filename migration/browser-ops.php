@@ -486,7 +486,10 @@ trait BrowserOperations
             return 'hold_eq!('.$actual.', '.$want.');';
         }
         if ($method==='keys') {
-            return 'for key in '.$this->strings($args[0]).' { '.$this->driver("$handle.press(key, None).await").'; }';
+            // Each key takes a selector of its own, which its future keeps.
+            preg_match_all('/\bbrowser_given_\d+\b/',$handle,$given);
+            $copies=implode('',array_map(static fn($id)=>"let $id = $id.clone(); ",array_unique($given[0])));
+            return 'for key in '.$this->strings($args[0]).' { '.$copies.$this->driver("$handle.press(key, None).await").'; }';
         }
         $clickOptions=$method==='click' && $n ? $this->clickOptions($args[0],$call) : 'None';
         if (in_array($method,['select','selectOption'],true)) {

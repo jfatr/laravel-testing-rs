@@ -21,6 +21,7 @@ trait UnitReferences
     // optional($x, $callback) and container bindings can return application objects.
     private function factoryOwner(E $receiver): ?string
     {
+        if ($receiver->getAttribute('projectProperty')) return null;
         if ($receiver instanceof E\Variable && is_string($receiver->name)) {
             $local=$this->variables[$receiver->name] ?? null;
             return $this->fixtureReceivers['factory:$'.$receiver->name.':'.$local] ?? null;

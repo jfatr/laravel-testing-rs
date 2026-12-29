@@ -44,7 +44,7 @@ fn tests() -> Vec<String> {
 }
 
 /// What the runtime of both crates is made of.
-const RUNTIME: [(&str, &str); 9] = [
+const RUNTIME: [(&str, &str); 10] = [
     ("runtime.rs", "unit/runtime.rs"),
     ("testing.rs", "unit/testing.rs"),
     ("backend.rs", "unit/backend.rs"),
@@ -52,6 +52,7 @@ const RUNTIME: [(&str, &str); 9] = [
     ("browser.rs", "unit/browser.rs"),
     ("inputs.rs", "unit/inputs.rs"),
     ("browser-runtime.rs", "browser-runtime.rs"),
+    ("browser-try.rs", "browser-try.rs"),
     ("browser-ops.rs", "browser-ops.rs"),
     ("browser-accessibility.rs", "browser-accessibility.rs"),
 ];
@@ -944,7 +945,7 @@ impl<'a> Project<'a> {
     fn suite_rs(&self, side: Side, cases: &[Case]) -> Result<String> {
         let tests = self.home.join("tests");
         let mut out = String::from(
-            "// Written by `cargo laravel-test suite browser`: the translated browser tests and what runs them.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\ninclude!(\"../browser-runtime.rs\");\ninclude!(\"../browser-ops.rs\");\ninclude!(\"../browser-accessibility.rs\");\ninclude!(\"../browser.rs\");\n#[path = \"../inputs.rs\"]\nmod inputs;\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app::models;\nuse laravel_testing::{TestApp, laravel_browser};\n",
+            "// Written by `cargo laravel-test suite browser`: the translated browser tests and what runs them.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\ninclude!(\"../browser-runtime.rs\");\ninclude!(\"../browser-try.rs\");\ninclude!(\"../browser-ops.rs\");\ninclude!(\"../browser-accessibility.rs\");\ninclude!(\"../browser.rs\");\n#[path = \"../inputs.rs\"]\nmod inputs;\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app::models;\nuse laravel_testing::{TestApp, laravel_browser};\n",
         );
         writeln!(
             out,

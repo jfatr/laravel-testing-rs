@@ -1143,6 +1143,9 @@ check(str_starts_with(pageSummary($rows),"Browser tests: 0 are Rust whole, 1 kee
 check(substr_count(pageSummary([...$rows,['status'=>'generated','line'=>1]]),"1 are Rust whole, 1 keep")===1,'the summary counts both');
 // A URL of the project is asked against the hosts that the names have.
 check(str_contains($body('visit($this->portalUrl())->assertSee("a");')[1],"Project::address("),'hosts of the names file');
+// A host with a port is the project's own frontend: its methods go in as any other.
+$own=$body('$page = visit($this->frontendUrl("/a")); $this->signInThroughFrontend($page); $page->assertSee("a");');
+check($own[0]===null && str_contains($own[1],"Project::address(") && !str_contains($own[1],'browser_roles') && !str_contains($own[1],'visit_frontend('),'a frontend of the project: '.$own[0]);
 putenv('LARAVEL_TEST_BROWSER_SERVER');
 check(pageSummary($rows)===null,'only a server for each case holds pages in PHP');
 putenv('LARAVEL_TEST_BROWSER_HELPERS');

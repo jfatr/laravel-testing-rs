@@ -25,6 +25,7 @@ require_once __DIR__.'/unit/packages.php';
 require_once __DIR__.'/unit/loaded.php';
 require_once __DIR__.'/unit/classes.php';
 require_once __DIR__.'/unit/page-rules.php';
+require_once __DIR__.'/unit/case-aliases.php';
 require_once __DIR__.'/unit/project-methods.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
@@ -1037,15 +1038,20 @@ final class PestCompiler
         must($this->hasTemporaryFile,$x,"$action outside temporary fixture");
     }
 
+    private ?bool $isOrdered = null; // whether the page's answers of this expression have to be lines of their own
+
     private function value($x): string
     {
         // Calls issued from here on belong to the block that evaluates this expression.
         $floor=$this->fuseFloor;
         $this->fuseFloor=count($this->lines);
+        $isOrdered = $this->isOrdered;
+        $this->isOrdered ??= $this->browser && $x instanceof E && $this->mayInline($x);
         try {
             return $this->lowerValue($x);
         } finally {
             $this->fuseFloor=$floor;
+            $this->isOrdered = $isOrdered;
         }
     }
 
@@ -1079,7 +1085,13 @@ final class PestCompiler
                 $x=clone $x;
                 $x->var=$page;
             }
-            if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) return $value;
+            if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) {
+                if (!$this->isOrdered || !str_contains($value,'.await')) return $value;
+                // What Rust writes for a method comes before this expression, and the page answers before the method moves it.
+                $read = '_read_'.count($this->lines);
+                $this->lines[] = "let $read = $value;";
+                return $read;
+            }
         }
         if ($this->browserPage && called($x,['visit'])) return $this->pageVisit($x);
         if ($this->browserPage && $x->hasAttribute('pagePause')) return $this->invoke('BrowserPage::pause($args[0])',[$this->value(argsOf($x,1)[0])]);
@@ -1569,8 +1581,8 @@ final class PestCompiler
             $this->assignLocal($target->var->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
-        if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
-            $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','data_set','data_forget'],true) ? count($x->args) : 1);
+        if (called($x,['array_pop','array_shift','array_push','array_unshift','array_splice','shuffle','data_set','data_forget'])) {
+            $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','array_splice','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
             must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
             $values = array_map($this->value(...),$args);
@@ -2950,8 +2962,9 @@ final class PestCompiler
         }
         if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
         if ($x instanceof S\String_) {
-            if (!preg_match('//u',$x->value) || preg_match('/[\x00-\x1f]/',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
-            return 'text('.quoteRs(lit($x)).')';
+            // Lines and tabs are written as they are in a string of Rust: a script of the browser has many.
+            if (!preg_match('//u',$x->value) || preg_match('/[^\P{Cc}\t\n\r\x7f-\x{9f}]/u',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
+            return 'text('.quoteRs($x->value).')';
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
@@ -3351,7 +3364,7 @@ final class PestCompiler
         if ($stmt instanceof T\Return_ && !$owner && $this->pageReturn) {
             [$label,$fn] = $this->pageReturn;
             $given = $this->givenBack($fn,$stmt->expr);
-            $this->lines[] = "break $label $given;";
+            $this->lines[] = $label===null ? "return Ok(Some($given));" : "break $label $given;";
             return;
         }
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
@@ -5295,6 +5308,13 @@ final class PestCompiler
 
     private function caseStatement(T $stmt): void
     {
+        $isOrdered = $this->isOrdered;
+        $this->isOrdered = $stmt instanceof T\Expression && $this->browser && $this->mayInline($stmt->expr) ? true : null;
+        try { $this->writeStatement($stmt); } finally { $this->isOrdered = $isOrdered; }
+    }
+
+    private function writeStatement(T $stmt): void
+    {
         if (!$stmt->getAttribute('plainPage') && ($stmt=$this->pageStatement($stmt))===null) return;
         if ($stmt instanceof T\If_ && $this->browser?->omitNullAction($stmt,$this->variables)) return;
         // A runtime guard can skip this row only. Keep the condition and
@@ -5440,8 +5460,9 @@ final class PestCompiler
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $this->caseBody = $body;
-        $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
+        $this->inlineTables = $this->tableChoices = $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
         $this->pageReturn = $this->returnedPage = null;
+        $this->ownScope = $body instanceof PhpParser\Node\FunctionLike ? $body : null;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
@@ -5837,7 +5858,7 @@ final class PestCompiler
                 static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof E\PropertyFetch &&
                     $node->name->var instanceof E\Variable && $node->name->var->name==='this' &&
                     $node->name->name instanceof Identifier && str_starts_with((string)$node->name->name,'assert'));
-            must($this->checks > $setupChecks || $setupCallback,$x,'no assertions');
+            must($this->checks > $setupChecks || $setupCallback || $this->waitsForPage($body->stmts),$x,'no assertions');
             // Checks inside a branch may not run in every dataset. Mock expectations still count.
             $mocks = (new PhpParser\NodeFinder)->findFirst($invoked,static fn($node)=>$node instanceof E\MethodCall &&
                 $node->name instanceof Identifier && in_array((string)$node->name,['shouldReceive','expects'],true));

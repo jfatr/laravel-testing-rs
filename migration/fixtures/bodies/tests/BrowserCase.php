@@ -7,11 +7,21 @@ use App\Models\{Tenant, User};
 
 abstract class BrowserCase extends TestCase
 {
+    use Concerns\ChoosesHandlers;
     use Concerns\CompletesWizards;
+    use Concerns\HasFrontend;
+    use Concerns\WaitsForPages;
 
     private ?string $seen = null;
+    private static int $counted = 0;
 
-    // It writes a private property, which Rust can't.
+    // PHP runs it: a static property is of the whole process.
+    protected function timesCounted(): int
+    {
+        return ++self::$counted;
+    }
+
+    // It writes a private property, which only this class can see.
     protected function openOnce($page)
     {
         $page->assertSee('Orders');

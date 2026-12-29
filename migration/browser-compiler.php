@@ -11,6 +11,8 @@ require_once __DIR__.'/browser-visits.php';
 
 final class BrowserCompiler
 {
+    // The mark of a callback that PHP calls only during the step that takes it.
+    public const NOW='/* called at once */ ';
     use BrowserOperations, BrowserContextPair, BrowserDirectEngine, BrowserPortable, BrowserLateVisits;
     public bool $known = false;
     private bool $frameScope=false;
@@ -150,9 +152,9 @@ final class BrowserCompiler
     // and every separator literal, and never advertise a guessed warmup URL.
     private function runtimeVisit(E $url, callable $input): ?array
     {
-        $frontend=browserContextCall($url) && (string)$url->name==='frontendUrl' && $url->args;
+        $frontend=!projectFrontend() && browserContextCall($url) && (string)$url->name==='frontendUrl' && $url->args;
         $path=$frontend ? argsOf($url,1)[0] : $url;
-        if ($frontend && $path instanceof E\Variable && is_string($path->name)) {
+        if ($frontend && ($path instanceof E\Variable && is_string($path->name) || $this->served && $path instanceof E\BinaryOp\Concat)) {
             $this->usesOperations=true;
             return [true,'&browser_frontend_path('.$input($path).')?'];
         }
@@ -183,8 +185,8 @@ final class BrowserCompiler
     {
         $hosts=projectNames('hosts');
         foreach ($hosts as $host) {
-            if (!is_string($host) || !preg_match('/^(?:\*|[a-z0-9_-]+)(?:\.(?:\*|[a-z0-9_-]+))*$/Di',$host) || preg_match('/^[*.]+$/D',$host))
-                throw new RuntimeException('Expected hosts such as shop.localhost or *.shop.localhost in the project names');
+            if (!is_string($host) || !preg_match('/^(?:\*|[a-z0-9_-]+)(?:\.(?:\*|[a-z0-9_-]+))*(?::(?:\*|\d{1,5}))?$/Di',$host) || preg_match('/^[*.]+(?::|$)/D',$host))
+                throw new RuntimeException('Expected hosts such as shop.localhost, *.shop.localhost or *.shop.localhost:3000 in the project names');
         }
         return array_values($hosts);
     }
@@ -1373,6 +1375,10 @@ final class BrowserCompiler
             }
             if ($method==='wait') {
                 [$seconds]=argsOf($call,1);
+                if ($this->served && !$seconds instanceof S\Int_ && !$seconds instanceof S\Float_) {
+                    $out[]='tokio::time::sleep(std::time::Duration::from_millis(('.$input($seconds).'.number()? * 1000.0) as u64)).await;';
+                    continue;
+                }
                 must(($seconds instanceof S\Int_ || $seconds instanceof S\Float_) &&
                     is_finite($seconds->value) && $seconds->value>=0 && $seconds->value<=3600,
                     $call,'expected bounded literal browser wait');
@@ -1503,7 +1509,7 @@ final class BrowserCompiler
         if ($this->served) $lines=self::hoistRoles(self::lateVisits($lines,$symbols,$line));
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
         // A request could call it while Rust waits for the browser, and not for PHP.
-        if ($this->served && array_any($lines,static fn($line)=>str_contains($line,'app.register(')))
+        if ($this->served && array_any($lines,static fn($line)=>str_contains(str_replace('app.register('.self::NOW,'',$line),'app.register(')))
             throw new DomainException("line $line a closure that the application keeps");
         if ($calls && $calls===count($this->setup)) {
             $lines = array_diff($lines,$this->setup);
@@ -1575,6 +1581,7 @@ final class BrowserCompiler
         }
         $runtime = file_get_contents(__DIR__.'/unit/runtime.rs');
         $runtime .= file_get_contents(__DIR__.'/browser-runtime.rs');
+        if (str_contains($body,'try_page(')) $runtime .= file_get_contents(__DIR__.'/browser-try.rs');
         if ($this->usesOperations || str_contains($body,'browser_script(&page,')) {
             $runtime .= file_get_contents(__DIR__.'/browser-ops.rs');
             if (str_contains($body,'browser_accessibility(&page,')) {
