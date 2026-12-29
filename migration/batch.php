@@ -50,6 +50,7 @@ if (!$files || ($existing && !$reuse) || glob("tests/{$prefix}_*.rs*")) {
 $jobs = $modules = $cases = $sources = $rows = [];
 $review = 0;
 $pageInputs = browserPageInputs();
+if ($combined) BrowserCompiler::shareRuntime();
 foreach ($files as $path) {
     $relative = substr($path,strlen($root)+1);
     $id = substr(hash('sha256',$relative),0,16);
@@ -93,7 +94,7 @@ if ($combined) {
     if ($onlyFiles!==null) $extra['filtered']=true;
     if ($inactive) $extra['inactive']=$inactive;
     saveSuite("tests/$prefix.rs", $extra + ['sources'=>$sources, 'by_file'=>true, 'review'=>$review, 'cases'=>$cases],
-        implode("\n", $modules), $existing);
+        implode("\n", $modules)."\n".BrowserCompiler::sharedRuntime(), $existing);
 }
 if (!$existing) saveNew($index, $indexJson);
 fwrite(STDERR,pageSummary($rows).BrowserCompiler::engineSummary($rows));

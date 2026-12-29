@@ -989,8 +989,14 @@ a minimal page handle and local PHP server with Eloquent and SQLite.
 
 Batch reuses one PHP parser across files. By default it emits a suite per file.
 With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
-module per source file. The manifest matches Pest results by project-relative
-path, file hash and test label. For a Pest comparison, include all tests run
+module per source file. Prefer it for a real project: each test binary has a copy
+of every library, tens of megabytes, and one of its own for each source file fills
+the disk. The files of one binary also share the runtime of the translation, which
+is compiled once. The rows of a data set share the function of their test in either
+form. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
+with [Forge](https://github.com/0xtlt/forge), which takes less processor.
+
+The manifest matches Pest results by project-relative path, file hash and test label. For a Pest comparison, include all tests run
 by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
 compare 30 browser cases across ten files. Check the build time separately
 from the per-round medians.

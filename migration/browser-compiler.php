@@ -1579,28 +1579,61 @@ final class BrowserCompiler
             $extra=$this->contextPair ? ', &std::sync::OnceLock::new()' : '';
             $wrappers[] = "$attribute\nasync fn $id(app: TestApp) {\n    {$module}::$id(app$extra).await.expect(\"Pest case\");\n}";
         }
-        $runtime = file_get_contents(__DIR__.'/unit/runtime.rs');
-        $runtime .= file_get_contents(__DIR__.'/browser-runtime.rs');
-        if (str_contains($body,'try_page(')) $runtime .= file_get_contents(__DIR__.'/browser-try.rs');
-        if ($this->usesOperations || str_contains($body,'browser_script(&page,')) {
-            $runtime .= file_get_contents(__DIR__.'/browser-ops.rs');
-            if (str_contains($body,'browser_accessibility(&page,')) {
-                $runtime .= file_get_contents(__DIR__.'/browser-accessibility.rs');
-            }
+        $files=$services ? array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
+            'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : '',
+            'project.php'=>str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : ''],'strlen') : [];
+        $end=$this->served ? '    Application::served(dir, '.quoteRs(testFileName($this->filename)).')' : '    Application::browser(dir, browser.fixture_directory()?)';
+        $start=fn(array $files)=>"\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
+            '    let dir = CaseDirectory::create()?;'."\n".implode('',array_map(
+                static fn($name,$content)=>'    std::fs::write(dir.0.join("'.$name.'"), '.$content.")?;\n",array_keys($files),$files))."$end\n}\n";
+        // An inactive test of the module is a test with the name of the module.
+        if (self::$programs!==null && !str_contains($body,'#[test]')) {
+            $runtime=$this->runtime(true,true,true);
+            $id='pest_runtime_'.substr(hash('sha256',$runtime),0,12);
+            self::$programs[$id]['runtime'] ??= $runtime;
+            // Two files with the same tests have the same name.
+            $count=count(self::$programs[$id]['modules'] ?? []);
+            $written=[];
+            foreach ($files as $name=>$content) $written[$name]=in_array($name,['bindings.php','strict.php'],true) ? quoteRs($content) : strtoupper(strtr($name,'.-','__'));
+            foreach (array_diff_key($files,['bindings.php'=>1,'strict.php'=>1]) as $name=>$content)
+                self::$programs[$id]['files'][$name]='const '.strtoupper(strtr($name,'.-','__')).': &str = '.quoteRs($content).";\n";
+            self::$programs[$id]['modules'][]="pub(crate) mod {$module}_$count {\n#[allow(unused_imports)]\nuse super::*;\n".($services ? $start($written) : '').
+                preg_replace('/^pub\(super\) async fn /m','pub(crate) async fn ',foldRows($body))."\n}\n";
+            return "use super::$id::{$module}_$count as $module;\n".implode("\n",$wrappers);
         }
-        if ($this->direct) $runtime .= $this->directModule(str_contains($runtime,'fn browser_script('));
-        if ($services) {
-            $runtime .= "\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
-                '    let dir = CaseDirectory::create()?;'."\n";
-            foreach (array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
-                'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : '',
-                'project.php'=>str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : ''],'strlen') as $name=>$content) {
-                $runtime .= '    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
-            }
-            $runtime .= $this->served ? '    Application::served(dir, '.quoteRs(testFileName($this->filename)).")\n}\n"
-                : '    Application::browser(dir, browser.fixture_directory()?)'."\n}\n";
+        $runtime=$this->runtime(str_contains($body,'try_page('),$this->usesOperations || str_contains($body,'browser_script(&page,'),
+            str_contains($body,'browser_accessibility(&page,'));
+        if ($services) $runtime.=$start(array_map(quoteRs(...),$files));
+        return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".foldRows($body)."\n}";
+    }
+
+    // The files of one program share what their tests call: null when each file has its own. By name: its code, the
+    // PHP files that every case writes, and the tests of each file, which are inside to reach what it has private.
+    private static ?array $programs=null;
+
+    public static function shareRuntime(): void
+    {
+        self::$programs=[];
+    }
+
+    // What the files written since shareRuntime() share.
+    public static function sharedRuntime(): string
+    {
+        $code='';
+        foreach (self::$programs ?? [] as $id=>$shared) {
+            $code.="mod $id {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$shared['runtime'].implode('',$shared['files'] ?? []).
+                "#[allow(unused_imports)]\nuse super::*;\n".implode('',$shared['modules'])."}\n";
         }
-        return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".$body."\n}";
+        self::$programs=null;
+        return $code;
+    }
+
+    private function runtime(bool $tries, bool $operations, bool $accessibility): string
+    {
+        $runtime=file_get_contents(__DIR__.'/unit/runtime.rs').file_get_contents(__DIR__.'/browser-runtime.rs');
+        if ($tries) $runtime.=file_get_contents(__DIR__.'/browser-try.rs');
+        if ($operations) $runtime.=file_get_contents(__DIR__.'/browser-ops.rs').($accessibility ? file_get_contents(__DIR__.'/browser-accessibility.rs') : '');
+        return $runtime.($this->direct ? $this->directModule(str_contains($runtime,'fn browser_script(')) : '');
     }
 }
 

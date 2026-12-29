@@ -70,6 +70,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "page-select.php",
     "pages.php",
     "pest.php",
+    "rows.php",
     "source.php",
     "tia/extension.lock",
     "tia/extension.toml",

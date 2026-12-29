@@ -199,7 +199,10 @@ fn main() -> Result<()> {
                 .unwrap_or_default(),
         )
     } else {
-        let output = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        // Forge is another compiler, for which cargo builds the dependencies again: only when asked.
+        codegen::Rustc::select("llvm")?.cargo(&mut command);
+        let output = command
             .args([
                 "test",
                 "--locked",

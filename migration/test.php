@@ -42,6 +42,7 @@ try {
         check(($row['status'] ?? null)==='generated' && !isset($row['page']),"the code of the project that takes the page: $file ".json_encode($row));
     }
     require_once __DIR__.'/junit.php';
+    require_once __DIR__.'/rows.php';
     mkdir("$dir/tests");
     mkdir("$dir/src");
     $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';
@@ -52,6 +53,15 @@ try {
     check(proc_close($proc) === 2, 'invalid source must require review');
     $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
     check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
+    check(substr_count(file_get_contents("$dir/tests/grouped.rs"),'pub struct ServiceException')===1,'one runtime for the files of a program');
+    // Rows share their function when a value is all that differs, whatever is in its text.
+    $row=static fn(int $n,string $value,string $rest='')=>"pub(super) async fn pest_1_a_row_$n(browser: TestApp) -> Result<()> {\n    // it's\n    let _dataset_0 = $value;\n$rest    Ok(())\n}\n";
+    $folded=foldRows($row(1,'text("a; \"b\"")').$row(2,'Null').$row(3,'text("a; \"b\"")'));
+    check(str_contains($folded,'let _dataset_0 = match _row { 1 | 3 => text("a; \"b\""), 2 => Null, _ =>') && substr_count($folded,'Ok(())')===1 &&
+        substr_count($folded,'pest_1_a_rows(browser, ')===3,"the rows of a test share a function: $folded");
+    foreach ([$row(1,'Null',"    one();\n").$row(2,'Null',"    two();\n"),$row(1,'one(); let _b = 1').$row(2,'two(); let _b = 1'),
+        $row(1,'Null',"    say(r\"\nlet a = 1;\n\");\n").$row(2,'Null',"    say(r\"\nlet a = 2;\n\");\n"),$row(1,'&one()').$row(2,'&two()'),$row(1,'Null')] as $apart)
+        check(foldRows($apart)===$apart,"rows that differ in more stay apart: $apart");
     $subset = static function (array $files) use ($dir): int {
         $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
         return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));

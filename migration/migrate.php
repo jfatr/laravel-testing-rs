@@ -7,6 +7,7 @@ require_once __DIR__.'/browser-compiler.php';
 require_once __DIR__.'/pages.php';
 require_once __DIR__.'/browser-setup.php';
 require_once __DIR__.'/page-direct.php';
+require_once __DIR__.'/rows.php';
 
 function baseUrl($s){
     return $s instanceof E\PropertyFetch && $s->var instanceof E\Variable && $s->var->name==='this' && $s->name instanceof Identifier && (string)$s->name==='base';
