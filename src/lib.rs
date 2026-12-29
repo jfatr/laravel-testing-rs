@@ -1,6 +1,9 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
 mod browser;
 mod browser_probe;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod direct;
 mod download;
 mod effects;
 mod frontend;
@@ -19,6 +22,9 @@ use laravel::{
 };
 use laravel_browser::{Browse, Mobile, MobileApp, Page, TestServer};
 pub use laravel_testing_macros::laravel_test;
+// The crate that `cargo laravel-test browser` writes names it as this one does.
+#[doc(hidden)]
+pub use laravel_browser;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -83,6 +89,12 @@ fn needs_system_roots(url: &str) -> bool {
     !url.starts_with("http://")
 }
 fn http_client(url: &str) -> reqwest::Client {
+    http_builder(url, None)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+fn http_builder(url: &str, proxy: Option<&str>) -> reqwest::ClientBuilder {
     // PHP-only tests can run before Laravel Rust initializes the process.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -92,13 +104,17 @@ fn http_client(url: &str) -> reqwest::Client {
         // Linux reads and parses every system certificate for each new client.
         builder = builder.tls_certs_only(std::iter::empty());
     }
-    builder
+    builder = builder
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap()
+        .redirect(reqwest::redirect::Policy::none());
+    match proxy {
+        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy).expect("expected a proxy URL")),
+        None => builder,
+    }
 }
+
+/// The contexts of the other visits of a case, which end with it.
+type Apart = Arc<std::sync::Mutex<Vec<Browse<()>>>>;
 
 pub struct TestApp {
     fixture_dir: Option<PathBuf>,
@@ -106,6 +122,8 @@ pub struct TestApp {
     served: OnceLock<String>,
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
+    /// The contexts of the other pages of a case that opens several.
+    apart: Apart,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
 }
@@ -133,6 +151,28 @@ impl TestApp {
         match &self.case_id {
             Some(id) => app.connect_case(self.url(), id).await,
             None => app.connect(self.url()).await,
+        }
+    }
+    /// Open a page of the case's application with a browser context of its own, as each `visit()` of Pest has:
+    /// it shares no session with the others. `target` is a path, or a whole URL of a host that this server answers.
+    ///
+    /// # Panics
+    /// Panics when the page doesn't load.
+    #[doc(hidden)]
+    pub async fn visit_at(&self, target: &str) -> Page {
+        // A path that the page goes to later is of this server, wherever it began.
+        let browser = Browse::connect(self.url()).await;
+        let page = browser.visit(&self.address(target)).await;
+        self.apart.lock().unwrap().push(browser);
+        page
+    }
+    /// The URL of a path of the application, or `target` when it is a whole URL.
+    #[doc(hidden)]
+    pub fn address(&self, target: &str) -> String {
+        if target.starts_with('/') {
+            format!("{}{target}", self.url())
+        } else {
+            target.to_owned()
         }
     }
     pub fn url(&self) -> &str {
@@ -256,11 +296,7 @@ pub fn run_case(
     factory: Option<fn() -> Application>,
     test: fn(TestApp) -> std::pin::Pin<Box<dyn Future<Output = ()>>>,
 ) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("cannot create test runtime");
-    runtime.block_on(async {
+    on_big_stack(async || {
         let _timer = Timer::start(module, if factory.is_some() { "rust" } else { "php" });
         match factory {
             Some(create) => run_rust(create, test).await,
@@ -269,17 +305,75 @@ pub fn run_case(
     });
 }
 
+// A test that walks through a long wizard is one function of thousands of steps, and without
+// optimizations it needs more than the 2 MiB that a test has. Only what it uses takes memory.
+const STACK: usize = 64 << 20;
+
+fn on_big_stack(case: impl AsyncFnOnce() + Send) {
+    let thread = std::thread::current();
+    let asked = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|size| size.parse().ok());
+    let mut builder =
+        std::thread::Builder::new().stack_size(asked.map_or(STACK, |size: usize| size.max(STACK)));
+    // The name of the test, which its failure shows.
+    if let Some(name) = thread.name() {
+        builder = builder.name(name.to_owned());
+    }
+    std::thread::scope(|scope| {
+        let running = builder
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("cannot create test runtime")
+                    .block_on(case());
+            })
+            .expect("cannot start the test");
+        if let Err(panic) = running.join() {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+#[cfg(test)]
+mod big_stack {
+    // Each call takes 1 MiB of the stack, in any profile.
+    #[inline(never)]
+    fn deep(calls: usize) -> usize {
+        let used = std::hint::black_box([1u8; 1 << 20]);
+        if calls == 0 {
+            0
+        } else {
+            deep(calls - 1) + usize::from(used[calls])
+        }
+    }
+
+    #[test]
+    fn a_case_can_use_more_than_the_stack_of_a_test() {
+        super::on_big_stack(async || assert_eq!(deep(20), 20));
+    }
+
+    #[test]
+    #[should_panic(expected = "of the case")]
+    fn the_failure_of_a_case_is_the_one_of_its_test() {
+        super::on_big_stack(async || panic!("of the case"));
+    }
+}
+
 /// A browser case whose application is served by its own PHP process, which `serve_from` tells.
 #[doc(hidden)]
 pub fn run_served(module: &str, test: fn(TestApp) -> std::pin::Pin<Box<dyn Future<Output = ()>>>) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("cannot create test runtime");
-    runtime.block_on(async {
+    on_big_stack(async || {
         let _timer = Timer::start(module, "php");
         exercise(None, "", None, Effects::External, test).await;
     });
+}
+
+/// A browser case of `cargo laravel-test browser`, whose application answers at `url`.
+#[doc(hidden)]
+pub async fn run_at(url: &str, test: impl AsyncFn(TestApp)) {
+    exercise(None, url, None, Effects::External, test).await;
 }
 
 async fn exercise(
@@ -297,6 +391,7 @@ async fn exercise(
         url
     };
     let browser = Arc::new(OnceCell::new());
+    let apart = Apart::default();
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
     use futures_util::FutureExt;
@@ -306,6 +401,7 @@ async fn exercise(
             case_id,
             url,
             served: OnceLock::new(),
+            apart: Arc::clone(&apart),
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,
@@ -322,6 +418,10 @@ async fn exercise(
     .await;
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
+        context.close().await;
+    }
+    let apart = std::mem::take(&mut *apart.lock().unwrap_or_else(|error| error.into_inner()));
+    for context in apart {
         context.close().await;
     }
     if let Err(panic) = outcome {

@@ -226,6 +226,10 @@ cat > "$dest/site/details.html" <<'HTML'
 <script>document.querySelector('#selection').textContent = sessionStorage.choice + location.search;</script>
 HTML
 echo '<title>Start</title>' > "$dest/site/index.html"
+if [[ "${LARAVEL_TEST_BROWSER_ENGINE:-}" == direct ]]; then
+    source migration/verify-browser-direct.sh
+    exit
+fi
 python3 - "$dest" <<'PY'
 from pathlib import Path
 import sys, tomllib

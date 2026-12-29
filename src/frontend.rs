@@ -1,5 +1,19 @@
 use laravel_browser::{Browse, Page};
 
+/// The first document of a test is already open, and the browser has its events. Subsequent documents
+/// need their own flags, including reloads at the same URL. Keep no log arguments or exception contents.
+pub(crate) const SIGNALS: &str = r#"(() => {
+    if (window !== window.top) return;
+    const flags = { log: false, error: false };
+    Object.defineProperty(window, "__laravelTestingSignals", {value: flags});
+    const log = console.log;
+    console.log = function (...args) {
+        flags.log = true;
+        return log.apply(console, args);
+    };
+    window.addEventListener("error", () => { flags.error = true; });
+})()"#;
+
 impl crate::TestApp {
     /// Per-test directory shared with the isolated PHP HTTP server.
     ///
@@ -22,23 +36,7 @@ impl crate::TestApp {
     {
         let tab = page.playwright().clone();
         let session = laravel_browser::run(async move {
-            // The first document is already open. Playwright has its events.
-            // Subsequent documents need their own flags, including reloads at
-            // the same URL. Keep no log arguments or exception contents.
-            tab.add_init_script(
-                r#"(() => {
-                    if (window !== window.top) return;
-                    const flags = { log: false, error: false };
-                    Object.defineProperty(window, "__laravelTestingSignals", {value: flags});
-                    const log = console.log;
-                    console.log = function (...args) {
-                        flags.log = true;
-                        return log.apply(console, args);
-                    };
-                    window.addEventListener("error", () => { flags.error = true; });
-                })()"#,
-            )
-            .await?;
+            tab.add_init_script(SIGNALS).await?;
             let session = tab.context()?.new_cdp_session(&tab).await?;
             session
                 .send(
@@ -85,9 +83,8 @@ impl crate::TestApp {
         .await
     }
 
-    /// Select the frontend as the first origin. Never send a preliminary
-    /// request to the Laravel root or bypass a case-bound proxy.
-    pub async fn visit_frontend(&self, path: &str) -> Page {
+    /// The origin of the frontend, for a test that begins there at `path`.
+    pub(crate) fn frontend_origin(&self, path: &str) -> String {
         assert!(
             self.case_id.is_none(),
             "frontend requires an isolated server"
@@ -103,6 +100,13 @@ impl crate::TestApp {
             !host.contains('/'),
             "expected a frontend origin without a path"
         );
+        base
+    }
+
+    /// Select the frontend as the first origin. Never send a preliminary
+    /// request to the Laravel root or bypass a case-bound proxy.
+    pub async fn visit_frontend(&self, path: &str) -> Page {
+        let base = self.frontend_origin(path);
         let browser = self
             .browser
             .get_or_init(|| async { Browse::connect(&base).await })

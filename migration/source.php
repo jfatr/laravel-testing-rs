@@ -38,11 +38,11 @@ final class RustSource
     {
         $fn = $mode ? 'invokeStrict' : 'invokeService';
         $sensitive = preg_quote('#[\SensitiveParameter]','~');
-        if (!preg_match("~\\A<\\?php\\ndeclare\\(strict_types=$mode\\);\\n(.*?)(?:namespace PestRustUnit(?:;| \\{))\\n((?:require[^\\n]*\\n)*)function $fn\\(int \\\$id,$sensitive array \\\$args\\): mixed \\{\\n    return match \\(\\\$id\\) \\{\\n~s",$php,$m)) {
+        if (!preg_match("~\\A<\\?php\\ndeclare\\(strict_types=$mode\\);\\n(.*?)(?:namespace PestRustUnit(?:;| \\{))\\n((?:require[^\\n]*\\n)*)function $fn\\(int \\\$id,$sensitive array \\\$args\\): mixed \\{\\n    return (?:inTest\\(static fn\\(int \\\$id,$sensitive array \\\$args\\): mixed => )?match \\(\\\$id\\) \\{\\n~s",$php,$m)) {
             throw new RuntimeException('Unexpected bindings file');
         }
         $rest = substr($php,strlen($m[0]));
-        $end = preg_match('~^        default => [^\n]*\n    \};\n\}\n~m',$rest,$last,PREG_OFFSET_CAPTURE) ? $last[0] : throw new RuntimeException('Unexpected bindings');
+        $end = preg_match('~^        default => [^\n]*\n    \}(?:\)\(\$id,\$args\))?;\n\}\n~m',$rest,$last,PREG_OFFSET_CAPTURE) ? $last[0] : throw new RuntimeException('Unexpected bindings');
         $arms = substr($rest,0,$end[1]);
         // An arm can span lines; every arm starts with its id at this indentation.
         $parts = preg_split('~^        (\d+) => ~m',$arms,-1,PREG_SPLIT_DELIM_CAPTURE);
@@ -60,6 +60,12 @@ final class RustSource
             }
         }
         return ($loaders==='' ? '' : "//loaders\n$loaders\n//functions\n").$items;
+    }
+
+    // The PHP of each step: strict or not => id => code.
+    public function steps(): array
+    {
+        return $this->bindings;
     }
 
     private function rename(string $php): string

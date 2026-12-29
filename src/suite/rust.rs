@@ -19,13 +19,13 @@ use std::process::Command;
 pub(super) struct Backend {
     /// The application in Rust: its crate, relative to the configuration. Its library is `app`.
     #[serde(rename = "crate")]
-    krate: PathBuf,
+    pub(super) krate: PathBuf,
     /// The function that returns its test application's builder.
     #[serde(default = "application")]
-    application: String,
+    pub(super) application: String,
     /// Rust versions of the PHP test helpers that the cases call: a file with
     /// `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
-    helpers: Option<PathBuf>,
+    pub(super) helpers: Option<PathBuf>,
     /// The test files and folders whose cases run against it.
     pub(super) tests: Vec<String>,
     /// Only the cases whose Rust test name (`InvoiceSearchTest__it_finds_…`) contains one of these.
@@ -36,7 +36,7 @@ pub(super) struct Backend {
     compile: Compile,
     /// The environment of its test application, such as DATABASE_URL.
     #[serde(default)]
-    env: BTreeMap<String, String>,
+    pub(super) env: BTreeMap<String, String>,
     /// The schema of its test database as SQL. By default, `pg_dump --schema-only` of the suite's
     /// PHP test database without Laravel's `migrations` table, with the connection of the
     /// application's .env.testing or .env. A file is loaded as it is.
@@ -72,7 +72,7 @@ impl FileCases<'_> {
 }
 
 /// The generated crate's library: the migrations, which only a new schema recompiles.
-const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
+pub(super) const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
 
 /// The generated crate's build script.
 const BUILD: &str = r#"fn main() {
@@ -97,7 +97,7 @@ pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
     paths
 }
 
-fn application() -> String {
+pub(super) fn application() -> String {
     "app::testing::configure".into()
 }
 
@@ -345,7 +345,7 @@ pub(super) fn run(
 /// The parameters of the PHP functions and methods under the application's tests, for the named
 /// arguments of a step: `("makeUser", &[("role", ""), ("projects", "[]")])`, each with its
 /// default ("" when it has none). A method is `Class::method`.
-fn signatures(tests: &Path) -> Result<String> {
+pub(super) fn signatures(tests: &Path) -> Result<String> {
     let mut files = Vec::new();
     let mut pending = vec![tests.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -386,38 +386,40 @@ fn signatures(tests: &Path) -> Result<String> {
 /// The `APP_KEY` and `APP_CIPHER` the PHP tests run with, for the casts the evaluator encrypts as
 /// Laravel does: phpunit.xml's `<env>` or `<server>` first, as PHPUnit sets them, then
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
-fn php_test_env(root: &Path) -> String {
-    let found = |name: &str| -> Option<String> {
-        for file in super::phpunit::FILES {
-            let Ok(xml) = fs::read_to_string(root.join(file)) else {
-                continue;
-            };
-            for tag in xml
-                .split('<')
-                .filter(|tag| tag.starts_with("env ") || tag.starts_with("server "))
-            {
-                let attribute = |key: &str| {
-                    tag.split(&format!("{key}=\""))
-                        .nth(1)
-                        .and_then(|rest| rest.split('"').next())
-                };
-                if attribute("name") == Some(name) {
-                    return attribute("value").map(str::to_owned);
-                }
-            }
-            break;
-        }
-        let env = fs::read_to_string(root.join(".env.testing")).ok()?;
-        env.lines().find_map(|line| {
-            let value = line.trim().strip_prefix(name)?.strip_prefix('=')?;
-            Some(value.trim().trim_matches('"').trim_matches('\'').to_owned())
-        })
-    };
-    let key = found("APP_KEY").filter(|key| !key.is_empty());
-    let cipher = found("APP_CIPHER").filter(|cipher| !cipher.is_empty());
+pub(super) fn php_test_env(root: &Path) -> String {
+    let key = php_test_value(root, "APP_KEY").filter(|key| !key.is_empty());
+    let cipher = php_test_value(root, "APP_CIPHER").filter(|cipher| !cipher.is_empty());
     format!(
         "\n// The APP_KEY and APP_CIPHER of the PHP tests.\npub mod php_env {{\n    pub static APP_KEY: Option<&str> = {key:?};\n    pub static APP_CIPHER: Option<&str> = {cipher:?};\n}}\n"
     )
+}
+
+/// A variable of the environment of the PHP tests.
+pub(super) fn php_test_value(root: &Path, name: &str) -> Option<String> {
+    for file in super::phpunit::FILES {
+        let Ok(xml) = fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        for tag in xml
+            .split('<')
+            .filter(|tag| tag.starts_with("env ") || tag.starts_with("server "))
+        {
+            let attribute = |key: &str| {
+                tag.split(&format!("{key}=\""))
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+            };
+            if attribute("name") == Some(name) {
+                return attribute("value").map(str::to_owned);
+            }
+        }
+        break;
+    }
+    let env = fs::read_to_string(root.join(".env.testing")).ok()?;
+    env.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(name)?.strip_prefix('=')?;
+        Some(value.trim().trim_matches('"').trim_matches('\'').to_owned())
+    })
 }
 
 /// The functions of PHP code with their parameters: `name` or `Class::name`.
@@ -689,7 +691,7 @@ fn test_name(
 }
 
 /// A user or password in a URL's userinfo, percent-encoded (RFC 3986).
-fn userinfo(value: &str) -> String {
+pub(super) fn userinfo(value: &str) -> String {
     value
         .bytes()
         .map(|byte| {
@@ -702,7 +704,7 @@ fn userinfo(value: &str) -> String {
         .collect()
 }
 
-fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
+pub(super) fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     if fs::read(path).ok().as_deref() != Some(content) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -713,7 +715,7 @@ fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 // The application crate's package name and its laravel-rust requirement.
-fn app_package(krate: &Path) -> Result<(String, String)> {
+pub(super) fn app_package(krate: &Path) -> Result<(String, String)> {
     let manifest: toml::Value = toml::from_str(&fs::read_to_string(krate.join("Cargo.toml"))?)?;
     let package = manifest["package"]["name"]
         .as_str()
@@ -759,16 +761,20 @@ fn app_package(krate: &Path) -> Result<(String, String)> {
 
 // The tables of the PHP test database, without what pg_dump adds for psql or for the owner.
 fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
-    let env = php_env(suite);
+    dump(&php_env(suite), &suite.config.database, false)
+}
+
+/// The tables of a database, and with `rows` what they hold and where their sequences are.
+pub(super) fn dump(env: &BTreeMap<String, String>, database: &str, rows: bool) -> Result<Vec<u8>> {
     let mut command = Command::new("pg_dump");
     command
-        .args([
-            "--schema-only",
-            "--no-owner",
-            "--no-privileges",
-            "--no-comments",
-        ])
-        .arg(&suite.config.database);
+        .args(if rows {
+            ["--inserts", "--exclude-table-data=migrations"].as_slice()
+        } else {
+            ["--schema-only"].as_slice()
+        })
+        .args(["--no-owner", "--no-privileges", "--no-comments"])
+        .arg(database);
     for (key, var) in [
         ("DB_HOST", "PGHOST"),
         ("DB_PORT", "PGPORT"),
@@ -783,7 +789,7 @@ fn dump_schema(suite: &Suite) -> Result<Vec<u8>> {
     ensure!(
         output.status.success(),
         "pg_dump of {} failed: {}",
-        suite.config.database,
+        database,
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(clean_schema(&String::from_utf8(output.stdout)?).into_bytes())
@@ -890,7 +896,7 @@ fn quotes(line: &str, open: &mut Option<String>) {
 // The database connection of the PHP tests: the application's .env, its .env.testing, the
 // <env> of phpunit.xml, this process's environment and the suite's [env], each over the one
 // before, as the PHP tests get them (the suite's [env] is set last when it starts PHP).
-fn php_env(suite: &Suite) -> BTreeMap<String, String> {
+pub(super) fn php_env(suite: &Suite) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for name in [".env", ".env.testing"] {
         let Ok(text) = fs::read_to_string(suite.root.join(name)) else {

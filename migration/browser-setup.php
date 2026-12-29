@@ -26,6 +26,19 @@ function browserContextCall($x): bool
         $x->var->name==='this' && $x->name instanceof Identifier;
 }
 
+// Whether a host of the project has a port: another server, that of a frontend of its own. Its URLs and its sign-ins
+// are then of the project's methods, and not the frontend of PEST_FRONTEND_URL nor the role adapter.
+function projectFrontend(): bool
+{
+    return getenv('LARAVEL_TEST_BROWSER_SERVER')==='case' && array_any(projectNames('hosts'),static fn($host)=>is_string($host) && str_contains($host,':'));
+}
+
+// The methods whose URL is one of the frontend of PEST_FRONTEND_URL.
+function browserFrontendCall(E\MethodCall $x): bool
+{
+    return !projectFrontend() && in_array((string)$x->name,['frontendUrl','platformFrontendUrl','frontendSignInEntrypoint'],true);
+}
+
 // Pest defaults goto to waiting for load. Only emit explicit options
 // that Playwright can honor on the same tab.
 function browserGotoArguments(E\MethodCall $call): array
@@ -76,6 +89,7 @@ function browserFrontendPath(E $url): ?E
 
 function frontendVisit(E $url, ?BrowserPages $pages=null, bool $platform=false): ?string
 {
+    if (projectFrontend()) return null;
     if (browserContextCall($url)) {
         if ((string)$url->name==='frontendSignInEntrypoint') {
             argsOf($url,0);
@@ -149,16 +163,31 @@ function browserFake(E $call, array &$fakes): bool
     return true;
 }
 
+// The methods that sign in with a user of the test, which the adapter gets by its address.
+function browserSignIn(string $name): bool
+{
+    return in_array($name,[...(projectFrontend() ? [] : ['signInThroughFrontend','signInThroughFrontendUi']),...projectNames('sign_in_roles')],true);
+}
+
+// Whether the project's role adapter signs in for this method of the test case.
+function browserRoleName(string $name): bool
+{
+    if ($name==='browsingAsGuest') return true;
+    if (browserRoleSource()===null) return false;
+    if (browserSignIn($name)) return true;
+    return array_any(['module_roles','plain_roles','admin_roles','employee_roles','platform_roles'],static fn($group)=>in_array($name,projectNames($group),true));
+}
+
 function browserRole(E\MethodCall $call, ?string $page): array
 {
     $method = (string)$call->name;
     $employee=in_array($method,projectNames('employee_roles'),true);
     $staff=in_array($method,projectNames('platform_roles'),true);
-    if ($employee || $staff || in_array($method,['signInThroughFrontend','signInThroughFrontendUi'],true)) {
+    if ($employee || $staff || browserSignIn($method)) {
         must(browserRoleSource()!==null && getenv('LARAVEL_TEST_ROLE_MODELS')==='before',
             $call,'a provisioned browser model is required');
         $names=$staff ? (projectNames('platform_parameters') ?: ['page','role','email']) :
-            ($employee ? (projectNames('employee_parameters') ?: ['page','account','scope','email']) : ['page','user']);
+            ($employee ? (projectNames('employee_parameters') ?: ['page','account','scope','email']) : (projectNames('sign_in_parameters') ?: ['page','user']));
         $args=[];
         $named=false;
         foreach ($call->args as $i=>$arg) {

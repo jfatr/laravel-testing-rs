@@ -53,7 +53,7 @@ $pages=[new BrowserPages([$panel]),[hash('sha256',$panel)]];
 [$report,$rust]=translatePest($operations,null,$pages);
 check(!$report['review'] && $report['generated_declarations']===8 &&
     str_contains($rust,'browser wait failed at PHP line') && str_contains($rust,'browser_script(') && str_contains($rust,'press_sequentially') &&
-    str_contains($rust,'page_errors()') && str_contains($rust,'browser_capture('),'browser operation fixture');
+    str_contains($rust,'first_document_signals(') && str_contains($rust,'browser_capture('),'browser operation fixture');
 [$timed,$probes]=translatePest(<<<'SOURCE'
 <?php
 it('samples alternatives and requires confirmed disappearance',function(){
@@ -820,3 +820,333 @@ check(array_column($scopes->rows,'method')===['assertVisible','assertMissing','a
     && array_column($scopes->rows,'owner')===['test@3','test@3','test@3','test@3',''],
     'inventory respects closure use lists, shadowed parameters and registration scope');
 echo "Verified browser operations, atomic rejection and inventory after unknown calls\n";
+
+// The engine of each test, which only the option chooses, and never by leaving something out.
+$engines=<<<'SOURCE'
+<?php
+it('covered',function(){ visit('/')->click('#save')->fill('name','x')->assertSee('Saved')->assertAttribute('ul > li:has-text("A")','id','a'); });
+it('frame',function(){ visit('/')->withinFrame('#f',fn($page)=>$page->assertSee('X')); });
+it('keys held',function(){ visit('/')->withKeyDown('Shift',fn($page)=>$page->click('#a'))->assertSee('A'); });
+it('second tab',function(){ visit('/'); $page=visit('/other'); $page->assertSee('X'); });
+it('selector',function(){ visit('/')->assertVisible('p:near(b)')->assertSee('role=button'); });
+it('captured selector',function(){ visit('/')->screenshotElement('p:near(b)')->assertSee('A'); });
+it('late selector',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click($name)->assertSee('A'); });
+it('role',function(){ visit('/')->click('internal:role=button[name="A"i]')->assertVisible('li:has(> b:text-is("A")) a')->assertSee('A'); });
+it('value in quotes',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('internal:role=button[name="'.$name.'"i]')->assertSee('A'); });
+it('value as JSON',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('internal:label='.json_encode($name).'s')->assertSee('A'); });
+it('value outside quotes',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('#row-'.$name)->assertSee('A'); });
+it('value in a text',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('text=Delete '.$name)->assertSee('A'); });
+it('value in a button',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('Delete '.$name)->assertSee('A'); });
+it('each row',function(){ $rows=array_map(strtoupper(...),['a','b']); $page=visit('/'); foreach ($rows as $row) { $page->assertSee($row); } });
+it('upload',function(){ visit('/')->attach('#file','/tmp/file')->assertSee('A'); });
+it('slow click',function(){ visit('/')->click('#a',['delay'=>50])->assertSee('A'); });
+it('each selector',function(){ $page=visit('/'); $all=['a'=>'#a','b'=>'text=B']; foreach ($all as $selector) { $page->assertVisible($selector); } $page->click($all['b'])->click(sprintf('li:has-text("%s")',$page->text('#name'))); });
+it('late selector in a frame',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('iframe >> internal:control=enter-frame >> '.$name)->assertSee('A'); });
+it('late selector whose failure is expected',function(){ $page=visit('/'); $name=$page->text('#name'); try { $page->click($name); } finally { $page->assertSee('A'); } });
+it('asked for',function(){
+    // Not yet: browser-engine: playwright
+    visit('/')->assertSee('A');
+});
+it('asked for in a text',function(){ visit('/')->assertSee('browser-engine: playwright'); });
+SOURCE;
+[$plain,$off]=translatePest($engines);
+check(!$plain['review'] && !array_filter($plain['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($off,'on_direct') &&
+    BrowserCompiler::engineSummary($plain['cases'])===null,'the direct engine is off by default');
+putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
+[$chosen,$on]=translatePest($engines);
+$reasons=array_column($chosen['cases'],'engine_reason','source');
+$direct=array_column(array_filter($chosen['cases'],static fn($row)=>$row['engine']==='direct'),'source');
+check($direct===['covered','late selector','role','value in quotes','value as JSON','value outside quotes','value in a text','value in a button','each row','upload',
+        'each selector','late selector whose failure is expected','asked for in a text'] && substr_count($on,'use on_direct::{')===13 &&
+    substr_count($on,'direct::checked(')===1 && str_contains($on,'direct::checked(&_selector, &["(?s)^#row-[A-Za-z0-9_-]+$"])') &&
+    substr_count($on,'direct::read(')===5 && str_contains($on,'direct::read(&_selector, &[], Some(browser_explicit))') &&
+    str_contains($reasons['frame'],'content_frame') && str_contains($reasons['keys held'],'keyboard') && $reasons['second tab']==='a second tab' &&
+    $reasons['selector']==='the selector p:near(b)' && $reasons['captured selector']==='the selector p:near(b)' && $reasons['late selector in a frame']==='a selector such as iframe >> internal:control=enter-frame >> x' &&
+    $reasons['asked for']==='a comment of the test' && $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
+check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 13 tests on the direct engine, 8 on Playwright\n"),'engine summary');
+putenv('LARAVEL_TEST_BROWSER_SERVER=case');
+[$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
+check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
+// The page of a case that gives it to code of the project is in PHP. Its engine depends on all that it can reach.
+$project=sys_get_temp_dir().'/page-direct-'.getmypid();
+mkdir("$project/tests/Browser",0700,true);
+file_put_contents("$project/tests/Shop.php",<<<'SOURCE'
+<?php
+abstract class ShopCase {
+    protected function open(string $path) { return $this->visit($path); }
+    protected function framed($page) { return $this->deep($page); }
+    private function deep($page) { return $page->withinFrame('#a',fn ($frame) => $frame->assertSee('A')); }
+    protected function near(string $name) { return "li:near($name)"; }
+    protected function unused($page) { return $page->locator('li')->evaluateAll('items => items.length'); }
+}
+SOURCE);
+$pages=<<<'SOURCE'
+<?php
+beforeEach(fn () => cache(['a'=>1]));
+test('plain',function () { $this->open('/')->click('Go',['button'=>'right'])->assertSee('A'); });
+test('helpers',function () { $this->framed($this->open('/')->assertSee('A')); });
+test('text',function () { $page = $this->open('/')->assertSee('A'); $page->assertVisible($this->near('b')); });
+describe('group',function () { test('option',function () { $this->open('/')->click('Go',['position'=>['x'=>1,'y'=>1]])->assertSee('A'); }); });
+SOURCE;
+$file="$project/tests/Browser/ShopTest.php";
+file_put_contents($file,$pages);
+[$held,$code]=translatePest($pages,filename:$file);
+$driven=array_map(static fn($row)=>($row['page'] ?? 'rust').' '.($row['engine_reason'] ?? $row['engine']),array_column($held['cases'],null,'source'));
+check($driven===['plain'=>'php direct','helpers'=>'php withinFrame','text'=>'php the selector li:near(','`group` → option'=>'php a click with position'] &&
+    substr_count($code,'laravel_testing::direct::pages::run_case("plain", super::case_0)')===1 && substr_count($code,'pages::run_case(')===1 &&
+    substr_count($code,'laravel_testing::direct::pages::socket(&dir.0)')===1,'a page of PHP has an engine too: '.json_encode($driven));
+check(BrowserCompiler::engineSummary($held['cases'])==="Browser engines: 1 tests on the direct engine, 3 on Playwright\n".
+    "  1 on Playwright: withinFrame\n  1 on Playwright: the selector li:near(\n  1 on Playwright: a click with position\n",'the summary counts the pages of PHP');
+// A hook of the file is of every test.
+file_put_contents($file,$hooked=str_replace('cache([\'a\'=>1])','$this->unused(null)',$pages));
+[$held]=translatePest($hooked,filename:$file);
+check(array_unique(array_column($held['cases'],'engine'))===['playwright'],'a hook counts for every test');
+putenv('LARAVEL_TEST_BROWSER_ENGINE');
+[$held,$code]=translatePest($pages,filename:$file);
+check(!array_filter($held['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($code,'direct::pages'),'without the option a page of PHP is as before');
+array_map(unlink(...),["$project/tests/Shop.php",$file]);
+array_map(rmdir(...),["$project/tests/Browser","$project/tests",$project]);
+putenv('LARAVEL_TEST_BROWSER_SERVER');
+putenv('LARAVEL_TEST_BROWSER_ENGINE=other');
+try { translatePest($engines); $refused=false; } catch (RuntimeException) { $refused=true; }
+check($refused,'an unknown engine is an error');
+putenv('LARAVEL_TEST_BROWSER_ENGINE');
+
+// The selectors that the direct engine reads as Playwright does, and some that it doesn't.
+foreach (['#a','.a.b > li:nth-child(2n + 1), p ~ a','[data-x="a]b" i]','.md\\:flex','li:has(> b:text-is("A")):visible a:not(:has-text("B, C"))','div:has(:scope > p)',
+    ':nth-match(li a, 2)','internal:role=button[name="a >> \\"b\\""i] >> nth=-1','role=checkbox[checked=mixed][name="A"]','role=heading[level=2]',
+    'internal:text="a"s','internal:label="a \\"b\\""i','internal:testid=[data-testid="a"s]','internal:attr=[placeholder="a"i]','data-testid=a',
+    'li:nth-child(1 of .a, p > b:hover)','li:nth-last-child(even of :is(.a, :not([title="x"i])):first-child):visible','p:nth-child(-n + 3 of :has(> b))',
+    'li >> internal:has-text="a"i >> internal:has="internal:role=link[name=\\"b\\"i]" >> visible=true','text="a"','text=it\'s here >> b','"a"','//p/..','xpath=./p'] as $selector) {
+    check(BrowserSelectors::reads($selector),'the direct engine reads '.$selector);
+}
+foreach (['p:near(b)','P:HAS-TEXT("a")','p:contains("a")','p::before','p:has-text(a)','p:has()','p >','p[[','css:light=p','foo=bar','internal:control=enter-frame >> p','*css=p >> b','role=buton',
+    'role=heading[checked]','role=button[name=a]','role=button[level=1]','role=button[name="a"][name="b"]','internal:role=button[name="a]','nth=1','visible=true','p >> nth=a',
+    'p >> visible=yes','internal:text=a','p >> internal:has=b','p >> internal:has="p:near(b)"','p:has-text("a','internal:has-text="a"i','text=','li:nth-child(1 of :visible)','li:nth-child(1 of b:has-text("a"))','li:nth-child(1 of :scope)','li:nth-child(1 of)','li:nth-child(1of .a)','li:nth-of-type(1 of .a)',
+    'li:nth-child(1 of :has(b:has(i)))','[a=1]','[a="b" s]','-->b','.\\-','.a\\0','text=/a/ii',"p:has-text(\"a\nb\")"] as $selector) {
+    check(!BrowserSelectors::reads($selector),'the direct engine leaves '.$selector);
+}
+// What a selector can be, from the Rust that makes it.
+$shapes=static fn(string $rust,array $texts=[]): array=>(new BrowserSelectors($rust,$texts))->all()[0][1];
+[$number,$quoted,$text]=[BrowserSelectors::NUMBER,BrowserSelectors::QUOTED,BrowserSelectors::TEXT];
+foreach ([
+    ['page.click(@0@)',['#a'],[['#a']]],
+    ['let a = text(@0@); let s = browser_string(a.clone().binary(@1@, b.clone())?)?; page.click(&s)',['#a','concat'],[['#a',$text]]],
+    ['let s = if x { text(@0@) } else if y == { z } { text(@1@) } else { text(@2@) }; page.click(&s)',['a','b','c'],[['a'],['b'],['c']]],
+    ['for i in 0..n { page.click([@0@, &text(&(i).to_string())].concat().as_str()) }',['#a'],[['#a',$number]]],
+    ['let n = app.call(1, vec![])?; if !matches!(&n, Int(_)) { return Err(@1@) } page.click([@0@, n.clone()].concat())',['#a',''],[['#a',$number]]],
+    ['let j = text(&serde_json::to_string(&browser_string(v.clone())?)?); page.click(&j)',[],[[$quoted]]],
+    // The name of another block, one that changes, one that a pattern gives and one of an argument.
+    ['let s = text(@0@); { let s = text(@1@); } page.click(&s)',['a','b'],[['a']]],
+    ['let mut s = text(@0@); s = other(); page.click(&s)',['a'],[[$text]]],
+    ['let mut s = text(@0@); change(&mut s); page.click(&s)',['a'],[[$text]]],
+    ['let s = text(@0@); if let Some(s) = other() { page.click(&s) }',['a'],[[$text]]],
+    ['let s = text(@0@); run(|s| page.click(&s))',['a'],[[$text]]],
+    ['{ let s = text(@0@); } page.click(&s)',['a'],[[$text]]],
+    ['for i in names { page.click(&i) }',[],[[$text]]],
+    ['page.click(&unknown(@0@))',['a'],[[$text]]],
+    // The items of a list, one by one or by their key, and a list that changes.
+    ['let Array(e) = Array(vec![(Int(0), text(@0@)), (Int(1), text(@1@))]) else { return Err(@2@.into()); }; for (k, v) in e { page.click(&v.clone()) }',['#a','#b',''],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); let Array(e) = l.clone() else { return Err(@0@.into()); }; for (k, v) in e { page.click(&k) }',['#a','b'],[['#a']]],
+    ['for (k, v) in other { page.click(&v) }',[],[[$text]]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b','#b'],[['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&unknown())?)?)',['a','#a','b','#b'],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b'],[[$text]]],
+    ['let mut l = Array(vec![(text(@0@), text(@1@))]); l.put(a, b)?; page.click(&browser_string(l.get(&text(@0@))?)?)',['a','#a'],[[$text]]],
+    ['let l = Array(vec![(text(@0@), Array(vec![(Int(0), text(@1@))]))]); page.click(&browser_string(l.get(&text(@0@))?.get(&Int(0))?)?)',['a','#a'],[['#a']]],
+    ['let c = match Null { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[['#a']]],
+    ['let c = match x.clone() { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[[$text],['#a']]],
+    ['let r = app.scalar(@0@, 3, vec![text(@1@), Array(vec![(Int(0), text(@2@)), (Int(1), Int(3))])])?; page.click(&r)',['implode',' ','#a'],[['#a',' ','3']]],
+] as [$rust,$texts,$ways]) check($shapes($rust,$texts)===$ways,'what a selector can be: '.$rust.' '.json_encode($shapes($rust,$texts)));
+foreach ([[['internal:role=button[name="',$text,'"i]'],true],[['li:has(b:text-is(\'',$text,'\')) >> nth=',$number],true],[['internal:text=',$quoted,'i'],true],[['#item-',$number],true],
+    [['#',$text],true],[['[data-id="row-',$text,'"]'],true],[['li:nth-child(',$text,')'],true],[['p:not(',$text,')'],false],[['#a ',$text],false],[[$text,' b'],false],[[$text],false],[['text=it\'s ',$text],false],[['p:has-text("a") >> ',$text],false],[['p:has-text("a\\',$text,'")'],false],
+    [['internal:role=button[name=/',$text,'/]'],false],[['p:near("',$text,'")'],false]] as [$way,$isRead]) {
+    check((BrowserSelectors::gap($way,false)===null)===$isRead,'a value inside a selector: '.json_encode($way));
+}
+foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
+    [$expression,$isChecked]=BrowserSelectors::expression($way);
+    check($isChecked && str_contains($expression,$allowed),'a value outside of quotes: '.json_encode($way).' '.$expression);
+}
+// PHP writes these ones.
+$printed=static fn(string $format,string $php='\sprintf($args[0], $args[1])'): array=>(new BrowserSelectors('let r = app.call(4, vec![text(@0@), x.clone()])?; page.click(&r)',[$format],[4=>'0'.$php]))->all()[0][1][0];
+check($printed('p:text("%s")')===['p:text("',$text,'")'] && $printed('#a%d')===['#a',$number] && $printed('#a%05d')===[$text] && $printed('#%s%s')===[$text] && $printed('#a%d','other($args[0], $args[1])')===[$text],
+    'what sprintf writes: '.json_encode($printed('p:text("%s")')));
+echo "Verified the engine of each browser test and its reason\n";
+
+// Role adapters that only fit Playwright, and why.
+$adapter=static function (string $body,string $more=''): ?string {
+    $file=tempnam(sys_get_temp_dir(),'adapter');
+    file_put_contents($file,$more."pub async fn sign_in(app: &crate::TestApp, page: &laravel_browser::Page, helper: &str, email: Option<&str>, modules: &[&str]) -> Result<(), String> {\n$body\nOk(())\n}\n");
+    try { return RoleAdapter::at($file)->gap; } finally { unlink($file); }
+};
+$use='use laravel_browser::playwright_rs::protocol::';
+foreach ([
+    ['page.playwright().close().await.unwrap();','playwright().close'],
+    ['let tab = page.playwright(); tab.keyboard().press("a").await.unwrap();','playwright().keyboard'],
+    ['let c = page.playwright().context().unwrap(); c.new_page().await.unwrap();','BrowserContext.new_page'],
+    ['let r = page.playwright().goto("x", None).await.unwrap().unwrap(); r.status();','Response.status'],
+    ['if let Some(r) = page.playwright().goto("x", None).await.unwrap() { r.ok(); }','Response.ok'],
+    ['page.playwright().goto("x", None).await.unwrap().map(|r| r.status());','Response.status'],
+    ['match page.playwright().goto("x", None).await { Ok(Some(answer)) if answer.ok() => {}, _ => {} }','Response.ok'],
+    ['let f = |p: &laravel_browser::playwright_rs::protocol::Page| p.keyboard();','playwright().keyboard'],
+    ['page.playwright().locator("a").fill("b", Some(Default::default())).await.unwrap();','Locator.fill with options'],
+    ['page.playwright().locator("a").screenshot(None).await.unwrap();','Locator.screenshot'],
+    ['let o = laravel_browser::playwright_rs::protocol::FillOptions::default();','protocol::FillOptions'],
+    ['',"protocol::*",$use."*;\n"],
+    ['','laravel_browser::Browse',"use laravel_browser::{Browse, Page};\n"],
+    ['crate::helpers::login(page).await;','crate::helpers::login'],
+    ['app.visit("/x").await;','TestApp.visit'],
+    ['my_support::login(page).await;','a page in the arguments of my_support::login'],
+    ['login(page).await;','a page in the arguments of login',"use my_support::login;\n"],
+    ['for one in vec![page.playwright().locator("a")] { one.evaluate::<(),()>("x", None).await.unwrap(); }',"evaluate, on a value whose type"],
+    ['let (a, b) = (page.playwright(), 1); a.pdf(None).await.unwrap();','pdf, on a value whose type'],
+    ['let h = Holder { tab: page.playwright().clone() }; h.tab.pdf(None).await.unwrap();','playwright().pdf',"struct Holder { tab: laravel_browser::playwright_rs::protocol::Page }\n"],
+    ['let tab = page.playwright(); let tab = tab.clone(); { let tab = 1; } tab.mouse();','playwright().mouse'],
+    ['page.playwright().on_dialog(|d| async move { d.accept(None).await }).await.unwrap();','playwright().on_dialog'],
+    ['let x = include_str!("a.json");','include_str!'],
+    ['super::thing();','super'],
+    ['match page.playwright().title().await { Err(laravel_browser::playwright_rs::Error::ServerNotFound) => {}, _ => {} }','Error::ServerNotFound'],
+    ['tokio::join!(page.playwright().close(), async {});','playwright().close'],
+    ['laravel_browser::playwright_rs::expect(page.playwright().locator("a")).not().to_be_visible().await.unwrap();','Expectation.not'],
+    ['page.click("*css=p >> b").await;','the selector *css=p >> b'],
+    ['let shown = page.playwright().locator("nav").locator(r#"p:near("a")"#).is_visible().await.unwrap_or(false);','the selector p:near("a")'],
+    ['let row = 1; page.playwright().locator(&format!("#row-{row}:near({})", "b"));','the selector #row-{}:near({})'],
+    ['page.click(FORM).await;','the selector css:light=p',"const FORM: &str = \"css:light=p\";\n"],
+    ['app.assert_visibility(page, "p:near(b)", true).await.unwrap();','the selector p:near(b)'],
+    ['type_of(page.playwright());','playwright().keyboard',"type Screen = laravel_browser::playwright_rs::protocol::Page;\nfn type_of(tab: &Screen) { tab.keyboard(); }\n"],
+    ['other(app).await;','TestApp.visit',"type Second = First;\ntype First = crate::TestApp;\nasync fn other(login: &Second) { login.visit(\"/shop\").await; }\n"],
+    ['let mut all = Vec::new(); all.push(page.playwright().locator("a")); all[0].bounding_box().await.unwrap();','a page in the arguments of push'],
+    ['let all: Vec<_> = modules.iter().map(|s| page.playwright().locator(s)).collect(); all[0].bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['let one = email.is_some().then(|| page.playwright().locator("a")); one.unwrap().bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['let mut last = None; if email.is_some() { last = Some(page.playwright().locator("a")); } last.unwrap().bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['let mut last = None; let kept = &mut last; last = Some(page.playwright().locator("a")); let own = last.clone(); own.unwrap().bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['let mut all = [None, None]; all[0] = Some(page.playwright().locator("a")); all[0].unwrap().bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['let mut kept = Kept { shown: None }; kept.shown = Some(page.playwright().locator("a")); kept.shown.unwrap().bounding_box().await.unwrap();','Locator.bounding_box',"struct Kept<T> { shown: Option<T> }\n"],
+    ['let find = |name| page.playwright().locator(name); find("a").bounding_box().await.unwrap();','Locator.bounding_box'],
+    ['once(|| page.playwright().locator("a")).bounding_box().await.unwrap();','Locator.bounding_box',"fn once<T>(make: impl FnOnce() -> T) -> T { make() }\n"],
+    ['std::iter::from_fn(|| Some(page.playwright().locator("a"))).next().unwrap().bounding_box().await.unwrap();',"bounding_box, on a value whose type"],
+    ['let mut kept = None; kept.get_or_insert_with(|| page.playwright().locator("a"));','a page from the closure of get_or_insert_with'],
+    ['x(page.playwright());','playwright().keyboard',"mod panel { pub type Screen = laravel_browser::playwright_rs::protocol::Page; }\nfn x(t: &panel::Screen) { t.keyboard(); }\n"],
+    ['x(page.playwright());','playwright().keyboard',"mod panel { pub type Screen = laravel_browser::playwright_rs::protocol::Page; }\nuse panel::Screen as Own;\nfn x(t: &Own) { t.keyboard(); }\n"],
+    ['let mut all = vec![None]; *all.last_mut().unwrap() = Some(page.playwright().locator("a")); all.pop().unwrap().bounding_box().await.unwrap();','Locator.pop'],
+    ['let kept = std::sync::Mutex::new(None); *kept.lock().unwrap() = Some(page.playwright().clone()); kept.lock().unwrap().keyboard();','playwright().keyboard'],
+    ['let mut m = std::collections::HashMap::new(); *m.entry("a").or_insert(None) = Some(page.playwright().clone()); m.entry("a").or_insert(None).unwrap().keyboard();','playwright().keyboard'],
+    ['let mut l = None; *l.as_mut().map(Box::as_mut).unwrap() = Some(page.playwright().locator("a"));','a page kept in l'],
+    ['let mut l = None; std::mem::replace(&mut l, Some(page.playwright().locator("a"))); l.unwrap().bounding_box().await.unwrap();','a page that replace puts in l'],
+    ['let mut l = None; find(page, &mut l); l.unwrap().bounding_box().await.unwrap();','a page that find puts in l',"use laravel_browser::playwright_rs::protocol::Locator;\nfn find(page: &laravel_browser::Page, to: &mut Option<Locator>) { *to = Some(page.playwright().locator(\"a\")); }\n"],
+    ['modules.iter().fold(page.playwright().locator("a"), |l, s| { l.bounding_box(); l.locator(s) });','Locator.bounding_box'],
+    ['page.playwright().locator(concat!("p", ":near(b)")).click(None).await.unwrap();','the selector p:near(b)'],
+    ['page.click(concat!("li:nth-child(", 2, ") ", concat!("p", ":near(b)"))).await;','the selector li:nth-child(2) p:near(b)'],
+    ['page.click(&("p:near(b)".to_string())).await;','the selector p:near(b)'],
+    ['let make = Some((async || { page.playwright().locator("a") })); let loc = make.unwrap()().await; loc.bounding_box().await.unwrap();','bounding_box'],
+    ['let make = Some(|| page.playwright().locator("a")); make.unwrap()().bounding_box().await.unwrap();','bounding_box'],
+    ['apply(&|| page.playwright().locator("a")).bounding_box().await.unwrap();','bounding_box',"fn apply<T>(make: &dyn Fn() -> T) -> T { make() }\n"],
+    ['apply(&mut (|| page.playwright().locator("a"))).bounding_box().await.unwrap();','bounding_box',"fn apply<T>(make: &mut dyn FnMut() -> T) -> T { make() }\n"],
+    ['let make = &|| page.playwright().locator("a"); make().bounding_box().await.unwrap();','bounding_box'],
+    ['let make = unsafe { || page.playwright().locator("a") }; make().bounding_box().await.unwrap();','bounding_box'],
+    ['Fn(page.playwright().locator("a")).bounding_box().await.unwrap();','bounding_box',"fn Fn<T>(item: T) -> T { item }\n"],
+    ['let make = ((|| page.playwright().locator("a"))); make().bounding_box().await.unwrap();','bounding_box'],
+    ['let make = Some({ let at = "a"; move || page.playwright().locator(at) }); make.unwrap()().bounding_box().await.unwrap();','bounding_box'],
+    ['page.click((concat!("p", ":near(b)")).to_string().as_str()).await;','the selector p:near(b)'],
+    ['let slot = Slot { value: page.playwright().locator("a") }; slot.value.bounding_box().await.unwrap();','a page in the field value of Slot',"struct Slot<T> { value: T }\nenum Way { Cell { value: u32 } }\n"],
+    ['let slot = Slot { value: Some(page.playwright().locator("a")) }; slot.value.unwrap().bounding_box().await.unwrap();','a page in the field value of Slot',"struct Slot<T> { value: Option<T> }\n"],
+    ['let value = page.playwright().locator("a"); let slot = Slot::<_> { value }; slot.value.bounding_box().await.unwrap();','a page in the field value of Slot',"struct Slot<T> { value: T }\n"],
+    ['let n = 1; let slot = Slot { value: Some(page.playwright().locator("a")), size: n as u32 }; slot.value.unwrap().bounding_box().await.unwrap();','a page in the field value of Slot',"struct Slot<'a, T: Clone> { value: Option<T>, size: u32 }\n"],
+    ['let slot = Slot(page.playwright().locator("a")); slot.0.bounding_box().await.unwrap();','a page in the field 0 of Slot',"struct Slot<T>(T);\n"],
+    ['x(page.playwright());','playwright().keyboard',"type A = B;\ntype B = C;\ntype C = laravel_browser::playwright_rs::protocol::Page;\nfn x(t: &A) { t.keyboard(); }\n"],
+] as $row) {
+    [$body,$reason]=$row;
+    $gap=$adapter($body,$row[2] ?? '');
+    check($gap!==null && str_contains($gap,"the role adapter uses ") && str_contains($gap,$reason),"an adapter with $reason: ".json_encode($gap));
+}
+check($adapter('page.click("#a").await;')===null,'an adapter that fits');
+check($adapter('apply(&|at| page.playwright().locator(at)).click(None).await.unwrap(); let n = twice(|n| n + 1);',"fn apply<T>(make: &dyn Fn(&str) -> T) -> T { make(\"a\") }\nfn twice(add: impl Fn(u32) -> u32) -> u32 { add(add(1)) }\n")===null,'an adapter with helpers that take closures');
+check($adapter('let row = 1; page.click(&format!("#row-{row} >> text=\"{}\"", "a")).await; page.click(FORM).await; page.click(helper).await;',"const FORM: &str = \"form\";\n")===null,'an adapter with selectors that fit');
+foreach ([
+    ['page.playwright().locator("li").locator("nth=0").click(None).await.unwrap();'],
+    ['page.playwright().locator("li").locator("visible=true").click(None).await.unwrap();'],
+    ['let n = 2; page.click(&format!("tr:nth-child({n}) a")).await; page.click(&format!("li >> nth={n}")).await;'],
+    ['page.click(&format!("button:has-text({helper:?})")).await; page.click(&format!("{helper} {}", "a")).await;'],
+    ['go(page, "a").await;',"async fn go(page: &laravel_browser::Page, sel: &str) { page.click(sel).await; }\nfn other() { let sel = \"p:near(b)\"; }\n"],
+    ['let mut sel = "p:near(b)"; sel = "a"; page.click(sel).await;'],
+    ['let all: Vec<_> = modules.iter().map(|s| page.playwright().locator(s)).collect(); all[0].click(None).await.unwrap();'],
+    ['let mut last = None; for s in modules { last = Some(page.playwright().locator(s)); } last.unwrap().click(None).await.unwrap();'],
+    ['let c = "button"; let tab = page.playwright(); tab.locator(&format!("role={c}")); tab.locator(&format!("role={c}[name={c:?}]")); tab.locator(&format!("internal:role={c}[name=\\"A\\"i]"));'],
+    ['let c = "x"; let tab = page.playwright(); tab.locator(&format!("role=checkbox[{c}]")); tab.locator(&format!("p:dir({c})")); tab.locator(&format!("role={c}[level={}]", 2)); tab.locator(&format!("role=menu{c}"));'],
+    ['let mut all = vec![None]; *all.last_mut().unwrap() = Some(page.playwright().locator("a"));'],
+    ['let kept = std::sync::Mutex::new(None); *kept.lock().unwrap() = Some(page.clone());'],
+    ['let mut m = std::collections::HashMap::new(); *m.entry("a").or_insert(None) = Some(page.clone());'],
+    ['let kept = tokio::sync::Mutex::new(None); *kept.lock().await = Some(page.clone());'],
+    ['let mut t = page.playwright().locator("a"); t = if email.is_some() { t.first() } else { t.last() }; t.click(None).await.unwrap();'],
+    ['tokio::select! { _ = page.click("a") => {} }'],
+    ['for (at, link) in modules.iter().map(|s| page.playwright().locator(s)).enumerate() { link.click(None).await.unwrap(); at.to_string(); }'],
+    ['let all: Vec<_> = modules.iter().map(|s| page.playwright().locator(s)).rev().collect(); for (at, l) in all.iter().enumerate() { at.min(1); l.first(); }'],
+    ['let all: Vec<_> = modules.iter().map(|s| page.playwright().locator(s)).collect(); let names: Vec<_> = all.iter().enumerate().map(|(at, l)| { l.first(); at.to_string() }).collect(); names.join(",");'],
+    ['let found = Found::Ok(page.playwright().locator("a")); found.unwrap().click(None).await.unwrap(); Found::Err(String::new()).ok();',"type Found = Result<laravel_browser::playwright_rs::protocol::Locator, String>;\n"],
+    ['let last = modules.iter().fold(page.playwright().locator("a"), |l, s| l.locator(s)); last.click(None).await.unwrap();'],
+    ['let mut seen = false; seen = seen || page.playwright().locator("a").is_visible().await.unwrap(); assert!(seen);'],
+    ['let shown = page.playwright().url(); assert!(modules.iter().any(|name| shown.contains(name) && shown == helper));'],
+    ['page.click(concat!("li:nth-child(", 2, ")")).await; page.click(concat!("p ", env!("CARGO_PKG_NAME"))).await;'],
+    ['let shown = page.playwright().locator("a"); let kept = Kept { shown, name: "a" }; kept.shown.click(None).await.unwrap(); Pair(page.playwright().locator("b"), 1);',"use laravel_browser::playwright_rs::protocol::Locator;\nstruct Kept<'a> { shown: Locator, name: &'a str }\nstruct Pair(Locator, u8);\nenum Way { Row(u32), Cell { at: u32 }, None }\nfn other() { let one = Way::Cell { at: 1 }; if let Way::Cell { at } = one {} }\nfn one(shown: Locator) -> Locator { shown }\n"],
+    ['let row = Row { at: page.playwright().locator("a").count().await.unwrap() as u32, name: "a".into() }; let Row { at: n, .. } = row; n.max(1); let way = Way::Cell { at: page.playwright().locator("a").count().await.unwrap() as u32 };',"struct Row { at: u32, name: String }\nenum Way { Cell { at: u32 }, None }\n"],
+    ['let Pair(l, n) = pair(page); let Num(a, b) = Num(1, 2); if let Num(a, _) = Num(1, 2) {} for Row { at: n, .. } in rows() {} match Num(1, 2) { Num(a, b) => {} }',"use laravel_browser::playwright_rs::protocol::Locator;\nstruct Pair(Locator, u8);\nstruct Num(u32, u32);\nstruct Row { at: u32, name: String }\nfn rows() -> Vec<Row> { vec![] }\nfn pair(page: &laravel_browser::Page) -> Pair { Pair(page.playwright().locator(\"a\"), 1) }\n"],
+    ['let once = laravel_browser::playwright_rs::protocol::FetchOptions::builder().max_retries(1).build();'],
+] as $row) check(($gap=$adapter(...$row))===null,"an adapter that fits: $row[0] $gap");
+// Each level is read once: 60 of them would never end.
+$started=hrtime(true);
+check($adapter('let n = '.str_repeat('same(',60).'1'.str_repeat(')',60).'; let m = '.str_repeat('Some(',60).'1'.str_repeat(')',60).'; let k = '.str_repeat('n.max(',60).'1'.str_repeat(')',60).'; '.str_repeat('run(async || { ',60).'1'.str_repeat(' }).await',60).';',"fn same<T>(one: T) -> T { one }\nasync fn run(work: impl AsyncFnOnce() -> u8) -> u8 { work().await }\n")===null && hrtime(true)-$started<5e9,'an adapter with nested calls');
+check($adapter('page.playwright().set_default_navigation_timeout(90_000.0).await;')===null,'an adapter with a limit to navigate');
+foreach (['#[allow(dead_code)]','#[expect(clippy::unused_async, reason = "one")]','#[cfg(any(unix, windows))]','#[doc = "Signs in (a role)"]','#![allow(dead_code)]'] as $attribute) {
+    check($adapter('page.click("#a").await;',"$attribute\nfn other() {}\n")===null,"an adapter with $attribute");
+}
+// The panel's own tab: only when nothing that a test on this engine runs can open it.
+$panel=static fn(string $name): string=>"pub async fn $name(app: &crate::TestApp, email: &str) -> Result<(), String> {\nlet login = app.visit(\"/login\").await;\nlogin.fill(\"#email\", email).await;\nOk(())\n}\n";
+check($adapter('page.click("#a").await;',$panel('prepare_panel_admin'))===null,'an adapter that prepares a panel');
+foreach ([['prepare_panel_admin(app, "a").await?;','prepare_panel_admin'],['other(app, "a").await?;','other'],['app.visit("/x").await;','prepare_panel_admin']] as [$body,$name]) {
+    check(str_contains((string)$adapter($body,$panel($name)),'TestApp.visit'),"a second tab of $name: $body");
+}
+foreach (['browser_roles'=>true,'operations'=>false,'shapes'=>false,'served_roles'=>false] as $name=>$hasStatics) {
+    $one=RoleAdapter::at(__DIR__."/fixtures/roles/$name.rs");
+    check($one->gap===null && $one->hasStatics===$hasStatics && !str_contains($one->source,'laravel_browser::') && !str_contains($one->source,'crate::'),"the adapter $name fits: ".$one->gap);
+}
+echo "Verified which role adapters fit the direct engine\n";
+
+// Code of the project that takes the page: which tests are Rust whole, and why the others are not.
+$bodies=__DIR__.'/fixtures/bodies';
+putenv('LARAVEL_TEST_BROWSER_SERVER=case');
+putenv("LARAVEL_TEST_BROWSER_HELPERS=$bodies/tests/Pest.php");
+$ownNames=getenv('LARAVEL_TEST_PROJECT_NAMES');
+putenv("LARAVEL_TEST_PROJECT_NAMES=$bodies/names.json");
+$body=static function (string $code) use ($bodies): array {
+    [$report,$rust]=translatePest("<?php\nuse App\\Models\\{Order, User};\nit('one', function () {\n$code\n});\n",filename:"$bodies/tests/Browser/MethodsTest.php");
+    $row=$report['cases'][0];
+    return [$row['page_reason'] ?? (($row['status'] ?? null)==='generated' ? null : $row['reason']),$rust,$report['cases']];
+};
+foreach ([
+    'visit("/wizard/1"); $this->completeWizard(visit("/wizard/1"));',
+    '$p = $this->openOrders(); $q = $this->askHelp($p, false); $q->assertSee("a"); $p->assertSee("b");',
+    '$page = visit($this->portalUrl("/orders/".Order::query()->value("id"))); $page->assertSee("a");',
+    '$look = function ($page) { $page->assertVisible("#a"); }; $page = visit("/"); $look($page);',
+    'Order::query()->exists() || $this->order("Lamp"); visit("/orders")->assertSee("Lamp");',
+] as $code) check(($got=$body($code))[0]===null && str_contains($got[1],'browser.visit'),"Rust whole: $code: ".$got[0]);
+foreach ([
+    ['$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");','recursive'],
+    ['$page = visit("/"); if ($this->order("a")->exists) { $page = visit("/orders"); } $page->assertSee("a");','a page that opens inside of a branch'],
+    ['$page = visit("/"); $page->inDarkMode()->assertSee("a");','inDarkMode'],
+    ['$page = visit("/"); $this->nobodyHasThis($page); $page->assertSee("a");','unknown variable'],
+    ['$look = fn ($page) => $page->assertVisible("#a"); visit("/");','no assertions'],
+    ['$n = 1; $page = visit("/"); $add = function () use ($page, &$n) { $page->assertSee("a"); ++$n; }; $add(); $page->assertSee("b");','changes a variable of the test'],
+] as [$code,$reason]) check(str_contains((string)($got=$body($code))[0],$reason) && !str_contains($got[1],'mod pest_cases_'),"stays in PHP: $code: ".$got[0]);
+[,,$rows]=$body('$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");');
+check(str_starts_with(pageSummary($rows),"Browser tests: 0 are Rust whole, 1 keep their body in PHP\n  1 in PHP: recursive"),'the summary says why');
+check(substr_count(pageSummary([...$rows,['status'=>'generated','line'=>1]]),"1 are Rust whole, 1 keep")===1,'the summary counts both');
+// A URL of the project is asked against the hosts that the names have.
+check(str_contains($body('visit($this->portalUrl())->assertSee("a");')[1],"Project::address("),'hosts of the names file');
+// A host with a port is the project's own frontend: its methods go in as any other.
+$own=$body('$page = visit($this->frontendUrl("/a")); $this->signInThroughFrontend($page); $page->assertSee("a");');
+check($own[0]===null && str_contains($own[1],"Project::address(") && !str_contains($own[1],'browser_roles') && !str_contains($own[1],'visit_frontend('),'a frontend of the project: '.$own[0]);
+putenv('LARAVEL_TEST_BROWSER_SERVER');
+check(pageSummary($rows)===null,'only a server for each case holds pages in PHP');
+putenv('LARAVEL_TEST_BROWSER_HELPERS');
+putenv($ownNames===false ? 'LARAVEL_TEST_PROJECT_NAMES' : "LARAVEL_TEST_PROJECT_NAMES=$ownNames");
+echo "Verified which browser tests Rust has whole\n";

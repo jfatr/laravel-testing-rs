@@ -21,6 +21,7 @@ trait UnitReferences
     // optional($x, $callback) and container bindings can return application objects.
     private function factoryOwner(E $receiver): ?string
     {
+        if ($receiver->getAttribute('projectProperty')) return null;
         if ($receiver instanceof E\Variable && is_string($receiver->name)) {
             $local=$this->variables[$receiver->name] ?? null;
             return $this->fixtureReceivers['factory:$'.$receiver->name.':'.$local] ?? null;
@@ -579,6 +580,14 @@ trait UnitReferences
     /** @var array<string,array<int,PhpParser\Node\Param>> the parameters by reference of the closures that the variables of this function have */
     private array $outputClosures = [];
 
+    private function sharedCaptures(array $body): array
+    {
+        $names = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($body,E\Closure::class) as $closure)
+            foreach ($closure->uses as $use) if ($use->byRef) $names[$use->var->name] = true;
+        return $names;
+    }
+
     private function prepareReferences(array $body, array $inherited = []): void
     {
         $this->outputClosures = [];
@@ -594,7 +603,9 @@ trait UnitReferences
                 $this->variables[$name] = $slot;
             }
             // A callback and the method it runs inside must use the very same PHP property.
-            $outputs ??= ($this->outputClosures || $this->referenceMethods()) ? array_fill_keys([...$this->writes($body,true)],true) : [];
+            // One that a closure of the application changes is also that of PHP.
+            $kept ??= $this->drivesPage() ? $this->sharedCaptures($body) : [];
+            $outputs ??= $kept+(($this->outputClosures || $this->referenceMethods()) ? array_fill_keys([...$this->writes($body,true)],true) : []);
             if (isset($outputs[$name])) {
                 $slot = '_promoted_'.count($this->lines);
                 $this->lines[] = "let $slot = ".$this->invoke('(object)["value"=>$args[0]]',[$initial]).';';

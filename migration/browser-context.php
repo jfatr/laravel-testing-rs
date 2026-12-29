@@ -9,6 +9,7 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Identifier, Name};
 trait BrowserContextPair
 {
     private bool $contextPair=false;
+    private bool $pairAsks=false;
 
     private function contextPair(array $tree): array
     {
@@ -106,6 +107,7 @@ trait BrowserContextPair
             $out[]=$copy;
         }
         $this->contextPair=true;
+        $this->pairAsks=self::commentAsks($producer) || self::commentAsks($consumer);
         return $out;
     }
 

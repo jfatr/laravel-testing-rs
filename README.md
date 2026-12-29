@@ -28,11 +28,11 @@ See [Run a translated suite](migration/SUITE.md).
 Install the packaged runner with Rust 1.99 or newer. For migration, install
 PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
 LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
-The runner embeds the translator and uses laravel-browser-rs 0.5.0 from crates.io.
+The runner embeds the translator and uses laravel-browser-rs 0.5.2 from crates.io.
 Both projects use Laravel Rust 0.7.0.
 
 ```sh
-cargo install laravel-testing-rs --version 0.9.0 --locked
+cargo install laravel-testing-rs --version 0.9.2 --locked
 cargo laravel-test unit-check /tmp/new-inventory tests/Unit tests/Feature
 cargo laravel-test unit-bench /tmp/new-benchmark tests/Unit tests/Feature
 ```
@@ -220,6 +220,12 @@ for case-local resources, such as a SQLite file opened by both processes.
 In-memory SQLite, uncommitted transactions and CLI authentication do not
 cross process boundaries. Configure browser authentication separately.
 
+The body of a test reads, writes and calls the members of that context as Pest's
+does: the protected ones, and the private ones that its own class or its traits
+declare. A private member of the parent, or one that doesn't exist, is an error. So
+return an object of a class of its own that extends the test case and has the traits
+of `uses()`, as Pest makes for each file.
+
 A page assigned to a property such as `$this->screen` in a setup hook
 remains available to the body and cleanup. Local variables stay scoped
 to their closures. Cleanup runs even when a browser assertion fails.
@@ -245,11 +251,14 @@ UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php NODE_PATH=/path/to/node_modules \
 There is no second process and no database to share, and fakes are the ones
 that Laravel has. `UNIT_TEST_FILE` tells the bootstrap which file the case is
 of, such as `tests/Browser/LoginTest.php`. Rust drives the page of each case
-that it can translate whole. A case that gives its page to code of the project,
-or needs an operation that the Rust driver lacks, holds its page in PHP
+that it can translate whole, [with the project's own code](#code-of-the-project-that-takes-the-page)
+inside. A case that needs something that has no Rust holds its page in PHP
 instead, through Node and Playwright, as
 [`unit --browser-page`](migration/UNIT.md#browser-cases-with-a-laravel-test-context)
-does. Its row in the manifest has `"page": "php"`.
+does. Its row in the manifest has `"page": "php"` and, in `page_reason`, what Rust
+could not translate. `migrate` and `batch` end with how many tests are Rust whole and
+how many keep their body in PHP, with those reasons, so a suite that passes in Rust is
+not taken for one that was translated.
 
 In both modes `visit()`, `navigate()` and `goto()` take a path or a URL that PHP
 computes, such as `route('login')`. A URL of another site fails. A field or a
@@ -258,6 +267,84 @@ the driver repeats a check for up to 5 seconds, as Pest does.
 
 Run `bash migration/verify-page-server.sh /path/to/vendor/autoload.php` to check
 both kinds of page with cases that pass and cases that must fail.
+
+### The same browser tests against an application in Rust
+
+`cargo laravel-test suite browser compare` runs one translated file, whose models, factories and queries are Rust
+too, against the application in PHP and its port to laravel-rust, and says which cases tell them apart. See
+[Browser tests against both applications](migration/SUITE.md#browser-tests-against-both-applications).
+
+### Code of the project that takes the page
+
+With a server for each case, Rust also has the project's code that takes the page or
+opens it. Its body is written where the test calls it:
+
+- Methods of the test case, of its traits and of its parents, through any number of
+  levels, with defaults, named arguments, early returns and the page that they give back.
+- Static methods of other classes under the tests' folders, functions of the test file and
+  of `LARAVEL_TEST_BROWSER_HELPERS`, and closures of the test, also when a method takes them.
+- The closure that a class gives, in `OrderCard::check()->call($this)` and
+  `(OrderCard::check())()`. A closure that never runs counts no check.
+
+The translator reads which class has each method from `pest()->extend(...)->in(...)` and
+`uses(...)->in(...)` of the helper files and from Composer. PHP is asked again when the test
+runs: if it would call another method, or the file changed, the test fails and asks for a
+new translation.
+
+A page opens at the first step or check that looks at it, as in Pest, and not where the test
+calls `visit()`. Each `visit()` has a browser context of its own.
+
+What the application keeps, such as a binding, a listener, a model event or the callback of a
+fake, stays in PHP as it is written, with the variables that it shares with the test. PHP can
+call it while Rust waits for the browser.
+
+A `try` with the page runs in Rust with its `catch` and `finally`. A failed step or check of
+the page is PHPUnit's `ExpectationFailedException` there, as in Pest, so a `catch` of
+`RuntimeException` takes it. A step that the engine can't run fails the test, whatever encloses it.
+
+`collect($rows)->map(fn ($row) => $this->textOf($page, $row))` is a loop in Rust. An array of closures that the test
+gives to a method, chosen by a key, is one branch for each. A wait whose closure tries `Bus::assertDispatched()` runs
+here too. A private property of the test case is read and written in PHP, where it is.
+
+Two things stop the test when it runs, with `needs PHP` and the line, and not when it is translated: the page given
+to an object that the test case keeps, and a helper that takes Playwright's own page (`$page->page()->context()`)
+behind an early return, such as a recorder that only some runs turn on.
+
+These keep the whole body in PHP: a method that calls itself, a `return` inside a `finally`, a
+`try` whose test skips itself, a page that one branch opens and the test uses later, and `on()`,
+`inDarkMode()` and the other options of a browser context.
+
+A project declares these in its [names file](#initial-frontend-visits-roles-and-browser-fakes):
+
+```json
+{
+    "hosts": ["portal.localhost", "*.portal.localhost"],
+    "sign_in_roles": ["signInThrough", "enterAs"],
+    "sign_in_parameters": ["page", "user"],
+    "sign_in_default": {"enterAs": "admin"}
+}
+```
+
+- `hosts`: the hosts of the application besides the case's own server, for tests that visit a
+  URL that a method computes, such as `visit($this->tenantUrl($tenant, '/orders/'.$order->id))`.
+  `*` is one label. PHP computes the URL, and the browser goes to that host, so the application
+  sees the tenant. It has to be `http`, at the port of the case's server, which `config('app.url')`
+  has. Any other host or port fails the test. Names under `localhost` need no DNS.
+  A host with a port, such as `*.app.localhost:3000` or `*.app.localhost:*`, is another server of the project: its
+  own frontend. The browser goes there with the URL that PHP computes, and `frontendUrl`, `signInThroughFrontend` and
+  the like are then written in Rust like any other method, without `PEST_FRONTEND_URL` and without a role adapter.
+- `sign_in_roles`: the methods that sign in with a page and a user, which the
+  [role adapter](#initial-frontend-visits-roles-and-browser-fakes) does with the address of
+  that user. One that isn't listed is written in Rust like any other method. `signInThroughFrontend`
+  and `signInThroughFrontendUi` are of the list unless the project has a frontend of its own.
+- `sign_in_parameters`: how the project calls the two parameters.
+- `sign_in_default`: the method of the test case that gives the user when a test leaves it out.
+  Without it, the default is what the sign-in method assigns in its first statement, such as
+  `$user ??= $this->member()`. If it does neither, the test stays in PHP.
+
+Run `bash migration/verify-page-bodies.sh /path/to/vendor/autoload.php`, with the Composer
+autoload of a project that has Laravel, Pest Browser, Mockery and Playwright, to run the
+[fixtures](migration/fixtures/bodies) in Pest, on Playwright and on the direct engine.
 
 ### Browser operations and inventory
 
@@ -297,7 +384,7 @@ onward. Native `TestApp::visit()` callers keep their existing behavior.
 
 `assertNoConsoleLogs()` checks `console.log` calls. Warnings and informational
 messages are allowed. `assertNoSmoke()` also checks JavaScript errors.
-The first document uses Playwright events. Later top-level navigations
+The first document uses the events that the browser driver recorded. Later top-level navigations
 and reloads start with fresh flags for that document.
 
 `script()` and `evaluate()` require JSON-compatible results.
@@ -338,6 +425,151 @@ isolated expression translated, `needs_context` includes unresolved arguments
 and unsupported signatures, and `review` flags unknown operation names.
 Page Object and project calls are counted separately. Use the regular audit
 to measure complete declarations and run the generated suites to check behavior.
+
+### Tests on the direct Chrome engine
+
+Set `LARAVEL_TEST_BROWSER_ENGINE=direct` while migrating to run browser tests
+without Playwright or Node where possible. The test process then drives the
+headless Chrome itself, with `laravel_browser::direct`. It is off by default,
+experimental and for Unix.
+
+```bash
+LARAVEL_TEST_BROWSER_ENGINE=direct php migration/migrate.php tests/Browser/ShopTest.php tests/shop.rs
+```
+
+The translator chooses for each test. One goes to the direct engine when every
+operation and selector it uses is on the list in
+[browser-direct.php](migration/browser-direct.php), and to Playwright otherwise.
+Nothing falls back while a test runs. The translator prints how many tests went
+to each engine and why, and writes `engine` and `engine_reason` in the manifest.
+
+Selectors are Playwright's: CSS with `:has()`, `:has-text()`, `:text-is()` and
+`:visible` anywhere, `text=`, `role=`, XPath, `internal:role=button[name="Save"i]`,
+`internal:label=`, `internal:text=` and the like, joined by `>>`. What both engines
+are known to read alike is written in
+[browser-selectors.grammar](migration/browser-selectors.grammar), and nothing else is
+taken. A selector that the engine can't read is an error, never an absence.
+
+The translator follows a selector to where it is written: variables, helpers,
+conditions, the items of a list or a dataset, `??`, `sprintf()` and `implode()`. One
+that a helper builds is accepted by its shape: fixed texts, numbers, and any other
+value between quotes, such as `'internal:role=button[name="'.$name.'"i]'`. A value
+outside quotes, such as `'#row-'.$id`, is checked when the test runs: it can only be a
+name or a number there, of letters, digits, `-` and `_`.
+
+A selector that only the test knows, such as one that comes whole from the page or
+`'text='.$name`, is read with the same grammar just before its step. If it isn't in
+it, the test fails there, where Playwright might read it and go on. The error says so,
+with the place where the selector stops being known:
+
+> the direct engine didn't run this step: the test built the selector "i:near(#one)",
+> and from "near(#one)" on it isn't one that this engine is known to read as
+> Playwright does
+
+To run one test on Playwright whatever it uses, put this comment anywhere in it and
+translate the file again. Pest ignores it, and the other tests stay as they are:
+
+```php
+it('finds the nearest price', function () {
+    // browser-engine: playwright
+```
+
+These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
+accessibility checks, screenshot comparisons, a second `visit()` in one test,
+clicks with a position, delay or time limit, `:near()` and its kin, and a selector
+known only as the test runs where the test expects a failure.
+Tests with `LARAVEL_TEST_BROWSER_SERVER=case` and tests that sign in through a
+[role adapter](#role-adapters-on-the-direct-engine) can go to the direct engine too,
+and so can the ones whose [page is in PHP](#pages-in-php-on-the-direct-engine).
+
+Three things differ. Text that is no date fails when filled into a date field, which
+Playwright empties. A file attached to a text field fails, where Playwright does
+nothing. Screenshots don't stop the animations inside frames.
+`LARAVEL_BROWSER_CHROME` names another Chrome. `--reuse-browser` and
+`--prewarm-browser` start the Chromium of Playwright only.
+
+Run any `migration/verify-browser*.sh` or `verify-webpage.sh` with the variable
+set to check the fixtures on it. `verify-browser-shop.sh` compares both engines
+and Pest by itself, with page objects that build their selectors, and
+`verify-browser-roles.sh /path/to/vendor/autoload.php` does with role sign-ins, with
+and without a server for each case.
+
+#### Pages in PHP on the direct engine
+
+A case with `"page": "php"` in the manifest calls its page through a socket. On
+Playwright a Node process answers there. On the direct engine the test process
+does, so that case starts neither Node nor Playwright. Neither PHP nor the test
+changes. Held keys, drag and drop, devices, dark mode, languages, time zones,
+geolocation, dialogs, several pages in one test, screenshots, locators and
+accessibility checks all work.
+
+The body of such a case is PHP that can call any code of the project, so its
+engine is chosen in two steps:
+
+1. While translating, [page-direct.php](migration/page-direct.php) follows what the
+   case can reach in `app` and `tests`, by the names it calls or writes. If it finds
+   something that the direct engine lacks, the case is for Playwright and the manifest
+   says why, such as `withinFrame`.
+2. While running, a page may still ask for something missing that a package or the data
+   brought. If no page of the case is open yet, the case begins again on Playwright, whole,
+   and only that run counts. A line on the standard error says so. If a page is open, it
+   may have written something outside of the test's transaction, and a second run would
+   write it twice. So the test fails, and says what is missing: put the comment
+   `// browser-engine: playwright` in it and translate it again.
+
+A case that fails for any other reason isn't run again: that could hide its failure.
+
+These stay on Playwright: `withinFrame` and selectors that enter a frame, `evaluateAll`,
+`selectText` and `tap` of a locator, `:near()` and its kin, clicks with a position or a
+delay, context options other than those that Pest's own methods set, and selectors that
+aren't valid. Other messages of a failed step are worded differently. Checks have the
+same messages.
+
+`bash migration/verify-page-engines.sh` compares every operation on both.
+`verify-page-direct.sh /path/to/vendor/autoload.php` runs whole cases without Node, and
+others that must fail, begin again or stop with the notice.
+
+#### Role adapters on the direct engine
+
+An adapter written for Playwright needs no change if it only uses what both
+engines have. The translator compiles a copy of it, and of the files that it
+includes, with the names of the direct engine in the place of
+`laravel_browser::Page`, `playwright()`, `playwright_rs` and `crate::TestApp`. It
+can use:
+
+- of the application, `url`, `request` and the assertions that take a page, and
+  `visit` in `prepare_panel_admin` alone, whose tests stay on Playwright;
+- of `Page`, all of it: `visit`, `click`, `press`, `fill`, `text`, `url`,
+  `assert_see`, `assert_dont_see` and `assert_path`;
+- of `playwright()`, `goto`, `reload`, `go_back`, `go_forward`, `evaluate`, `title`,
+  `content`, `wait_for_url`, `wait_for_function`, `wait_for_load_state`, `locator`,
+  `get_by_role`, `label`, `text`, `placeholder` and `test_id`, `local_storage`,
+  `session_storage`, `add_init_script`, `set_extra_http_headers` and
+  `set_default_navigation_timeout`;
+- of a locator, its usual actions and reads, `count`, `wait_for`, and `expect` with
+  `to_be_visible`, `to_be_hidden` and `to_contain_text`;
+- of the context, `cookies`, `add_cookies`, `clear_cookies`, `storage_state`,
+  `set_storage_state`, `set_extra_http_headers`, `add_init_script`, and `request`,
+  whose requests share the cookies.
+
+The list is in [browser-roles.php](migration/browser-roles.php). If the adapter uses
+anything else, in any of its functions, every test that signs in stays on
+Playwright, and the manifest says why: `the role adapter uses BrowserContext.new_page`.
+These small changes make most adapters fit:
+
+- Name what you import instead of `use laravel_browser::playwright_rs::protocol::*`.
+- Keep its functions in the adapter, or in files that it takes with `include!` or
+  `mod`, inside the crate. A function of `crate::` or of another crate that takes a
+  page can't be copied.
+- Give a type to a value that the translator can't follow, such as
+  `let tab: &Page = ...` for one that comes out of a tuple or a list.
+- Read `page.url()` after a `goto`, instead of the status of its response.
+- Read or change storage with `storage_state` without options. Passkeys, IndexedDB
+  and the private file system aren't restored.
+
+A `static` in an adapter lasts for one test on both engines, because each test has
+its own copy. Keep sessions that several tests share in a file. After changing the
+adapter translate again: until then the build stops and says so.
 
 ### Browser page objects
 
@@ -757,8 +989,26 @@ a minimal page handle and local PHP server with Eloquent and SQLite.
 
 Batch reuses one PHP parser across files. By default it emits a suite per file.
 With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
-module per source file. The manifest matches Pest results by project-relative
-path, file hash and test label. For a Pest comparison, include all tests run
+module per source file. Prefer it for a real project: each test binary has a copy
+of every library, tens of megabytes, and one of its own for each source file fills
+the disk. The files of one binary also share the runtime of the translation, which
+is compiled once. In either form the rows of a data set share the function of their
+test, and a function of the project that a test calls many times is one function of
+Rust. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
+with [Forge](https://github.com/0xtlt/forge), which takes less processor.
+
+`cargo laravel-test --suite` compiles a large combined file in parts: the runtime once,
+the tests as up to 64 libraries at the same time, and the program that calls them. A
+change of one test compiles its part and the program again. The suite of a project with
+381 browser tests took 15 seconds instead of 50, and 5 instead of 25 after a change of
+one test, with less memory and disk. Up to 8 compilers run at once, each with
+about half a gigabyte: `LARAVEL_TESTING_JOBS` changes how many. `cargo test` compiles
+the same file whole, and so does this command when a part does not compile alone. A panic in a
+test names the line of its part, whose source stays next to the program, and a backtrace
+has no names: use `cargo test` for those. A project with its own
+`rustc-workspace-wrapper` compiles whole.
+
+The manifest matches Pest results by project-relative path, file hash and test label. For a Pest comparison, include all tests run
 by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
 compare 30 browser cases across ten files. Check the build time separately
 from the per-round medians.

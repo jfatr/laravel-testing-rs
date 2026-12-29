@@ -52,13 +52,15 @@ final class PageServer
     }
 
     // What the application generates points at this server: route(), asset() and config('app.url').
-    private function own(): void
+    private function own(?string $host=null): void
     {
-        \config(['app.url'=>$this->url]);
+        // The page of another host of the project has the links of that host, as in Pest.
+        $url=$host!==null && preg_match('/^[a-z0-9._-]+(?::\d+)?$/Di',$host) ? "http://$host" : $this->url;
+        \config(['app.url'=>$url]);
         $urls=\app('url');
-        $urls->setRequest(Request::create($this->url));
-        $urls->useOrigin($this->url);
-        $urls->useAssetOrigin($this->url);
+        $urls->setRequest(Request::create($url));
+        $urls->useOrigin($url);
+        $urls->useAssetOrigin($url);
     }
 
     // Answer the page until $stream has something to read.
@@ -187,7 +189,7 @@ final class PageServer
         $path=parse_url($target,PHP_URL_PATH) ?: '/';
         $file=\public_path($path);
         if ($path!=='/' && !str_contains($path,'..') && is_file($file)) return $this->asset($file);
-        $this->own();
+        $this->own($headers['host'] ?? null);
         $parameters=$files=$uploads=[];
         $type=$headers['content-type'] ?? '';
         if ($method!=='GET' && str_starts_with(strtolower($type),'application/x-www-form-urlencoded')) parse_str($body,$parameters);

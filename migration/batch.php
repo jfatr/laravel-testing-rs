@@ -47,9 +47,10 @@ $existing = file_exists($index) || ($combined && (file_exists("tests/$prefix.rs"
 if (!$files || ($existing && !$reuse) || glob("tests/{$prefix}_*.rs*")) {
     throw new RuntimeException("Empty source or prefix already in use");
 }
-$jobs = $modules = $cases = $sources = [];
+$jobs = $modules = $cases = $sources = $rows = [];
 $review = 0;
 $pageInputs = browserPageInputs();
+if ($combined) BrowserCompiler::shareRuntime();
 foreach ($files as $path) {
     $relative = substr($path,strlen($root)+1);
     $id = substr(hash('sha256',$relative),0,16);
@@ -71,12 +72,13 @@ foreach ($files as $path) {
             $cases[] = $case;
         }
         if ($body !== '') {
-            $indented = str_replace("\n", "\n    ", $body);
-            $modules[] = "mod $module {\n    use super::*;\n    $indented\n}";
+            // Its lines stay as they are: a text of several lines would get the spaces too.
+            $modules[] = "mod $module {\nuse super::*;\n$body\n}";
         }
     } else {
         saveSuite($out, $result, $body);
     }
+    array_push($rows,...$result['cases']);
     $jobs[] = ['source'=>$relative,'suite'=>$body === '' ? null : $suite,
         'manifest'=>"$out.json",'review'=>$result['review']];
 }
@@ -92,8 +94,9 @@ if ($combined) {
     if ($onlyFiles!==null) $extra['filtered']=true;
     if ($inactive) $extra['inactive']=$inactive;
     saveSuite("tests/$prefix.rs", $extra + ['sources'=>$sources, 'by_file'=>true, 'review'=>$review, 'cases'=>$cases],
-        implode("\n", $modules), $existing);
+        implode("\n", $modules)."\n".BrowserCompiler::sharedRuntime(), $existing);
 }
 if (!$existing) saveNew($index, $indexJson);
+fwrite(STDERR,pageSummary($rows).BrowserCompiler::engineSummary($rows));
 echo "$index (".count($jobs)." files, $review review items)\n";
 exit($review ? 2 : 0);

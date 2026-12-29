@@ -276,6 +276,7 @@ trait UnitHelpers
                 $this->indexBrowserTimeout($stmt,$imports);
                 if ($stmt instanceof T\Expression && $stmt->expr instanceof E\MethodCall) {
                     $this->indexBrowserSettings($stmt->expr);
+                    $this->indexCaseClasses($stmt->expr,$imports,$path);
                     $this->indexExtension($stmt->expr,$imports,$strict);
                 }
                 if ($stmt instanceof T\Class_ && $stmt->name && $stmt->isFinal() && $stmt->implements) {
@@ -1110,6 +1111,9 @@ trait UnitHelpers
                 $this->browser->browserArgument($call->args[0]->value),$call,'expected a live browser argument');
             [$fn,$imports,$strict]=[$local,null,$this->strict];
         } else [$fn,$imports,$strict] = $this->helpers[$name];
+        // Written where the test calls it, with the page of the test.
+        $own = $this->drivesPage() && !empty($this->helpers[$name]['page']);
+        $closure = $own ? $this->helpers[$name]['closure'] ?? null : null;
         if ($fn instanceof T\ClassMethod && ($filter=$this->nestedWhitelist($call,$name,$fn))!==null)
             return $filter;
         if (!$call->getAttribute('recursiveBody') && ($fn instanceof T\Function_ || $fn instanceof T\ClassMethod) && $fn->params &&
@@ -1120,23 +1124,23 @@ trait UnitHelpers
             return $this->recursiveCall($call,$name,$fn);
         if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
-        must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<8,
+        must(!$fn->byRef && !$fn->attrGroups && !isset($this->expanding[$name]) && count($this->expanding)<($this->drivesPage() ? 24 : 8),
             $call,'recursive or attributed helper');
         $variadic = $fn->params && $fn->params[array_key_last($fn->params)]->variadic;
         $fixed = count($fn->params)-(int)$variadic;
         // PHP accepts surplus positional inputs for user functions. Only
         // discard literal extras in helpers that cannot inspect the argument list.
         if (!$variadic && count($call->args)>$fixed) {
-            must($fn instanceof T\Function_ && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,
+            must(($fn instanceof T\Function_ || $own && $fn instanceof E\Closure) && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,
                 static fn($n)=>called($n,['func_get_arg','func_get_args','func_num_args'])),$call,'helper argument count');
             foreach ($call->args as $i=>$arg) {
                 must($arg instanceof PhpParser\Node\Arg && !$arg->name && !$arg->byRef && !$arg->unpack &&
-                    ($i<$fixed || $this->literalValue($arg->value)),$call,'helper argument count');
+                    ($i<$fixed || $this->literalValue($arg->value) || $own && $arg->value instanceof E\Variable),$call,'helper argument count');
             }
             $call = clone $call;
             $call->args = array_slice($call->args,0,$fixed);
         }
-        $actuals = $aliases = $handles = $handleTypes = [];
+        $actuals = $aliases = $handles = $handleTypes = $closures = $tables = $nulls = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
@@ -1169,10 +1173,37 @@ trait UnitHelpers
                     $this->references[$local->name]===($this->variables[$local->name] ?? null),$arg,'expected shared helper argument');
                 $aliases[$i] = $this->references[$local->name];
             }
+            if ($this->drivesPage() && is_int($i) && $i<$fixed && !$arg->unpack && !$fn->params[$i]->byRef) {
+                if (!$fn->params[$i]->byRef && ($table=$this->closureTable($arg->value,$this->takesTable($fn,$fn->params[$i])))) {
+                    $actuals[$i] = '';
+                    $tables[$fn->params[$i]->var->name] = $table;
+                    continue;
+                }
+                if ($bound=$this->boundClosure($arg->value,$own && $this->isWaiter($fn,$fn->params[$i],$arg->value))) {
+                    $type = $fn->params[$i]->type;
+                    $type = $type instanceof NullableType ? $type->type : $type;
+                    must(!$type || in_array(strtolower($type instanceof Name ? $type->getLast() : ($type instanceof Identifier ? (string)$type : '')),['closure','callable','mixed'],true),
+                        $arg,'the type of a closure that takes the page');
+                    $actuals[$i] = '';
+                    $closures[$fn->params[$i]->var->name] = $bound;
+                    continue;
+                }
+                if ($this->givesPage($arg->value,$this->pageNames())) {
+                    $arg = clone $arg;
+                    $arg->value = $this->runPage($arg->value);
+                }
+                if ($own && $arg->value instanceof E\ConstFetch && strtolower((string)$arg->value->name)==='null') $nulls[$fn->params[$i]->var->name] = true;
+            }
             if ($types=$this->browser?->browserArgument($arg->value)) {
                 must(is_int($i) && $i<$fixed && !$arg->unpack && !$fn->params[$i]->byRef,
                     $arg,'expected a fixed browser parameter');
-                must(!in_array($arg->value->name,$handles,true),$arg,'duplicate browser handle');
+                must($own || !in_array($arg->value->name,$handles,true),$arg,'duplicate browser handle');
+                if ($own) {
+                    $types = ['kind'=>$arg->value->getAttribute('pageKind') ?? $this->browser->pageKind];
+                    // Rust has one page at a time: the names are all of the last one.
+                    must(!$handles || end($handles)===$arg->value->name,$arg,'two pages for one function');
+                    $openedAt = $this->browser->visits;
+                }
                 $actuals[$i]=$arg->value;
                 $handles[$fn->params[$i]->var->name]=$arg->value->name;
                 $handleTypes[$i]=$types;
@@ -1190,9 +1221,33 @@ trait UnitHelpers
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;
         }
+        must(!isset($openedAt) || $openedAt===$this->browser->visits,$call,'another page that opens for the arguments');
+        if ($this->drivesPage()) foreach ($fn->params as $i=>$param)
+            if (!isset($actuals[$i]) && $param->default && $this->takesTable($fn,$param) && ($table=$this->closureTable($param->default,true))) $tables[$param->var->name] = $table;
+        must(!($closure['pages'] ?? []) || $closure['visits']===$this->browser->visits,$call,'a closure with a page that the test left');
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
         $receivers = $this->fixtureReceivers;
-        $browserScope=$this->browser?->enterHelper($handles);
+        $pageScope = [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope];
+        $visits = $this->browser?->visits;
+        $browserScope=$this->browser?->enterHelper($own ? [] : $handles);
+        if ($this->drivesPage()) {
+            // The page has one name for the compiler, and the others of the function lead to it.
+            $this->pageAliases = [];
+            $this->inlineClosures = $closures+($closure['closures'] ?? []);
+            $this->inlineTables = $tables;
+            $this->tableChoices = [];
+            $this->ownScope = $fn;
+            foreach ($tables as $name=>$_) $this->writtenOnce($name,null,$call);
+            $this->knownNull = $nulls;
+            $this->pageReturn = null;
+            if ($own) {
+                $given = [];
+                foreach ($handleTypes as $i=>$types) $given[$fn->params[$i]->var->name] = $types['kind'];
+                $given += array_fill_keys(array_keys($closure['pages'] ?? []),null);
+                $this->browser->namePage($first=array_key_first($given),$first===null ? null : $given[$first]);
+                foreach (array_slice($given,1,null,true) as $other=>$kind) $this->pageAliases[$other] = [$first,$kind];
+            }
+        }
         $this->expanding[$name] = true;
         try {
             $this->references = $this->variables = [];
@@ -1201,9 +1256,20 @@ trait UnitHelpers
                 $this->namespaced = $fn instanceof T\ClassMethod;
                 $this->constants = $this->fixtureConstants;
             }
+            if ($closure) {
+                $this->variables = $closure['variables'];
+                [$this->imports,$this->namespaced,$this->constants] = $closure['scope'];
+            }
             foreach ($fn->params as $i=>$param) {
                 must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
                     (!$param->type || ($param->type instanceof Identifier && in_array((string)$param->type,['array','int'],true))))),$param,'helper reference or attribute');
+                if (isset($closures[$param->var->name]) || isset($tables[$param->var->name])) continue;
+                if ($own && isset($handleTypes[$i])) {
+                    must(!$param->type || $this->acceptsPage($param->type,$handleTypes[$i]['kind']),$param,'the type of a parameter that takes the page');
+                    continue;
+                }
+                if ($own && !isset($actuals[$i]) && $param->default instanceof E\ConstFetch && strtolower((string)$param->default->name)==='null')
+                    $this->knownNull[$param->var->name] = true;
                 if (isset($handleTypes[$i])) {
                     $types=$param->type instanceof PhpParser\Node\UnionType ? $param->type->types : [$param->type];
                     $matches=!$param->type;
@@ -1277,6 +1343,11 @@ trait UnitHelpers
                     .".or_insert_with(|| Shared::new($initial)).clone();";
                 $cells[$counter] = $this->variables[$counter] = $slot;
                 array_shift($stmts);
+            }
+            if ($own) {
+                if ($this->knownNull) $this->knownNull = array_diff_key($this->knownNull,$this->written($stmts));
+                $this->prepareReferences($stmts,$cells);
+                return $this->ownBody($fn,$stmts);
             }
             if ($handles) {
                 $finder=new PhpParser\NodeFinder();
@@ -1368,6 +1439,10 @@ trait UnitHelpers
         } finally {
             if (!empty($inline) && ($marker=$this->sourceMarker($call))!==null) $this->lines[]=$marker;
             if ($browserScope!==null) $this->browser->leaveHelper($browserScope);
+            if ($this->drivesPage()) {
+                [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope] = $pageScope;
+                if ($own) $this->afterHelper($visits,$call);
+            }
             unset($this->expanding[$name]);
             [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references] = $saved;
             $this->fixtureReceivers = $receivers;

@@ -1,0 +1,8 @@
+root = "app"
+tests = "translated"
+contexts = "translated/contexts.php"
+database = "desk_testing"
+workers = 4
+
+[browser]
+crate = "api"
