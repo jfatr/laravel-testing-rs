@@ -215,6 +215,8 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         $private = $spawn && $spawn($match[1],dirname($bindings));
         if ($private && (Suite::config()['isolated']!=='fork' || Suite::fresh($match[1],dirname($bindings)))) {
             $task = proc_open([PHP_BINARY,'-d','memory_limit='.Suite::memoryLimit(),'-d','sys_temp_dir='.$temp,
+                // PHP gives a child none of its own settings. The others of [ini] stay out: one case does not pay for a JIT.
+                '-d','pcov.enabled='.(Suite::config()['ini']['pcov.enabled'] ?? '0'),
                 '-d','disable_functions='.ini_get('disable_functions'),'-d','auto_prepend_file='.__DIR__.'/temporary.php',
                 dirname(__DIR__).'/octane.php',
                 '--task',$bootstrap,$bindings,$match[1]], [1=>['redirect',2],3=>$in,4=>$out],
