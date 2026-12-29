@@ -23,13 +23,16 @@ const FILES: &[(&str, &[u8])] = assets![
     "browser-direct.php",
     "browser-roles.php",
     "browser-direct.rs",
+    "browser-grammar.php",
     "browser-ops.php",
     "browser-ops.rs",
     "browser-page.php",
     "browser-poll.php",
     "browser-runtime.rs",
+    "browser-selectors.grammar",
     "browser-selectors.php",
     "browser-setup.php",
+    "browser-visits.php",
     "cases.php",
     "compare.php",
     "compiler.php",
@@ -60,6 +63,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "octane.php",
     "page-amount.php",
     "page-blobs.php",
+    "page-direct.php",
     "page-reads.php",
     "page-scripts.php",
     "page-select.php",
@@ -140,13 +144,15 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/sources.php",
     "unit/packages.php",
     "unit/page-rules.php",
+    "unit/project-methods.php",
+    "unit/project.php",
     "unit/test-context.php",
     "unit/testing-api.php",
     "unit/tidy.php",
     "unit/testing.rs",
 ];
 
-/// The translator's own PHP: a test translated by another one is translated again. The runner's
+/// The translator's own PHP, and the grammar that it reads: a test translated by another one is translated again. The runner's
 /// PHP only runs the binaries and never reaches the translation, and models.php writes no test, so a change to them
 /// keeps the tests.
 pub fn translator() -> &'static str {
@@ -159,7 +165,9 @@ fn translator_digest() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for (name, body) in FILES.iter().filter(|(name, _)| {
-        name.ends_with(".php") && !name.starts_with("runner/") && !name.starts_with("models")
+        (name.ends_with(".php") || name.ends_with(".grammar"))
+            && !name.starts_with("runner/")
+            && !name.starts_with("models")
     }) {
         hash.update(name.as_bytes());
         hash.update((body.len() as u64).to_le_bytes());

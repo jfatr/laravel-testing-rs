@@ -17,6 +17,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+mod grammar;
+pub mod pages;
 mod session;
 mod url;
 
@@ -103,6 +105,17 @@ fn is_replaced(error: &Error) -> bool {
     matches!(error, Error::Other(message) if message.contains("context was destroyed"))
 }
 
+/// What to do with a test that builds a selector that this engine doesn't take.
+const INSTEAD: &str = "put the comment `// browser-engine: playwright` in this test and translate it again: Playwright will \
+     run it, and the other tests stay as they are";
+
+fn has_form(selector: &str, forms: &[&str]) -> bool {
+    forms.iter().any(|form| {
+        let form = ::laravel_browser::Regex::new(form).expect("the translator wrote it");
+        form.is_match(selector)
+    })
+}
+
 /// A selector that a test built, once it has one of the forms that the translator found for it. A value that it
 /// put outside of quotes can only be a name or a number there, which both engines read alike.
 ///
@@ -110,16 +123,43 @@ fn is_replaced(error: &Error) -> bool {
 /// Panics when it holds anything else.
 #[doc(hidden)]
 pub fn checked<S: AsRef<str>>(selector: S, forms: &[&str]) -> S {
-    let is = |form: &&str| {
-        let form = ::laravel_browser::Regex::new(form).expect("the translator wrote it");
-        form.is_match(selector.as_ref())
-    };
     assert!(
-        forms.iter().any(is),
-        "the selector {:?} has a value outside of quotes that isn't a name or a number: quote it, or translate \
-         without LARAVEL_TEST_BROWSER_ENGINE",
+        has_form(selector.as_ref(), forms),
+        "the direct engine didn't run this step: the selector {:?} has a value outside of quotes that isn't a name or \
+         a number. Quote it, or {INSTEAD}",
         selector.as_ref()
     );
+    selector
+}
+
+/// A selector that only the test knows, once it has one of these forms or is written with what both engines are
+/// known to read alike, as `migration/browser-selectors.grammar` says. Where the step takes the name of a field or
+/// of a button too, `is_selector` tells them apart: a name is the same on both.
+///
+/// # Panics
+/// Panics when it is anything else, whatever Playwright would do with it.
+#[doc(hidden)]
+pub fn read<S: AsRef<str>>(
+    selector: S,
+    forms: &[&str],
+    is_selector: Option<fn(&str) -> bool>,
+) -> S {
+    let written = selector.as_ref();
+    if is_selector.is_some_and(|is_selector| !is_selector(written)) || has_form(written, forms) {
+        return selector;
+    }
+    if let Err(rest) = grammar::reads(written) {
+        let place = if rest.is_empty() {
+            "at its end".to_owned()
+        } else {
+            format!("from {rest:?} on")
+        };
+        panic!(
+            "the direct engine didn't run this step: the test built the selector {written:?}, and {place} it isn't one \
+             that this engine is known to read as Playwright does. If the application wrote it, look there first. \
+             Otherwise {INSTEAD}"
+        );
+    }
     selector
 }
 
@@ -209,6 +249,15 @@ impl TestApp {
     pub async fn visit(&self, path: &str) -> Page {
         let page = self.open(self.app.url()).await;
         page.visit(path).await;
+        page
+    }
+
+    /// As [`crate::TestApp::visit_at`]. The engine's one tab has its own context.
+    pub async fn visit_at(&self, target: &str) -> Page {
+        let page = self.open(self.app.url()).await;
+        let url = self.app.address(target);
+        let result = page.0.page().goto(&url).await;
+        page.check("visit", &url, result);
         page
     }
 
@@ -1410,6 +1459,7 @@ mod tests {
             served: std::sync::OnceLock::new(),
             case_id: case_id.map(str::to_owned),
             browser: Arc::default(),
+            apart: crate::Apart::default(),
             http: std::sync::OnceLock::new(),
             effects: crate::Effects::External,
         })

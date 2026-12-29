@@ -69,6 +69,8 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Compare browser page assertions with Pest
         run: bash migration/verify-browser-page.sh
+      - name: Compare the two hosts of a page that PHP holds
+        run: bash migration/verify-page-engines.sh
       - run: |
           php migration/browser-surface.php
           php migration/test.php
