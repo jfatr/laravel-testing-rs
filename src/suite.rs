@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -1552,6 +1552,11 @@ impl Build<'_> {
         fs::copy(suite.asset("unit/runtime.rs"), output.join("runtime.rs"))?;
         fs::copy(suite.asset("unit/batch.rs"), output.join("batch.rs"))?;
         fs::copy(suite.asset("unit/testing.rs"), output.join("testing.rs"))?;
+        // One file for all the batches, which have links to it. Removed first: those of an earlier
+        // build link to it too.
+        let adapter = output.join("adapter.php");
+        let _ = fs::remove_file(&adapter);
+        fs::copy(suite.asset("unit/adapter.php"), adapter)?;
         fs::write(output.join("unit_runtime.rs"), RUNTIME_ROOT)?;
         Ok(())
     }
@@ -1606,10 +1611,7 @@ impl Build<'_> {
                 fs::copy(source.join(file), dest.join(file))?;
             }
         }
-        fs::copy(
-            self.suite.asset("unit/adapter.php"),
-            dest.join("adapter.php"),
-        )?;
+        link_or_copy(&self.output.join("adapter.php"), &dest.join("adapter.php"))?;
         let report = serde_json::to_vec(&manifest)?;
         let code = fs::read(source.join("tests.rs"))?;
         let same = |file: &str, new: &[u8]| fs::read(dest.join(file)).is_ok_and(|old| old == new);
@@ -1767,11 +1769,7 @@ impl Build<'_> {
         };
         let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
         for batch in &linked[1..] {
-            let run = batch.dest.join("run");
-            let _ = fs::remove_file(&run);
-            if fs::hard_link(&binary, &run).is_err() {
-                fs::copy(&binary, &run)?;
-            }
+            link_or_copy(&binary, &batch.dest.join("run"))?;
         }
         Ok(hit)
     }
@@ -1862,11 +1860,15 @@ impl Build<'_> {
         if let Some(entry) = &entry {
             fs::create_dir_all(entry)?;
             let stage = entry.join(format!("stage-{}", std::process::id()));
-            let _ = fs::remove_file(&stage);
-            if fs::hard_link(binary, &stage).is_err() {
-                fs::copy(binary, &stage)?;
+            // Only the link of a binary reads a library, which is a third of its size compressed.
+            if binary.extension().is_some_and(|kind| kind == "rlib") {
+                compress(binary, &stage)?;
+                fs::rename(&stage, entry.join(COMPRESSED))?;
+                let _ = fs::remove_file(entry.join("run"));
+            } else {
+                link_or_copy(binary, &stage)?;
+                fs::rename(&stage, entry.join("run"))?;
             }
-            fs::rename(&stage, entry.join("run"))?;
             fs::write(entry.join("stamp"), format!("{key} {sum}\n"))?;
         }
         Ok((false, entry, sum))
@@ -1909,19 +1911,52 @@ fn rejected(source: &Path, errors: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
-// Link the artifact of a cache entry to `binary` and give its digest. Without a whole entry
+// `to` as a link to `from`, or as a copy where the disk has no links.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    let _ = fs::remove_file(to);
+    if fs::hard_link(from, to).is_err() {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+// The library of a cache entry. An executable is `run`, as it is: macOS checks each new one.
+const COMPRESSED: &str = "run.gz";
+
+fn compress(from: &Path, to: &Path) -> Result<()> {
+    let mut file =
+        flate2::write::GzEncoder::new(fs::File::create(to)?, flate2::Compression::fast());
+    file.write_all(&fs::read(from)?)?;
+    file.finish()?;
+    Ok(())
+}
+
+fn decompress(from: &Path, to: &Path) -> Result<()> {
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(from)?).read_to_end(&mut bytes)?;
+    fs::write(to, bytes)?;
+    Ok(())
+}
+
+// Put the artifact of a cache entry in `binary` and give its digest. Without a whole entry
 // there is none, also when the pruning of another run removes it meanwhile: it compiles again.
 fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
     let artifact = entry.join("run");
     let stamp = fs::read_to_string(entry.join("stamp")).ok()?;
     let saved: Vec<&str> = stamp.split_whitespace().collect();
-    if saved.len() != 2 || saved[0] != key || !artifact.is_file() || artifact.is_symlink() {
+    let whole = |file: &Path| file.is_file() && !file.is_symlink();
+    if saved.len() != 2 || saved[0] != key {
         return None;
     }
     let _ = fs::remove_file(binary);
-    // Keep the inode when possible: macOS repeats first-launch checks on copies.
-    if fs::hard_link(&artifact, binary).is_err() {
-        fs::copy(&artifact, binary).ok()?;
+    let compressed = entry.join(COMPRESSED);
+    if whole(&artifact) {
+        // Keep the inode when possible: macOS repeats first-launch checks on copies.
+        link_or_copy(&artifact, binary).ok()?;
+    } else if whole(&compressed) {
+        decompress(&compressed, binary).ok()?;
+    } else {
+        return None;
     }
     // A concurrent publisher can replace the cache entry between checking it
     // and linking it. Check the bytes that this build actually took.
@@ -5505,6 +5540,26 @@ mod tests {
             });
         }
         assert_eq!(taken + missed, 200);
+    }
+
+    // A library is compressed in the cache, and comes out as it was. A damaged one is a miss.
+    #[test]
+    fn a_library_of_the_cache_comes_out_as_it_was() {
+        use super::{COMPRESSED, compress, size};
+        let dir = tempfile::tempdir().unwrap();
+        let (library, taken) = (dir.path().join("lib.rlib"), dir.path().join("taken.rlib"));
+        std::fs::write(&library, "the same words. ".repeat(10_000)).unwrap();
+        let (key, sum) = ("a".repeat(64), digest(&library).unwrap());
+        let entry = dir.path().join("entry");
+        std::fs::create_dir(&entry).unwrap();
+        compress(&library, &entry.join(COMPRESSED)).unwrap();
+        std::fs::write(entry.join("stamp"), format!("{key} {sum}\n")).unwrap();
+        assert!(size(&entry) < size(&library) / 10);
+        assert_eq!(reuse(&entry, &key, &taken), Some(sum.clone()));
+        assert_eq!(digest(&taken).unwrap(), sum);
+        let half = std::fs::read(entry.join(COMPRESSED)).unwrap();
+        std::fs::write(entry.join(COMPRESSED), &half[..half.len() / 2]).unwrap();
+        assert_eq!(reuse(&entry, &key, &taken), None);
     }
 
     // The configuration a cached boot serves already lists bootstrap/providers.php. An application
