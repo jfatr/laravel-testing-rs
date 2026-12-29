@@ -165,5 +165,6 @@ if (realpath($argv[0]) === __FILE__) {
     [$report, $body] = translatePest(file_get_contents($argv[1]),preserveInactive:$preserveInactive,filename:$argv[1]);
     saveSuite($argv[2], $report, $body);
     echo json_encode($report)."\n";
+    fwrite(STDERR,BrowserCompiler::engineSummary($report['cases']) ?? '');
     exit($report['review'] ? 2 : 0);
 }

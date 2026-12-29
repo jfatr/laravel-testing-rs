@@ -174,6 +174,20 @@ impl crate::TestApp {
         ))
     }
 
+    /// Whether one of the matches has the focus, also inside a shadow root.
+    #[doc(hidden)]
+    pub async fn locator_focused(locator: &Locator) -> Result<bool> {
+        let some =
+            "elements => elements.some(element => element.getRootNode().activeElement === element)";
+        locator.evaluate_all::<bool, ()>(some, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn locator_indeterminate(locator: &Locator) -> Result<bool> {
+        let read = "el => el.indeterminate === true && !el.checked";
+        locator.evaluate::<bool, ()>(read, None).await
+    }
+
     /// Resolve id before name in one snapshot. An absent id alone must
     /// never delay a name or exact text match during loading.
     #[doc(hidden)]
