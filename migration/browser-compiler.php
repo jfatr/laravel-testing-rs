@@ -1575,6 +1575,7 @@ final class BrowserCompiler
         }
         $runtime = file_get_contents(__DIR__.'/unit/runtime.rs');
         $runtime .= file_get_contents(__DIR__.'/browser-runtime.rs');
+        if (str_contains($body,'try_page(')) $runtime .= file_get_contents(__DIR__.'/browser-try.rs');
         if ($this->usesOperations || str_contains($body,'browser_script(&page,')) {
             $runtime .= file_get_contents(__DIR__.'/browser-ops.rs');
             if (str_contains($body,'browser_accessibility(&page,')) {

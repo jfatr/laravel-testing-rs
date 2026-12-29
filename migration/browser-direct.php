@@ -76,7 +76,7 @@ trait BrowserDirectEngine
     {
         static $names;
         if ($names!==null) return $names;
-        $source=file_get_contents(__DIR__.'/unit/runtime.rs').file_get_contents(__DIR__.'/browser-runtime.rs');
+        $source=file_get_contents(__DIR__.'/unit/runtime.rs').file_get_contents(__DIR__.'/browser-runtime.rs').file_get_contents(__DIR__.'/browser-try.rs');
         preg_match_all('/\bfn ([a-z_]\w*)/',$source,$found);
         return $names=$found[1];
     }
