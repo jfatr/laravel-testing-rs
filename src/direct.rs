@@ -251,6 +251,15 @@ impl TestApp {
         page
     }
 
+    /// As [`crate::TestApp::visit_at`]. The engine's one tab has its own context.
+    pub async fn visit_at(&self, target: &str) -> Page {
+        let page = self.open(self.app.url()).await;
+        let url = self.app.address(target);
+        let result = page.0.page().goto(&url).await;
+        page.check("visit", &url, result);
+        page
+    }
+
     /// As [`crate::TestApp::visit_frontend`].
     pub async fn visit_frontend(&self, path: &str) -> Page {
         let base = self.app.frontend_origin(path);
@@ -1449,6 +1458,7 @@ mod tests {
             served: std::sync::OnceLock::new(),
             case_id: case_id.map(str::to_owned),
             browser: Arc::default(),
+            apart: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
             effects: crate::Effects::External,
         })

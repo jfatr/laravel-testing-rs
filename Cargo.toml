@@ -33,6 +33,7 @@ include = [
     "migration/audit.php",
     "migration/batch.php",
     "migration/browser-setup.php",
+    "migration/browser-visits.php",
     "migration/cases.php",
     "migration/compare.php",
     "migration/groups.php",

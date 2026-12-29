@@ -1,0 +1,92 @@
+<?php
+declare(strict_types=1);
+
+namespace Tests;
+
+use App\Models\{Tenant, User};
+
+abstract class BrowserCase extends TestCase
+{
+    use Concerns\CompletesWizards;
+
+    protected function title(): string
+    {
+        return 'Orders';
+    }
+
+    protected function seesTitle(object $page): object
+    {
+        return parent::seesTitle($page)->assertDontSee(parent::title());
+    }
+
+    // Signs in with a user that may be left out. The role adapter has it, and the default is the one of this method.
+    protected function signInThrough(object $page, ?User $user = null): object
+    {
+        $user ??= $this->member();
+        $page->navigate('/login')->fill('email',$user->email)->press('Enter');
+
+        return $page->assertSee('Hello '.$user->email);
+    }
+
+    // The same, with a default that only the project names say, and the user back.
+    protected function enterAs($page, ?User $user = null): User
+    {
+        $page->navigate('/login');
+        if ($user === null) {
+            $user = $this->admin();
+        }
+        $page->fill('email',$user->email)->press('Enter')->assertSee('Hello '.$user->email);
+
+        return $user;
+    }
+
+    // Nobody told the adapter of this one, so Rust has its body.
+    protected function enterSlowly($page, ?User $user = null): User
+    {
+        $user = $user ?? $this->member('slow@example.test');
+        $page->navigate('/login')->fill('email',$user->email)->press('Enter')->assertSee('Hello '.$user->email);
+
+        return $user;
+    }
+
+    protected function member(string $email = 'member@example.test'): User
+    {
+        return User::query()->create(['email'=>$email,'role'=>'member']);
+    }
+
+    protected function admin(): User
+    {
+        return User::query()->create(['email'=>'admin@example.test','role'=>'admin']);
+    }
+
+    protected function tenant(string $slug, string $name): Tenant
+    {
+        return Tenant::query()->create(['slug'=>$slug,'name'=>$name]);
+    }
+
+    // The two origins of the shop, at the port where this test serves it.
+    protected function portalUrl(string $path = '/'): string
+    {
+        return $this->originOf(config('shop.domain')).$path;
+    }
+
+    protected function tenantUrl(Tenant $tenant, string $path = '/'): string
+    {
+        return $this->originOf($tenant->slug.'.'.config('shop.domain')).$path;
+    }
+
+    protected function strangerUrl(): string
+    {
+        return $this->originOf('portal.example.localhost').'/';
+    }
+
+    private function originOf(string $host): string
+    {
+        return 'http://'.$host.':'.parse_url(config('app.url'),PHP_URL_PORT);
+    }
+
+    protected function openOrders(): object
+    {
+        return visit('/orders')->assertSee('Orders');
+    }
+}
