@@ -1334,9 +1334,7 @@ trait UnitHelpers
                 array_shift($stmts);
             }
             if ($own) {
-                $finder = new PhpParser\NodeFinder;
                 if ($this->knownNull) $this->knownNull = array_diff_key($this->knownNull,$this->written($stmts));
-                must(!$finder->findFirstInstanceOf($stmts,T\TryCatch::class),$fn,'a try around the page');
                 $this->prepareReferences($stmts,$cells);
                 return $this->ownBody($fn,$stmts);
             }

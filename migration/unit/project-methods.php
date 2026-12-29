@@ -18,7 +18,7 @@ trait UnitProjectMethods
     private array $inlineClosures = []; // variable => the closure that it holds, with what it captured
     private array $pageAliases = []; // variable => [the name of its page, its kind]
     private array $knownNull = []; // parameters without a value here
-    private ?array $pageReturn = null; // [label, function, what each return gave]
+    private ?array $pageReturn = null; // [label, or null inside of a try, function, what each return gave]
     private ?array $returnedPage = null; // [variable, kind] of the last helper
     private const NOT_A_PAGE = [...BrowserCompiler::READS,'url','page','context','locator','title','unstrict','wait_for'];
 
@@ -99,7 +99,7 @@ trait UnitProjectMethods
                 global $parser;
                 $source = $this->readSource($path,$path);
                 try {
-                    $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
+                    $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver,new CaseAliases))->traverse($parser->parse($source) ?? []);
                     $node = (new PhpParser\NodeFinder)->findFirst($tree,static fn($node)=>$node instanceof T\ClassLike && strtolower((string)($node->namespacedName ?? ''))===strtolower($class));
                     if ($node) $entry = $this->classFiles[$class] = [$path,hash('sha256',$source),$node];
                 } catch (PhpParser\Error) {}
@@ -212,7 +212,7 @@ trait UnitProjectMethods
         $bad = $finder->findFirst($method->stmts,static fn($n)=>called($n,['func_get_arg','func_get_args','func_num_args','compact','extract','get_defined_vars','eval']) ||
             $n instanceof E\Yield_ || $n instanceof E\YieldFrom || $n instanceof E\Eval_ || $n instanceof T\Global_ || $n instanceof T\Goto_ ||
             $n instanceof E\Variable && !is_string($n->name) || $n instanceof E\StaticPropertyFetch && $n->class instanceof Name && $n->class->isSpecialClassName());
-        must(!$bad,$bad ?? $method,'what '.$method->name.'() does with its scope');
+        if ($bad) throw new KeptInPhp('line '.$bad->getStartLine().' what '.$method->name.'() does with its scope');
         $visitor = new class($entry,$this->constantOf(...),isset($entry['from']),fn($class)=>$this->parentOf($class),$this->isSameMethod(...),$this->contextMethods($this->sourcePath),isset($entry['bound'])) extends PhpParser\NodeVisitorAbstract {
             private int $depth = 0;
             public function __construct(private array $entry, private Closure $constant, private bool $static, private Closure $parent, private Closure $isSame, private array $own, private bool $bound) {}
@@ -270,7 +270,11 @@ trait UnitProjectMethods
                 return null;
             }
         };
-        $lowered = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$method])[0];
+        try {
+            $lowered = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$method])[0];
+        } catch (DomainException $error) {
+            throw new KeptInPhp($error->getMessage());
+        }
         // Known from now on: what it calls may call it again.
         $this->loweredMethods[$id] = $lowered;
         try {
@@ -316,17 +320,46 @@ trait UnitProjectMethods
         throw new DomainException('line '.$x->getStartLine().' unknown constant '.$name);
     }
 
-    // Whether this code opens a page, itself or in another method.
-    private function opensPage(array $nodes, array $seen = []): bool
+    // Whether this code opens a page, itself or in another method. $seen: the methods that were looked at.
+    private function opensPage(array $nodes, array &$seen = []): bool
     {
         foreach ((new PhpParser\NodeFinder)->find($nodes,static fn($n)=>$n instanceof E\CallLike) as $call) {
             if (called($call,['visit'])) return true;
             $entry = $call instanceof E\MethodCall ? $this->entryOf($call) : $this->staticEntry($call);
             if (!$entry) continue;
-            $id = $entry['class'].'::'.$entry['method']->name;
-            if (!isset($seen[$id]) && $this->opensPage($this->lowered($entry)->stmts,$seen+[$id=>true])) return true;
+            $id = strtolower($entry['class'].'|'.$entry['source'].'|'.$entry['method']->name.'|'.($entry['from'] ?? ''));
+            if (isset($seen[$id])) continue;
+            $seen[$id] = true;
+            if ($this->opensPage($this->bodyOf($entry),$seen)) return true;
         }
         return false;
+    }
+
+    // The statements of a method, only to look at them. One that PHP has to run has its calls named as `lowered` does.
+    private function bodyOf(array $entry): array
+    {
+        try {
+            return $this->lowered($entry)->stmts;
+        } catch (KeptInPhp) {}
+        $visitor = new class($entry,fn($class)=>$this->ownClass($class)[2]->extends ?? null) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private array $entry, private Closure $parent) {}
+            public function leaveNode(PhpParser\Node $node)
+            {
+                $class = $this->entry['class'];
+                if ($node instanceof E\MethodCall && $node->name instanceof Identifier && $node->var instanceof E\Variable && $node->var->name==='this') {
+                    if ((string)$node->name==='visit') return new E\FuncCall(new Name('visit'),$node->args,$node->getAttributes());
+                    $node->setAttribute('projectScope',$class);
+                }
+                $kind = $node instanceof E\StaticCall && $node->class instanceof Name && $node->name instanceof Identifier ? strtolower((string)$node->class) : '';
+                if (!in_array($kind,['self','static','parent'],true)) return null;
+                if (isset($this->entry['from'])) return new E\StaticCall(new Name\FullyQualified($this->entry['from']),$node->name,$node->args,$node->getAttributes());
+                $from = match ($kind) { 'self'=>$class, 'parent'=>(string)(($this->parent)($class) ?? $class), default=>null };
+                return new E\MethodCall(new E\Variable('this'),$node->name,$node->args,['projectScope'=>$class]+($from===null ? [] : ['projectParent'=>$from])+$node->getAttributes());
+            }
+        };
+        $stmts = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse($entry['method']->stmts ?? []);
+        $this->ownPages($stmts);
+        return $stmts;
     }
 
     // Whether Rust has to have the body: it takes the page, or opens one.
@@ -336,7 +369,7 @@ trait UnitProjectMethods
             $value = $arg instanceof Arg ? $arg->value : null;
             if ($value && ($this->givesPage($value,$this->pageNames()) || $this->boundClosure($value))) return true;
         }
-        return $this->opensPage($this->lowered($entry)->stmts);
+        return $this->opensPage($this->bodyOf($entry));
     }
 
     private function pageNames(): array
@@ -352,12 +385,12 @@ trait UnitProjectMethods
         if (called($x,['visit'])) return true;
         if ($x instanceof E\Assign) return $this->givesPage($x->expr,$pages,$depth+1);
         if ($fn=$this->pageFunction($x)) return $this->returnsPage($fn,$this->pageParameters($fn,$x->args,$pages,$depth),$depth+1);
-        if ($x instanceof E\StaticCall) return ($entry=$this->staticEntry($x)) && $this->returnsPage($this->lowered($entry),$this->pageParameters($entry['method'],$x->args,$pages,$depth),$depth+1);
+        if ($x instanceof E\StaticCall) return ($entry=$this->staticEntry($x)) && $this->returnsPage($this->bodyOf($entry),$this->pageParameters($entry['method'],$x->args,$pages,$depth),$depth+1);
         if ($x instanceof E\FuncCall && $x->name instanceof E\Variable && is_string($x->name->name) && ($closure=$this->inlineClosures[$x->name->name] ?? null))
             return $this->returnsPage($closure['fn'],$this->pageParameters($closure['fn'],$x->args,$pages,$depth)+$closure['pages'],$depth+1);
         if (!$x instanceof E\MethodCall || !$x->name instanceof Identifier || $x->isFirstClassCallable()) return false;
         if ($this->isSignIn($x)) return $this->signInGives($x)==='page';
-        if ($entry=$this->entryOf($x)) return $this->returnsPage($this->lowered($entry),$this->pageParameters($entry['method'],$x->args,$pages,$depth),$depth+1);
+        if ($entry=$this->entryOf($x)) return $this->returnsPage($this->bodyOf($entry),$this->pageParameters($entry['method'],$x->args,$pages,$depth),$depth+1);
         return !in_array((string)$x->name,self::NOT_A_PAGE,true) && $this->givesPage($x->var,$pages,$depth+1);
     }
 
@@ -375,7 +408,7 @@ trait UnitProjectMethods
     // Whether a function ends with the page on all its paths, when these parameters are pages.
     private function returnsPage($fn, array $pages, int $depth): bool
     {
-        $stmts = array_values(array_filter($fn->stmts ?? [],static fn($stmt)=>!$stmt instanceof T\Nop));
+        $stmts = array_values(array_filter(is_array($fn) ? $fn : $fn->stmts ?? [],static fn($stmt)=>!$stmt instanceof T\Nop));
         [$returns,$sets] = [[],[]];
         $visitor = new class($returns,$sets) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private array &$returns, private array &$sets) {}
@@ -760,7 +793,7 @@ trait UnitProjectMethods
         $returns = (new PhpParser\NodeFinder)->findInstanceOf($entry['method']->stmts,T\Return_::class);
         if (!array_filter($returns,static fn($return)=>$return->expr!==null)) return 'nothing';
         try {
-            if ($this->returnsPage($this->lowered($entry),[$names[0]=>true],1)) return 'page';
+            if ($this->returnsPage($this->bodyOf($entry),[$names[0]=>true],1)) return 'page';
         } catch (DomainException) {
             return 'unknown';
         }
@@ -996,16 +1029,7 @@ trait UnitProjectMethods
             if ($last) $stmts[] = $last;
             $last = null;
         }
-        $early = false;
-        $visitor = new class($early) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private bool &$early) {}
-            public function enterNode(PhpParser\Node $node) {
-                if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
-                if ($node instanceof T\Return_) $this->early = true;
-                return null;
-            }
-        };
-        (new PhpParser\NodeTraverser($visitor))->traverse($stmts);
+        $early = $this->hasReturn($stmts);
         $id = '_given_'.count($this->lines).'_'.$this->calls;
         $this->pageReturn = ["'$id",$fn,[]];
         $write = function () use ($fn,$stmts,$last): string {
@@ -1068,6 +1092,103 @@ trait UnitProjectMethods
         must($this->pageAliases===$before[1] && $this->inlineClosures===$before[2],$node,'a page with another name inside of a branch or a loop');
         if ($this->browser->pageKind!==$kind) $this->browser->pageKind = null;
         return $result;
+    }
+
+    // A try with the page. Its parts are futures of their own, so a return in one of them is a value that the
+    // function gives back after the last part.
+    private function pageTry(T\TryCatch $stmt): void
+    {
+        must(!$stmt->getAttribute('successFailure'),$stmt,'a failure for a try that throws nothing');
+        $finder = new PhpParser\NodeFinder;
+        must(!$finder->findFirst([$stmt],static fn($node)=>$node instanceof E\MethodCall && $node->name instanceof Identifier &&
+            in_array((string)$node->name,['markTestSkipped','markTestIncomplete'],true)),$stmt,'a test that skips itself in a try');
+        $id = count($this->lines).'_'.$this->calls;
+        $saved = $this->variables;
+        $mark = $stmt->catches && $finder->findFirstInstanceOf($stmt->stmts,T\Foreach_::class) ? $this->invoke('Registry::iterations()',[]) : null;
+        if ($stmt->catches) ++$this->tries;
+        try { $this->tryPart("let _tried_$id",$stmt->stmts,$stmt); } finally { if ($stmt->catches) --$this->tries; }
+        $available = array_intersect_assoc($this->variables,$this->references);
+        $this->variables = $saved;
+        $this->forgetWrites($stmt->stmts);
+        if ($stmt->catches) {
+            // What the page or a check says is the exception that PHP would have.
+            $this->lines[] = "let (_tried_$id, _said_$id) = page_failure(_tried_$id)?;";
+            $this->lines[] = "let _tried_$id = if let Some(message) = _said_$id { page_failure(try_page(async {";
+            $this->invoke('(throw Registry::$failure = new \PHPUnit\Framework\ExpectationFailedException($args[0]))',['message']);
+            $this->lines[] = "Ok(None) }).await)?.0 } else { _tried_$id };";
+            $this->lines[] = "let _threw_$id = matches!(_tried_$id, Ok(Err(_)));";
+            $this->lines[] = "let _tried_$id = match _tried_$id { Ok(Err(error)) => {";
+            $this->lines[] = 'let error = error.downcast::<ServiceException>()?;';
+            if ($mark) $this->invoke('Registry::leaveIterations($args[0])',[$mark]);
+            $outer = $this->variables;
+            foreach ($stmt->catches as $i=>$catch) {
+                $tests = [];
+                foreach ($catch->types as $type) $tests[] = 'error.classes.check("toContain",&text('.quoteRs(ltrim($this->name($type),'\\')).'))?';
+                $this->lines[] = ($i ? 'else ' : '').'if '.implode(' || ',$tests).' {';
+                if ($catch->var) {
+                    $local = '_caught_'.count($this->lines);
+                    $this->lines[] = "let $local = error.exception.clone();";
+                    $this->assignLocal($catch->var->name,$local);
+                }
+                $this->tryPart('',$catch->stmts,$catch);
+                $last = $catch->stmts ? end($catch->stmts) : null;
+                $leaves = $last instanceof T\Return_ || $last instanceof T\Expression && $last->expr instanceof E\Throw_ || $stmt->getAttribute('retryOnError');
+                if (!$leaves) $available = array_intersect_assoc($available,$this->variables);
+                $this->lines[] = '}';
+                $this->variables = $outer;
+            }
+            $this->lines[] = 'else { Ok(Err(error as Box<dyn std::error::Error>)) } } other => other };';
+            $this->forgetWrites($stmt->catches);
+        }
+        if ($stmt->finally) {
+            must(!$finder->findFirstInstanceOf($stmt->finally->stmts,T\Return_::class),$stmt->finally,'a return in a finally');
+            $this->withinBlock(function () use ($stmt): void {
+                foreach ($stmt->finally->stmts as $inner) $this->caseStatement($inner);
+            },$stmt->finally);
+            $this->forgetWrites($stmt->finally->stmts);
+        }
+        $this->lines[] = "let _tried_$id = match _tried_$id { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) };";
+        if ($this->pageReturn && $this->hasReturn([...$stmt->stmts,...$stmt->catches])) {
+            $label = $this->pageReturn[0];
+            $this->lines[] = "if let Some(value) = _tried_$id { ".($label===null ? 'return Ok(Some(value));' : "break $label value;").' }';
+        }
+        if ($flag = $stmt->getAttribute('loopResult')) {
+            $this->lines[] = "let _jump_$id = Bool(".($stmt->getAttribute('retryOnError') ? '' : '!')."_threw_$id);";
+            $this->variables[$flag] = "_jump_$id";
+        }
+        $this->variables += $available;
+    }
+
+    // Whether these statements have a return of their own function.
+    private function hasReturn(array $stmts): bool
+    {
+        $visitor = new class extends PhpParser\NodeVisitorAbstract {
+            public bool $found = false;
+            public function enterNode(PhpParser\Node $node) {
+                if ($node instanceof PhpParser\Node\FunctionLike || $node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+                if ($node instanceof T\Return_) $this->found = true;
+                return null;
+            }
+        };
+        (new PhpParser\NodeTraverser($visitor))->traverse($stmts);
+        return $visitor->found;
+    }
+
+    private function tryPart(string $name, array $stmts, $node): void
+    {
+        $return = $this->pageReturn;
+        if ($return) $this->pageReturn[0] = null;
+        else must(!$this->hasReturn($stmts),$node,'a return in a try of the test');
+        $this->lines[] = ($name==='' ? '' : "$name = ").'try_page(async {';
+        try {
+            $this->withinBlock(function () use ($stmts): void {
+                foreach ($stmts as $inner) $this->caseStatement($inner);
+            },$node);
+        } finally {
+            if ($return) $this->pageReturn[0] = $return[0];
+        }
+        // Nothing comes after a return.
+        $this->lines[] = (end($stmts) instanceof T\Return_ ? '' : 'Ok(None) ').'}).await'.($name==='' ? '' : ';');
     }
 
     private function acceptsPage($type, ?string $kind): bool

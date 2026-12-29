@@ -62,3 +62,12 @@ it('calls itself', function () {
     $this->countDown($page, 2);
     $page->assertPathIs('/orders');
 });
+it('counts in a static property, which touches no page', function () {
+    $page = visit('/orders');
+    expect($this->timesCounted())->toBe($this->timesCounted() - 1);
+    $page->assertSee('Orders');
+});
+it('gives two keys to a field that the test names', function () {
+    $page = visit('/wizard/1')->fill('value', 'Lamps!');
+    $this->rewrites($page, trim(' [name=value] '), 'Lamps');
+});

@@ -54,3 +54,12 @@ it('keeps the value that a closure took', function () {
     $name = 'Nobody has this';
     $look();
 });
+it('calls the test by another name in a closure', function () {
+    $test = $this;
+    $page = visit('/orders')->assertSee('Orders');
+    $sees = function ($page) use ($test) {
+        $test->seesRows($page, ['Orders']);
+    };
+    $sees($page);
+    expect($test->total($page))->toBe('0');
+});

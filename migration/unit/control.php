@@ -1016,6 +1016,11 @@ PHP;
                 return;
             }
         }
+        if (!$loop->cond) {
+            // for ($i = 1; ; $i++) goes on until its body leaves it.
+            $loop = clone $loop;
+            $loop->cond = [new E\ConstFetch(new PhpParser\Node\Name('true'))];
+        }
         must(count($loop->cond)===1 && count($loop->loop)===1,$loop,'for clauses');
         $step = $loop->loop[0];
         $init = $loop->init[0] ?? null;
@@ -1205,6 +1210,10 @@ PHP;
 
     private function tryFinally(T\TryCatch $stmt, $owner): void
     {
+        if (!$owner && $this->drivesPage()) {
+            $this->pageTry($stmt);
+            return;
+        }
         $id = count($this->lines);
         $saved = $this->variables;
         $exports = [];

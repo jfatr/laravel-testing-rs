@@ -1,8 +1,8 @@
 
 // Drop the main future (and release its borrows) before running afterEach.
-async fn catch_case(
-    future: impl std::future::Future<Output = Result<()>>,
-) -> std::thread::Result<Result<()>> {
+async fn catch_case<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+) -> std::thread::Result<Result<T>> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::task::Poll;
     let mut future = std::pin::pin!(future);

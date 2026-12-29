@@ -82,6 +82,13 @@ trait CompletesWizards
         if ($times > 0) $this->countDown($page,$times - 1);
     }
 
+    // Two keys for a field that only the caller knows.
+    protected function rewrites($page, string $field, string $value): void
+    {
+        $page->keys($field,['End','Backspace']);
+        $page->assertValue($field,$value);
+    }
+
     protected function total($page): string
     {
         return $page->text('#total');

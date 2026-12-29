@@ -35,7 +35,7 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
         [$pages,$hashes] = $pageInputs;
         $compiler=isset($pageInputs[2]) ? clone $pageInputs[2] : new PestCompiler;
         if ($hashes) $report['page_sources'] = $hashes;
-        $ast = ($pages ?? new BrowserPages([]))->resolve($compiler->lowerVisits($tree ?? $parser->parse($source) ?? [],$filename));
+        $ast = ($pages ?? new BrowserPages([]))->resolve($compiler->lowerVisits((new PhpParser\NodeTraverser(new CaseAliases))->traverse($tree ?? $parser->parse($source) ?? []),$filename));
         $browser = new BrowserCompiler($pages,$preserveInactive,$filename);
         $ast = $browser->lifecycle($ast);
         $report['known_lifecycle'] = $browser->known;
@@ -181,7 +181,7 @@ function saveSuite(string $out, array $report, string $body, bool $reuse = false
     // In this repository keep generated fixtures small. External crates get
     // self-contained output and do not need a checkout of the translator.
     if (realpath(dirname($out))===realpath(__DIR__.'/../tests')) {
-        foreach (['unit/runtime.rs','browser-runtime.rs','browser-ops.rs'] as $file) {
+        foreach (['unit/runtime.rs','browser-runtime.rs','browser-try.rs','browser-ops.rs'] as $file) {
             $body = str_replace(file_get_contents(__DIR__.'/'.$file),
                 'include!("../migration/'.$file.'");'."\n",$body);
         }
