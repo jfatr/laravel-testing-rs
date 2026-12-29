@@ -38,15 +38,26 @@ final class BrowserSelectors
     {
         preg_match_all('/(?:\.locator|\bpage\.(?:click|fill|text)|'.
             '\bbrowser\.(?:assert_visibility|assert_enabled|first_visible|first_enabled|poll_visibility|wait_until_gone|optional_visibility|'.
-            'sample_visible|sample_count|sample_enabled)|\bbrowser_(?:first_number|fields?|click))\s*(?=\()/',$this->code,$calls,PREG_OFFSET_CAPTURE);
+            'sample_visible|sample_count|sample_enabled)|\bbrowser_(?:first_number|fields?|click|capture))\s*(?=\()/',$this->code,$calls,PREG_OFFSET_CAPTURE);
         $selectors=[];
         foreach ($calls[0] as [$call,$at]) {
             $open=$at+strlen($call);
             $arguments=isset($this->closes[$open]) ? $this->arguments($open) : [];
+            // browser_capture(&page, None, ...) takes the whole page.
+            if ($call==='browser_capture' && trim(substr($this->code,...self::span($arguments[1] ?? [0,0])))==='None') continue;
             $argument=$arguments[preg_match('/^(?:\.locator|page\.)/',$call) ? 0 : 1] ?? null;
+            if ($argument && preg_match('/^\s*Some\((?=.*\)\s*$)/Ds',substr($this->code,...self::span($argument)),$some)) {
+                $from=$argument[0]+strlen($some[0]);
+                $argument=[$from,$this->closes[$from-1]];
+            }
             $selectors[]=[$call,$argument ? $this->ways(...$argument) ?: [[self::TEXT]] : [[self::TEXT]],$argument];
         }
         return $selectors;
+    }
+
+    private static function span(array $argument): array
+    {
+        return [$argument[0],$argument[1]-$argument[0]];
     }
 
     // Each argument between a bracket and its end, as offsets.
@@ -72,6 +83,7 @@ final class BrowserSelectors
         while ($end>$from && str_contains(" \n\t?",$this->code[$end-1])) $end--;
         $source=substr($this->code,$from,$end-$from);
         $read=fn(int $from,int $end): array=>$this->ways($from,$end,$depth+1);
+        if (preg_match('/^Some\((.*)\)$/Ds',$source,$some)) return $read($from+5,$from+5+strlen($some[1]));
         if (preg_match('/^@(\d+)@$/D',$source,$text)) return [[$this->texts[(int)$text[1]]]];
         if (preg_match('/^-?\d+(?:i64)?$/D',$source)) return [[(string)(int)$source]];
         if (preg_match('/^[a-z_]\w*$/D',$source)) return $this->named($source,$from,$depth);
@@ -367,6 +379,38 @@ final class BrowserSelectors
             $selector=implode('',array_map(static fn($part)=>$part===self::TEXT ? $value : self::example($part),$way));
             return ($isField && !explicitBrowserSelector($selector)) || self::reads($selector);
         });
+    }
+
+    // Whether some value makes the engine read it. What the test gives in the end is for the engine to refuse.
+    public static function fits(array $way): bool
+    {
+        $holes=array_filter($way,'is_int');
+        // Too many to try.
+        if (count($holes)>3) return true;
+        $ways=[''];
+        foreach ($way as $n=>$part) {
+            $values=is_int($part) ? self::samples($way[$n-1] ?? '',$way[$n+1] ?? '') : [$part];
+            $ways=array_merge(...array_map(static fn($value)=>array_map(static fn($before)=>$before.$value,$ways),$values));
+        }
+        return array_any($ways,self::reads(...));
+    }
+
+    // Values to try between these two parts: any, and the words that the place takes when it takes no other.
+    private static function samples(int|string $before,int|string $after): array
+    {
+        $some=['x','1','#x','"x"','text','visible','true'];
+        if (is_int($before)) return $some;
+        if (preg_match('/\brole\s*=\s*([a-z]*)$/D',$before,$role)) {
+            $end=is_string($after) && preg_match('/^[a-z]+/',$after,$letters) ? $letters[0] : '';
+            // The two have every state between them.
+            if ($role[1]==='' && $end==='') return ['button','treeitem'];
+            preg_match_all("/(?<![a-z])$role[1]([a-z]*)$end(?![a-z])/",implode(' ',BrowserGrammar::selectors()->words('roles')),$rest);
+            return $rest[1];
+        }
+        if (preg_match('/\[[a-z-]*$/D',$before)) return [...$some,'name','disabled','name="x"','checked','pressed','selected','expanded','level'];
+        if (str_ends_with($before,'(')) return [...$some,'ltr'];
+        if (preg_match('/:[a-z-]*$/D',$before)) return [...$some,'has-text','not','nth-child','role','label'];
+        return $some;
     }
 
     private static function example(int|string $part): string

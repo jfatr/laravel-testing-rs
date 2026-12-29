@@ -75,6 +75,16 @@ final class BrowserGrammar
         return mb_check_encoding($text,'UTF-8') && $this->is('@selector',$text);
     }
 
+    // The words that the expressions of a rule name, such as every role.
+    public function words(string $rule): array
+    {
+        $words=[];
+        array_walk_recursive($this->rules[$rule],static function (mixed $part) use (&$words): void {
+            if (is_string($part) && $part[0]==='/' && preg_match_all('/[a-z]{3,}/',$part,$found)) array_push($words,...$found[0]);
+        });
+        return $words;
+    }
+
     private function is(string $rule,string $text): bool
     {
         [$before,$known]=[$this->text,$this->known];
