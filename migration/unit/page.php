@@ -11,6 +11,7 @@ final class BrowserPage
     private static array $open=[];
     private static int $owner=0;
     private static int $checked=0;
+    private static int $asserted=0; // the checks of all the pages, which PHPUnit does not count here
     public static array $settings=[]; // pest()->browser() of the test's Pest.php
     // The names of the arguments of each method that a test can call by name or leave out.
     private const array PARAMETERS=[
@@ -46,14 +47,14 @@ final class BrowserPage
         $method=new \ReflectionMethod($context,$name);
         if ($method->isStatic() || $method->isPrivate() || str_starts_with($name,'__'))
             throw new \LogicException('Expected an instance helper');
-        self::$checked=contextAssertions();
+        self::$checked=contextAssertions()+self::$asserted;
         return $method->getClosure($context);
     }
 
     // The checks that the last helper of the test case made in PHP.
     public static function checks(): int
     {
-        return contextAssertions()-self::$checked;
+        return contextAssertions()+self::$asserted-self::$checked;
     }
 
     // $context: the options of the browser context. The browser starts and navigates at the first use
@@ -102,7 +103,16 @@ final class BrowserPage
         if (self::$owner!==getmypid()) self::$open=[];
         self::$owner=getmypid();
         self::$open[]=$this;
-        $this->exchange('open',[applicationPath($this->url,getenv('UNIT_BROWSER_URL') ?: null),(object)$this->context,(object)self::$settings]);
+        $this->exchange('open',[self::address($this->url),(object)$this->context,(object)self::$settings]);
+    }
+
+    // A path of the application, or a whole URL of a host that the project declares.
+    private static function address(string $url): string
+    {
+        $hosts=json_decode(getenv('UNIT_PAGE_HOSTS') ?: '[]',true);
+        $hasHosts=$hosts && Registry::$server;
+        if ($hasHosts) require_once __DIR__.'/project.php';
+        return $hasHosts ? Project::address($url,$hosts) : applicationPath($url,getenv('UNIT_BROWSER_URL') ?: null);
     }
 
     // The first page of a test process can come before its host listens. A host that stopped has no directory:
@@ -188,7 +198,10 @@ final class BrowserPage
         if ($line===false) throw new \RuntimeException("Browser disconnected during $method");
         $reply=json_decode($line,true,512,JSON_THROW_ON_ERROR);
         Registry::$server?->raise();
-        if (!isset($reply['error'])) return $reply['value'] ?? null;
+        if (!isset($reply['error'])) {
+            if (str_starts_with($method,'assert')) ++self::$asserted;
+            return $reply['value'] ?? null;
+        }
         $message=$method.' at '.($reply['url'] ?? $this->url).': '.$reply['error'].Registry::$server?->failure();
         // Rust names only the class of an exception. Say here what the page answered.
         fwrite(STDERR,$message."\n");
@@ -222,7 +235,7 @@ final class BrowserPage
 
     public function navigate(string $url,array $options=[]): self
     {
-        $this->send('navigate',[applicationPath($url,getenv('UNIT_BROWSER_URL') ?: null),(object)$options]);
+        $this->send('navigate',[self::address($url),(object)$options]);
         return $this;
     }
 

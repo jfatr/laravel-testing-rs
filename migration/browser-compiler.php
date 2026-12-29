@@ -6,10 +6,11 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Identifier, Name};
 require_once __DIR__.'/browser-ops.php';
 require_once __DIR__.'/browser-context.php';
 require_once __DIR__.'/browser-direct.php';
+require_once __DIR__.'/browser-visits.php';
 
 final class BrowserCompiler
 {
-    use BrowserOperations, BrowserContextPair, BrowserDirectEngine;
+    use BrowserOperations, BrowserContextPair, BrowserDirectEngine, BrowserLateVisits;
     public bool $known = false;
     private bool $frameScope=false;
     private bool $snapshots=false;
@@ -33,6 +34,9 @@ final class BrowserCompiler
     // LARAVEL_TEST_BROWSER_SERVER=case: the PHP process of the case serves the application, with
     // its fakes and its open transaction, so nothing of the test has to cross to another process.
     public readonly bool $served;
+    public int $blocks=0; // branches and loops around what is being written
+    public int $visits=0; // pages that the test has opened
+    public ?string $pageKind=null; // whether the variable of the page is what visit() gives or what a step gives
 
     public function serve(string $url): string
     {
@@ -168,11 +172,27 @@ final class BrowserCompiler
             $input($field).')?, '.quoteRs($parts[2]->value ?? '').')'];
     }
 
+    // The hosts that the project declares as its own, besides that of the case's server.
+    private function hosts(): array
+    {
+        return $this->served ? self::declaredHosts() : [];
+    }
+
+    public static function declaredHosts(): array
+    {
+        $hosts=projectNames('hosts');
+        foreach ($hosts as $host) {
+            if (!is_string($host) || !preg_match('/^(?:\*|[a-z0-9_-]+)(?:\.(?:\*|[a-z0-9_-]+))*$/Di',$host) || preg_match('/^[*.]+$/D',$host))
+                throw new RuntimeException('Expected hosts such as shop.localhost or *.shop.localhost in the project names');
+        }
+        return array_values($hosts);
+    }
+
     // A URL that PHP computes: route('login'), url('/'), a variable. The path of an application's URL
     // is the same whatever origin its process gives it. An origin of another site fails in PHP.
     private function computedVisit(E $url, callable $input): ?string
     {
-        if ($url instanceof S\String_ || browserContextCall($url) || browserFrontendPath($url) || baseUrl($url) ||
+        if (($url instanceof S\String_ && !($this->hosts() && preg_match('~^https?://~i',$url->value))) || (browserContextCall($url) && (!$this->served || browserFrontendCall($url))) || browserFrontendPath($url) || baseUrl($url) ||
             ($url instanceof E\BinaryOp\Concat && baseUrl($url->left))) return null;
         $this->usesOperations=true;
         return '&browser_string('.$input(new E\Variable('@path',['applicationPath'=>$url])).')?';
@@ -187,7 +207,8 @@ final class BrowserCompiler
 
     public function begin(array $hooks, E\Closure $body, array $cleanup): array
     {
-        $this->page = null;
+        $this->page = $this->pageKind = null;
+        $this->visits = $this->blocks = 0;
         $this->objects = [];
         $this->setup = [];
         $this->routes = [];
@@ -198,6 +219,7 @@ final class BrowserCompiler
         $this->snapshots=false;
         $this->pollsFixture=false;
         $this->frontend = null;
+        $this->asksForPlaywright = $this->pairAsks || self::commentAsks($body);
         $this->scope();
 
         // Only page handles live in Rust. Ordinary $this properties stay on
@@ -217,6 +239,18 @@ final class BrowserCompiler
             new BrowserScope($properties));
         return [array_map($rewrite->traverse(...),$hooks),$rewrite->traverse([$body])[0],
             array_map($rewrite->traverse(...),$cleanup)];
+    }
+
+    public function page(): ?string
+    {
+        return $this->page;
+    }
+
+    // The name that the page has from here on.
+    public function namePage(?string $name, ?string $kind): void
+    {
+        $this->page=$name;
+        $this->pageKind=$kind;
     }
 
     public function sharedPage(): bool
@@ -243,7 +277,7 @@ final class BrowserCompiler
 
     public function enterHelper(array $aliases): array
     {
-        $saved=[$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck];
+        $saved=[$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind];
         $this->page=null;
         $this->scope($this->cleanup);
         foreach ($aliases as $parameter=>$source) {
@@ -255,7 +289,7 @@ final class BrowserCompiler
 
     public function leaveHelper(array $saved): void
     {
-        [$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck]=$saved;
+        [$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind]=$saved;
     }
 
     private function constructPage(E\New_ $new, callable $input, array &$lines): array
@@ -542,7 +576,11 @@ final class BrowserCompiler
     public function value(E $x, callable $value, callable $invoke, array &$lines): ?string
     {
         if (($observation=$this->roleObservation($x))!==null) return $observation;
-        if ($url=$x->getAttribute('applicationPath')) return $invoke('applicationPath($args[0])',[$value($url)]);
+        if ($url=$x->getAttribute('applicationPath')) {
+            $hosts=$this->hosts();
+            return $hosts ? $invoke('Project::address($args[0], '.var_export($hosts,true).')',[$value($url)]) :
+                $invoke('applicationPath($args[0])',[$value($url)]);
+        }
         if ($preview=$x->getAttribute('changedPreview')) {
             [$count,$before]=$preview;
             $this->usesOperations=true;
@@ -784,8 +822,8 @@ final class BrowserCompiler
             return null; // Run the fixture hook through the trusted PHP context.
         }
         if (browserContextCall($x) && (str_starts_with((string)$x->name,'browsingAs') ||
-            in_array((string)$x->name,['signInThroughFrontend','signInThroughFrontendUi'],true))) {
-            must($frontend && ($dest===null || ($dest!==$page && !isset($objects[$dest]))),$x,'expected frontend role assignment');
+            browserSignIn((string)$x->name))) {
+            must(($frontend || $this->served && $this->visits) && ($dest===null || ($dest!==$page && !isset($objects[$dest]))),$x,'expected frontend role assignment');
             $platform=in_array((string)$x->name,projectNames('platform_roles'),true);
             must(!$roles || $this->platform===$platform,$x,'mixed platform and customer roles');
             $this->platform=$platform;
@@ -796,7 +834,7 @@ final class BrowserCompiler
                 $roles = true;
             }
             $role=browserRole($x,$page);
-            if (str_starts_with($role[0],'signIn')) must($dest===null,$x,'sign-in returns the existing page');
+            if (browserSignIn($role[0])) must($dest===null,$x,'sign-in returns the existing page');
             must($dest===null || !isset($variables[$dest]) || getenv('LARAVEL_TEST_ROLE_MODELS')==='before',
                 $x,'reassigned role target');
             return [$out,0,'role'=>[$dest,$role]];
@@ -856,6 +894,7 @@ final class BrowserCompiler
                 if (browserContextCall($url)) throw $error;
                 $dynamic=null;
             }
+            $path=null;
             if ($dynamic) {
                 [$nextFrontend,$target]=$dynamic;
             } elseif (($path=$this->computedVisit($url,$input))!==null) {
@@ -877,9 +916,12 @@ final class BrowserCompiler
                     ', &['.implode(', ',array_map('quoteRs',$fakes['storage'])).']'.$jobs.');';
             }
             $frontend = $nextFrontend;
-            $out[]='let page = browser.'.($frontend?'visit_frontend':'visit').'('.$target.').await;';
+            // Each visit() of Pest has a browser context of its own: the second one is nobody's session.
+            $isApart=$this->served && !$frontend && ($this->visits>0 || $this->blocks || $this->hosts() && $path!==null && str_starts_with($path,'&browser_string('));
+            $out[]='let page = browser.'.($frontend?'visit_frontend':($isApart?'visit_at':'visit')).'('.$target.').await;';
             $out[]='let _pest_desktop = browser.pest_desktop(&page).await?;';
             $page=$dest;
+            ++$this->visits;
             if ($dest===null && count($chain)===2 && $chain[0] instanceof E\MethodCall &&
                 (string)$chain[0]->name==='page' && $chain[1] instanceof E\MethodCall &&
                 (string)$chain[1]->name==='goto') {
@@ -1398,8 +1440,16 @@ final class BrowserCompiler
                 }
             }
             if(str_starts_with($method,'assert'))$checks++;
-            if ($method==='assertPathIs' && $args[0] instanceof S\String_ && str_contains($args[0]->value,'*')) {
+            // A path has no query: one that asks for it holds nowhere.
+            if ($method==='assertPathIs' && $args[0] instanceof S\String_ && strpbrk($args[0]->value,'*?#')!==false) {
                 $out[]=$this->awaitPattern('location.pathname',lit($args[0]));
+                continue;
+            }
+            if (($method==='assertPathIs' || $method==='assertUrlIs' && $this->served && !$hook) && !$args[0] instanceof S\String_) {
+                $this->written=[];
+                $step=$this->computedLocation($method,$this->computed($args[0]));
+                $out[]=$this->withValues($step,$input);
+                $this->written=null;
                 continue;
             }
             if($method==='assertUrlIs'){
@@ -1447,8 +1497,9 @@ final class BrowserCompiler
     }
 
     public function render(string $title, string $label, string $index, int $line,
-        array $lines, int $checks, int $calls, bool $disk): array
+        array $lines, int $checks, int $calls, bool $disk, array $symbols=[]): array
     {
+        if ($this->served) $lines=self::hoistRoles(self::lateVisits($lines,$symbols,$line));
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
         // A request could call it while Rust waits for the browser, and not for PHP.
         if ($this->served && array_any($lines,static fn($line)=>str_contains($line,'app.register(')))
@@ -1483,6 +1534,7 @@ final class BrowserCompiler
         $engine=[];
         if (self::directRequested()) {
             $gap=$this->directGap($code);
+            if ($this->contextPair) $this->pairGap=$gap;
             if ($gap===null) $code=$this->onDirectEngine($code);
             $this->direct=$this->direct || $gap===null;
             $engine=$gap===null ? ['engine'=>'direct'] : ['engine'=>'playwright','engine_reason'=>$gap];
@@ -1531,7 +1583,8 @@ final class BrowserCompiler
             $runtime .= "\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
                 '    let dir = CaseDirectory::create()?;'."\n";
             foreach (array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
-                'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : ''],'strlen') as $name=>$content) {
+                'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : '',
+                'project.php'=>str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : ''],'strlen') as $name=>$content) {
                 $runtime .= '    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
             }
             $runtime .= $this->served ? '    Application::served(dir, '.quoteRs(testFileName($this->filename)).")\n}\n"

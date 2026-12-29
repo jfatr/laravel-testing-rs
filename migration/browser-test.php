@@ -840,6 +840,14 @@ it('value in a button',function(){ $page=visit('/'); $name=$page->text('#name');
 it('each row',function(){ $rows=array_map(strtoupper(...),['a','b']); $page=visit('/'); foreach ($rows as $row) { $page->assertSee($row); } });
 it('upload',function(){ visit('/')->attach('#file','/tmp/file')->assertSee('A'); });
 it('slow click',function(){ visit('/')->click('#a',['delay'=>50])->assertSee('A'); });
+it('each selector',function(){ $page=visit('/'); $all=['a'=>'#a','b'=>'text=B']; foreach ($all as $selector) { $page->assertVisible($selector); } $page->click($all['b'])->click(sprintf('li:has-text("%s")',$page->text('#name'))); });
+it('late selector in a frame',function(){ $page=visit('/'); $name=$page->text('#name'); $page->click('iframe >> internal:control=enter-frame >> '.$name)->assertSee('A'); });
+it('late selector whose failure is expected',function(){ $page=visit('/'); $name=$page->text('#name'); try { $page->click($name); } finally { $page->assertSee('A'); } });
+it('asked for',function(){
+    // Not yet: browser-engine: playwright
+    visit('/')->assertSee('A');
+});
+it('asked for in a text',function(){ visit('/')->assertSee('browser-engine: playwright'); });
 SOURCE;
 [$plain,$off]=translatePest($engines);
 check(!$plain['review'] && !array_filter($plain['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($off,'on_direct') &&
@@ -848,18 +856,56 @@ putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
 [$chosen,$on]=translatePest($engines);
 $reasons=array_column($chosen['cases'],'engine_reason','source');
 $direct=array_column(array_filter($chosen['cases'],static fn($row)=>$row['engine']==='direct'),'source');
-check($direct===['covered','role','value in quotes','value outside quotes','each row','upload'] && substr_count($on,'use on_direct::{')===6 &&
+check($direct===['covered','late selector','role','value in quotes','value as JSON','value outside quotes','value in a text','value in a button','each row','upload',
+        'each selector','late selector whose failure is expected','asked for in a text'] && substr_count($on,'use on_direct::{')===13 &&
     substr_count($on,'direct::checked(')===1 && str_contains($on,'direct::checked(&_selector, &["(?s)^#row-[A-Za-z0-9_-]+$"])') &&
+    substr_count($on,'direct::read(')===5 && str_contains($on,'direct::read(&_selector, &[], Some(browser_explicit))') &&
     str_contains($reasons['frame'],'content_frame') && str_contains($reasons['keys held'],'keyboard') && $reasons['second tab']==='a second tab' &&
-    $reasons['selector']==='the selector p:near(b)' && $reasons['captured selector']==='the selector p:near(b)' && $reasons['late selector']==='a selector known only as the test runs' &&
-    $reasons['value in a text']==='a selector known only as the test runs' && $reasons['value in a button']==='a selector known only as the test runs' &&
-    // PHP makes this one, so the Rust doesn't show its quotes.
-    $reasons['value as JSON']==='a selector known only as the test runs' &&
-    $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
-check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 6 tests on the direct engine, 10 on Playwright\n"),'engine summary');
+    $reasons['selector']==='the selector p:near(b)' && $reasons['captured selector']==='the selector p:near(b)' && $reasons['late selector in a frame']==='a selector such as iframe >> internal:control=enter-frame >> x' &&
+    $reasons['asked for']==='a comment of the test' && $reasons['slow click']==='a click with a delay','each test has its engine and the reason: '.json_encode([$direct,$reasons]));
+check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser engines: 13 tests on the direct engine, 8 on Playwright\n"),'engine summary');
 putenv('LARAVEL_TEST_BROWSER_SERVER=case');
 [$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
 check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
+// The page of a case that gives it to code of the project is in PHP. Its engine depends on all that it can reach.
+$project=sys_get_temp_dir().'/page-direct-'.getmypid();
+mkdir("$project/tests/Browser",0700,true);
+file_put_contents("$project/tests/Shop.php",<<<'SOURCE'
+<?php
+abstract class ShopCase {
+    protected function open(string $path) { return $this->visit($path); }
+    protected function framed($page) { return $this->deep($page); }
+    private function deep($page) { return $page->withinFrame('#a',fn ($frame) => $frame->assertSee('A')); }
+    protected function near(string $name) { return "li:near($name)"; }
+    protected function unused($page) { return $page->locator('li')->evaluateAll('items => items.length'); }
+}
+SOURCE);
+$pages=<<<'SOURCE'
+<?php
+beforeEach(fn () => cache(['a'=>1]));
+test('plain',function () { $this->open('/')->click('Go',['button'=>'right'])->assertSee('A'); });
+test('helpers',function () { $this->framed($this->open('/')->assertSee('A')); });
+test('text',function () { $page = $this->open('/')->assertSee('A'); $page->assertVisible($this->near('b')); });
+describe('group',function () { test('option',function () { $this->open('/')->click('Go',['position'=>['x'=>1,'y'=>1]])->assertSee('A'); }); });
+SOURCE;
+$file="$project/tests/Browser/ShopTest.php";
+file_put_contents($file,$pages);
+[$held,$code]=translatePest($pages,filename:$file);
+$driven=array_map(static fn($row)=>($row['page'] ?? 'rust').' '.($row['engine_reason'] ?? $row['engine']),array_column($held['cases'],null,'source'));
+check($driven===['plain'=>'php direct','helpers'=>'php withinFrame','text'=>'php the selector li:near(','`group` → option'=>'php a click with position'] &&
+    substr_count($code,'laravel_testing::direct::pages::run_case("plain", super::case_0)')===1 && substr_count($code,'pages::run_case(')===1 &&
+    substr_count($code,'laravel_testing::direct::pages::socket(&dir.0)')===1,'a page of PHP has an engine too: '.json_encode($driven));
+check(BrowserCompiler::engineSummary($held['cases'])==="Browser engines: 1 tests on the direct engine, 3 on Playwright\n".
+    "  1 on Playwright: withinFrame\n  1 on Playwright: the selector li:near(\n  1 on Playwright: a click with position\n",'the summary counts the pages of PHP');
+// A hook of the file is of every test.
+file_put_contents($file,$hooked=str_replace('cache([\'a\'=>1])','$this->unused(null)',$pages));
+[$held]=translatePest($hooked,filename:$file);
+check(array_unique(array_column($held['cases'],'engine'))===['playwright'],'a hook counts for every test');
+putenv('LARAVEL_TEST_BROWSER_ENGINE');
+[$held,$code]=translatePest($pages,filename:$file);
+check(!array_filter($held['cases'],static fn($row)=>isset($row['engine'])) && !str_contains($code,'direct::pages'),'without the option a page of PHP is as before');
+array_map(unlink(...),["$project/tests/Shop.php",$file]);
+array_map(rmdir(...),["$project/tests/Browser","$project/tests",$project]);
 putenv('LARAVEL_TEST_BROWSER_SERVER');
 putenv('LARAVEL_TEST_BROWSER_ENGINE=other');
 try { translatePest($engines); $refused=false; } catch (RuntimeException) { $refused=true; }
@@ -870,12 +916,14 @@ putenv('LARAVEL_TEST_BROWSER_ENGINE');
 foreach (['#a','.a.b > li:nth-child(2n + 1), p ~ a','[data-x="a]b" i]','.md\\:flex','li:has(> b:text-is("A")):visible a:not(:has-text("B, C"))','div:has(:scope > p)',
     ':nth-match(li a, 2)','internal:role=button[name="a >> \\"b\\""i] >> nth=-1','role=checkbox[checked=mixed][name="A"]','role=heading[level=2]',
     'internal:text="a"s','internal:label="a \\"b\\""i','internal:testid=[data-testid="a"s]','internal:attr=[placeholder="a"i]','data-testid=a',
+    'li:nth-child(1 of .a, p > b:hover)','li:nth-last-child(even of :is(.a, :not([title="x"i])):first-child):visible','p:nth-child(-n + 3 of :has(> b))',
     'li >> internal:has-text="a"i >> internal:has="internal:role=link[name=\\"b\\"i]" >> visible=true','text="a"','text=it\'s here >> b','"a"','//p/..','xpath=./p'] as $selector) {
     check(BrowserSelectors::reads($selector),'the direct engine reads '.$selector);
 }
 foreach (['p:near(b)','P:HAS-TEXT("a")','p:contains("a")','p::before','p:has-text(a)','p:has()','p >','p[[','css:light=p','foo=bar','internal:control=enter-frame >> p','*css=p >> b','role=buton',
     'role=heading[checked]','role=button[name=a]','role=button[level=1]','role=button[name="a"][name="b"]','internal:role=button[name="a]','nth=1','visible=true','p >> nth=a',
-    'p >> visible=yes','internal:text=a','p >> internal:has=b','p >> internal:has="p:near(b)"','p:has-text("a','internal:has-text="a"i','text=',"p:has-text(\"a\nb\")"] as $selector) {
+    'p >> visible=yes','internal:text=a','p >> internal:has=b','p >> internal:has="p:near(b)"','p:has-text("a','internal:has-text="a"i','text=','li:nth-child(1 of :visible)','li:nth-child(1 of b:has-text("a"))','li:nth-child(1 of :scope)','li:nth-child(1 of)','li:nth-child(1of .a)','li:nth-of-type(1 of .a)',
+    'li:nth-child(1 of :has(b:has(i)))','[a=1]','[a="b" s]','-->b','.\\-','.a\\0','text=/a/ii',"p:has-text(\"a\nb\")"] as $selector) {
     check(!BrowserSelectors::reads($selector),'the direct engine leaves '.$selector);
 }
 // What a selector can be, from the Rust that makes it.
@@ -897,16 +945,32 @@ foreach ([
     ['{ let s = text(@0@); } page.click(&s)',['a'],[[$text]]],
     ['for i in names { page.click(&i) }',[],[[$text]]],
     ['page.click(&unknown(@0@))',['a'],[[$text]]],
+    // The items of a list, one by one or by their key, and a list that changes.
+    ['let Array(e) = Array(vec![(Int(0), text(@0@)), (Int(1), text(@1@))]) else { return Err(@2@.into()); }; for (k, v) in e { page.click(&v.clone()) }',['#a','#b',''],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); let Array(e) = l.clone() else { return Err(@0@.into()); }; for (k, v) in e { page.click(&k) }',['#a','b'],[['#a']]],
+    ['for (k, v) in other { page.click(&v) }',[],[[$text]]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b','#b'],[['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@)), (text(@2@), text(@3@))]); page.click(&browser_string(l.get(&unknown())?)?)',['a','#a','b','#b'],[['#a'],['#b']]],
+    ['let l = Array(vec![(text(@0@), text(@1@))]); page.click(&browser_string(l.get(&text(@2@))?)?)',['a','#a','b'],[[$text]]],
+    ['let mut l = Array(vec![(text(@0@), text(@1@))]); l.put(a, b)?; page.click(&browser_string(l.get(&text(@0@))?)?)',['a','#a'],[[$text]]],
+    ['let l = Array(vec![(text(@0@), Array(vec![(Int(0), text(@1@))]))]); page.click(&browser_string(l.get(&text(@0@))?.get(&Int(0))?)?)',['a','#a'],[['#a']]],
+    ['let c = match Null { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[['#a']]],
+    ['let c = match x.clone() { Null => { text(@0@) }, found => found }; page.click(&c)',['#a'],[[$text],['#a']]],
+    ['let r = app.scalar(@0@, 3, vec![text(@1@), Array(vec![(Int(0), text(@2@)), (Int(1), Int(3))])])?; page.click(&r)',['implode',' ','#a'],[['#a',' ','3']]],
 ] as [$rust,$texts,$ways]) check($shapes($rust,$texts)===$ways,'what a selector can be: '.$rust.' '.json_encode($shapes($rust,$texts)));
 foreach ([[['internal:role=button[name="',$text,'"i]'],true],[['li:has(b:text-is(\'',$text,'\')) >> nth=',$number],true],[['internal:text=',$quoted,'i'],true],[['#item-',$number],true],
     [['#',$text],true],[['[data-id="row-',$text,'"]'],true],[['li:nth-child(',$text,')'],true],[['p:not(',$text,')'],false],[['#a ',$text],false],[[$text,' b'],false],[[$text],false],[['text=it\'s ',$text],false],[['p:has-text("a") >> ',$text],false],[['p:has-text("a\\',$text,'")'],false],
     [['internal:role=button[name=/',$text,'/]'],false],[['p:near("',$text,'")'],false]] as [$way,$isRead]) {
     check((BrowserSelectors::gap($way,false)===null)===$isRead,'a value inside a selector: '.json_encode($way));
 }
-foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'(?:-?[A-Za-z_][A-Za-z0-9_-]*|[0-9]+)'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
+foreach ([[['#row-',$text],'[A-Za-z0-9_-]+'],[['#',$text],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['[data-id=',$text,']'],'-?[A-Za-z_][A-Za-z0-9_-]*'],[['li:nth-child(',$text,')'],'[0-9]+']] as [$way,$allowed]) {
     [$expression,$isChecked]=BrowserSelectors::expression($way);
     check($isChecked && str_contains($expression,$allowed),'a value outside of quotes: '.json_encode($way).' '.$expression);
 }
+// PHP writes these ones.
+$printed=static fn(string $format,string $php='\sprintf($args[0], $args[1])'): array=>(new BrowserSelectors('let r = app.call(4, vec![text(@0@), x.clone()])?; page.click(&r)',[$format],[4=>'0'.$php]))->all()[0][1][0];
+check($printed('p:text("%s")')===['p:text("',$text,'")'] && $printed('#a%d')===['#a',$number] && $printed('#a%05d')===[$text] && $printed('#%s%s')===[$text] && $printed('#a%d','other($args[0], $args[1])')===[$text],
+    'what sprintf writes: '.json_encode($printed('p:text("%s")')));
 echo "Verified the engine of each browser test and its reason\n";
 
 // Role adapters that only fit Playwright, and why.
@@ -1046,3 +1110,40 @@ foreach (['browser_roles'=>true,'operations'=>false,'shapes'=>false,'served_role
     check($one->gap===null && $one->hasStatics===$hasStatics && !str_contains($one->source,'laravel_browser::') && !str_contains($one->source,'crate::'),"the adapter $name fits: ".$one->gap);
 }
 echo "Verified which role adapters fit the direct engine\n";
+
+// Code of the project that takes the page: which tests are Rust whole, and why the others are not.
+$bodies=__DIR__.'/fixtures/bodies';
+putenv('LARAVEL_TEST_BROWSER_SERVER=case');
+putenv("LARAVEL_TEST_BROWSER_HELPERS=$bodies/tests/Pest.php");
+$ownNames=getenv('LARAVEL_TEST_PROJECT_NAMES');
+putenv("LARAVEL_TEST_PROJECT_NAMES=$bodies/names.json");
+$body=static function (string $code) use ($bodies): array {
+    [$report,$rust]=translatePest("<?php\nuse App\\Models\\{Order, User};\nit('one', function () {\n$code\n});\n",filename:"$bodies/tests/Browser/MethodsTest.php");
+    $row=$report['cases'][0];
+    return [$row['page_reason'] ?? (($row['status'] ?? null)==='generated' ? null : $row['reason']),$rust,$report['cases']];
+};
+foreach ([
+    'visit("/wizard/1"); $this->completeWizard(visit("/wizard/1"));',
+    '$p = $this->openOrders(); $q = $this->askHelp($p, false); $q->assertSee("a"); $p->assertSee("b");',
+    '$page = visit($this->portalUrl("/orders/".Order::query()->value("id"))); $page->assertSee("a");',
+    '$look = function ($page) { $page->assertVisible("#a"); }; $page = visit("/"); $look($page);',
+    'Order::query()->exists() || $this->order("Lamp"); visit("/orders")->assertSee("Lamp");',
+] as $code) check(($got=$body($code))[0]===null && str_contains($got[1],'browser.visit'),"Rust whole: $code: ".$got[0]);
+foreach ([
+    ['$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");','recursive'],
+    ['$page = visit("/"); if ($this->order("a")->exists) { $page = visit("/orders"); } $page->assertSee("a");','a page that opens inside of a branch'],
+    ['$page = visit("/"); $page->inDarkMode()->assertSee("a");','inDarkMode'],
+    ['$page = visit("/"); $this->nobodyHasThis($page); $page->assertSee("a");','unknown variable'],
+    ['$look = fn ($page) => $page->assertVisible("#a"); visit("/");','no assertions'],
+    ['$n = 1; $page = visit("/"); $add = function () use ($page, &$n) { $page->assertSee("a"); ++$n; }; $add(); $page->assertSee("b");','changes a variable of the test'],
+] as [$code,$reason]) check(str_contains((string)($got=$body($code))[0],$reason) && !str_contains($got[1],'mod pest_cases_'),"stays in PHP: $code: ".$got[0]);
+[,,$rows]=$body('$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");');
+check(str_starts_with(pageSummary($rows),"Browser tests: 0 are Rust whole, 1 keep their body in PHP\n  1 in PHP: recursive"),'the summary says why');
+check(substr_count(pageSummary([...$rows,['status'=>'generated','line'=>1]]),"1 are Rust whole, 1 keep")===1,'the summary counts both');
+// A URL of the project is asked against the hosts that the names have.
+check(str_contains($body('visit($this->portalUrl())->assertSee("a");')[1],"Project::address("),'hosts of the names file');
+putenv('LARAVEL_TEST_BROWSER_SERVER');
+check(pageSummary($rows)===null,'only a server for each case holds pages in PHP');
+putenv('LARAVEL_TEST_BROWSER_HELPERS');
+putenv($ownNames===false ? 'LARAVEL_TEST_PROJECT_NAMES' : "LARAVEL_TEST_PROJECT_NAMES=$ownNames");
+echo "Verified which browser tests Rust has whole\n";

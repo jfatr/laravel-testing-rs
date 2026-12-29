@@ -60,6 +60,9 @@ trait BrowserPageOperations
             return $this->frontendNavigation(quoteRs($path),$options);
         }
         $path=$this->computedVisit($url,$input) ?? quoteRs(pathOf($url,$hook));
+        // From the page of another host, a path is still one of the case's own server, as in Pest.
+        if ($this->hosts() || $this->served && $this->visits>1) return '{ let target=browser.address('.$path.'); let _ = '.
+            $this->driver('tab.goto(&target, '.$settings.').await').'; }';
         if ($options===null) return 'page.visit('.$path.').await;';
         if ($this->frontend) return $this->frontendNavigation($path,$options);
         return '{ let target=format!("{}{}", browser.url(), '.$path.'); let _ = '.
@@ -128,6 +131,39 @@ trait BrowserPageOperations
         return $this->operation($step,'tab',$input);
     }
 
+    // Pest refuses an empty text here, which every URL begins and ends with.
+    private static function needsText(string $method): bool
+    {
+        return in_array($method,['assertPathBeginsWith','assertPathEndsWith','assertFragmentBeginsWith'],true);
+    }
+
+    // A check of the URL against a value of PHP, which JavaScript gets as JSON.
+    private function computedLocation(string $method, string $given): string
+    {
+        $property=match(true) {
+            str_starts_with($method,'assertFragment')=>'location.hash.slice(1)',
+            str_starts_with($method,'assertScheme')=>'location.protocol.slice(0,-1)',
+            str_starts_with($method,'assertPort')=>"(location.port || '80')",
+            str_starts_with($method,'assertHost')=>'location.hostname',
+            $method==='assertUrlIs'=>"(given.startsWith('/') ? location.pathname : (location.origin + location.pathname).replace(/\\/+$/, ''))",
+            default=>'location.pathname',
+        };
+        // Pest reads '*' as any text there, which a computed value could have.
+        $isPattern=str_ends_with($method,'Is');
+        $test=match(true) {
+            str_ends_with($method,'BeginsWith')=>"$property.startsWith(given)",
+            str_ends_with($method,'EndsWith')=>"$property.endsWith(given)",
+            str_ends_with($method,'Contains')=>"$property.includes(given)",
+            str_ends_with($method,'IsNot')=>"$property !== given",
+            $isPattern=>"new RegExp('^' + given.replace(/[\\\\^$.*+?()[\\]{}|]/g, '\\\\$&').replaceAll('\\\\*', '.*') + '$').test($property)",
+            default=>"$property === given",
+        };
+        $this->usesOperations=true;
+        return (self::needsText($method) ? 'if '.$given.'.is_empty() { return Err("Expected the value of '.$method.' to not be empty".into()); } ' : '').
+            'let predicate=format!("() => {{ const given = {}; return {}; }}", serde_json::to_string(&'.$given.')?, '.quoteRs($test).'); '.
+            $this->driver('tab.wait_for_function(&predicate, laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').';';
+    }
+
     private function pageOperation(E\MethodCall $call, array $args, callable $value): string
     {
         $method=(string)$call->name;
@@ -177,6 +213,18 @@ trait BrowserPageOperations
                 $this->untilHeld('hold_eq!(browser_script(&page, source.clone()).await?, expected);').' }';
         }
         argsOf($call,1);
+        if ($this->written!==null && !$args[0] instanceof S\String_ && !$args[0] instanceof S\Int_ && !$args[0] instanceof S\Float_ && !$args[0] instanceof E\ConstFetch) {
+            // Only the title can be a number.
+            $given=$this->computed($args[0],str_starts_with($method,'assertTitle'));
+            $read=match(true) {
+                str_starts_with($method,'assertTitle')=>$this->driver('tab.title().await'),
+                str_starts_with($method,'assertSource')=>$this->driver('tab.content().await'),
+                default=>null,
+            };
+            if ($read===null) return $this->computedLocation($method,$given);
+            if ($method==='assertTitle') return 'hold_eq!('.$read.', '.$given.'.as_str());';
+            return 'hold!('.($method==='assertSourceMissing'?'!':'').$read.'.contains('.$given.'.as_str()));';
+        }
         $expected=quoteRs($args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? (string)$args[0]->value : lit($args[0]));
         $read=match(true) {
             str_starts_with($method,'assertTitle')=>$this->driver('tab.title().await'),
@@ -192,6 +240,7 @@ trait BrowserPageOperations
                 default=>'location.pathname',
             };
             $word=$args[0] instanceof S\Int_ ? (string)$args[0]->value : lit($args[0]);
+            must($word!=='' || !self::needsText($method),$call,'an empty text for '.$method);
             if (str_ends_with($method,'Is') && str_contains($word,'*')) {
                 return $this->awaitPattern($property,$word);
             }

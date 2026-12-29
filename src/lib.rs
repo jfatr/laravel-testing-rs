@@ -110,12 +110,17 @@ fn http_builder(url: &str, proxy: Option<&str>) -> reqwest::ClientBuilder {
     }
 }
 
+/// The contexts of the other visits of a case, which end with it.
+type Apart = Arc<std::sync::Mutex<Vec<Browse<()>>>>;
+
 pub struct TestApp {
     fixture_dir: Option<PathBuf>,
     url: String,
     served: OnceLock<String>,
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
+    /// The contexts of the other pages of a case that opens several.
+    apart: Apart,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
 }
@@ -143,6 +148,28 @@ impl TestApp {
         match &self.case_id {
             Some(id) => app.connect_case(self.url(), id).await,
             None => app.connect(self.url()).await,
+        }
+    }
+    /// Open a page of the case's application with a browser context of its own, as each `visit()` of Pest has:
+    /// it shares no session with the others. `target` is a path, or a whole URL of a host that this server answers.
+    ///
+    /// # Panics
+    /// Panics when the page doesn't load.
+    #[doc(hidden)]
+    pub async fn visit_at(&self, target: &str) -> Page {
+        // A path that the page goes to later is of this server, wherever it began.
+        let browser = Browse::connect(self.url()).await;
+        let page = browser.visit(&self.address(target)).await;
+        self.apart.lock().unwrap().push(browser);
+        page
+    }
+    /// The URL of a path of the application, or `target` when it is a whole URL.
+    #[doc(hidden)]
+    pub fn address(&self, target: &str) -> String {
+        if target.starts_with('/') {
+            format!("{}{target}", self.url())
+        } else {
+            target.to_owned()
         }
     }
     pub fn url(&self) -> &str {
@@ -307,6 +334,7 @@ async fn exercise(
         url
     };
     let browser = Arc::new(OnceCell::new());
+    let apart = Apart::default();
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
     use futures_util::FutureExt;
@@ -316,6 +344,7 @@ async fn exercise(
             case_id,
             url,
             served: OnceLock::new(),
+            apart: Arc::clone(&apart),
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,
@@ -332,6 +361,10 @@ async fn exercise(
     .await;
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
+        context.close().await;
+    }
+    let apart = std::mem::take(&mut *apart.lock().unwrap_or_else(|error| error.into_inner()));
+    for context in apart {
         context.close().await;
     }
     if let Err(panic) = outcome {

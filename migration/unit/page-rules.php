@@ -149,7 +149,7 @@ trait UnitPageRules
         $given = []; // the variables that a function or a class of the project gives
         foreach ($finder->findInstanceOf($nodes,E\Assign::class) as $set)
             if ($set->var instanceof E\Variable && is_string($set->var->name) &&
-                ($set->expr instanceof E\StaticCall || ($set->expr instanceof E\FuncCall && !called($set->expr,['visit'])))) $given[$set->var->name] = true;
+                !$this->ownCall($set->expr) && ($set->expr instanceof E\StaticCall || ($set->expr instanceof E\FuncCall && !called($set->expr,['visit'])))) $given[$set->var->name] = true;
         foreach ($finder->findInstanceOf($nodes,E\MethodCall::class) as $call) {
             if (!$call->name instanceof Identifier) continue;
             // Only a page has these.
@@ -158,7 +158,9 @@ trait UnitPageRules
                 $call,'a page that PHP opens');
             if (!in_array((string)$call->name,self::PAGE_CHECKS,true)) continue;
             for ($root=$call->var; $root instanceof E\MethodCall && $root->name instanceof Identifier &&
+                !($root->name instanceof Identifier && (string)$root->name==='call' && $this->closureSource($root->var)) &&
                 (!$root->var instanceof E\Variable || $root->var->name!=='this'); $root=$root->var);
+            if ($this->ownCall($root) || $call->var instanceof E\StaticCall && $this->ownCall($call->var)) continue;
             if ($root instanceof E\MethodCall ? !isset(self::REQUESTS[(string)$root->name]) :
                 (($root instanceof E\FuncCall && !called($root,['visit','get','post','put','patch','delete','test'])) ||
                  ($root instanceof E\StaticCall && !$this->isComponent($call->var))))

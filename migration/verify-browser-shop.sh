@@ -9,6 +9,7 @@ targets=()
 for name in works fails; do
     for engine in playwright direct; do targets+=("browser_shop_${name}_${engine}_$$"); done
 done
+targets+=("browser_shop_late_direct_$$" "browser_shop_late_asked_$$")
 cleanup() {
     for target in "${targets[@]}"; do rm -f -- "tests/$target.rs" "tests/$target.rs.json"; done
     rm -rf -- "$dest"
@@ -16,6 +17,8 @@ cleanup() {
 trap cleanup EXIT
 printf 'name\nLamp' > "$dest/sample.csv"
 export LARAVEL_TEST_PAGES="$PWD/migration/fixtures/BrowserShopPage.php"
+# PHP formats one of the selectors.
+export UNIT_BOOTSTRAP="$PWD/baseline/vendor/autoload.php"
 python3 - "$dest" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -60,4 +63,32 @@ if cargo test --locked --no-fail-fast --test "${targets[2]}" --test "${targets[3
 fi
 # Each case runs on two applications.
 test "$(grep -c "^test result: FAILED. 0 passed; $((2 * fails)) failed" "$dest/log")" -eq 2 || { cat "$dest/log"; exit 1; }
+# A selector that Playwright takes and the direct engine doesn't, known only as the test runs. The test fails and
+# says how to give it back to Playwright, where it passes. The tests around it stay where they were.
+cat > "$dest/LateTest.php" <<'PHP'
+<?php
+it('looks for what is near', function () {
+    $page = visit('/');
+    $page->script('document.body.innerHTML = "<b id=one>One</b><i>Two</i>"; true');
+    // A place for a comment.
+    $page->assertVisible($page->script('"i:near(#one)"'));
+});
+
+it('looks for one', function () {
+    $page = visit('/');
+    $page->assertVisible($page->script('"button >> nth=0"'));
+});
+PHP
+export LARAVEL_TEST_BROWSER_ENGINE=direct
+php migration/migrate.php "$dest/LateTest.php" "tests/${targets[4]}.rs" > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
+grep -q "^Browser engines: 2 tests on the direct engine, 0 on Playwright$" "$dest/log"
+sed -i.bak 's|// A place for a comment.|// browser-engine: playwright|' "$dest/LateTest.php"
+php migration/migrate.php "$dest/LateTest.php" "tests/${targets[5]}.rs" > "$dest/log" 2>&1 || { cat "$dest/log"; exit 1; }
+grep -q "1 on Playwright: a comment of the test" "$dest/log"
+unset LARAVEL_TEST_BROWSER_ENGINE
+if cargo test --locked --test "${targets[4]}" > "$dest/log" 2>&1; then echo "Expected the direct engine to refuse a selector"; exit 1; fi
+grep -q "^test result: FAILED. 2 passed; 2 failed" "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -Fq "the direct engine didn't run this step: the test built the selector \"i:near(#one)\", and from \"near(#one)\" on it isn't one" "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -Fq 'put the comment `// browser-engine: playwright` in this test and translate it again' "$dest/log"
+cargo test --locked --test "${targets[5]}"
 echo "Verified $works page objects and $fails mistakes in Pest, on Playwright and on the direct engine"
