@@ -50,8 +50,15 @@ trait BrowserLateVisits
                 $header = $at;
                 while ($header<$j && !str_ends_with(rtrim($rows[$header]),'{')) ++$header;
                 $close = $header<$j ? self::closes($rows,$header) : null;
+                // The block of a whole function is there only to be shared: its lines do the same without it.
+                $isFunction = $close!==null && $header===$at && preg_match('/^(\s*let _given_\w+: Value = )\{\s*$/',$rows[$header],$given)
+                    && preg_match('/^\s*(\w+) \};$/D',$rows[$close],$gives);
+                if ($isFunction) {
+                    $rows[$header] = '';
+                    $rows[$close] = "$given[1]$gives[1];";
+                }
                 $isBlock = $close!==null && $close>$j && preg_match("/^\\s*(?:let _given_\\w+: Value = '_given_\\w+: |if [\\w().]+ )\\{\\s*$/",$rows[$header]) && $header===$at;
-                if (!$isBlock || array_any(array_slice($rows,$close),static fn($row)=>preg_match('/\b(?:page|_pest_desktop)\b/',$row)===1))
+                if (!$isFunction && (!$isBlock || array_any(array_slice($rows,$close),static fn($row)=>preg_match('/\b(?:page|_pest_desktop)\b/',$row)===1)))
                     throw new DomainException("line $line a page that opens inside of a block");
                 // The first statement of the block that looks at the page.
                 $depth = 0;
