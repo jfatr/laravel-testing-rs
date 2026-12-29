@@ -997,6 +997,17 @@ test, and a function of the project that a test calls many times is one function
 Rust. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
 with [Forge](https://github.com/0xtlt/forge), which takes less processor.
 
+`cargo laravel-test --suite` compiles a large combined file in parts: the runtime once,
+the tests as up to 64 libraries at the same time, and the program that calls them. A
+change of one test compiles its part and the program again. The suite of a project with
+381 browser tests took 15 seconds instead of 50, and 5 instead of 25 after a change of
+one test, with less memory and disk. Up to 8 compilers run at once, each with
+about half a gigabyte: `LARAVEL_TESTING_JOBS` changes how many. `cargo test` compiles
+the same file whole, and so does this command when a part does not compile alone. A panic in a
+test names the line of its part, whose source stays next to the program, and a backtrace
+has no names: use `cargo test` for those. A project with its own
+`rustc-workspace-wrapper` compiles whole.
+
 The manifest matches Pest results by project-relative path, file hash and test label. For a Pest comparison, include all tests run
 by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
 compare 30 browser cases across ten files. Check the build time separately

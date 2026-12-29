@@ -1428,7 +1428,7 @@ fn digest_text(text: &str) -> String {
     hex(&Sha256::digest(text)[..16])
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(crate) fn digest(path: &Path) -> Result<String> {
     Ok(hex(&Sha256::digest(fs::read(path).with_context(|| {
         format!("Cannot read {}", path.display())
     })?)))
@@ -1915,7 +1915,7 @@ const COMPRESSED: &str = "run.gz";
 
 // Other runs can write the same entry, and remove it, at the same time. So its file is made out
 // of it, with a name of its own, and only then takes its place.
-fn publish(binary: &Path, entry: &Path, stamp: &str) -> Result<()> {
+pub(crate) fn publish(binary: &Path, entry: &Path, stamp: &str) -> Result<()> {
     let cache = entry.parent().context("cache of an entry")?;
     fs::create_dir_all(cache)?;
     let stage = tempfile::Builder::new()
@@ -1953,7 +1953,7 @@ fn decompress(from: &Path, to: &Path) -> Result<()> {
 
 // Put the artifact of a cache entry in `binary` and give its digest. Without a whole entry
 // there is none, also when the pruning of another run removes it meanwhile: it compiles again.
-fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
+pub(crate) fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
     let stamp = fs::read_to_string(entry.join("stamp")).ok()?;
     let saved: Vec<&str> = stamp.split_whitespace().collect();
     if saved.len() != 2 || saved[0] != key {
