@@ -7,6 +7,7 @@ use App\Models\{Tenant, User};
 
 abstract class BrowserCase extends TestCase
 {
+    use Concerns\ChoosesHandlers;
     use Concerns\CompletesWizards;
     use Concerns\HasFrontend;
     use Concerns\WaitsForPages;

@@ -96,3 +96,40 @@ it('has a recorder that nobody turned on', function () {
     $page->assertSee('Orders');
     $this->records($page);
 });
+it('reads the page before a callback changes it', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $moves = function () use ($page): string {
+        callbacksOrder('Lamp');
+        $page->navigate('/orders');
+
+        return $this->textOf($page, '#total');
+    };
+    expect($page->text('#total').collect([1])->map(function () use ($page): string {
+        callbacksOrder('Chair');
+        $page->navigate('/orders');
+
+        return $this->textOf($page, '#total');
+    })->implode(','))->toBe('01');
+    expect([$page->text('#total'), $moves(), $page->text('#total')])->toBe(['1', '2', '2']);
+});
+it('has a private property without a value yet', function () {
+    $page = visit('/orders');
+    expect($this->later($page))->toBe('none');
+    expect($this->visits($page, 3))->toBe(3);
+    // The file of its class has strict types.
+    expect($this->visits($page, '5'))->toBe(-3);
+});
+// Stays in PHP: another table in a branch that does not run.
+it('keeps the closures of the branch that ran', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $handlers = ['a' => fn ($page) => $page->assertSee('Orders')];
+    if (getenv('NOBODY_SETS_THIS')) {
+        $handlers = ['a' => fn ($page) => $page->assertSee('Nobody has this')];
+    }
+    $this->walks($page, [['name' => 'a']], $handlers);
+});
+// Stays in PHP: the closure is of one table or of the other.
+it('takes the closure of the first table', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $this->runsEither($page, 'a', ['a' => fn ($page) => $page->assertSee('Orders')], ['a' => fn ($page) => $page->assertSee('Nobody has this')]);
+});

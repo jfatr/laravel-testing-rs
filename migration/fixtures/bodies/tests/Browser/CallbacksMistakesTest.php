@@ -30,3 +30,31 @@ it('waits for a text that the page does not have', function () {
     $page = visit('/orders');
     $this->waitsForText($page, 'Nobody has this');
 });
+it('reads the page before a callback changes it, and expects what it has later', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    expect($page->text('#total').collect([1])->map(function () use ($page): string {
+        callbacksMistake('Chair');
+        $page->navigate('/orders');
+
+        return $this->textOf($page, '#total');
+    })->implode(','))->toBe('11');
+});
+// Stays in PHP: another table in a branch that does not run.
+it('misses the text of the closures of the branch that ran', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $handlers = ['a' => fn ($page) => $page->assertSee('Nobody has this')];
+    if (getenv('NOBODY_SETS_THIS')) {
+        $handlers = ['a' => fn ($page) => $page->assertSee('Orders')];
+    }
+    $this->walks($page, [['name' => 'a']], $handlers);
+});
+// Stays in PHP: the closure is of one table or of the other.
+it('misses the text of the closure of the first table', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $this->runsEither($page, 'a', ['a' => fn ($page) => $page->assertSee('Nobody has this')], ['a' => fn ($page) => $page->assertSee('Orders')]);
+});
+// Stays in PHP: is_callable() of a closure that Rust has.
+it('misses the text of a closure that something asks whether it is one', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $this->runsCallable($page, 'a', ['a' => fn ($page) => $page->assertSee('Nobody has this')]);
+});

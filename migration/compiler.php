@@ -1038,15 +1038,20 @@ final class PestCompiler
         must($this->hasTemporaryFile,$x,"$action outside temporary fixture");
     }
 
+    private ?bool $isOrdered = null; // whether the page's answers of this expression have to be lines of their own
+
     private function value($x): string
     {
         // Calls issued from here on belong to the block that evaluates this expression.
         $floor=$this->fuseFloor;
         $this->fuseFloor=count($this->lines);
+        $isOrdered = $this->isOrdered;
+        $this->isOrdered ??= $this->browser && $x instanceof E && $this->mayInline($x);
         try {
             return $this->lowerValue($x);
         } finally {
             $this->fuseFloor=$floor;
+            $this->isOrdered = $isOrdered;
         }
     }
 
@@ -1080,7 +1085,13 @@ final class PestCompiler
                 $x=clone $x;
                 $x->var=$page;
             }
-            if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) return $value;
+            if (($value=$this->browser->value($x,$this->value(...),$this->invoke(...),$this->lines))!==null) {
+                if (!$this->isOrdered || !str_contains($value,'.await')) return $value;
+                // What Rust writes for a method comes before this expression, and the page answers before the method moves it.
+                $read = '_read_'.count($this->lines);
+                $this->lines[] = "let $read = $value;";
+                return $read;
+            }
         }
         if ($this->browserPage && called($x,['visit'])) return $this->pageVisit($x);
         if ($this->browserPage && $x->hasAttribute('pagePause')) return $this->invoke('BrowserPage::pause($args[0])',[$this->value(argsOf($x,1)[0])]);
@@ -5297,6 +5308,13 @@ final class PestCompiler
 
     private function caseStatement(T $stmt): void
     {
+        $isOrdered = $this->isOrdered;
+        $this->isOrdered = $stmt instanceof T\Expression && $this->browser && $this->mayInline($stmt->expr) ? true : null;
+        try { $this->writeStatement($stmt); } finally { $this->isOrdered = $isOrdered; }
+    }
+
+    private function writeStatement(T $stmt): void
+    {
         if (!$stmt->getAttribute('plainPage') && ($stmt=$this->pageStatement($stmt))===null) return;
         if ($stmt instanceof T\If_ && $this->browser?->omitNullAction($stmt,$this->variables)) return;
         // A runtime guard can skip this row only. Keep the condition and
@@ -5444,6 +5462,7 @@ final class PestCompiler
         $this->caseBody = $body;
         $this->inlineTables = $this->tableChoices = $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
         $this->pageReturn = $this->returnedPage = null;
+        $this->ownScope = $body instanceof PhpParser\Node\FunctionLike ? $body : null;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).

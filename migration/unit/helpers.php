@@ -1227,7 +1227,7 @@ trait UnitHelpers
         must(!($closure['pages'] ?? []) || $closure['visits']===$this->browser->visits,$call,'a closure with a page that the test left');
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
         $receivers = $this->fixtureReceivers;
-        $pageScope = [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices];
+        $pageScope = [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope];
         $visits = $this->browser?->visits;
         $browserScope=$this->browser?->enterHelper($own ? [] : $handles);
         if ($this->drivesPage()) {
@@ -1236,6 +1236,8 @@ trait UnitHelpers
             $this->inlineClosures = $closures+($closure['closures'] ?? []);
             $this->inlineTables = $tables;
             $this->tableChoices = [];
+            $this->ownScope = $fn;
+            foreach ($tables as $name=>$_) $this->writtenOnce($name,null,$call);
             $this->knownNull = $nulls;
             $this->pageReturn = null;
             if ($own) {
@@ -1438,7 +1440,7 @@ trait UnitHelpers
             if (!empty($inline) && ($marker=$this->sourceMarker($call))!==null) $this->lines[]=$marker;
             if ($browserScope!==null) $this->browser->leaveHelper($browserScope);
             if ($this->drivesPage()) {
-                [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices] = $pageScope;
+                [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope] = $pageScope;
                 if ($own) $this->afterHelper($visits,$call);
             }
             unset($this->expanding[$name]);

@@ -34,10 +34,19 @@ final class Project
         return (new \ReflectionProperty($class,$name))->getValue(context());
     }
 
-    public static function write(string $class,string $name,mixed $value): mixed
+    // As read(), for $this->name ?? $other: a typed property without a value yet is null here.
+    public static function peek(string $class,string $name): mixed
     {
         $property = new \ReflectionProperty($class,$name);
-        $property->setValue(context(),$value);
+        return $property->isInitialized(context()) ? $property->getValue(context()) : null;
+    }
+
+    // $strict: whether the file of the class has strict types, as this one does. Reflection converts the value.
+    public static function write(string $class,string $name,mixed $value,bool $strict): mixed
+    {
+        $property = new \ReflectionProperty($class,$name);
+        if ($strict) \Closure::bind(function () use ($name,$value): void { $this->$name = $value; },context(),$class)();
+        else $property->setValue(context(),$value);
         // As the class would have it, with its type.
         return $property->getValue(context());
     }
