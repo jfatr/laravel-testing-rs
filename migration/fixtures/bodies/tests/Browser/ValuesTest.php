@@ -34,7 +34,6 @@ it('writes a parameter in a loop', function () {
 it('gives two pages to a method', function () {
     $this->checkBoth(visit('/second'), visit('/second'));
 });
-// Stays in PHP: the method writes a private property.
 it('keeps a private value of the test case', function () {
     $page = visit('/orders');
     $this->openOnce($page);

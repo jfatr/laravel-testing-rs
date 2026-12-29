@@ -34,3 +34,9 @@ it('second visit of another tenant', function () {
     $second = visit($this->tenantUrl($this->tenant('luis', 'Luis')));
     $second->assertSee('Shop Luis');
 });
+it('signs in at the frontend, which is another server', function () {
+    $page = visit($this->frontendUrl('/start'))->assertSee('Front /start')->assertSeeIn('#member', 'nobody');
+    $this->signInThroughFrontend($page, $this->member('ana@example.test'));
+    $page->navigate($this->frontendUrl('/orders'))->assertPathIs('/orders')->assertSee('Front /orders')->assertSeeIn('#member', 'ana@example.test');
+    $page->navigate('/orders')->assertSeeIn('#total', '0')->assertDontSee('Front');
+});

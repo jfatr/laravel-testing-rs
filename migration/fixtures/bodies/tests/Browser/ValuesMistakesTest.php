@@ -50,7 +50,6 @@ it('takes a parameter that a loop writes for null', function () {
 it('gives another first page to a method', function () {
     $this->checkBoth(visit('/first'), visit('/second'));
 });
-// Stays in PHP: the method writes a private property.
 it('loses a private value of the test case', function () {
     $page = visit('/orders');
     $this->openOnce($page);

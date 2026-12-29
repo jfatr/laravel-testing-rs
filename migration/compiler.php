@@ -1570,8 +1570,8 @@ final class PestCompiler
             $this->assignLocal($target->var->name,$pair.'.get(&Int(1))?');
             return $pair.'.get(&Int(0))?';
         }
-        if (called($x,['array_pop','array_shift','array_push','array_unshift','shuffle','data_set','data_forget'])) {
-            $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','data_set','data_forget'],true) ? count($x->args) : 1);
+        if (called($x,['array_pop','array_shift','array_push','array_unshift','array_splice','shuffle','data_set','data_forget'])) {
+            $args = argsOf($x,in_array((string)$x->name,['array_push','array_unshift','array_splice','data_set','data_forget'],true) ? count($x->args) : 1);
             $target = array_shift($args);
             must($target instanceof E\Variable && is_string($target->name),$x,'local list target');
             $values = array_map($this->value(...),$args);
@@ -2951,8 +2951,9 @@ final class PestCompiler
         }
         if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
         if ($x instanceof S\String_) {
-            if (!preg_match('//u',$x->value) || preg_match('/[\x00-\x1f]/',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
-            return 'text('.quoteRs(lit($x)).')';
+            // Lines and tabs are written as they are in a string of Rust: a script of the browser has many.
+            if (!preg_match('//u',$x->value) || preg_match('/[^\P{Cc}\t\n\r\x7f-\x{9f}]/u',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
+            return 'text('.quoteRs($x->value).')';
         }
         if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
@@ -5441,7 +5442,7 @@ final class PestCompiler
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $this->caseBody = $body;
-        $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
+        $this->inlineTables = $this->tableChoices = $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
         $this->pageReturn = $this->returnedPage = null;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
@@ -5838,7 +5839,7 @@ final class PestCompiler
                 static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof E\PropertyFetch &&
                     $node->name->var instanceof E\Variable && $node->name->var->name==='this' &&
                     $node->name->name instanceof Identifier && str_starts_with((string)$node->name->name,'assert'));
-            must($this->checks > $setupChecks || $setupCallback,$x,'no assertions');
+            must($this->checks > $setupChecks || $setupCallback || $this->waitsForPage($body->stmts),$x,'no assertions');
             // Checks inside a branch may not run in every dataset. Mock expectations still count.
             $mocks = (new PhpParser\NodeFinder)->findFirst($invoked,static fn($node)=>$node instanceof E\MethodCall &&
                 $node->name instanceof Identifier && in_array((string)$node->name,['shouldReceive','expects'],true));
