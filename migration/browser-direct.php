@@ -107,7 +107,7 @@ trait BrowserDirectEngine
         if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
-        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
+        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions(),...($this->portable ? self::dataFunctions() : [])]);
         $missing=array_values(array_unique(array_filter($used[1],static fn($name)=>!isset($known[$name]))));
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";

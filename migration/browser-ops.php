@@ -66,6 +66,7 @@ trait BrowserOperations
     private function field(E $selector): string
     {
         $selector=$this->argument($selector);
+        if ($selector instanceof S\String_ && self::isLate($selector->value)) return 'browser_field(&tab,'.quoteRs($selector->value).').await?';
         if (!$selector instanceof S\String_ && $this->written!==null) return 'browser_field(&tab,&'.$this->computed($selector).').await?';
         $name=lit($selector);
         if (explicitBrowserSelector($name)) return $this->target($selector);
@@ -260,14 +261,24 @@ trait BrowserOperations
     // Pest repeats a check until it holds or its time ends: a page renders after the request ends.
     private function operation(E\MethodCall $call, string $handle, callable $value): string
     {
+        if ($this->portable) {
+            [$call,$late]=$this->lateArguments($call,$value);
+            $step=$this->stepCode($call,$handle,$value);
+            if ($late!=='') $step=$this->withLate($step,$call);
+            return $late.(self::isCheck($step) ? $this->untilHeld($step) : $step);
+        }
         $outer=$this->written;
         $this->written=[];
         try {
             $step=$this->stepCode($call,$handle,$value);
             if ($this->written) return $this->withValues($step,$value);
         } finally { $this->written=$outer; }
-        if (!preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)) return $step;
-        return $this->untilHeld($step);
+        return self::isCheck($step) ? $this->untilHeld($step) : $step;
+    }
+
+    private static function isCheck(string $step): bool
+    {
+        return preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)===1;
     }
 
     private function withValues(string $step, callable $value): string
@@ -284,7 +295,7 @@ trait BrowserOperations
                 '_ => return Err("expected a text or a number for the browser".into()) }' : 'browser_string('.$code.')?').'; ';
             $own.='let '.$id.' = _'.$id.'.clone(); ';
         }
-        $isCheck=preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step);
+        $isCheck=self::isCheck($step);
         return '{ '.$given.($isCheck ? $this->untilHeld($own.$step) : $own.$step).' }';
     }
 

@@ -2,7 +2,10 @@
 // The tables that the models use: any schema of any connection, on PostgreSQL, SQLite, MySQL and MariaDB.
 // Every column says its type by PostgreSQL's name for it, whatever the database.
 use Illuminate\Database\Connection;
+use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations as R;
+use Illuminate\Support\Str;
 
 trait Tables
 {
@@ -92,6 +95,38 @@ trait Tables
             in_array($name, ['json','jsonb'], true)=>'json', in_array($name, ['blob','tinyblob','mediumblob','longblob','binary','varbinary'], true)=>'bytea',
             $name==='inet'=>'inet', default=>$type,
         };
+    }
+
+    // SQLite has no type for a UUID: it is the key that a model with HasUuids makes, and the column of a relation that keeps one.
+    private function uuids(): void
+    {
+        $refers = [];
+        foreach ($this->models as $class=>$m) {
+            if ($m['model']->getConnection()->getDriverName()!=='sqlite') continue;
+            if (in_array(HasUuids::class, class_uses_recursive($class), true) && Str::isUuid($m['model']->newUniqueId()))
+                if (in_array($m['key'], $m['model']->uniqueIds(), true) && $m['columns'][$m['key']]->udt_name==='varchar') $m['columns'][$m['key']]->udt_name = 'uuid';
+            foreach ($this->built($class) as $relation) {
+                if (!$relation instanceof R\Relation || !($other=$this->models[$relation->getRelated()::class] ?? null)) continue;
+                $pivot = $relation instanceof R\BelongsToMany ? $this->located($m['model']->getConnection(), $relation->getTable())['columns'] ?? [] : [];
+                foreach (match (true) {
+                    $relation instanceof R\MorphTo=>[],
+                    $relation instanceof R\BelongsTo=>[[$m['columns'][$relation->getForeignKeyName()] ?? null,$other['columns'][$relation->getOwnerKeyName()] ?? null]],
+                    $relation instanceof R\HasOneOrMany=>[[$other['columns'][$relation->getForeignKeyName()] ?? null,$m['columns'][$relation->getLocalKeyName()] ?? null]],
+                    $relation instanceof R\BelongsToMany=>[[$pivot[$relation->getForeignPivotKeyName()] ?? null,$m['columns'][$relation->getParentKeyName()] ?? null],
+                        [$pivot[$relation->getRelatedPivotKeyName()] ?? null,$other['columns'][$relation->getRelatedKeyName()] ?? null]],
+                    default=>[],
+                } as [$column,$key]) if ($column && $key && $column->udt_name==='varchar') $refers[spl_object_id($column)][] = [$column,$key];
+            }
+        }
+        // One that keeps the key of several models is a UUID when all of them are.
+        do {
+            $isChanged = false;
+            foreach ($refers as $id=>$pairs) if (!array_any($pairs, static fn($pair)=>$pair[1]->udt_name!=='uuid')) {
+                $pairs[0][0]->udt_name = 'uuid';
+                unset($refers[$id]);
+                $isChanged = true;
+            }
+        } while ($isChanged);
     }
 
     // The columns of a table as its connection finds it, or null: [schema, columns, unique, keys].
