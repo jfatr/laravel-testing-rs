@@ -377,7 +377,8 @@ Tests with `LARAVEL_TEST_BROWSER_SERVER=case` and tests that sign in through a
 Three things differ. Text that is no date fails when filled into a date field, which
 Playwright empties. A file attached to a text field fails, where Playwright does
 nothing. Screenshots don't stop the animations inside frames.
-`LARAVEL_BROWSER_CHROME` names another Chrome. `--reuse-browser` and
+`LARAVEL_BROWSER_CHROME` names another Chrome, and `LARAVEL_TEST_BROWSER=blood` runs
+them on [another browser](#a-quick-pass-on-blood-browser). `--reuse-browser` and
 `--prewarm-browser` start the Chromium of Playwright only.
 
 Run any `migration/verify-browser*.sh` or `verify-webpage.sh` with the variable
@@ -385,6 +386,53 @@ set to check the fixtures on it. `verify-browser-shop.sh` compares both engines
 and Pest by itself, with page objects that build their selectors, and
 `verify-browser-roles.sh /path/to/vendor/autoload.php` does with role sign-ins, with
 and without a server for each case.
+
+#### A quick pass on Blood Browser
+
+[Blood Browser](https://github.com/context-dot-dev/blood-browser) is a small new
+browser. The tests of the direct engine take about half the time on it, and a
+fifth of the CPU, which helps while you write them. It isn't Chrome, it is days
+old and nobody has audited it, so a pass on it is never final: **run the tests on
+Chrome before a merge**.
+
+You choose it when the tests run, not when you migrate them. The same binary runs
+on both:
+
+```bash
+export LARAVEL_BROWSER_BLOOD=$HOME/blood/blood-browser
+LARAVEL_TEST_BROWSER=blood cargo test --test shop
+LARAVEL_TEST_BROWSER=blood cargo laravel-test --suite shop --backend php --retry-on-chrome
+cargo test --test shop
+```
+
+- `LARAVEL_TEST_BROWSER` is `chrome`, the default, or `blood`. Any other value is
+  an error, and so is a program that doesn't say that it is Blood Browser.
+- The output says which browser the tests ran on, with its version. Tests that
+  the translator left on Playwright always run on its Chromium.
+- `--retry-on-chrome` runs again on Chrome the tests that failed on Blood Browser,
+  and takes that result. The others that passed there still haven't seen Chrome.
+- The direct engine makes up for what Blood Browser is known to get wrong, such as
+  clicks on what a `clip-path` cuts away. Where it can't, the test fails and says to run
+  it on Chrome. See [the comparison](https://github.com/jfatr/laravel-browser-rs/blob/main/benches/engines/BLOOD.md).
+- Pictures differ, in their fonts above all. Don't make reference screenshots with it.
+
+Nothing downloads it. Take the program for your system from
+[its releases](https://github.com/context-dot-dev/blood-browser/releases) and check
+it before you run it. The direct engine was checked with 0.1.12, so keep to that version:
+
+```bash
+mkdir -p ~/blood && cd ~/blood
+from=https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.12
+curl -fLO $from/blood-browser-linux-x64.gz -O $from/SHA256SUMS
+grep ' blood-browser-linux-x64.gz$' SHA256SUMS | sha256sum -c && gunzip blood-browser-linux-x64.gz
+mv blood-browser-linux-x64 blood-browser && chmod +x blood-browser
+```
+
+`SHA256SUMS` comes from the same place as the program: it shows that the download is
+whole, not that the program is safe. The programs for Arm64 and for macOS are
+`blood-browser-linux-arm64.gz` and `blood-browser-macos-arm64.gz`; on macOS check with
+`shasum -a 256 -c`. `LARAVEL_BROWSER_BLOOD` can name a script that starts it with
+fewer rights. `migration/verify-browser-blood.sh` checks both browsers with cases that must fail.
 
 #### Role adapters on the direct engine
 

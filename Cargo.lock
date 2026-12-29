@@ -1684,8 +1684,7 @@ dependencies = [
 [[package]]
 name = "laravel-browser-rs"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c747d0ff1a0284247ba258e15d40b88e307ea3c4ca65397c048f305673e7b00"
+source = "git+https://github.com/jfatr/laravel-browser-rs?rev=151e3cf5495a791d954192703cfde1804c6f3e2f#151e3cf5495a791d954192703cfde1804c6f3e2f"
 dependencies = [
  "axum",
  "base64",

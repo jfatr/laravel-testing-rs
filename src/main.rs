@@ -8,9 +8,17 @@ mod suite;
 mod tia;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use laravel_browser::SharedChromium;
+use laravel_testing::pool::Pool;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Instant};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +59,9 @@ struct Args {
     /// Start a fresh Chromium alongside the PHP pool for each browser round.
     #[arg(long, conflicts_with_all = ["pest", "reuse_browser"])]
     prewarm_browser: bool,
+    /// Run again on Chrome the tests that fail on Blood Browser, and take that result.
+    #[arg(long, conflicts_with = "pest")]
+    retry_on_chrome: bool,
     /// One-based partition, for example 1/4.
     #[arg(long, conflicts_with = "pest")]
     shard: Option<String>,
@@ -168,6 +179,11 @@ fn main() -> Result<()> {
     ensure!(
         !a.reuse_browser || a.repeat > 1,
         "--reuse-browser requires --repeat of at least 2"
+    );
+    let quick = laravel_testing::direct::is_quick().map_err(anyhow::Error::msg)?;
+    ensure!(
+        quick || !a.retry_on_chrome,
+        "--retry-on-chrome requires LARAVEL_TEST_BROWSER=blood"
     );
     let tia = a.tia || cfg.tia;
     ensure!(
@@ -306,6 +322,14 @@ fn main() -> Result<()> {
             let junit = scratch.path().join("pest.xml");
             let timing = scratch.path().join("timing.jsonl");
             std::fs::File::create(&timing)?;
+            let rust_tests = |names: &[&str]| {
+                let mut c = Command::new(&exe);
+                c.env("LARAVEL_TEST_TIMINGS", &timing)
+                    .arg("--exact")
+                    .args(names);
+                c.arg(format!("--test-threads={threads}"));
+                c
+            };
             let mut cmd = if runner == "pest" {
                 let mut c = Command::new("php");
                 c.current_dir(a.pest.as_ref().unwrap())
@@ -319,27 +343,19 @@ fn main() -> Result<()> {
                 }
                 c
             } else {
-                let mut c = Command::new(&exe);
-                c.env("LARAVEL_TEST_TIMINGS", &timing)
-                    .arg("--exact")
-                    .args(&selected);
-                c.arg(format!("--test-threads={threads}"));
-                c
+                rust_tests(&selected)
             };
             let t = Instant::now();
             let warm_browser = browser.is_some();
             let warm_pool = retained.is_some();
             let need_browser = (a.reuse_browser || a.prewarm_browser) && !warm_browser;
             let need_pool = runner == "rust-runner" && pool_size > 0 && !warm_pool;
-            let launch = || {
-                startup::timed(|| {
-                    laravel_browser::SharedChromium::launch().context("starting Chromium")
-                })
-            };
+            let launch =
+                || startup::timed(|| SharedChromium::launch().context("starting Chromium"));
             let provision = || {
                 startup::timed(|| {
                     if octane {
-                        laravel_testing::pool::Pool::octane(
+                        Pool::octane(
                             &a.octane_path,
                             pool_size,
                             &a.database,
@@ -347,7 +363,7 @@ fn main() -> Result<()> {
                             a.max_requests,
                         )
                     } else {
-                        laravel_testing::pool::Pool::start(&config.php, pool_size)
+                        Pool::start(&config.php, pool_size)
                     }
                 })
             };
@@ -374,19 +390,49 @@ fn main() -> Result<()> {
                 }
                 _ => {}
             }
-            if let Some(browser) = browser.as_mut() {
-                browser.attach(&mut cmd)?;
-            }
-            cmd.env_remove("LARAVEL_TEST_POOL_DIR");
-            cmd.env_remove("CHECK_REDIS");
-            if a.redis {
-                cmd.env("CHECK_REDIS", "1");
-            }
-            if let Some(pool) = &pool {
-                pool.attach(&mut cmd);
-            }
+            let attach =
+                |cmd: &mut Command, browser: &mut Option<SharedChromium>, pool: Option<&Pool>| {
+                    if let Some(browser) = browser {
+                        browser.attach(cmd)?;
+                    }
+                    cmd.env_remove("LARAVEL_TEST_POOL_DIR");
+                    cmd.env_remove("CHECK_REDIS");
+                    if a.redis {
+                        cmd.env("CHECK_REDIS", "1");
+                    }
+                    if let Some(pool) = pool {
+                        pool.attach(cmd);
+                    }
+                    anyhow::Ok(())
+                };
+            attach(&mut cmd, &mut browser, pool.as_ref())?;
             let startup_s = t.elapsed().as_secs_f64();
-            let result = cmd.output()?;
+            let mut result = cmd.output()?;
+            let mut passed = told(&result);
+            let mut on_chrome = vec![];
+            if a.retry_on_chrome && !result.status.success() {
+                // A test says beside its time that it opened a page on Blood Browser.
+                let quick: BTreeSet<_> = timings(&timing)?
+                    .into_iter()
+                    .filter_map(|(name, _, quick)| quick.then_some(name))
+                    .collect();
+                on_chrome.extend(
+                    (selected.iter().copied())
+                        .filter(|name| quick.contains(*name) && !passed.contains(*name)),
+                );
+            }
+            if !on_chrome.is_empty() {
+                eprintln!("Again on Chrome: {}", on_chrome.join(", "));
+                let mut again = rust_tests(&on_chrome);
+                attach(&mut again, &mut browser, pool.as_ref())?;
+                again.env("LARAVEL_TEST_BROWSER", "chrome");
+                let ended = again.output()?;
+                passed.extend(told(&ended));
+                // The others that failed are not on Blood Browser, and stay as they are.
+                if selected.iter().all(|name| passed.contains(*name)) {
+                    result = ended;
+                }
+            }
             if let Some(pool) = pool.as_mut() {
                 pool.check()?;
             }
@@ -402,18 +448,12 @@ fn main() -> Result<()> {
             }
             let elapsed = t.elapsed().as_secs_f64();
             let mut durations = BTreeMap::<String, f64>::new();
-            for line in std::fs::read_to_string(&timing)?.lines() {
-                let (name, seconds): (String, f64) = serde_json::from_str(line)?;
+            let mut on_blood = 0;
+            for (name, seconds, quick) in timings(&timing)? {
+                on_blood += usize::from(quick);
                 durations.insert(name, seconds);
             }
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            print!("{stdout}");
-            eprint!("{}", String::from_utf8_lossy(&result.stderr));
             let mut ok = result.status.success();
-            let passed: BTreeSet<_> = stdout
-                .lines()
-                .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
-                .collect();
             let count = if runner == "pest" {
                 let manifest = format!("tests/{}.rs.json", cfg.suite);
                 migration::extract(scratch.path())?;
@@ -427,7 +467,8 @@ fn main() -> Result<()> {
                 ok &= check.success();
                 ok.then_some(selected.len())
             } else {
-                ok &= passed.len() == selected.len() && selected.iter().all(|n| passed.contains(n));
+                ok &=
+                    passed.len() == selected.len() && selected.iter().all(|n| passed.contains(*n));
                 if ok {
                     for (name, elapsed) in &durations {
                         case_times.entry(name.clone()).or_default().push(*elapsed);
@@ -440,8 +481,14 @@ fn main() -> Result<()> {
                 times.entry(runner).or_default().push(elapsed);
             }
             eprintln!("{} {runner} {elapsed:.3}s ok={ok}", round + 1);
+            if on_blood > 0 {
+                eprintln!(
+                    "{on_blood} tests on Blood Browser, {} of them again on Chrome. Chrome decides before a merge.",
+                    on_chrome.len()
+                );
+            }
             records.push(
-                json!({"round":round+1,"runner":runner,"browser_start_s":browser_start_s,"warm_browser":warm_browser,"pool_start_s":pool_start_s,"startup_s":startup_s,"parallel_start":need_browser && need_pool,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"case_seconds":durations,"warm":warm_pool}),
+                json!({"round":round+1,"runner":runner,"browser_start_s":browser_start_s,"warm_browser":warm_browser,"pool_start_s":pool_start_s,"startup_s":startup_s,"parallel_start":need_browser && need_pool,"seconds":elapsed,"passed":count,"ok":ok,"passed_names":passed,"on_blood":on_blood,"again_on_chrome":on_chrome,"case_seconds":durations,"warm":warm_pool}),
             );
         }
     }
@@ -469,6 +516,31 @@ fn main() -> Result<()> {
     }
     ensure!(success, "failed or incomplete run");
     Ok(())
+}
+
+/// Show what the tests said, and give the names of those that passed.
+fn told(result: &std::process::Output) -> BTreeSet<String> {
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&result.stderr));
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What each test left when it ended: its name, how many seconds it took and whether it was on Blood Browser.
+fn timings(path: &Path) -> Result<Vec<(String, f64, bool)>> {
+    std::fs::read_to_string(path)?
+        .lines()
+        .map(|line| {
+            let row: Value = serde_json::from_str(line)?;
+            let name = row[0].as_str().context("a timing without a name")?;
+            let seconds = row[1].as_f64().context("a timing without seconds")?;
+            Ok((name.to_owned(), seconds, row[2] == true))
+        })
+        .collect()
 }
 
 /// The tests of a suite, from what its binary lists.

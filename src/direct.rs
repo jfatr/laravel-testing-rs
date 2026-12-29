@@ -2,7 +2,8 @@
 //!
 //! With `LARAVEL_TEST_BROWSER_ENGINE=direct`, the translator writes the tests whose every operation is
 //! here against this module instead of `laravel_browser`, and leaves the others on Playwright. What is
-//! missing here doesn't compile: nothing falls back while a test runs.
+//! missing here doesn't compile: nothing falls back while a test runs. Which browser it drives is chosen
+//! then, by `chosen.rs`.
 //!
 //! The waits are those of `browser.rs` and `browser_probe.rs`, over an engine that answers each read
 //! from one document, so a navigation can't leave half a read.
@@ -16,9 +17,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+mod chosen;
 mod session;
 mod url;
 
+#[doc(hidden)]
+pub use chosen::is_quick;
+pub(crate) use chosen::was_quick;
 pub use session::{APIRequestContext, APIResponse, BrowserContext, Session, WebStorage};
 
 // A role adapter names the crate from the root of the tests too.
@@ -165,11 +170,7 @@ impl TestApp {
                 let mut options = engine::ContextOptions::default();
                 options.proxy = proxy.as_ref().map(|proxy| proxy.url().to_owned());
                 let through = options.proxy.clone();
-                let context = async {
-                    engine::Browser::shared()?
-                        .context_with(&base, options)
-                        .await
-                };
+                let context = async { chosen::browser().await?.context_with(&base, options).await };
                 let context = context
                     .await
                     .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));

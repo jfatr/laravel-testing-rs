@@ -69,7 +69,8 @@ path = "src/main.rs"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite"] }
-laravel-browser-rs = { version = "0.5.1", features = ["direct-chrome"] }
+# Until a release has `Browser::launch_blood`.
+laravel-browser-rs = { version = "0.5.1", git = "https://github.com/jfatr/laravel-browser-rs", rev = "151e3cf5495a791d954192703cfde1804c6f3e2f", features = ["direct-chrome"] }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
 tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
 tempfile = "3"

@@ -437,6 +437,7 @@ pub mod observations;
 pub struct Timer(Option<(std::path::PathBuf, String, std::time::Instant)>);
 impl Timer {
     pub fn start(module: &str, side: &str) -> Self {
+        direct::was_quick();
         Self(std::env::var_os("LARAVEL_TEST_TIMINGS").map(|path| {
             let (_, name) = module.split_once("::").expect("scenario module");
             (
@@ -455,7 +456,11 @@ impl Drop for Timer {
             static WRITER: Mutex<()> = Mutex::new(());
             let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
-                let _ = writeln!(file, "{}", serde_json::json!([name, elapsed]));
+                let _ = writeln!(
+                    file,
+                    "{}",
+                    serde_json::json!([name, elapsed, direct::was_quick()])
+                );
             }
         }
     }
