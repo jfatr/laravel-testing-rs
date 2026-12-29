@@ -23,14 +23,31 @@ const MOST: usize = 64;
 /// Make `cargo` compile the file of `suite` in parts, when it is large enough.
 pub fn cargo(command: &mut Command, suite: &str) -> Result<()> {
     let source = fs::read_to_string(format!("tests/{suite}.rs")).unwrap_or_default();
-    if env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
-        && cut(&source).is_some_and(|pieces| pieces.size() >= 2 * PART)
-    {
+    if !has_wrapper() && cut(&source).is_some_and(|pieces| pieces.size() >= 2 * PART) {
         command
             .env("RUSTC_WORKSPACE_WRAPPER", env::current_exe()?)
             .env(SUITE, suite);
     }
     Ok(())
+}
+
+/// Whether the project has a wrapper of its own, which this one would replace.
+fn has_wrapper() -> bool {
+    let named = |name| env::var_os(name).is_some();
+    let here = env::current_dir().unwrap_or_default();
+    let home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")));
+    named("RUSTC_WORKSPACE_WRAPPER")
+        || named("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        || here
+            .ancestors()
+            .map(|folder| folder.join(".cargo"))
+            .chain(home)
+            .flat_map(|folder| [folder.join("config.toml"), folder.join("config")])
+            .any(|file| {
+                fs::read_to_string(file).is_ok_and(|text| text.contains("rustc-workspace-wrapper"))
+            })
 }
 
 /// The exit code when cargo called this program as the wrapper of rustc.
@@ -124,70 +141,216 @@ fn cut(source: &str) -> Option<Pieces> {
     })
 }
 
-/// The runtime as a library: what its cases reached from inside is public.
-fn public(runtime: &str) -> String {
-    let mut code = String::with_capacity(runtime.len() + 20_000);
-    let (mut fixed, mut fields) = (false, false);
-    for line in runtime.lines() {
-        // The library has its own.
-        if line.starts_with("#![") {
+/// Each line of the code, with how many brackets are open where it starts: none for one that
+/// starts inside a text or a comment.
+fn lines(code: &str) -> Vec<(Option<usize>, &str)> {
+    let bytes = code.as_bytes();
+    let (mut lines, mut start, mut opened) = (Vec::new(), 0, Some(0));
+    let (mut at, mut depth) = (0, 0_usize);
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        let in_word = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let hashes = rest[1..].iter().take_while(|b| **b == b'#').count();
+        let raw = rest[0] == b'r'
+            && rest.get(1 + hashes) == Some(&b'"')
+            && (!in_word
+                || matches!(bytes[at - 1], b'b' | b'c')
+                    && !(at > 1
+                        && (bytes[at - 2].is_ascii_alphanumeric() || bytes[at - 2] == b'_')));
+        // The bytes that are not code from here.
+        let skipped = if rest.starts_with(b"//") {
+            rest.iter().take_while(|b| **b != b'\n').count()
+        } else if rest.starts_with(b"/*") {
+            let (mut end, mut open) = (2, 1);
+            while open > 0 && end < rest.len() {
+                match &rest[end..] {
+                    [b'/', b'*', ..] => (open, end) = (open + 1, end + 2),
+                    [b'*', b'/', ..] => (open, end) = (open - 1, end + 2),
+                    _ => end += 1,
+                }
+            }
+            end
+        } else if raw {
+            let close = format!("\"{}", "#".repeat(hashes));
+            let from = hashes + 2;
+            rest[from..]
+                .windows(close.len())
+                .position(|end| end == close.as_bytes())
+                .map_or(rest.len(), |end| from + end + close.len())
+        } else if rest[0] == b'"' {
+            let mut end = 1;
+            while end < rest.len() && rest[end] != b'"' {
+                end += if rest[end] == b'\\' { 2 } else { 1 };
+            }
+            end + 1
+        } else if rest.starts_with(b"'\\") {
+            3 + rest[3.min(rest.len())..]
+                .iter()
+                .take_while(|b| **b != b'\'')
+                .count()
+                + 1
+        } else if rest[0] == b'\'' {
+            // A character, or the name of a lifetime.
+            let one = code[at + 1..].chars().next().map_or(0, char::len_utf8);
+            if rest.get(1 + one) == Some(&b'\'') {
+                one + 2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        if skipped > 0 {
+            let end = (at + skipped).min(bytes.len());
+            for line in at..end {
+                if bytes[line] == b'\n' {
+                    lines.push((opened, &code[start..line]));
+                    (start, opened) = (line + 1, None);
+                }
+            }
+            at = end;
             continue;
         }
+        match rest[0] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b'\n' => {
+                lines.push((opened, &code[start..at]));
+                (start, opened) = (at + 1, Some(depth));
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    if start < code.len() {
+        lines.push((opened, &code[start..]));
+    }
+    lines
+}
+
+/// The runtime as a library: what its cases reached from inside is public.
+fn public(runtime: &str) -> String {
+    #[derive(PartialEq)]
+    enum Inside {
+        Struct,
+        Impl,
+        // The items of a trait have its visibility.
+        Other,
+    }
+    const ITEMS: [&str; 10] = [
+        "async fn ",
+        "fn ",
+        "struct ",
+        "enum ",
+        "const ",
+        "static ",
+        "type ",
+        "trait ",
+        "mod ",
+        "use ",
+    ];
+    let mut code = String::with_capacity(runtime.len() + 20_000);
+    let mut inside = Inside::Other;
+    // How many modules are open: their items are written as those of the runtime.
+    let mut modules = 0;
+    for (depth, whole) in lines(runtime) {
+        let line = whole.trim_start();
+        let space = &whole[..whole.len() - line.len()];
         let starts = |words: &[&str]| words.iter().any(|word| line.starts_with(word));
-        if !line.is_empty() && !line.starts_with([' ', '}', ')']) {
-            // The items of a trait have its visibility.
-            fixed = line.starts_with("impl") && line.contains(" for ")
-                || starts(&["trait ", "pub trait "]);
-            fields = starts(&["struct ", "pub struct ", "pub(super) struct "]);
-        }
-        let item = [
-            "async fn ",
-            "fn ",
-            "struct ",
-            "enum ",
-            "const ",
-            "static ",
-            "type ",
-            "trait ",
-            "mod ",
-            "use ",
-        ];
-        let method = ["    async fn ", "    fn ", "    const "];
-        let field = || {
-            line.strip_prefix("    ")
-                .and_then(|line| line.split_once(": "))
-                .is_some_and(|(name, _)| {
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b"_0123456789".contains(&b))
-                })
-        };
-        let mut line = if starts(&item) {
-            format!("pub {line}")
-        } else if starts(&["macro_rules! "]) {
-            format!("#[macro_export]\n{line}")
-        } else if let Some(rest) = line
+        let near = line
             .strip_prefix("pub(super) ")
-            .or(line.strip_prefix("pub(crate) "))
-        {
-            format!("pub {rest}")
-        } else if starts(&method) && !fixed || fields && field() {
-            format!("    pub {}", &line[4..])
-        } else {
-            line.to_owned()
-        };
-        // struct CaseDirectory(std::path::PathBuf);
-        if line.starts_with("pub struct ")
-            && let Some(at) = line.find('(')
-            && !line[at + 1..].starts_with("pub")
-        {
-            line.insert_str(at + 1, "pub ");
+            .or(line.strip_prefix("pub(crate) "));
+        let mut written = whole.to_owned();
+        if depth == Some(modules) {
+            // The library has its own.
+            if modules == 0 && starts(&["#!["]) {
+                continue;
+            }
+            if !line.is_empty() && !line.starts_with(['}', ')', '{']) && !starts(&["where"]) {
+                inside = if near
+                    .unwrap_or(line)
+                    .trim_start_matches("pub ")
+                    .starts_with("struct ")
+                {
+                    Inside::Struct
+                } else if starts(&["impl"]) && !line.contains(" for ") {
+                    Inside::Impl
+                } else {
+                    Inside::Other
+                };
+            }
+            if starts(&ITEMS) {
+                written = format!("{space}pub {line}");
+            } else if starts(&["macro_rules! "]) {
+                written = format!("#[macro_export]\n{whole}");
+            } else if let Some(rest) = near {
+                written = format!("{space}pub {rest}");
+            }
+            if near
+                .unwrap_or(line)
+                .trim_start_matches("pub ")
+                .starts_with("mod ")
+                && line.ends_with('{')
+            {
+                modules += 1;
+            } else if modules > 0 && line.starts_with('}') {
+                modules -= 1;
+            }
+            // struct CaseDirectory(std::path::PathBuf);
+            if inside == Inside::Struct
+                && let Some(at) = written.find('(')
+                && !written[at + 1..].starts_with("pub")
+            {
+                written.insert_str(at + 1, "pub ");
+            }
+        } else if depth == Some(modules + 1) && inside != Inside::Other {
+            let field = line.split_once(": ").is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b"_0123456789".contains(&b))
+            });
+            if let Some(rest) = near {
+                written = format!("{space}pub {rest}");
+            } else if inside == Inside::Impl && starts(&["async fn ", "fn ", "const "])
+                || inside == Inside::Struct && field
+            {
+                written = format!("{space}pub {line}");
+            }
         }
-        code.push_str(&line);
+        code.push_str(&written);
         code.push('\n');
     }
     code
+}
+
+/// The cases as the module of a library: their functions had the visibility of the program.
+fn called(cases: &str) -> String {
+    let mut code = String::with_capacity(cases.len() + 1000);
+    for (depth, line) in lines(cases) {
+        match line.strip_prefix("pub(crate) ") {
+            Some(rest) if depth == Some(0) => code.push_str(&format!("pub {rest}")),
+            _ => code.push_str(line),
+        }
+        code.push('\n');
+    }
+    code
+}
+
+/// What the compiler read for a library, from the list that it writes: the files and the variables.
+fn inputs(list: &str) -> (Vec<String>, Vec<String>) {
+    let files = list
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_suffix(':'))
+        .map(|file| file.replace("\\ ", " "))
+        .collect();
+    let variables = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("# env-dep:"))
+        .map(|one| one.split('=').next().unwrap_or(one).to_owned())
+        .collect();
+    (files, variables)
 }
 
 /// Each test file goes to the part that its name says, so a change of one leaves the other parts
@@ -278,6 +441,17 @@ impl<'a> Program<'a> {
                 shared.push(arg.clone());
             }
         }
+        // Cargo gives the folder of what a dependency depends on, and only the file of the
+        // dependency. A part reaches them through the runtime.
+        let folders: BTreeSet<_> = self
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--extern")
+            .filter_map(|pair| Path::new(pair[1].split_once('=')?.1).parent())
+            .collect();
+        for folder in folders {
+            shared.push(format!("-Ldependency={}", folder.display()));
+        }
         shared.push("-Cstrip=symbols".into());
         shared
     }
@@ -323,11 +497,9 @@ impl<'a> Program<'a> {
                 code: "#![forbid(unsafe_code)]\n#![allow(warnings)]\n".into(),
                 externs: Vec::new(),
             });
-            // Its functions have the visibility of the program.
-            let code =
-                format!("\n{}", one.code).replace("\npub(crate) async fn ", "\npub async fn ");
+            let code = called(&one.code);
             part.code.push_str(&format!(
-                "pub mod {} {{\n#[allow(unused_imports)]\nuse ::{}::*;{code}\n}}\n",
+                "pub mod {} {{\n#[allow(unused_imports)]\nuse ::{}::*;\n{code}}}\n",
                 one.file, one.runtime
             ));
             if !part.externs.contains(&one.runtime) {
@@ -358,7 +530,7 @@ impl<'a> Program<'a> {
                                 if done.is_err() {
                                     next.store(libraries.len(), Ordering::Relaxed);
                                 }
-                                keys.lock().unwrap().insert(done?);
+                                keys.lock().unwrap().extend(done?);
                             }
                             Ok(())
                         })
@@ -376,7 +548,8 @@ impl<'a> Program<'a> {
         let keys = keys.into_inner().unwrap();
         for entry in fs::read_dir(&cache)?.flatten() {
             if !keys.contains(entry.file_name().to_string_lossy().as_ref()) {
-                let _ = fs::remove_dir_all(entry.path());
+                let path = entry.path();
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
             }
         }
         Ok(true)
@@ -407,7 +580,7 @@ impl<'a> Program<'a> {
         Ok(hash.finalize().to_vec())
     }
 
-    /// Compile a library, or take it from the cache. Its key.
+    /// Compile a library, or take it from the cache. The names that it has in the cache.
     fn library(
         &self,
         one: &Library,
@@ -415,44 +588,80 @@ impl<'a> Program<'a> {
         cache: &Path,
         shared: &[String],
         base: &[u8],
-    ) -> Result<String> {
+    ) -> Result<[String; 2]> {
         let source = self.sources().join(format!("{}.rs", one.name));
         fs::write(&source, &one.code)?;
         let library = work.join(format!("lib{}.rlib", one.name));
+        let list = work.join(format!("{}.d", one.name));
         let mut hash = Sha256::new();
         hash.update(base);
         hash.update(one.code.as_bytes());
         for name in &one.externs {
             hash.update(digest(&work.join(format!("lib{name}.rlib")))?.as_bytes());
         }
-        let key: String = hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let entry = cache.join(&key[..32]);
-        // What a file of the project gives to it can change alone.
-        let is_kept = !one.code.contains("include!(");
-        if is_kept && reuse(&entry, &key, &library).is_some() {
-            return Ok(key[..32].to_owned());
+        let code = text(hash);
+        // What the compiler read for this code the last time: its files and variables can change alone.
+        let known = cache.join(format!("{}.d", &code[..32]));
+        let names = |key: &str| [key[..32].to_owned(), format!("{}.d", &code[..32])];
+        if let Ok(read) = fs::read_to_string(&known) {
+            let key = self.key(&code, &read);
+            if reuse(&cache.join(&key[..32]), &key, &library).is_some() {
+                fs::write(&list, read)?;
+                return Ok(names(&key));
+            }
         }
+        let started = std::time::SystemTime::now();
         let mut command = Command::new(self.rustc);
         command
             .args(shared)
             .args(["--crate-type=rlib", "--crate-name", &one.name])
-            .arg(format!("-Cmetadata={}", &key[..16]))
+            .arg(format!("-Cmetadata={}", &code[..16]))
             .arg(format!(
                 "--emit=dep-info={},link={}",
-                work.join(format!("{}.d", one.name)).display(),
+                list.display(),
                 library.display()
             ));
         self.externs(&mut command, work, &one.externs);
         self.done(&command.arg(&source).output()?, &one.name)?;
-        if is_kept {
+        let read = fs::read_to_string(&list)?;
+        let key = self.key(&code, &read);
+        // One that changed meanwhile may not be what the compiler read.
+        let is_known = inputs(&read).0.iter().all(|file| {
+            self.is_own(file)
+                || fs::metadata(file)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|at| at < started)
+        });
+        if is_known {
             // Without its entry, only the next build compiles it again.
-            let _ = publish(&library, &entry, &format!("{key} {}\n", digest(&library)?));
+            let entry = cache.join(&key[..32]);
+            let _ = publish(&library, &entry, &format!("{key} {}\n", digest(&library)?))
+                .and_then(|()| Ok(fs::write(&known, &read)?));
         }
-        Ok(key[..32].to_owned())
+        Ok(names(&key))
+    }
+
+    /// Whether this wrote the file, from the one of the suite.
+    fn is_own(&self, file: &str) -> bool {
+        Path::new(file).starts_with(&self.home)
+    }
+
+    /// The key of a library, with what is now in all that the compiler read for it.
+    fn key(&self, code: &str, list: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(code.as_bytes());
+        let (files, variables) = inputs(list);
+        for file in files.iter().filter(|file| !self.is_own(file)) {
+            hash.update(format!(
+                "{file}\0{}\0",
+                digest(Path::new(file)).unwrap_or_default()
+            ));
+        }
+        for name in &variables {
+            let value = env::var_os(name).map(|value| value.into_encoded_bytes());
+            hash.update(format!("{name}\0{value:?}\0"));
+        }
+        text(hash)
     }
 
     fn externs(&self, command: &mut Command, work: &Path, names: &[String]) {
@@ -495,7 +704,15 @@ impl<'a> Program<'a> {
             .parent()
             .context("the folder of the suite")?
             .canonicalize()?;
-        let head = head.replace("include!(\"", &format!("include!(\"{}/", folder.display()));
+        let head: String = lines(head)
+            .into_iter()
+            .map(|(depth, line)| match line.strip_prefix("include!(\"") {
+                Some(file) if depth == Some(0) => {
+                    format!("include!(\"{}/{file}\n", folder.display())
+                }
+                _ => format!("{line}\n"),
+            })
+            .collect();
         let source = work.join("program.rs");
         fs::write(&source, head)?;
         let mut command = Command::new(self.rustc);
@@ -540,15 +757,14 @@ impl<'a> Program<'a> {
         };
         let mut texts = vec![program.clone()];
         for name in names {
-            // One that came from the cache has no list: it is made only of the suite.
-            texts.extend(fs::read_to_string(work.join(format!("{name}.d"))).ok());
+            texts.push(fs::read_to_string(work.join(format!("{name}.d")))?);
         }
         let (mut files, mut variables) = (BTreeSet::new(), BTreeSet::new());
         for line in texts.iter().flat_map(|text| text.lines()) {
             if line.starts_with("# env-dep:") {
                 variables.insert(line.to_owned());
             } else if let Some(file) = line.strip_suffix(':')
-                && !Path::new(&file.replace("\\ ", " ")).starts_with(&self.home)
+                && !self.is_own(&file.replace("\\ ", " "))
             {
                 files.insert(file.to_owned());
             }
@@ -571,6 +787,11 @@ impl<'a> Program<'a> {
     }
 }
 
+fn text(hash: Sha256) -> String {
+    let bytes = hash.finalize();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn jobs() -> usize {
     env::var(JOBS)
         .ok()
@@ -583,7 +804,7 @@ fn jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cases, MOST, cut, part_of, public};
+    use super::{Cases, MOST, called, cut, inputs, lines, part_of, public};
 
     const SUITE: &str = r#"include!("support/application.rs");
 mod file_a1 {
@@ -657,6 +878,46 @@ fn two() {}
             written,
             "pub struct Dir(pub std::path::PathBuf);\npub struct Page {\n    pub name: String,\n}\nimpl Page {\n    pub fn name(\n        &self,\n    ) {\n        let name: u8 = 1;\n    }\n}\nimpl Drop for Page {\n    fn drop(&mut self) {}\n}\npub trait Seen {\n    fn seen(&self);\n}\npub async fn go(\n    name: &str,\n) {}\n#[macro_export]\nmacro_rules! list { () => {} }\npub fn near() {}\n"
         );
+    }
+
+    #[test]
+    fn a_text_stays_as_it_is() {
+        let script = "() => {\n    const x = 1;\nuse this;\n#![x]\npub(crate) fn y\n}";
+        let code = format!(
+            "impl Page {{\n    fn go(&self) {{\n        let (a, b) = ('\"', '\\'');\n        run(r##\"{script}\"##);\n        run(\"\\\"{{\n    const x\");\n    }}\n    /* {{\n    fn no\n    */\n    fn last<'a>(&'a self) {{}}\n}}\nfn after() {{}}\n"
+        );
+        let expected = code
+            .replace("    fn go", "    pub fn go")
+            .replace("    fn last", "    pub fn last")
+            .replace("\nfn after", "\npub fn after");
+        assert_eq!(public(&code), expected);
+        assert_eq!(lines(&code).last(), Some(&(Some(0), "fn after() {}")));
+        let cases = format!("pub(crate) async fn pest_1() {{\n    run(r#\"{script}\"#);\n}}\n");
+        assert_eq!(called(&cases), cases.replacen("pub(crate)", "pub", 1));
+    }
+
+    #[test]
+    fn a_method_at_the_start_of_the_line_is_of_its_block() {
+        assert_eq!(
+            public(
+                "impl Drop for Page {\nfn drop(&mut self) {\n}\n}\nimpl Page {\nfn a() {\n}\nfn b() {}\n}\n"
+            ),
+            "impl Drop for Page {\nfn drop(&mut self) {\n}\n}\nimpl Page {\npub fn a() {\n}\npub fn b() {}\n}\n"
+        );
+        assert_eq!(
+            public(
+                "mod direct {\nuse super::*;\npub(super) fn a() {\n}\nimpl Page {\n    fn b() {}\n}\n}\nfn c() {}\n"
+            ),
+            "pub mod direct {\npub use super::*;\npub fn a() {\n}\nimpl Page {\n    pub fn b() {}\n}\n}\npub fn c() {}\n"
+        );
+    }
+
+    #[test]
+    fn the_list_of_the_compiler_says_what_it_read() {
+        let list = "a.d: src/a.rs with\\ space.rs\n\nsrc/a.rs:\nwith\\ space.rs:\n\n# env-dep:ONE=1\n# env-dep:NONE\n";
+        let (files, variables) = inputs(list);
+        assert_eq!(files, ["src/a.rs", "with space.rs"]);
+        assert_eq!(variables, ["ONE", "NONE"]);
     }
 
     #[test]
