@@ -31,3 +31,6 @@ updates:
     groups:
       npm-minor:
         update-types: [minor, patch]
+    ignore:
+      # The version that playwright-rs has inside: each one asks for its own build of Chromium.
+      - dependency-name: playwright
