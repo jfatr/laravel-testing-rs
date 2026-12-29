@@ -48,6 +48,24 @@ trait TriesPages
         throw new RuntimeException('no turn found it');
     }
 
+    // The first text that the page has.
+    protected function firstOf(object $page, string ...$texts): ?string
+    {
+        foreach ($texts as $text) {
+            $page->script('document.title += "."');
+
+            try {
+                $this->waitsFor($page,$text,1);
+
+                return $text;
+            } catch (RuntimeException) {
+                continue;
+            }
+        }
+
+        return null;
+    }
+
     // A loop without a condition: a failure that it knows is one more turn, and the last one is a failure.
     protected function insists(object $page, string $selector, int $last = 3): int
     {

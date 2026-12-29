@@ -593,7 +593,10 @@ trait UnitControl
                 $exit = $loop->stmts[array_key_last($loop->stmts)] ?? null;
                 $last=$catch->stmts ? end($catch->stmts) : null;
                 $retry=$last instanceof T\Continue_ && !$last->num;
-                if (($exit instanceof T\Break_ && !$exit->num && !$retry) ||
+                // With the page, the try itself says whether it threw, whatever it does.
+                $anyBody=$retry && $this->drivesPage() && !(new PhpParser\NodeFinder)->findFirst([...$loop->stmts,...array_slice($catch->stmts,0,-1)],
+                    static fn($node)=>$node instanceof T\Break_ || $node instanceof T\Continue_);
+                if ($anyBody || ($exit instanceof T\Break_ && !$exit->num && !$retry) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\Expression &&
                         $exit->expr instanceof E\Assign && ($exit->expr->var instanceof E\Variable || $exit->expr->var instanceof E\List_)) ||
                     ($retry && count($loop->stmts)===1 && $exit instanceof T\If_ && $exit->else && !$exit->elseifs)) {
@@ -2155,7 +2158,9 @@ PHP;
             }
         }
         $this->lines[] = 'let _checks = _checks.clone();';
-        $this->lines[] = $this->testingApi ? 'app.register(move |app, args| {' : "app.register(move |app, _args| {\nlet _ = &app;";
+        // A callback of each() ends before the step does, so no request can find Rust waiting for the browser.
+        $now = $callback->getAttribute('runsNow') ? BrowserCompiler::NOW : '';
+        $this->lines[] = $this->testingApi ? "app.register({$now}move |app, args| {" : "app.register({$now}move |app, _args| {\nlet _ = &app;";
         foreach ($callback->params as $i=>$param) {
             must((!$param->byRef || ($outputParameters && !$param->variadic)) && !$param->attrGroups,$param,'callback parameter');
             $default = '';

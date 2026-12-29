@@ -14,6 +14,13 @@ final class BrowserSelectors
     // Where each bracket of the code closes, and opens.
     private array $closes=[];
     private array $opens=[];
+    // What was found about each name. A long page asks for the same ones many times.
+    private array $changed=[];
+    private array $looping=[];
+    private array $lets=[];
+    private ?array $given=null;
+    private ?array $mayLoop=null;
+    private ?array $mayChange=null;
 
     // Rust without the content of its strings, those, and the PHP that each `app.call` runs.
     public function __construct(private string $code,private array $texts,private array $services=[])
@@ -271,7 +278,7 @@ final class BrowserSelectors
         $unknown=[[self::TEXT]];
         if ($this->isChanged($name)) return $unknown;
         $word='(?<![\w.])'.$name.'\b';
-        $loops=preg_match_all('/\bfor\s+[^;{}]*?'.$word.'[^;{}]*?\bin\b/',$this->code);
+        $loops=$this->loops($name);
         if ($loops) {
             if (preg_match("/$word\\s*(?::[^=;]+)?=(?!=)/",$this->code)) return $unknown;
             if ($loops===preg_match_all('/\bfor\s+'.$name.'\s+in\s+0\.\./',$this->code)) return [[self::NUMBER]];
@@ -290,6 +297,35 @@ final class BrowserSelectors
     // Whether anything but a `let` can give a name its value, or change it.
     private function isChanged(string $name): bool
     {
+        // One look at the code finds the few names that can be, and only those are looked for one by one.
+        $this->mayChange??=$this->wordsOf('/&mut\s+(\w+)/','/(?<![\w.])(\w+)\s*(?:[-+*\/%|&^]|<<|>>)=/','/(?<![\w.])(\w+)\.(?:push|put|set_path|insert|clear|truncate|pop|remove|retain|extend|replace_range|take)/',
+            '/\|([^|;{}()]*)(?=\|)/','/\b[A-Z]\w*\(((?:ref\s+|mut\s+)*\w+)\)\s*(?:=|\||if\b)/','/\blet\s*\(([^)]*)/');
+        return isset($this->mayChange[$name]) && ($this->changed[$name]??=$this->findsChange($name));
+    }
+
+    // How many loops give the name its value.
+    private function loops(string $name): int
+    {
+        $this->mayLoop??=$this->wordsOf('/\bfor\s+([^;{}]*)/');
+        return !isset($this->mayLoop[$name]) ? 0 : $this->looping[$name]??=(int)preg_match_all('/\bfor\s+[^;{}]*?(?<![\w.])'.$name.'\b[^;{}]*?\bin\b/',$this->code);
+    }
+
+    // The words in what each pattern takes, as keys.
+    private function wordsOf(string ...$patterns): array
+    {
+        $words=[];
+        foreach ($patterns as $pattern) {
+            preg_match_all($pattern,$this->code,$found);
+            foreach ($found[1] as $text) {
+                preg_match_all('/\w+/',$text,$each);
+                $words+=array_flip($each[0]);
+            }
+        }
+        return $words;
+    }
+
+    private function findsChange(string $name): bool
+    {
         $word='(?<![\w.])'.$name.'\b';
         return preg_match("/&mut\\s+$name\\b|$word\\s*(?:[-+*\\/%|&^]|<<|>>)=|$word\\.(?:push|push_str|push_item|put|set_path|insert|insert_str|clear|truncate|pop|remove|retain|extend|replace_range|take)\\b/",$this->code) ||
             preg_match("/\\|[^|;{}()]*$word"."[^|;{}()]*\\||\\b[A-Z]\\w*\\((?:ref\\s+|mut\\s+)*$name\\)\\s*(?:=>|\\||if\\b)|\\b(?!Array\\()[A-Z]\\w*\\((?:ref\\s+|mut\\s+)*$name\\)\\s*=(?!=)|\\blet\\s*\\([^)]*$word/",$this->code);
@@ -298,21 +334,36 @@ final class BrowserSelectors
     // The value of the last `let` in sight, as offsets, if nothing else gives the name one.
     private function given(string $name,int $at): ?array
     {
-        if ($this->isChanged($name) || preg_match('/\bfor\s+[^;{}]*?(?<![\w.])'.$name.'\b[^;{}]*?\bin\b/',$this->code)) return null;
-        // `let Array(_entries) = ... else { ... };` is the array itself.
-        preg_match_all('/(?<![\w.])(?:Array\('.$name.'\)|'.$name.'\b)\s*(?::[^=;]+)?=(?!=)/',$this->code,$found,PREG_OFFSET_CAPTURE);
+        if ($this->isChanged($name) || $this->loops($name)) return null;
         $value=null;
-        foreach ($found[0] as [$text,$start]) {
-            if (!preg_match('/\blet\s+(?:mut\s+)?$/D',substr($this->code,max(0,$start-20),min(20,$start)))) return null;
-            $from=$start+strlen($text);
-            for ($end=$from;$end<strlen($this->code) && $this->code[$end]!==';';$end++) $end=$this->closes[$end] ?? $end;
-            if (str_starts_with($text,'Array(')) {
-                if (!preg_match('/^(.*\S)\s+else\s*\{[^{}]*\}$/sD',substr($this->code,$from,$end-$from),$array)) return null;
-                $end=$from+strlen($array[1]);
-            }
+        foreach ($this->lets[$name]??=$this->letsOf($name) as [$start,$from,$end]) {
             if ($end<$at && $this->isInSight($start,$at)) $value=[$from,$end];
         }
         return $value;
+    }
+
+    // Each `let` of a name, as [where it starts, where its value does, where that ends]. None if the name also gets
+    // its value in another way.
+    private function letsOf(string $name): array
+    {
+        // `let Array(_entries) = ... else { ... };` is the array itself.
+        if ($this->given===null) {
+            $this->given=[];
+            preg_match_all('/(?<![\w.])(?:Array\(([a-z_]\w*)\)|([a-z_]\w*)\b)(?=(\s*(?::[^=;]+)?=)(?!=))/',$this->code,$all,PREG_SET_ORDER|PREG_OFFSET_CAPTURE);
+            foreach ($all as [$whole,$array,$plain,$rest]) $this->given[$array[0] ?: $plain[0]][]=[$whole[0].$rest[0],$whole[1]];
+        }
+        $lets=[];
+        foreach ($this->given[$name] ?? [] as [$text,$start]) {
+            if (!preg_match('/\blet\s+(?:mut\s+)?$/D',substr($this->code,max(0,$start-20),min(20,$start)))) return [];
+            $from=$start+strlen($text);
+            for ($end=$from;$end<strlen($this->code) && $this->code[$end]!==';';$end++) $end=$this->closes[$end] ?? $end;
+            if (str_starts_with($text,'Array(')) {
+                if (!preg_match('/^(.*\S)\s+else\s*\{[^{}]*\}$/sD',substr($this->code,$from,$end-$from),$array)) return [];
+                $end=$from+strlen($array[1]);
+            }
+            $lets[]=[$start,$from,$end];
+        }
+        return $lets;
     }
 
     // The keys or the values that a loop over an array takes one by one.

@@ -42,6 +42,8 @@ try {
         check(($row['status'] ?? null)==='generated' && !isset($row['page']),"the code of the project that takes the page: $file ".json_encode($row));
     }
     require_once __DIR__.'/junit.php';
+    require_once __DIR__.'/rows.php';
+    require_once __DIR__.'/outline.php';
     mkdir("$dir/tests");
     mkdir("$dir/src");
     $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';
@@ -52,6 +54,49 @@ try {
     check(proc_close($proc) === 2, 'invalid source must require review');
     $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
     check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
+    check(substr_count(file_get_contents("$dir/tests/grouped.rs"),'pub struct ServiceException')===1,'one runtime for the files of a program');
+    // Rows share their function when a value is all that differs, whatever is in its text.
+    $row=static fn(int $n,string $value,string $rest='')=>"pub(super) async fn pest_1_a_row_$n(browser: TestApp) -> Result<()> {\n    // it's\n    let _dataset_0 = $value;\n$rest    Ok(())\n}\n";
+    $folded=foldRows($row(1,'text("a; \"b\"")').$row(2,'Null').$row(3,'text("a; \"b\"")'));
+    check(str_contains($folded,'let _dataset_0 = match _row { 1 | 3 => text("a; \"b\""), 2 => Null, _ =>') && substr_count($folded,'Ok(())')===1 &&
+        substr_count($folded,'pest_1_a_rows(browser, ')===3,"the rows of a test share a function: $folded");
+    foreach ([$row(1,'Null',"    one();\n").$row(2,'Null',"    two();\n"),$row(1,'one(); let _b = 1').$row(2,'two(); let _b = 1'),
+        $row(1,'Null',"    say(r\"\nlet a = 1;\n\");\n").$row(2,'Null',"    say(r\"\nlet a = 2;\n\");\n"),$row(1,'&one()').$row(2,'&two()'),$row(1,'Null')] as $apart)
+        check(foldRows($apart)===$apart,"rows that differ in more stay apart: $apart");
+    // The same body of a function of the project, but for its variables, is one function.
+    $helper=static fn(int $n,string $step,string $start='let _param_@ = text("a");')=>str_replace('@',(string)$n,
+        "    $start\n    let _given_@_1: Value = '_given_@_1: {\n    let _result_1@ = app.call(3, vec![_param_@.clone()])?;\n    if _result_1@.truthy() { break '_given_@_1 Null; }\n    $step\n    Null };\n");
+    $test=static fn(string ...$helpers)=>"pub(super) async fn pest_1(browser: TestApp) -> Result<()> {\n    let mut app = services(&browser)?;\n".implode('',$helpers)."    Ok(())\n}\n";
+    $shared=SharedFunctions::of($test($helper(5,'page.click("} it\'s {").await;'),$helper(7,'page.click("} it\'s {").await;')));
+    check(substr_count($shared,'app.call(3')===1 && substr_count($shared,'page.click("} it\'s {").await;')===1 && preg_match('/let _given_7_1: Value = Box::pin\((project_\w+_0)\(&mut app, _param_7\.clone\(\), &page\)\)\.await\?;/',$shared,$found)===1 &&
+        str_contains($shared,"async fn $found[1](app: &mut Application, _param_2: Value, page: &laravel_browser::Page) -> Result<Value> {"),"a function of the project is written once: $shared");
+    $inner='let _tried = try_page(async { return Ok(Some(Null)); }).await;';
+    check(substr_count(SharedFunctions::of($test($helper(5,$inner),$helper(7,$inner))),'return Ok(Some(Null))')===1,'the end of a part is not the one of the test');
+    foreach ([['one();'],['two();'],
+        ['return Ok(());','return Ok(());'],["break '_other_1 Null;","break '_other_1 Null;"],['_param_@ = Null;','_param_@ = Null;'],['let page = browser.visit("/").await;','let page = browser.visit("/").await;'],
+        ['_items_3.next();','_items_3.next();']] as $steps) {
+        $apart=$test(...array_map(static fn($step,$i)=>$helper(5+2*$i,$step),$steps,array_keys($steps)));
+        check(SharedFunctions::of($apart)===$apart,"a body that needs the test stays there: $apart");
+    }
+    foreach (['let mut _param_@ = text("a");','let _param_@ = Shared::new(Null);'] as $start) {
+        $apart=$test($helper(5,'one();',$start),$helper(7,'one();',$start));
+        check(SharedFunctions::of($apart)===$apart,"a variable that is not a value stays: $apart");
+    }
+    // The page of one engine is not the one of the other, and the role adapter is a module of the test.
+    $two=[$helper(5,'page.click("a").await;'),$helper(7,'page.click("a").await;')];
+    $direct="    #[allow(unused_imports)]\n    use on_direct::{laravel_browser, pw, TestApp};\n";
+    $mixed=$test(...$two).str_replace('pest_1','pest_2',$test($direct,...$two));
+    $shared=SharedFunctions::of($mixed);
+    check(substr_count($shared,'page: &laravel_browser::Page')===1 && substr_count($shared,'page: &on_direct::laravel_browser::Page')===1,"each engine has its function: $shared");
+    $apart=$test($helper(5,'browser_roles::sign_in(&browser, &page).await?;'),$helper(7,'browser_roles::sign_in(&browser, &page).await?;'));
+    check(SharedFunctions::of($apart)===$apart,'a sign-in of the adapter stays in the test');
+    $nested=static fn(int $n)=>"    let _given_{$n}_1: Value = {\n".$helper($n+100,'page.click("a").await;')."    page.click(\"b\").await;\n    _given_".($n+100)."_1 };\n";
+    $shared=SharedFunctions::of($test($nested(5),$nested(7)));
+    check(substr_count($shared,'page.click("a")')===1 && substr_count($shared,'page.click("b")')===1,"a function that calls a shared one is shared: $shared");
+    $long=str_repeat('a \"',200_000);
+    check(str_contains(foldRows($row(1,"text(\"$long\")").$row(2,'Null')),'match _row'),'a text of any length');
+    $report=static fn(int $n)=>"    if std::env::var_os(\"UNIT_REPORT_CHECKS\").is_some() { eprintln!(\"case_1_$n: {} checks\", _checks.get()); }\n";
+    check(str_contains(foldRows($row(1,'Null',$report(0)).$row(2,'one()',$report(1))),'eprintln!("case_1_{row}: {} checks", _checks.get(), row = _row - 1)'),'each row reports its number');
     $subset = static function (array $files) use ($dir): int {
         $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
         return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));

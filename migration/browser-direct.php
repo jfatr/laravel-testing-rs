@@ -161,7 +161,7 @@ trait BrowserDirectEngine
     private static function withoutTexts(string $rust): array
     {
         $texts=$written=[];
-        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]|\\\\.)*)"/s',static function ($m) use (&$texts,&$written) {
+        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]++|\\\\.)*+)"/s',static function ($m) use (&$texts,&$written) {
             $written[]=$m[0];
             $texts[]=isset($m[3]) ? preg_replace_callback('/\\\\(u\{([0-9a-f]+)\}|.)/i',static fn($e)=>match (true) {
                 isset($e[2])=>mb_chr(hexdec($e[2])), $e[1]==='n'=>"\n", $e[1]==='t'=>"\t", $e[1]==='r'=>"\r", $e[1]==='0'=>"\0", default=>$e[1],

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -1428,7 +1428,7 @@ fn digest_text(text: &str) -> String {
     hex(&Sha256::digest(text)[..16])
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(crate) fn digest(path: &Path) -> Result<String> {
     Ok(hex(&Sha256::digest(fs::read(path).with_context(|| {
         format!("Cannot read {}", path.display())
     })?)))
@@ -1767,11 +1767,7 @@ impl Build<'_> {
         };
         let (hit, _, _) = self.compile(&label, &source, &binary, &command, &unkeyed, &digests)?;
         for batch in &linked[1..] {
-            let run = batch.dest.join("run");
-            let _ = fs::remove_file(&run);
-            if fs::hard_link(&binary, &run).is_err() {
-                fs::copy(&binary, &run)?;
-            }
+            link_or_copy(&binary, &batch.dest.join("run"))?;
         }
         Ok(hit)
     }
@@ -1859,15 +1855,11 @@ impl Build<'_> {
             bail!("rustc failed for batch {name}{}", self.rustc.advice());
         }
         let sum = digest(binary)?;
-        if let Some(entry) = &entry {
-            fs::create_dir_all(entry)?;
-            let stage = entry.join(format!("stage-{}", std::process::id()));
-            let _ = fs::remove_file(&stage);
-            if fs::hard_link(binary, &stage).is_err() {
-                fs::copy(binary, &stage)?;
-            }
-            fs::rename(&stage, entry.join("run"))?;
-            fs::write(entry.join("stamp"), format!("{key} {sum}\n"))?;
+        // The build has what it compiled: without its entry, only the next one compiles it again.
+        if let Some(entry) = &entry
+            && let Err(error) = publish(binary, entry, &format!("{key} {sum}\n"))
+        {
+            eprintln!("{name} is not in the cache: {error:#}");
         }
         Ok((false, entry, sum))
     }
@@ -1909,23 +1901,82 @@ fn rejected(source: &Path, errors: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
-// Link the artifact of a cache entry to `binary` and give its digest. Without a whole entry
+// `to` as a link to `from`, or as a copy where the disk has no links.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    let _ = fs::remove_file(to);
+    if fs::hard_link(from, to).is_err() {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+// The library of a cache entry. An executable is `run`, as it is: macOS checks each new one.
+const COMPRESSED: &str = "run.gz";
+
+// Other runs can write the same entry, and remove it, at the same time. So its file is made out
+// of it, with a name of its own, and only then takes its place.
+pub(crate) fn publish(binary: &Path, entry: &Path, stamp: &str) -> Result<()> {
+    let cache = entry.parent().context("cache of an entry")?;
+    fs::create_dir_all(cache)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".stage-")
+        .tempfile_in(cache)?
+        .into_temp_path();
+    // Only the link of a binary reads a library, which is a third of its size compressed.
+    let name = if binary.extension().is_some_and(|kind| kind == "rlib") {
+        compress(binary, &stage)?;
+        COMPRESSED
+    } else {
+        link_or_copy(binary, &stage)?;
+        "run"
+    };
+    fs::create_dir_all(entry)?;
+    fs::rename(&stage, entry.join(name))?;
+    fs::write(entry.join("stamp"), stamp)?;
+    Ok(())
+}
+
+fn compress(from: &Path, to: &Path) -> Result<()> {
+    let mut file =
+        flate2::write::GzEncoder::new(fs::File::create(to)?, flate2::Compression::fast());
+    file.write_all(&fs::read(from)?)?;
+    file.finish()?;
+    Ok(())
+}
+
+fn decompress(from: &Path, to: &Path) -> Result<()> {
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(from)?).read_to_end(&mut bytes)?;
+    fs::write(to, bytes)?;
+    Ok(())
+}
+
+// Put the artifact of a cache entry in `binary` and give its digest. Without a whole entry
 // there is none, also when the pruning of another run removes it meanwhile: it compiles again.
-fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
-    let artifact = entry.join("run");
+pub(crate) fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
     let stamp = fs::read_to_string(entry.join("stamp")).ok()?;
     let saved: Vec<&str> = stamp.split_whitespace().collect();
-    if saved.len() != 2 || saved[0] != key || !artifact.is_file() || artifact.is_symlink() {
+    if saved.len() != 2 || saved[0] != key {
         return None;
     }
-    let _ = fs::remove_file(binary);
-    // Keep the inode when possible: macOS repeats first-launch checks on copies.
-    if fs::hard_link(&artifact, binary).is_err() {
-        fs::copy(&artifact, binary).ok()?;
-    }
-    // A concurrent publisher can replace the cache entry between checking it
-    // and linking it. Check the bytes that this build actually took.
-    if digest(binary).ok()? != saved[1] {
+    // The versions that did not compress the libraries left them in `run`, and an entry can have both.
+    let taken = [COMPRESSED, "run"].into_iter().any(|name| {
+        let artifact = entry.join(name);
+        if !artifact.is_file() || artifact.is_symlink() {
+            return false;
+        }
+        let _ = fs::remove_file(binary);
+        // Keep the inode when possible: macOS repeats first-launch checks on copies.
+        let put = if name == COMPRESSED {
+            decompress(&artifact, binary)
+        } else {
+            link_or_copy(&artifact, binary)
+        };
+        // A concurrent publisher can replace the cache entry between checking it
+        // and taking it. Check the bytes that this build actually took.
+        put.is_ok() && digest(binary).is_ok_and(|sum| sum == saved[1])
+    });
+    if !taken {
         return None;
     }
     // A used entry stays: prune_cache removes the ones used least recently.
@@ -2204,6 +2255,11 @@ fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
         // A run that is still writing its entry has no stamp yet.
         let writing = keyed && stamp.is_none();
         if !path.is_dir() || writing {
+            // What a run that was killed had not put in its entry.
+            if name.starts_with(".stage-") && stale(used(&path)) {
+                freed += size(&path);
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if !keyed || stale(stamp) {
@@ -5505,6 +5561,59 @@ mod tests {
             });
         }
         assert_eq!(taken + missed, 200);
+    }
+
+    // A library is compressed in the cache, and comes out as it was. A damaged one is a miss.
+    #[test]
+    fn a_library_of_the_cache_comes_out_as_it_was() {
+        use super::{COMPRESSED, compress, size};
+        let dir = tempfile::tempdir().unwrap();
+        let (library, taken) = (dir.path().join("lib.rlib"), dir.path().join("taken.rlib"));
+        std::fs::write(&library, "the same words. ".repeat(10_000)).unwrap();
+        let (key, sum) = ("a".repeat(64), digest(&library).unwrap());
+        let entry = dir.path().join("entry");
+        std::fs::create_dir(&entry).unwrap();
+        compress(&library, &entry.join(COMPRESSED)).unwrap();
+        std::fs::write(entry.join("stamp"), format!("{key} {sum}\n")).unwrap();
+        assert!(size(&entry) < size(&library) / 10);
+        assert_eq!(reuse(&entry, &key, &taken), Some(sum.clone()));
+        assert_eq!(digest(&taken).unwrap(), sum);
+        let half = std::fs::read(entry.join(COMPRESSED)).unwrap();
+        std::fs::write(entry.join(COMPRESSED), &half[..half.len() / 2]).unwrap();
+        assert_eq!(reuse(&entry, &key, &taken), None);
+        // As the versions before wrote it.
+        std::fs::copy(&library, entry.join("run")).unwrap();
+        assert_eq!(reuse(&entry, &key, &taken), Some(sum));
+    }
+
+    // Several runs compile the same library at once.
+    #[test]
+    fn runs_that_write_the_same_entry_do_not_fail() {
+        use super::publish;
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("lib.rlib");
+        std::fs::write(&library, "the same words. ".repeat(50_000)).unwrap();
+        let (key, sum) = ("a".repeat(64), digest(&library).unwrap());
+        let (cache, stamp) = (dir.path().join("cache"), format!("{key} {sum}\n"));
+        let entry = cache.join(&key[..32]);
+        std::thread::scope(|scope| {
+            for run in 0..4 {
+                let (library, entry, stamp, key) = (&library, &entry, &stamp, &key);
+                let taken = dir.path().join(format!("taken-{run}.rlib"));
+                scope.spawn(move || {
+                    for _ in 0..30 {
+                        publish(library, entry, stamp).unwrap();
+                        let found = reuse(entry, key, &taken);
+                        assert!(found.is_none_or(|found| found == digest(library).unwrap()));
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            reuse(&entry, &key, &dir.path().join("taken.rlib")),
+            Some(sum)
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
     }
 
     // The configuration a cached boot serves already lists bootstrap/providers.php. An application

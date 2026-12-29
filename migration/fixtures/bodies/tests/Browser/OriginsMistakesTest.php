@@ -29,3 +29,11 @@ it('goes from a tenant to a path of the server and expects the tenant', function
     $page->assertSee('Shop Ana');
     $page->navigate('/')->assertSee('Shop Ana');
 });
+it('expects the application at the frontend', function () {
+    visit($this->frontendUrl('/orders'))->assertSeeIn('#total', '0');
+});
+it('expects another user at the frontend', function () {
+    $page = visit($this->frontendUrl('/start'));
+    $this->signInThroughFrontend($page, $this->member('ana@example.test'));
+    $page->navigate($this->frontendUrl('/start'))->assertSeeIn('#member', 'luis@example.test');
+});

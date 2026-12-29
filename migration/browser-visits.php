@@ -50,8 +50,15 @@ trait BrowserLateVisits
                 $header = $at;
                 while ($header<$j && !str_ends_with(rtrim($rows[$header]),'{')) ++$header;
                 $close = $header<$j ? self::closes($rows,$header) : null;
+                // The block of a whole function is there only to be shared: its lines do the same without it.
+                $isFunction = $close!==null && $header===$at && preg_match('/^(\s*let _given_\w+: Value = )\{\s*$/',$rows[$header],$given)
+                    && preg_match('/^\s*(\w+) \};$/D',$rows[$close],$gives);
+                if ($isFunction) {
+                    $rows[$header] = '';
+                    $rows[$close] = "$given[1]$gives[1];";
+                }
                 $isBlock = $close!==null && $close>$j && preg_match("/^\\s*(?:let _given_\\w+: Value = '_given_\\w+: |if [\\w().]+ )\\{\\s*$/",$rows[$header]) && $header===$at;
-                if (!$isBlock || array_any(array_slice($rows,$close),static fn($row)=>preg_match('/\b(?:page|_pest_desktop)\b/',$row)===1))
+                if (!$isFunction && (!$isBlock || array_any(array_slice($rows,$close),static fn($row)=>preg_match('/\b(?:page|_pest_desktop)\b/',$row)===1)))
                     throw new DomainException("line $line a page that opens inside of a block");
                 // The first statement of the block that looks at the page.
                 $depth = 0;
@@ -99,9 +106,9 @@ trait BrowserLateVisits
         return [$lines[$at],...array_values(array_diff_key($lines,$roles))];
     }
 
-    // A property, or a value that only has its type checked.
+    // A property, a value that only has its type checked, the clock or a text as JSON: a wait that starts once the page is open.
     private static function readsOnly(string $symbol): bool
     {
-        return preg_match('/^(?:\$args\[0\](?:->\w+)+|\(static fn\([^$]*\$v\) => \$v\)\(\$args\[0\]\)|\$args\[0\]\[\$args\[1\]\]|iteration\(\$args\[0\]\)|\\\\?(?:count|array_values|array_keys)\(\$args\[0\]\)|context\(\)|contextAssertions\(\)|\(contextAssertions\(\) - \$args\[0\]\))$/D',$symbol)===1;
+        return preg_match('/^(?:\$args\[0\](?:->\w+)+|\(static fn\([^$]*\$v\) => \$v\)\(\$args\[0\]\)|\$args\[0\]\[\$args\[1\]\]|iteration\(\$args\[0\]\)|\\\\?(?:count|array_values|array_keys)\(\$args\[0\]\)|context\(\)|\\\\?(?:microtime|hrtime|time)\((?:\$args\[0\])?\)|\\\\?json_encode\(\$args\[0\](?:, \$args\[1\])?\)|contextAssertions\(\)|\(contextAssertions\(\) - \$args\[0\]\))$/D',$symbol)===1;
     }
 }
