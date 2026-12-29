@@ -71,8 +71,8 @@ foreach ($files as $path) {
             $cases[] = $case;
         }
         if ($body !== '') {
-            $indented = str_replace("\n", "\n    ", $body);
-            $modules[] = "mod $module {\n    use super::*;\n    $indented\n}";
+            // Its lines stay as they are: a text of several lines would get the spaces too.
+            $modules[] = "mod $module {\nuse super::*;\n$body\n}";
         }
     } else {
         saveSuite($out, $result, $body);
