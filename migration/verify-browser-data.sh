@@ -180,7 +180,7 @@ for round in $(seq "${ROUNDS:-3}"); do
     compare "many$round"
     [[ $(grep -c '^passes on both' "many$round.txt") == 48 ]] || { cat "many$round.log"; exit 1; }
 done
-printf '#!/bin/sh\ncase "$*" in *browser-server.php*) echo no server >&2; exit 1;; esac\nexec %s "$@"\n' "$(command -v php)" > bin/php
+printf '#!/bin/sh\ncase "$*" in *browser-server.php*) echo no server >&2; exit 1;; esac\nexec "%s" "$@"\n' "$(command -v php)" > bin/php
 chmod +x bin/php
 PATH=$work/bin:$PATH compare lost
 [[ $(grep -c "^didn't run" lost.txt) == 48 ]] || die "Without a server: $(cat lost.log)"
