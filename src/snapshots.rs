@@ -138,7 +138,7 @@ fn compare(path: &Path, actual: &str, update: bool, ci: bool) -> Result<Option<S
     Ok(None)
 }
 
-fn in_ci() -> bool {
+pub(crate) fn in_ci() -> bool {
     [
         "CI",
         "GITHUB_ACTIONS",

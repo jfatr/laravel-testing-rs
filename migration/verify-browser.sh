@@ -281,9 +281,9 @@ struct TestApp {
     fixture_dir: Option<std::path::PathBuf>,
 }
 impl TestApp {
-    async fn visit(&self, path:&str) -> laravel_browser::Page {
+    async fn pest_visit(&self, path:&str) -> laravel_browser::Page {
         if path == "/account" {
-            return self.visit_frontend(path).await;
+            return self.pest_visit_frontend(path).await;
         }
         assert_eq!(path, "/panel");
         let tab = TAB.get().unwrap();

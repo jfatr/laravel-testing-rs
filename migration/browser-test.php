@@ -400,11 +400,11 @@ test('inline',function(){
 SOURCE;
 [$report,$code]=translatePest($inlineVisit,null,$pages);
 check(!$report['review'] && $report['cases'][0]['frontend_routes']===['/about'] &&
-    substr_count($code,'browser.visit_frontend(')===1,'preserve inline page origin and route');
+    substr_count($code,'browser.pest_visit_frontend(')===1,'preserve inline page origin and route');
 foreach (['visit("/a-{$segment}")','visit(route("details",$segment))','visit($segment)'] as $computed) {
     $source=str_replace("visit(\$this->frontendUrl('/about'))",$computed,$inlineVisit);
     [$report,$code]=translatePest(str_replace('$panel=new', '$segment="/a"; $panel=new',$source),null,$pages);
-    check(!$report['review'] && preg_match('~=> applicationPath\(~',$code)===1 && substr_count($code,'browser.visit(')===1,'a URL that PHP computes');
+    check(!$report['review'] && preg_match('~=> applicationPath\(~',$code)===1 && substr_count($code,'browser.pest_visit(')===1,'a URL that PHP computes');
 }
 foreach (['visit(...$urls)','visit("//invalid")','visit("login")','visit("https://example.com/")'] as $bad) {
     $source=str_replace("visit(\$this->frontendUrl('/about'))",$bad,$inlineVisit);
@@ -415,7 +415,7 @@ $dynamicVisit=str_replace("frontendUrl('/about')",'frontendUrl("/details/{$recor
 $dynamicVisit=str_replace('$panel=new','$record=\App\Models\Invoice::first(); $panel=new',$dynamicVisit);
 [$report,$code]=translatePest($dynamicVisit,null,$pages);
 check(!$report['review'] && !isset($report['cases'][0]['frontend_routes']) &&
-    str_contains($code,'browser.visit_frontend(&format!') && str_contains($code,'browser_route_segment('),
+    str_contains($code,'browser.pest_visit_frontend(&format!') && str_contains($code,'browser_route_segment('),
     'dynamic frontend uses the observed field without static warmup');
 $routeSource='<?php test("route", function(){ visit($this->frontendUrl(RoutePage::PATH))->assertSee("Hi"); });';
 [$routes]=translatePest($routeSource,null,[new BrowserPages(["<?php class RoutePage { public const PATH='/route'; }"]),[]]);
@@ -1102,6 +1102,7 @@ foreach (['#[allow(dead_code)]','#[expect(clippy::unused_async, reason = "one")]
 // The panel's own tab: only when nothing that a test on this engine runs can open it.
 $panel=static fn(string $name): string=>"pub async fn $name(app: &crate::TestApp, email: &str) -> Result<(), String> {\nlet login = app.visit(\"/login\").await;\nlogin.fill(\"#email\", email).await;\nOk(())\n}\n";
 check($adapter('page.click("#a").await;',$panel('prepare_panel_admin'))===null,'an adapter that prepares a panel');
+check($adapter('page.click("#a").await;',str_replace('app.visit','app.pest_visit',$panel('prepare_panel_admin')))===null,'an adapter that prepares a panel with the page of Playwright');
 foreach ([['prepare_panel_admin(app, "a").await?;','prepare_panel_admin'],['other(app, "a").await?;','other'],['app.visit("/x").await;','prepare_panel_admin']] as [$body,$name]) {
     check(str_contains((string)$adapter($body,$panel($name)),'TestApp.visit'),"a second tab of $name: $body");
 }
@@ -1128,7 +1129,7 @@ foreach ([
     '$page = visit($this->portalUrl("/orders/".Order::query()->value("id"))); $page->assertSee("a");',
     '$look = function ($page) { $page->assertVisible("#a"); }; $page = visit("/"); $look($page);',
     'Order::query()->exists() || $this->order("Lamp"); visit("/orders")->assertSee("Lamp");',
-] as $code) check(($got=$body($code))[0]===null && str_contains($got[1],'browser.visit'),"Rust whole: $code: ".$got[0]);
+] as $code) check(($got=$body($code))[0]===null && preg_match('/browser\.(?:pest_visit|visit_)/',$got[1])===1,"Rust whole: $code: ".$got[0]);
 foreach ([
     ['$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");','recursive'],
     ['$page = visit("/"); if ($this->order("a")->exists) { $page = visit("/orders"); } $page->assertSee("a");','a page that opens inside of a branch'],

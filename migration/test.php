@@ -206,7 +206,7 @@ impl TestApp {
     async fn locator_visible(found:&bool) -> Result<bool,()> { Ok(*found) }
     async fn expect_enabled(found:&bool, enabled:bool) -> Result<(),()> { (*found == enabled).then_some(()).ok_or(()) }
     async fn expect_hidden(found:&bool) -> Result<(), &'static str> { (!*found).then_some(()).ok_or("visible") }
-    async fn visit(&self, url:&str) -> Page { assert_eq!(url,"/start"); Page }
+    async fn pest_visit(&self, url:&str) -> Page { assert_eq!(url,"/start"); Page }
     async fn pest_desktop(&self, _: &Page) -> Result<(), &'static str> { Ok(()) }
 }
 impl Page {

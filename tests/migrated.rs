@@ -1,23 +1,23 @@
 include!("support/application.rs");
 #[laravel_test]
 async fn pest_1_press_button(app: TestApp) {
-    pest_cases_25b0e9a11190::pest_1_press_button(app)
+    pest_cases_cd29e0c920c7::pest_1_press_button(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_2_click_link(app: TestApp) {
-    pest_cases_25b0e9a11190::pest_2_click_link(app)
+    pest_cases_cd29e0c920c7::pest_2_click_link(app)
         .await
         .expect("Pest case");
 }
 #[laravel_test]
 async fn pest_3_issue_receipt(app: TestApp) {
-    pest_cases_25b0e9a11190::pest_3_issue_receipt(app)
+    pest_cases_cd29e0c920c7::pest_3_issue_receipt(app)
         .await
         .expect("Pest case");
 }
-mod pest_cases_25b0e9a11190 {
+mod pest_cases_cd29e0c920c7 {
     #![forbid(unsafe_code)]
     #![allow(dead_code)]
 
@@ -31,7 +31,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let actual_0 = {
             let tab = page.playwright().clone();
@@ -63,7 +63,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         {
             let predicate = format!(
@@ -132,7 +132,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let _needle = "Issue".to_owned();
         {

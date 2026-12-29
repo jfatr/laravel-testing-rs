@@ -371,7 +371,7 @@ Run `bash migration/verify-browser-operations.sh` for Chromium checks against
 both PHP and Rust. [BrowserOperations.php](migration/fixtures/BrowserOperations.php)
 covers script results in expectations, navigation, keyboard and form input,
 uploads, locator chains, DOM assertions, JavaScript errors and screenshots.
-The Rust helper `app.download(&page, selector).await?` starts listening before
+In a test written in Rust, `download()` of a [locator](#locators) starts listening before
 the click and returns the suggested name and bytes.
 
 Each generated `visit()` sets the Pest desktop viewport to 1728 × 1117 CSS
@@ -1029,6 +1029,108 @@ use Octane.
 
 Compare runs Pest once per source file and the Rust runner once for both backends. It checks the source hash, exact JUnit labels and per-backend identities. Regenerate manifests created before the pest_name field. The PHP CLI requires SimpleXML. The output shows missing or failing cases. It compares test outcomes, not full DOM or side-effect traces. The deliberate failure in verify.sh is expected. The script checks that exactly one mismatch is found and deletes its temporary suite.
 
+
+## Browser engine
+
+`app.visit` opens its page on the engine that the run asks for, and the test does not change:
+
+```bash
+cargo laravel-test                                     # Playwright, the default
+cargo laravel-test --engine direct                     # Chrome, without Playwright or Node
+LARAVEL_TEST_BROWSER_ENGINE=direct cargo test
+```
+
+`app.visit_frontend` does the same for a frontend that another server has, such as Next.js, at the origin of
+`PEST_FRONTEND_URL`.
+
+The direct engine is experimental and for Unix. It has one tab for each test, so a second visit takes
+the tab of the first, and using the earlier page then fails. Translated tests do not follow this choice:
+[their engine](#tests-on-the-direct-chrome-engine) is chosen for each one when migrating.
+
+### Locators
+
+The page finds its elements by role, label, text, placeholder, test id or selector. Every step works on both
+engines, and waits until its element can take it:
+
+```rust
+let page = app.visit("/invoices/new").await;
+page.get_by_label("Customer").fill("Acme").await;
+page.get_by_label("Tax").select("Reduced").await;
+page.get_by_role("checkbox").named("Paid").check().await;
+page.locator("#logo").set_files(&["tests/logo.png"]).await;
+page.get_by_role("button").named("Issue").exact().click().await;
+page.get_by_role("status").assert_text("Issued").await;
+let file = page.get_by_role("link").named("Download").download().await;
+assert_eq!(file.name, "invoice.pdf");
+```
+
+- A name or a text matches a part of it in any case. `exact()` after it asks for the whole one. `nth`, `first`
+  and `last` choose one of several, and a step that finds several fails.
+- Steps: `click`, `double_click`, `hover`, `focus`, `fill`, `type_text`, `press_key`, `check`, `uncheck`,
+  `select`, `set_files` and `download`.
+- Assertions wait five seconds: `assert_visible`, `assert_hidden`, `assert_text` for a part of the text,
+  `assert_value`, `assert_count`, `assert_enabled`, `assert_disabled`, `assert_checked` and `assert_unchecked`.
+- Reads: `text`, `texts`, `value`, `attribute`, `count` and `is_visible`.
+- The page also has `reload`, `back`, `forward`, `title` and `evaluate`, which runs a script.
+
+The page does not give the one of Playwright, so that a test works on any engine. Frames are not covered yet. In
+a role adapter, `app.pest_visit(path)` opens another tab of the translated test as a `laravel_browser::Page`.
+
+## Steps in plain language
+
+The page of `app.visit` also takes goals instead of selectors. A model finds the way the first time, and
+later runs replay what it did, without a model:
+
+```rust
+#[laravel_test]
+async fn issues_an_invoice(app: TestApp) {
+    let customer = "Acme SL";
+    let page = app.visit("/invoices").await;
+    page
+        .act_with(
+            "emite una factura a {cliente} con base imponible de 100 €",
+            &[("cliente", customer)],
+        )
+        .await;
+    page.assert("la factura está emitida con un total de 121 €").await;
+    app.assert_sent::<InvoiceIssued>("App\\Mail\\InvoiceIssued", 1);
+}
+```
+
+Name the program that answers, for one run or in `laravel-test.toml`. There is no default, as it uses your
+subscription. `claude` and `codex` use the login of their CLI and run without shell tools. Any other
+program gets the prompt in its input and writes the JSON reply. It starts in an empty folder:
+
+```bash
+LARAVEL_TEST_AGENT=claude cargo laravel-test --suite invoices
+LARAVEL_TEST_AGENT="claude --model haiku" cargo laravel-test --suite invoices
+LARAVEL_TEST_AGENT=off cargo laravel-test --suite invoices   # only replay
+```
+
+```toml
+[agent]
+command = "claude"
+```
+
+When the test passes, each step is written to `tests/agent/<test file>/<test>/`. Review and commit these
+files: they hold the actions, and the lines of the page that prove the result. PHP and Rust share them, so
+a step recorded on one backend checks the other.
+
+- With `CI` set, only recordings run, unless `LARAVEL_TEST_AGENT` is set there. A step without a
+  recording, or whose recording no longer matches the page, fails.
+- Elsewhere, when a replay stops, the model goes on from the current page and the file is updated. Check
+  its diff, as the change can be a regression. Delete a file to record its step again.
+- Pass values that change on each run, such as those of a factory, with `act_with` and `assert_with`. The
+  recording keeps `{cliente}`. Without them, the recording holds the text that was typed.
+- `act` needs something new on the page as proof, and `assert` needs lines that prove the claim. If there
+  are none, the step passes with a notice and is not recorded, so it fails in CI. For a claim that
+  something is absent, use `page.assert_dont_see`.
+- A replayed `assert` checks only the lines of its recording. Check amounts, mail and rows that matter with
+  exact assertions too.
+- The accessibility tree of the page goes to the provider of the model. Use test data only.
+- `act` and `assert` mix with the other steps of the page and with [locators](#locators), which call no model.
+- The recordings are the same on both browser engines.
+- It covers browser pages, and does not see images, upload files or accept `confirm()` dialogs.
 
 ## Mobile tests
 

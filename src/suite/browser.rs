@@ -1221,6 +1221,9 @@ impl<'a> Project<'a> {
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
         command.env("LARAVEL_TEST_RESULTS", &results);
+        // The translation chose the engine of each case. This is for the role adapter, whose visits
+        // are of the cases on Playwright.
+        command.env("LARAVEL_TEST_BROWSER_ENGINE", "playwright");
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }

@@ -921,7 +921,7 @@ final class BrowserCompiler
             $frontend = $nextFrontend;
             // Each visit() of Pest has a browser context of its own: the second one is nobody's session.
             $isApart=$this->served && !$frontend && ($this->visits>0 || $this->blocks || $this->hosts() && $path!==null && str_starts_with($path,'&browser_string('));
-            $out[]='let page = browser.'.($frontend?'visit_frontend':($isApart?'visit_at':'visit')).'('.$target.').await;';
+            $out[]='let page = browser.'.($frontend?'pest_visit_frontend':($isApart?'visit_at':'pest_visit')).'('.$target.').await;';
             $out[]='let _pest_desktop = browser.pest_desktop(&page).await?;';
             $page=$dest;
             ++$this->visits;

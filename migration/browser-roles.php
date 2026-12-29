@@ -1050,7 +1050,7 @@ final class RoleAdapter
         if ($type===self::UNKNOWN) {
             self::leave("$name, on a value whose type the translator can't follow");
         }
-        if ("$type.$name"==='TestApp.visit' && $this->isForPanel($dot)) return 'Page';
+        if (in_array("$type.$name",['TestApp.visit','TestApp.pest_visit'],true) && $this->isForPanel($dot)) return 'Page';
         $gives=self::METHODS[$type][$name] ?? $this->functions[$name] ?? self::leave((self::LABELS[$type] ?? $type).".$name");
         $at=self::SELECTORS["$type.$name"] ?? null;
         if ($at!==null && isset($pieces[$at]) && ($way=$this->selector(...$pieces[$at]))!==null) {

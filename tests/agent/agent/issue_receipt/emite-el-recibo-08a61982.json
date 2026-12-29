@@ -1,0 +1,12 @@
+{
+  "step": "emite el recibo",
+  "actions": [
+    {
+      "do": "click",
+      "target": "internal:role=button[name=\"Issue\"s]"
+    }
+  ],
+  "checks": [
+    "generic: Issued"
+  ]
+}
