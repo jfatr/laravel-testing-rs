@@ -46,6 +46,18 @@ trait BrowserOperations
         return '&['.implode(', ',array_map(static fn($v)=>quoteRs($numbers && $v instanceof S\Int_ ? (string)$v->value : lit($v)),$values)).']';
     }
 
+    // The values of a step that only PHP knows: name in Rust => the code that asks for it. Null out of a step.
+    private ?array $written=null;
+
+    // Each one is asked for once, before the step, however many times Rust repeats the check. The plugin is strict:
+    // a parameter of texts takes no number.
+    private function computed(E $x, bool $isNumber=false): string
+    {
+        $id='browser_given_'.count($this->written);
+        $this->written[$id]=[$x,$isNumber];
+        return $id;
+    }
+
     private function target(E $selector): string
     {
         return 'tab.locator('.quoteRs(lit($this->argument($selector))).')';
@@ -53,7 +65,9 @@ trait BrowserOperations
 
     private function field(E $selector): string
     {
-        $name=lit($this->argument($selector));
+        $selector=$this->argument($selector);
+        if (!$selector instanceof S\String_ && $this->written!==null) return 'browser_field(&tab,&'.$this->computed($selector).').await?';
+        $name=lit($selector);
         if (explicitBrowserSelector($name)) return $this->target($selector);
         if (str_starts_with($name,'@')) {
             $id=json_encode(substr($name,1),JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
@@ -246,9 +260,32 @@ trait BrowserOperations
     // Pest repeats a check until it holds or its time ends: a page renders after the request ends.
     private function operation(E\MethodCall $call, string $handle, callable $value): string
     {
-        $step=$this->stepCode($call,$handle,$value);
+        $outer=$this->written;
+        $this->written=[];
+        try {
+            $step=$this->stepCode($call,$handle,$value);
+            if ($this->written) return $this->withValues($step,$value);
+        } finally { $this->written=$outer; }
         if (!preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step)) return $step;
         return $this->untilHeld($step);
+    }
+
+    private function withValues(string $step, callable $value): string
+    {
+        $given=$own='';
+        foreach ($this->written as $id=>[$x,$isNumber]) {
+            $code=$value($x);
+            if ($isNumber===null) {
+                $given.='let Int(_'.$id.') = '.$code.' else { return Err("expected a whole number for the browser".into()); }; let _'.$id.' = usize::try_from(_'.$id.')?; ';
+                $own.='let '.$id.' = _'.$id.'; ';
+                continue;
+            }
+            $given.='let _'.$id.' = '.($isNumber ? 'match '.$code.' { value @ (Text(_) | Int(_) | Float(_)) => String::from_utf8(value.concat_bytes()?)?, '.
+                '_ => return Err("expected a text or a number for the browser".into()) }' : 'browser_string('.$code.')?').'; ';
+            $own.='let '.$id.' = _'.$id.'.clone(); ';
+        }
+        $isCheck=preg_match('/^(?:\{ let tab = .*?; )?(?:hold(?:_eq|_ne)?!\(|if let Some\(attribute\))/s',$step);
+        return '{ '.$given.($isCheck ? $this->untilHeld($own.$step) : $own.$step).' }';
     }
 
     private function untilHeld(string $step): string
@@ -364,7 +401,13 @@ trait BrowserOperations
             $method='assertAttribute';
         }
         $n=count($args);
-        $get=fn(int $i)=>quoteRs(lit($args[$i] ?? $call));
+        // Only the last one can be a number.
+        $get=function (int $i) use ($args,$call,$method): string {
+            $arg=$args[$i] ?? $call;
+            if ($arg instanceof S\String_ || $arg===$call || $arg instanceof S\Int_ || $arg instanceof S\Float_ || $arg instanceof E\ConstFetch || $arg instanceof E\Array_)
+                return quoteRs(lit($arg));
+            return $this->computed($arg,$i===count($args)-1 && !in_array($method,['assertSourceInHas','assertSourceInMissing','assertAttributeMissing','press'],true)).'.as_str()';
+        };
         $required=match($method) {
             'type','fill','select','selectOption','keys','press','attach','setInputFiles','assertAttributeMissing',
             'append','drag','assertSelected','assertNotSelected','assertValueIsNot','assertSourceInHas','assertSourceInMissing',
@@ -416,7 +459,12 @@ trait BrowserOperations
             if ($method==='assertDontSeeIn') $handle.='.get_by_text('.$get(0).', false)';
             $count=$this->driver("TestApp::locator_count(&$handle).await");
             if ($method==='assertCount') $count.='.min(100)';
-            return 'hold_eq!('.$count.', '.($method==='assertCount'?$this->integer($args[0]):'0').');';
+            $wanted='0';
+            if ($method==='assertCount' && $this->written!==null && !$args[0] instanceof S\Int_ && !$args[0] instanceof E\UnaryMinus && !$args[0] instanceof S\String_) {
+                $wanted='browser_count_'.count($this->written);
+                $this->written[$wanted]=[$args[0],null];
+            } elseif ($method==='assertCount') $wanted=$this->integer($args[0]);
+            return 'hold_eq!('.$count.', '.$wanted.');';
         }
         if (in_array($method,['assertChecked','assertNotChecked','assertSeeIn'],true)) {
             [$read,$want]=match($method) {

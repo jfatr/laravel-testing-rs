@@ -107,7 +107,7 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
         $gap=$needs?->gap($case['line']);
         $engine=match (true) { !$needs=>[], $gap===null=>['engine'=>'direct'], default=>['engine'=>'playwright','engine_reason'=>$gap] };
         $rows[]=['line'=>$case['line'],'source'=>$case['name'],'pest_name'=>$case['name'],'rust'=>"$module::$id",'assertions'=>$case['checks'],
-            'status'=>'generated','backend'=>'php','page'=>'php']+$engine;
+            'status'=>'generated','backend'=>'php','page'=>'php','page_reason'=>pageReason($reviewed,$case)]+$engine;
         $run="super::$id()";
         if ($engine===['engine'=>'direct']) {
             $onDirect=true;
@@ -148,6 +148,30 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
         file_get_contents(__DIR__.'/unit/runtime.rs')."\n$start\n$body\n".implode("\n",$tests)."\n}";
 }
 
+// Why Rust has no body for this test. A reason of the whole file has no line.
+function pageReason(array $reviewed, array $case): string
+{
+    $rows=$reviewed[$case['line']] ?? $reviewed[0] ?? [];
+    // Two tests of a line: the row of its own name, which a row of a data set only begins with.
+    foreach ($rows as $row) if (str_starts_with($case['name'],$row['name'] ?? '-')) $rows=[$row];
+    // The row has the line of the test already, and the reason that of the step.
+    return $rows ? (string)$rows[0]['reason'] : 'not translated';
+}
+
+// For whoever translates: how many tests are Rust whole, and why the others keep their body in PHP.
+function pageSummary(array $cases): ?string
+{
+    if (getenv('LARAVEL_TEST_BROWSER_SERVER')!=='case') return null;
+    $cases=array_filter($cases,static fn($row)=>$row['status']==='generated');
+    if (!$cases) return null;
+    $kept=array_filter($cases,static fn($row)=>($row['page'] ?? null)==='php');
+    $lines=['Browser tests: '.(count($cases)-count($kept)).' are Rust whole, '.count($kept).' keep their body in PHP'];
+    $reasons=array_count_values(array_map(static fn($row)=>preg_replace('/^line \d+ /','',$row['page_reason']),$kept));
+    arsort($reasons);
+    foreach ($reasons as $reason=>$count) $lines[]="  $count in PHP: $reason";
+    return implode("\n",$lines)."\n";
+}
+
 function saveSuite(string $out, array $report, string $body, bool $reuse = false): void
 {
     $json = json_encode($report, JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR)."\n";
@@ -181,6 +205,6 @@ if (realpath($argv[0]) === __FILE__) {
     [$report, $body] = translatePest(file_get_contents($argv[1]),preserveInactive:$preserveInactive,filename:$argv[1]);
     saveSuite($argv[2], $report, $body);
     echo json_encode($report)."\n";
-    fwrite(STDERR,BrowserCompiler::engineSummary($report['cases']) ?? '');
+    fwrite(STDERR,pageSummary($report['cases']).BrowserCompiler::engineSummary($report['cases']));
     exit($report['review'] ? 2 : 0);
 }

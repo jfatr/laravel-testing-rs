@@ -116,6 +116,8 @@ pub struct TestApp {
     served: OnceLock<String>,
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
+    /// The contexts of the other pages of a case that opens several.
+    apart: std::sync::Mutex<Vec<Browse<()>>>,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
 }
@@ -143,6 +145,36 @@ impl TestApp {
         match &self.case_id {
             Some(id) => app.connect_case(self.url(), id).await,
             None => app.connect(self.url()).await,
+        }
+    }
+    /// Open a page of the case's application with a browser context of its own, as each `visit()` of Pest has:
+    /// it shares no session with the others. `target` is a path, or a whole URL of a host that this server answers.
+    ///
+    /// # Panics
+    /// Panics when the page doesn't load.
+    #[doc(hidden)]
+    pub async fn visit_at(&self, target: &str) -> Page {
+        let url = self.address(target);
+        let host = url.find("://").expect("expected an HTTP URL") + 3;
+        let path = url[host..].find(['/', '?', '#']).map(|at| host + at);
+        let (origin, path) = url.split_at(path.unwrap_or(url.len()));
+        let browser = Browse::connect(origin).await;
+        // A URL without a path is the root of its host.
+        let path = match path.starts_with('/') {
+            true => path.to_owned(),
+            false => format!("/{path}"),
+        };
+        let page = browser.visit(&path).await;
+        self.apart.lock().unwrap().push(browser);
+        page
+    }
+    /// The URL of a path of the application, or `target` when it is a whole URL.
+    #[doc(hidden)]
+    pub fn address(&self, target: &str) -> String {
+        if target.starts_with('/') {
+            format!("{}{target}", self.url())
+        } else {
+            target.to_owned()
         }
     }
     pub fn url(&self) -> &str {
@@ -316,6 +348,7 @@ async fn exercise(
             case_id,
             url,
             served: OnceLock::new(),
+            apart: std::sync::Mutex::default(),
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,

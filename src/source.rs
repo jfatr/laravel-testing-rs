@@ -672,9 +672,22 @@ fn bindings(
             writeln!(out, "use {name};")?;
         }
         let name = if mode == 1 { "phpStrict" } else { "phpFile" };
+        // As the compiler's own bindings: see `inTest` in adapter.php.
+        let in_test = scope.arms[mode]
+            .iter()
+            .any(|(_, php)| php.contains("context()"));
+        let parameters = "int $id,#[\\SensitiveParameter] array $args";
+        let (opens, closes) = if in_test {
+            (
+                format!("inTest(static fn({parameters}): mixed => "),
+                ")($id,$args)",
+            )
+        } else {
+            (String::new(), "")
+        };
         writeln!(
             out,
-            "function {name}{index}(int $id,#[\\SensitiveParameter] array $args): mixed {{\n    return match ($id) {{"
+            "function {name}{index}({parameters}): mixed {{\n    return {opens}match ($id) {{"
         )?;
         for (id, php) in &scope.arms[mode] {
             writeln!(out, "        {id} => {php},")?;
@@ -684,7 +697,10 @@ fn bindings(
         } else {
             "throw new \\RuntimeException('Unknown service')".into()
         };
-        writeln!(out, "        default => {default},\n    }};\n}}\n}}")?;
+        writeln!(
+            out,
+            "        default => {default},\n    }}{closes};\n}}\n}}"
+        )?;
     }
     Ok(out)
 }

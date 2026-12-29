@@ -25,6 +25,7 @@ require_once __DIR__.'/unit/packages.php';
 require_once __DIR__.'/unit/loaded.php';
 require_once __DIR__.'/unit/classes.php';
 require_once __DIR__.'/unit/page-rules.php';
+require_once __DIR__.'/unit/project-methods.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
 require_once __DIR__.'/unit/catalogues.php';
@@ -38,7 +39,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi, UnitLoadedNames, UnitTestClasses;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitProjectMethods, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi, UnitLoadedNames, UnitTestClasses;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -1051,6 +1052,7 @@ final class PestCompiler
     private function lowerValue($x): string
     {
         if ($this->browser && $x instanceof E) {
+            if (($given=$this->projectValue($x))!==null) return $given;
             if ($step=$x->getAttribute('pollStep')) {
                 $this->browser->pollsFixture=true;
                 // Compile the service call inside the retry loop, never in the
@@ -3346,6 +3348,12 @@ final class PestCompiler
 
     private function statement($stmt, $owner = null): void
     {
+        if ($stmt instanceof T\Return_ && !$owner && $this->pageReturn) {
+            [$label,$fn] = $this->pageReturn;
+            $given = $this->givenBack($fn,$stmt->expr);
+            $this->lines[] = "break $label $given;";
+            return;
+        }
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.
         $target = $stmt instanceof T\Expression && $stmt->expr instanceof E\Assign ? $stmt->expr->var :
             ($stmt instanceof T\Foreach_ && $stmt->expr instanceof E\BinaryOp\Coalesce ? $stmt->expr->left : null);
@@ -4034,7 +4042,7 @@ final class PestCompiler
         // Query that instance, never the default facade or the browser server.
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
             in_array((string)$x->name,['assertSentCount','assertNothingSent','assertSent','assertSentInOrder'],true) &&
-            !$this->browser?->visited() && ($key=$this->callbackKey($x->var))!==null &&
+            !$this->otherProcess() && ($key=$this->callbackKey($x->var))!==null &&
             ($this->fixtureReceivers[$key] ?? null)==='Illuminate\Http\Client\Factory') {
             must(!$x->isFirstClassCallable(),$x,'HTTP assertion callable');
             $this->call('(static fn(\Illuminate\Http\Client\Factory $client)=>$client)($args[0])->'.$x->name,$x,[$this->value($x->var)]);
@@ -5287,6 +5295,7 @@ final class PestCompiler
 
     private function caseStatement(T $stmt): void
     {
+        if (!$stmt->getAttribute('plainPage') && ($stmt=$this->pageStatement($stmt))===null) return;
         if ($stmt instanceof T\If_ && $this->browser?->omitNullAction($stmt,$this->variables)) return;
         // A runtime guard can skip this row only. Keep the condition and
         // message inside the case, including any calls to the PHP service.
@@ -5431,6 +5440,8 @@ final class PestCompiler
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $this->caseBody = $body;
+        $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
+        $this->pageReturn = $this->returnedPage = null;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
         // A single bound closure may return all positional arguments.
         // Evaluate it exactly once after setup (it can reference $this).
@@ -5473,6 +5484,7 @@ final class PestCompiler
             [$hooks,$body,$cleanup] = $this->browser->begin($hooks,$body,$cleanup);
             $body=$this->browserForwarders($body,$locals);
             if ($this->browser->served) $this->lines[] = $this->browser->serve($this->invoke('caseServer()',[]));
+            $projectChecks = count($this->lines);
         }
         if ($dir = $this->fixtureOutputDirectory($cleanup)) {
             $this->privateTemp = $this->hasTemporaryFile = true;
@@ -5781,6 +5793,12 @@ final class PestCompiler
             $this->lines[] = 'Ok(()) }'.($throws ? '' : ')()').', '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
+        if ($this->inlinedMethods) {
+            $written = array_splice($this->lines,$projectChecks);
+            $this->context = true;
+            $this->invoke('Project::check('.var_export(array_values($this->inlinedMethods),true).')',[]);
+            array_push($this->lines,...$written);
+        }
         // A log-only smoke test has no assertions in its source. Preserve
         // the database read, logging and failure propagation, reporting zero.
         $diagnostic=$exception===null && count($body->stmts)===1 && $body->stmts[0] instanceof T\Expression &&
@@ -5893,8 +5911,9 @@ final class PestCompiler
         $this->lines[] = 'if std::env::var_os("UNIT_REPORT_CHECKS").is_some() { eprintln!("case_'.$i.': {} checks", _checks.get()); }';
         must(!$this->usesHelperCells || $this->calls,$x,'static helper requires an application');
         if ($this->browser) {
+            $this->browser->services=array_flip($this->bindings);
             $rendered=$this->browser->render($this->testTitle($title),$label,$i,$x->getStartLine(),
-                $this->lines,$this->checks,$this->calls,$this->fakeDisk);
+                $this->lines,$this->checks,$this->calls,$this->fakeDisk,array_map(strval(...),array_flip($this->bindings)));
             $rendered[2] ??= [];
             return $rendered;
         }
@@ -6352,16 +6371,20 @@ final class PestCompiler
             $fn = $mode ? 'invokeStrict' : 'invokeService';
             $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '').
                 ($this->browserPage ? "require_once __DIR__.'/page.php';\nBrowserPage::\$settings = ".var_export($this->browserSettings,true).";\n" : '').
+                // The adapter answers the test as PHP loads it.
+                (array_any(array_keys($this->bindings),static fn($symbol)=>str_contains($symbol,'Project::')) ? "require_once __DIR__.'/project.php';\n" : '').
                 "require __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
             $bindings = "<?php\ndeclare(strict_types=$mode);\n$scope\n".$header;
-            $bindings .= "function $fn(int \$id,#[\\SensitiveParameter] array \$args): mixed {\n    return match (\$id) {\n";
+            $inTest = array_any(array_keys($this->bindings),static fn($symbol)=>(int)$symbol[0]===$mode && str_contains($symbol,'context()'));
+            $parameters = 'int $id,#[\SensitiveParameter] array $args';
+            $bindings .= "function $fn($parameters): mixed {\n    return ".($inTest ? "inTest(static fn($parameters): mixed => " : '')."match (\$id) {\n";
             foreach ($this->bindings as $symbol=>$id) {
                 if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
             }
             $default = $mode || !$strict ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
-            $sources[] = $bindings."        default => $default,\n    };\n}\n".
+            $sources[] = $bindings."        default => $default,\n    }".($inTest ? ')($id,$args)' : '').";\n}\n".
                 implode("\n",$this->nativeFunctions[$mode] ?? []).($loaders ? "}\n" : "\n");
         }
         return $sources;

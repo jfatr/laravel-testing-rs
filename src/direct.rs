@@ -7,6 +7,7 @@
 //! The waits are those of `browser.rs` and `browser_probe.rs`, over an engine that answers each read
 //! from one document, so a navigation can't leave half a read.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ::laravel_browser::direct as engine;
@@ -16,6 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+mod grammar;
 pub mod pages;
 mod session;
 mod url;
@@ -53,6 +55,10 @@ pub mod playwright_rs {
 
 const LIMIT: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_millis(10);
+/// A year, in milliseconds.
+const FOREVER: f64 = 31_536_000_000.0;
+/// How many waits for a function there were.
+static WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Why a step failed, with the kinds that translated waits tell apart.
 #[derive(Debug, Clone)]
@@ -82,12 +88,33 @@ impl From<engine::Error> for Error {
         match error {
             engine::Error::Timeout(message) => Self::Timeout(message),
             engine::Error::Assertion(message) => Self::AssertionTimeout(message),
+            // The test could take it for an element that isn't there, and pass when it has to fail.
+            engine::Error::Selector(message) if message.starts_with("unsupported ") => panic!(
+                "the direct engine doesn't read this selector, so translate without \
+                 LARAVEL_TEST_BROWSER_ENGINE: {message}"
+            ),
             error => Self::Other(error.to_string()),
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Whether the document that ran a script went away before it answered.
+fn is_replaced(error: &Error) -> bool {
+    matches!(error, Error::Other(message) if message.contains("context was destroyed"))
+}
+
+/// What to do with a test that builds a selector that this engine doesn't take.
+const INSTEAD: &str = "put the comment `// browser-engine: playwright` in this test and translate it again: Playwright will \
+     run it, and the other tests stay as they are";
+
+fn has_form(selector: &str, forms: &[&str]) -> bool {
+    forms.iter().any(|form| {
+        let form = ::laravel_browser::Regex::new(form).expect("the translator wrote it");
+        form.is_match(selector)
+    })
+}
 
 /// A selector that a test built, once it has one of the forms that the translator found for it. A value that it
 /// put outside of quotes can only be a name or a number there, which both engines read alike.
@@ -96,16 +123,43 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Panics when it holds anything else.
 #[doc(hidden)]
 pub fn checked<S: AsRef<str>>(selector: S, forms: &[&str]) -> S {
-    let is = |form: &&str| {
-        let form = ::laravel_browser::Regex::new(form).expect("the translator wrote it");
-        form.is_match(selector.as_ref())
-    };
     assert!(
-        forms.iter().any(is),
-        "the selector {:?} has a value outside of quotes that isn't a name or a number: quote it, or translate \
-         without LARAVEL_TEST_BROWSER_ENGINE",
+        has_form(selector.as_ref(), forms),
+        "the direct engine didn't run this step: the selector {:?} has a value outside of quotes that isn't a name or \
+         a number. Quote it, or {INSTEAD}",
         selector.as_ref()
     );
+    selector
+}
+
+/// A selector that only the test knows, once it has one of these forms or is written with what both engines are
+/// known to read alike, as `migration/browser-selectors.grammar` says. Where the step takes the name of a field or
+/// of a button too, `is_selector` tells them apart: a name is the same on both.
+///
+/// # Panics
+/// Panics when it is anything else, whatever Playwright would do with it.
+#[doc(hidden)]
+pub fn read<S: AsRef<str>>(
+    selector: S,
+    forms: &[&str],
+    is_selector: Option<fn(&str) -> bool>,
+) -> S {
+    let written = selector.as_ref();
+    if is_selector.is_some_and(|is_selector| !is_selector(written)) || has_form(written, forms) {
+        return selector;
+    }
+    if let Err(rest) = grammar::reads(written) {
+        let place = if rest.is_empty() {
+            "at its end".to_owned()
+        } else {
+            format!("from {rest:?} on")
+        };
+        panic!(
+            "the direct engine didn't run this step: the test built the selector {written:?}, and {place} it isn't one \
+             that this engine is known to read as Playwright does. If the application wrote it, look there first. \
+             Otherwise {INSTEAD}"
+        );
+    }
     selector
 }
 
@@ -139,6 +193,15 @@ impl std::ops::Deref for TestApp {
     }
 }
 
+impl Drop for TestApp {
+    /// Its tab goes with it, whoever still has the page, such as a static of the role adapter.
+    fn drop(&mut self) {
+        if let Some((session, _)) = self.browser.get() {
+            session.close();
+        }
+    }
+}
+
 impl TestApp {
     #[doc(hidden)]
     pub fn new(app: crate::TestApp) -> Self {
@@ -165,6 +228,8 @@ impl TestApp {
                 };
                 let mut options = engine::ContextOptions::default();
                 options.proxy = proxy.as_ref().map(|proxy| proxy.url().to_owned());
+                // A page is idle once its frames are, too.
+                options.follows_network = true;
                 let through = options.proxy.clone();
                 let context = async {
                     engine::Browser::shared()?
@@ -184,6 +249,15 @@ impl TestApp {
     pub async fn visit(&self, path: &str) -> Page {
         let page = self.open(self.app.url()).await;
         page.visit(path).await;
+        page
+    }
+
+    /// As [`crate::TestApp::visit_at`]. The engine's one tab has its own context.
+    pub async fn visit_at(&self, target: &str) -> Page {
+        let page = self.open(self.app.url()).await;
+        let url = self.app.address(target);
+        let result = page.0.page().goto(&url).await;
+        page.check("visit", &url, result);
         page
     }
 
@@ -639,15 +713,34 @@ impl Tab {
             .into()
             .and_then(|options| options.0)
             .unwrap_or(30_000.0);
+        // Playwright waits without end at zero.
+        let limit = if limit > 0.0 { limit } else { FOREVER };
         let deadline = Instant::now() + Duration::from_secs_f64(limit / 1000.0);
-        let truthy = format!("async () => !!(await ({script})())");
+        // An expression, or a function to call, which is made once for each document. A promise is something true
+        // already, as it is for Playwright, which then waits for it and fails as it does.
+        let truthy = format!(
+            "async () => {{ const key = Symbol.for('laravel_testing.wait.{}'); \
+             const keep = value => Object.defineProperty(globalThis, key, {{ value, configurable: true }}); \
+             const kept = globalThis[key]; if (kept?.failed) throw kept.failed.error; \
+             if (kept?.is_pending !== undefined) return !kept.is_pending; let value = kept?.call; \
+             if (!value) {{ let text = {}.trim(); \
+             if (/^(async)?\\s*function(\\s|\\()/.test(text)) text = `(${{text}})`; value = (0, eval)(text); \
+             if (typeof value === 'function') keep({{ call: value }}) }} \
+             if (typeof value === 'function') value = value(undefined); \
+             if (!value || !/^(object|function)$/.test(typeof value)) return !!value; \
+             const state = {{ is_pending: true }}; keep(state); \
+             Promise.resolve(value).then(() => {{ state.is_pending = false }}, error => {{ state.failed = {{ error }} }}); \
+             await null; if (state.failed) throw state.failed.error; return !state.is_pending }}",
+            WAITS.fetch_add(1, Ordering::Relaxed),
+            serde_json::Value::from(script)
+        );
         let late = || Error::Timeout(format!("Timeout {limit}ms exceeded."));
         loop {
             match timeout_at(deadline, self.evaluate::<(), bool>(&truthy, None)).await {
                 Err(_) => return Err(late()),
                 Ok(Ok(true)) => return Ok(()),
                 Ok(Ok(false)) => {}
-                Ok(Err(Error::Other(error))) if error.contains("context was destroyed") => {}
+                Ok(Err(error)) if is_replaced(&error) => {}
                 Ok(Err(error)) => return Err(error),
             }
             if !pause(deadline, INTERVAL).await {
@@ -698,13 +791,37 @@ impl Tab {
         Ok(Some(Response(())))
     }
 
+    /// A step in the history, which answers only when it gives another document.
+    async fn travel(
+        &self,
+        step: impl Future<Output = std::result::Result<(), engine::Error>>,
+    ) -> Result<Option<Response>> {
+        let mut before = self.began().await?;
+        // It was going somewhere already.
+        while before.is_none() {
+            before = self.began().await?;
+        }
+        step.await?;
+        let is_another = self.began().await? != before && self.url().starts_with("http");
+        Ok(is_another.then_some(Response(())))
+    }
+
+    /// The moment that tells this document from another, or None when it went away meanwhile.
+    async fn began(&self) -> Result<Option<u64>> {
+        let origin = self.evaluate::<(), f64>("() => performance.timeOrigin", None);
+        match origin.await {
+            Ok(origin) => Ok(Some(origin.to_bits())),
+            Err(error) if is_replaced(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Go back in the history.
     ///
     /// # Errors
     /// Returns why the page didn't load.
     pub async fn go_back(&self, _options: Option<()>) -> Result<Option<Response>> {
-        self.page().back().await?;
-        Ok(Some(Response(())))
+        self.travel(self.page().back()).await
     }
 
     /// Go forward in the history.
@@ -712,8 +829,7 @@ impl Tab {
     /// # Errors
     /// Returns why the page didn't load.
     pub async fn go_forward(&self, _options: Option<()>) -> Result<Option<Response>> {
-        self.page().forward().await?;
-        Ok(Some(Response(())))
+        self.travel(self.page().forward()).await
     }
 
     /// Wait until the document is this far.
@@ -721,8 +837,12 @@ impl Tab {
     /// # Errors
     /// Returns a timeout.
     pub async fn wait_for_load_state(&self, state: Option<WaitUntil>) -> Result<()> {
-        let ready = state.unwrap_or(WaitUntil::Load).into();
-        Ok(self.page().wait_until(ready).await?)
+        let ready = match state.unwrap_or(WaitUntil::Load) {
+            // Playwright's client asks here only whether the document is complete.
+            WaitUntil::NetworkIdle => WaitUntil::Load,
+            state => state,
+        };
+        Ok(self.page().wait_until(ready.into()).await?)
     }
 
     /// The document's title.
@@ -1339,6 +1459,7 @@ mod tests {
             served: std::sync::OnceLock::new(),
             case_id: case_id.map(str::to_owned),
             browser: Arc::default(),
+            apart: std::sync::Mutex::default(),
             http: std::sync::OnceLock::new(),
             effects: crate::Effects::External,
         })

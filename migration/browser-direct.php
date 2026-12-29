@@ -12,7 +12,7 @@ trait BrowserDirectEngine
     // Steps of src/direct.rs, on a page, a locator or the test's application.
     private const DIRECT_STEPS=[
         // The application.
-        'serve_from','visit','visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url',
+        'serve_from','visit','visit_at','visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url','address',
         'assert_visibility','assert_enabled','first_visible','first_enabled','poll_visibility','wait_until_gone',
         'optional_visibility','sample_visible','sample_count','sample_enabled','browser_fakes','browser_fake_plan',
         'locator_count','locator_visible','locator_focused','locator_indeterminate','expect_enabled','expect_hidden',
@@ -52,8 +52,15 @@ trait BrowserDirectEngine
     private const ROLE_STEPS=['sign_in','observe_entity'];
     private const ROLE_MODULE='/^ *mod browser_roles \{.*\}$/m';
     private const LATE='a selector known only as the test runs';
+    // A comment in a test that keeps it on Playwright.
+    private const ASKED='~browser-engine:\s*playwright\b~i';
     // Whether a test of this file is on the direct engine, and signs in there.
     private bool $direct=false;
+    private bool $asksForPlaywright=false;
+    // What the engine lacks for the first of two tests that share a page, or false before it.
+    private string|null|false $pairGap=false;
+    // The PHP that each app.call(id, ...) of the case runs.
+    public array $services=[];
     private bool $directRoles=false;
 
     public static function directRequested(): bool
@@ -74,11 +81,20 @@ trait BrowserDirectEngine
         return $names=$found[1];
     }
 
-    // Null when the direct engine has all that this Rust uses, or what it lacks. A selector whose value outside
-    // of quotes the translator can't prove to be a name or a number is checked when the test runs.
+    private static function commentAsks(PhpParser\Node $body): bool
+    {
+        return (new PhpParser\NodeFinder)->findFirst([$body],static fn(PhpParser\Node $node)=>
+            array_any($node->getComments(),static fn($comment)=>preg_match(self::ASKED,$comment->getText())===1))!==null;
+    }
+
+    // Null when the direct engine has all that this Rust uses, or what it lacks. A selector that the translator
+    // can't prove, or whose value outside of quotes it can't prove to be a name or a number, is checked when the
+    // test runs.
     private function directGap(string &$rust): ?string
     {
-        if ($this->contextPair) return 'a page kept for the next test';
+        if ($this->asksForPlaywright) return 'a comment of the test';
+        // The two tests hold the same page, so they share an engine: the first one chooses it.
+        if ($this->contextPair && $this->pairGap!==false) return $this->pairGap;
         if ($this->snapshots) return 'a screenshot comparison';
         $roles=[];
         if (preg_match(self::ROLE_MODULE,$rust)) {
@@ -88,7 +104,7 @@ trait BrowserDirectEngine
         // Its first line only names the test.
         $title=substr($rust,0,strpos($rust,"\n"));
         [$code,$texts,$written]=self::withoutTexts(substr($rust,strlen($title)));
-        if (preg_match_all('/\bbrowser\.visit(?:_frontend)?\(/',$code)>1) return 'a second tab';
+        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
         $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
@@ -96,29 +112,49 @@ trait BrowserDirectEngine
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
         $checks=[];
-        foreach ((new BrowserSelectors($code,$texts))->all() as [$call,$ways,$argument]) {
+        foreach ((new BrowserSelectors($code,$texts,$this->services))->all() as [$call,$ways,$argument]) {
             $expressions=[];
+            $isLate=false;
+            $isField=(bool)preg_match('/^browser_(?:fields?|click)/',$call);
             foreach ($ways as $way) {
-                if ($gap=BrowserSelectors::gap($way,(bool)preg_match('/^browser_(?:fields?|click)/',$call))) return $gap;
-                $expressions[]=BrowserSelectors::expression($way);
+                $gap=BrowserSelectors::gap($way,$isField);
+                if ($gap===self::LATE && $argument && BrowserSelectors::canBeRead($way,$isField)) $isLate=true;
+                elseif ($gap) return $gap===self::LATE ? BrowserSelectors::unreadable($way) : $gap;
+                else $expressions[]=BrowserSelectors::expression($way);
             }
-            if (array_any($expressions,static fn($one)=>$one[1])) $checks[$argument[0]]=[$argument[1],array_column($expressions,0)];
+            $forms=array_unique(array_filter(array_column($expressions,0)));
+            // The names that the function takes besides selectors are the same on both engines.
+            if ($isLate) $checks[$argument[0]]=[$argument[1],'read',$forms,$isField ? ', Some(browser_explicit)' : ', None'];
+            elseif (array_any($expressions,static fn($one)=>$one[1])) $checks[$argument[0]]=[$argument[1],'checked',$forms,''];
         }
         if (!$checks) return null;
         // A test that expects a failure would take the one of the check for it.
         if (preg_match('/\b(?:catch_unwind|expect_err)\b/',$code)) return self::LATE.' where a failure is expected';
         krsort($checks);
         $last=strlen($code);
-        foreach ($checks as $from=>[$end,$expressions]) {
+        foreach ($checks as $from=>[$end,$check,$forms,$names]) {
             if ($end>$last) return self::LATE.' inside another';
             $last=$from;
             $from+=strspn($code," \n",$from);
             $argument=rtrim(substr($code,$from,$end-$from));
-            $list=implode(', ',array_map(quoteRs(...),$expressions));
-            $code=substr_replace($code,"laravel_testing::direct::checked($argument, &[$list])",$from,$end-$from);
+            $list=implode(', ',array_map(quoteRs(...),$forms));
+            $code=substr_replace($code,"laravel_testing::direct::$check($argument, &[$list]$names)",$from,$end-$from);
         }
         $rust=$title.preg_replace_callback('/@(\d+)@/',static fn($at)=>$written[(int)$at[1]],$code);
         return null;
+    }
+
+    // Whether a visit is inside of a loop.
+    private static function repeatsVisit(string $code): bool
+    {
+        if (!preg_match_all('/\b(?:for|while|loop)\b[^{};]*\{|[{}]|\bbrowser\.visit(?:_frontend|_at)?\(/',$code,$found)) return false;
+        $open=[];
+        foreach ($found[0] as $token) {
+            if ($token==='}') array_pop($open);
+            elseif (str_ends_with($token,'{')) $open[]=$token!=='{';
+            elseif (in_array(true,$open,true)) return true;
+        }
+        return false;
     }
 
     // Rust without the content of its strings, each in the place of a number, their content, and as they were.
@@ -145,7 +181,9 @@ trait BrowserDirectEngine
             $adapter=RoleAdapter::at(browserRoleSource());
             return $adapter->hasStatics ? "    #[allow(dead_code, unused_imports)]\n    mod browser_roles {\n{$adapter->source}}" : '    use on_direct::browser_roles;';
         },$code);
-        return preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp\) -> Result<\(\)> \{\n)    let _ = &browser;\n/',
+        // A page that the next test takes is of this engine.
+        $code=preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp, retained: &std::sync::OnceLock<)(?=laravel_browser::)/','$1on_direct::',$code,1);
+        return preg_replace('/^(pub\(super\) async fn \w+\(browser: TestApp(?:, retained: [^)]*)?\) -> Result<\(\)> \{\n)    let _ = &browser;\n/',
             "$1    #[allow(unused_imports)]\n    use on_direct::{".implode(', ',['laravel_browser','pw','TestApp',...$used])."};\n    let browser = TestApp::new(browser);\n",$code,1);
     }
 

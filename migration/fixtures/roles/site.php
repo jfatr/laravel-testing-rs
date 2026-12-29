@@ -52,6 +52,16 @@ if ($path==='/login' && $_SERVER['REQUEST_METHOD']==='POST') {
 } elseif ($path==='/hop') {
     $times=(int)($_GET['times'] ?? 1)-1;
     header('Location: '.($times ? "/hop?times=$times" : 'echo'),true,(int)($_GET['code'] ?? 302));
+} elseif ($path==='/framed') {
+    $page('<iframe srcdoc="<script>fetch(\'/sleep\').then(() => { parent.document.title = \'The frame ended\' })</script>"></iframe>');
+} elseif ($path==='/zipped') {
+    // One that is told how compresses it for whoever asks.
+    $way=$_GET['as'] ?? (str_contains($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '','gzip') ? 'gzip' : '');
+    header('Content-Type: application/json');
+    if ($way!=='') header("Content-Encoding: $way");
+    $body='{"zipped":1}';
+    if (isset($_GET['bad'])) echo $_GET['bad'];
+    elseif (!isset($_GET['empty'])) echo substr(match ($way) { 'gzip','x-gzip'=>gzencode($body), 'deflate'=>gzcompress($body), 'br'=>base64_decode('iwWAeyJ6aXBwZWQiOjF9Aw=='), default=>$body },0,-(int)($_GET['cut'] ?? 0) ?: null).($_GET['more'] ?? '').str_repeat("\0",(int)($_GET['zeros'] ?? 0));
 } elseif ($path==='/sleep') {
     usleep(400_000);
 } elseif ($path==='/give') {

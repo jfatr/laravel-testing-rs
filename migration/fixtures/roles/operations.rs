@@ -1,7 +1,11 @@
 // Every operation that an adapter can use on both engines, and what each one gives. The answers go to a file
 // of ROLES_DATA, and have to be the same.
 use std::collections::HashMap;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use laravel_browser::Page as Screen;
 use laravel_browser::playwright_rs::{
@@ -71,12 +75,53 @@ async fn on_the_page(tab: &Tab, notes: &mut Notes, url: &str) -> Answer {
     let ready = WaitForFunctionOptions::default().timeout(3000.0);
     tab.wait_for_function("() => window.ready", Some(ready))
         .await?;
+    let forever = WaitForFunctionOptions::default().timeout(0.0);
+    for ready in [
+        "window.ready",
+        "document.querySelector('#title')",
+        "async () => window.never",
+        "function () { return window.ready }",
+        " function ready() { return window.ready }",
+        "async function () { return window.never }",
+        // One function for all its calls.
+        "(() => { let calls = 0; return () => ++calls > 2 })()",
+    ] {
+        tab.wait_for_function(ready, Some(forever.clone())).await?;
+    }
     let never = WaitForFunctionOptions::default().timeout(150.0);
+    notes.fails(
+        "wait_for_function of an expression",
+        tab.wait_for_function("window.never", Some(never.clone())).await,
+    );
+    let broken = tab.wait_for_function("window.never.never", Some(never.clone())).await;
+    notes.fails("wait_for_function that throws", broken);
     notes.fails(
         "wait_for_function",
         tab.wait_for_function("() => window.never", Some(never))
             .await,
     );
+    // A promise ends the search, and what waits for it ends as it does.
+    let started = Instant::now();
+    tab.wait_for_function(
+        "() => new Promise(done => setTimeout(done, 300))",
+        Some(forever),
+    )
+    .await?;
+    notes.add("a late promise", started.elapsed().as_millis() >= 250);
+    for script in [
+        "Promise.reject(new Error('no'))",
+        "async () => { throw new Error('no') }",
+        "() => new Promise((_, fail) => setTimeout(() => fail(undefined), 100))",
+        "() => new Promise(() => {})",
+        "() => ({ then: (_, fail) => fail(new Error('no')) })",
+        "() => ({ then: done => done(false) })",
+        "() => ({ then: 1 })",
+        "() => window",
+        "(() => { let n = 0; return () => ({ get then() { return n++ ? undefined : (_, fail) => fail(new Error('no')) } }) })()",
+    ] {
+        let brief = WaitForFunctionOptions::default().timeout(400.0);
+        notes.fails(script, tab.wait_for_function(script, Some(brief)).await);
+    }
     fields(tab, notes).await?;
     waits(tab, notes).await
 }
@@ -221,9 +266,14 @@ async fn elsewhere(tab: &Tab, notes: &mut Notes, url: &str) -> Answer {
     )
     .await?;
     tab.wait_for_load_state(Some(WaitUntil::Load)).await?;
-    tab.go_back(None).await?;
+    notes.add("back answers", tab.go_back(None).await?.is_some());
     notes.add("back", tab.url());
-    tab.go_forward(None).await?;
+    notes.add("forward answers", tab.go_forward(None).await?.is_some());
+    tab.goto(&format!("{url}/open#part"), None).await?;
+    notes.add("back within answers", tab.go_back(None).await?.is_some());
+    notes.add("forward within", tab.go_forward(None).await?.is_some());
+    notes.add("past the last", tab.go_forward(None).await?.is_some());
+    tab.go_back(None).await?;
     tab.reload(None).await?;
     notes.add("forward", tab.url());
     notes.fails(
@@ -231,7 +281,15 @@ async fn elsewhere(tab: &Tab, notes: &mut Notes, url: &str) -> Answer {
         tab.goto("http://127.0.0.1:9/", None).await,
     );
     // Chrome shows its page of errors in Playwright's next navigation, if that one comes at once.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tab.url().starts_with("chrome-error") {
+            break;
+        }
+    }
+    let idle = GotoOptions::new().wait_until(WaitUntil::NetworkIdle);
+    tab.goto(&format!("{url}/framed"), Some(idle)).await?;
+    notes.add("idle frames", tab.title().await?);
     tab.goto(&format!("{url}/open"), None).await.map(drop)
 }
 
@@ -322,6 +380,30 @@ async fn requests(tab: &Tab, context: &BrowserContext, notes: &mut Notes, url: &
     );
 
     let request = context.request().await?;
+    let zipped = FetchOptions::builder().headers(headers("Accept-Encoding", "gzip"));
+    let zipped = request
+        .get(&format!("{url}/zipped"), Some(zipped.build()))
+        .await?;
+    notes.add("zipped", zipped.text().await?);
+    // One that nobody asked to compress, and one without a body.
+    for way in ["gzip", "x-gzip", "deflate", "br", "other"] {
+        let plain = request.get(&format!("{url}/zipped?as={way}"), None).await?;
+        let empty = format!("{url}/zipped?as={way}&empty");
+        let empty = request.get(&empty, None).await?.text().await?;
+        notes.add("zipped anyway", (way, plain.text().await?, empty));
+        let head = request.head(&format!("{url}/zipped?as={way}"), None).await?;
+        notes.add("only its head", (head.status(), head.text().await?));
+        for part in [
+            "bad=not+packed", "bad=short", "bad=x", "bad=%1F%8B%07%00", "bad=%1F%8B%08%20", "bad=%1F%8B%07", "cut=3", "cut=9", "more=junk", "more=x", "zeros=2", "zeros=20",
+        ] {
+            let broken = format!("{url}/zipped?as={way}&{part}");
+            let name = format!("{way} with {part}");
+            match request.get(&broken, None).await {
+                Ok(answer) => notes.add(&name, answer.body().await?),
+                broken => notes.fails(&name, broken),
+            }
+        }
+    }
     notes.add("echo", request.get(&echo, None).await?.text().await?);
     let post = || FetchOptions::builder().post_data("a=1".into());
     for (name, options) in [
@@ -387,6 +469,33 @@ async fn requests(tab: &Tab, context: &BrowserContext, notes: &mut Notes, url: &
         "two hops",
         request.get(&format!("{url}/hop?times=2"), Some(once)).await,
     );
+    // A server that hangs up on the first ones.
+    // And one that hangs up again after a redirect: each time is of the whole request.
+    for (retries, given) in [
+        (2, "xx"),
+        (1, "xx"),
+        (0, "x"),
+        (1, "xtx"),
+        (2, "xtxt"),
+        (1, "tx"),
+    ] {
+        let (address, hangs_up) = hangs_up(given).expect("a server");
+        let again = FetchOptions::builder().max_retries(retries).build();
+        let answer = request.get(&address, Some(again)).await;
+        match answer {
+            Ok(answer) => notes.add("again", (retries, given, answer.text().await?)),
+            Err(_) => notes.add("again", (retries, given, "hung up")),
+        }
+        hangs_up.store(true, Ordering::Relaxed);
+    }
+    // The cookie of the first time goes again to the first URL.
+    let (address, hangs_up) = hangs_up("cxe").expect("a server");
+    let old = Cookie::new("kept", "old").url(&address);
+    context.add_cookies(&[old]).await?;
+    let again = FetchOptions::builder().max_retries(1).build();
+    let echoed = request.get(&address, Some(again)).await?.text().await?;
+    notes.add("the cookie again", echoed.contains("kept=old"));
+    hangs_up.store(true, Ordering::Relaxed);
     let brief = FetchOptions::builder().timeout(100.0).build();
     notes.fails(
         "late",
@@ -486,4 +595,42 @@ pub async fn observe_entity(
 
 pub async fn prepare_panel_admin(_app: &crate::TestApp, _email: &str) -> Result<(), String> {
     Err("no panel here".into())
+}
+
+/// The address of a server that, for each letter, hangs up on a request (x), takes it to another path (t), with a
+/// new cookie (c), or gives it its cookies (e), and then answers. And what ends it.
+fn hangs_up(ways: &'static str) -> std::io::Result<(String, Arc<AtomicBool>)> {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let address = format!("http://{}/", server.local_addr()?);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let ends = is_over.clone();
+    server.set_nonblocking(true)?;
+    std::thread::spawn(move || {
+        let mut ways = ways.chars();
+        while !ends.load(Ordering::Relaxed) {
+            let Ok((mut client, _)) = server.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            client.set_nonblocking(false).ok();
+            // All of a small request comes at once.
+            let mut asked = [0; 4096];
+            let length = client.read(&mut asked).unwrap_or(0);
+            let asked = String::from_utf8_lossy(&asked[..length]).to_lowercase();
+            let cookies = asked.lines().find(|line| line.starts_with("cookie:"));
+            let cookies = cookies.unwrap_or("none");
+            let moved = "302 Found\r\nLocation: /up";
+            let (head, body) = match ways.next() {
+                Some('x') => continue,
+                Some('c') => (format!("{moved}\r\nSet-Cookie: kept=new"), ""),
+                Some('e') => ("200 OK".into(), cookies),
+                Some(_) => (moved.into(), ""),
+                None => ("200 OK".into(), "up"),
+            };
+            let length = body.len();
+            let answer = format!("{head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            client.write_all(format!("HTTP/1.1 {answer}").as_bytes()).ok();
+        }
+    });
+    Ok((address, is_over))
 }
