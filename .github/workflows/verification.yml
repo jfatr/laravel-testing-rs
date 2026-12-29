@@ -147,3 +147,31 @@ jobs:
           $db->exec("GRANT ALL ON `testing%`.* TO 'suite'@'%'");
           PHP
           bash migration/verify-mysql-template.sh
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      db:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: fixture-root
+          MYSQL_ROOT_HOST: '%'
+        ports: [3306]
+        options: >-
+          --health-cmd="bash -c 'true > /dev/tcp/127.0.0.1/3306'"
+          --health-interval=3s --health-timeout=3s --health-retries=40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sockets, mbstring, simplexml, dom, sqlite3, pdo_pgsql, pdo_mysql, pcntl
+          coverage: none
+      - name: Compare the rows of the generated models with those of PHP
+        env:
+          MYSQL_SERVER: root:fixture-root@127.0.0.1:${{ job.services.db.ports[3306] }}
+        run: |
+          PATH="$(pg_config --bindir):$PATH"
+          bash migration/verify-model-fixtures.sh pgsql sqlite mysql
