@@ -1,0 +1,31 @@
+namespace bridge
+
+test "it reloads a model and checks the response" {
+    provide { Host, InProcess } {
+        let user = call("factory", [text("Alice")])?
+        let _ = call("acting_as", [user.at("id")?])?
+        let _ = call("update", [user.at("id")?, text("Bob")])?
+        let response = call("get_json", [text("/me")])?
+        assert response.at("status")? == Value.Int(200)
+        assert response.at("json")?.at("name")? == text("Bob")
+        assert call("count", [])? == Value.Int(1)
+    }
+}
+
+test "it presses a button" {
+    provide { Host, InProcess } {
+        let _ = call("visit", [text("/")])?
+        assert call("text", [text("#result")])? == text("")
+        let _ = call("press", [text("Submit")])?
+        assert call("text", [text("#result")])? == text("Button Pressed")
+    }
+}
+
+test "mistake: it expects the old name" {
+    provide { Host, InProcess } {
+        let user = call("factory", [text("Alice")])?
+        let _ = call("update", [user.at("id")?, text("Bob")])?
+        let fresh = call("fresh", [user.at("id")?])?
+        assert fresh.at("name")? == text("Alice")
+    }
+}

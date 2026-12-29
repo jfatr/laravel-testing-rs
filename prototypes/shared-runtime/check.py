@@ -23,6 +23,7 @@ def run(item):
     wrong = [f"{name}: {test} {v}" for test, v in verdicts.items() if v != ("FAILED" if "mistakes" in name + test else "ok")]
     total = sum(map(int, re.findall(r"^running (\d+) tests?$", done.stdout, re.M)))
     if total != len(verdicts): wrong.append(f"{name}: {len(verdicts)} verdicts of {total}")
+    if not verdicts: wrong.append(f"{name}: no test ran: {done.stdout[-300:]}")
     if broken: wrong.append(f"{name}: {broken}")
     return verdicts, wrong
 

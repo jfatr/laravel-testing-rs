@@ -5,9 +5,11 @@
 
 LAYOUT is one of
   copied   today's output: one program for each file, each with its copy of the runtime
+  combined   what `batch --combined` writes: one program, and each module with its copy of the runtime
   shared   the runtime once, in the crate `runtime`; still one program for each file
   one      `shared`, and all the files are modules of one program
   few:N    `shared`, and the files are modules of N programs
+  dylib-few:N   `few:N`, with the runtime as a dynamic library
   dylib    `one`, with the runtime as a dynamic library
   dylib-shared   `shared`, with the runtime as a dynamic library
 
@@ -18,9 +20,9 @@ from pathlib import Path
 
 repo, source, dest = map(Path, sys.argv[1:4])
 layout, copies = sys.argv[4], int(sys.argv[5])
-few = int(layout.split(":")[1]) if layout.startswith("few:") else 1
-is_shared = layout != "copied"
-is_one = layout in ("one", "dylib") or layout.startswith("few:")
+few = int(layout.split(":")[1]) if ":" in layout else 1
+is_shared = layout not in ("copied", "combined")
+is_one = layout in ("one", "dylib", "combined") or ":" in layout
 migration = repo / "migration"
 read = lambda name: (migration / name).read_text()
 LITERAL = r'"(?:[^"\\]|\\.)*"'

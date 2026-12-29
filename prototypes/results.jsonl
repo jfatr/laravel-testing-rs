@@ -1,0 +1,461 @@
+{"label": "copied-d0-120 clean", "wall": 130.71, "cpu": 489.95, "peak_mb": 1410, "code": 0}
+{"label": "copied-d0-120 disk", "mb": 10823, "deps_mb": 1391}
+{"label": "copied-d0-120 clean", "wall": 130.68, "cpu": 488.17, "peak_mb": 1473, "code": 0}
+{"label": "copied-d0-120 disk", "mb": 10823, "deps_mb": 1391}
+{"label": "copied-d0-120 clean", "wall": 137.71, "cpu": 511.4, "peak_mb": 1528, "code": 0}
+{"label": "copied-d0-120 disk", "mb": 10823, "deps_mb": 1391}
+{"label": "copied-d0-120 change", "wall": 2.03, "cpu": 2.69, "peak_mb": 492, "code": 0}
+{"label": "copied-d0-120 change", "wall": 1.8, "cpu": 2.52, "peak_mb": 473, "code": 0}
+{"label": "copied-d0-120 change", "wall": 1.78, "cpu": 2.47, "peak_mb": 475, "code": 0}
+{"label": "copied-d0-120 disk after changes", "mb": 10823}
+{"label": "shared-d0-120 deps", "wall": 2.51, "cpu": 3.31, "peak_mb": 242, "code": 0}
+{"label": "shared-d0-120 clean", "wall": 103.98, "cpu": 380.62, "peak_mb": 1416, "code": 0}
+{"label": "shared-d0-120 disk", "mb": 9448, "deps_mb": 1391}
+{"label": "shared-d0-120 clean", "wall": 97.66, "cpu": 352.38, "peak_mb": 1385, "code": 0}
+{"label": "shared-d0-120 disk", "mb": 9448, "deps_mb": 1391}
+{"label": "shared-d0-120 clean", "wall": 96.55, "cpu": 349.5, "peak_mb": 1375, "code": 0}
+{"label": "shared-d0-120 disk", "mb": 9448, "deps_mb": 1391}
+{"label": "shared-d0-120 change", "wall": 1.74, "cpu": 2.31, "peak_mb": 460, "code": 0}
+{"label": "shared-d0-120 change", "wall": 1.27, "cpu": 1.82, "peak_mb": 442, "code": 0}
+{"label": "shared-d0-120 change", "wall": 1.43, "cpu": 1.97, "peak_mb": 442, "code": 0}
+{"label": "shared-d0-120 disk after changes", "mb": 9448}
+{"label": "one-d0-120 deps", "wall": 2.52, "cpu": 3.3, "peak_mb": 245, "code": 0}
+{"label": "one-d0-120 clean", "wall": 49.59, "cpu": 65.72, "peak_mb": 2642, "code": 0}
+{"label": "one-d0-120 disk", "mb": 699, "deps_mb": 1391}
+{"label": "one-d0-120 clean", "wall": 51.13, "cpu": 68.22, "peak_mb": 2651, "code": 0}
+{"label": "one-d0-120 disk", "mb": 699, "deps_mb": 1391}
+{"label": "one-d0-120 clean", "wall": 49.35, "cpu": 68.02, "peak_mb": 2625, "code": 0}
+{"label": "one-d0-120 disk", "mb": 699, "deps_mb": 1391}
+{"label": "one-d0-120 change", "wall": 8.7, "cpu": 10.35, "peak_mb": 1775, "code": 0}
+{"label": "one-d0-120 change", "wall": 9.32, "cpu": 11.17, "peak_mb": 1744, "code": 0}
+{"label": "one-d0-120 change", "wall": 9.26, "cpu": 10.9, "peak_mb": 1746, "code": 0}
+{"label": "one-d0-120 disk after changes", "mb": 697}
+{"label": "few4-d0-120 deps", "wall": 2.34, "cpu": 3.16, "peak_mb": 243, "code": 0}
+{"label": "few4-d0-120 clean", "wall": 22.77, "cpu": 81.08, "peak_mb": 3132, "code": 0}
+{"label": "few4-d0-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-120 clean", "wall": 22.78, "cpu": 81.15, "peak_mb": 3118, "code": 0}
+{"label": "few4-d0-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-120 clean", "wall": 21.58, "cpu": 77.64, "peak_mb": 3302, "code": 0}
+{"label": "few4-d0-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-120 change", "wall": 3.56, "cpu": 4.62, "peak_mb": 706, "code": 0}
+{"label": "few4-d0-120 change", "wall": 3.11, "cpu": 4.03, "peak_mb": 729, "code": 0}
+{"label": "few4-d0-120 change", "wall": 3.15, "cpu": 4.13, "peak_mb": 706, "code": 0}
+{"label": "few4-d0-120 disk after changes", "mb": 1014}
+{"label": "copied-full-40 deps", "wall": 104.47, "cpu": 363.35, "peak_mb": 1380, "code": 0}
+{"label": "copied-full-40 clean", "wall": 95.68, "cpu": 358.07, "peak_mb": 1732, "code": 0}
+{"label": "copied-full-40 disk", "mb": 20184, "deps_mb": 2662}
+{"label": "copied-full-40 clean", "wall": 97.35, "cpu": 362.89, "peak_mb": 1924, "code": 0}
+{"label": "copied-full-40 disk", "mb": 20184, "deps_mb": 2662}
+{"label": "copied-full-40 clean", "wall": 98.56, "cpu": 369.83, "peak_mb": 1643, "code": 0}
+{"label": "copied-full-40 disk", "mb": 20184, "deps_mb": 2662}
+{"label": "copied-full-40 change", "wall": 3.1, "cpu": 5.36, "peak_mb": 632, "code": 0}
+{"label": "copied-full-40 change", "wall": 2.55, "cpu": 4.62, "peak_mb": 627, "code": 0}
+{"label": "copied-full-40 change", "wall": 2.6, "cpu": 4.96, "peak_mb": 624, "code": 0}
+{"label": "copied-full-40 disk after changes", "mb": 20184}
+{"label": "one-full-120 deps", "wall": 3.46, "cpu": 5.24, "peak_mb": 282, "code": 0}
+{"label": "one-full-120 clean", "wall": 66.03, "cpu": 107.2, "peak_mb": 3109, "code": 0}
+{"label": "one-full-120 disk", "mb": 1749, "deps_mb": 2662}
+{"label": "one-full-120 clean", "wall": 64.13, "cpu": 102.08, "peak_mb": 3111, "code": 0}
+{"label": "one-full-120 disk", "mb": 1749, "deps_mb": 2662}
+{"label": "one-full-120 clean", "wall": 60.12, "cpu": 96.29, "peak_mb": 3065, "code": 0}
+{"label": "one-full-120 disk", "mb": 1749, "deps_mb": 2662}
+{"label": "one-full-120 change", "wall": 12.32, "cpu": 19.68, "peak_mb": 2277, "code": 0}
+{"label": "one-full-120 change", "wall": 11.87, "cpu": 15.77, "peak_mb": 1978, "code": 0}
+{"label": "one-full-120 change", "wall": 11.91, "cpu": 17.72, "peak_mb": 2230, "code": 0}
+{"label": "one-full-120 disk after changes", "mb": 1743}
+{"label": "copied-lines-40 deps", "wall": 90.26, "cpu": 306.91, "peak_mb": 1287, "code": 0}
+{"label": "copied-lines-40 clean", "wall": 60.89, "cpu": 222.71, "peak_mb": 1536, "code": 0}
+{"label": "copied-lines-40 disk", "mb": 6809, "deps_mb": 1875}
+{"label": "copied-lines-40 clean", "wall": 57.66, "cpu": 213.53, "peak_mb": 1572, "code": 0}
+{"label": "copied-lines-40 disk", "mb": 6809, "deps_mb": 1875}
+{"label": "copied-lines-40 clean", "wall": 57.28, "cpu": 212.53, "peak_mb": 1467, "code": 0}
+{"label": "copied-lines-40 disk", "mb": 6809, "deps_mb": 1875}
+{"label": "copied-lines-40 change", "wall": 2.14, "cpu": 3.08, "peak_mb": 510, "code": 0}
+{"label": "copied-lines-40 change", "wall": 1.79, "cpu": 2.8, "peak_mb": 488, "code": 0}
+{"label": "copied-lines-40 change", "wall": 1.8, "cpu": 2.77, "peak_mb": 488, "code": 0}
+{"label": "copied-lines-40 disk after changes", "mb": 6808}
+{"label": "one-lines-120 deps", "wall": 2.76, "cpu": 3.9, "peak_mb": 250, "code": 0}
+{"label": "one-lines-120 clean", "wall": 56.01, "cpu": 79.2, "peak_mb": 2765, "code": 0}
+{"label": "one-lines-120 disk", "mb": 849, "deps_mb": 1875}
+{"label": "one-lines-120 clean", "wall": 53.6, "cpu": 75.59, "peak_mb": 2751, "code": 0}
+{"label": "one-lines-120 disk", "mb": 849, "deps_mb": 1875}
+{"label": "one-lines-120 clean", "wall": 52.99, "cpu": 76.49, "peak_mb": 2772, "code": 0}
+{"label": "one-lines-120 disk", "mb": 849, "deps_mb": 1875}
+{"label": "one-lines-120 change", "wall": 10.16, "cpu": 12.21, "peak_mb": 1807, "code": 0}
+{"label": "one-lines-120 change", "wall": 9.09, "cpu": 11.12, "peak_mb": 1801, "code": 0}
+{"label": "one-lines-120 change", "wall": 10.01, "cpu": 11.94, "peak_mb": 1785, "code": 0}
+{"label": "one-lines-120 disk after changes", "mb": 843}
+{"label": "blood-in-process compile clean", "wall": 5.54, "cpu": 16.63, "peak_mb": 331, "code": 1}
+{"label": "blood-in-process compile clean", "wall": 5.49, "cpu": 16.47, "peak_mb": 328, "code": 1}
+{"label": "blood-in-process compile clean", "wall": 6.05, "cpu": 17.9, "peak_mb": 339, "code": 1}
+{"label": "blood-in-process disk", "mb": 57}
+{"label": "blood-in-process compile change", "wall": 0.42, "cpu": 0.39, "peak_mb": 108, "code": 1}
+{"label": "blood-in-process compile change", "wall": 0.41, "cpu": 0.37, "peak_mb": 95, "code": 1}
+{"label": "blood-in-process compile change", "wall": 0.37, "cpu": 0.36, "peak_mb": 109, "code": 1}
+{"label": "blood-in-process check change", "wall": 0.88, "cpu": 2.62, "peak_mb": 138, "code": 0}
+{"label": "blood-in-process check change", "wall": 0.06, "cpu": 0.03, "peak_mb": 0, "code": 0}
+{"label": "blood-in-process check change", "wall": 0.06, "cpu": 0.03, "peak_mb": 0, "code": 0}
+{"label": "blood-socket compile clean", "wall": 6.75, "cpu": 19.97, "peak_mb": 397, "code": 1}
+{"label": "blood-socket compile clean", "wall": 6.62, "cpu": 19.6, "peak_mb": 409, "code": 1}
+{"label": "blood-socket compile clean", "wall": 6.54, "cpu": 19.85, "peak_mb": 407, "code": 1}
+{"label": "blood-socket disk", "mb": 67}
+{"label": "blood-socket compile change", "wall": 0.57, "cpu": 0.61, "peak_mb": 164, "code": 1}
+{"label": "blood-socket compile change", "wall": 0.57, "cpu": 0.59, "peak_mb": 158, "code": 1}
+{"label": "blood-socket compile change", "wall": 0.53, "cpu": 0.56, "peak_mb": 166, "code": 1}
+{"label": "blood-socket check change", "wall": 0.98, "cpu": 3.06, "peak_mb": 148, "code": 0}
+{"label": "blood-socket check change", "wall": 0.13, "cpu": 0.06, "peak_mb": 10, "code": 0}
+{"label": "blood-socket check change", "wall": 0.13, "cpu": 0.06, "peak_mb": 32, "code": 0}
+{"label": "thin-rust-dev compile clean", "wall": 11.4, "cpu": 17.82, "peak_mb": 549, "code": 0}
+{"label": "thin-rust-dev compile clean", "wall": 11.3, "cpu": 17.93, "peak_mb": 549, "code": 0}
+{"label": "thin-rust-dev compile clean", "wall": 12.52, "cpu": 19.22, "peak_mb": 549, "code": 0}
+{"label": "thin-rust-dev disk", "mb": 158}
+{"label": "thin-rust-dev compile change", "wall": 1.75, "cpu": 1.87, "peak_mb": 375, "code": 0}
+{"label": "thin-rust-dev compile change", "wall": 1.54, "cpu": 1.65, "peak_mb": 371, "code": 0}
+{"label": "thin-rust-dev compile change", "wall": 1.68, "cpu": 1.81, "peak_mb": 376, "code": 0}
+{"label": "thin-rust-dev check change", "wall": 7.69, "cpu": 7.6, "peak_mb": 573, "code": 0}
+{"label": "thin-rust-dev check change", "wall": 1.07, "cpu": 1.01, "peak_mb": 281, "code": 0}
+{"label": "thin-rust-dev check change", "wall": 1.07, "cpu": 1.04, "peak_mb": 280, "code": 0}
+{"label": "thin-rust-debug0 compile clean", "wall": 11.23, "cpu": 15.77, "peak_mb": 543, "code": 0}
+{"label": "thin-rust-debug0 compile clean", "wall": 11.71, "cpu": 16.59, "peak_mb": 543, "code": 0}
+{"label": "thin-rust-debug0 compile clean", "wall": 11.09, "cpu": 16.26, "peak_mb": 546, "code": 0}
+{"label": "thin-rust-debug0 disk", "mb": 121}
+{"label": "thin-rust-debug0 compile change", "wall": 1.63, "cpu": 1.72, "peak_mb": 374, "code": 0}
+{"label": "thin-rust-debug0 compile change", "wall": 1.53, "cpu": 1.61, "peak_mb": 370, "code": 0}
+{"label": "thin-rust-debug0 compile change", "wall": 1.68, "cpu": 1.79, "peak_mb": 370, "code": 0}
+{"label": "thin-rust-debug0 check change", "wall": 7.54, "cpu": 7.44, "peak_mb": 572, "code": 0}
+{"label": "thin-rust-debug0 check change", "wall": 1.17, "cpu": 1.11, "peak_mb": 281, "code": 0}
+{"label": "thin-rust-debug0 check change", "wall": 1.08, "cpu": 1.0, "peak_mb": 281, "code": 0}
+{"label": "blood-socket compile change, all tests", "wall": 1.69, "cpu": 2.4, "peak_mb": 265, "code": 1}
+{"label": "blood-socket compile change, all tests", "wall": 1.64, "cpu": 2.28, "peak_mb": 262, "code": 1}
+{"label": "blood-socket compile change, all tests", "wall": 1.78, "cpu": 2.32, "peak_mb": 261, "code": 1}
+{"label": "run all: thin-rust, 4 threads", "wall": 36.75, "cpu": 0.71, "peak_mb": 5, "code": 0}
+{"label": "run all: thin-rust, 4 threads", "wall": 38.9, "cpu": 0.74, "peak_mb": 5, "code": 0}
+{"label": "run all: thin-rust, 4 threads", "wall": 38.28, "cpu": 0.73, "peak_mb": 5, "code": 0}
+{"label": "change and run one file: json", "wall": 0.37, "cpu": 0.94, "peak_mb": 119, "code": 0}
+{"label": "change and run one file: json", "wall": 0.36, "cpu": 0.94, "peak_mb": 113, "code": 0}
+{"label": "change and run one file: json", "wall": 0.37, "cpu": 0.91, "peak_mb": 112, "code": 0}
+{"label": "change and run one file: blood", "wall": 1.22, "cpu": 1.19, "peak_mb": 174, "code": 0}
+{"label": "change and run one file: blood", "wall": 0.83, "cpu": 0.55, "peak_mb": 153, "code": 0}
+{"label": "change and run one file: blood", "wall": 0.87, "cpu": 0.57, "peak_mb": 161, "code": 0}
+{"label": "change and run one file: thin-rust", "wall": 2.14, "cpu": 2.76, "peak_mb": 378, "code": 0}
+{"label": "change and run one file: thin-rust", "wall": 2.03, "cpu": 1.85, "peak_mb": 377, "code": 0}
+{"label": "change and run one file: thin-rust", "wall": 2.04, "cpu": 1.8, "peak_mb": 377, "code": 0}
+{"label": "one-d0-20 clean", "wall": 12.65, "cpu": 17.42, "peak_mb": 845, "code": 0}
+{"label": "one-d0-20 disk", "mb": 232, "deps_mb": 1391}
+{"label": "one-d0-20 clean", "wall": 11.86, "cpu": 17.48, "peak_mb": 854, "code": 0}
+{"label": "one-d0-20 disk", "mb": 232, "deps_mb": 1391}
+{"label": "one-d0-20 clean", "wall": 12.14, "cpu": 17.4, "peak_mb": 829, "code": 0}
+{"label": "one-d0-20 disk", "mb": 232, "deps_mb": 1391}
+{"label": "one-d0-20 change", "wall": 3.21, "cpu": 3.98, "peak_mb": 628, "code": 0}
+{"label": "one-d0-20 change", "wall": 2.9, "cpu": 3.84, "peak_mb": 635, "code": 0}
+{"label": "one-d0-20 change", "wall": 2.8, "cpu": 3.66, "peak_mb": 639, "code": 0}
+{"label": "one-d0-20 disk after changes", "mb": 231}
+{"label": "copied-d0-20 clean", "wall": 26.63, "cpu": 97.37, "peak_mb": 1473, "code": 0}
+{"label": "copied-d0-20 disk", "mb": 1805, "deps_mb": 1391}
+{"label": "copied-d0-20 clean", "wall": 28.76, "cpu": 105.99, "peak_mb": 1362, "code": 0}
+{"label": "copied-d0-20 disk", "mb": 1805, "deps_mb": 1391}
+{"label": "copied-d0-20 clean", "wall": 26.91, "cpu": 99.64, "peak_mb": 1383, "code": 0}
+{"label": "copied-d0-20 disk", "mb": 1805, "deps_mb": 1391}
+{"label": "copied-d0-20 change", "wall": 1.96, "cpu": 2.59, "peak_mb": 486, "code": 0}
+{"label": "copied-d0-20 change", "wall": 1.73, "cpu": 2.41, "peak_mb": 479, "code": 0}
+{"label": "copied-d0-20 change", "wall": 1.59, "cpu": 2.17, "peak_mb": 468, "code": 0}
+{"label": "copied-d0-20 disk after changes", "mb": 1805}
+{"label": "few8-d0-120 clean", "wall": 30.19, "cpu": 109.13, "peak_mb": 2111, "code": 0}
+{"label": "few8-d0-120 disk", "mb": 1407, "deps_mb": 1391}
+{"label": "few8-d0-120 clean", "wall": 30.48, "cpu": 109.98, "peak_mb": 2156, "code": 0}
+{"label": "few8-d0-120 disk", "mb": 1407, "deps_mb": 1391}
+{"label": "few8-d0-120 clean", "wall": 28.33, "cpu": 101.78, "peak_mb": 2376, "code": 0}
+{"label": "few8-d0-120 disk", "mb": 1407, "deps_mb": 1391}
+{"label": "few8-d0-120 change", "wall": 2.81, "cpu": 3.65, "peak_mb": 645, "code": 0}
+{"label": "few8-d0-120 change", "wall": 2.54, "cpu": 3.47, "peak_mb": 589, "code": 0}
+{"label": "few8-d0-120 change", "wall": 2.5, "cpu": 3.44, "peak_mb": 595, "code": 0}
+{"label": "few8-d0-120 disk after changes", "mb": 1406}
+{"label": "copied-d0-mold-120 deps", "wall": 90.88, "cpu": 305.84, "peak_mb": 1418, "code": 0}
+{"label": "copied-d0-mold-120 clean", "wall": 166.86, "cpu": 623.86, "peak_mb": 1474, "code": 0}
+{"label": "copied-d0-mold-120 disk", "mb": 12764, "deps_mb": 1416}
+{"label": "copied-d0-mold-120 clean", "wall": 163.01, "cpu": 610.7, "peak_mb": 1467, "code": 0}
+{"label": "copied-d0-mold-120 disk", "mb": 12764, "deps_mb": 1416}
+{"label": "copied-d0-mold-120 clean", "wall": 156.02, "cpu": 587.58, "peak_mb": 1531, "code": 0}
+{"label": "copied-d0-mold-120 disk", "mb": 12764, "deps_mb": 1416}
+{"label": "copied-d0-mold-120 change", "wall": 1.79, "cpu": 2.78, "peak_mb": 480, "code": 0}
+{"label": "copied-d0-mold-120 change", "wall": 1.55, "cpu": 2.65, "peak_mb": 477, "code": 0}
+{"label": "copied-d0-mold-120 change", "wall": 1.73, "cpu": 2.74, "peak_mb": 478, "code": 0}
+{"label": "copied-d0-mold-120 disk after changes", "mb": 12764}
+{"label": "one-d0-mold-120 deps", "wall": 2.34, "cpu": 3.25, "peak_mb": 242, "code": 0}
+{"label": "one-d0-mold-120 clean", "wall": 49.06, "cpu": 67.11, "peak_mb": 2619, "code": 0}
+{"label": "one-d0-mold-120 disk", "mb": 719, "deps_mb": 1416}
+{"label": "one-d0-mold-120 clean", "wall": 51.96, "cpu": 70.49, "peak_mb": 2643, "code": 0}
+{"label": "one-d0-mold-120 disk", "mb": 719, "deps_mb": 1416}
+{"label": "one-d0-mold-120 clean", "wall": 52.37, "cpu": 70.28, "peak_mb": 2627, "code": 0}
+{"label": "one-d0-mold-120 disk", "mb": 719, "deps_mb": 1416}
+{"label": "one-d0-mold-120 change", "wall": 9.43, "cpu": 11.78, "peak_mb": 1769, "code": 0}
+{"label": "one-d0-mold-120 change", "wall": 9.64, "cpu": 11.8, "peak_mb": 1743, "code": 0}
+{"label": "one-d0-mold-120 change", "wall": 9.62, "cpu": 11.58, "peak_mb": 1752, "code": 0}
+{"label": "one-d0-mold-120 disk after changes", "mb": 718}
+{"label": "copied-d0-wild-120 deps", "wall": 92.57, "cpu": 312.13, "peak_mb": 1405, "code": 0}
+{"label": "copied-d0-wild-120 clean", "wall": 141.55, "cpu": 537.31, "peak_mb": 1171, "code": 0}
+{"label": "copied-d0-wild-120 disk", "mb": 10562, "deps_mb": 1389}
+{"label": "copied-d0-wild-120 clean", "wall": 147.21, "cpu": 553.71, "peak_mb": 1149, "code": 0}
+{"label": "copied-d0-wild-120 disk", "mb": 10562, "deps_mb": 1389}
+{"label": "copied-d0-wild-120 clean", "wall": 141.33, "cpu": 531.33, "peak_mb": 1240, "code": 0}
+{"label": "copied-d0-wild-120 disk", "mb": 10562, "deps_mb": 1389}
+{"label": "copied-d0-wild-120 change", "wall": 2.25, "cpu": 2.78, "peak_mb": 380, "code": 0}
+{"label": "copied-d0-wild-120 change", "wall": 1.69, "cpu": 2.6, "peak_mb": 371, "code": 0}
+{"label": "copied-d0-wild-120 change", "wall": 1.48, "cpu": 2.41, "peak_mb": 372, "code": 0}
+{"label": "copied-d0-wild-120 disk after changes", "mb": 10562}
+{"label": "one-d0-wild-120 deps", "wall": 2.69, "cpu": 3.53, "peak_mb": 243, "code": 0}
+{"label": "one-d0-wild-120 clean", "wall": 51.26, "cpu": 70.38, "peak_mb": 2637, "code": 0}
+{"label": "one-d0-wild-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-wild-120 clean", "wall": 52.17, "cpu": 72.03, "peak_mb": 2635, "code": 0}
+{"label": "one-d0-wild-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-wild-120 clean", "wall": 48.81, "cpu": 66.03, "peak_mb": 2631, "code": 0}
+{"label": "one-d0-wild-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-wild-120 change", "wall": 8.81, "cpu": 10.63, "peak_mb": 1778, "code": 0}
+{"label": "one-d0-wild-120 change", "wall": 8.7, "cpu": 10.45, "peak_mb": 1740, "code": 0}
+{"label": "one-d0-wild-120 change", "wall": 8.09, "cpu": 9.77, "peak_mb": 1747, "code": 0}
+{"label": "one-d0-wild-120 disk after changes", "mb": 695}
+{"label": "copied-d0-bfd-20 deps", "wall": 89.42, "cpu": 302.27, "peak_mb": 1256, "code": 0}
+{"label": "copied-d0-bfd-20 clean", "wall": 42.14, "cpu": 159.92, "peak_mb": 4604, "code": 0}
+{"label": "copied-d0-bfd-20 disk", "mb": 1753, "deps_mb": 1389}
+{"label": "copied-d0-bfd-20 clean", "wall": 44.29, "cpu": 167.23, "peak_mb": 4714, "code": 0}
+{"label": "copied-d0-bfd-20 disk", "mb": 1753, "deps_mb": 1389}
+{"label": "copied-d0-bfd-20 clean", "wall": 43.77, "cpu": 163.55, "peak_mb": 4437, "code": 0}
+{"label": "copied-d0-bfd-20 disk", "mb": 1753, "deps_mb": 1389}
+{"label": "copied-d0-bfd-20 change", "wall": 4.65, "cpu": 4.91, "peak_mb": 1228, "code": 0}
+{"label": "copied-d0-bfd-20 change", "wall": 4.77, "cpu": 4.99, "peak_mb": 1202, "code": 0}
+{"label": "copied-d0-bfd-20 change", "wall": 4.56, "cpu": 4.78, "peak_mb": 1196, "code": 0}
+{"label": "copied-d0-bfd-20 disk after changes", "mb": 1753}
+{"label": "one-d0-bfd-120 deps", "wall": 2.51, "cpu": 3.43, "peak_mb": 249, "code": 0}
+{"label": "one-d0-bfd-120 clean", "wall": 55.97, "cpu": 73.58, "peak_mb": 2842, "code": 0}
+{"label": "one-d0-bfd-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-bfd-120 clean", "wall": 54.47, "cpu": 72.15, "peak_mb": 2761, "code": 0}
+{"label": "one-d0-bfd-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-bfd-120 clean", "wall": 51.48, "cpu": 65.94, "peak_mb": 2754, "code": 0}
+{"label": "one-d0-bfd-120 disk", "mb": 696, "deps_mb": 1389}
+{"label": "one-d0-bfd-120 change", "wall": 14.04, "cpu": 15.04, "peak_mb": 2187, "code": 0}
+{"label": "one-d0-bfd-120 change", "wall": 13.38, "cpu": 14.42, "peak_mb": 2162, "code": 0}
+{"label": "one-d0-bfd-120 change", "wall": 13.59, "cpu": 14.7, "peak_mb": 2123, "code": 0}
+{"label": "one-d0-bfd-120 disk after changes", "mb": 694}
+{"label": "copied-d0-noinc-120 deps", "wall": 87.32, "cpu": 295.54, "peak_mb": 1356, "code": 0}
+{"label": "copied-d0-noinc-120 clean", "wall": 124.16, "cpu": 470.85, "peak_mb": 1545, "code": 0}
+{"label": "copied-d0-noinc-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-noinc-120 clean", "wall": 124.15, "cpu": 471.52, "peak_mb": 1557, "code": 0}
+{"label": "copied-d0-noinc-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-noinc-120 clean", "wall": 114.09, "cpu": 435.16, "peak_mb": 1488, "code": 0}
+{"label": "copied-d0-noinc-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-noinc-120 change", "wall": 2.64, "cpu": 3.5, "peak_mb": 492, "code": 0}
+{"label": "copied-d0-noinc-120 change", "wall": 2.69, "cpu": 3.6, "peak_mb": 500, "code": 0}
+{"label": "copied-d0-noinc-120 change", "wall": 2.76, "cpu": 3.6, "peak_mb": 501, "code": 0}
+{"label": "copied-d0-noinc-120 disk after changes", "mb": 7052}
+{"label": "one-d0-noinc-120 deps", "wall": 2.11, "cpu": 2.87, "peak_mb": 234, "code": 0}
+{"label": "one-d0-noinc-120 clean", "wall": 42.38, "cpu": 58.34, "peak_mb": 2679, "code": 0}
+{"label": "one-d0-noinc-120 disk", "mb": 130, "deps_mb": 1321}
+{"label": "one-d0-noinc-120 clean", "wall": 42.81, "cpu": 60.35, "peak_mb": 2642, "code": 0}
+{"label": "one-d0-noinc-120 disk", "mb": 130, "deps_mb": 1321}
+{"label": "one-d0-noinc-120 clean", "wall": 44.14, "cpu": 62.11, "peak_mb": 2657, "code": 0}
+{"label": "one-d0-noinc-120 disk", "mb": 130, "deps_mb": 1321}
+{"label": "one-d0-noinc-120 change", "wall": 41.76, "cpu": 58.45, "peak_mb": 2698, "code": 0}
+{"label": "one-d0-noinc-120 change", "wall": 40.54, "cpu": 57.01, "peak_mb": 2643, "code": 0}
+{"label": "one-d0-noinc-120 change", "wall": 39.01, "cpu": 55.26, "peak_mb": 2642, "code": 0}
+{"label": "one-d0-noinc-120 disk after changes", "mb": 130}
+{"label": "few4-d0-noinc-120 deps", "wall": 1.88, "cpu": 2.58, "peak_mb": 234, "code": 0}
+{"label": "few4-d0-noinc-120 clean", "wall": 19.5, "cpu": 69.42, "peak_mb": 3061, "code": 0}
+{"label": "few4-d0-noinc-120 disk", "mb": 346, "deps_mb": 1321}
+{"label": "few4-d0-noinc-120 clean", "wall": 19.41, "cpu": 68.94, "peak_mb": 3010, "code": 0}
+{"label": "few4-d0-noinc-120 disk", "mb": 346, "deps_mb": 1321}
+{"label": "few4-d0-noinc-120 clean", "wall": 19.59, "cpu": 70.19, "peak_mb": 3051, "code": 0}
+{"label": "few4-d0-noinc-120 disk", "mb": 346, "deps_mb": 1321}
+{"label": "few4-d0-noinc-120 change", "wall": 12.43, "cpu": 17.24, "peak_mb": 1022, "code": 0}
+{"label": "few4-d0-noinc-120 change", "wall": 12.07, "cpu": 16.84, "peak_mb": 1009, "code": 0}
+{"label": "few4-d0-noinc-120 change", "wall": 11.96, "cpu": 16.74, "peak_mb": 1008, "code": 0}
+{"label": "few4-d0-noinc-120 disk after changes", "mb": 346}
+{"label": "one-d0-nightly-120 deps", "wall": 91.28, "cpu": 308.93, "peak_mb": 1423, "code": 0}
+{"label": "one-d0-nightly-120 clean", "wall": 38.47, "cpu": 74.41, "peak_mb": 2809, "code": 0}
+{"label": "one-d0-nightly-120 disk", "mb": 636, "deps_mb": 965}
+{"label": "one-d0-nightly-120 clean", "wall": 40.02, "cpu": 77.15, "peak_mb": 2782, "code": 0}
+{"label": "one-d0-nightly-120 disk", "mb": 636, "deps_mb": 965}
+{"label": "one-d0-nightly-120 clean", "wall": 42.28, "cpu": 81.12, "peak_mb": 2773, "code": 0}
+{"label": "one-d0-nightly-120 disk", "mb": 635, "deps_mb": 965}
+{"label": "one-d0-nightly-120 change", "wall": 6.67, "cpu": 7.82, "peak_mb": 1316, "code": 0}
+{"label": "one-d0-nightly-120 change", "wall": 6.42, "cpu": 7.6, "peak_mb": 1296, "code": 0}
+{"label": "one-d0-nightly-120 change", "wall": 5.87, "cpu": 7.11, "peak_mb": 1300, "code": 0}
+{"label": "one-d0-nightly-120 disk after changes", "mb": 634}
+{"label": "one-d0-threads-120 deps", "wall": 87.09, "cpu": 315.5, "peak_mb": 1321, "code": 0}
+{"label": "one-d0-threads-120 clean", "wall": 30.56, "cpu": 83.62, "peak_mb": 2908, "code": 0}
+{"label": "one-d0-threads-120 disk", "mb": 635, "deps_mb": 965}
+{"label": "one-d0-threads-120 clean", "wall": 30.71, "cpu": 83.95, "peak_mb": 2899, "code": 0}
+{"label": "one-d0-threads-120 disk", "mb": 635, "deps_mb": 965}
+{"label": "one-d0-threads-120 clean", "wall": 29.74, "cpu": 81.78, "peak_mb": 2922, "code": 0}
+{"label": "one-d0-threads-120 disk", "mb": 635, "deps_mb": 965}
+{"label": "one-d0-threads-120 change", "wall": 6.78, "cpu": 8.22, "peak_mb": 1341, "code": 0}
+{"label": "one-d0-threads-120 change", "wall": 6.17, "cpu": 7.52, "peak_mb": 1325, "code": 0}
+{"label": "one-d0-threads-120 change", "wall": 6.02, "cpu": 7.37, "peak_mb": 1310, "code": 0}
+{"label": "one-d0-threads-120 disk after changes", "mb": 634}
+{"label": "copied-d0-clif-120 deps", "wall": 80.01, "cpu": 273.78, "peak_mb": 1461, "code": 0}
+{"label": "copied-d0-clif-120 clean", "wall": 135.58, "cpu": 500.02, "peak_mb": 1959, "code": 0}
+{"label": "copied-d0-clif-120 disk", "mb": 20443, "deps_mb": 1001}
+{"label": "copied-d0-clif-120 clean", "wall": 136.29, "cpu": 502.94, "peak_mb": 1784, "code": 0}
+{"label": "copied-d0-clif-120 disk", "mb": 20444, "deps_mb": 1001}
+{"label": "copied-d0-clif-120 clean", "wall": 133.94, "cpu": 494.71, "peak_mb": 1681, "code": 0}
+{"label": "copied-d0-clif-120 disk", "mb": 20444, "deps_mb": 1001}
+{"label": "copied-d0-clif-120 change", "wall": 2.14, "cpu": 2.9, "peak_mb": 529, "code": 0}
+{"label": "copied-d0-clif-120 change", "wall": 1.58, "cpu": 2.22, "peak_mb": 512, "code": 0}
+{"label": "copied-d0-clif-120 change", "wall": 1.74, "cpu": 2.27, "peak_mb": 510, "code": 0}
+{"label": "copied-d0-clif-120 disk after changes", "mb": 20443}
+{"label": "one-d0-clif-120 deps", "wall": 2.19, "cpu": 3.14, "peak_mb": 258, "code": 0}
+{"label": "one-d0-clif-120 clean", "wall": 39.8, "cpu": 70.26, "peak_mb": 2689, "code": 0}
+{"label": "one-d0-clif-120 disk", "mb": 731, "deps_mb": 1001}
+{"label": "one-d0-clif-120 clean", "wall": 38.92, "cpu": 68.89, "peak_mb": 2691, "code": 0}
+{"label": "one-d0-clif-120 disk", "mb": 731, "deps_mb": 1001}
+{"label": "one-d0-clif-120 clean", "wall": 43.07, "cpu": 76.05, "peak_mb": 2695, "code": 0}
+{"label": "one-d0-clif-120 disk", "mb": 731, "deps_mb": 1001}
+{"label": "one-d0-clif-120 change", "wall": 6.78, "cpu": 7.95, "peak_mb": 1338, "code": 0}
+{"label": "one-d0-clif-120 change", "wall": 6.23, "cpu": 7.42, "peak_mb": 1309, "code": 0}
+{"label": "one-d0-clif-120 change", "wall": 6.17, "cpu": 7.35, "peak_mb": 1304, "code": 0}
+{"label": "one-d0-clif-120 disk after changes", "mb": 729}
+{"label": "dylib-shared-d0-120 deps", "wall": 90.4, "cpu": 283.39, "peak_mb": 1324, "code": 0}
+{"label": "dylib-shared-d0-120 clean", "wall": 80.97, "cpu": 278.21, "peak_mb": 1014, "code": 0}
+{"label": "dylib-shared-d0-120 disk", "mb": 3022, "deps_mb": 1368}
+{"label": "dylib-shared-d0-120 clean", "wall": 78.33, "cpu": 267.06, "peak_mb": 1009, "code": 0}
+{"label": "dylib-shared-d0-120 disk", "mb": 3022, "deps_mb": 1368}
+{"label": "dylib-shared-d0-120 clean", "wall": 86.1, "cpu": 290.58, "peak_mb": 1018, "code": 0}
+{"label": "dylib-shared-d0-120 disk", "mb": 3022, "deps_mb": 1368}
+{"label": "dylib-shared-d0-120 change", "wall": 1.23, "cpu": 1.38, "peak_mb": 238, "code": 0}
+{"label": "dylib-shared-d0-120 change", "wall": 1.03, "cpu": 1.23, "peak_mb": 231, "code": 0}
+{"label": "dylib-shared-d0-120 change", "wall": 1.08, "cpu": 1.29, "peak_mb": 230, "code": 0}
+{"label": "dylib-shared-d0-120 disk after changes", "mb": 3022}
+{"label": "dylib-one-d0-120 deps", "wall": 8.97, "cpu": 10.34, "peak_mb": 995, "code": 0}
+{"label": "dylib-one-d0-120 clean", "wall": 55.51, "cpu": 71.49, "peak_mb": 2623, "code": 0}
+{"label": "dylib-one-d0-120 disk", "mb": 877, "deps_mb": 1368}
+{"label": "dylib-one-d0-120 clean", "wall": 54.74, "cpu": 72.92, "peak_mb": 2627, "code": 0}
+{"label": "dylib-one-d0-120 disk", "mb": 877, "deps_mb": 1368}
+{"label": "dylib-one-d0-120 clean", "wall": 58.08, "cpu": 76.94, "peak_mb": 2623, "code": 0}
+{"label": "dylib-one-d0-120 disk", "mb": 877, "deps_mb": 1368}
+{"label": "dylib-one-d0-120 change", "wall": 8.94, "cpu": 10.19, "peak_mb": 1766, "code": 0}
+{"label": "dylib-one-d0-120 change", "wall": 7.83, "cpu": 9.12, "peak_mb": 1738, "code": 0}
+{"label": "dylib-one-d0-120 change", "wall": 8.14, "cpu": 9.52, "peak_mb": 1747, "code": 0}
+{"label": "dylib-one-d0-120 disk after changes", "mb": 875}
+{"label": "copied-split-40 deps", "wall": 107.7, "cpu": 371.95, "peak_mb": 1594, "code": 0}
+{"label": "copied-split-40 clean", "wall": 83.97, "cpu": 313.1, "peak_mb": 1482, "code": 0}
+{"label": "copied-split-40 disk", "mb": 7658, "deps_mb": 2700}
+{"label": "copied-split-40 clean", "wall": 80.25, "cpu": 299.53, "peak_mb": 1385, "code": 0}
+{"label": "copied-split-40 disk", "mb": 7658, "deps_mb": 2700}
+{"label": "copied-split-40 clean", "wall": 86.27, "cpu": 321.11, "peak_mb": 1512, "code": 0}
+{"label": "copied-split-40 disk", "mb": 7658, "deps_mb": 2700}
+{"label": "copied-split-40 change", "wall": 2.53, "cpu": 3.94, "peak_mb": 521, "code": 0}
+{"label": "copied-split-40 change", "wall": 1.94, "cpu": 3.13, "peak_mb": 514, "code": 0}
+{"label": "copied-split-40 change", "wall": 2.56, "cpu": 3.76, "peak_mb": 523, "code": 0}
+{"label": "copied-split-40 disk after changes", "mb": 7675}
+{"label": "one-split-120 deps", "wall": 3.62, "cpu": 5.72, "peak_mb": 279, "code": 0}
+{"label": "one-split-120 clean", "wall": 63.88, "cpu": 105.26, "peak_mb": 3142, "code": 0}
+{"label": "one-split-120 disk", "mb": 1133, "deps_mb": 2700}
+{"label": "one-split-120 clean", "wall": 67.38, "cpu": 112.41, "peak_mb": 3096, "code": 0}
+{"label": "one-split-120 disk", "mb": 1133, "deps_mb": 2700}
+{"label": "one-split-120 clean", "wall": 64.22, "cpu": 106.58, "peak_mb": 3147, "code": 0}
+{"label": "one-split-120 disk", "mb": 1133, "deps_mb": 2700}
+{"label": "one-split-120 change", "wall": 12.06, "cpu": 18.62, "peak_mb": 2296, "code": 0}
+{"label": "one-split-120 change", "wall": 10.76, "cpu": 13.23, "peak_mb": 1982, "code": 0}
+{"label": "one-split-120 change", "wall": 11.52, "cpu": 14.13, "peak_mb": 1973, "code": 0}
+{"label": "one-split-120 disk after changes", "mb": 1193}
+{"label": "copied-d0-sccache-120 deps", "wall": 96.46, "cpu": 32.43, "peak_mb": 292, "code": 0}
+{"label": "copied-d0-sccache-120 clean", "wall": 113.58, "cpu": 438.11, "peak_mb": 1708, "code": 0}
+{"label": "copied-d0-sccache-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-sccache-120 clean", "wall": 119.47, "cpu": 460.21, "peak_mb": 1516, "code": 0}
+{"label": "copied-d0-sccache-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-sccache-120 clean", "wall": 117.6, "cpu": 456.29, "peak_mb": 1707, "code": 0}
+{"label": "copied-d0-sccache-120 disk", "mb": 7052, "deps_mb": 1321}
+{"label": "copied-d0-sccache-120 change", "wall": 2.59, "cpu": 3.61, "peak_mb": 494, "code": 0}
+{"label": "copied-d0-sccache-120 change", "wall": 2.55, "cpu": 3.33, "peak_mb": 502, "code": 0}
+{"label": "copied-d0-sccache-120 change", "wall": 2.55, "cpu": 3.41, "peak_mb": 493, "code": 0}
+{"label": "copied-d0-sccache-120 disk after changes", "mb": 7052}
+{"label": "copied-d0-j2-120 clean", "wall": 264.09, "cpu": 553.83, "peak_mb": 993, "code": 0}
+{"label": "copied-d0-j2-120 disk", "mb": 10823, "deps_mb": 1391}
+{"label": "copied-d0-j2-120 change", "wall": 2.25, "cpu": 2.78, "peak_mb": 489, "code": 0}
+{"label": "copied-d0-j2-120 disk after changes", "mb": 10823}
+{"label": "few4-d0-j2-120 clean", "wall": 46.89, "cpu": 87.63, "peak_mb": 1727, "code": 0}
+{"label": "few4-d0-j2-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j2-120 clean", "wall": 46.38, "cpu": 90.94, "peak_mb": 1868, "code": 0}
+{"label": "few4-d0-j2-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j2-120 clean", "wall": 47.13, "cpu": 91.94, "peak_mb": 1881, "code": 0}
+{"label": "few4-d0-j2-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j2-120 change", "wall": 4.07, "cpu": 5.03, "peak_mb": 729, "code": 0}
+{"label": "few4-d0-j2-120 change", "wall": 3.7, "cpu": 4.64, "peak_mb": 704, "code": 0}
+{"label": "few4-d0-j2-120 change", "wall": 3.56, "cpu": 4.34, "peak_mb": 696, "code": 0}
+{"label": "few4-d0-j2-120 disk after changes", "mb": 1014}
+{"label": "few4-d0-j1-120 clean", "wall": 76.52, "cpu": 76.23, "peak_mb": 1022, "code": 0}
+{"label": "few4-d0-j1-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j1-120 clean", "wall": 71.42, "cpu": 72.4, "peak_mb": 1019, "code": 0}
+{"label": "few4-d0-j1-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j1-120 clean", "wall": 70.62, "cpu": 72.1, "peak_mb": 996, "code": 0}
+{"label": "few4-d0-j1-120 disk", "mb": 1015, "deps_mb": 1391}
+{"label": "few4-d0-j1-120 change", "wall": 4.0, "cpu": 4.45, "peak_mb": 720, "code": 0}
+{"label": "few4-d0-j1-120 change", "wall": 3.5, "cpu": 3.96, "peak_mb": 698, "code": 0}
+{"label": "few4-d0-j1-120 change", "wall": 3.71, "cpu": 4.15, "peak_mb": 699, "code": 0}
+{"label": "few4-d0-j1-120 disk after changes", "mb": 1014}
+{"label": "check-copied clean", "wall": 23.27, "cpu": 84.11, "peak_mb": 1309, "code": 0}
+{"label": "check-copied disk", "mb": 1805, "deps_mb": 1391}
+{"label": "check-copied change", "wall": 1.73, "cpu": 2.39, "peak_mb": 479, "code": 0}
+{"label": "check-copied disk after changes", "mb": 1805}
+{"label": "check-shared clean", "wall": 19.63, "cpu": 65.93, "peak_mb": 1278, "code": 0}
+{"label": "check-shared disk", "mb": 1605, "deps_mb": 1391}
+{"label": "check-shared change", "wall": 1.59, "cpu": 2.17, "peak_mb": 455, "code": 0}
+{"label": "check-shared disk after changes", "mb": 1605}
+{"label": "check-one clean", "wall": 12.39, "cpu": 17.74, "peak_mb": 832, "code": 0}
+{"label": "check-one disk", "mb": 232, "deps_mb": 1391}
+{"label": "check-one change", "wall": 3.16, "cpu": 4.09, "peak_mb": 646, "code": 0}
+{"label": "check-one disk after changes", "mb": 231}
+{"label": "check-few4 clean", "wall": 8.9, "cpu": 27.0, "peak_mb": 1261, "code": 0}
+{"label": "check-few4 disk", "mb": 467, "deps_mb": 1391}
+{"label": "check-few4 change", "wall": 2.16, "cpu": 2.93, "peak_mb": 549, "code": 0}
+{"label": "check-few4 disk after changes", "mb": 466}
+{"label": "few4-d0-clif-120 deps", "wall": 94.05, "cpu": 323.75, "peak_mb": 1485, "code": 0}
+{"label": "few4-d0-clif-120 clean", "wall": 22.65, "cpu": 80.41, "peak_mb": 3699, "code": 0}
+{"label": "few4-d0-clif-120 disk", "mb": 1242, "deps_mb": 1001}
+{"label": "few4-d0-clif-120 clean", "wall": 25.41, "cpu": 91.92, "peak_mb": 3424, "code": 0}
+{"label": "few4-d0-clif-120 disk", "mb": 1242, "deps_mb": 1001}
+{"label": "few4-d0-clif-120 clean", "wall": 23.26, "cpu": 81.78, "peak_mb": 3366, "code": 0}
+{"label": "few4-d0-clif-120 disk", "mb": 1242, "deps_mb": 1001}
+{"label": "few4-d0-clif-120 change", "wall": 3.06, "cpu": 3.86, "peak_mb": 680, "code": 0}
+{"label": "few4-d0-clif-120 change", "wall": 2.85, "cpu": 3.64, "peak_mb": 657, "code": 0}
+{"label": "few4-d0-clif-120 change", "wall": 2.85, "cpu": 3.6, "peak_mb": 639, "code": 0}
+{"label": "few4-d0-clif-120 disk after changes", "mb": 1241}
+{"label": "check-clif clean", "wall": 8.89, "cpu": 26.64, "peak_mb": 1213, "code": 0}
+{"label": "check-clif disk", "mb": 761, "deps_mb": 1001}
+{"label": "check-clif change", "wall": 2.06, "cpu": 2.73, "peak_mb": 532, "code": 0}
+{"label": "check-clif disk after changes", "mb": 761}
+{"label": "few4-dylib-d0-120 deps", "wall": 102.27, "cpu": 324.16, "peak_mb": 1375, "code": 0}
+{"label": "few4-dylib-d0-120 clean", "wall": 31.51, "cpu": 97.42, "peak_mb": 3003, "code": 0}
+{"label": "few4-dylib-d0-120 disk", "mb": 998, "deps_mb": 1368}
+{"label": "few4-dylib-d0-120 clean", "wall": 32.1, "cpu": 98.85, "peak_mb": 3019, "code": 0}
+{"label": "few4-dylib-d0-120 disk", "mb": 998, "deps_mb": 1368}
+{"label": "few4-dylib-d0-120 clean", "wall": 31.95, "cpu": 97.82, "peak_mb": 2971, "code": 0}
+{"label": "few4-dylib-d0-120 disk", "mb": 998, "deps_mb": 1368}
+{"label": "few4-dylib-d0-120 change", "wall": 3.24, "cpu": 3.84, "peak_mb": 663, "code": 0}
+{"label": "few4-dylib-d0-120 change", "wall": 3.04, "cpu": 3.6, "peak_mb": 647, "code": 0}
+{"label": "few4-dylib-d0-120 change", "wall": 2.69, "cpu": 3.18, "peak_mb": 656, "code": 0}
+{"label": "few4-dylib-d0-120 disk after changes", "mb": 997}
+{"label": "check-dylib clean", "wall": 20.17, "cpu": 53.13, "peak_mb": 994, "code": 0}
+{"label": "check-dylib disk", "mb": 736, "deps_mb": 1368}
+{"label": "check-dylib change", "wall": 1.27, "cpu": 1.45, "peak_mb": 241, "code": 0}
+{"label": "check-dylib disk after changes", "mb": 736}
+{"label": "combined-d0-20 deps", "wall": 0.37, "cpu": 0.37, "peak_mb": 88, "code": 0}
+{"label": "combined-d0-20 clean", "wall": 29.81, "cpu": 36.87, "peak_mb": 1459, "code": 0}
+{"label": "combined-d0-20 disk", "mb": 374, "deps_mb": 1391}
+{"label": "combined-d0-20 clean", "wall": 29.0, "cpu": 35.63, "peak_mb": 1469, "code": 0}
+{"label": "combined-d0-20 disk", "mb": 374, "deps_mb": 1391}
+{"label": "combined-d0-20 clean", "wall": 27.11, "cpu": 33.56, "peak_mb": 1449, "code": 0}
+{"label": "combined-d0-20 disk", "mb": 374, "deps_mb": 1391}
+{"label": "combined-d0-20 change", "wall": 5.52, "cpu": 7.0, "peak_mb": 1076, "code": 0}
+{"label": "combined-d0-20 change", "wall": 5.37, "cpu": 6.78, "peak_mb": 1047, "code": 0}
+{"label": "combined-d0-20 change", "wall": 5.52, "cpu": 7.07, "peak_mb": 1063, "code": 0}
+{"label": "combined-d0-20 disk after changes", "mb": 372}
+{"label": "combined-d0-120 clean", "wall": 183.6, "cpu": 220.32, "peak_mb": 7375, "code": 0}
+{"label": "combined-d0-120 disk", "mb": 1740, "deps_mb": 1391}
+{"label": "combined-d0-120 clean", "wall": 178.23, "cpu": 214.42, "peak_mb": 7413, "code": 0}
+{"label": "combined-d0-120 disk", "mb": 1740, "deps_mb": 1391}
+{"label": "combined-d0-120 clean", "wall": 177.05, "cpu": 209.94, "peak_mb": 7387, "code": 0}
+{"label": "combined-d0-120 disk", "mb": 1740, "deps_mb": 1391}
+{"label": "combined-d0-120 change", "wall": 28.32, "cpu": 33.04, "peak_mb": 5379, "code": 0}
+{"label": "combined-d0-120 change", "wall": 28.25, "cpu": 32.71, "peak_mb": 5353, "code": 0}
+{"label": "combined-d0-120 change", "wall": 28.24, "cpu": 32.38, "peak_mb": 5347, "code": 0}
+{"label": "combined-d0-120 disk after changes", "mb": 1733}

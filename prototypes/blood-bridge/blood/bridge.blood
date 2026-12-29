@@ -1,0 +1,77 @@
+/// A case of the application, over a socket or in the same process.
+namespace bridge
+
+/// The way to the application. Each `provide` of a layer is a case, and both layers take and give the same frames.
+pub service Bridge {
+    fn request(frame: str) -> str fails { Failed };
+}
+
+/// The host of `prototypes/blood-bridge/host` as a shared library.
+shareable extern service Host {
+    fn open() -> u64 = "bridge_open"
+    fn request(case: u64, frame: [u8]) -> i64 = "bridge_request"
+    fn answer(case: u64, mut out: [u8]) -> i64 = "bridge_answer"
+    fn close(case: u64) -> i32 = "bridge_close"
+}
+
+priv fn open_case() -> u64 needs { Host } { Host.open() }
+priv fn close_case(case: u64) needs { Host } { let _ = Host.close(case) }
+
+pub layer InProcess: Bridge needs { Host } {
+    let case: u64 = open_case()
+    defer close_case(case)
+
+    fn request(frame: str) -> str fails { Failed } {
+        let size = Host.request(case, std.bytes.of_str(frame))
+        if size < 0 { fail Failed { step: frame.clone(), message: "the host has no such case" } }
+        let out = Vec.filled<u8>(size.to_u64(), 0)
+        let _ = Host.answer(case, mut out)
+        std.text.from_utf8(out) catch { _ => fail Failed { step: frame.clone(), message: "not UTF-8" } }
+    }
+}
+
+/// The host as a process that listens at `path`. A connection is a case.
+pub layer Socket(path: str): Bridge needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = dial(path)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    fn request(frame: str) -> str fails { Failed } {
+        try { exchange(fd, frame)? } catch {
+            std.sys.IoError { kind, .. } => fail Failed { step: frame.clone(), message: "the socket failed: $kind" },
+            std.Malformed { .. } => fail Failed { step: frame.clone(), message: "not UTF-8" },
+        }
+    }
+}
+
+priv fn dial(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } { std.sys.Unix.connect(path)? }
+
+priv fn exchange(fd: std.os.Fd, frame: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let line = frame.clone()
+    line.push("\n")
+    std.sys.Net.send(fd, std.bytes.of_str(line))?
+    let answer = std.bytes.Bytes.new()
+    loop {
+        // An answer is one line, and the host says nothing more until the next frame.
+        let count = std.sys.Net.recv(fd, mut answer)?
+        if count == 0 || answer.view_of()[answer.len() - 1] == '\n' { break }
+    }
+    answer.to_str()?
+}
+
+/// What a translated test calls.
+pub fn call(step: str, args: Vec<Value>) -> Value needs { Bridge } fails { Failed } {
+    let frame = "$step "
+    for arg in args { arg.encode(mut frame) }
+    let answer = Bridge.request(frame)?
+    let words = answer.trim().split(" ")
+    let at = 0u64
+    if words[0] == "!" {
+        at = 1
+        let _classes = Value.decode(words, mut at)?
+        let message = Value.decode(words, mut at)?
+        fail Failed { step: step.clone(), message: if message is .Text(text) { text.clone() } else { "unknown" } }
+    }
+    Value.decode(words, mut at)?
+}
+
+pub fn text(value: str) -> Value { .Text(value.clone()) }

@@ -1,0 +1,8 @@
+Package {
+    name: "bridge"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["bridge_*"]
+        common: Link { libs: ["bridge_host"], lib_dirs: ["vendor/lib"] }
+    }
+}

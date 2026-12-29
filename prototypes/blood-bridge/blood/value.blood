@@ -1,0 +1,99 @@
+/// The values of a frame, as migration/unit/runtime.rs writes them.
+namespace bridge
+
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Text(str),
+    List(Vec<Entry>),
+}
+
+@derive(Eq, Show)
+pub struct Entry { key: Value, value: Value }
+
+/// What the application answered with `! `, or what the bridge itself could not do.
+@derive(Eq, Show)
+pub struct Failed { step: str, message: str }
+
+priv const HEX: str = "0123456789abcdef"
+
+pub fn Value.encode(v: Value, mut out: str) {
+    match v {
+        .Null => out.push("n "),
+        .Bool(b) => out.push(if b { "t " } else { "f " }),
+        .Int(i) => out.push("i$i "),
+        .Text(text) => {
+            let bytes = std.bytes.of_str(text)
+            let plain = bytes.len() > 0 && bytes.len() <= 512
+            for b in bytes { if b <= 32 || b >= 127 { plain = false } }
+            if plain { out.push("u$text ") } else {
+                out.push("s")
+                for b in bytes {
+                    let high = (b / 16).to_u64()
+                    let low = (b % 16).to_u64()
+                    out.push(HEX[high..high + 1])
+                    out.push(HEX[low..low + 1])
+                }
+                out.push(" ")
+            }
+        }
+        .List(entries) => {
+            out.push("a${entries.len()} ")
+            for entry in entries {
+                entry.key.encode(mut out)
+                entry.value.encode(mut out)
+            }
+        }
+    }
+}
+
+priv fn nibble(b: u8) -> u8 fails { Failed } {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else {
+        fail Failed { step: "decode", message: "not hexadecimal" }
+    }
+}
+
+/// Decodes the word at `at` and what belongs to it. `at` moves behind it.
+pub fn Value.decode(words: Vec<str>, mut at: u64) -> Value fails { Failed } {
+    if at >= words.len() { fail Failed { step: "decode", message: "incomplete answer" } }
+    let word = words[at].clone()
+    at += 1
+    let data = word[1..word.len()].clone()
+    let kind = word.byte(0)
+    if kind == 'n' { return .Null }
+    if kind == 't' { return .Bool(true) }
+    if kind == 'f' { return .Bool(false) }
+    if kind == 'u' { return .Text(data) }
+    if kind == 'i' {
+        return .Int(std.num.parse_i64(data) catch { _ => fail Failed { step: "decode", message: "not a number" } })
+    }
+    if kind == 's' {
+        let bytes: Vec<u8> = []
+        let hex = std.bytes.of_str(data)
+        for i in 0..hex.len() / 2 { bytes.push(nibble(hex[2 * i])? * 16 + nibble(hex[2 * i + 1])?) }
+        return .Text(std.text.from_utf8(bytes) catch { _ => fail Failed { step: "decode", message: "not UTF-8" } })
+    }
+    if kind == 'a' {
+        let count = std.num.parse_u64(data) catch { _ => fail Failed { step: "decode", message: "not a count" } }
+        let entries: Vec<Entry> = []
+        for _ in 0..count {
+            let key = Value.decode(words, mut at)?
+            let value = Value.decode(words, mut at)?
+            entries.push(Entry { key, value })
+        }
+        return .List(entries)
+    }
+    fail Failed { step: "decode", message: "unknown answer $word" }
+}
+
+/// `$value['key']` of PHP.
+pub fn Value.at(v: Value, key: str) -> Value fails { Failed } {
+    if v is .List(entries) {
+        for entry in entries {
+            if entry.key is .Text(name) && name == key { return entry.value.clone() }
+        }
+    }
+    fail Failed { step: "at", message: "no key $key" }
+}
