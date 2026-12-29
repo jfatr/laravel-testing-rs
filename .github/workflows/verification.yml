@@ -18,7 +18,7 @@ jobs:
         with:
           php-version: '8.4'
           coverage: none
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/composer/files
           key: lifecycle-phpunit-${{ matrix.phpunit }}
@@ -42,7 +42,7 @@ jobs:
           extensions: sockets, mbstring, simplexml, dom, sqlite3, pcntl
           coverage: none
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/composer/files
           key: lifecycle-pest-${{ runner.os }}-${{ hashFiles('baseline/composer.lock') }}
@@ -132,7 +132,7 @@ jobs:
           extensions: sockets, mbstring, simplexml, dom, sqlite3, pdo_mysql, pcntl
           coverage: none
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/composer/files
           key: composer-template-${{ runner.os }}-${{ hashFiles('tenancy/composer.lock') }}
