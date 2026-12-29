@@ -6109,8 +6109,9 @@ final class PestCompiler
         $this->sourceText = explode("\n",$source);
         $this->sourcePath = $path;
         $readable = [];
-        $this->applicationRoot = $path!==null && ($at=strrpos($path,'/tests/'))!==false && is_dir(substr($path,0,$at).'/app') ?
-            substr($path,0,$at) : $this->applicationRoot;
+        $whole = $path===null ? '' : (realpath($path) ?: $path);
+        $this->applicationRoot = ($at=strrpos($whole,'/tests/'))!==false && is_dir(substr($whole,0,$at).'/app') ?
+            substr($whole,0,$at) : $this->applicationRoot;
         $this->namedDoubles = [];
         $this->doubleLoader = null;
         $this->doubleNamespace = '';
