@@ -1459,7 +1459,7 @@ mod tests {
             served: std::sync::OnceLock::new(),
             case_id: case_id.map(str::to_owned),
             browser: Arc::default(),
-            apart: std::sync::Mutex::default(),
+            apart: crate::Apart::default(),
             http: std::sync::OnceLock::new(),
             effects: crate::Effects::External,
         })

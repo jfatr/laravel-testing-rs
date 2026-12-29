@@ -131,6 +131,12 @@ trait BrowserPageOperations
         return $this->operation($step,'tab',$input);
     }
 
+    // Pest refuses an empty text here, which every URL begins and ends with.
+    private static function needsText(string $method): bool
+    {
+        return in_array($method,['assertPathBeginsWith','assertPathEndsWith','assertFragmentBeginsWith'],true);
+    }
+
     // A check of the URL against a value of PHP, which JavaScript gets as JSON.
     private function computedLocation(string $method, string $given): string
     {
@@ -149,10 +155,11 @@ trait BrowserPageOperations
             str_ends_with($method,'EndsWith')=>"$property.endsWith(given)",
             str_ends_with($method,'Contains')=>"$property.includes(given)",
             str_ends_with($method,'IsNot')=>"$property !== given",
+            $isPattern=>"new RegExp('^' + given.replace(/[\\\\^$.*+?()[\\]{}|]/g, '\\\\$&').replaceAll('\\\\*', '.*') + '$').test($property)",
             default=>"$property === given",
         };
         $this->usesOperations=true;
-        return ($isPattern ? 'if '.$given.'.contains(\'*\') { return Err("a computed value with * for '.$method.'".into()); } ' : '').
+        return (self::needsText($method) ? 'if '.$given.'.is_empty() { return Err("Expected the value of '.$method.' to not be empty".into()); } ' : '').
             'let predicate=format!("() => {{ const given = {}; return {}; }}", serde_json::to_string(&'.$given.')?, '.quoteRs($test).'); '.
             $this->driver('tab.wait_for_function(&predicate, laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').';';
     }
@@ -233,6 +240,7 @@ trait BrowserPageOperations
                 default=>'location.pathname',
             };
             $word=$args[0] instanceof S\Int_ ? (string)$args[0]->value : lit($args[0]);
+            must($word!=='' || !self::needsText($method),$call,'an empty text for '.$method);
             if (str_ends_with($method,'Is') && str_contains($word,'*')) {
                 return $this->awaitPattern($property,$word);
             }

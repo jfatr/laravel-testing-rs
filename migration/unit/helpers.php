@@ -1193,7 +1193,12 @@ trait UnitHelpers
                 must(is_int($i) && $i<$fixed && !$arg->unpack && !$fn->params[$i]->byRef,
                     $arg,'expected a fixed browser parameter');
                 must($own || !in_array($arg->value->name,$handles,true),$arg,'duplicate browser handle');
-                if ($own) $types = ['kind'=>$arg->value->getAttribute('pageKind') ?? $this->browser->pageKind];
+                if ($own) {
+                    $types = ['kind'=>$arg->value->getAttribute('pageKind') ?? $this->browser->pageKind];
+                    // Rust has one page at a time: the names are all of the last one.
+                    must(!$handles || end($handles)===$arg->value->name,$arg,'two pages for one function');
+                    $openedAt = $this->browser->visits;
+                }
                 $actuals[$i]=$arg->value;
                 $handles[$fn->params[$i]->var->name]=$arg->value->name;
                 $handleTypes[$i]=$types;
@@ -1211,6 +1216,8 @@ trait UnitHelpers
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;
         }
+        must(!isset($openedAt) || $openedAt===$this->browser->visits,$call,'another page that opens for the arguments');
+        must(!($closure['pages'] ?? []) || $closure['visits']===$this->browser->visits,$call,'a closure with a page that the test left');
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
         $receivers = $this->fixtureReceivers;
         $pageScope = [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn];
@@ -1328,8 +1335,7 @@ trait UnitHelpers
             }
             if ($own) {
                 $finder = new PhpParser\NodeFinder;
-                foreach ($finder->findInstanceOf($stmts,E\Assign::class) as $write) if ($write->var instanceof E\Variable) unset($this->knownNull[$write->var->name]);
-                foreach ($finder->findInstanceOf($stmts,E\AssignOp::class) as $write) if ($write->var instanceof E\Variable) unset($this->knownNull[$write->var->name]);
+                if ($this->knownNull) $this->knownNull = array_diff_key($this->knownNull,$this->written($stmts));
                 must(!$finder->findFirstInstanceOf($stmts,T\TryCatch::class),$fn,'a try around the page');
                 $this->prepareReferences($stmts,$cells);
                 return $this->ownBody($fn,$stmts);

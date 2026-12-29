@@ -24,6 +24,10 @@ const LOG: &str = "<!doctype html><title>Case</title><link rel=icon href='data:,
 /// How long a call waits: what must fail does so after this.
 const LIMIT: u32 = 900;
 
+/// How far the times of the two hosts may be when both waited. It is less than what a limit that is not heeded
+/// makes: 100 ms and `LIMIT`.
+const MARGIN: Duration = Duration::from_millis(500);
+
 /// The pages of the cases, `/p/3`, and a few more that they go to.
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -95,6 +99,8 @@ fn answer(stream: TcpStream) {
 }
 
 struct Host {
+    /// It names the directory of its captures.
+    name: &'static str,
     process: Option<Child>,
     socket: PathBuf,
     _directory: tempfile::TempDir,
@@ -112,6 +118,7 @@ impl Host {
             .spawn()
             .unwrap();
         Self {
+            name: "node",
             process: Some(process),
             socket,
             _directory: directory,
@@ -123,6 +130,7 @@ impl Host {
         let socket = directory.path().join("s");
         laravel_testing::direct::pages::serve(&socket).unwrap();
         Self {
+            name: "direct",
             process: None,
             socket,
             _directory: directory,
@@ -140,11 +148,16 @@ impl Host {
         }
     }
 
+    fn shots(&self, at: usize, files: &Path) -> PathBuf {
+        files.join(format!("shots-{}-{at}", self.name))
+    }
+
     /// The answers to the calls of a case, and what the page wrote down.
     fn run(&self, at: usize, case: &Case, url: &str, files: &Path) -> Vec<Outcome> {
         let mut stream = self.connect();
+        let shots = self.shots(at, files);
         let env = serde_json::json!({
-            "UNIT_BROWSER_URL": url, "PEST_SCREENSHOTS_DIR": files.join("shots"),
+            "UNIT_BROWSER_URL": url, "PEST_SCREENSHOTS_DIR": shots,
             "UNIT_LARAVEL_ROOT": Path::new(env!("CARGO_MANIFEST_DIR")).join("baseline"),
         });
         let place = serde_json::json!({ "cwd": files, "env": env });
@@ -185,6 +198,7 @@ impl Host {
                 answer: answer
                     .trim()
                     .replace(url, "BASE")
+                    .replace(&*shots.to_string_lossy(), "SHOTS")
                     .replace(&*files.to_string_lossy(), "FILES"),
                 time: began.elapsed(),
             });
@@ -193,6 +207,26 @@ impl Host {
         reader.read_to_string(&mut String::new()).unwrap();
         outcomes
     }
+}
+
+/// The captures of a case: the name of each, and the width and height that a PNG says.
+fn pictures(directory: &Path) -> Vec<(String, u32, u32)> {
+    let files = std::fs::read_dir(directory).into_iter().flatten();
+    let mut found: Vec<_> = files
+        .map(|file| {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            let bytes = std::fs::read(file.path()).unwrap();
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() > 24,
+                "{name} is no PNG"
+            );
+            let side = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+            (name, side(16), side(20))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 impl Drop for Host {
@@ -309,7 +343,7 @@ fn both_hosts_answer_alike() {
             }
             if told == "lacks" {
                 // Nothing after it counts.
-                if !LACKING.contains(&name) {
+                if !LACKING.contains(&(name, &one.method)) {
                     wrong.push(format!(
                         "{name}: {} isn't covered: {}",
                         one.call, other.answer
@@ -317,11 +351,30 @@ fn both_hosts_answer_alike() {
                 }
                 break;
             }
-            let is_known = DIFFERENT.contains(&(name, &one.method));
-            if (expected == told) == is_known {
+            let known = DIFFERENT
+                .iter()
+                .find(|known| (known.0, known.1) == (name, &one.method));
+            let is_right = match known {
+                Some((_, _, does)) => {
+                    expected != told && *does == [!one.is_error(), !other.is_error()]
+                }
+                None => expected == told,
+            };
+            if !is_right {
                 wrong.push(format!(
                     "{name}: {}\n    Playwright {}\n    direct     {}",
                     one.call, one.answer, other.answer
+                ));
+            }
+            let has_waited = told.ends_with(": late") || one.time > MARGIN;
+            if one.is_error()
+                && other.is_error()
+                && has_waited
+                && one.time.abs_diff(other.time) > MARGIN
+            {
+                wrong.push(format!(
+                    "{name}: {} fails after {:?} on Playwright and {:?} on direct",
+                    one.call, one.time, other.time
                 ));
             }
             if one.is_error() && other.is_error() {
@@ -330,8 +383,17 @@ fn both_hosts_answer_alike() {
                 holds.insert(one.method.clone());
             }
         }
-        if LACKING.contains(&name) && !direct.iter().any(|one| one.told() == "lacks") {
+        let is_lacking = direct.iter().any(|one| one.told() == "lacks");
+        if LACKING.iter().any(|lacking| lacking.0 == name) && !is_lacking {
             wrong.push(format!("{name}: it is covered now"));
+        }
+        let [expected, taken] = hosts
+            .each_ref()
+            .map(|host| pictures(&host.shots(*at, files)));
+        if !is_lacking && expected != taken {
+            wrong.push(format!(
+                "{name}: the pictures\n    Playwright {expected:?}\n    direct     {taken:?}"
+            ));
         }
     }
     // Every operation has a case where it holds and one where it has to fail, on both.
@@ -397,13 +459,17 @@ impl Php {
     fn end(mut self) -> Duration {
         let began = Instant::now();
         self.stream.shutdown(Shutdown::Write).unwrap();
-        self.reader.read_to_string(&mut String::new()).unwrap();
+        let limit = Some(Duration::from_secs(10));
+        self.stream.set_read_timeout(limit).unwrap();
+        let end = self.reader.read_to_string(&mut String::new());
+        end.expect("the host has not closed the page");
         began.elapsed()
     }
 }
 
+/// Its limit is far beyond what a test waits for the end.
 fn script(source: &str) -> String {
-    serde_json::json!(["evaluate", [source], 0, 5000, 5000]).to_string()
+    serde_json::json!(["evaluate", [source], 0, 60000, 60000]).to_string()
 }
 
 #[test]
@@ -505,6 +571,7 @@ fn a_browser_that_stops_is_not_lent_again() {
         .spawn()
         .expect("cargo build --example page-host");
     let host = Host {
+        name: "alone",
         process: Some(process),
         socket,
         _directory: directory,

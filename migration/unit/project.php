@@ -13,16 +13,19 @@ final class Project
         foreach ($methods as [$class,$name,$hash,$line]) {
             $method = $class===null ? new \ReflectionMethod(context(),$name) : new \ReflectionMethod($class,$name);
             $file = $method->getFileName();
-            if (!$file || $method->getStartLine()!==$line || hash_file('sha256',$file)!==$hash)
+            // Without a line, the method has attributes, and only its file says that it is the same.
+            if (!$file || $line!==-1 && $method->getStartLine()!==$line || hash_file('sha256',$file)!==$hash)
                 throw new \Error("The method $name is not the one that was translated: translate again");
         }
     }
 
     // A method of the test case, whatever its visibility: this one, and not one that overrides it, when $class says so.
-    public static function call(?string $class,string $name,mixed ...$args): mixed
+    // The binding calls it, with the types as strict as in the file of the test.
+    public static function method(?string $class,string $name): \Closure
     {
-        $method = new \ReflectionMethod($class ?? context(),$name);
-        return $method->invokeArgs($method->isStatic() ? null : context(),$args);
+        // What a trait gives to the test case is of the class of the test case.
+        $method = new \ReflectionMethod($class===null || trait_exists($class) ? context() : $class,$name);
+        return $method->getClosure($method->isStatic() ? null : context());
     }
 
     // Where the browser goes for a URL that the project computes: a path of this case's server, or a whole URL

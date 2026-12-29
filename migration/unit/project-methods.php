@@ -198,13 +198,14 @@ trait UnitProjectMethods
             return null;
         }
         $entry = $this->ownClass($class) ? $this->methodTable($class)[strtolower((string)$x->name)] ?? null : null;
+        // 'from' is the class of static::, whatever class has the method.
         return $entry && $entry['method']->isStatic() && $entry['method']->isPublic() && $entry['method']->stmts!==null ? ['from'=>$class]+$entry : null;
     }
 
     // The method out of its class: what it calls self, static and parent has another name in the test.
     private function lowered(array $entry): T\ClassMethod
     {
-        $id = $entry['class'].'|'.$entry['source'].'|'.$entry['method']->name.'|'.(isset($entry['from']) ? 'static' : '').(isset($entry['bound']) ? 'bound' : '');
+        $id = $entry['class'].'|'.$entry['source'].'|'.$entry['method']->name.'|'.(isset($entry['from']) ? 'static '.$entry['from'] : '').(isset($entry['bound']) ? 'bound' : '');
         if (isset($this->loweredMethods[$id])) return $this->cloned($this->loweredMethods[$id]);
         $method = $entry['method'];
         $finder = new PhpParser\NodeFinder;
@@ -212,9 +213,9 @@ trait UnitProjectMethods
             $n instanceof E\Yield_ || $n instanceof E\YieldFrom || $n instanceof E\Eval_ || $n instanceof T\Global_ || $n instanceof T\Goto_ ||
             $n instanceof E\Variable && !is_string($n->name) || $n instanceof E\StaticPropertyFetch && $n->class instanceof Name && $n->class->isSpecialClassName());
         must(!$bad,$bad ?? $method,'what '.$method->name.'() does with its scope');
-        $visitor = new class($entry,$this->constantOf(...),isset($entry['from']),fn($class)=>$this->parentOf($class),$this->contextMethods($this->sourcePath),isset($entry['bound'])) extends PhpParser\NodeVisitorAbstract {
+        $visitor = new class($entry,$this->constantOf(...),isset($entry['from']),fn($class)=>$this->parentOf($class),$this->isSameMethod(...),$this->contextMethods($this->sourcePath),isset($entry['bound'])) extends PhpParser\NodeVisitorAbstract {
             private int $depth = 0;
-            public function __construct(private array $entry, private Closure $constant, private bool $static, private Closure $parent, private array $own, private bool $bound) {}
+            public function __construct(private array $entry, private Closure $constant, private bool $static, private Closure $parent, private Closure $isSame, private array $own, private bool $bound) {}
 
             // In a closure that the test binds to its case, which has the class of the case too.
             private function rebound(): bool
@@ -243,13 +244,16 @@ trait UnitProjectMethods
                     must($node->name instanceof Identifier,$node,'a constant named as the test runs');
                     // The class of the object is the one that Pest declares.
                     must((string)$node->name!=='class' || $kind!=='static' || $this->static,$node,'the class of the test case');
-                    $from = $kind==='parent' ? ($this->parent)($class) : $class;
+                    $from = match (true) { $kind==='parent'=>($this->parent)($class), $kind==='static' && $this->static=>$this->entry['from'], default=>$class };
                     if ((string)$node->name==='class') return new S\String_((string)$from,$node->getAttributes());
                     return ($this->constant)($node,$from,(string)$node->name,$kind==='static' && !$this->static);
                 }
                 if ($node instanceof E\StaticCall && ($kind=$special($node->class)) && $node->name instanceof Identifier) {
                     if ($this->static) {
-                        $node->class = new Name\FullyQualified($kind==='parent' ? ($this->parent)($class) : $class,$node->class->getAttributes());
+                        // self:: and parent:: keep the class of static::, so the method is called on that one.
+                        $called = $this->entry['from'];
+                        must($kind==='static' || ($this->isSame)($kind==='parent' ? ($this->parent)($class) : $class,$called,(string)$node->name),$node,'a method that another class has too');
+                        $node->class = new Name\FullyQualified($called,$node->class->getAttributes());
                         return $node;
                     }
                     $attributes = ['projectScope'=>$class]+($kind==='static' ? [] : ['projectParent'=>$kind==='self' ? $class : ($this->parent)($class)]);
@@ -267,9 +271,20 @@ trait UnitProjectMethods
             }
         };
         $lowered = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,$visitor))->traverse([$method])[0];
-        $this->ownPages($lowered->stmts);
+        // Known from now on: what it calls may call it again.
         $this->loweredMethods[$id] = $lowered;
+        try {
+            $this->ownPages($lowered->stmts);
+        } catch (DomainException $error) {
+            unset($this->loweredMethods[$id]);
+            throw $error;
+        }
         return $this->cloned($lowered);
+    }
+
+    private function isSameMethod(string $class, string $other, string $name): bool
+    {
+        return strcasecmp($class,$other)===0 || ($this->methodTable($class)[strtolower($name)]['method'] ?? null)===($this->methodTable($other)[strtolower($name)]['method'] ?? null);
     }
 
     private function parentOf(string $class): string
@@ -432,9 +447,22 @@ trait UnitProjectMethods
     private function remember(array $entry): void
     {
         $this->sourceHashes[$entry['source']] = $entry['hash'];
-        $class = isset($entry['from']) || isset($entry['private']) ? $entry['class'] : null;
+        // The class that the test calls, which may have a method of its own by then.
+        $class = $entry['from'] ?? (isset($entry['private']) ? $entry['class'] : null);
         $name = (string)$entry['method']->name;
         $this->inlinedMethods["$class::$name:{$entry['method']->getStartLine()}"] = [$class,$name,$entry['hash'],self::firstLine($entry['method'])];
+    }
+
+    // The lines that ask PHP whether the methods that Rust has here are still the ones that it would call.
+    private function projectCheck(): array
+    {
+        if (!$this->inlinedMethods) return [];
+        $written = $this->lines;
+        $this->lines = [];
+        $this->context = true;
+        $this->invoke('Project::check('.var_export(array_values($this->inlinedMethods),true).')',[]);
+        [$check, $this->lines] = [$this->lines, $written];
+        return $check;
     }
 
     // Where PHP says that a function begins: after its attributes and its comment.
@@ -446,12 +474,30 @@ trait UnitProjectMethods
     private function inlineMethod(array $entry, E $x): string
     {
         $method = $this->lowered($entry);
-        $name = $entry['class'].'::'.$method->name;
+        $this->ownProperties($entry);
+        $name = $entry['class'].'::'.$method->name.(isset($entry['from']) ? '@'.$entry['from'] : '');
         if ($x->getAttribute('projectParent')) $entry['private'] = true;
         $this->remember($entry);
         $this->context = true;
         $this->helpers[$name] = [$method,[],$entry['strict'],'page'=>true];
         return $this->helper(new E\FuncCall(new Name($name),$x->args,$x->getAttributes()),$name);
+    }
+
+    // Rust writes the body in the test, whose class can't see what is private in a parent.
+    private function ownProperties(array $entry): void
+    {
+        $node = $this->ownClass($entry['class'])[2] ?? null;
+        if (isset($entry['from']) || !$node instanceof T\Class_) return;
+        $private = [];
+        for ($pending = [$node]; $one = array_shift($pending);) {
+            foreach ($one->getProperties() as $group) if ($group->isPrivate() || $group->isPrivateSet()) foreach ($group->props as $prop) $private[(string)$prop->name] = true;
+            foreach ($one->getMethod('__construct')?->params ?? [] as $param) if ($param->isPrivate() || $param->isPrivateSet()) $private[$param->var->name] = true;
+            foreach ($one->getTraitUses() as $use) foreach ($use->traits as $trait) if ($used=$this->ownClass((string)$trait)[2] ?? null) $pending[] = $used;
+        }
+        if (!$private) return;
+        $found = (new PhpParser\NodeFinder)->findFirst($entry['method']->stmts,static fn($n)=>($n instanceof E\PropertyFetch || $n instanceof E\NullsafePropertyFetch) &&
+            self::isTestCase($n->var) && (!$n->name instanceof Identifier || isset($private[(string)$n->name])));
+        must(!$found,$found ?? $entry['method'],'a private property of the project');
     }
 
     // The closure of an expression, when it does something with a page: what it holds, with the values that it has now.
@@ -585,15 +631,25 @@ trait UnitProjectMethods
             $this->runPage($x);
             return null;
         }
+        must($depth===0 || !$own || !$this->givesPage($base,$this->pageNames()),$x,'a value that nobody wants, of a page that a method gives');
         $x = $this->named($x);
         if ($depth===0 && $this->isSignIn($x)) {
             $this->signIn($x);
             return null;
         }
-        if ($depth===0 && $own && $this->projectValue($x)!==null) return null;
+        if ($depth===0 && $own && ($value=$this->projectValue($x,false))!==null) {
+            $this->drop($value);
+            return null;
+        }
         $stmt = clone $stmt;
         $stmt->expr = $x;
         return $stmt;
+    }
+
+    // Nobody wants this value, but what makes it runs all the same.
+    private function drop(string $value): void
+    {
+        if (!preg_match('/^\w+$/D',$value)) $this->lines[] = "let _ = $value;";
     }
 
     private function plainStatement(T $stmt): void
@@ -603,13 +659,24 @@ trait UnitProjectMethods
     }
 
     // What a call to the project gives when it is not a page, or null when it is as any other call.
-    private function projectValue($x): ?string
+    private function projectValue($x, bool $isUsed = true): ?string
+    {
+        $this->returnedPage = null;
+        $value = $this->projectCall($x);
+        // Rust has a page only by its name, and not as the branch of a ternary or an argument.
+        must(!$isUsed || $value===null || $this->returnedPage===null,$x,'a page as a value');
+        return $value;
+    }
+
+    private function projectCall($x): ?string
     {
         if (!$this->drivesPage()) return null;
         if ($x instanceof E\FuncCall && $x->name instanceof E\Variable && is_string($x->name->name) && isset($this->inlineClosures[$x->name->name])) return $this->inlineCall($x);
         if ($this->isSignIn($x)) {
             $x->setAttribute('signInResult',true);
-            return $this->signIn($x)[1];
+            $user = $this->signIn($x)[1];
+            $this->returnedPage = null;
+            return $user;
         }
         if ($fn=$this->pageFunction($x)) return $this->inlineCall($x);
         if ($entry=$this->staticEntry($x)) return $this->needsBody($entry,$x->args) ? $this->inlineMethod($entry,$x) : null;
@@ -620,7 +687,7 @@ trait UnitProjectMethods
                 $this->context = true;
                 $values = [];
                 $parts = $this->arguments($x,$values);
-                return $this->invoke('Project::call(null,'.var_export((string)$x->name,true).($parts==='' ? '' : ", $parts").')',$values);
+                return $this->invoke('Project::method(null,'.var_export((string)$x->name,true).")($parts)",$values);
             }
             // $this->open()->text('#total'), a value of a page that the project gives.
             if (!$x->name instanceof Identifier || $x->isFirstClassCallable()) return null;
@@ -628,7 +695,9 @@ trait UnitProjectMethods
             if ($base instanceof E\Variable || called($base,['visit']) || !$base instanceof E || !$this->givesPage($x->var,$this->pageNames())) return null;
             $read = clone $x;
             $read->var = $this->runPage($x->var);
-            return $this->value($read);
+            $value = $this->value($read);
+            $this->returnedPage = null;
+            return $value;
         }
         $parent = $x->getAttribute('projectParent');
         if ($parent) $entry['private'] = true;
@@ -642,16 +711,17 @@ trait UnitProjectMethods
         $owner = $parent || isset($entry['private']) ? $entry['class'] : null;
         $this->remember($entry);
         if ($checks) $before = $this->invoke('contextAssertions()',[]);
-        $target = 'Project::call('.($owner===null ? 'null' : var_export($owner,true)).','.var_export($name,true);
+        $target = 'Project::method('.($owner===null ? 'null' : var_export($owner,true)).','.var_export($name,true).')';
         $values = [];
         $parts = $this->arguments($x,$values);
-        $result = $this->invoke($target.($parts==='' ? '' : ", $parts").')',$values);
+        $result = $this->invoke("$target($parts)",$values);
         if ($checks) {
             // The report counts the call once, and the case what PHP counted.
             $made = $this->invoke('(contextAssertions() - $args[0])',[$before]);
             $this->lines[] = "_checks.set(_checks.get() + $made.number()? as usize);";
             ++$this->checks;
         }
+        $this->returnedPage = null;
         return $result;
     }
 
@@ -714,7 +784,8 @@ trait UnitProjectMethods
         must(isset($given[0]) && $this->givesPage($given[0],$this->pageNames()),$x,'a sign-in without the page of the test');
         $page = $this->runPage($given[0]);
         $user = $given[1] ?? null;
-        if (!$user || ($user instanceof E\ConstFetch && strtolower((string)$user->name)==='null')) $user = $this->defaultUser($name,$names[1],$x);
+        if (!$user || $user instanceof E\ConstFetch && strtolower((string)$user->name)==='null' ||
+            $user instanceof E\Variable && is_string($user->name) && isset($this->knownNull[$user->name])) $user = $this->defaultUser($name,$names[1],$x);
         $local = '@user:'.count($this->lines).'_'.$this->calls;
         $value = $this->value($this->named($user));
         $rust = '_user_'.count($this->lines).'_'.$this->calls;
@@ -788,14 +859,14 @@ trait UnitProjectMethods
             } finally { $this->wantsClosure = false; }
             $closure = $this->returnedClosure;
             must($closure!==null,$x,'a closure of the project');
-            $this->callClosure($closure,$args,$x);
+            $this->drop($this->callClosure($closure,$args,$x));
             return true;
         }
         if (called($x,['tap']) && count($x->args)===2 && $x->args[1] instanceof Arg && $x->args[0] instanceof Arg && $this->givesPage($x->args[0]->value,$this->pageNames())) {
             $page = $this->runPage($x->args[0]->value);
             $closure = $this->boundClosure($x->args[1]->value,true);
             must($closure!==null,$x,'the callback of tap()');
-            $this->callClosure($closure,[new Arg($page)],$x);
+            $this->drop($this->callClosure($closure,[new Arg($page)],$x));
             return true;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier && (string)$x->name==='each' && count($x->args)===1 && ($x->args[0] ?? null) instanceof Arg &&
@@ -833,6 +904,45 @@ trait UnitProjectMethods
         $rest = $stmt->elseifs;
         $first = array_shift($rest);
         return [new T\If_($first->cond,['stmts'=>$first->stmts,'elseifs'=>$rest,'else'=>$stmt->else],$first->getAttributes())];
+    }
+
+    // The variables that this code may write, whatever the way.
+    private function written(array $stmts): array
+    {
+        $targets = [];
+        foreach ((new PhpParser\NodeFinder)->find($stmts,static fn($node)=>true) as $node) {
+            if ($node instanceof E\Assign || $node instanceof E\AssignOp || $node instanceof E\AssignRef || $node instanceof E\PreInc || $node instanceof E\PostInc ||
+                $node instanceof E\PreDec || $node instanceof E\PostDec) $targets[] = $node->var;
+            if ($node instanceof E\AssignRef) $targets[] = $node->expr;
+            if ($node instanceof T\Foreach_) array_push($targets,$node->valueVar,...($node->keyVar ? [$node->keyVar] : []),...($node->byRef ? [$node->expr] : []));
+            if ($node instanceof T\StaticVar || $node instanceof T\Catch_ || $node instanceof PhpParser\Node\ClosureUse && $node->byRef) $targets[] = $node->var;
+            if ($node instanceof PhpParser\Node\ArrayItem && $node->byRef) $targets[] = $node->value;
+            if (!$node instanceof E\CallLike || $node->isFirstClassCallable()) continue;
+            foreach ($node->args as $i=>$arg) if ($arg instanceof Arg && $this->takesReference($node,$arg,$i)) $targets[] = $arg->value;
+        }
+        $names = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf(array_filter($targets),E\Variable::class) as $variable) if (is_string($variable->name)) $names[$variable->name] = true;
+        return $names;
+    }
+
+    // Whether a call may write to this argument, as preg_match() does.
+    private function takesReference(E\CallLike $x, Arg $arg, int $i): bool
+    {
+        $entry = $x instanceof E\MethodCall ? $this->entryOf($x) : $this->staticEntry($x);
+        $fn = $entry['method'] ?? ($x instanceof E\FuncCall && $x->name instanceof Name ? $this->helpers[(string)$x->name][0] ?? null : null);
+        if ($fn) {
+            $params = $fn->params;
+            [$name,$isShared] = [static fn($param)=>$param->var->name,static fn($param)=>$param->byRef];
+        } else {
+            $function = $x instanceof E\FuncCall && $x->name instanceof Name ? $x->name->getLast() : '';
+            if ($function==='' || !function_exists($function)) return false;
+            $params = (new ReflectionFunction($function))->getParameters();
+            [$name,$isShared] = [static fn($param)=>$param->getName(),static fn($param)=>$param->isPassedByReference()];
+        }
+        $param = $arg->name ? array_find($params,static fn($one)=>$name($one)===(string)$arg->name) : $params[$i] ?? null;
+        $last = end($params);
+        if (!$param && $last && ($fn ? $last->variadic : $last->isVariadic())) $param = $last;
+        return $param && $isShared($param);
     }
 
     private function knownTruth(E $x): ?bool

@@ -1,13 +1,15 @@
 //! The pages that PHP holds, on the direct engine: what `migration/unit/page.cjs` does through Node and
 //! Playwright, with the same lines of JSON on the same kind of socket, served by this process.
 //!
-//! What a call can't do here has no answer: the case is over, whatever PHP makes of it, and [`run_case`]
-//! begins it again on Playwright. So a gap is never a failure of the test, nor hides one. A case that fails
-//! for any other reason isn't run again.
+//! What a call can't do here has no answer: the case is over, whatever PHP makes of it. Before any page of the
+//! case is open, [`run_case`] begins it again on Playwright. After that the pages may have written something that
+//! a second run would write again, so the case fails, and says how to run it on Playwright. A case that fails for
+//! any other reason isn't run again.
 use std::cell::RefCell;
 use std::os::unix::net::UnixListener;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -139,6 +141,8 @@ async fn empty_clipboard(mut idle: Idle) -> Result<Idle, laravel_browser::direct
 struct Case {
     /// The first thing it asked for that isn't here.
     lacks: Mutex<Option<String>>,
+    /// Whether the application may have answered a page.
+    has_opened: AtomicBool,
     listeners: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -153,11 +157,14 @@ thread_local! {
     static CASE: RefCell<Option<Arc<Case>>> = const { RefCell::new(None) };
 }
 
-/// Runs a case whose page PHP holds on the direct engine. If it asks for something that this engine lacks, it
-/// has no result: it runs again from its beginning, on Playwright, and only that counts.
+/// Runs a case whose page PHP holds on the direct engine. If it asks for something that this engine lacks before
+/// any page is open, it has no result: it runs again from its beginning, on Playwright, and only that counts.
 ///
 /// # Errors
 /// Those of the case.
+///
+/// # Panics
+/// When the case asks for something that this engine lacks after a page is open.
 pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E> {
     let case = Arc::new(Case::default());
     CASE.set(Some(Arc::clone(&case)));
@@ -170,6 +177,11 @@ pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E>
     let Some(lacks) = case.lacks() else {
         return result.unwrap_or_else(|panic| resume_unwind(panic));
     };
+    assert!(
+        !case.has_opened.load(Ordering::Relaxed),
+        "{name}: the direct engine lacks {lacks}. The case had opened a page, so running it again could write \
+         twice what it wrote. Put the comment `// browser-engine: playwright` in the test and translate it again"
+    );
     // Past the capture of the test runner, which shows nothing of a test that passes.
     let note = format!(
         "{name}: the direct engine lacks {lacks}, so the case begins again on Playwright\n"
@@ -269,6 +281,9 @@ async fn page(host: &'static Host, stream: UnixStream, case: Arc<Case>) {
             _ = &mut ended => break,
             answer = answered => answer,
         };
+        if !matches!(answer, Err(Failure::Lacks(_))) {
+            case.has_opened.store(true, Ordering::Relaxed);
+        }
         let line = match answer {
             Ok(None) => "{}\n".to_owned(),
             Ok(Some(value)) => format!("{{\"value\":{value}}}\n"),

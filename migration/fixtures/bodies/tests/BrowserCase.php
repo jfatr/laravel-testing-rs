@@ -9,6 +9,54 @@ abstract class BrowserCase extends TestCase
 {
     use Concerns\CompletesWizards;
 
+    private ?string $seen = null;
+
+    // It writes a private property, which Rust can't.
+    protected function openOnce($page)
+    {
+        $page->assertSee('Orders');
+        $this->seen = ($this->seen ?? '').'x';
+
+        return $page;
+    }
+
+    protected function seenTimes(): string
+    {
+        return $this->seen ?? 'never';
+    }
+
+    // Its attribute has the line that PHP gives as the first of the method.
+    #[\Override]
+    protected function noteOrders(int $count): void
+    {
+        parent::noteOrders($count);
+    }
+
+    protected function openAs($page, ?User $user = null)
+    {
+        return $this->signInThrough($page, $user);
+    }
+
+    protected function checkBoth($one, $two): void
+    {
+        $one->assertSee('Second');
+        $two->assertSee('Second');
+    }
+
+    // What it gives is what the page answers, and nobody has to take it.
+    protected function saves($page)
+    {
+        return $page->script('window.saved = true; true');
+    }
+
+    // The loop gives a value to a parameter that was null.
+    protected function maybeMissing($page, $flag = null, string $text = 'missing'): void
+    {
+        foreach (['set'] as $flag) {
+        }
+        if ($flag !== null) $page->assertSee($text);
+    }
+
     protected function title(): string
     {
         return 'Orders';

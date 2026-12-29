@@ -81,10 +81,10 @@ trait BrowserDirectEngine
         return $names=$found[1];
     }
 
-    private static function commentAsks(PhpParser\Node $body): bool
+    public static function commentAsks(PhpParser\Node $body, bool $isDeep=true): bool
     {
-        return (new PhpParser\NodeFinder)->findFirst([$body],static fn(PhpParser\Node $node)=>
-            array_any($node->getComments(),static fn($comment)=>preg_match(self::ASKED,$comment->getText())===1))!==null;
+        $asks=static fn(PhpParser\Node $node)=>array_any($node->getComments(),static fn($comment)=>preg_match(self::ASKED,$comment->getText())===1);
+        return $isDeep ? (new PhpParser\NodeFinder)->findFirst([$body],$asks)!==null : $asks($body);
     }
 
     // Null when the direct engine has all that this Rust uses, or what it lacks. A selector that the translator

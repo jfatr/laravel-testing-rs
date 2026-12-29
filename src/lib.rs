@@ -110,6 +110,9 @@ fn http_builder(url: &str, proxy: Option<&str>) -> reqwest::ClientBuilder {
     }
 }
 
+/// The contexts of the other visits of a case, which end with it.
+type Apart = Arc<std::sync::Mutex<Vec<Browse<()>>>>;
+
 pub struct TestApp {
     fixture_dir: Option<PathBuf>,
     url: String,
@@ -117,7 +120,7 @@ pub struct TestApp {
     case_id: Option<String>,
     browser: Arc<OnceCell<Browse<()>>>,
     /// The contexts of the other pages of a case that opens several.
-    apart: std::sync::Mutex<Vec<Browse<()>>>,
+    apart: Apart,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
 }
@@ -154,17 +157,9 @@ impl TestApp {
     /// Panics when the page doesn't load.
     #[doc(hidden)]
     pub async fn visit_at(&self, target: &str) -> Page {
-        let url = self.address(target);
-        let host = url.find("://").expect("expected an HTTP URL") + 3;
-        let path = url[host..].find(['/', '?', '#']).map(|at| host + at);
-        let (origin, path) = url.split_at(path.unwrap_or(url.len()));
-        let browser = Browse::connect(origin).await;
-        // A URL without a path is the root of its host.
-        let path = match path.starts_with('/') {
-            true => path.to_owned(),
-            false => format!("/{path}"),
-        };
-        let page = browser.visit(&path).await;
+        // A path that the page goes to later is of this server, wherever it began.
+        let browser = Browse::connect(self.url()).await;
+        let page = browser.visit(&self.address(target)).await;
         self.apart.lock().unwrap().push(browser);
         page
     }
@@ -339,6 +334,7 @@ async fn exercise(
         url
     };
     let browser = Arc::new(OnceCell::new());
+    let apart = Apart::default();
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
     use futures_util::FutureExt;
@@ -348,7 +344,7 @@ async fn exercise(
             case_id,
             url,
             served: OnceLock::new(),
-            apart: std::sync::Mutex::default(),
+            apart: Arc::clone(&apart),
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,
@@ -365,6 +361,10 @@ async fn exercise(
     .await;
     let cell = Arc::try_unwrap(browser).expect("test retained its application after returning");
     if let Some(context) = cell.into_inner() {
+        context.close().await;
+    }
+    let apart = std::mem::take(&mut *apart.lock().unwrap_or_else(|error| error.into_inner()));
+    for context in apart {
         context.close().await;
     }
     if let Err(panic) = outcome {

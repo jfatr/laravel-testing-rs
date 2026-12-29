@@ -603,6 +603,16 @@ impl Visit {
         )
     }
 
+    /// Runs the script of axe in the page, and gives each issue with its level and its elements.
+    async fn violations(&mut self, axe: &str) -> Answer<Js> {
+        match self.page()?.evaluate_everywhere(axe).await {
+            Err(laravel_browser::direct::Error::Selector(message)) => return lacks(message),
+            done => say("frame.evaluate", done)?,
+        }
+        self.evaluate("() => window.axe.run().then(result => result.violations.map(({id, impact, nodes}) => [id, impact, nodes.map(node => node.target.join(' ')).join(', ')]))")
+            .await
+    }
+
     /// The issues that the script of axe finds, up to a level.
     async fn is_accessible(&mut self, level: &Js) -> Answer<()> {
         const LEVELS: [&str; 4] = ["critical", "serious", "moderate", "minor"];
@@ -625,13 +635,12 @@ impl Visit {
             "typeof window.axe === 'undefined' && void globalThis.eval({})",
             super::value::quoted(&axe)
         );
-        match self.page()?.evaluate_everywhere(&axe).await {
-            Err(laravel_browser::direct::Error::Selector(message)) => return lacks(message),
-            done => say("frame.evaluate", done)?,
-        }
-        let found = self
-            .evaluate("() => window.axe.run().then(result => result.violations.map(({id, impact, nodes}) => [id, impact, nodes.map(node => node.target.join(' ')).join(', ')]))")
-            .await?;
+        // On a large page it takes longer than a step, and Playwright gives it no limit. PHP waits for three minutes.
+        let step = self.now;
+        self.wait_for(170_000.0);
+        let found = self.violations(&axe).await;
+        self.wait_for(step);
+        let found = found?;
         let issues: Vec<String> = (found.list().iter())
             .map(|issue| {
                 let one = |at: usize| issue.list().get(at).map(Js::string).unwrap_or_default();

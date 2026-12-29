@@ -8,9 +8,10 @@ fn main() -> std::io::Result<()> {
     let socket = std::path::PathBuf::from(socket);
     laravel_testing::direct::pages::serve(&socket)?;
     std::io::copy(&mut std::io::stdin(), &mut std::io::sink())?;
-    // PHP knows by its directory that a host stopped.
+    // PHP knows by its directory that a host stopped. One with anything else in it isn't of this program.
+    let _ = std::fs::remove_file(&socket);
     if let Some(directory) = socket.parent() {
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir(directory);
     }
     Ok(())
 }

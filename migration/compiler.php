@@ -5478,6 +5478,7 @@ final class PestCompiler
         $this->subjects = $this->checks = $this->calls = 0;
         $this->context = false;
         $this->freshApplication = false;
+        $projectChecks = 0;
         if ($this->browser) {
             must($exception===null,$x,'browser exception modifier');
             if ($this->browser->served) $this->ownPages([$body,...array_merge(...$hooks)]);
@@ -5793,12 +5794,7 @@ final class PestCompiler
             $this->lines[] = 'Ok(()) }'.($throws ? '' : ')()').', '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
-        if ($this->inlinedMethods) {
-            $written = array_splice($this->lines,$projectChecks);
-            $this->context = true;
-            $this->invoke('Project::check('.var_export(array_values($this->inlinedMethods),true).')',[]);
-            array_push($this->lines,...$written);
-        }
+        if (!$cleanup) array_splice($this->lines,$projectChecks,0,$this->projectCheck());
         // A log-only smoke test has no assertions in its source. Preserve
         // the database read, logging and failure propagation, reporting zero.
         $diagnostic=$exception===null && count($body->stmts)===1 && $body->stmts[0] instanceof T\Expression &&
@@ -5882,6 +5878,9 @@ final class PestCompiler
             $this->prepareReferences($cleanup[0],$sharedCleanup);
             $this->browser?->scope(cleanup:true);
             foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->caseStatement($stmt);
+            // The cleanup can call methods that nothing else does.
+            $check = $this->projectCheck();
+            if ($setup) array_splice($setup,$projectChecks,0,$check); else array_splice($main,$projectChecks,0,$check);
             // Cleanup can be the first part that needs a PHP session.
             $fixture = !$this->browser && ($this->calls || str_starts_with($i,'f'));
             if ($fixture) {
@@ -6372,7 +6371,7 @@ final class PestCompiler
             $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '').
                 ($this->browserPage ? "require_once __DIR__.'/page.php';\nBrowserPage::\$settings = ".var_export($this->browserSettings,true).";\n" : '').
                 // The adapter answers the test as PHP loads it.
-                (array_any(array_keys($this->bindings),static fn($symbol)=>str_contains($symbol,'Project::')) ? "require_once __DIR__.'/project.php';\n" : '').
+                (array_any(array_keys($this->bindings),static fn($symbol)=>preg_match('/^[01](?:Project::(?:check|method|address)\(|\(Project::)/',$symbol)===1) ? "require_once __DIR__.'/project.php';\n" : '').
                 "require __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";

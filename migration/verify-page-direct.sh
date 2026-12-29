@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The cases that hold their page in PHP, translated with LARAVEL_TEST_BROWSER_ENGINE=direct: they run without
 # Node, and each has a twin that must fail, on Playwright too. What the direct engine lacks is on Playwright
-# from the start when the translator sees it, and from the second start when only the page does.
+# from the start when the translator sees it. When only the page does, the case begins again there, or fails if it
+# had a page open.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply Composer autoload with Laravel, Mockery and Pest}")
@@ -30,6 +31,7 @@ cat > "$dest/package/helpers.php" <<'PHP'
 namespace Package;
 trait Frames {
     protected function packageFrame($page, string $text): void { $page->withinFrame('#inner', fn ($frame) => $frame->assertSee($text)); }
+    protected function packageOpen(string $path) { return $this->visit($path, ['reducedMotion'=>'reduce']); }
     protected function fails($page): bool { try { $this->packageFrame($page, 'Form'); return false; } catch (\Throwable) { return true; } }
 }
 PHP
@@ -54,7 +56,7 @@ final class ExampleCase extends \Tests\TestCase {
             Route::get('/bad',fn() => \$page('<main><h1>Bad</h1><input id="name"></main><script>missing()</script>'));
             Route::get('/board',fn() => \$page('<style>div{width:90px;height:60px;border:1px solid}</style><div id="card" draggable="true">Card</div><div id="done"></div><script>card.ondragstart=e=>e.dataTransfer.setData("text","card");done.ondragover=e=>e.preventDefault();done.ondrop=e=>{e.preventDefault();done.append(card)}</script>'));
             Route::get('/framed',fn() => \$page('<h1>Outside</h1><iframe id="inner" src="/form"></iframe>'));
-            Route::get('/count',function () { cache()->increment('visits'); return \$GLOBALS['page'] ?? 'visits '.cache('visits'); });
+            Route::get('/count',function () { file_put_contents('$dest/visits','x',FILE_APPEND); cache()->increment('visits'); return \$GLOBALS['page'] ?? 'visits '.cache('visits'); });
         });
         return \$app;
     }
@@ -162,29 +164,40 @@ if found != expected:
 PYTHON
 ! grep -q 'begins again' "$dest/Gaps.log" || show Gaps 'the translator had to see the gaps'
 
-# What it can't see: the code of a package, and a selector that comes from the page. The first start has no result,
-# whatever the test does with it, and the second one is a whole case on Playwright.
+# What it can't see: the code of a package, and a selector that comes from the page. Without a page open, the first
+# start has no result and the second one is a whole case on Playwright. With one, the case fails, whatever the test
+# does with it, and the application is not asked twice.
 cat > "$dest/tests/Browser/LateTest.php" <<'PHP'
 <?php
-test('good: a package',function () { $page = $this->open('/framed')->assertSee('Outside'); $this->packageFrame($page,'Form'); });
-test('good: from its beginning',function () { $page = $this->open('/count')->assertSee('visits 1'); $this->packageFrame($page->navigate('/framed'),'Form'); });
-test('good: a selector of the page',function () { $page = $this->open('/form'); $page->assertVisible($page->script('"input" + ":near" + "(button)"')); });
-test('bad: a package',function () { $page = $this->open('/framed')->assertSee('Outside'); $this->packageFrame($page,'Absent'); });
-test('bad: a failure that the test takes',function () { $page = $this->open('/framed')->assertSee('Outside'); expect($this->fails($page))->toBeTrue(); });
+test('good: a package opens the page',function () { $this->packageOpen('/form')->assertSee('Form'); });
+test('bad: a package opens the page',function () { $this->packageOpen('/form')->assertSee('Absent'); });
+test('stops: a package',function () { $page = $this->open('/count')->assertSee('visits 1'); $this->packageFrame($page->navigate('/framed'),'Form'); });
+test('good: a package, with the comment',function () {
+    // browser-engine: playwright
+    $page = $this->open('/framed')->assertSee('Outside'); $this->packageFrame($page,'Form');
+});
+test('stops: a second page',function () { $this->open('/form')->assertSee('Form'); $this->packageOpen('/form')->assertSee('Form'); });
+test('stops: a selector of the page',function () { $page = $this->open('/form'); $page->assertVisible($page->script('"input" + ":near" + "(button)"')); });
+test('stops: a failure that the test takes',function () { $page = $this->open('/framed')->assertSee('Outside'); expect($this->fails($page))->toBeTrue(); });
 test('bad: before the gap',function () { $page = $this->open('/framed')->assertSee('Absent'); $this->packageFrame($page,'Form'); });
 PHP
+rm -f "$dest/visits"
 suite Late direct
-grep -q '3 passed; 3 failed' "$dest/Late.log" && ! grep -q '^test .*good.*FAILED' "$dest/Late.log" || show Late 'three cases of LateTest had to pass and three to fail'
+grep -q '2 passed; 6 failed' "$dest/Late.log" && ! grep -q '^test .*good.*FAILED' "$dest/Late.log" || show Late 'two cases of LateTest had to pass and six to fail'
+test "$(wc -c < "$dest/visits" | tr -d ' ')" = 1 || show Late 'a case with a page open asked the application twice'
 python3 - "$dest/Late.json" "$dest/Late.log" <<'PYTHON'
 import json, sys
 log = open(sys.argv[2]).read()
 for case in json.load(open(sys.argv[1]))["cases"]:
     name, path = case["pest_name"], case["rust"].replace("::php", "")
-    if case["engine"] != "direct":
-        raise SystemExit(f"{name} is on Playwright from the start")
+    if (case["engine"] != "direct") != ("comment" in name):
+        raise SystemExit(f"{name} is on {case['engine']} from the start")
     if (f"{path}::php ... ok" in log.replace("\r", "")) != name.startswith("good"):
         raise SystemExit(f"{name} ended in another way\n{log}")
-    if (f"{name}: the direct engine lacks" in log) != (name != "bad: before the gap"):
-        raise SystemExit(f"{name}: only a gap begins a case again\n{log}")
+    if (f"{name}: the direct engine lacks" in log) != (name.startswith("stops") or "opens" in name):
+        raise SystemExit(f"{name}: what it lacks is said when something is missing\n{log}")
+    begins = any(line.startswith(f"{name}: ") and "begins again on Playwright" in line for line in log.splitlines())
+    if begins != ("opens" in name):
+        raise SystemExit(f"{name}: only a case without a page open begins again\n{log}")
 PYTHON
 echo "Verified the pages of PHP on the direct engine"

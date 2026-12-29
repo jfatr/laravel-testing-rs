@@ -172,7 +172,7 @@ impl Visit {
     }
 
     /// How long the next steps wait.
-    fn wait_for(&mut self, limit: f64) {
+    pub(super) fn wait_for(&mut self, limit: f64) {
         self.now = limit;
         if let Some(context) = &self.context {
             context.page().set_timeout(self.limit());
@@ -248,7 +248,8 @@ impl Visit {
                     {
                         return Err(missing());
                     }
-                    options.permissions = vec!["geolocation".into()];
+                    // None at all grants nothing, as in Playwright.
+                    options.permissions = value.items().iter().map(Js::string).collect();
                 }
                 _ => return Err(missing()),
             }

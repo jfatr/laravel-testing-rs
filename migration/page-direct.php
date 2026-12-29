@@ -8,7 +8,7 @@ use PhpParser\Node\{Expr as E, Scalar as S, Stmt as T, Name, Identifier};
 // follows what it can reach, by name: a function or a method is reached when something reached calls that name,
 // on whatever object, or has it as a text. That is more than what runs, and never less inside of the project.
 // If something there needs what src/direct/pages.rs lacks, the case is for Playwright. What comes from a
-// package or from data can't be seen here: then the case begins again on Playwright, see run_case().
+// package or from data can't be seen here: then the case begins again on Playwright, or fails when it has a page open, see run_case().
 final class PageNeeds
 {
     // The calls of a page or a locator that the direct engine lacks.
@@ -22,7 +22,7 @@ final class PageNeeds
     private const ALWAYS=['setup','teardown','setupbeforeclass','teardownafterclass','createapplication'];
 
     /** @param array<string,list<array{calls:array<string,true>,need:?string}>> $known the functions and methods of the project by name */
-    private function __construct(private array $known,private array $shared,private array $tests) {}
+    private function __construct(private array $known,private array $shared,private array $tests,private array $asked) {}
 
     // The project's folders, its helper files, and the tree of the test's own file.
     public static function of(array $folders,array $files,array $tree): self
@@ -32,12 +32,19 @@ final class PageNeeds
         foreach (self::definitions($tree,false) as $name=>$list) $known[$name]=[...$known[$name] ?? [],...$list];
         // The hooks and the datasets of the file are of every test. A test is only its own.
         $tests=[];
-        foreach ($finder->find($tree,self::isTest(...)) as $test) $tests[$test->getStartLine()][]=$test;
+        $asked=[];
+        foreach ($finder->find($tree,self::isTest(...)) as $test) {
+            $tests[$test->getStartLine()][]=$test;
+            if (BrowserCompiler::commentAsks($test)) $asked[$test->getStartLine()]=true;
+        }
+        // A comment before a statement is of the statement, and not of the call in it.
+        foreach ($finder->findInstanceOf($tree,T\Expression::class) as $stmt) if (BrowserCompiler::commentAsks($stmt,false))
+            foreach ($finder->find([$stmt],self::isTest(...)) as $test) $asked[$test->getStartLine()]=true;
         $traverser=new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor,new class(self::isTest(...)) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private Closure $isTest) {}
             public function enterNode(Node $node) { return ($this->isTest)($node) ? new S\String_('') : null; }
         });
-        return new self($known,[self::summary($traverser->traverse($tree))],array_map(static fn($list)=>self::summary($list),$tests));
+        return new self($known,[self::summary($traverser->traverse($tree))],array_map(static fn($list)=>self::summary($list),$tests),$asked);
     }
 
     private static function isTest(Node $node): bool
@@ -49,6 +56,7 @@ final class PageNeeds
     public function gap(int $line): ?string
     {
         if (!isset($this->tests[$line])) return 'a test that the translator can\'t find again';
+        if (isset($this->asked[$line])) return 'a comment of the test';
         $left=[...$this->shared,$this->tests[$line],...array_merge(...array_values(array_intersect_key($this->known,array_flip(self::ALWAYS))))];
         foreach ($this->known as $name=>$list) if (str_starts_with($name,'__')) array_push($left,...$list);
         $seen=[];
@@ -118,6 +126,8 @@ final class PageNeeds
             $calls[$name]=true;
             if (isset(self::CALLS[$name])) $need??=self::CALLS[$name];
             if ($node->isFirstClassCallable()) continue;
+            // That of a locator. The one of Laravel takes a callback.
+            if ($name==='tap' && $node instanceof E\MethodCall && (!$node->args || $node->args[0]->value instanceof E\Array_)) $need??='tap';
             if (in_array($name,self::CLICKS,true)) $need??=self::options($node,self::CLICK_OPTIONS,'a click with ');
             if ($name==='visit') $need??=self::options($node,self::CONTEXT_OPTIONS,'the context option ');
         }

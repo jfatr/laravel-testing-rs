@@ -175,7 +175,11 @@ final class BrowserCompiler
     // The hosts that the project declares as its own, besides that of the case's server.
     private function hosts(): array
     {
-        if (!$this->served) return [];
+        return $this->served ? self::declaredHosts() : [];
+    }
+
+    public static function declaredHosts(): array
+    {
         $hosts=projectNames('hosts');
         foreach ($hosts as $host) {
             if (!is_string($host) || !preg_match('/^(?:\*|[a-z0-9_-]+)(?:\.(?:\*|[a-z0-9_-]+))*$/Di',$host) || preg_match('/^[*.]+$/D',$host))
@@ -1436,11 +1440,12 @@ final class BrowserCompiler
                 }
             }
             if(str_starts_with($method,'assert'))$checks++;
-            if ($method==='assertPathIs' && $args[0] instanceof S\String_ && str_contains($args[0]->value,'*')) {
+            // A path has no query: one that asks for it holds nowhere.
+            if ($method==='assertPathIs' && $args[0] instanceof S\String_ && strpbrk($args[0]->value,'*?#')!==false) {
                 $out[]=$this->awaitPattern('location.pathname',lit($args[0]));
                 continue;
             }
-            if ($method==='assertUrlIs' && $this->served && !$hook && !$args[0] instanceof S\String_) {
+            if (($method==='assertPathIs' || $method==='assertUrlIs' && $this->served && !$hook) && !$args[0] instanceof S\String_) {
                 $this->written=[];
                 $step=$this->computedLocation($method,$this->computed($args[0]));
                 $out[]=$this->withValues($step,$input);
@@ -1471,11 +1476,6 @@ final class BrowserCompiler
                 $arg=$input($args[1]);
                 $out[]='let Text(_input) = '.$arg.' else { return Err("expected browser string".into()); };';
                 $out[]='page.fill('.quoteRs(lit($args[0])).', std::str::from_utf8(&_input)?).await;';
-                continue;
-            }
-            if ($method==='assertPathIs' && !$args[0] instanceof S\String_) {
-                $this->usesOperations=true;
-                $out[]='page.assert_path(&browser_string('.$input($args[0]).')?).await;';
                 continue;
             }
             $values=array_map('lit',$args);

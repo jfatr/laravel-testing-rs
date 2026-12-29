@@ -127,7 +127,9 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     }
     foreach ($result['source_sha256'] ?? [] as $name=>$hash) $report['source_sha256'][$name]=$hash;
     if (!$tests) return '';
-    $files=array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
+    // A page of PHP goes to the hosts that the project declares, as one of Rust does.
+    $hosts=BrowserCompiler::declaredHosts();
+    $files=array_filter(['bindings.php'=>$bindings,'project.php'=>$hosts ? file_get_contents(__DIR__.'/unit/project.php') : '','strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
         'page.php'=>file_get_contents(__DIR__.'/unit/page.php'),'page-server.php'=>file_get_contents(__DIR__.'/unit/page-server.php'),
         'page.cjs'=>file_get_contents(__DIR__.'/unit/page.cjs')],'strlen');
     // The wrappers above are the tests. One of an inactive declaration is in the other module.
@@ -137,6 +139,7 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     foreach ($files as $name=>$content) $start.='    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
     $start.='    let bindings = dir.0.join("bindings.php");'."\n    let mut command = Command::new(\"php\");\n".
         '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n".
+        ($hosts ? '    command.env("UNIT_PAGE_HOSTS", '.quoteRs(json_encode($hosts,JSON_THROW_ON_ERROR)).");\n" : '').
         // The library, and not this module: every file of the suite has one of its own.
         "    #[cfg(unix)]\n".($onDirect ?
             // None on Playwright, for the cases that need it and for one that begins again there.

@@ -43,6 +43,8 @@ abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase
             });
             // The process of the test keeps its session from one page to the next. The browser keeps the cookie.
             Route::get('/visits',static fn()=>$page('<p>'.(request()->hasCookie(config('session.cookie')) ? 'Known browser' : 'New browser').'</p>'));
+            Route::get('/first',static fn()=>$page('<h1>First</h1>'));
+            Route::get('/second',static fn()=>$page('<h1>Second</h1>'));
             Route::get('/orders',static fn()=>$page('<h1>Orders</h1><ul>'.$orders(null).'</ul><p id="total">'.Order::query()->count().'</p>'));
             Route::get('/orders/{order}',static fn(int $order)=>$page('<h1>'.e(Order::query()->findOrFail($order)->name).'</h1>'));
             Route::get('/wizard/{step}',static fn(int $step)=>$page("<h1>Step $step</h1><form method=\"post\" action=\"/wizard/$step\">".csrf_field().
@@ -97,5 +99,10 @@ abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase
     protected function seesTitle(object $page): object
     {
         return $page->assertSee($this->title());
+    }
+
+    protected function noteOrders(int $count): void
+    {
+        $this->assertSame($count,Order::query()->count());
     }
 }

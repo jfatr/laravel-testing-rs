@@ -28,7 +28,7 @@ function test(): object { return \$GLOBALS['case']; }
 require '$autoload';
 require '$dest/tests/bootstrap.php';
 final class ExampleCase extends \Tests\BrowserCase {
-    use \Pest\Browser\Browsable;
+    use \Pest\Browser\Browsable, \Tests\Concerns\OpensShop;
     // What the role adapter gets of a user.
     public function browserFixtureAddress(object \$user): string { return \$user->email; }
     public function scenario(): void {}

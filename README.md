@@ -28,7 +28,7 @@ See [Run a translated suite](migration/SUITE.md).
 Install the packaged runner with Rust 1.99 or newer. For migration, install
 PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
 LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
-The runner embeds the translator and uses laravel-browser-rs 0.5.1 from crates.io.
+The runner embeds the translator and uses laravel-browser-rs 0.5.2 from crates.io.
 Both projects use Laravel Rust 0.7.0.
 
 ```sh
@@ -490,21 +490,23 @@ engine is chosen in two steps:
    something that the direct engine lacks, the case is for Playwright and the manifest
    says why, such as `withinFrame`.
 2. While running, a page may still ask for something missing that a package or the data
-   brought. The case then has no result. It begins again on Playwright, whole, and only
-   that run counts. A line on the standard error says so. The first run ended like any
-   test that fails, so what it left outside of its transaction is still there.
+   brought. If no page of the case is open yet, the case begins again on Playwright, whole,
+   and only that run counts. A line on the standard error says so. If a page is open, it
+   may have written something outside of the test's transaction, and a second run would
+   write it twice. So the test fails, and says what is missing: put the comment
+   `// browser-engine: playwright` in it and translate it again.
 
 A case that fails for any other reason isn't run again: that could hide its failure.
 
 These stay on Playwright: `withinFrame` and selectors that enter a frame, `evaluateAll`,
 `selectText` and `tap` of a locator, `:near()` and its kin, clicks with a position or a
-delay, and context options other than those that Pest's own methods set. A selector that
-isn't valid begins again there too, so its error is Playwright's. Other messages of a
-failed step are worded differently. Checks have the same messages.
+delay, context options other than those that Pest's own methods set, and selectors that
+aren't valid. Other messages of a failed step are worded differently. Checks have the
+same messages.
 
 `bash migration/verify-page-engines.sh` compares every operation on both.
 `verify-page-direct.sh /path/to/vendor/autoload.php` runs whole cases without Node, and
-others that must fail or begin again.
+others that must fail, begin again or stop with the notice.
 
 #### Role adapters on the direct engine
 

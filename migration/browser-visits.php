@@ -18,6 +18,12 @@ trait BrowserLateVisits
             $isEnd = true;
             for ($begin = $j = $i+2; $j<count($rows); ++$j) {
                 if ($depth===0) $begin = $j;
+                // Another visit takes the name of the page that nothing looked at.
+                if (preg_match('/^\s*let page = (browser\.visit.*)$/D',$rows[$j],$next) && !preg_match('/\b(?:page|_pest_desktop)\b/',$next[1])) {
+                    // In a block, only some runs have the other one.
+                    if ($depth>0) throw new DomainException("line $line a page that nothing looks at before a block opens another");
+                    break;
+                }
                 if (preg_match('/\b(?:page|_pest_desktop)\b/',$rows[$j])) { $at = $begin; break; }
                 $depth += preg_match_all('/[{(\[]/',$rows[$j])-preg_match_all('/[})\]]/',$rows[$j]);
                 if ($depth<0) { $isEnd = false; break; }

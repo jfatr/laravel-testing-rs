@@ -9,37 +9,49 @@ pub struct Case {
     pub calls: &'static str,
 }
 
-/// Those that end with a call that the direct engine lacks, so the case would begin again on Playwright.
-pub const LACKING: &[&str] = &[
-    "an option that is not here",
-    "a selector that is wrong",
-    "a selector by its place",
-    "a selector that enters a frame",
-    "a name with quotes",
-    "a frame",
-    "a script on all matches",
+/// Those that end with a call that the direct engine lacks, so the case is one for Playwright. What
+/// goes before that call has to be the same on both.
+pub const LACKING: &[(&str, &str)] = &[
+    ("an option that is not here", "open"),
+    ("a selector that is wrong", "click"),
+    ("a selector by its place", "assertVisible"),
+    ("a selector that enters a frame", "assertSeeIn"),
+    ("a name with quotes", "click"),
+    ("a frame", "frame"),
+    ("a script on all matches", "locator.evaluateAll"),
+    ("a tap", "locator.tap"),
+    ("a selection of text", "locator.selectText"),
     // Playwright empties the field and goes on.
-    "a date that is none",
+    ("a date that is none", "fill"),
     // Playwright does nothing and says nothing.
-    "files for a text field",
+    ("files for a text field", "attach"),
     // Playwright sometimes takes the end of the first navigation for that of the reload.
-    "a reload while the page leaves",
+    ("a reload while the page leaves", "refresh"),
 ];
 
-/// The calls that have another answer, on purpose.
-pub const DIFFERENT: &[(&str, &str)] = &[
+/// The calls that have another answer, on purpose, and whether each host does them: Playwright, and the direct
+/// engine.
+pub const DIFFERENT: &[(&str, &str, [bool; 2])] = &[
     // Both fail, each with the words of its language for a value that is no text.
-    ("not a text", "fill"),
-    ("not a text", "assertPathIs"),
-    ("not a text", "assertPortIs"),
-    ("not a text", "assertScript"),
-    ("values that JSON lacks", "script"),
-    ("values that JSON lacks", "assertScript"),
+    ("not a text", "fill", [false, false]),
+    ("not a text", "assertPathIs", [false, false]),
+    ("not a text", "assertPortIs", [false, false]),
+    ("not a text", "assertScript", [false, false]),
+    ("values that JSON lacks", "script", [false, false]),
+    ("values that JSON lacks", "assertScript", [false, false]),
     // PHP gives the page back, and not this value.
-    ("init scripts", "addInitScript"),
+    ("init scripts", "addInitScript", [true, true]),
     // Playwright counts the matches with the functions of the page, which finds none here.
-    ("a page that changes its functions", "assertSee"),
-    ("a page that changes its functions", "assertCount"),
+    (
+        "a page that changes its functions",
+        "assertSee",
+        [false, true],
+    ),
+    (
+        "a page that changes its functions",
+        "assertCount",
+        [false, true],
+    ),
 ];
 
 /// The calls that can't fail in a page that is there.
@@ -923,6 +935,66 @@ pub const CASES: &[Case] = &[
 ["locator",[[["locator",["#hidden"]]],"boundingBox",[]]]
 ["locator",[[["locator",["#heading"]]],"boundingBox",[]]]
 ["locator",[[["locator",["#absent"]]],"boundingBox",[]]]
+"####,
+    },
+    Case {
+        name: "ways to find an element",
+        options: r####"{}"####,
+        page: r####"<p data-testid=one>Some words</p><p data-testid='with "quotes"'>Other</p><label for=name>Full name</label><input id=name placeholder="Type here"><input aria-label="Full" placeholder="type">
+<img alt="A red dot" src="data:,"><a title="More about it" href=/other>Link</a><span title=more>Span</span><ul><li>One item</li><li>Two items</li><li>Three</li></ul>"####,
+        calls: r####"
+["locator",[[["getByTestId",["one"]]],"count",[]]]
+["locator",[[["getByTestId",["ONE"]]],"count",[]]]
+["locator",[[["getByTestId",["on"]]],"count",[]]]
+["locator",[[["getByTestId",["with \"quotes\""]]],"count",[]]]
+["locator",[[["getByLabel",["full"]]],"count",[]]]
+["locator",[[["getByLabel",["full",{"exact":true}]]],"count",[]]]
+["locator",[[["getByLabel",["Full name",{"exact":true}]]],"count",[]]]
+["locator",[[["getByLabel",["full name",{"exact":true}]]],"count",[]]]
+["locator",[[["getByLabel",["absent"]]],"count",[]]]
+["locator",[[["getByPlaceholder",["type"]]],"count",[]]]
+["locator",[[["getByPlaceholder",["type",{"exact":true}]]],"count",[]]]
+["locator",[[["getByPlaceholder",["Type here",{"exact":true}]]],"count",[]]]
+["locator",[[["getByPlaceholder",["type here",{"exact":true}]]],"count",[]]]
+["locator",[[["getByPlaceholder",["absent"]]],"count",[]]]
+["locator",[[["getByAltText",["red"]]],"count",[]]]
+["locator",[[["getByAltText",["red",{"exact":true}]]],"count",[]]]
+["locator",[[["getByAltText",["A red dot",{"exact":true}]]],"count",[]]]
+["locator",[[["getByAltText",["a red dot",{"exact":true}]]],"count",[]]]
+["locator",[[["getByAltText",["absent"]]],"count",[]]]
+["locator",[[["getByTitle",["more"]]],"count",[]]]
+["locator",[[["getByTitle",["more",{"exact":true}]]],"count",[]]]
+["locator",[[["getByTitle",["More about it",{"exact":true}]]],"count",[]]]
+["locator",[[["getByTitle",["more about it",{"exact":true}]]],"count",[]]]
+["locator",[[["getByTitle",["absent"]]],"count",[]]]
+["locator",[[["getByText",["some"]]],"count",[]]]
+["locator",[[["getByText",["some",{"exact":true}]]],"count",[]]]
+["locator",[[["getByText",["Some words",{"exact":true}]]],"count",[]]]
+["locator",[[["getByText",["some words",{"exact":true}]]],"count",[]]]
+["locator",[[["getByText",["absent"]]],"count",[]]]
+["locator",[[["locator",["li"]],["filter",[{"hasNotText":"item"}]]],"allInnerTexts",[]]]
+["locator",[[["locator",["li"]],["filter",[{"hasNotText":"absent"}]]],"count",[]]]
+["locator",[[["locator",["li"]],["filter",[{"hasText":"item","hasNotText":"two"}]]],"allInnerTexts",[]]]
+["locator",[[["getByPlaceholder",["Type here"]]],"fill",["x"]]]
+["locator",[[["getByLabel",["Full name"]]],"inputValue",[]]]
+"####,
+    },
+    Case {
+        name: "a tap",
+        options: r####"{"hasTouch":true}"####,
+        page: r####"<button id=a>Go</button>"####,
+        calls: r####"
+["click",["#a"]]
+["locator",[[["locator",["#a"]]],"tap",[]]]
+"####,
+    },
+    Case {
+        name: "a selection of text",
+        options: r####"{}"####,
+        page: r####"<p id=a>Text</p>"####,
+        calls: r####"
+["text",["#a"]]
+["locator",[[["locator",["#a"]]],"selectText",[]]]
 "####,
     },
     Case {

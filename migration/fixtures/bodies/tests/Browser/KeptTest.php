@@ -67,3 +67,15 @@ it('uses the methods that Laravel keeps for the test case', function () {
     visit('/bound')->assertSee('No title');
     expect(app(ArrayObject::class)->count())->toBe(3);
 });
+// Stays in PHP: nothing looks at the first page, and only some runs open the second.
+it('leaves a page unopened before a block that opens another', function () {
+    $seen = 0;
+    Event::listen('shop.seen', function (string $path) use (&$seen): void {
+        ++$seen;
+    });
+    visit('/bound');
+    if (config('app.name') !== '') {
+        visit('/orders')->assertSee('Orders');
+    }
+    expect($seen)->toBe(0);
+});
