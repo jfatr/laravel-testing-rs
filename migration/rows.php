@@ -5,12 +5,14 @@ declare(strict_types=1);
 // rows of one test that only differ in `let name = value;` share one function, which takes those values by row.
 function foldRows(string $body): string
 {
-    $pieces=preg_split('/^(?=pub\(super\) async fn )/m',$body);
+    $pieces=preg_split('/^(?=pub\(super\) async fn pest_)/m',$body);
     $groups=[];
     foreach ($pieces as $at=>$piece) {
         if (!preg_match('/^pub\(super\) async fn (pest_\w+)_row_(\d+)\(browser: TestApp\) -> Result<\(\)> \{\n(.*)\n\}\s*$/Ds',$piece,$found)) continue;
         // Only the name of the case in this report tells the rows apart.
-        $lines=explode("\n",preg_replace('/^(    if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("case_\d+_)\d+: /m','$1{_row}: ',$found[3]));
+        $label='("case_%s: {} checks", _checks.get()%s); }';
+        $number=preg_replace('/^pest_(\d+)_.*$/Ds','$1_',$found[1]);
+        $lines=explode("\n",str_replace(sprintf($label,$number.($found[2]-1),''),sprintf($label,$number.'{row}',', row = _row - 1'),$found[3]));
         $groups[$found[1].' '.count($lines)][$at]=[(int)$found[2],$lines];
     }
     $isUsed=[];
@@ -55,7 +57,7 @@ function sharedRows(array $rows): ?array
 }
 
 // A comment has a line of the PHP, which can hold one quote.
-const RUST_TEXT='/^\s*\/\/[^\n]*|\br(#*)"(?:.*?)"\1|"(?:[^"\\\\]|\\\\.)*"/ms';
+const RUST_TEXT='/^\s*\/\/[^\n]*|\br(#*)"(?:.*?)"\1|"(?:[^"\\\\]++|\\\\.)*+"/ms';
 
 // The lines that hold a part of a text of several lines.
 function linesInTexts(array $lines): array

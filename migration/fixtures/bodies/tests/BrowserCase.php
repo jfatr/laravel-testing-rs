@@ -107,6 +107,21 @@ abstract class BrowserCase extends TestCase
         return $user;
     }
 
+    // Called by several tests: the sign-in is of the adapter, and the rest is written once.
+    protected function signsAndSees($page, User $user): string
+    {
+        $this->signInThrough($page, $user);
+        $this->seesWho($page, $user);
+
+        return $page->text('#role');
+    }
+
+    protected function seesWho($page, User $user): void
+    {
+        $page->assertSee('Hello '.$user->email);
+        $page->assertSeeIn('#role', $user->role);
+    }
+
     protected function member(string $email = 'member@example.test'): User
     {
         return User::query()->create(['email'=>$email,'role'=>'member']);

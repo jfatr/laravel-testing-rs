@@ -33,14 +33,16 @@ final class SharedFunctions
             $at=$this->texts[$found[0]] ??= count($this->texts);
             return "\x01$at\x02";
         },$body);
-        $pieces=preg_split('/^(?=(?:pub\(super\) )?async fn )/m',$code);
+        // The role adapter can be inside of a test, with functions of its own.
+        $pieces=preg_split('/^(?=(?:pub\(super\) )?async fn pest_)/m',$code);
         $known=[];
         do {
             $blocks=[];
             foreach ($pieces as $at=>$piece) foreach ($this->innermost($piece) as [$from,$length,$name,$inside]) {
                 // Its names and its values stay the same while its blocks become calls.
                 $known[$at] ??= [self::declared($piece),self::values($piece)];
-                if ($shape=$this->shape($inside,...$known[$at])) $blocks[$shape[0]][]=[$at,$from,$length,$name,$shape[1]];
+                // The page of one engine is not the one of the other.
+                if ($shape=$this->shape($inside,...$known[$at])) $blocks[$shape[0]."\0".(self::engine($piece)==='' ? '' : 'direct')][]=[$at,$from,$length,$name,$shape[1]];
             }
             $changes=[];
             foreach ($blocks as $shape=>$calls) {
@@ -54,8 +56,10 @@ final class SharedFunctions
                 krsort($ones);
                 foreach ($ones as $from=>[$length,$call]) $pieces[$at]=substr_replace($pieces[$at],$call,$from,$length);
             }
-            // The ones that only occur once keep their place, and are part of the one around them.
-            $this->alone($pieces);
+            // The ones that only occur once keep their place, and are part of the one around them. A block whose parts
+            // became calls is compared first.
+            $this->opened=false;
+            if (!$changes) $this->alone($pieces);
         } while ($changes || $this->opened);
         $texts=array_flip($this->texts);
         return preg_replace_callback('/\x01(\d+)\x02/',static fn($found)=>$texts[(int)$found[1]],str_replace("\x03",'{',implode('',$pieces)).implode('',$this->functions));
@@ -80,7 +84,6 @@ final class SharedFunctions
     // Those that stay are read as code of the block around them from here on.
     private function alone(array &$pieces): void
     {
-        $this->opened=false;
         foreach ($pieces as &$piece) foreach (array_reverse($this->innermost($piece)) as [$from,,,$inside]) {
             $this->opened=true;
             $piece=substr_replace($piece,"\x03",$from+strpos($inside,'{'),1);
@@ -101,8 +104,8 @@ final class SharedFunctions
     // [the code with its variables numbered as they appear, what it takes], or null when it has to stay.
     private function shape(string $inside, array $outside, array $values): ?array
     {
-        // Another page, or an end that is not its own.
-        if (preg_match('/\blet (?:mut )?(?:page|browser|app|_checks)\b|\bbrowser\.visit/',$inside) || self::endsTest($inside)) return null;
+        // Another page, the role adapter, which is a module of the test, or an end that is not its own.
+        if (preg_match('/\blet (?:mut )?(?:page|browser|app|_checks)\b|\bbrowser\.visit|\bbrowser_roles\b/',$inside) || self::endsTest($inside)) return null;
         preg_match_all("/'(_\w+)\b/",$inside,$labels);
         foreach (array_unique($labels[1]) as $label) if (!str_contains($inside,"'$label: ")) return null;
         $taken=$numbers=[];
@@ -165,11 +168,16 @@ final class SharedFunctions
         return array_flip(array_filter([...$found[1],...$found[2]]));
     }
 
+    // The names of the direct engine that the test has at its start.
+    private static function engine(string $piece): string
+    {
+        return preg_match('/^    #\[allow\(unused_imports\)\]\n    use on_direct::\{[^}]*\};\n/m',$piece,$found) ? $found[0] : '';
+    }
+
     private function write(string $shape, array $taken, string $piece): string
     {
         [$code,$names]=explode("\0",$shape);
-        // The names of the engine that the test has at its start.
-        $uses=preg_match('/^    #\[allow\(unused_imports\)\]\n    use on_direct::\{[^}]*\};\n/m',$piece,$found) ? $found[0] : '';
+        $uses=self::engine($piece);
         $engine=$uses==='' ? '' : 'on_direct::';
         $name='project_'.$this->module.'_'.count($this->functions);
         $parameters=[];

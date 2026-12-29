@@ -82,6 +82,21 @@ try {
         $apart=$test($helper(5,'one();',$start),$helper(7,'one();',$start));
         check(SharedFunctions::of($apart)===$apart,"a variable that is not a value stays: $apart");
     }
+    // The page of one engine is not the one of the other, and the role adapter is a module of the test.
+    $two=[$helper(5,'page.click("a").await;'),$helper(7,'page.click("a").await;')];
+    $direct="    #[allow(unused_imports)]\n    use on_direct::{laravel_browser, pw, TestApp};\n";
+    $mixed=$test(...$two).str_replace('pest_1','pest_2',$test($direct,...$two));
+    $shared=SharedFunctions::of($mixed);
+    check(substr_count($shared,'page: &laravel_browser::Page')===1 && substr_count($shared,'page: &on_direct::laravel_browser::Page')===1,"each engine has its function: $shared");
+    $apart=$test($helper(5,'browser_roles::sign_in(&browser, &page).await?;'),$helper(7,'browser_roles::sign_in(&browser, &page).await?;'));
+    check(SharedFunctions::of($apart)===$apart,'a sign-in of the adapter stays in the test');
+    $nested=static fn(int $n)=>"    let _given_{$n}_1: Value = {\n".$helper($n+100,'page.click("a").await;')."    page.click(\"b\").await;\n    _given_".($n+100)."_1 };\n";
+    $shared=SharedFunctions::of($test($nested(5),$nested(7)));
+    check(substr_count($shared,'page.click("a")')===1 && substr_count($shared,'page.click("b")')===1,"a function that calls a shared one is shared: $shared");
+    $long=str_repeat('a \"',200_000);
+    check(str_contains(foldRows($row(1,"text(\"$long\")").$row(2,'Null')),'match _row'),'a text of any length');
+    $report=static fn(int $n)=>"    if std::env::var_os(\"UNIT_REPORT_CHECKS\").is_some() { eprintln!(\"case_1_$n: {} checks\", _checks.get()); }\n";
+    check(str_contains(foldRows($row(1,'Null',$report(0)).$row(2,'one()',$report(1))),'eprintln!("case_1_{row}: {} checks", _checks.get(), row = _row - 1)'),'each row reports its number');
     $subset = static function (array $files) use ($dir): int {
         $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
         return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));
