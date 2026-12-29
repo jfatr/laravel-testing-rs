@@ -381,20 +381,18 @@ trait BrowserOperations
         }
         if (in_array($method,['assertSeeLink',
             'assertButtonEnabled','assertButtonDisabled','assertSeeAnythingIn','assertSeeNothingIn','assertIndeterminate'],true)) {
+            if ($method==='assertIndeterminate') return 'hold!('.$this->driver("TestApp::locator_indeterminate(&$handle).await").');';
             [$action,$suffix]=match($method) {
                 'assertSeeLink'=>['is_visible()', ''],
                 'assertButtonEnabled'=>['is_enabled()', ''],
                 'assertButtonDisabled'=>['is_disabled()', ''],
-                'assertIndeterminate'=>['evaluate::<bool, ()>("el => el.indeterminate === true && !el.checked", None)',''],
                 default=>['text_content()', '.unwrap_or_default().is_empty()']
             };
             return 'hold!('.($method==='assertSeeAnythingIn'?'!':'').$this->driver("$handle.$action.await").$suffix.');';
         }
         if ($method==='assertFocused' || $method==='assertNotFocused') {
             // Pest checks every matching element, including those in a shadow root.
-            $some='elements => elements.some(element => element.getRootNode().activeElement === element)';
-            return 'hold!('.($method==='assertNotFocused'?'!':'').$this->driver($handle.'.evaluate_all::<bool, ()>('.
-                quoteRs($some).', None).await').', '.quoteRs('expected element '.($method==='assertNotFocused'?'not ':'').'to be focused').');';
+            return 'hold!('.($method==='assertNotFocused'?'!':'').$this->driver("TestApp::locator_focused(&$handle).await").', '.quoteRs('expected element '.($method==='assertNotFocused'?'not ':'').'to be focused').');';
         }
         if (in_array($method,['assertValue','assertValueIsNot','assertSelected','assertNotSelected'],true)) {
             $expected=$args[0] instanceof S\Int_ || $args[0] instanceof S\Float_ ? quoteRs((string)$args[0]->value) : $get(0);

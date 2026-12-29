@@ -1,0 +1,7 @@
+{
+    "module_roles": ["browsingAsMember"],
+    "plain_roles": ["browsingAsEditor", "browsingAsStranger", "browsingAsAuditor"],
+    "admin_roles": ["browsingAsAdmin"],
+    "session_kind": ["frontendSession", ["kind"]],
+    "observations": {"frontendAccount": "account"}
+}

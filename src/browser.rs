@@ -1,6 +1,25 @@
 /// How often an assertion looks at the page again. Playwright's Rust client waits 100 ms.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// The URL of a relative path of the configured frontend.
+pub(crate) fn frontend_target(path: &str) -> String {
+    let base = std::env::var("PEST_FRONTEND_URL")
+        .expect("set PEST_FRONTEND_URL to the running frontend origin");
+    let base = base.trim_end_matches('/');
+    let host = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .expect("expected an HTTP(S) frontend origin");
+    assert!(
+        !host.is_empty()
+            && !host.contains(['/', '?', '#', '@', '\\'])
+            && !host.chars().any(char::is_whitespace),
+        "invalid PEST_FRONTEND_URL origin"
+    );
+    assert!(path.starts_with('/') && !path.starts_with("//") && !path.contains('\\'));
+    format!("{base}{path}")
+}
+
 impl crate::TestApp {
     /// Check visibility on the current page without starting a second browser.
     pub async fn assert_visibility(
@@ -147,21 +166,7 @@ impl crate::TestApp {
         path: &str,
         options: Option<laravel_browser::playwright_rs::protocol::GotoOptions>,
     ) {
-        let base = std::env::var("PEST_FRONTEND_URL")
-            .expect("set PEST_FRONTEND_URL to the running frontend origin");
-        let base = base.trim_end_matches('/');
-        let host = base
-            .strip_prefix("http://")
-            .or_else(|| base.strip_prefix("https://"))
-            .expect("expected an HTTP(S) frontend origin");
-        assert!(
-            !host.is_empty()
-                && !host.contains(['/', '?', '#', '@', '\\'])
-                && !host.chars().any(char::is_whitespace),
-            "invalid PEST_FRONTEND_URL origin"
-        );
-        assert!(path.starts_with('/') && !path.starts_with("//") && !path.contains('\\'));
-        let target = format!("{base}{path}");
+        let target = frontend_target(path);
         let handle = page.playwright().clone();
         laravel_browser::run(async move { handle.goto(&target, options).await.map(drop) })
             .await

@@ -62,6 +62,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "ambient-authority"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -344,6 +359,16 @@ checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
 dependencies = [
  "byteorder",
  "cipher",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -1683,11 +1708,12 @@ dependencies = [
 
 [[package]]
 name = "laravel-browser-rs"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "335107a63019c78b811aa8a498d39bfdfe187a0e4253a8a7d87400bdece22382"
+checksum = "0c747d0ff1a0284247ba258e15d40b88e307ea3c4ca65397c048f305673e7b00"
 dependencies = [
  "axum",
+ "base64",
  "bytes",
  "laravel-rust",
  "playwright-rs",
@@ -2344,7 +2370,9 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "brotli-decompressor",
  "clap",
+ "flate2",
  "futures-util",
  "globset",
  "laravel-browser-rs",

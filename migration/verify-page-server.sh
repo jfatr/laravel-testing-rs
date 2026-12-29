@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A browser case that serves its own application: `unit --browser-page` without UNIT_BROWSER_URL, and the
 # suites of `migrate` and `batch` with LARAVEL_TEST_BROWSER_SERVER=case. A page sees the state of the test, and
-# each case that must fail does so for its own reason.
+# each case that must fail does so for its own reason. With LARAVEL_TEST_BROWSER_ENGINE=direct the pages that
+# Rust drives are of the direct engine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply Composer autoload with Laravel, Mockery and PHPUnit}")
@@ -178,10 +179,13 @@ suite() {
 suite Good
 test "$status" = 0 && grep -q '16 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
 python3 - "$dest/Good.json" <<'PYTHON'
-import json, sys
+import json, os, sys
 pages = [case.get("page", "rust") for case in json.loads(open(sys.argv[1]).read())["cases"]]
 if "php" not in pages or "rust" not in pages:
     raise SystemExit(f"expected both kinds of page: {pages}")
+engines = [case.get("engine") for case in json.loads(open(sys.argv[1]).read())["cases"]]
+if ("direct" in engines) != (os.environ.get("LARAVEL_TEST_BROWSER_ENGINE") == "direct"):
+    raise SystemExit(f"unexpected engines: {engines}")
 PYTHON
 # The runner lists a declaration that is not active, and does not run it.
 cargo run --quiet --locked -- laravel-test --suite "$target" --backend php --workers 2 > "$dest/runner.log" 2>&1 || { tail -40 "$dest/runner.log"; exit 1; }

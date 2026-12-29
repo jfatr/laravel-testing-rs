@@ -28,7 +28,7 @@ See [Run a translated suite](migration/SUITE.md).
 Install the packaged runner with Rust 1.99 or newer. For migration, install
 PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
 LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
-The runner embeds the translator and uses laravel-browser-rs 0.5.0 from crates.io.
+The runner embeds the translator and uses laravel-browser-rs 0.5.1 from crates.io.
 Both projects use Laravel Rust 0.7.0.
 
 ```sh
@@ -338,6 +338,95 @@ isolated expression translated, `needs_context` includes unresolved arguments
 and unsupported signatures, and `review` flags unknown operation names.
 Page Object and project calls are counted separately. Use the regular audit
 to measure complete declarations and run the generated suites to check behavior.
+
+### Tests on the direct Chrome engine
+
+Set `LARAVEL_TEST_BROWSER_ENGINE=direct` while migrating to run browser tests
+without Playwright or Node where possible. The test process then drives the
+headless Chrome itself, with `laravel_browser::direct`. It is off by default,
+experimental and for Unix.
+
+```bash
+LARAVEL_TEST_BROWSER_ENGINE=direct php migration/migrate.php tests/Browser/ShopTest.php tests/shop.rs
+```
+
+The translator chooses for each test. One goes to the direct engine when every
+operation and selector it uses is on the list in
+[browser-direct.php](migration/browser-direct.php), and to Playwright otherwise.
+Nothing falls back while a test runs. The translator prints how many tests went
+to each engine and why, and writes `engine` and `engine_reason` in the manifest.
+
+Selectors are Playwright's: CSS with `:has()`, `:has-text()`, `:text-is()` and
+`:visible` anywhere, `text=`, `role=`, XPath, `internal:role=button[name="Save"i]`,
+`internal:label=`, `internal:text=` and the like, joined by `>>`. One that a helper
+builds as the test runs is accepted by its shape: fixed texts, numbers, and any
+other value between quotes, such as `'internal:role=button[name="'.$name.'"i]'`.
+A value outside quotes, such as `'#row-'.$id`, is checked when the test runs: it
+can only be a name or a number there, of letters, digits, `-` and `_`. Any other
+fails the test with an error that says so, where Playwright might read a different
+selector and go on. A selector that the engine can't read is an error, never an
+absence.
+
+These stay on Playwright: frames, held keys (`withKeyDown`), native drag and drop,
+accessibility checks, screenshot comparisons, a second `visit()` in one test,
+clicks with a position, delay or time limit, `:near()` and its kin, and selectors
+that come whole from the page or end in any text, such as `'text='.$name`.
+Tests with `LARAVEL_TEST_BROWSER_SERVER=case` and tests that sign in through a
+[role adapter](#role-adapters-on-the-direct-engine) can go to the direct engine too.
+
+Three things differ. Text that is no date fails when filled into a date field, which
+Playwright empties. A file attached to a text field fails, where Playwright does
+nothing. Screenshots don't stop the animations inside frames.
+`LARAVEL_BROWSER_CHROME` names another Chrome. `--reuse-browser` and
+`--prewarm-browser` start the Chromium of Playwright only.
+
+Run any `migration/verify-browser*.sh` or `verify-webpage.sh` with the variable
+set to check the fixtures on it. `verify-browser-shop.sh` compares both engines
+and Pest by itself, with page objects that build their selectors, and
+`verify-browser-roles.sh /path/to/vendor/autoload.php` does with role sign-ins, with
+and without a server for each case.
+
+#### Role adapters on the direct engine
+
+An adapter written for Playwright needs no change if it only uses what both
+engines have. The translator compiles a copy of it, and of the files that it
+includes, with the names of the direct engine in the place of
+`laravel_browser::Page`, `playwright()`, `playwright_rs` and `crate::TestApp`. It
+can use:
+
+- of the application, `url`, `request` and the assertions that take a page, and
+  `visit` in `prepare_panel_admin` alone, whose tests stay on Playwright;
+- of `Page`, all of it: `visit`, `click`, `press`, `fill`, `text`, `url`,
+  `assert_see`, `assert_dont_see` and `assert_path`;
+- of `playwright()`, `goto`, `reload`, `go_back`, `go_forward`, `evaluate`, `title`,
+  `content`, `wait_for_url`, `wait_for_function`, `wait_for_load_state`, `locator`,
+  `get_by_role`, `label`, `text`, `placeholder` and `test_id`, `local_storage`,
+  `session_storage`, `add_init_script`, `set_extra_http_headers` and
+  `set_default_navigation_timeout`;
+- of a locator, its usual actions and reads, `count`, `wait_for`, and `expect` with
+  `to_be_visible`, `to_be_hidden` and `to_contain_text`;
+- of the context, `cookies`, `add_cookies`, `clear_cookies`, `storage_state`,
+  `set_storage_state`, `set_extra_http_headers`, `add_init_script`, and `request`,
+  whose requests share the cookies.
+
+The list is in [browser-roles.php](migration/browser-roles.php). If the adapter uses
+anything else, in any of its functions, every test that signs in stays on
+Playwright, and the manifest says why: `the role adapter uses BrowserContext.new_page`.
+These small changes make most adapters fit:
+
+- Name what you import instead of `use laravel_browser::playwright_rs::protocol::*`.
+- Keep its functions in the adapter, or in files that it takes with `include!` or
+  `mod`, inside the crate. A function of `crate::` or of another crate that takes a
+  page can't be copied.
+- Give a type to a value that the translator can't follow, such as
+  `let tab: &Page = ...` for one that comes out of a tuple or a list.
+- Read `page.url()` after a `goto`, instead of the status of its response.
+- Read or change storage with `storage_state` without options. Passkeys, IndexedDB
+  and the private file system aren't restored.
+
+A `static` in an adapter lasts for one test on both engines, because each test has
+its own copy. Keep sessions that several tests share in a file. After changing the
+adapter translate again: until then the build stops and says so.
 
 ### Browser page objects
 
