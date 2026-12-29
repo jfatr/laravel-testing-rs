@@ -1533,6 +1533,19 @@ pub mod rust_backend {
         Ok(info.children.iter().any(|entry| entry.0 == name) || info.parents.iter().any(|entry| entry.0 == name) || info.relations.iter().any(|entry| entry.0 == name))
     }
 
+    /// Whether `relation_method` has what `$model->relation()->name()` writes.
+    #[cfg(rust_data)]
+    fn writes_relation(target: &Value, relation: &str, name: &str) -> Result<bool> {
+        let Some(found) = model(target) else { return Ok(false) };
+        let info = info(&found.class)?;
+        Ok(match name {
+            "create" | "make" => info.children.iter().any(|entry| entry.0 == relation),
+            "associate" => info.parents.iter().any(|entry| entry.0 == relation),
+            "attach" | "detach" | "sync" | "syncWithoutDetaching" => info.relations.iter().any(|entry| entry.0 == relation),
+            _ => false,
+        })
+    }
+
     /// The model and the name of `$model->relation()`, a value: `["__relation" => [model, name]]`.
     fn relation_parts(target: &Value) -> Option<(Value, String)> {
         let Some(Array(parts)) = target.plain_entry(&text("__relation")) else { return None };
@@ -4224,6 +4237,20 @@ pub mod rust_backend {
                         }
                         return Err(format!("->{name}(fn) of {}", shown(&target)).into());
                     }
+                    // With the data in Rust `$model->relation()` is a query, so what writes through the relation goes first.
+                    #[cfg(rust_data)]
+                    let target = match &**object {
+                        Expr::Method(parent, relation, inner, false) if inner.is_empty() && matches!(name.as_str(), "create" | "make" | "associate" | "attach" | "detach" | "sync" | "syncWithoutDetaching") => {
+                            let owner = self.eval(parent)?;
+                            if writes_relation(&owner, relation, name)? {
+                                array!["__relation" => list![owner, relation.as_str()]]
+                            } else {
+                                method(&owner, parent, relation, Vec::new())?
+                            }
+                        }
+                        _ => self.eval(object)?,
+                    };
+                    #[cfg(not(rust_data))]
                     let target = self.eval(object)?;
                     if target == Null && *nullsafe {
                         return Ok(Null);

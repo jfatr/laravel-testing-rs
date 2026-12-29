@@ -28,7 +28,7 @@ if [[ ! -d $work/app/vendor ]]; then
         composer config allow-plugins.pestphp/pest-plugin true
         composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5 -W --no-interaction --quiet
         sed -i "s/'timezone' => .*/'timezone' => 'Europe\/Madrid',/" config/app.php
-        sed -i '/DB_CONNECTION\|DB_DATABASE/d' phpunit.xml
+        sed -i -E '/DB_CONNECTION|DB_DATABASE/d' phpunit.xml
         ln -sfn "$root/baseline/node_modules" node_modules
         rm -f database/migrations/*_create_personal_access_tokens_table.php
     )

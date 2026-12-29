@@ -551,7 +551,7 @@ impl<'a> Project<'a> {
             "read the factories of the application in PHP",
         )?;
         copy_changed(&models.join("written"), &models.join("src"))?;
-        write_if_changed(&models.join("src/lib.rs"), b"// Written by `cargo laravel-test suite browser`.\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n")?;
+        write_if_changed(&models.join("src/lib.rs"), b"// Written by `cargo laravel-test suite browser`.\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n")?;
         write_if_changed(&facts.join("schema.sql"), &self.schema()?)?;
         ensure!(
             inputs::state(&self.suite.root) == state,

@@ -252,6 +252,7 @@ final class ModelWriter
             }
         }
         foreach ($this->catalogs as $name=>$catalog) if ($catalog['driver']==='sqlite') $this->skip("connection $name", 'difference', 'dates', 'laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00 and Eloquent as 2026-03-31 10:20:30: both read either, but a query that compares them as text tells them apart');
+        $this->uuids();
         // Once a row may be somewhere else, a model that names the default connection has to say so too: PHP keeps it there.
         $several = $this->tenants!==[] || $this->central!==DB::getDefaultConnection() || array_any($this->models, static fn($m)=>$m['named']!==null && $m['named']!==DB::getDefaultConnection());
         foreach ($this->models as &$model) $model['on'] = $model['named']!==null && ($several || $model['named']!==DB::getDefaultConnection()) ? $model['named'] : null;
