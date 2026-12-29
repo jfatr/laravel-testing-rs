@@ -4,12 +4,7 @@ use laravel_browser::Regex;
 /// The expression of a glob: `*` stays in a segment, `**` crosses them, `{a,b}` is a choice and `\` takes
 /// the next character as it is. None when its braces don't match.
 pub fn matcher(glob: &str) -> Option<Regex> {
-    // Playwright writes the URL as the browser does, such as with a slash after the host.
-    let is_plain = !glob.contains(['*', '{', '}', '\\']);
-    let written = is_plain
-        .then(|| reqwest::Url::parse(glob).ok().map(String::from))
-        .flatten();
-    let glob = written.as_deref().unwrap_or(glob);
+    let glob = &written(glob);
 
     let mut pattern = String::from("^");
     let mut is_choice = false;
@@ -54,6 +49,53 @@ pub fn matcher(glob: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
+/// Playwright writes the URL as the browser does, such as with a slash after the host. The segments that hold
+/// a part of a glob wait outside meanwhile.
+fn written(glob: &str) -> String {
+    if glob.starts_with('*') {
+        return glob.to_owned();
+    }
+    let mut kept = Vec::new();
+    let mut keep = |part: &str, name: String| {
+        if part.is_empty() {
+            return String::new();
+        }
+        kept.push((name.clone(), part.to_owned()));
+        name
+    };
+    let segments: Vec<_> = glob
+        .split('/')
+        .enumerate()
+        .map(|(at, part)| {
+            if at == 0 && part.ends_with(':') {
+                if part.contains(['*', '{']) {
+                    return keep(part, "http:".into());
+                }
+                return part.to_owned();
+            }
+            if !part.contains(['*', '?', '{', '}', '\\']) {
+                return part.to_owned();
+            }
+            let (path, query) = part.split_at(part.find('?').unwrap_or(part.len()));
+            keep(path, format!("$_{at}_$")) + &keep(query, format!("?$_{at}_$"))
+        })
+        .collect();
+    let Ok(url) = reqwest::Url::parse(&segments.join("/")) else {
+        return glob.to_owned();
+    };
+    let origin = url.origin().ascii_serialization();
+    let mut written = String::from(url);
+    for (name, part) in kept {
+        let part = if origin.contains(&name) {
+            part.to_lowercase()
+        } else {
+            part
+        };
+        written = written.replacen(&name, &part, 1);
+    }
+    written
+}
+
 fn escaped(letter: char) -> String {
     if letter.is_alphanumeric() || !letter.is_ascii() {
         letter.to_string()
@@ -75,6 +117,12 @@ mod tests {
         assert!(
             is("http://a.test", "http://a.test/") && is("http://a.test/**/c", "http://a.test/c")
         );
+        let account = "http://localhost:8080/account/settings";
+        assert!(
+            is("HTTP://LOCALHOST:8080/account/*", account) && is("*://localhost:8080/**", account)
+        );
+        assert!(is("http://a.test:80/*?tab=*", "http://a.test/home?tab=1"));
+        assert!(is("http://*.Test/{home,account}", "http://a.test/home"));
         assert!(!is("**/home", "http://127.0.0.1:8000/home/2") && !is("/home", home));
         assert!(!is("**/home", "http://127.0.0.1:8000/home?tab=1"));
         assert!(!is("http://127.0.0.1:8000/*", "http://127.0.0.1:8000/a/b"));

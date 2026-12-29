@@ -28,7 +28,7 @@ See [Run a translated suite](migration/SUITE.md).
 Install the packaged runner with Rust 1.99 or newer. For migration, install
 PHP 8.4+ and nikic/php-parser ^5 in a trusted Composer project or point
 LARAVEL_TEST_PARSER_AUTOLOAD at the absolute path of its vendor/autoload.php.
-The runner embeds the translator and uses laravel-browser-rs 0.5.0 from crates.io.
+The runner embeds the translator and uses laravel-browser-rs 0.5.1 from crates.io.
 Both projects use Laravel Rust 0.7.0.
 
 ```sh
