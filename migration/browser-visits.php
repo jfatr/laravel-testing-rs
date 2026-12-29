@@ -12,14 +12,14 @@ trait BrowserLateVisits
         $rows = explode("\n",$code);
         $isMoved = false;
         for ($i = count($rows)-1; $i>=0; --$i) {
-            if (!preg_match('/^\s*let page = browser\.visit\w*\(/',$rows[$i]) || !str_contains($rows[$i+1] ?? '','let _pest_desktop')) continue;
+            if (!preg_match('/^\s*let page = browser\.(?:pest_visit|visit)\w*\(/',$rows[$i]) || !str_contains($rows[$i+1] ?? '','let _pest_desktop')) continue;
             $at = null;
             $depth = 0;
             $isEnd = true;
             for ($begin = $j = $i+2; $j<count($rows); ++$j) {
                 if ($depth===0) $begin = $j;
                 // Another visit takes the name of the page that nothing looked at.
-                if (preg_match('/^\s*let page = (browser\.visit.*)$/D',$rows[$j],$next) && !preg_match('/\b(?:page|_pest_desktop)\b/',$next[1])) {
+                if (preg_match('/^\s*let page = (browser\.(?:pest_visit|visit).*)$/D',$rows[$j],$next) && !preg_match('/\b(?:page|_pest_desktop)\b/',$next[1])) {
                     // In a block, only some runs have the other one.
                     if ($depth>0) throw new DomainException("line $line a page that nothing looks at before a block opens another");
                     break;

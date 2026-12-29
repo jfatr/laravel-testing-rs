@@ -52,7 +52,7 @@ async fn check_context_cleanup(fail: bool) {
     for php in [false, true] {
         let observed = std::sync::OnceLock::new();
         let visit = async |app: TestApp| {
-            let page = app.visit("/").await;
+            let page = app.pest_visit("/").await;
             let tab = page.playwright().clone();
             assert!(!tab.is_closed());
             assert!(observed.set(tab).is_ok());
@@ -75,7 +75,7 @@ async fn check_context_cleanup(fail: bool) {
         let old = observed.into_inner().expect("expected an open tab");
         assert!(old.is_closed());
         let next = async |app: TestApp| {
-            let current = app.visit("/").await;
+            let current = app.pest_visit("/").await;
             let fresh = current.playwright().clone();
             let previous = old.clone();
             laravel_browser::run(async move {
@@ -98,7 +98,7 @@ async fn check_context_cleanup(fail: bool) {
 
 #[laravel_test]
 async fn browser_download(app: TestApp) {
-    let page = app.visit("/").await;
+    let page = app.pest_visit("/").await;
     let tab = page.playwright().clone();
     laravel_browser::run(async move {
         tab.set_content(r#"<a id="download" href="data:text/plain,report" download="test.txt">Export</a>"#,None).await.unwrap();
@@ -136,7 +136,7 @@ cat >> "tests/$suite.rs" <<RUST
 #[should_panic(expected = "previous page accepted navigation")]
 async fn context_probe_rejects_a_live_previous_tab() {
     laravel_testing::run_php(async |app| {
-        let page = app.visit("/").await;
+        let page = app.pest_visit("/").await;
         let retained = std::sync::OnceLock::from(page.playwright().clone());
         $context_module::pest_2_rejects_navigation_on_the_previous_page(app, &retained)
             .await.expect("context probe");

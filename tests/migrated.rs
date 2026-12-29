@@ -31,7 +31,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let actual_0 = {
             let tab = page.playwright().clone();
@@ -63,7 +63,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         {
             let predicate = format!(
@@ -132,7 +132,7 @@ mod pest_cases_25b0e9a11190 {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let _setup_checks = _checks.get();
-        let page = browser.visit("/").await;
+        let page = browser.pest_visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let _needle = "Issue".to_owned();
         {

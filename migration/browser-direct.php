@@ -12,7 +12,7 @@ trait BrowserDirectEngine
     // Steps of src/direct.rs, on a page, a locator or the test's application.
     private const DIRECT_STEPS=[
         // The application.
-        'serve_from','visit','visit_at','visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url','address',
+        'serve_from','visit','pest_visit','visit_at','visit_frontend','pest_visit_frontend','pest_desktop','pest_resize','goto_frontend','goto_frontend_with_options','url','address',
         'assert_visibility','assert_enabled','first_visible','first_enabled','poll_visibility','wait_until_gone',
         'optional_visibility','sample_visible','sample_count','sample_enabled','browser_fakes','browser_fake_plan',
         'locator_count','locator_visible','locator_focused','locator_indeterminate','expect_enabled','expect_hidden',
@@ -104,7 +104,7 @@ trait BrowserDirectEngine
         // Its first line only names the test.
         $title=substr($rust,0,strpos($rust,"\n"));
         [$code,$texts,$written]=self::withoutTexts(substr($rust,strlen($title)));
-        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
+        if (preg_match_all('/\bbrowser\.(?:pest_visit|pest_visit_frontend|visit_at)\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
         $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions(),...($this->portable ? self::dataFunctions() : [])]);
@@ -147,7 +147,7 @@ trait BrowserDirectEngine
     // Whether a visit is inside of a loop.
     private static function repeatsVisit(string $code): bool
     {
-        if (!preg_match_all('/\b(?:for|while|loop)\b[^{};]*\{|[{}]|\bbrowser\.visit(?:_frontend|_at)?\(/',$code,$found)) return false;
+        if (!preg_match_all('/\b(?:for|while|loop)\b[^{};]*\{|[{}]|\bbrowser\.(?:pest_visit|pest_visit_frontend|visit_at)\(/',$code,$found)) return false;
         $open=[];
         foreach ($found[0] as $token) {
             if ($token==='}') array_pop($open);

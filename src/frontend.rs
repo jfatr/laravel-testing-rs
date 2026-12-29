@@ -103,9 +103,11 @@ impl crate::TestApp {
         base
     }
 
+    /// [`visit_frontend`](Self::visit_frontend) of a test that the translator left on Playwright.
     /// Select the frontend as the first origin. Never send a preliminary
     /// request to the Laravel root or bypass a case-bound proxy.
-    pub async fn visit_frontend(&self, path: &str) -> Page {
+    #[doc(hidden)]
+    pub async fn pest_visit_frontend(&self, path: &str) -> Page {
         let base = self.frontend_origin(path);
         let browser = self
             .browser

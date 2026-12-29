@@ -6,6 +6,7 @@
 //!
 //! The waits are those of `browser.rs` and `browser_probe.rs`, over an engine that answers each read
 //! from one document, so a navigation can't leave half a read.
+use crate::locator::quoted;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -183,7 +184,7 @@ pub async fn run<F: Future>(future: F) -> F::Output {
 /// A test's application, with a browser of the direct engine.
 pub struct TestApp {
     app: crate::TestApp,
-    browser: OnceCell<(Arc<Session>, Option<CaseProxy>)>,
+    browser: OnceCell<Opened>,
 }
 
 impl std::ops::Deref for TestApp {
@@ -193,12 +194,53 @@ impl std::ops::Deref for TestApp {
     }
 }
 
-impl Drop for TestApp {
-    /// Its tab goes with it, whoever still has the page, such as a static of the role adapter.
+/// The context of a test. Its tab goes with it, whoever still has the page, such as a static of the
+/// role adapter.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    session: Arc<Session>,
+    _proxy: Option<CaseProxy>,
+}
+
+impl Drop for Opened {
     fn drop(&mut self) {
-        if let Some((session, _)) = self.browser.get() {
-            session.close();
+        self.session.close();
+    }
+}
+
+impl Opened {
+    pub(crate) async fn new(base: &str, case_id: Option<&str>) -> Self {
+        let base = Browse::normalize_url(base);
+        let proxy = match case_id {
+            Some(id) => Some(CaseProxy::start(&base, id).await),
+            None => None,
+        };
+        let mut options = engine::ContextOptions::default();
+        options.proxy = proxy.as_ref().map(|proxy| proxy.url().to_owned());
+        // A page is idle once its frames are, too.
+        options.follows_network = true;
+        let through = options.proxy.clone();
+        let context = async {
+            engine::Browser::shared()?
+                .context_with(&base, options)
+                .await
+        };
+        let context = context
+            .await
+            .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));
+        Self {
+            session: Arc::new(Session::new(context, through)),
+            _proxy: proxy,
         }
+    }
+
+    /// The origin of its paths.
+    pub(crate) fn url(&self) -> &str {
+        self.session.url()
+    }
+
+    pub(crate) fn page(&self) -> Page {
+        Page(Tab(Arc::clone(&self.session)))
     }
 }
 
@@ -218,31 +260,10 @@ impl TestApp {
             !self.browser.initialized(),
             "the direct engine has one tab for each test"
         );
-        let (context, _) = self
-            .browser
-            .get_or_init(|| async {
-                let base = Browse::normalize_url(base);
-                let proxy = match &self.app.case_id {
-                    Some(id) => Some(CaseProxy::start(&base, id).await),
-                    None => None,
-                };
-                let mut options = engine::ContextOptions::default();
-                options.proxy = proxy.as_ref().map(|proxy| proxy.url().to_owned());
-                // A page is idle once its frames are, too.
-                options.follows_network = true;
-                let through = options.proxy.clone();
-                let context = async {
-                    engine::Browser::shared()?
-                        .context_with(&base, options)
-                        .await
-                };
-                let context = context
-                    .await
-                    .unwrap_or_else(|error| panic!("couldn't open a browser context: {error}"));
-                (Arc::new(Session::new(context, through)), proxy)
-            })
-            .await;
-        Page(Tab(Arc::clone(context)))
+        self.browser
+            .get_or_init(|| Opened::new(base, self.app.case_id.as_deref()))
+            .await
+            .page()
     }
 
     /// As [`crate::TestApp::visit`].
@@ -250,6 +271,11 @@ impl TestApp {
         let page = self.open(self.app.url()).await;
         page.visit(path).await;
         page
+    }
+
+    /// [`visit`](Self::visit), by the name that both engines have.
+    pub async fn pest_visit(&self, path: &str) -> Page {
+        self.visit(path).await
     }
 
     /// As [`crate::TestApp::visit_at`]. The engine's one tab has its own context.
@@ -267,6 +293,11 @@ impl TestApp {
         let page = self.open(&base).await;
         page.visit(path).await;
         page
+    }
+
+    /// [`visit_frontend`](Self::visit_frontend), by the name that both engines have.
+    pub async fn pest_visit_frontend(&self, path: &str) -> Page {
+        self.visit_frontend(path).await
     }
 
     /// As [`crate::TestApp::browser_fakes`].
@@ -628,8 +659,17 @@ impl Page {
 pub struct Tab(Arc<Session>);
 
 impl Tab {
-    fn page(&self) -> &engine::Page {
+    pub(crate) fn page(&self) -> &engine::Page {
         self.0.page()
+    }
+
+    /// The page as lines of roles, names and texts, for [`crate::Page`].
+    pub(crate) async fn tree(&self) -> Result<String> {
+        Ok(self.page().tree().await?)
+    }
+
+    pub(crate) async fn selector_of(&self, reference: &str) -> Result<String> {
+        Ok(self.page().selector_of(reference).await?)
     }
 
     /// The elements that `selector` matches.
@@ -909,11 +949,6 @@ macro_rules! finders {
     )*};
 }
 finders!(Tab, Locator);
-
-fn quoted(text: &str, exact: bool) -> String {
-    let flag = if exact { 's' } else { 'i' };
-    format!("{}{flag}", serde_json::Value::from(text))
-}
 
 fn by_role(role: pw::AriaRole, options: pw::GetByRoleOptions) -> String {
     use std::fmt::Write as _;
@@ -1448,11 +1483,11 @@ impl ScreenshotOptions {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{Router, http::HeaderMap, response::Html, routing::get};
 
-    fn app(url: &str, case_id: Option<&str>) -> TestApp {
+    pub(crate) fn app(url: &str, case_id: Option<&str>) -> TestApp {
         TestApp::new(crate::TestApp {
             fixture_dir: None,
             url: url.to_owned(),
@@ -1462,6 +1497,10 @@ mod tests {
             apart: crate::Apart::default(),
             http: std::sync::OnceLock::new(),
             effects: crate::Effects::External,
+            recordings: Arc::default(),
+            direct: OnceCell::new(),
+            #[cfg(unix)]
+            direct_visits: Arc::default(),
         })
     }
 

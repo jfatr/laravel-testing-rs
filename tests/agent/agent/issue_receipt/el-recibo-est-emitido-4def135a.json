@@ -1,0 +1,6 @@
+{
+  "step": "el recibo está emitido",
+  "checks": [
+    "generic: Issued"
+  ]
+}

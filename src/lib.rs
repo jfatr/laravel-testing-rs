@@ -1,4 +1,5 @@
 //! Shared Laravel browser tests with native Rust fakes and a per-test PHP recorder.
+mod agent;
 mod browser;
 mod browser_probe;
 #[cfg(unix)]
@@ -7,8 +8,11 @@ pub mod direct;
 mod download;
 mod effects;
 mod frontend;
+mod locator;
 pub mod mobile;
 mod snapshots;
+pub use agent::Page;
+pub use locator::{Download, Locator};
 pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
 pub mod pool;
@@ -20,7 +24,7 @@ use laravel::{
     mail::{self, MailFake, Mailable},
     queue::{self, Job, QueueFake},
 };
-use laravel_browser::{Browse, Mobile, MobileApp, Page, TestServer};
+use laravel_browser::{Browse, Mobile, MobileApp, TestServer};
 pub use laravel_testing_macros::laravel_test;
 // The crate that `cargo laravel-test browser` writes names it as this one does.
 #[doc(hidden)]
@@ -42,6 +46,7 @@ pub use unit::page_host;
 pub struct Config {
     pub testing: Settings,
     pub php: Php,
+    pub agent: AgentSettings,
 }
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -70,11 +75,19 @@ pub struct Php {
     pub router: PathBuf,
     pub pool: bool,
 }
-pub fn config() -> Config {
-    let path = std::env::var_os("LARAVEL_TEST_CONFIG")
+/// The program that answers the steps in plain language of a [`Page`] without a recording.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSettings {
+    pub command: String,
+}
+fn config_path() -> PathBuf {
+    std::env::var_os("LARAVEL_TEST_CONFIG")
         .map(PathBuf::from)
-        .unwrap_or_else(|| "laravel-test.toml".into());
-    toml::from_str(&std::fs::read_to_string(path).expect("missing laravel-test.toml"))
+        .unwrap_or_else(|| "laravel-test.toml".into())
+}
+pub fn config() -> Config {
+    toml::from_str(&std::fs::read_to_string(config_path()).expect("missing laravel-test.toml"))
         .expect("invalid laravel-test.toml")
 }
 
@@ -126,9 +139,78 @@ pub struct TestApp {
     apart: Apart,
     http: OnceLock<reqwest::Client>,
     effects: Effects,
+    recordings: Arc<Mutex<agent::Recordings>>,
+    #[cfg(unix)]
+    direct: OnceCell<direct::Opened>,
+    /// How many visits the direct engine had. The last one has its tab.
+    #[cfg(unix)]
+    direct_visits: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl TestApp {
+    /// Open a page of the application.
+    ///
+    /// `LARAVEL_TEST_BROWSER_ENGINE`, or `cargo laravel-test --engine`, chooses its engine:
+    /// `playwright`, which is the default, or `direct` for Chrome without Playwright. On `direct`, a
+    /// second visit takes the tab of the first.
+    ///
+    /// The page also takes steps in plain language, such as `"issue an invoice to Acme"`. The first
+    /// run asks the model of `LARAVEL_TEST_AGENT`, or of `[agent]` in `laravel-test.toml`. When the
+    /// test passes, it records them under `tests/agent`, and later runs replay them without a model.
+    ///
+    /// # Panics
+    /// Panics when the page does not load.
     pub async fn visit(&self, path: &str) -> Page {
+        // The role adapter of a translated test can call this one, for a tab in the session of its page.
+        #[cfg(unix)]
+        if agent::is_direct() && !self.browser.initialized() {
+            return self
+                .open_direct(self.url(), self.case_id.as_deref(), path)
+                .await;
+        }
+        #[cfg(not(unix))]
+        agent::is_direct();
+        Page::on_playwright(self.pest_visit(path).await, self.recordings.clone())
+    }
+    /// Open a page of a frontend that another server has, such as Next.js, at `PEST_FRONTEND_URL`.
+    /// The page is as that of [`visit`](Self::visit), on the engine of the run.
+    ///
+    /// A test has one origin: it opens its pages with this or with `visit`, and not with both.
+    ///
+    /// # Panics
+    /// Panics without `PEST_FRONTEND_URL`, or when the page does not load.
+    pub async fn visit_frontend(&self, path: &str) -> Page {
+        #[cfg(unix)]
+        if agent::is_direct() && !self.browser.initialized() {
+            return self
+                .open_direct(&self.frontend_origin(path), None, path)
+                .await;
+        }
+        #[cfg(not(unix))]
+        agent::is_direct();
+        let page = self.pest_visit_frontend(path).await;
+        Page::on_playwright(page, self.recordings.clone())
+    }
+    #[cfg(unix)]
+    async fn open_direct(&self, base: &str, case_id: Option<&str>, path: &str) -> Page {
+        let opened = self
+            .direct
+            .get_or_init(|| direct::Opened::new(base, case_id))
+            .await;
+        assert_eq!(
+            opened.url(),
+            Browse::normalize_url(base),
+            "cannot change the initial browser origin"
+        );
+        let page = Page::on_direct(opened.page(), &self.direct_visits, self.recordings.clone());
+        page.visit(path).await;
+        page
+    }
+    /// The visit of a test that the translator left on Playwright, whatever engine the run asks for.
+    ///
+    /// # Panics
+    /// Panics when the page does not load.
+    #[doc(hidden)]
+    pub async fn pest_visit(&self, path: &str) -> laravel_browser::Page {
         self.browser
             .get_or_init(|| async {
                 match &self.case_id {
@@ -159,7 +241,7 @@ impl TestApp {
     /// # Panics
     /// Panics when the page doesn't load.
     #[doc(hidden)]
-    pub async fn visit_at(&self, target: &str) -> Page {
+    pub async fn visit_at(&self, target: &str) -> laravel_browser::Page {
         // A path that the page goes to later is of this server, wherever it began.
         let browser = Browse::connect(self.url()).await;
         let page = browser.visit(&self.address(target)).await;
@@ -210,6 +292,10 @@ impl TestApp {
         }
     }
     pub fn browser_started(&self) -> bool {
+        #[cfg(unix)]
+        if self.direct.initialized() {
+            return true;
+        }
         self.browser.initialized()
     }
     fn count(&self, kind: &str, class: &str) -> usize {
@@ -303,8 +389,8 @@ pub fn run_case(
     runtime.block_on(async {
         let _timer = Timer::start(module, if factory.is_some() { "rust" } else { "php" });
         match factory {
-            Some(create) => run_rust(create, test).await,
-            None => run_php(test).await,
+            Some(create) => run_native(module, create, test).await,
+            None => serve_php(module, test).await,
         }
     });
 }
@@ -318,17 +404,18 @@ pub fn run_served(module: &str, test: fn(TestApp) -> std::pin::Pin<Box<dyn Futur
         .expect("cannot create test runtime");
     runtime.block_on(async {
         let _timer = Timer::start(module, "php");
-        exercise(None, "", None, Effects::External, test).await;
+        exercise(module, None, "", None, Effects::External, test).await;
     });
 }
 
 /// A browser case of `cargo laravel-test browser`, whose application answers at `url`.
 #[doc(hidden)]
 pub async fn run_at(url: &str, test: impl AsyncFn(TestApp)) {
-    exercise(None, url, None, Effects::External, test).await;
+    exercise("", None, url, None, Effects::External, test).await;
 }
 
 async fn exercise(
+    module: &str,
     fixture_dir: Option<PathBuf>,
     url: &str,
     case_id: Option<String>,
@@ -344,6 +431,7 @@ async fn exercise(
     };
     let browser = Arc::new(OnceCell::new());
     let apart = Apart::default();
+    let recordings = Arc::new(Mutex::new(agent::Recordings::new(module)));
     // A panic would otherwise leave Browse::drop to schedule cleanup in
     // the background, racing the next case on the same Playwright driver.
     use futures_util::FutureExt;
@@ -357,6 +445,11 @@ async fn exercise(
             browser: browser.clone(),
             http: OnceLock::new(),
             effects,
+            recordings: recordings.clone(),
+            #[cfg(unix)]
+            direct: OnceCell::new(),
+            #[cfg(unix)]
+            direct_visits: Arc::default(),
         })
         .await;
         if let Some(dir) = fixture_dir {
@@ -379,6 +472,11 @@ async fn exercise(
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+    recordings
+        .lock()
+        .unwrap()
+        .save()
+        .expect("cannot write the recordings of the agent");
 }
 fn startup_port(line: &str) -> Option<u16> {
     line.split_once("(http://127.0.0.1:")?
@@ -390,8 +488,11 @@ fn startup_port(line: &str) -> Option<u16> {
 }
 #[doc(hidden)]
 pub async fn run_php(test: impl AsyncFn(TestApp)) {
+    serve_php("", test).await;
+}
+async fn serve_php(module: &str, test: impl AsyncFn(TestApp)) {
     if let Ok(url) = std::env::var("PHP_BASE_URL") {
-        return exercise(None, &url, None, Effects::External, test).await;
+        return exercise(module, None, &url, None, Effects::External, test).await;
     }
     if let Some(lease) = pool::Lease::acquire()
         .await
@@ -399,6 +500,7 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
     {
         let recorder = Recorder::create(&lease.dir.path().join("effects.jsonl"));
         exercise(
+            module,
             None,
             &lease.url,
             Some(lease.id.clone()),
@@ -449,6 +551,7 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
         }
     });
     exercise(
+        module,
         Some(dir.path().to_owned()),
         &url,
         None,
@@ -460,14 +563,17 @@ pub async fn run_php(test: impl AsyncFn(TestApp)) {
 }
 #[doc(hidden)]
 pub async fn run_rust(factory: fn() -> Application, test: impl AsyncFn(TestApp)) {
+    run_native("", factory, test).await;
+}
+async fn run_native(module: &str, factory: fn() -> Application, test: impl AsyncFn(TestApp)) {
     if let Ok(url) = std::env::var("RUST_BASE_URL") {
-        return exercise(None, &url, None, Effects::External, test).await;
+        return exercise(module, None, &url, None, Effects::External, test).await;
     }
     let app = factory();
     app.scope(async || {
         let effects = Effects::Native(mail::fake(), queue::fake());
         let server = TestServer::start(&app).await;
-        exercise(None, &server.url(), None, effects, test).await;
+        exercise(module, None, &server.url(), None, effects, test).await;
         server.shutdown().await
     })
     .await;

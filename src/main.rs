@@ -51,6 +51,9 @@ struct Args {
     /// Start a fresh Chromium alongside the PHP pool for each browser round.
     #[arg(long, conflicts_with_all = ["pest", "reuse_browser"])]
     prewarm_browser: bool,
+    /// The browser engine of `app.visit`: Playwright, or Chrome without Playwright or Node.
+    #[arg(long, value_parser = ["playwright", "direct"], conflicts_with = "pest")]
+    engine: Option<String>,
     /// One-based partition, for example 1/4.
     #[arg(long, conflicts_with = "pest")]
     shard: Option<String>,
@@ -379,6 +382,9 @@ fn main() -> Result<()> {
             }
             cmd.env_remove("LARAVEL_TEST_POOL_DIR");
             cmd.env_remove("CHECK_REDIS");
+            if let Some(engine) = &a.engine {
+                cmd.env("LARAVEL_TEST_BROWSER_ENGINE", engine);
+            }
             if a.redis {
                 cmd.env("CHECK_REDIS", "1");
             }
