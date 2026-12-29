@@ -41,7 +41,7 @@ trait BrowserDirectEngine
         'assert_php_dispatched','assert_php_recipient','assert_sent','assert_queued','assert_pushed','request','fixture_directory',
         // Rust.
         'run','services','Some','Ok','Err','Rc','Cell','get','set','clone','is_some','is_none','map_or','map','map_err','unwrap_or',
-        'unwrap_or_else','unwrap_or_default','map_or_else','ok_or','ok_or_else','into','to_owned','to_string','as_str','as_deref','from_utf8','from_utf8_lossy','from_millis','from_secs','from_secs_f64','from_bits','try_from',
+        'unwrap_or_else','unwrap_or_default','map_or_else','ok_or','ok_or_else','into','to_owned','to_string','as_str','as_deref','from_utf8','from_utf8_lossy','from_micros','from_millis','downcast','from_secs','from_secs_f64','from_bits','try_from',
         'from','now','sleep','saturating_duration_since','min','max','abs','contains','starts_with','ends_with','is_empty','replace','split','join',
         'trim','len','push','push_str','extend','concat','borrow','parse','path','chars','collect','iter','into_iter','chain','then','then_some','and_then','to_value','var_os','resume_unwind','unwrap',
         'expect_err','lines','remove','format','vec','assert','assert_eq','assert_ne','eprint','eprintln','panic','json','stringify','matches','async','move',
@@ -76,7 +76,7 @@ trait BrowserDirectEngine
     {
         static $names;
         if ($names!==null) return $names;
-        $source=file_get_contents(__DIR__.'/unit/runtime.rs').file_get_contents(__DIR__.'/browser-runtime.rs');
+        $source=file_get_contents(__DIR__.'/unit/runtime.rs').file_get_contents(__DIR__.'/browser-runtime.rs').file_get_contents(__DIR__.'/browser-try.rs');
         preg_match_all('/\bfn ([a-z_]\w*)/',$source,$found);
         return $names=$found[1];
     }
@@ -107,7 +107,7 @@ trait BrowserDirectEngine
         if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
-        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions()]);
+        $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions(),...($this->portable ? self::dataFunctions() : [])]);
         $missing=array_values(array_unique(array_filter($used[1],static fn($name)=>!isset($known[$name]))));
         if ($missing) return implode(', ',$missing);
         if (preg_match('/ClickOptions::builder\(\)[^;]*?\.(delay|timeout)\(/',$code,$option)) return "a click with a $option[1]";
@@ -161,7 +161,7 @@ trait BrowserDirectEngine
     private static function withoutTexts(string $rust): array
     {
         $texts=$written=[];
-        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]|\\\\.)*)"/s',static function ($m) use (&$texts,&$written) {
+        $code=preg_replace_callback('/\br(#+)"(.*?)"\1|"((?:[^"\\\\]++|\\\\.)*+)"/s',static function ($m) use (&$texts,&$written) {
             $written[]=$m[0];
             $texts[]=isset($m[3]) ? preg_replace_callback('/\\\\(u\{([0-9a-f]+)\}|.)/i',static fn($e)=>match (true) {
                 isset($e[2])=>mb_chr(hexdec($e[2])), $e[1]==='n'=>"\n", $e[1]==='t'=>"\t", $e[1]==='r'=>"\r", $e[1]==='0'=>"\0", default=>$e[1],

@@ -38,3 +38,16 @@ it('is another browser in a second visit', function () {
     $other->assertSee('New browser');
     $other->navigate('/visits')->assertSee('Known browser');
 });
+it('signs in and looks in one method', function () {
+    expect($this->signsAndSees(visit('/'), $this->member()))->toBe('member');
+});
+it('signs in and looks in the same method', function () {
+    expect($this->signsAndSees(visit('/'), $this->admin()))->toBe('admin');
+});
+it('looks in the same method with two pages', function () {
+    $user = $this->admin();
+    $page = visit('/');
+    $this->signsAndSees($page, $user);
+    $other = visit('/visits');
+    $other->assertSee('New browser');
+});

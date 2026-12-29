@@ -268,6 +268,12 @@ the driver repeats a check for up to 5 seconds, as Pest does.
 Run `bash migration/verify-page-server.sh /path/to/vendor/autoload.php` to check
 both kinds of page with cases that pass and cases that must fail.
 
+### The same browser tests against an application in Rust
+
+`cargo laravel-test suite browser compare` runs one translated file, whose models, factories and queries are Rust
+too, against the application in PHP and its port to laravel-rust, and says which cases tell them apart. See
+[Browser tests against both applications](migration/SUITE.md#browser-tests-against-both-applications).
+
 ### Code of the project that takes the page
 
 With a server for each case, Rust also has the project's code that takes the page or
@@ -292,9 +298,21 @@ What the application keeps, such as a binding, a listener, a model event or the 
 fake, stays in PHP as it is written, with the variables that it shares with the test. PHP can
 call it while Rust waits for the browser.
 
-These keep the whole body in PHP: a method that calls itself, a `try` inside a method that
-has the page, a page that one branch opens and the test uses later, and `on()`, `inDarkMode()`
-and the other options of a browser context.
+A `try` with the page runs in Rust with its `catch` and `finally`. A failed step or check of
+the page is PHPUnit's `ExpectationFailedException` there, as in Pest, so a `catch` of
+`RuntimeException` takes it. A step that the engine can't run fails the test, whatever encloses it.
+
+`collect($rows)->map(fn ($row) => $this->textOf($page, $row))` is a loop in Rust. An array of closures that the test
+gives to a method, chosen by a key, is one branch for each. A wait whose closure tries `Bus::assertDispatched()` runs
+here too. A private property of the test case is read and written in PHP, where it is.
+
+Two things stop the test when it runs, with `needs PHP` and the line, and not when it is translated: the page given
+to an object that the test case keeps, and a helper that takes Playwright's own page (`$page->page()->context()`)
+behind an early return, such as a recorder that only some runs turn on.
+
+These keep the whole body in PHP: a method that calls itself, a `return` inside a `finally`, a
+`try` whose test skips itself, a page that one branch opens and the test uses later, and `on()`,
+`inDarkMode()` and the other options of a browser context.
 
 A project declares these in its [names file](#initial-frontend-visits-roles-and-browser-fakes):
 
@@ -312,10 +330,13 @@ A project declares these in its [names file](#initial-frontend-visits-roles-and-
   `*` is one label. PHP computes the URL, and the browser goes to that host, so the application
   sees the tenant. It has to be `http`, at the port of the case's server, which `config('app.url')`
   has. Any other host or port fails the test. Names under `localhost` need no DNS.
+  A host with a port, such as `*.app.localhost:3000` or `*.app.localhost:*`, is another server of the project: its
+  own frontend. The browser goes there with the URL that PHP computes, and `frontendUrl`, `signInThroughFrontend` and
+  the like are then written in Rust like any other method, without `PEST_FRONTEND_URL` and without a role adapter.
 - `sign_in_roles`: the methods that sign in with a page and a user, which the
   [role adapter](#initial-frontend-visits-roles-and-browser-fakes) does with the address of
   that user. One that isn't listed is written in Rust like any other method. `signInThroughFrontend`
-  and `signInThroughFrontendUi` are always of the list.
+  and `signInThroughFrontendUi` are of the list unless the project has a frontend of its own.
 - `sign_in_parameters`: how the project calls the two parameters.
 - `sign_in_default`: the method of the test case that gives the user when a test leaves it out.
   Without it, the default is what the sign-in method assigns in its first statement, such as
@@ -968,8 +989,26 @@ a minimal page handle and local PHP server with Eloquent and SQLite.
 
 Batch reuses one PHP parser across files. By default it emits a suite per file.
 With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
-module per source file. The manifest matches Pest results by project-relative
-path, file hash and test label. For a Pest comparison, include all tests run
+module per source file. Prefer it for a real project: each test binary has a copy
+of every library, tens of megabytes, and one of its own for each source file fills
+the disk. The files of one binary also share the runtime of the translation, which
+is compiled once. In either form the rows of a data set share the function of their
+test, and a function of the project that a test calls many times is one function of
+Rust. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
+with [Forge](https://github.com/0xtlt/forge), which takes less processor.
+
+`cargo laravel-test --suite` compiles a large combined file in parts: the runtime once,
+the tests as up to 64 libraries at the same time, and the program that calls them. A
+change of one test compiles its part and the program again. The suite of a project with
+381 browser tests took 15 seconds instead of 50, and 5 instead of 25 after a change of
+one test, with less memory and disk. Up to 8 compilers run at once, each with
+about half a gigabyte: `LARAVEL_TESTING_JOBS` changes how many. `cargo test` compiles
+the same file whole, and so does this command when a part does not compile alone. A panic in a
+test names the line of its part, whose source stays next to the program, and a backtrace
+has no names: use `cargo test` for those. A project with its own
+`rustc-workspace-wrapper` compiles whole.
+
+The manifest matches Pest results by project-relative path, file hash and test label. For a Pest comparison, include all tests run
 by the Pest project. Run `bash bench-load.sh 4 3` on a clean baseline to
 compare 30 browser cases across ten files. Check the build time separately
 from the per-round medians.

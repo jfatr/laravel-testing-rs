@@ -82,6 +82,32 @@ trait CompletesWizards
         if ($times > 0) $this->countDown($page,$times - 1);
     }
 
+    // The test says what to do in some steps, by the name or by the kind of each.
+    protected function walks($page, array $steps, array $handlers = []): array
+    {
+        $walked = [];
+        foreach ($steps as $step) {
+            $name = $step['name'];
+            $kind = $step['kind'] ?? '';
+            $handler = $handlers[$name] ?? $handlers[$kind] ?? null;
+            if ($handler !== null) {
+                $handler($page, $name);
+            } else {
+                $page->assertSee('Orders');
+            }
+            $walked[] = $handler === null ? "$name alone" : $name;
+        }
+
+        return $walked;
+    }
+
+    // Two keys for a field that only the caller knows.
+    protected function rewrites($page, string $field, string $value): void
+    {
+        $page->keys($field,['End','Backspace']);
+        $page->assertValue($field,$value);
+    }
+
     protected function total($page): string
     {
         return $page->text('#total');

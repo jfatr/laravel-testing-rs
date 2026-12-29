@@ -1,0 +1,8 @@
+{% extends "layout" %}
+{% block body %}
+<h1>Projects</h1>
+{% for project in projects %}
+<p data-test="project-{{ project.id }}"><a href="/projects/{{ project.id }}">{{ project.name }}</a> <span class="workspace">{{ project.workspace }}</span> <span class="count">{{ project.tasks }} tasks</span></p>
+{% endfor %}
+<p id="total">{{ projects | length }} projects</p>
+{% endblock %}

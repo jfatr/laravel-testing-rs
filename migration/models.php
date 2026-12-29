@@ -252,6 +252,7 @@ final class ModelWriter
             }
         }
         foreach ($this->catalogs as $name=>$catalog) if ($catalog['driver']==='sqlite') $this->skip("connection $name", 'difference', 'dates', 'laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00 and Eloquent as 2026-03-31 10:20:30: both read either, but a query that compares them as text tells them apart');
+        $this->uuids();
         // Once a row may be somewhere else, a model that names the default connection has to say so too: PHP keeps it there.
         $several = $this->tenants!==[] || $this->central!==DB::getDefaultConnection() || array_any($this->models, static fn($m)=>$m['named']!==null && $m['named']!==DB::getDefaultConnection());
         foreach ($this->models as &$model) $model['on'] = $model['named']!==null && ($several || $model['named']!==DB::getDefaultConnection()) ? $model['named'] : null;
@@ -351,6 +352,8 @@ final class ModelWriter
             $enum = null; $text = false;
             if (is_string($cast)) {
                 $plain = strtolower(explode(':', $cast)[0]);
+                // Eloquent writes the day of a date cast with a time, and SQLite keeps what it is given.
+                if ($type==='Date' && $m['model']->getConnection()->getDriverName()==='sqlite' && in_array($plain, ['date','immutable_date'], true)) $type = 'Timestamp';
                 // SQLite and MySQL keep a JSON as text and a boolean as a number: the cast says what it is.
                 if ($column->text && $type==='String' && in_array($plain, ['array','json','object','collection'], true)) $type = 'Json<Value>';
                 if ($column->text && in_array($type, ['i16','i32','i64'], true) && in_array($plain, ['bool','boolean'], true)) $type = 'bool';

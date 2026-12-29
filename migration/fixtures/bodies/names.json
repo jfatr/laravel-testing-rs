@@ -1,5 +1,5 @@
 {
-    "hosts": ["portal.localhost", "*.portal.localhost"],
+    "hosts": ["portal.localhost", "*.portal.localhost", "front.localhost:*"],
     "sign_in_roles": ["signInThrough", "enterAs"],
     "sign_in_default": {"enterAs": "admin"}
 }

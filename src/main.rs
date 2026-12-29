@@ -1,6 +1,7 @@
 mod codegen;
 mod impact;
 mod migration;
+mod parts;
 mod plan;
 mod source;
 mod startup;
@@ -69,7 +70,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    if let Some(code) = tia::rustc_wrapper(&strings) {
+    if let Some(code) = parts::rustc_wrapper(&strings).or_else(|| tia::rustc_wrapper(&strings)) {
         std::process::exit(code);
     }
     if args.get(1).is_some_and(|s| s == "laravel-test") {
@@ -199,7 +200,11 @@ fn main() -> Result<()> {
                 .unwrap_or_default(),
         )
     } else {
-        let output = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        // Forge is another compiler, for which cargo builds the dependencies again: only when asked.
+        codegen::Rustc::select("llvm")?.cargo(&mut command);
+        parts::cargo(&mut command, &cfg.suite)?;
+        let output = command
             .args([
                 "test",
                 "--locked",

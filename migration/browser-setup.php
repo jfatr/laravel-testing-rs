@@ -26,10 +26,17 @@ function browserContextCall($x): bool
         $x->var->name==='this' && $x->name instanceof Identifier;
 }
 
+// Whether a host of the project has a port: another server, that of a frontend of its own. Its URLs and its sign-ins
+// are then of the project's methods, and not the frontend of PEST_FRONTEND_URL nor the role adapter.
+function projectFrontend(): bool
+{
+    return getenv('LARAVEL_TEST_BROWSER_SERVER')==='case' && array_any(projectNames('hosts'),static fn($host)=>is_string($host) && str_contains($host,':'));
+}
+
 // The methods whose URL is one of the frontend of PEST_FRONTEND_URL.
 function browserFrontendCall(E\MethodCall $x): bool
 {
-    return in_array((string)$x->name,['frontendUrl','platformFrontendUrl','frontendSignInEntrypoint'],true);
+    return !projectFrontend() && in_array((string)$x->name,['frontendUrl','platformFrontendUrl','frontendSignInEntrypoint'],true);
 }
 
 // Pest defaults goto to waiting for load. Only emit explicit options
@@ -82,6 +89,7 @@ function browserFrontendPath(E $url): ?E
 
 function frontendVisit(E $url, ?BrowserPages $pages=null, bool $platform=false): ?string
 {
+    if (projectFrontend()) return null;
     if (browserContextCall($url)) {
         if ((string)$url->name==='frontendSignInEntrypoint') {
             argsOf($url,0);
@@ -158,7 +166,7 @@ function browserFake(E $call, array &$fakes): bool
 // The methods that sign in with a user of the test, which the adapter gets by its address.
 function browserSignIn(string $name): bool
 {
-    return in_array($name,['signInThroughFrontend','signInThroughFrontendUi',...projectNames('sign_in_roles')],true);
+    return in_array($name,[...(projectFrontend() ? [] : ['signInThroughFrontend','signInThroughFrontendUi']),...projectNames('sign_in_roles')],true);
 }
 
 // Whether the project's role adapter signs in for this method of the test case.

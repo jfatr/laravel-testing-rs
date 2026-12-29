@@ -7,11 +7,21 @@ use App\Models\{Tenant, User};
 
 abstract class BrowserCase extends TestCase
 {
+    use Concerns\ChoosesHandlers;
     use Concerns\CompletesWizards;
+    use Concerns\HasFrontend;
+    use Concerns\WaitsForPages;
 
     private ?string $seen = null;
+    private static int $counted = 0;
 
-    // It writes a private property, which Rust can't.
+    // PHP runs it: a static property is of the whole process.
+    protected function timesCounted(): int
+    {
+        return ++self::$counted;
+    }
+
+    // It writes a private property, which only this class can see.
     protected function openOnce($page)
     {
         $page->assertSee('Orders');
@@ -95,6 +105,21 @@ abstract class BrowserCase extends TestCase
         $page->navigate('/login')->fill('email',$user->email)->press('Enter')->assertSee('Hello '.$user->email);
 
         return $user;
+    }
+
+    // Called by several tests: the sign-in is of the adapter, and the rest is written once.
+    protected function signsAndSees($page, User $user): string
+    {
+        $this->signInThrough($page, $user);
+        $this->seesWho($page, $user);
+
+        return $page->text('#role');
+    }
+
+    protected function seesWho($page, User $user): void
+    {
+        $page->assertSee('Hello '.$user->email);
+        $page->assertSeeIn('#role', $user->role);
     }
 
     protected function member(string $email = 'member@example.test'): User
