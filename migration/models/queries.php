@@ -11,49 +11,82 @@ use PhpParser\NodeFinder;
 
 trait Queries
 {
+    private array $wheres = [];                 // of each scope being written: how many wheres, and whether one has an `or`
+    private string $leaves = 'return query; ';  // how a `return` leaves what is being written
+
+    // Another where of this scope. PHP puts them one after another, where `or` takes in all that came before, and filter() joins them with `and`.
+    private function where_(bool $ored = false): void
+    {
+        [$many, $or] = array_pop($this->wheres) ?? [0,false];
+        $this->wheres[] = [$many+1,$or || $ored];
+        if ($many && ($or || $ored)) throw new NoRust('an or beside other wheres');
+    }
+
+    // Statements whose `return` leaves them alone, and not the function that they are in.
+    private function part(Closure $write): string
+    {
+        [$kept, $label] = [$this->leaves, "'part".(++$this->labels)];
+        $this->leaves = "break $label; ";
+        try { $rust = $write(); } finally { $this->leaves = $kept; }
+        if (str_ends_with($rust, "break $label; ")) $rust = substr($rust, 0, -strlen("break $label; "));
+        return str_contains($rust, "break $label;") ? "$label: { $rust} " : $rust;
+    }
+
     // A scope of several statements, with conditions, an order or a limit: it takes the query and gives it back.
     private function filtering(array $m, string $rust, T\ClassMethod $method): string
     {
         $params = $method->params;
         $query = array_shift($params)?->var->name ?? throw new NoRust('no query');
-        [$scope, $list, $owned, $defaults] = $this->parameters($params);
+        [$scope, $list, $owned, $defaults] = $this->parameters($params, $method->stmts ?? []);
+        [$this->wheres, $this->leaves] = [[[0,false]],'return query; '];
         $body = $this->apart(fn()=>$this->steps($m, $method->stmts ?? [], $query, $scope), $m['class']);
         $doc = "    /// Takes the query and gives it back: `$rust($m[name]::query()".str_repeat(', ...', $list ? 1 : 0).")`.\n".($defaults ? '    /// PHP\'s defaults: `'.str_replace("\n", ' ', implode('`, `', $defaults))."`.\n" : '');
         return "$doc    pub fn ".self::ident($rust).'('.implode(', ', ['query: Builder<Self>',...$list]).") -> Builder<Self> {\n$owned        let mut query = query;\n        {$body}query\n    }\n";
     }
 
+    // The statements of a closure or of another scope: what they give to a name that they received ends with them.
+    private function its(array $m, array $statements, string $query, array $scope, ?E $closure = null): string
+    {
+        $outer = $this->outer;
+        try { return $this->lent($closure, $statements, $scope, $this->outer).$this->steps($m, $statements, $query, $scope); } finally { $this->outer = $outer; }
+    }
+
     // The statements of a scope, on the local `query`.
     private function steps(array $m, array $statements, string $query, array &$scope): string
     {
-        $rust = '';
-        foreach ($statements as $at=>$statement) {
+        $rust = ''; $changed = self::changes($statements, $scope);
+        $inside = function (array $statements, array &$inner) use ($m, $query, &$scope): string {
+            $outer = $this->outer; $this->outer = $scope;
+            try { return $this->steps($m, $statements, $query, $inner); } finally { $this->outer = $outer; }
+        };
+        foreach ($statements as $statement) {
             if ($statement instanceof T\Nop) continue;
             if ($statement instanceof T\If_) {
                 if ($statement->elseifs) { $else = $statement->else; foreach (array_reverse($statement->elseifs) as $more) $else = new T\Else_([new T\If_($more->cond, ['stmts'=>$more->stmts,'else'=>$else])]); $statement = new T\If_($statement->cond, ['stmts'=>$statement->stmts,'else'=>$else]); }
                 $narrow = $this->narrowed($statement->cond, $scope);
                 $inner = $narrow && $narrow[2] ? $narrow[1] : $scope; $other = $narrow && !$narrow[2] ? $narrow[1] : $scope;
-                $then = $this->steps($m, $statement->stmts, $query, $inner);
-                $else = $statement->else ? $this->steps($m, $statement->else->stmts, $query, $other) : '';
-                if ($narrow) $rust .= "match {$narrow[0]} { Some(found) => { ".($narrow[2] ? $then : $else).'} None => { '.($narrow[2] ? $else : $then).'} } ';
+                $then = $inside($statement->stmts, $inner);
+                $else = $statement->else ? $inside($statement->else->stmts, $other) : '';
+                if ($narrow) $rust .= "match {$narrow[0]} { Some(".(isset($changed[$narrow[4]]) ? 'mut ' : '')."{$narrow[3]}) => { ".($narrow[2] ? $then : $else).'} None => { '.($narrow[2] ? $else : $then).'} } ';
                 else $rust .= 'if '.$this->condition_($statement->cond, $scope)." { $then}".($else==='' ? '' : " else { $else}").' ';
                 // if ($x === null) return $query; leaves an $x that is there.
-                if ($narrow && !$narrow[2] && !$statement->else && str_contains($then, 'return query;') && $statement->cond instanceof E\BinaryOp && $statement->cond->left instanceof E\Variable) {
-                    $local = self::ident(Str::snake($statement->cond->left->name));
-                    $rust = substr($rust, 0, strrpos($rust, 'match '))."let Some($local) = {$narrow[0]} else { $then}; ";
+                if ($narrow && !$narrow[2] && !$statement->else && str_ends_with($then, $this->leaves) && $statement->cond instanceof E\BinaryOp && $statement->cond->left instanceof E\Variable) {
+                    $local = $this->local($statement->cond->left->name, $scope);
+                    $rust = substr($rust, 0, strrpos($rust, 'match ')).'let Some('.(isset($changed[$statement->cond->left->name]) ? 'mut ' : '')."$local) = {$narrow[0]} else { $then}; ";
                     $kind = $narrow[1][$statement->cond->left->name][0];
-                    $scope[$statement->cond->left->name] = [$kind,in_array($kind, ['int','bool','uuid','float'], true) ? $local : "$local.clone()"];
+                    $scope[$statement->cond->left->name] = [$kind,in_array($kind, ['int','bool','uuid','float'], true) ? $local : "$local.clone()",false,isset($this->outer[$statement->cond->left->name]) ? [null] : []];
                 }
                 continue;
             }
             if ($statement instanceof T\Return_) {
                 if ($statement->expr && !($statement->expr instanceof E\Variable && $statement->expr->name===$query)) $rust .= $this->step($m, $statement->expr, $query, $scope);
-                return $rust.($at===array_key_last($statements) && count($this->label)===1 && false ? '' : 'return query; ');
+                return $rust.$this->leaves;
             }
             if (!$statement instanceof T\Expression) throw new NoRust('a '.basename(str_replace('\\', '/', $statement::class)));
             $x = $statement->expr;
             if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='assert') continue;
             if ($x instanceof E\Assign && $x->var instanceof E\Variable && $x->var->name===$query) $x = $x->expr;
-            if ($x instanceof E\Assign && $x->var instanceof E\Variable) { $rust .= $this->statement($x, $scope, [], 'the scope'); continue; }
+            if ($x instanceof E\Assign && $x->var instanceof E\Variable) { $rust .= $this->statement($x, $scope, $changed, 'the scope'); continue; }
             $rust .= $this->step($m, $x, $query, $scope);
         }
         return $rust;
@@ -68,7 +101,9 @@ trait Queries
         $rust = ''; $group = null;
         $flush = function () use (&$group, &$rust, $m, $scope): void {
             if ($group===null) return;
-            $rust .= 'query = query.filter('.implode(' & ', $this->asking($m, $group, $scope)).'); ';
+            $asks = $this->asking($m, $group, $scope);
+            $this->where_($this->ored);
+            $rust .= 'query = query.filter('.implode(' & ', $asks).'); ';
             $group = null;
         };
         foreach ($calls as $call) {
@@ -76,9 +111,10 @@ trait Queries
             $args = array_map(static fn($arg)=>$arg instanceof Node\Arg && !$arg->unpack ? $arg->value : throw new NoRust('an unpacked argument'), $call->args);
             if (in_array($name, ['withoutGlobalScope','withoutGlobalScopes','withTrashed','with','withCount','newQuery'], true)) {
                 if (in_array($name, ['with','withCount'], true)) throw new NoRust("it calls $name()");
+                if ($name==='withTrashed' && !$this->trashing($name, $call->args, false)) throw new NoRust('it calls withTrashed(false)');
                 continue;
             }
-            if (str_starts_with($name, 'orWhere') && $group===null && $rust!=='') throw new NoRust('an or after another statement');
+            if (str_starts_with($name, 'orWhere') && $group===null && (end($this->wheres)[0] ?? 0)) throw new NoRust('an or after another statement');
             if (preg_match('/^(or)?where/i', $name) && !in_array($name, ['whereHas','whereDoesntHave'], true) || $name==='onlyTrashed') { $group = new E\MethodCall($group ?? new E\Variable('query'), $call->name, $call->args); continue; }
             $flush();
             $column = fn(?E $on)=>$m['fields'][($found=$on ? $this->constant($on) : 'created_at') && is_string($found) ? substr($found, (int)strrpos('.'.$found, '.')) : ''] ?? throw new NoRust('it orders by an expression');
@@ -99,18 +135,20 @@ trait Queries
                     if ($value!==null) $inner[$value] = $this->typed($test, $scope);
                     if ($test instanceof E\Variable && ($type=$scope[$test->name][0] ?? '') && $type[0]==='?') {
                         // Inside, the value is there.
-                        $there = [substr($type, 1),in_array($type, ['?int','?bool','?uuid','?float'], true) ? 'found' : 'found.clone()'];
+                        $one = self::fresh($scope); $there = [$type==='?place' ? 'int' : substr($type, 1),in_array($type, ['?int','?place','?bool','?uuid','?float'], true) ? $one : "$one.clone()",false,[null]];
                         $inner[$test->name] = $there; if ($value!==null) $inner[$value] = $there;
                         if ($name==='unless') throw new NoRust('it calls unless()');
-                        $empty = ['?str'=>'!found.is_empty() && found != "0"','?int'=>'found != 0','?bool'=>'found'][$type] ?? 'true';
-                        $rust .= "if let Some(found) = {$scope[$test->name][1]} && ($empty) { ".$this->steps($m, $this->named_($body, $does->params[0]->var->name ?? $query, $query), $query, $inner).'} ';
+                        if (in_array($type, ['?json','?decimal'], true)) throw new NoRust('whether a '.substr($type, 1).' is empty');
+                        $empty = ['?str'=>"!$one.is_empty() && $one != \"0\"",'?int'=>"$one != 0",'?place'=>"$one != 0",'?bool'=>$one,'?float'=>"$one != 0.0"][$type] ?? 'true';
+                        $rust .= "if let Some($one) = {$scope[$test->name][1]} && ($empty) { ".$this->part(fn()=>$this->its($m, $this->named_($body, $does->params[0]->var->name ?? $query, $query), $query, $inner, $does)).'} ';
                         break;
                     }
                     $condition = $this->truth($test, $scope) ?? $this->condition_($test, $scope);
-                    $rust .= 'if '.($name==='unless' ? "!($condition)" : $condition).' { '.$this->steps($m, $this->named_($body, $does->params[0]->var->name ?? $query, $query), $query, $inner).'} ';
+                    $rust .= 'if '.($name==='unless' ? "!($condition)" : $condition).' { '.$this->part(fn()=>$this->its($m, $this->named_($body, $does->params[0]->var->name ?? $query, $query), $query, $inner, $does)).'} ';
                     break;
                 case 'whereHas': case 'whereDoesntHave': case 'has': case 'doesntHave':
                     if (isset($args[2]) || in_array($name, ['has','doesntHave'], true) && isset($args[1])) throw new NoRust("it counts what $name() finds");
+                    $this->where_();
                     $rust .= 'query = query.filter('.$this->having($m, (string)$this->constant($args[0]), $args[1] ?? null, in_array($name, ['whereHas','has'], true), $scope).'); ';
                     break;
                 default:
@@ -119,7 +157,7 @@ trait Queries
             }
         }
         $flush();
-        return str_replace('return query; } ', '} ', $rust);
+        return $rust;
     }
 
     // The statements of a closure whose query has another name.
@@ -145,13 +183,14 @@ trait Queries
         $relation = $this->built($m['class'])[$name] ?? null;
         if (!$relation instanceof R\HasOneOrMany && !$relation instanceof R\BelongsTo || $relation instanceof R\MorphTo) throw new NoRust("whereHas() of $name");
         $related = $this->models[$relation->getRelated()::class] ?? throw new NoRust('its model is not generated');
-        if ($related['on']!==$m['on']) throw new NoRust('it asks a table of another connection');
+        if (!self::together($m, $related)) throw new NoRust('it asks a table of another connection');
         [$own, $other] = $relation instanceof R\BelongsTo ? [$relation->getForeignKeyName(),$relation->getOwnerKeyName()] : [$relation->getLocalKeyName(),$relation->getForeignKeyName()];
         if (!is_string($own) || !is_string($other)) throw new NoRust('its key is several columns');
         [$own, $other] = [$m['fields'][$own] ?? throw new NoRust("no column $own"),$related['fields'][$other] ?? throw new NoRust("no column $other")];
         $filters = [];
         if ($relation instanceof R\MorphOneOrMany) $filters[] = $this->condition($related, 'Basic', $relation->getMorphType(), '=', $relation->getMorphClass());
-        if ($related['soft'] && !in_array(Illuminate\Database\Eloquent\SoftDeletingScope::class, $relation->getQuery()->removedScopes(), true)) $filters[] = $related['name'].'::'.self::ident($related['fields'][$related['soft']]['field']).'.is_null()';
+        $trashed = $closure && (new NodeFinder)->findFirst([$closure], static fn(Node $node)=>$node instanceof E\MethodCall && $node->name instanceof Node\Identifier && (string)$node->name==='onlyTrashed');
+        if ($related['soft'] && !$trashed && !in_array(Illuminate\Database\Eloquent\SoftDeletingScope::class, $relation->getQuery()->removedScopes(), true)) $filters[] = $related['name'].'::'.self::ident($related['fields'][$related['soft']]['field']).'.is_null()';
         foreach ($relation->getQuery()->getQuery()->wheres as $where) $filters[] = $this->whereOf($related, $where);
         if ($closure) {
             if (!$closure instanceof E\Closure && !$closure instanceof E\ArrowFunction) throw new NoRust('whereHas() without a closure');
@@ -176,7 +215,7 @@ trait Queries
         if ($relation instanceof R\MorphOneOrMany) $filters[] = $this->condition($related, 'Basic', $relation->getMorphType(), '=', $relation->getMorphClass());
         if ($soft) $filters[] = $related['name'].'::'.self::ident($related['fields'][$soft]['field']).'.is_null()';
         foreach ($relation->getQuery()->getQuery()->wheres as $where) $filters[] = $this->whereOf($related, $where);
-        return [self::asks($m, $related).'.filter('.implode(' & ', $filters).')'];
+        return [$this->asks($m, $related).'.filter('.implode(' & ', $filters).')'];
     }
 
     // The rows of the table between two models, with the columns that PHP gives as `pivot`.
@@ -185,9 +224,10 @@ trait Queries
         $columns = [$relation->getForeignPivotKeyName(),$relation->getRelatedPivotKeyName(),...$relation->getPivotColumns()];
         $this->skip($m['class'], 'difference', $name, 'without its pivot columns: '.implode(', ', $relation->getPivotColumns()).", which {$field}_pivot() gives");
         $own = $m['fields'][$relation->getParentKeyName()] ?? throw new NoRust('no column '.$relation->getParentKeyName());
+        $related = $this->models[$relation->getRelated()::class] ?? throw new NoRust('its model is not generated');
         $filters = ['laravel::db::col('.quote($relation->getForeignPivotKeyName()).').eq(self.'.self::ident($own['field']).'.clone())'];
         if ($relation instanceof R\MorphToMany) $filters[] = 'laravel::db::col('.quote($relation->getMorphType()).').eq('.(in_array($this->typeOf($m, $relation->getTable(), $relation->getMorphType()), ['i16','i32','i64'], true) ? (int)$relation->getMorphClass().'i64' : quote((string)$relation->getMorphClass())).')';
-        return "\n    /// The rows of `{$relation->getTable()}` of this one: what PHP gives as `pivot` of each of its `$name`.\n    pub fn {$field}_pivot(&self) -> Builder {\n        laravel::db::table(".quote($this->place($m, $relation->getTable())).')'.($m['on']!==null ? '.connection('.quote($m['on']).')' : '').'.select(['.implode(', ', array_map(quote(...), array_values(array_unique($columns)))).'])'
+        return "\n    /// The rows of `{$relation->getTable()}` of this one: what PHP gives as `pivot` of each of its `$name`.\n    pub fn {$field}_pivot(&self) -> Builder {\n        ".$this->beside($m, $related, 'self', 'laravel::db::table('.quote($this->place($related['on']!==null ? $related : $m, $relation->getTable())).')').'.select(['.implode(', ', array_map(quote(...), array_values(array_unique($columns)))).'])'
             .'.filter('.implode(' & ', $filters).")\n    }\n";
     }
 
@@ -197,11 +237,14 @@ trait Queries
         $method = $this->methods($m['class'])['scope'.ucfirst($name)] ?? null;
         if (!$method || $this->depth>3) return null;
         $params = $method->params; $query = array_shift($params)?->var->name ?? 'query';
+        self::kept($params, $method->stmts ?? []);
         $inner = [];
         foreach ($params as $at=>$param) $inner[$param->var->name] = $this->typed($args[$at] ?? $param->default ?? throw new NoRust("$name() without an argument"), $scope);
         ++$this->depth;
-        try { $rust = $this->steps($m, $method->stmts ?? [], $query, $inner); } finally { --$this->depth; }
-        $rust = preg_replace('/return query; $/', '', $rust);
-        return str_contains($rust, 'return query;') ? throw new NoRust("it calls $name(), which ends before its end") : $rust;
+        // PHP puts between parentheses what a scope adds: its wheres are apart, and one more for this one.
+        $this->wheres[] = [0,false];
+        try { $rust = $this->part(fn()=>$this->its($m, $method->stmts ?? [], $query, $inner)); } finally { --$this->depth; [$many] = array_pop($this->wheres); }
+        if ($many) $this->where_();
+        return $rust;
     }
 }

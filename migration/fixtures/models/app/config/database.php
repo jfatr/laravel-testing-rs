@@ -7,6 +7,8 @@ return [
     'default'=>'central',
     'connections'=>[
         'central'=>$server+['search_path'=>'public'],
+        // Another name of the same one, which is also a word of the constants that connections.rs has.
+        'named'=>$server+['search_path'=>'public'],
         'tenant'=>($driver==='pgsql' ? [] : ['database'=>env('DB_TENANT')])+$server+['search_path'=>'tenant_a'],
     ],
     'migrations'=>['table'=>'migrations'],

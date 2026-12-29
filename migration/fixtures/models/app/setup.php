@@ -153,6 +153,54 @@ $central->create('trails', static function (Blueprint $table): void {
     $table->string('about');
     $table->unsignedBigInteger('order_id');
 });
+// Those of app/Models/Edge.
+foreach ([
+    'baskets'=>['name'=>'string','created_at'=>'timestamp?','updated_at'=>'timestamp?'],
+    'eggs'=>['basket_id'=>'integer','note'=>'string'],
+    'vaults'=>['locked'=>'integer','deleted_at'=>'timestamp?'],
+    'safes'=>['locked'=>'integer'],
+    'marks'=>['name'=>'string'],
+    'mark_plot'=>['mark_id'=>'integer','plot_id'=>'integer'],
+    'clubs'=>['name'=>'string'],
+    'people'=>['name'=>'string'],
+    'club_person'=>['club_id'=>'integer','person_id'=>'integer','ended_at'=>'timestamp?'],
+    'doors'=>['label'=>'string','locked'=>'integer'],
+    'knobs'=>['name'=>'string'],
+    'stones'=>['name'=>'string','deleted_at'=>'timestamp?'],
+    'leaves'=>['hits'=>'integer'],
+    'twigs'=>['hits'=>'integer'],
+    'shelves'=>['title'=>'string'],
+    'books'=>['shelf_id'=>'integer','title'=>'string'],
+    'pens'=>['hits'=>'integer'],
+    'journals'=>['text'=>'string'],
+    'papers'=>['title'=>'string','deleted_at'=>'text?'],
+    'memos'=>['text'=>'string'],
+    'pages'=>['basket_id'=>'integer','created_at'=>'timestamp?','updated_at'=>'timestamp?'],
+    'coins'=>['name'=>'string','uid'=>'uuid?'],
+    'pas'=>['name'=>'string'],
+    'kids'=>['pa_id'=>'integer','keep'=>'integer'],
+    'rocks'=>['name'=>'string'],
+    'nears'=>['name'=>'string','deleted_at'=>'timestamp?'],
+    'slugged'=>['slug'=>'string'],
+    'hits'=>['hits'=>'integer'],
+    'pets'=>['kind'=>'string','label'=>'string','slip_id'=>'integer?'],
+    'seams'=>['label'=>'string?','kind'=>'string?','born'=>'timestamp?'],
+    'renamed'=>['refresh'=>'string'],
+    'owners'=>['kind'=>'string','pet_id'=>'integer','second_id'=>'integer','shape'=>'string','label'=>'string?'],
+    'slips'=>['name'=>'string','secret'=>'string?'],
+    'probes'=>['name'=>'string?','code'=>'string?','copy'=>'string?','label'=>'string?','price_text'=>'string?','size'=>'integer?','total'=>'double?','rate'=>'double','active'=>'boolean?'],
+    'thirds'=>['name'=>'string?','code'=>'string?','copy'=>'string?','uid'=>'string?','size'=>'integer?','deleted_at'=>'timestamp?'],
+] as $name=>$columns) $central->create($name, static function (Blueprint $table) use ($columns): void {
+    $table->id();
+    foreach ($columns as $column=>$type) $table->addColumn(rtrim($type, '?'), $column, $type==='string' || $type==='string?' ? ['length'=>255] : [])->nullable(str_ends_with($type, '?'))->default($column==='rate' ? 0 : null);
+});
+// Those that are on both connections: a row goes where the one that asks for it is.
+$strays = static function (Illuminate\Database\Schema\Builder $schema): void {
+    $schema->create('plots', static function (Blueprint $table): void { $table->id(); $table->unsignedBigInteger('site_id')->nullable(); $table->string('name'); $table->softDeletes(); });
+    foreach (['plants','shoots'] as $name) $schema->create($name, static function (Blueprint $table): void { $table->id(); $table->unsignedBigInteger('plot_id'); $table->string('name'); });
+    $schema->create('plant_plot', static function (Blueprint $table): void { $table->id(); $table->unsignedBigInteger('plant_id'); $table->unsignedBigInteger('plot_id'); });
+};
+$strays($central);
 foreach ($driver==='pgsql' ? ['tenant_a','tenant_b'] : [null] as $schema) {
     if ($schema) { config(['database.connections.tenant.search_path'=>$schema]); DB::purge('tenant'); }
     $tenant = Schema::connection('tenant');
@@ -161,6 +209,12 @@ foreach ($driver==='pgsql' ? ['tenant_a','tenant_b'] : [null] as $schema) {
         $table->string('nick');
         $table->timestamps();
     });
+    $strays($tenant);
+    // And these only for a row whose connection is chosen as it runs.
+    $tenant->create('baskets', static function (Blueprint $table): void { $table->id(); $table->string('name'); $table->timestamps(); });
+    $tenant->create('eggs', static function (Blueprint $table): void { $table->id(); $table->integer('basket_id'); $table->string('note'); });
+    $tenant->create('nears', static function (Blueprint $table): void { $table->id(); $table->string('name'); $table->softDeletes(); });
+    $tenant->create('sites', static function (Blueprint $table): void { $table->id(); $table->string('name'); });
     $tenant->create('projects', static function (Blueprint $table): void {
         $table->id();
         $table->foreignId('owner_id');

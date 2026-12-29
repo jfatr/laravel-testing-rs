@@ -72,4 +72,16 @@ class Order extends Model
         $this->total_lines = $this->lines()->count();
         $this->save();
     }
+
+    public function countChildren(): void
+    {
+        Trail::query()->create(['event'=>'children','about'=>'x','order_id'=>$this->children()->withTrashed(true)->count()]);
+    }
+
+    // PHP keeps the rows of the first loop, and a query would not find them.
+    public function deleteChildren(): void
+    {
+        foreach ($this->children as $child) $child->delete();
+        foreach ($this->children as $child) Trail::query()->create(['event'=>'child','about'=>'x','order_id'=>$child->id]);
+    }
 }

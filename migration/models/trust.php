@@ -6,9 +6,10 @@ trait Trust
     private array $facts = [];       // what is translated: [model, kind, name, Rust, who]
     private array $needed = [];      // model => definition and states => the factories that each one uses
 
-    private function good(string $class, string $kind, string $name, ?string $rust = null, ?string $by = null): void
+    // $writes: what it does to other rows, or to its own, as [model, write()], and the attributes that it reads, as [model, .attribute].
+    private function good(string $class, string $kind, string $name, ?string $rust = null, ?string $by = null, array $writes = []): void
     {
-        $this->facts[] = [$class,$kind,$name,$rust,$by];
+        $this->facts[] = [$class,$kind,$name,$rust,$by,array_values(array_unique($writes, SORT_REGULAR))];
     }
 
     // Everything about each model, translated or not and why.
@@ -16,16 +17,16 @@ trait Trust
     {
         $left = $good = $found = [];
         foreach ($this->report as $line) $left[$line['model']][$line['kind']][] = [$line['name'],$line['why']];
-        foreach ($this->facts as [$class,$kind,$name,$rust,$by]) $good[$class][$kind][] = [$name,$rust,$by];
+        foreach ($this->facts as [$class,$kind,$name,$rust,$by,$writes]) $good[$class][$kind][] = [$name,$rust,$by,$writes];
         foreach ($this->models as $class=>$m) {
             $events = $methods = [];
-            foreach ($good[$class]['events'] ?? [] as [$name,$_,$by]) $events[$name][] = ['by'=>$by,'translated'=>true];
+            foreach ($good[$class]['events'] ?? [] as [$name,$_,$by,$writes]) $events[$name][] = ['by'=>$by,'translated'=>true]+($writes ? ['writes'=>$writes] : []);
             foreach ($left[$class]['events'] ?? [] as [$name,$why]) { $at = strpos($why, ': '); $events[$name][] = ['by'=>$at ? substr($why, 0, $at) : $why,'translated'=>false,'why'=>$at ? substr($why, $at+2) : $why]; }
             ksort($events);
             $both = static function (string ...$kinds) use ($good, $left, $class): object {
                 $all = [];
                 foreach ($kinds as $kind) {
-                    foreach ($good[$class][$kind] ?? [] as [$name,$rust]) $all[$name] = ['translated'=>true]+($rust===null ? [] : ['rust'=>$rust]);
+                    foreach ($good[$class][$kind] ?? [] as [$name,$rust,$_,$writes]) $all[$name] = ['translated'=>true]+($rust===null ? [] : ['rust'=>$rust])+($writes ? ['writes'=>$writes] : []);
                     foreach ($left[$class][$kind] ?? [] as [$name,$why]) $all[$name] = ['translated'=>false,'why'=>$why];
                 }
                 ksort($all);
@@ -48,7 +49,9 @@ trait Trust
                 ksort($states);
                 $factory = ['class'=>$this->makers[$class],'translated'=>isset($this->needed[$class]['definition']),...($whys && !isset($this->needed[$class]['definition']) ? ['why'=>implode('; ', $whys)] : []),'needs'=>$this->needed[$class]['definition'] ?? [],'leaves'=>$after,'states'=>(object)$states];
             }
-            $found[$class] = ['rust'=>$m['name'],'table'=>$m['place'],'connection'=>$m['on'],'tenant'=>$m['tenant'],'events'=>(object)$events,'defaults'=>$both('default'),'casts'=>(object)$casts,
+            $around = [];
+            foreach ($left[$class]['write'] ?? [] as [$write,$why]) $around[$write][] = $why;
+            $found[$class] = ['rust'=>$m['name'],'table'=>$m['place'],'connection'=>$m['on'],'database'=>$m['model']->getConnection()->getName(),'kept'=>$m['kept'] ?? null,'around'=>(object)$around,'tenant'=>$m['tenant'],'events'=>(object)$events,'defaults'=>$both('default'),'casts'=>(object)$casts,
                 'columns'=>array_keys($m['fields']),'accessors'=>$both('accessor'),'mutators'=>$both('setter'),'methods'=>$both('method'),'relations'=>$both('relation'),'scopes'=>$both('scope'),'factory'=>$factory,
                 'differences'=>array_map(static fn($one)=>['name'=>$one[0],'why'=>$one[1]], $left[$class]['difference'] ?? [])];
         }
@@ -66,6 +69,14 @@ final class Trusted
     public function __construct(private array $report) {}
 
     public function ask(string $name): array
+    {
+        $this->seen = [];
+        $answer = $this->asked($name);
+        // Files that every model uses.
+        return $this->answer([...array_map(static fn($file)=>"$file is written by hand, and nothing here knows what it does", $this->report['kept'] ?? []),...$answer['why']], $answer['but']);
+    }
+
+    private function asked(string $name): array
     {
         $name = ltrim(trim($name), '\\');
         if (!preg_match('/^([\w\\\\]+?)(?:(::|\.)\$?(\w+)(?:\(\))?(?:->|::|\.)?(\w*)(?:\(\))?)?$/', $name, $part)) return $this->answer(["`$name` is no name of a model, a factory, a method, a state or an attribute"]);
@@ -99,33 +110,63 @@ final class Trusted
         return [null,"no model or factory is called `$name`"];
     }
 
+    private array $seen = [];      // the writes, factories and states that the question has gone through
+
+    // What something writes or reads besides, as [model, write()], [model, state of its factory] or [model, .attribute].
+    private function besides(array $writes, array &$why, array &$but): void
+    {
+        foreach ($writes as [$class,$one]) {
+            if ($one[0]==='.') {
+                // An attribute that it reads.
+                if (isset($this->seen["$class $one"])) continue;
+                $this->seen["$class $one"] = true;
+                $found = $this->member($class, substr($one, 1), ['accessors']);
+            } else $found = str_ends_with($one, '()') ? $this->writes($class, substr($one, 0, -2)) : $this->factory($class, $one);
+            array_push($why, ...$found['why']); array_push($but, ...$found['but']);
+        }
+    }
+
     // Whether a write leaves the rows that PHP leaves.
     private function writes(string $class, string $write): array
     {
+        if (isset($this->seen["$class $write()"])) return $this->answer([]);
+        $this->seen["$class $write()"] = true;
         $m = $this->report['models'][$class]; $why = $but = [];
-        foreach (self::WRITES[$write] as $event) foreach ($m['events'][$event] ?? [] as $one) if (!$one['translated']) $why[] = "$class: what {$one['by']} does on `$event` is not translated: {$one['why']}";
+        // What is around the write runs all the same without its events.
+        $quiet = str_ends_with($write, 'Quietly');
+        if ($quiet) { foreach ($m['around'][$write] ?? [] as $one) $why[] = "$class: $one"; $write = substr($write, 0, -7); }
+        if ($m['kept'] ?? null) $why[] = "$class: {$m['kept']} is written by hand, and nothing here knows what it does";
+        foreach ($m['around'][$write] ?? [] as $one) $why[] = "$class: $one";
+        foreach ($quiet ? [] : self::WRITES[$write] as $event) foreach ($m['events'][$event] ?? [] as $one) {
+            if (!$one['translated']) $why[] = "$class: what {$one['by']} does on `$event` is not translated: {$one['why']}";
+            else $this->besides($one['writes'] ?? [], $why, $but);
+        }
+        if (in_array($write, ['create','update'], true)) foreach ($m['casts'] as $name=>$one) if (!$one['translated']) $but[] = "$class: `$name` is not translated: {$one['why']}";
         if (in_array($write, ['create','update','restore'], true)) {
             foreach ($m['mutators'] as $name=>$one) if (!$one['translated']) $why[] = "$class: the mutator of `$name` is not translated: {$one['why']}";
             foreach ($write==='create' ? $m['defaults'] : [] as $name=>$one) if (!$one['translated']) $why[] = "$class: the default of `$name` is not translated: {$one['why']}";
         }
-        foreach ($m['differences'] as $one) if (in_array($one['name'], [...self::WRITES[$write],'key'], true)) $but[] = "$class: {$one['why']}";
+        foreach ($m['differences'] as $one) if (in_array($one['name'], [...self::WRITES[$write],$write,'key','every write'], true)) $but[] = "$class: {$one['why']}";
+        foreach ($this->report['left'] as $line) if ($line['kind']==='difference' && $line['model']==="connection {$m['database']}") $but[] = "{$line['model']}: {$line['why']}";
         return $this->answer($why, $but);
     }
 
     // A factory, with every other that it creates rows with.
     private function factory(string $class, string $state): array
     {
-        $why = $but = $seen = []; $ask = [[$class,$state,true]];
+        $why = $but = []; $ask = [[$class,$state,true]];
         while ($ask) {
             [$model, $one, $first] = array_shift($ask);
-            if (isset($seen["$model $one"])) continue;
-            $seen["$model $one"] = true;
+            if ($one[0]==='.' || str_ends_with($one, '()')) { $this->besides([[$model,$one]], $why, $but); continue; }
+            if (isset($this->seen["$model $one"])) continue;
+            $this->seen["$model $one"] = true;
             $factory = $this->report['models'][$model]['factory'] ?? null;
             if (!$factory) { $why[] = "$model has no factory"; continue; }
             $part = $one==='definition' ? $factory : $factory['states'][$one] ?? null;
             if (!$part) { $why[] = "{$factory['class']} has no state `$one`"; continue; }
             if (!$part['translated']) { $why[] = "$model: ".($one==='definition' ? 'its factory' : "the state `$one`").' is not translated: '.($part['why'] ?? 'its definition is not'); if ($first) continue; }
             foreach ($part['needs'] ?? [] as $need) $ask[] = [$need[0],$need[1],false];
+            foreach ($one==='definition' ? [] : $this->report['models'][$model]['differences'] as $two) if ($two['name']===$one) $but[] = "$model: $one: {$two['why']}";
             if ($one!=='definition') { $ask[] = [$model,'definition',$first]; continue; }
             foreach ($factory['leaves'] as $left) $why[] = "$model: what configure() does is not translated: $left";
             $write = $this->writes($model, 'create');
@@ -138,6 +179,7 @@ final class Trusted
     private function member(string $class, string $name, array $where): array
     {
         $m = $this->report['models'][$class]; $why = $but = []; $found = false;
+        if ($m['kept'] ?? null) $why[] = "$class: {$m['kept']} is written by hand, and nothing here knows what it does";
         $snake = strtolower((string)preg_replace('/(?<!^)[A-Z]/', '_$0', $name));
         foreach ($where as $kind) {
             if ($kind==='columns') { $found = $found || in_array($name, $m['columns'], true); continue; }
@@ -145,12 +187,12 @@ final class Trusted
                 if (!isset($m[$kind][$one])) continue;
                 $found = true;
                 if (!$m[$kind][$one]['translated']) $why[] = "$class: `$name` is not translated: {$m[$kind][$one]['why']}";
-                // A method that changes its row says the events of an update.
-                elseif (str_starts_with($m[$kind][$one]['rust'] ?? '', '&mut ')) { $write = $this->writes($class, 'update'); array_push($why, ...$write['why']); array_push($but, ...$write['but']); }
+                // Its writes say their own events.
+                else $this->besides($m[$kind][$one]['writes'] ?? [], $why, $but);
             }
         }
         if (!$found) $why[] = "$class has no `$name` here: it is of a package, or nothing";
-        foreach ($m['differences'] as $one) if ($one['name']===$name || $one['name']==='global scope' && in_array('scopes', $where, true)) $but[] = "$class: {$one['why']}";
+        foreach ($m['differences'] as $one) if ($one['name']===$name || $one['name']===$snake || $one['name']==='global scope' && in_array('scopes', $where, true)) $but[] = "$class: {$one['why']}";
         return $this->answer($why, $but);
     }
 }

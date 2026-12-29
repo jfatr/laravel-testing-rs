@@ -134,7 +134,7 @@ trait Tables
         return $found ? self::TYPES[$found->udt_name] ?? null : null;
     }
 
-    // connections.rs, when a model does not go to the default connection: which one each goes to, and how to choose it.
+    // connections.rs: which connection each model goes to, and how to choose it. What stays beside a row asks it for that row's, in every app.
     private function connections(string $output): void
     {
         $named = $tenants = [];
@@ -142,14 +142,13 @@ trait Tables
             if ($m['on']!==null) $named[$m['on']][] = $m['name'];
             elseif ($m['tenant']) $tenants[] = $m['name'];
         }
-        if (!$named && !$tenants) return;
         ksort($named);
         $list = static fn(array $names)=>implode(', ', array_map(static fn($name)=>"`$name`", $names));
         $consts = ''; $all = [];
         foreach ($named as $name=>$models) {
             $catalog = $this->catalog(Illuminate\Support\Facades\DB::connection($name));
             $const = preg_replace('/^(?=\d)/', 'C', preg_replace('/\W+/', '_', strtoupper(Illuminate\Support\Str::snake((string)$name))));
-            while (in_array($const, $all, true)) $const .= '_';
+            while (in_array($const, ['NAMED',...$all], true)) $const .= '_';
             $all[] = $const;
             $consts .= "\n/// {$catalog['driver']}, whose tables were read in ".$list($catalog['path']).(($tenant=$this->tenants[$name] ?? []) ? '; those of a tenant are in '.$list(array_slice($tenant, 0, 6)).(count($tenant)>6 ? ' and others' : '') : '').".\n/// Its models: ".$list($models).".\npub const $const: &str = ".quote((string)$name).";\n";
         }

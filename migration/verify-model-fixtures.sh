@@ -24,6 +24,12 @@ cp -R "$fixture/app/." "$work/app"
 mkdir -p "$work/app/bootstrap/cache" "$work/app/storage/logs" "$work/app/storage/framework/cache" "$work/app/storage/framework/views"
 (cd "$work/app" && if [[ -d vendor ]]; then composer dump-autoload --quiet; else composer install --no-interaction --prefer-dist --quiet; fi)
 
+# A JSON with a random value is compared in the rest of it.
+printf '{"listings":[{"id":1,"shape":{"unit":"cm","width":3}}]}' > "$work/out/shape-1.json"
+printf '{"listings":[{"id":1,"shape":{"unit":"cm","width":8}}]}' > "$work/out/shape-2.json"
+printf '{"listings":[{"id":1,"shape":{"width":5}}]}' > "$work/out/shape-rust.json"
+if php "$fixture/compare.php" "$work/out/shape-rust.json" "$work/out/shape-1.json" "$work/out/shape-2.json" > /dev/null; then echo "a JSON without one of its keys passes" >&2; exit 1; fi
+
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
 for driver in "${@:-pgsql}"; do
     unset DB_BILLING
@@ -33,7 +39,7 @@ for driver in "${@:-pgsql}"; do
         pgsql)
             if [[ -z "${PG_SERVER:-}" ]]; then
                 port=$(free)
-                initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 > /dev/null
+                [[ -f "$work/pg/PG_VERSION" ]] || initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 > /dev/null
                 pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port" -w start > /dev/null
                 PG_SERVER=suite:suite@127.0.0.1:$port
             fi
@@ -86,9 +92,26 @@ for driver in "${@:-pgsql}"; do
     php "$fixture/compare.php" "$out/rust.json" "$out/php-1.json" "$out/php-2.json" || { cat "$out/rust.log"; exit 1; }
     diff <(tr -d ' ' < "$out/php-1.ended") <(tr -d ' ' < "$out/rust.ended"; echo)
     # What a test may count on, by name.
-    php "$root/migration/models.php" --safe "$work/crate/src" User::factory TicketFactory OrderFactory BookingFactory::enlarged Ticket::close Ticket.urgent Order::delete Order::sortedLines > "$out/safe.json" || { cat "$out/safe.json"; exit 1; }
-    for name in OrderLine::update OrderLine Nobody Ticket::nothing; do
+    php "$root/migration/models.php" --safe "$work/crate/src" User::factory TicketFactory OrderFactory BookingFactory::enlarged Ticket::close Ticket.urgent Order::sortedLines > "$out/safe.json" || { cat "$out/safe.json"; exit 1; }
+    # Those of Edge do something around the write that Rust doesn't.
+    for name in OrderLine::update OrderLine Order::delete Nobody Ticket::nothing Vault::delete Vault::restore Safe::delete Club::update Twig::mark Shelf::factory Pen::finish Paper::delete Paper::restore Memo::create Page::create Hit::create ProbeDigest::create Heard::create PairGiver::create ShoutGiven::create CachedRead::create Undead::finish Undead::follow Undead::caught Undead::purged Order::deleteChildren Undead::doubt Undead::keeps ZPetFactory::slipped AOwnerFactory::kinded AOwnerFactory::shaped ATagFactory::paid ABadgeFactory::paid AUnitFactory::yen AChildFactory::yen APricedFactory::dinar ATwiceFactory::dear AHemFactory::spread APairFactory::kinded APairFactory::copied AEcho::factory ATaggedFactory::noted AHostFactory::turned AHeir::factory AFlock::factory ADueFactory::relabelled ADueFactory::paired AEarlyFactory::echoed ALookedFactory::late ATiedFactory::by ZPetFactory::twofold ZPetFactory::hemmed ZPetFactory::summed Tally::bumps Tally::bump_and_read Tally::bumpAndRead Undead::sweep NullMark::mark Quiet::whisper Shoot::create; do
         if php "$root/migration/models.php" --safe "$work/crate/src" "$name" > /dev/null; then echo "$name is not safe" >&2; exit 1; fi
+    done
+    # A setter that nobody read as one that settles is told, whatever its getter does.
+    grep -A3 'Edge.*Halfway"' "$out/report.json" | grep -q 'its mutator may change it again' || { echo "the setter of Halfway is not told" >&2; exit 1; }
+    # A model written by hand stays, and nobody answers for it.
+    rm -rf "$work/kept"; mkdir -p "$work/kept/models"
+    printf '// By hand.\nuse laravel::model::model;\n\n#[model]\npub struct Basket {\n    pub id: i64,\n    pub name: String,\n}\n' > "$work/kept/models/basket.rs"
+    php "$root/migration/models.php" "$work/app" "$work/kept" > /dev/null
+    grep -q '^// By hand' "$work/kept/models/basket.rs"
+    if php "$root/migration/models.php" --safe "$work/kept" Basket::create > /dev/null; then echo "a model written by hand is safe" >&2; exit 1; fi
+    # In an app of one connection, what is written names only what is written with it.
+    rm -rf "$work/one"; cp -R "$work/app" "$work/one"
+    find "$work/one/app/Models" -name '*.php' ! -name Binned.php -delete
+    php "$root/migration/models.php" "$work/one" "$work/one/src" > /dev/null
+    grep -q 'connections::beside' "$work/one/src/models/binned.rs"
+    for module in $(grep -rhoE 'crate::[a-z_]+' "$work/one/src" | sort -u | cut -d: -f3); do
+        [[ -e "$work/one/src/$module.rs" || -d "$work/one/src/$module" ]] || { echo "nothing writes $module" >&2; exit 1; }
     done
     # A model that fails leaves out itself alone, and the report and the exit code say so.
     printf '<?php\nnamespace App\\Models;\nclass Broken extends \\Illuminate\\Database\\Eloquent\\Model { public function __construct() { throw new \\LogicException("no"); } }\n' > "$work/app/app/Models/Broken.php"

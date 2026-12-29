@@ -9,8 +9,10 @@
 //! the models that name none with [`within`]. Each test application has connections of its own, so
 //! tests that run at once may choose different tenants.
 /*TENANTS*/
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, AssertSqlSafe};
+use laravel::db::{self, AssertSqlSafe, Builder};
 /*CONNECTIONS*/
 
 /// A connection to `url` that keeps dates to the second, as Eloquent does. On PostgreSQL, a table
@@ -31,10 +33,23 @@ pub fn choose(name: &str, url: &str, schemas: &[&str]) {
 }
 
 /// Runs `work` with the models that name no connection in `schemas` of `url`: those of a tenant.
-/// `tenant` names its connection, which stays for the next time.
+/// Its connection stays for the next time. Its name begins with `tenant` and says `url` and `schemas`
+/// too, so it is never another connection of that name: `db::connection(tenant)` does not find it.
 pub async fn within<F: Future>(tenant: &str, url: &str, schemas: &[&str], work: F) -> F::Output {
-    if !db::manager().connection_names().iter().any(|name| name == tenant) {
-        choose(tenant, url, schemas);
+    let mut place = DefaultHasher::new();
+    (url, schemas).hash(&mut place);
+    let name = format!("{tenant}#{:016x}", place.finish());
+    if !db::manager().connection_names().contains(&name) {
+        choose(&name, url, schemas);
     }
-    db::using_connection(tenant, work).await
+    db::using_connection(name, work).await
+}
+
+/// `query`, of what a row relates to, on the connection `on` of that row, as Eloquent does when the
+/// related model names none. A row of the default connection has none to say.
+pub fn beside<T>(query: Builder<T>, on: Option<&str>) -> Builder<T> {
+    match on {
+        Some(on) => query.connection(on),
+        None => query,
+    }
 }

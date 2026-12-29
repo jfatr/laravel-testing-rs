@@ -23,8 +23,10 @@ trait Methods
     }
 
     // The parameters of a PHP function in Rust: [scope, parameters, the lines that own them, the defaults in PHP, the plain name of each].
-    private function parameters(array $list): array
+    private function parameters(array $list, array $body = []): array
     {
+        self::kept($list, $body);
+        $changed = self::changes($body, array_flip(array_map(static fn($param)=>$param->var->name, $list)));
         $scope = $params = $defaults = []; $owned = '';
         foreach ($list as $param) {
             $name = $param->var->name; $rust = self::ident(Str::snake($name));
@@ -38,6 +40,7 @@ trait Methods
                     if ($param->default) throw new NoRust("the type of its parameter $name");
                     $scope[$name] = ["column:$key",$key==='String' ? "$rust.clone()" : $rust];
                     $params[] = "$rust: ".($key==='String' ? 'String' : $key);
+                    if (isset($changed[$name])) $owned .= "        let mut $rust = $rust;\n";
                     continue;
                 }
             }
@@ -67,6 +70,7 @@ trait Methods
             $params[] = "$rust: ".(str_starts_with($kind, 'model:') ? ($null ? "Option<&$written>" : "&$written") : ($null ? "Option<$written>" : ($kind==='str' ? 'impl Into<String>' : $written)));
             if ($kind==='str' && !$null) $owned .= "        let $rust = $rust.into();\n        let $rust: String = $rust;\n";
             if (str_starts_with($kind, 'model:')) $owned .= "        let $rust = $rust.".($null ? 'cloned()' : 'clone()').";\n";
+            if (isset($changed[$name])) $owned .= "        let mut $rust = $rust;\n";
         }
         return [$scope, $params, $owned, $defaults];
     }
@@ -88,23 +92,27 @@ trait Methods
     // Writes a body that is not a hook's, which may not take for granted what a hook does.
     private function apart(Closure $write, string $self): mixed
     {
-        $kept = [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked];
+        $kept = [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended];
+        $uses = $this->uses; $this->uses = []; $made = null;
         try {
-            [$this->label, $this->moment, $this->self, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = [["'none"], 'method', $self, false, null, null, [], [], false, [], false, false]; $this->cached = false;
-            $made = $write();
+            [$this->label, $this->moment, $this->self, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = [["'none"], 'method', $self, false, null, null, [], [], false, [], false, false]; $this->cached = false; $this->fixed = $this->plain = $this->gone = $this->from = $this->ended = []; $this->unguarded = false;
+            $found = $write();
             if ($this->alone) throw new NoRust('it asks who is logged in');
             if ($this->absent) throw new NoRust('it asks the container for '.array_key_first($this->absent));
             if ($this->needs) throw new NoRust('it creates rows with a factory');
             if ($this->pending) throw new NoRust('it sets columns that it does not save');
-            return $made;
+            return $made = $found;
         } finally {
-            [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = $kept;
+            [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended] = $kept;
+            // What a failed attempt wrote is not written.
+            $this->uses = $made===null ? $uses : [...$uses,...$this->uses];
         }
     }
 
     // A method of the model: of the row alone, or asking the database, or changing the row.
     private function method(array &$m, string $name, T\ClassMethod $method): string
     {
+        self::kept($method->params, $method->stmts ?? []);
         [$scope, $params, $owned, $defaults] = $this->parameters($method->params);
         $rust = Str::snake($name);
         $taken = [...array_column($m['relations'], 'field'),...array_values($m['functions'] ?? []),'trash','restore','not_deleted','this_row'];
@@ -113,11 +121,12 @@ trait Methods
         $static = $method->isStatic();
         $doc = "    /// `$name()` in PHP.\n".($defaults ? '    /// PHP\'s defaults: `'.str_replace("\n", ' ', implode('`, `', $defaults))."`.\n" : '');
         $self = $static ? [] : ['this'=>["model:{$m['class']}",'self']];
+        $received = array_values(array_map(static fn($one)=>preg_replace('/\.clone\(\)$/', '', $one[1]), array_filter($scope, static fn($one)=>str_starts_with(ltrim($one[0], '?'), 'model:'))));
         $first = null; $returns = (new NodeFinder)->findFirst($method->stmts ?? [], static fn(Node $node)=>$node instanceof T\Return_ && $node->expr)!==null;
         $text = $method->returnType instanceof Node\Identifier && (string)$method->returnType==='string';
         if ($returns) foreach ([false,true] as $waits) {
             try {
-                [$type, $value] = $this->apart(function () use ($method, $scope, $self, $name, $waits): array { $this->async = $waits; return $this->block($method->stmts, $self+$scope, $name); }, $m['class']);
+                [$type, $value] = $this->apart(function () use ($method, $scope, $self, $name, $waits, $received): array { $this->async = $waits; $this->fixed = [...$received,'self']; return $this->block($method->stmts, $self+$scope, $name); }, $m['class']);
                 [$type, $value] = $this->returned($type, $value, $text);
                 $fails = str_contains($value, '.await') || preg_match('/\)\?(?!\s*\{)/', $value)===1;
                 if ($fails && !$waits) throw new NoRust('it may fail');
@@ -137,11 +146,47 @@ trait Methods
         elseif ($last instanceof T\Return_ && $last->expr instanceof E\MethodCall && (!$method->returnType || $method->returnType instanceof Node\Identifier && in_array((string)$method->returnType, ['bool','void','int'], true))) $statements[array_key_last($statements)] = new T\Expression($last->expr);
         elseif ($returns) throw new NoRust($first);
         if ((new NodeFinder)->findFirst($statements, static fn(Node $node)=>$node instanceof T\Return_ && $node->expr)) throw new NoRust($first ?? 'it returns in the middle');
-        $body = $this->apart(fn()=>$this->deeds($statements, ['this'=>["model:{$m['class']}",'row']]+$scope), $m['class']);
+        $owned = $this->parameters($method->params, $statements)[2];
+        $body = $this->apart(function () use ($statements, $m, $scope, $received): string { $this->fixed = $received; return $this->deeds($statements, ['this'=>["model:{$m['class']}",'row']]+$scope); }, $m['class']);
         if ($this->wanted) throw new NoRust('it creates rows with a factory');
         if (trim($body)==='') throw new NoRust('it does nothing here');
         $m['functions'][$name] = $rust;
         return $doc.'    pub async fn '.self::ident($rust).'('.implode(', ', ['&mut self',...$params]).") -> laravel::Result<()> {\n$owned        let mut row = self.clone();\n        $body\n        *self = row;\n        Ok(())\n    }\n";
+    }
+
+    // Whether PHP gives a value to a mutator of the model before the row has it. Its casts don't see that value.
+    private function mutates(array $m, string $name): bool
+    {
+        try { return $m['model']->hasSetMutator($name) || $m['model']->hasAttributeSetMutator($name); } catch (Throwable) { return true; }
+    }
+
+    // Whether an expression gives itself back what it gave: made of what does, whichever text comes. Any other is not known.
+    private static function calm(E $x, string $value): bool
+    {
+        if ($x instanceof E\Variable) return $x->name===$value;
+        if ($x instanceof E\Cast\String_) return self::calm($x->expr, $value);
+        if ($x instanceof E\BinaryOp\Coalesce) return self::calm($x->left, $value) && $x->right instanceof E\ConstFetch;
+        if ($x instanceof E\Ternary) return $x->if && $x->cond instanceof E\Variable && $x->cond->name===$value && self::calm($x->if, $value) && $x->else instanceof E\ConstFetch;
+        $name = ($x instanceof E\FuncCall || $x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Str') && ($x->name instanceof Node\Name || $x->name instanceof Node\Identifier) ? strtolower(class_basename((string)$x->name)) : '';
+        $known = $x instanceof E\FuncCall ? ['trim','ltrim','rtrim','strtolower','strtoupper','mb_strtolower','mb_strtoupper'] : ['lower','upper','trim','ltrim','rtrim','squish','slug'];
+        return in_array($name, $known, true) && count($x->args)===1 && $x->args[0] instanceof Node\Arg && self::calm($x->args[0]->value, $value);
+    }
+
+    // Whether a mutator leaves as it is what it stored before, as an upper case does. PHP says when it does not, for texts with what it looks for; that it does, only its code.
+    private function settles(array $m, string $column): ?bool
+    {
+        $values = array_filter(self::samples($m['fields'][$column]), static fn($one)=>$one!==null); $studly = Str::studly($column); $methods = $this->methods($m['class']);
+        $all = array_filter([$methods["set{$studly}Attribute"] ?? null,$methods[lcfirst($studly)] ?? null]);
+        if ($m['fields'][$column]['type']==='String') {
+            $values[] = 'a&b<c>d\'e"f\\g%h#i';
+            foreach ((new NodeFinder)->findInstanceOf($all, Node\Scalar\String_::class) as $one) array_push($values, $one->value, $one->value.$one->value, "a{$one->value}b");
+        }
+        $store = static function (mixed $value) use ($m, $column): mixed { $row = $m['model']->newInstance(); $row->$column = $value; return $row->getAttributes()[$column] ?? throw new NoRust('it stores nothing'); };
+        try { if (!array_all($values, static function (mixed $value) use ($store): bool { $once = $store($value); return $store($once)===$once; })) return false; } catch (Throwable) { return false; }
+        // The setter alone, whatever its getter does: fn ($value) => ..., or one statement that gives the column its value.
+        $set = count($all)===1 ? $m['sets'][$column] ?? null : null; $line = $set instanceof T\ClassMethod && count($set->stmts ?? [])===1 && $set->stmts[0] instanceof T\Expression ? $set->stmts[0]->expr : null;
+        $gives = $set instanceof E\ArrowFunction ? $set->expr : ($line instanceof E\Assign ? $line->expr : null);
+        return $gives && is_string($set->params[0]->var->name ?? null) && self::calm($gives, $set->params[0]->var->name) ? true : null;
     }
 
     // What a mutator stores: column => Rust, from `value`.

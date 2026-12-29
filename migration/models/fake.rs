@@ -1,7 +1,7 @@
 //! What PHP's Faker makes and laravel-rust's does not.
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,8 +12,14 @@ fn filled(fake: &mut Faker, pattern: &str, digits: &str, letters: &str) -> Strin
     pattern
         .chars()
         .map(|mark| {
+            // Either of them.
+            let mark = if mark == '*' && !digits.is_empty() && !letters.is_empty() {
+                if fake.boolean(50) { '#' } else { '?' }
+            } else {
+                mark
+            };
             if digits.contains(mark) {
-                char::from(b'0' + fake.number::<u8>(0..=9))
+                char::from(b'0' + fake.number::<u8>(u8::from(mark == '%')..=9))
             } else if letters.contains(mark) {
                 char::from(b'a' + fake.number::<u8>(0..=25))
             } else {
@@ -23,9 +29,9 @@ fn filled(fake: &mut Faker, pattern: &str, digits: &str, letters: &str) -> Strin
         .collect()
 }
 
-/// `fake()->numerify()`: a digit for each `#`.
+/// `fake()->numerify()`: a digit for each `#`, and one that is no zero for each `%`.
 pub fn numerify(fake: &mut Faker, pattern: &str) -> String {
-    filled(fake, pattern, "#", "")
+    filled(fake, pattern, "#%", "")
 }
 
 /// `fake()->lexify()`: a letter for each `?`.
@@ -33,9 +39,9 @@ pub fn lexify(fake: &mut Faker, pattern: &str) -> String {
     filled(fake, pattern, "", "?")
 }
 
-/// `fake()->bothify()`: a digit for each `#` and a letter for each `?`.
+/// `fake()->bothify()`: a digit for each `#` or `%`, a letter for each `?` and either for each `*`.
 pub fn bothify(fake: &mut Faker, pattern: &str) -> String {
-    filled(fake, pattern, "#", "?")
+    filled(fake, pattern, "#%", "?")
 }
 
 /// As many random hexadecimal digits.
@@ -84,20 +90,25 @@ pub fn digits(number: i64, length: usize, base: i64) -> String {
     text.into_iter().collect()
 }
 
-/// The text of `pattern` whose marks, a digit for each `#` and a letter for each `?`, spell `number`.
+/// The text of `pattern` whose `marks` spell `number`: a digit for `#`, one that is no zero for `%`, a letter for `?` and
+/// either for `*`.
 pub fn shaped(pattern: &str, marks: &str, number: i64) -> String {
     let mut left = number;
     let mut text: Vec<char> = pattern
         .chars()
         .rev()
         .map(|mark| {
-            if !marks.contains(mark) || !"#?".contains(mark) {
-                return mark;
-            }
-            let base = if mark == '#' { 10 } else { 26 };
-            let place = u8::try_from(left % base).unwrap_or(0);
+            let known: &[u8] = match mark {
+                _ if !marks.contains(mark) => return mark,
+                '#' => b"0123456789",
+                '%' => b"123456789",
+                '?' => b"abcdefghijklmnopqrstuvwxyz",
+                _ => b"0123456789abcdefghijklmnopqrstuvwxyz",
+            };
+            let base = i64::try_from(known.len()).unwrap_or(1);
+            let place = usize::try_from(left % base).unwrap_or(0);
             left /= base;
-            char::from(place + if mark == '#' { b'0' } else { b'a' })
+            char::from(known[place])
         })
         .collect();
     text.reverse();
@@ -129,13 +140,35 @@ pub fn without_tags(text: &str) -> String {
     kept
 }
 
-/// PHP's `round()`: a half goes away from zero.
+/// `round()` of PHP 8.4: a half goes away from zero. 1.005 * 100 is 100.49999999999999, so it asks whether the
+/// number itself reaches the one in the middle.
 pub fn rounded(number: f64, places: i32) -> f64 {
-    let by = 10_f64.powi(places);
-    // 1.005 * 100 is 100.49999999999999, and PHP rounds what it shows.
-    let near = number * by;
-    let near = if (near - near.round()).abs() < 1e-9 { near.round() } else { format!("{near:.9}").parse().unwrap_or(near) };
-    near.round() / by
+    let by = 10_f64.powi(places.abs());
+    let up = |value: f64| if places < 0 { value / by } else { value * by };
+    let down = |value: f64| if places < 0 { value * by } else { value / by };
+    let near = up(number);
+    if !near.is_finite() || near.abs() >= 1e16 {
+        return number;
+    }
+    let whole = near.trunc().abs();
+    let whole = if number.abs() >= down(whole + 0.5) { whole + 1.0 } else { whole };
+    down(whole).copysign(number)
+}
+
+/// PHP's `number_format()`.
+pub fn grouped(number: f64, places: i32, point: &str, between: &str) -> String {
+    let number = rounded(number, places);
+    let text = format!("{:.*}", usize::try_from(places).unwrap_or(0), number.abs());
+    let (whole, rest) = text.split_once('.').unwrap_or((&text, ""));
+    let mut shown = String::new();
+    for (at, digit) in whole.chars().enumerate() {
+        if at > 0 && (whole.len() - at) % 3 == 0 {
+            shown.push_str(between);
+        }
+        shown.push(digit);
+    }
+    let sign = if number < 0.0 { "-" } else { "" };
+    if rest.is_empty() { format!("{sign}{shown}") } else { format!("{sign}{shown}{point}{rest}") }
 }
 
 /// A number as PHP writes it in a query: with 14 digits.
@@ -353,6 +386,39 @@ pub fn leave<T: 'static>(column: &'static str, kept: &Kept<T>) {
 pub fn left<T: 'static>(column: &'static str) -> Kept<T> {
     LEFT.with_borrow(|left| left.get(column).and_then(|kept| kept.downcast_ref::<Kept<T>>()).cloned())
         .expect("a definition gives the columns that its states read")
+}
+
+thread_local! {
+    /// The computed columns that a state gave to the row that is being made.
+    static GAVE: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+}
+
+/// A definition computes that column: a new row.
+pub fn anew(column: &'static str) {
+    GAVE.with_borrow_mut(|gave| gave.remove(column));
+}
+
+/// A state gives that column, which nothing computes again.
+pub fn give(column: &'static str) {
+    GAVE.with_borrow_mut(|gave| gave.insert(column));
+}
+
+/// Whether a state gave that column.
+pub fn gave(column: &'static str) -> bool {
+    GAVE.with_borrow(|gave| gave.contains(column))
+}
+
+/// The rows that a callback of a factory changed. PHP's callbacks share the object of a row, and here each has a copy.
+static CHANGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// A callback changes that row.
+pub fn change(model: &str, key: &impl std::fmt::Debug) {
+    CHANGED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().insert(format!("{model} {key:?}"));
+}
+
+/// Whether a callback changed that row.
+pub fn changed(model: &str, key: &impl std::fmt::Debug) -> bool {
+    CHANGED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|rows| rows.contains(&format!("{model} {key:?}")))
 }
 
 /// A model without a table, whose factory lends the application's Faker.

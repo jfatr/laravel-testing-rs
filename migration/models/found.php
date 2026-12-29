@@ -33,24 +33,30 @@ trait Found
     // The classes that the application's own folders declare, without loading them.
     private function index(): void
     {
-        $folders = $files = [];
-        foreach (Composer\Autoload\ClassLoader::getRegisteredLoaders() as $loader) {
-            foreach ([$loader->getPrefixesPsr4(),$loader->getPrefixes()] as $prefixes) foreach ($prefixes as $paths) foreach ($paths as $path) if (($path=realpath($path)) && $path!==$this->root && $this->own("$path/x")) $folders[$path] = true;
+        $folders = $files = $prefixed = []; $loaders = array_values(Composer\Autoload\ClassLoader::getRegisteredLoaders());
+        // The loader that the application adds by itself, as some modules do.
+        foreach (spl_autoload_functions() as $one) if (is_array($one) && $one[0] instanceof Composer\Autoload\ClassLoader && !in_array($one[0], $loaders, true)) $loaders[] = $one[0];
+        foreach ($loaders as $loader) {
+            foreach ([['',$loader->getFallbackDirsPsr4()],...array_map(null, array_keys($loader->getPrefixesPsr4()), $loader->getPrefixesPsr4())] as [$prefix,$paths]) foreach ($paths as $path) if ($path=realpath($path)) {
+                // One that holds the whole project says little: there a class is where its name says.
+                if (str_starts_with($this->root.'/', $path.'/')) { $prefixed[] = [$prefix,$path]; $folders[$this->root] ??= false; }
+                elseif ($this->own("$path/x")) $folders[$path] = true;
+            }
+            foreach ($loader->getPrefixes() as $paths) foreach ($paths as $path) if (($path=realpath($path)) && $path!==$this->root && $this->own("$path/x")) $folders[$path] = true;
             foreach ($loader->getClassMap() as $class=>$file) if ($this->own((string)$file)) $files[realpath($file) ?: $file] = true;
         }
-        // The loader that the application adds by itself, as some modules do.
-        foreach (spl_autoload_functions() as $one) if (is_array($one) && $one[0] instanceof Composer\Autoload\ClassLoader) foreach ($one[0]->getPrefixesPsr4() as $paths) foreach ($paths as $path) if (($path=realpath($path)) && $path!==$this->root && $this->own("$path/x")) $folders[$path] = true;
-        foreach (array_keys($folders) as $folder) {
+        foreach ($folders as $folder=>$known) {
             $walk = new RecursiveCallbackFilterIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS), static fn($one)=>!$one->isDir() || !in_array($one->getFilename(), ['node_modules','vendor','storage','.git','public','resources'], true));
-            foreach (new RecursiveIteratorIterator($walk) as $file) if ($file->getExtension()==='php') $files[realpath((string)$file)] = true;
+            foreach (new RecursiveIteratorIterator($walk) as $file) if ($file->getExtension()==='php') { $file = realpath((string)$file); $files[$file] = $known || isset($files[$file]) && $files[$file]; }
         }
         ksort($files);
-        foreach (array_keys($files) as $file) {
+        foreach ($files as $file=>$known) {
             $text = (string)file_get_contents($file);
             // At the start of its line, or else after an attribute or another statement.
             $class = '(?:(?:final|abstract|readonly)\s+)*class\s+(\w+)(?:\s+extends\s+([\w\\\\]+))?';
             if (!preg_match("/^\\s*$class/m", $text, $of) && !preg_match("/[;{}\\]]\\s*$class/", $text, $of)) continue;
             $space = preg_match('/^(?:\s*<\?php)?\s*namespace\s+([\w\\\\]+)\s*[;{]/m', $text, $at) ? $at[1].'\\' : '';
+            if (!$known && !array_any($prefixed, static fn($one)=>str_starts_with($file, $one[1].'/') && $space.$of[1]===$one[0].strtr(substr($file, strlen($one[1])+1, -4), '/', '\\'))) continue;
             $names = [];
             preg_match_all('/^\s*use\s+([\w\\\\]+)(?:\s+as\s+(\w+))?\s*;/m', $text, $uses, PREG_SET_ORDER);
             foreach ($uses as $use) $names[$use[2] ?? class_basename($use[1])] = ltrim($use[1], '\\');
