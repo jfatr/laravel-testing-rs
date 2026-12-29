@@ -1598,13 +1598,13 @@ final class BrowserCompiler
             foreach (array_diff_key($files,['bindings.php'=>1,'strict.php'=>1]) as $name=>$content)
                 self::$programs[$id]['files'][$name]='const '.strtoupper(strtr($name,'.-','__')).': &str = '.quoteRs($content).";\n";
             self::$programs[$id]['modules'][]="pub(crate) mod {$module}_$count {\n#[allow(unused_imports)]\nuse super::*;\n".($services ? $start($written) : '').
-                preg_replace('/^pub\(super\) async fn /m','pub(crate) async fn ',foldRows($body))."\n}\n";
+                preg_replace('/^pub\(super\) async fn /m','pub(crate) async fn ',SharedFunctions::of(foldRows($body)))."\n}\n";
             return "use super::$id::{$module}_$count as $module;\n".implode("\n",$wrappers);
         }
         $runtime=$this->runtime(str_contains($body,'try_page('),$this->usesOperations || str_contains($body,'browser_script(&page,'),
             str_contains($body,'browser_accessibility(&page,'));
         if ($services) $runtime.=$start(array_map(quoteRs(...),$files));
-        return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".foldRows($body)."\n}";
+        return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".SharedFunctions::of(foldRows($body))."\n}";
     }
 
     // The files of one program share what their tests call: null when each file has its own. By name: its code, the

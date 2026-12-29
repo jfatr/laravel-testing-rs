@@ -43,6 +43,7 @@ try {
     }
     require_once __DIR__.'/junit.php';
     require_once __DIR__.'/rows.php';
+    require_once __DIR__.'/outline.php';
     mkdir("$dir/tests");
     mkdir("$dir/src");
     $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';
@@ -62,6 +63,25 @@ try {
     foreach ([$row(1,'Null',"    one();\n").$row(2,'Null',"    two();\n"),$row(1,'one(); let _b = 1').$row(2,'two(); let _b = 1'),
         $row(1,'Null',"    say(r\"\nlet a = 1;\n\");\n").$row(2,'Null',"    say(r\"\nlet a = 2;\n\");\n"),$row(1,'&one()').$row(2,'&two()'),$row(1,'Null')] as $apart)
         check(foldRows($apart)===$apart,"rows that differ in more stay apart: $apart");
+    // The same body of a function of the project, but for its variables, is one function.
+    $helper=static fn(int $n,string $step,string $start='let _param_@ = text("a");')=>str_replace('@',(string)$n,
+        "    $start\n    let _given_@_1: Value = '_given_@_1: {\n    let _result_1@ = app.call(3, vec![_param_@.clone()])?;\n    if _result_1@.truthy() { break '_given_@_1 Null; }\n    $step\n    Null };\n");
+    $test=static fn(string ...$helpers)=>"pub(super) async fn pest_1(browser: TestApp) -> Result<()> {\n    let mut app = services(&browser)?;\n".implode('',$helpers)."    Ok(())\n}\n";
+    $shared=SharedFunctions::of($test($helper(5,'page.click("} it\'s {").await;'),$helper(7,'page.click("} it\'s {").await;')));
+    check(substr_count($shared,'app.call(3')===1 && substr_count($shared,'page.click("} it\'s {").await;')===1 && preg_match('/let _given_7_1: Value = Box::pin\((project_\w+_0)\(&mut app, _param_7\.clone\(\), &page\)\)\.await\?;/',$shared,$found)===1 &&
+        str_contains($shared,"async fn $found[1](app: &mut Application, _param_2: Value, page: &laravel_browser::Page) -> Result<Value> {"),"a function of the project is written once: $shared");
+    $inner='let _tried = try_page(async { return Ok(Some(Null)); }).await;';
+    check(substr_count(SharedFunctions::of($test($helper(5,$inner),$helper(7,$inner))),'return Ok(Some(Null))')===1,'the end of a part is not the one of the test');
+    foreach ([['one();'],['two();'],
+        ['return Ok(());','return Ok(());'],["break '_other_1 Null;","break '_other_1 Null;"],['_param_@ = Null;','_param_@ = Null;'],['let page = browser.visit("/").await;','let page = browser.visit("/").await;'],
+        ['_items_3.next();','_items_3.next();']] as $steps) {
+        $apart=$test(...array_map(static fn($step,$i)=>$helper(5+2*$i,$step),$steps,array_keys($steps)));
+        check(SharedFunctions::of($apart)===$apart,"a body that needs the test stays there: $apart");
+    }
+    foreach (['let mut _param_@ = text("a");','let _param_@ = Shared::new(Null);'] as $start) {
+        $apart=$test($helper(5,'one();',$start),$helper(7,'one();',$start));
+        check(SharedFunctions::of($apart)===$apart,"a variable that is not a value stays: $apart");
+    }
     $subset = static function (array $files) use ($dir): int {
         $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
         return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));

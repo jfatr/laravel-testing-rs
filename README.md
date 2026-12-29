@@ -992,8 +992,9 @@ With `--combined PEST_ROOT`, it emits one Cargo test binary with a separate
 module per source file. Prefer it for a real project: each test binary has a copy
 of every library, tens of megabytes, and one of its own for each source file fills
 the disk. The files of one binary also share the runtime of the translation, which
-is compiled once. The rows of a data set share the function of their test in either
-form. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
+is compiled once. In either form the rows of a data set share the function of their
+test, and a function of the project that a test calls many times is one function of
+Rust. Set `LARAVEL_TESTING_CODEGEN=forge` for `cargo laravel-test --suite` to compile
 with [Forge](https://github.com/0xtlt/forge), which takes less processor.
 
 The manifest matches Pest results by project-relative path, file hash and test label. For a Pest comparison, include all tests run
