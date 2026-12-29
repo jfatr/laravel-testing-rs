@@ -20,7 +20,7 @@ final class BrowserCompiler
     private string $repeat;
     private string $checker;
     private array $objects;
-    private ?string $page;
+    private ?string $page=null;
     private bool $canCheck;
     private array $fakes;
     private array $setup;
