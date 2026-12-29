@@ -264,7 +264,7 @@ trait UnitTestClasses
             global $parser;
             $source = $this->readSource($path,$path);
             try {
-                $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
+                $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver,new CaseAliases))->traverse($parser->parse($source) ?? []);
             } catch (PhpParser\Error) {
                 continue;
             }

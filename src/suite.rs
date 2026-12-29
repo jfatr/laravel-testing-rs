@@ -4,6 +4,7 @@
 use crate::{codegen, impact, migration, source, tia};
 
 mod bisect;
+mod browser;
 mod doctor;
 mod order;
 mod phpunit;
@@ -24,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -101,6 +102,8 @@ struct Config {
     tia_granularity: String,
     /// The application in Rust that the tests of `tests` also run against (`suite rust`).
     rust: Option<rust::Backend>,
+    /// The browser tests whose data is written in Rust (`suite browser`).
+    browser: Option<browser::Browser>,
 }
 
 /// How `migrate:fresh` fills the suite database that the workers copy.
@@ -320,7 +323,8 @@ fn options(args: &[String]) -> Result<Options> {
             "contexts",
             "impact",
             "bisect",
-            "rust"
+            "rust",
+            "browser"
         ]
         .contains(&phase.as_str()),
         USAGE
@@ -4479,7 +4483,10 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
-    o.only = suite.select(&o.only)?;
+    // The first word of `suite browser` says against which application.
+    if o.phase != "browser" {
+        o.only = suite.select(&o.only)?;
+    }
     ensure!(
         !o.tia_record || o.tia_map.is_some(),
         "--tia-record needs --tia-map FILE"
@@ -4597,6 +4604,13 @@ pub fn main(args: &[String]) -> Result<()> {
             ensure!(
                 rust::run(&suite, &o.only, o.workers, &[])?,
                 "Tests failed against the application in Rust"
+            );
+            return Ok(());
+        }
+        "browser" => {
+            ensure!(
+                browser::run(&suite, &o.only, o.workers, o.report.clone())?,
+                "Browser tests failed, or the two applications differ"
             );
             return Ok(());
         }

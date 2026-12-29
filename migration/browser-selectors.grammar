@@ -1,0 +1,92 @@
+# The selectors that both engines read alike. `browser-selectors.php` reads this file when it translates and
+# `src/direct/grammar.rs` when a test builds a selector as it runs, so neither can admit what the other doesn't.
+# What isn't here goes to Playwright, or is an error when it is known only as the test runs.
+#
+#   'text'  that text                  a b    one after the other
+#   /re/    a regular expression       a | b  either, and all the places where they can end are tried
+#   a* a+ a?                           !a     it doesn't follow, and nothing is taken: !!a, that it does
+#   <a>     a JSON string whose text is an `a` from its beginning to its end
+#
+# An expression takes the most it can, once, and has only what PCRE and Rust read alike: no look-around, no
+# `\w`, `\s` or `\d`, and the longest of two names first. A line that begins with a space goes on.
+
+selector  = part ('>>' (part | filter))*
+part      = ws (text | role | given | named | xpath | whole | css) ws
+filter    = ws (nth | visible | having | inner) ws
+
+ws        = /[ \t\n\r\x00\x0B]*/
+is        = /[ \t\n\r\f\x0B]*=/
+any       = /[\s\S]*/
+blank     = ws ('>>' | !/[\s\S]/)
+string    = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'/
+# Both engines give it to the browser. Quotes and brackets would end a part.
+pattern   = /\/(?:(?:>?(?:[^\/\\"'`\[\]\n>]|\\[A-Za-z0-9_.$^*+?|(){}\/-]))+>?|>)\/i?m?s?u?/
+# What stands between two `>>`, which can be in quotes.
+raw       = !blank rest
+rest      = (!'>>' /\\[\s\S]|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|`(?:[^`\\]|\\[\s\S])*`|[^\\"'`]/)*
+
+# After the first sign of its text, a quote is a letter.
+text      = 'text' is !blank (pattern | '/' (!'>>' /\\[^\n\/]|[^\n\\\/]/)* | /"(?:[^"\\\n]|\\[^\n])*"|'(?:[^'\\\n]|\\[^\n])*'|`(?:[^`\\\n]|\\[^\n])*`|\\[^\n]|[^\\"'`\/\n]/ (!'>>' /\\[^\n]|[^\\\n]/)* | string)
+whole     = string
+xpath     = 'xpath' is raw | /\(*\/\/|\.\./ rest
+named     = /id|data-testid|data-test-id|data-test/ is !blank (!'>>' /[^\\"'`\n]/)+
+given     = /internal:(?:text|label)/ is (<any> /[is]?/ | pattern)
+          | /internal:(?:attr|testid)/ is /\[[A-Za-z][A-Za-z0-9_-]*=/ (string cs /[is]?/ | pattern) ']'
+nth       = 'nth' is /-?[0-9]+/
+visible   = 'visible' is /true|false/
+having    = /internal:has(?:-not)?-text/ is (<any> /[is]?/ | pattern)
+inner     = /internal:(?:has-not|has|and|or|chain)/ is <selector>
+
+# --- Roles --------------------------------------------------------------------------------------------------
+# Each state once, and only for the roles that have it.
+role      = /(?:internal:)?role/ is
+            !(!(checkable !/[a-z]/) roles state* '[checked') !(!(/button/ !/[a-z]/) roles state* '[pressed')
+            !(!(selectable !/[a-z]/) roles state* '[selected') !(!(expandable !/[a-z]/) roles state* '[expanded')
+            !(!(levelled !/[a-z]/) roles state* '[level')
+            !(roles state* twice) roles state*
+roles     = /menuitemcheckbox|menuitemradio|complementary|columnheader|presentation|alertdialog|application|contentinfo|progressbar|subscript|superscript/ !/[a-z]/
+          | /blockquote|definition|navigation|radiogroup|spinbutton|article|rowheader|scrollbar|searchbox|separator|checkbox|combobox|deletion|document|emphasis/ !/[a-z]/
+          | /gridcell|insertion|listitem|menuitem|paragraph|rowgroup|tabpanel|textbox|treegrid|treeitem|caption|generic|heading|listbox|marquee|menubar/ !/[a-z]/
+          | /tablist|toolbar|tooltip|banner|button|dialog|figure|option|region|search|slider|status|strong|switch|alert|group|meter|radio|table|timer/ !/[a-z]/
+          | /cell|code|feed|form|grid|link|list|main|mark|math|menu|none|note|term|time|tree|img|log|row|tab/ !/[a-z]/
+checkable = /checkbox|menuitemcheckbox|option|radio|switch|menuitemradio|treeitem/
+selectable = /gridcell|option|rowheader|row|tab|columnheader|treeitem/
+expandable = /application|button|checkbox|combobox|gridcell|link|listbox|menuitemcheckbox|menuitemradio|menuitem|rowheader|row|tab|treeitem|columnheader|switch/
+levelled  = /heading|listitem|row|treeitem/
+state     = '[' /name|description/ '=' (string cs /[is]?/ | pattern) ']' | '[level=' /[1-9]/ ']'
+          | '[' /checked|pressed/ /(?:=(?:true|false|mixed))?/ ']' | '[' /selected|expanded|disabled|include-hidden/ /(?:=(?:true|false))?/ ']'
+twice     = !!'[name' state state* '[name' | !!'[description' state state* '[description' | !!'[level' state state* '[level'
+          | !!'[checked' state state* '[checked' | !!'[pressed' state state* '[pressed' | !!'[selected' state state* '[selected'
+          | !!'[expanded' state state* '[expanded' | !!'[disabled' state state* '[disabled'
+          | !!'[include-hidden' state state* '[include-hidden'
+
+# --- CSS ----------------------------------------------------------------------------------------------------
+# With the pseudo-classes that the engine reads as Playwright does, and those that the browser reads by itself.
+css       = ('css' is)? list
+cs        = /[ \t\n\r\f\x0B]*/
+gap       = /[ \t\n\r\f\x0B]+/
+# An escaped space could end a part, which loses it. Playwright refuses `\0` and a lone `\-` or `\2d`, and `-->` is a sign of its own.
+name      = !'-->' /(?:--|-?[A-Za-z_]|[^\x00-\x7F]|\\[^02 \-\t\n\r\f\x0B])(?:[A-Za-z0-9_-]|[^\x00-\x7F]|\\[^0 \t\n\r\f\x0B])*/
+quoted    = /"(?:[^"\\\n\r\f]|\\[^0])*"|'(?:[^'\\\n\r\f]|\\[^0])*'/
+list      = complex (',' complex)*
+complex   = cs (/[>+~]/ cs)? compound ((cs /[>+~]/ cs | gap) compound)* cs
+compound  = (name | '*') simple* | simple+
+simple    = plain | ':' (own | native) !/[A-Za-z0-9_(-]/
+plain     = /[#.]/ name | '[' cs name cs (/[~|^$*]?=/ cs (quoted | name) cs /[iI]?/)? cs ']'
+own       = 'scope' | 'visible' | /has-text|text-is|text/ '(' cs quoted cs ')'
+          | 'text-matches(' cs quoted cs (',' cs /"i?m?s?u?"|'i?m?s?u?'/ cs)? ')'
+          | /not|is|where|has/ '(' list ')' | 'nth-match(' list ',' cs /[1-9][0-9]*/ cs ')'
+native    = /(?i:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|empty|required|optional)/
+          | /(?i:read-only|read-write|focus-within|focus-visible|focus|hover|active|target|root|link|any-link|visited|indeterminate)/
+          | /(?i:placeholder-shown|valid|invalid|user-valid|user-invalid|default|in-range|out-of-range|autofill|open|modal)/
+          | /(?i:lang)\([A-Za-z0-9_-]+\)/ | /(?i:dir)\((?i:ltr|rtl)\)/
+          | /(?i:nth-(?:last-)?of-type)\(/ cs place cs ')' | /(?i:nth-(?:last-)?child)\(/ cs place (cs | gap 'of' gap their-list) ')'
+place     = /(?i:even|odd|[+-]?[0-9]*n(?:[ \t\n\r\f]*[+-][ \t\n\r\f]*[0-9]+)?|[+-]?[0-9]+)/
+
+# What the browser reads after `of`, for both engines. Playwright's own pseudo-classes aren't valid there, and
+# `:scope` is one thing or another by how an engine asks. It takes no `:has()` inside another.
+their-list     = their-complex (',' their-complex)*
+their-complex  = cs their-compound ((cs /[>+~]/ cs | gap) their-compound)* cs
+their-compound = (name | '*') their-simple* | their-simple+
+their-simple   = plain | ':' (native | /(?i:not|is|where)/ '(' their-list ')' | /(?i:has)/ '(' !!(no-has* ')') cs /[>+~]?/ their-list ')') !/[A-Za-z0-9_(-]/
+no-has         = !/:(?i:has)\(/ (/[^()"'\\]|\\[\s\S]/ | string | '(' no-has* ')')

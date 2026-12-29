@@ -114,6 +114,23 @@ tail -n +2 "$dest/context.rs" >> "tests/$suite.rs"
 # It must fail specifically because the protocol accepted the navigation.
 context_module=$(sed -n 's/^mod \(pest_cases_[a-f0-9]*\) {$/\1/p' "$dest/context.rs")
 test -n "$context_module"
+if [[ "${LARAVEL_TEST_BROWSER_ENGINE:-}" == direct ]]; then
+test "$(grep -c '"engine": "direct"' "$dest/context.rs.json")" -eq 2
+cat >> "tests/$suite.rs" <<RUST
+#[tokio::test]
+#[should_panic(expected = "previous page accepted navigation")]
+async fn context_probe_rejects_a_live_previous_tab() {
+    laravel_testing::run_php(async |app| {
+        let live = laravel_testing::direct::TestApp::new(app);
+        let retained = &std::sync::OnceLock::from(live.visit("/").await.playwright().clone());
+        laravel_testing::run_php(async |app| {
+            $context_module::pest_2_rejects_navigation_on_the_previous_page(app, retained)
+                .await.expect("context probe");
+        }).await;
+    }).await;
+}
+RUST
+else
 cat >> "tests/$suite.rs" <<RUST
 #[tokio::test]
 #[should_panic(expected = "previous page accepted navigation")]
@@ -126,6 +143,7 @@ async fn context_probe_rejects_a_live_previous_tab() {
     }).await;
 }
 RUST
+fi
 export LARAVEL_TEST_BROWSER_HELPERS="$PWD/migration/fixtures/BrowserHelpers.php"
 php migration/migrate.php migration/fixtures/BrowserEnumTest.php "$dest/enum.rs"
 tail -n +2 "$dest/enum.rs" >> "tests/$suite.rs"

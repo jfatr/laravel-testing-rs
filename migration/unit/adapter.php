@@ -898,6 +898,14 @@ function bindContext(\Closure $code): \Closure
     return \Closure::bind($code,$context,(new \ReflectionObject($context))->isInternal() ? 'static' : $context::class);
 }
 
+// The body of a Pest test is code of its test case: it reaches the protected members of the case, and the private
+// ones that its own class or the traits of `uses()` declare. The steps of a test that names $this run like that.
+function inTest(\Closure $steps): \Closure
+{
+    $context = Registry::$context;
+    return !is_object($context) || (new \ReflectionObject($context))->isInternal() ? $steps : \Closure::bind($steps,null,$context::class);
+}
+
 function requireTraitMethod(string $type, string $name, string $hash, int $line): void
 {
     $method = new \ReflectionMethod(context(),$name);
@@ -2328,7 +2336,9 @@ function testingStep(int $step, array $args): mixed
             [$response,$method,$values] = $args;
             apiResponse($response)->$method(...$values);
             return null;
-        case 20: return expression($args[0],$args[1])(\array_slice($args,2));
+        case 20:
+            $steps = expression($args[0],$args[1]);
+            return (\str_contains($args[0],"\2") ? inTest($steps) : $steps)(\array_slice($args,2));
         case 21:
             try { return holds(...$args); }
             catch (\ErrorException $error) { throw Registry::$failure = $error; }

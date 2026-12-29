@@ -12,18 +12,24 @@ include = [
     "migration/browser-accessibility.rs",
     "migration/browser-compiler.php",
     "migration/browser-context.php",
+    "migration/browser-data.php",
     "migration/browser-direct.php",
     "migration/browser-direct.rs",
+    "migration/browser-grammar.php",
     "migration/browser-ops.php",
     "migration/browser-ops.rs",
     "migration/browser-page.php",
     "migration/browser-poll.php",
+    "migration/browser-portable.php",
     "migration/browser-roles.php",
     "migration/browser-runtime.rs",
+    "migration/browser-selectors.grammar",
     "migration/browser-selectors.php",
     "migration/compiler.php",
+    "migration/data-steps.php",
     "migration/page-amount.php",
     "migration/page-blobs.php",
+    "migration/page-direct.php",
     "migration/page-reads.php",
     "migration/page-scripts.php",
     "migration/page-select.php",
@@ -31,6 +37,8 @@ include = [
     "migration/audit.php",
     "migration/batch.php",
     "migration/browser-setup.php",
+    "migration/browser-try.rs",
+    "migration/browser-visits.php",
     "migration/cases.php",
     "migration/compare.php",
     "migration/groups.php",
@@ -39,7 +47,7 @@ include = [
     "migration/migrate.php",
     "migration/models.php",
     "migration/models/*.rs",
-    "migration/models/deeds.php",
+    "migration/models/*.php",
     "migration/pages.php",
     "migration/unit.php",
     "migration/unit-batch.php",
@@ -67,17 +75,19 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-sqlite"] }
 # Until a release has `Browser::launch_blood`.
-laravel-browser-rs = { version = "0.5.1", git = "https://github.com/jfatr/laravel-browser-rs", rev = "151e3cf5495a791d954192703cfde1804c6f3e2f", features = ["direct-chrome"] }
+laravel-browser-rs = { version = "0.5.2", git = "https://github.com/jfatr/laravel-browser-rs", rev = "bb60247f30cb776f3d29085476a67e999e3191c9", features = ["direct-chrome"] }
 laravel-testing-macros = { path = "macros", version = "0.1.1" }
-tokio = { version = "1", features = ["process","io-util","macros","rt-multi-thread","time"] }
+tokio = { version = "1", features = ["process","io-util","macros","net","rt-multi-thread","sync","time"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 toml = "1"
+brotli-decompressor = "6"
 clap = {version="4", features=["derive", "env"]}
 globset = "0.4.22"
 rustc-demangle = "0.1.28"
@@ -99,7 +109,7 @@ mobile-lab = []
 
 # The suite build compiles migration/unit as its own crate, which exports the macros.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unit_runtime)", "cfg(rust_backend)", "cfg(rust_data)", "cfg(php_application)"] }
 
 [[test]]
 name = "contract"

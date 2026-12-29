@@ -1,0 +1,4 @@
+{% extends "layout" %}
+{% block body %}
+<form method="post" action="/login">{{ csrf_field() }}<input name="email"><input name="password" type="password"><button>Enter</button></form>
+{% endblock %}

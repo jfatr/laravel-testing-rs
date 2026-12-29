@@ -27,6 +27,20 @@ try {
         check(is_file($out)===($count>0),$label);
         echo "ok $label\n";
     }
+    // A function that gives a value before the first page of the file, and the page in a function and in a method of the
+    // test case, by a relative path as by a whole one.
+    mkdir("$dir/shop/app",0700,true);
+    mkdir("$dir/shop/tests/Browser",0700,true);
+    file_put_contents("$dir/shop/tests/ShopCase.php","<?php\nnamespace Tests;"."\n".'abstract class ShopCase extends \Illuminate\Foundation\Testing\TestCase { protected function seeTotal($page, string $total): void { $page->assertSee($total); } }');
+    file_put_contents("$dir/shop/tests/Pest.php",'<?php uses(Tests\ShopCase::class)->in("Browser"); function openShop($page): void { $page->assertSee("Shop"); } function shopTotal(): string { return "10"; }');
+    file_put_contents("$dir/shop/tests/Browser/ShopTest.php",'<?php it("sees the total",function(){$total=shopTotal();$page=visit("/");openShop($page);$this->seeTotal($page,$total);});');
+    foreach (['tests/Browser/ShopTest.php',"$dir/shop/tests/Browser/ShopTest.php"] as $i=>$file) {
+        $proc=proc_open([PHP_BINARY,__DIR__.'/migrate.php',$file,"$dir/shop$i.rs"],[1=>['file','/dev/null','w'],2=>['file',"$dir/errors",'w']],$pipes,"$dir/shop",
+            ['LARAVEL_TEST_BROWSER_SERVER'=>'case','LARAVEL_TEST_BROWSER_HELPERS'=>'tests/Pest.php']+getenv());
+        proc_close($proc);
+        $row=json_decode((string)@file_get_contents("$dir/shop$i.rs.json"),true)['cases'][0] ?? [];
+        check(($row['status'] ?? null)==='generated' && !isset($row['page']),"the code of the project that takes the page: $file ".json_encode($row));
+    }
     require_once __DIR__.'/junit.php';
     mkdir("$dir/tests");
     mkdir("$dir/src");
@@ -341,6 +355,10 @@ SOURCE);
     foreach (['src','tests'] as $folder) {
         foreach (glob("$dir/$folder/*") as $file) unlink($file);
         if (is_dir("$dir/$folder")) rmdir("$dir/$folder");
+    }
+    foreach (['app','tests/Browser','tests',''] as $folder) {
+        foreach (glob("$dir/shop/$folder/*") as $file) if (is_file($file)) unlink($file);
+        if (is_dir("$dir/shop/$folder")) rmdir("$dir/shop/$folder");
     }
     foreach(glob("$dir/*") as $file) unlink($file);
     rmdir($dir);

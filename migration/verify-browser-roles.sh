@@ -12,7 +12,7 @@ prefix="browser_roles_$$"
 server=
 served=
 cleanup() {
-    if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; fi
+    if [[ -n "$server" ]]; then pkill -P "$server" 2>/dev/null || true; kill "$server" 2>/dev/null || true; fi
     rm -f -- "tests/$prefix"_*.rs "tests/$prefix"_*.rs.json
     rm -rf -- "$dest" ${served:+"$served"}
 }

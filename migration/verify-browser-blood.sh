@@ -15,6 +15,8 @@ trap cleanup EXIT
 printf 'name\nLamp' > "$dest/sample.csv"
 chmod -R a+rX "$dest"
 export LARAVEL_TEST_PAGES="$PWD/migration/fixtures/BrowserShopPage.php" CARGO_INCREMENTAL=0
+# PHP formats one of the selectors.
+export UNIT_BOOTSTRAP="$PWD/baseline/vendor/autoload.php"
 python3 - "$dest" <<'PYTHON'
 from pathlib import Path
 import sys

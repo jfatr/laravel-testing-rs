@@ -1,15 +1,91 @@
 //! The session of a direct test behind Playwright's names: cookies, storage, headers and requests that share
 //! the cookies. What only holds data, such as a cookie, is Playwright's own type.
 use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use brotli_decompressor::Decompressor;
+use flate2::{bufread::GzDecoder, read::ZlibDecoder};
 use laravel_browser::playwright_rs::protocol::{
     ClearCookiesOptions, Cookie, FetchOptions, LocalStorageItem, Origin, StorageState,
 };
 use reqwest::{Method, Url, header};
 
-use super::{Duration, Error, Result, Serialize, Tab, engine, timeout};
+use super::{Duration, Error, Result, Serialize, Tab, engine, sleep, timeout};
+
+/// What follows a body, for a decoder that doesn't tell one that ends too soon from a broken one.
+struct Ended;
+
+impl Read for Ended {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(ErrorKind::UnexpectedEof.into())
+    }
+}
+
+/// The members of a gzip body, one after another. Playwright takes one that ends too soon for whole, not one that
+/// begins with anything else, and it stops at a zero after a member.
+fn gunzipped(mut rest: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut plain = Vec::new();
+    loop {
+        // The decoder reads a whole header first, and zlib two bytes at a time: the mark, then the method and its flags.
+        let is_gzip = match *rest {
+            [mark, more, 8, flags, ..] => [mark, more] == [0x1f, 0x8b] && flags < 0x20,
+            [_, _, _, _, ..] => false,
+            [mark, more, ..] => [mark, more] == [0x1f, 0x8b],
+            _ => true,
+        };
+        if !is_gzip {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut member = GzDecoder::new(rest);
+        match member.read_to_end(&mut plain) {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(plain),
+            read => read?,
+        };
+        rest = member.into_inner();
+        if matches!(rest, [] | [0, ..]) {
+            return Ok(plain);
+        }
+    }
+}
+
+/// A body as it was before its compression. As in Playwright, gzip and brotli that end too soon give what came, and
+/// an encoding that it doesn't know stays as it is.
+fn unpacked(body: Vec<u8>, encoding: &[u8]) -> std::io::Result<Vec<u8>> {
+    let encoding = encoding.to_ascii_lowercase();
+    let mut packed: Box<dyn Read> = match encoding.as_slice() {
+        _ if body.is_empty() => return Ok(body),
+        b"gzip" | b"x-gzip" => return gunzipped(&body),
+        b"br" => Box::new(Decompressor::new(body.chain(Ended), 4096)),
+        b"deflate" => Box::new(ZlibDecoder::new(&*body)),
+        _ => return Ok(body),
+    };
+    let mut plain = Vec::new();
+    match packed.read_to_end(&mut plain) {
+        Err(error) if error.kind() != ErrorKind::UnexpectedEof || encoding == b"deflate" => {
+            Err(error)
+        }
+        _ => Ok(plain),
+    }
+}
+
+/// Whether the server closed the connection before it answered, which is ECONNRESET for Node.
+fn hung_up(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        let kind = error.downcast_ref().map(std::io::Error::kind);
+        if kind == Some(ErrorKind::ConnectionReset)
+            || error
+                .to_string()
+                .contains("connection closed before message completed")
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
 
 /// What a context keeps beside the engine's.
 #[derive(Debug)]
@@ -18,6 +94,7 @@ pub struct Session {
     proxy: Option<String>,
     headers: Mutex<Headers>,
     http: OnceLock<reqwest::Client>,
+    https: OnceLock<reqwest::Client>,
 }
 
 /// The headers that a test adds to every request. The page's go before the context's.
@@ -34,7 +111,22 @@ impl Session {
             proxy,
             headers: Mutex::default(),
             http: OnceLock::new(),
+            https: OnceLock::new(),
         }
+    }
+
+    /// The client for a URL. Only the one for HTTPS reads the system's certificates.
+    fn client(&self, url: &Url) -> &reqwest::Client {
+        let client = if url.scheme() == "https" {
+            &self.https
+        } else {
+            &self.http
+        };
+        client.get_or_init(|| {
+            crate::http_builder(url.as_str(), self.proxy.as_deref())
+                .build()
+                .expect("a client builds")
+        })
     }
 
     async fn set_headers(&self, change: impl FnOnce(&mut Headers)) -> Result<()> {
@@ -304,21 +396,45 @@ impl APIRequestContext {
         let limit = options.timeout.unwrap_or(30_000.0);
         // Playwright counts no time at zero.
         if limit <= 0.0 {
-            return self.send(url, options).await;
+            return self.attempts(url, &options).await;
         }
         let late = |_| Error::Timeout(format!("the request to {url}: {limit} ms exceeded"));
         timeout(
             Duration::from_secs_f64(limit / 1000.0),
-            self.send(url, options),
+            self.attempts(url, &options),
         )
         .await
         .map_err(late)?
     }
 
-    async fn send(&self, url: &str, options: FetchOptions) -> Result<APIResponse> {
+    /// Send a request and, while the server hangs up without an answer, all of it again from its first URL. Any
+    /// other failure is the answer.
+    async fn attempts(&self, url: &str, options: &FetchOptions) -> Result<APIResponse> {
+        let mut left = options.max_retries.unwrap_or(0);
+        let mut wait = Duration::from_millis(250);
+        let mut cookies = None;
+        loop {
+            match self.send(url, options, &mut cookies).await? {
+                Ok(answer) => return Ok(answer),
+                Err(error) if left > 0 && hung_up(&error) => sleep(wait).await,
+                Err(error) => return Err(other(format!("the request to {url}: {error}"))),
+            }
+            left -= 1;
+            wait *= 2;
+        }
+    }
+
+    /// The error within is of a request that got no answer. The first URL is asked with `first_cookies`, which are
+    /// the ones of the first time, whatever came after them.
+    async fn send(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+        first_cookies: &mut Option<header::HeaderValue>,
+    ) -> Result<std::result::Result<APIResponse, reqwest::Error>> {
         let session = &self.0.0.0;
         let mut url = parse(url)?;
-        let mut method = options.method.unwrap_or_else(|| "GET".into());
+        let mut method = options.method.clone().unwrap_or_else(|| "GET".into());
         method.make_ascii_uppercase();
         let mut method = Method::from_bytes(method.as_bytes())
             .map_err(|_| other(format!("no method {method}")))?;
@@ -336,18 +452,20 @@ impl APIRequestContext {
         for (name, value) in extra.iter().chain(options.headers.iter().flatten()) {
             set(&mut headers, name, value)?;
         }
+        // Playwright gives the body as it was before its compression: ask for it that way.
+        headers.remove(header::ACCEPT_ENCODING);
         let mut body = options
             .post_data
+            .clone()
             .map(String::into_bytes)
-            .or(options.post_data_bytes);
+            .or_else(|| options.post_data_bytes.clone());
         if body.is_some() && !headers.contains_key(header::CONTENT_TYPE) {
             set(&mut headers, "content-type", "application/octet-stream")?;
         }
-        let http = session.http.get_or_init(|| {
-            crate::http_builder(url.as_str(), session.proxy.as_deref())
-                .build()
-                .expect("a client builds")
-        });
+        if let Some(cookies) = &*first_cookies {
+            headers.insert(header::COOKIE, cookies.clone());
+        }
+        let mut is_first = true;
         // None: a redirect is the answer.
         let mut left = Some(options.max_redirects.unwrap_or(20)).filter(|left| *left > 0);
         loop {
@@ -365,7 +483,10 @@ impl APIRequestContext {
                     set(&mut headers, "cookie", &cookies.join("; "))?;
                 }
             }
-            let mut request = http.request(method.clone(), url.clone());
+            if std::mem::take(&mut is_first) {
+                *first_cookies = headers.get(header::COOKIE).cloned();
+            }
+            let mut request = session.client(&url).request(method.clone(), url.clone());
             request = request.headers(headers.clone());
             if let Some(body) = &body {
                 request = request.body(body.clone());
@@ -373,8 +494,10 @@ impl APIRequestContext {
                 // Node says that there is no body when the method could have one.
                 request = request.header(header::CONTENT_LENGTH, 0);
             }
-            let failed = |error: reqwest::Error| other(format!("the request to {url}: {error}"));
-            let answer = request.send().await.map_err(failed)?;
+            let answer = match request.send().await {
+                Ok(answer) => answer,
+                Err(error) => return Ok(Err(error)),
+            };
             self.keep(&url, answer.headers()).await;
             let status = answer.status().as_u16();
             let location = answer.headers().get(header::LOCATION);
@@ -411,12 +534,18 @@ impl APIRequestContext {
                     continue;
                 }
             }
-            let body = answer.bytes().await.map_err(failed)?.to_vec();
-            return Ok(APIResponse {
+            let failed =
+                |error: &dyn std::fmt::Display| other(format!("the body of {url}: {error}"));
+            let encoding = answer.headers().get(header::CONTENT_ENCODING).cloned();
+            let body = answer.bytes().await.map_err(|error| failed(&error))?;
+            // A server may compress it without being asked to.
+            let encoding = encoding.as_ref().map_or(&b""[..], |one| one.as_bytes());
+            let body = unpacked(body.to_vec(), encoding).map_err(|error| failed(&error))?;
+            return Ok(Ok(APIResponse {
                 url: url.into(),
                 status,
                 body,
-            });
+            }));
         }
     }
 

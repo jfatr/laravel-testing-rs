@@ -1,0 +1,24 @@
+{% extends "layout" %}
+{% block body %}
+<h1>{{ name }}</h1>
+<p id="reference">{{ reference }}</p>
+<p id="status">{{ status }}</p>
+<p id="workspace">{{ workspace }} ({{ plan }})</p>
+<p id="token">{{ token or "" }}</p>
+<p id="locale">{{ locale }}</p>
+<p id="owner">{{ owner }}</p>
+<p id="starts">{{ starts or "" }}</p>
+<p id="trial">{{ trial }}</p>
+<p id="created">{{ created }}</p>
+<p id="tags">{{ tags }}</p>
+{% if flash %}<p id="flash">{{ flash }}</p>{% endif %}
+<ul>
+{% for task in tasks %}
+<li id="task-{{ task.id }}"><span class="title">{{ task.title }}</span> <span class="due">{{ task.due }}</span> <span class="estimate">{{ task.estimate }}</span> <span class="state">{{ task.state }}</span>
+<form method="post" action="/tasks/{{ task.id }}/done">{{ csrf_field() }}<button data-test="done-{{ task.id }}">Finish</button></form></li>
+{% endfor %}
+</ul>
+<form method="post" action="/projects/{{ id }}/tasks">{{ csrf_field() }}<input name="title"><button>Add</button></form>
+<form method="post" action="/projects/{{ id }}/rename">{{ csrf_field() }}<input name="name"><button>Rename</button></form>
+<form method="post" action="/projects/{{ id }}/archive">{{ csrf_field() }}<button>Archive</button></form>
+{% endblock %}
