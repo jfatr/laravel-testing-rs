@@ -1043,9 +1043,11 @@ pub mod rust_backend {
     // --- Authentication -------------------------------------------------------
 
     /// `Sanctum::actingAs($user, $abilities)` and `actingAs($user)`: the requests after it carry a
-    /// Sanctum token of the user, as the application in Rust reads them from the database.
+    /// Sanctum token of the user, as the application in Rust reads them from the database. So do
+    /// those of `actingAs($user, 'web')`: `auth:sanctum` takes the user of a session as one whose
+    /// token has every ability. What the application only does for a session differs.
     pub fn acting_as(user: Value, abilities: Value, guard: &Value) -> Result<()> {
-        if !matches!(guard, Null) && string(guard).ok().as_deref() != Some("sanctum") {
+        if !matches!(guard, Null) && !matches!(string(guard).ok().as_deref(), Some("sanctum" | "web")) {
             return Err(format!("needs PHP (actingAs(..., {}): the application in Rust authenticates the requests with Sanctum tokens)", shown(guard)).into());
         }
         STATE.with_borrow_mut(|state| {
@@ -1522,6 +1524,63 @@ pub mod rust_backend {
         found.original = found.attributes.clone();
         replace(value, found);
         Ok(value.clone())
+    }
+
+    /// Whether the model declares `$model->name()` as a relation.
+    fn has_relation(target: &Value, name: &str) -> Result<bool> {
+        let Some(found) = model(target) else { return Ok(false) };
+        let info = info(&found.class)?;
+        Ok(info.children.iter().any(|entry| entry.0 == name) || info.parents.iter().any(|entry| entry.0 == name) || info.relations.iter().any(|entry| entry.0 == name))
+    }
+
+    /// The model and the name of `$model->relation()`, a value: `["__relation" => [model, name]]`.
+    fn relation_parts(target: &Value) -> Option<(Value, String)> {
+        let Some(Array(parts)) = target.plain_entry(&text("__relation")) else { return None };
+        let [(_, parent), (_, relation)] = parts.as_slice() else { return None };
+        Some((parent.clone(), string(relation).ok()?))
+    }
+
+    /// What the helper `Model->relation` answers for `$model->relation()`; any other value as it is.
+    fn related(target: Value) -> Result<Value> {
+        let Some((parent, relation)) = relation_parts(&target) else { return Ok(target) };
+        let class = model(&parent).ok_or("expected a model")?.class;
+        match helper(&format!("{}->{relation}", short(&class))) {
+            Some(helper) => helper(vec![parent]),
+            None => Err(format!("->{relation}() of {class}").into()),
+        }
+    }
+
+    /// The writes of `$model->relation()`; what reads it goes to the helper `Model->relation`.
+    fn relation_method(target: &Value, source: &Expr, name: &str, args: Vec<Value>) -> Result<Value> {
+        let (parent, relation) = relation_parts(target).ok_or("expected a relation")?;
+        let info = info(&model(&parent).ok_or("expected a model")?.class)?;
+        if let ("create" | "make", Some(&(_, class, foreign, local))) = (name, info.children.iter().find(|child| child.0 == relation)) {
+            let mut attributes = match args.as_slice() {
+                [] => Vec::new(),
+                [Array(attributes)] => attributes.clone(),
+                _ => return Err(format!("->{relation}()->{name}() with these arguments").into()),
+            };
+            attributes.push((text(foreign), attribute(&parent, local)?));
+            // make(): a model not saved yet; create(): the model's defaults, not its factory.
+            if name == "make" {
+                let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                return unsaved(self::info(class)?, attributes);
+            }
+            return create_plain(class, attributes);
+        }
+        // ->associate($parent): the foreign key of a belongsTo.
+        if let ("associate", Some(&(_, _, foreign, owner))) = (name, info.parents.iter().find(|entry| entry.0 == relation)) {
+            let owner_key = match args.first() {
+                None | Some(Null) => Null,
+                Some(owner_model) => attribute(owner_model, owner)?,
+            };
+            method(&parent, source, "forceFill", vec![array![foreign => owner_key]])?;
+            return Ok(parent);
+        }
+        if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching") && info.relations.iter().any(|entry| entry.0 == relation) {
+            return pivot(&parent, &relation, name, &args);
+        }
+        method(&related(target.clone())?, source, name, args)
     }
 
     /// The rows of `table` with these column values, as `assertDatabaseHas` counts them.
@@ -4135,53 +4194,8 @@ pub mod rust_backend {
                     model_property(&object, name)?
                 }
                 Expr::Method(object, name, args, nullsafe) => {
-                    if let Expr::Method(parent, relation, inner, false) = &**object {
-                        if inner.is_empty() && ["create", "make"].contains(&name.as_str()) {
-                            let parent = self.eval(parent)?;
-                            if let Some(found) = model(&parent) {
-                                if let Some(&(_, related, foreign, local)) = info(&found.class)?.children.iter().find(|child| child.0 == relation) {
-                                    let mut attributes = match args.first().map(|arg| self.eval(arg)).transpose()? {
-                                        Some(Array(attributes)) => attributes,
-                                        _ => Vec::new(),
-                                    };
-                                    attributes.push((text(foreign), attribute(&parent, local)?));
-                                    // make(): a model not saved yet; create(): the model's defaults, not its factory.
-                                    if name == "make" {
-                                        let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
-                                        return unsaved(info(related)?, attributes);
-                                    }
-                                    return create_plain(related, attributes);
-                                }
-                            }
-                        }
-                        // ->relation()->associate($parent): the foreign key of a belongsTo.
-                        if inner.is_empty() && name == "associate" {
-                            let child = self.eval(parent)?;
-                            if let Some(found) = model(&child) {
-                                let &(_, _, foreign, owner) = info(&found.class)?
-                                    .parents
-                                    .iter()
-                                    .find(|entry| entry.0 == relation)
-                                    .ok_or_else(|| format!("->{relation}() of {} is not a belongsTo relation", found.class))?;
-                                let parent_value = match args.first() {
-                                    Some(arg) => self.eval(arg)?,
-                                    None => Null,
-                                };
-                                let owner_key = if parent_value == Null { Null } else { attribute(&parent_value, owner)? };
-                                method(&child, parent, "forceFill", vec![array![foreign => owner_key]])?;
-                                return Ok(child);
-                            }
-                        }
-                        if inner.is_empty() && ["attach", "detach", "sync", "syncWithoutDetaching"].contains(&name.as_str()) {
-                            let parent = self.eval(parent)?;
-                            if model(&parent).is_some() {
-                                let args: Vec<Value> = self.eval_args(args)?;
-                                return pivot(&parent, relation, name, &args);
-                            }
-                        }
-                    }
                     if let [Expr::Lambda(..)] = args.as_slice() {
-                        let target = self.eval(object)?;
+                        let target = related(self.eval(object)?)?;
                         let function = self.eval(&args[0])?;
                         if let Array(items) = &target {
                             let items = items.clone();
@@ -4728,6 +4742,8 @@ pub mod rust_backend {
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
+            // No PHP runs, so no double of Mockery or PHPUnit expects a call.
+            ("mockExpectations", []) => Int(0),
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
@@ -6554,6 +6570,9 @@ pub mod rust_backend {
                 }
             }
             if let [(key, _)] = items.as_slice() {
+                if *key == text("__relation") {
+                    return relation_method(target, source, name, args);
+                }
                 if *key == text("__query") {
                     #[cfg(rust_data)]
                     return data::query_method(target, name, &args);
@@ -6597,6 +6616,9 @@ pub mod rust_backend {
                 return helper(all);
             }
             return Err(format!("->{name}() of {}", short(&class)).into());
+        }
+        if args.is_empty() && has_relation(target, name)? {
+            return Ok(array!["__relation" => list![target.clone(), name]]);
         }
         if model(target).is_some_and(|found| !found.exists) {
             let found = model(target).ok_or("expected a model")?;
