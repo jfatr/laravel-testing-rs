@@ -42,3 +42,11 @@ it('counts another number of rows', function () {
     OrderCard::check()->call($this);
     OrderCard::counts(2)->call($this);
 });
+it('expects another row by another name of the test', function () {
+    $test = $this;
+    $page = visit('/orders')->assertSee('Orders');
+    $sees = function ($page) use ($test) {
+        $test->seesRows($page, ['Lamp']);
+    };
+    $sees($page);
+});

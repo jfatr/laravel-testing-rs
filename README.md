@@ -298,9 +298,13 @@ What the application keeps, such as a binding, a listener, a model event or the 
 fake, stays in PHP as it is written, with the variables that it shares with the test. PHP can
 call it while Rust waits for the browser.
 
-These keep the whole body in PHP: a method that calls itself, a `try` inside a method that
-has the page, a page that one branch opens and the test uses later, and `on()`, `inDarkMode()`
-and the other options of a browser context.
+A `try` with the page runs in Rust with its `catch` and `finally`. A failed step or check of
+the page is PHPUnit's `ExpectationFailedException` there, as in Pest, so a `catch` of
+`RuntimeException` takes it. A step that the engine can't run fails the test, whatever encloses it.
+
+These keep the whole body in PHP: a method that calls itself, a `return` inside a `finally`, a
+`try` whose test skips itself, a page that one branch opens and the test uses later, and `on()`,
+`inDarkMode()` and the other options of a browser context.
 
 A project declares these in its [names file](#initial-frontend-visits-roles-and-browser-fakes):
 

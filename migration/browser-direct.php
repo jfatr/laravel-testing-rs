@@ -41,7 +41,7 @@ trait BrowserDirectEngine
         'assert_php_dispatched','assert_php_recipient','assert_sent','assert_queued','assert_pushed','request','fixture_directory',
         // Rust.
         'run','services','Some','Ok','Err','Rc','Cell','get','set','clone','is_some','is_none','map_or','map','map_err','unwrap_or',
-        'unwrap_or_else','unwrap_or_default','map_or_else','ok_or','ok_or_else','into','to_owned','to_string','as_str','as_deref','from_utf8','from_utf8_lossy','from_millis','from_secs','from_secs_f64','from_bits','try_from',
+        'unwrap_or_else','unwrap_or_default','map_or_else','ok_or','ok_or_else','into','to_owned','to_string','as_str','as_deref','from_utf8','from_utf8_lossy','from_micros','from_millis','downcast','from_secs','from_secs_f64','from_bits','try_from',
         'from','now','sleep','saturating_duration_since','min','max','abs','contains','starts_with','ends_with','is_empty','replace','split','join',
         'trim','len','push','push_str','extend','concat','borrow','parse','path','chars','collect','iter','into_iter','chain','then','then_some','and_then','to_value','var_os','resume_unwind','unwrap',
         'expect_err','lines','remove','format','vec','assert','assert_eq','assert_ne','eprint','eprintln','panic','json','stringify','matches','async','move',

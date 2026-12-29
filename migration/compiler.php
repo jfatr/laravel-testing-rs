@@ -25,6 +25,7 @@ require_once __DIR__.'/unit/packages.php';
 require_once __DIR__.'/unit/loaded.php';
 require_once __DIR__.'/unit/classes.php';
 require_once __DIR__.'/unit/page-rules.php';
+require_once __DIR__.'/unit/case-aliases.php';
 require_once __DIR__.'/unit/project-methods.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
@@ -3351,7 +3352,7 @@ final class PestCompiler
         if ($stmt instanceof T\Return_ && !$owner && $this->pageReturn) {
             [$label,$fn] = $this->pageReturn;
             $given = $this->givenBack($fn,$stmt->expr);
-            $this->lines[] = "break $label $given;";
+            $this->lines[] = $label===null ? "return Ok(Some($given));" : "break $label $given;";
             return;
         }
         // $GLOBALS['...Binaries'] and global $...Binaries share the same per-case registry.

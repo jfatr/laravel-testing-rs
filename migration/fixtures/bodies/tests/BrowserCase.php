@@ -10,6 +10,13 @@ abstract class BrowserCase extends TestCase
     use Concerns\CompletesWizards;
 
     private ?string $seen = null;
+    private static int $counted = 0;
+
+    // PHP runs it: a static property is of the whole process.
+    protected function timesCounted(): int
+    {
+        return ++self::$counted;
+    }
 
     // It writes a private property, which Rust can't.
     protected function openOnce($page)
