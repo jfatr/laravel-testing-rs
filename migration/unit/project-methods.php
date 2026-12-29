@@ -1340,7 +1340,19 @@ trait UnitProjectMethods
             must($this->browser->visits===$visits || !array_filter($this->pageReturn[2]),$fn,'a page that opens inside of a branch or a loop');
             if ($this->browser->pageKind!==$kind) $this->browser->pageKind = null;
             $this->lines[] = "$result };";
-        } else $id = $write();
+        } else {
+            // A block too, for SharedFunctions, when nothing but its value is of use after it.
+            $at = count($this->lines);
+            $this->lines[] = '';
+            $visits = $this->browser->visits;
+            $result = $write();
+            $isWhole = $this->browser->visits===$visits && !array_filter($this->pageReturn[2]) && $this->returnedClosure===null && count($this->lines)>$at+3;
+            if ($isWhole && ($result==='Null' || preg_match('/^_result_\d+$/D',$result) && !isset($this->fixtureLiterals[$result]) && !isset($this->literalMethods[$result]))) {
+                $this->lines[$at] = "let $id: Value = {";
+                $this->lines[] = "$result };";
+                if ($result==='Null') $id = 'Null';
+            } else $id = $result;
+        }
         $given = $this->pageReturn[2];
         $this->givenPage = null;
         if (array_filter($given)) {
