@@ -99,9 +99,9 @@ trait BrowserLateVisits
         return [$lines[$at],...array_values(array_diff_key($lines,$roles))];
     }
 
-    // A property, or a value that only has its type checked.
+    // A property, a value that only has its type checked, the clock or a text as JSON: a wait that starts once the page is open.
     private static function readsOnly(string $symbol): bool
     {
-        return preg_match('/^(?:\$args\[0\](?:->\w+)+|\(static fn\([^$]*\$v\) => \$v\)\(\$args\[0\]\)|\$args\[0\]\[\$args\[1\]\]|iteration\(\$args\[0\]\)|\\\\?(?:count|array_values|array_keys)\(\$args\[0\]\)|context\(\)|contextAssertions\(\)|\(contextAssertions\(\) - \$args\[0\]\))$/D',$symbol)===1;
+        return preg_match('/^(?:\$args\[0\](?:->\w+)+|\(static fn\([^$]*\$v\) => \$v\)\(\$args\[0\]\)|\$args\[0\]\[\$args\[1\]\]|iteration\(\$args\[0\]\)|\\\\?(?:count|array_values|array_keys)\(\$args\[0\]\)|context\(\)|\\\\?(?:microtime|hrtime|time)\((?:\$args\[0\])?\)|\\\\?json_encode\(\$args\[0\](?:, \$args\[1\])?\)|contextAssertions\(\)|\(contextAssertions\(\) - \$args\[0\]\))$/D',$symbol)===1;
     }
 }

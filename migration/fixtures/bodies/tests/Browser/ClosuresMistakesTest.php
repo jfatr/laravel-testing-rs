@@ -50,3 +50,9 @@ it('expects another row by another name of the test', function () {
     };
     $sees($page);
 });
+it('expects another text in the closure of a key', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $this->walks($page, [['name' => 'first'], ['name' => 'last']], ['last' => function ($page) {
+        $page->assertSee('Lamp');
+    }]);
+});

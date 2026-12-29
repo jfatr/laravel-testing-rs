@@ -63,3 +63,26 @@ it('calls the test by another name in a closure', function () {
     $sees($page);
     expect($test->total($page))->toBe('0');
 });
+it('chooses a closure by its key', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    $notes = function ($page, string $name): void {
+        $page->script('document.body.append('.json_encode("noted $name ").')');
+    };
+    $steps = [['name' => 'first'], ['name' => 'second', 'kind' => 'note'], ['name' => 'third', 'kind' => 'other'], ['name' => 'note', 'kind' => 'first']];
+    expect($this->walks($page, $steps, [
+        'first' => function ($page) {
+            $page->assertDontSee('noted second')->assertDontSee('noted note');
+        },
+        'note' => $notes,
+    ]))->toBe(['first', 'second', 'third alone', 'note']);
+    $page->assertSee('noted second')->assertSee('noted note')->assertDontSee('noted first');
+});
+it('has no closure for some values', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    [$one, $other] = [trim(' with one '), trim(' none ')];
+    $handlers = ! str_starts_with($one, 'with') ? [] : ['step' => fn ($page) => $page->assertSeeIn('#total', '0')];
+    $without = str_starts_with($other, 'with') ? ['step' => fn ($page) => $page->assertSee('Lamp')] : [];
+    expect($this->walks($page, [['name' => 'step']], handlers: $handlers))->toBe(['step']);
+    expect($this->walks($page, [['name' => 'step']], $without))->toBe(['step alone']);
+    expect($this->walks($page, [['name' => 'step']]))->toBe(['step alone']);
+});

@@ -302,6 +302,14 @@ A `try` with the page runs in Rust with its `catch` and `finally`. A failed step
 the page is PHPUnit's `ExpectationFailedException` there, as in Pest, so a `catch` of
 `RuntimeException` takes it. A step that the engine can't run fails the test, whatever encloses it.
 
+`collect($rows)->map(fn ($row) => $this->textOf($page, $row))` is a loop in Rust. An array of closures that the test
+gives to a method, chosen by a key, is one branch for each. A wait whose closure tries `Bus::assertDispatched()` runs
+here too. A private property of the test case is read and written in PHP, where it is.
+
+Two things stop the test when it runs, with `needs PHP` and the line, and not when it is translated: the page given
+to an object that the test case keeps, and a helper that takes Playwright's own page (`$page->page()->context()`)
+behind an early return, such as a recorder that only some runs turn on.
+
 These keep the whole body in PHP: a method that calls itself, a `return` inside a `finally`, a
 `try` whose test skips itself, a page that one branch opens and the test uses later, and `on()`,
 `inDarkMode()` and the other options of a browser context.
@@ -322,10 +330,13 @@ A project declares these in its [names file](#initial-frontend-visits-roles-and-
   `*` is one label. PHP computes the URL, and the browser goes to that host, so the application
   sees the tenant. It has to be `http`, at the port of the case's server, which `config('app.url')`
   has. Any other host or port fails the test. Names under `localhost` need no DNS.
+  A host with a port, such as `*.app.localhost:3000` or `*.app.localhost:*`, is another server of the project: its
+  own frontend. The browser goes there with the URL that PHP computes, and `frontendUrl`, `signInThroughFrontend` and
+  the like are then written in Rust like any other method, without `PEST_FRONTEND_URL` and without a role adapter.
 - `sign_in_roles`: the methods that sign in with a page and a user, which the
   [role adapter](#initial-frontend-visits-roles-and-browser-fakes) does with the address of
   that user. One that isn't listed is written in Rust like any other method. `signInThroughFrontend`
-  and `signInThroughFrontendUi` are always of the list.
+  and `signInThroughFrontendUi` are of the list unless the project has a frontend of its own.
 - `sign_in_parameters`: how the project calls the two parameters.
 - `sign_in_default`: the method of the test case that gives the user when a test leaves it out.
   Without it, the default is what the sign-in method assigns in its first statement, such as

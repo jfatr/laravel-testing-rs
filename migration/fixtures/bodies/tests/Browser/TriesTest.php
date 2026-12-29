@@ -46,3 +46,10 @@ it('gives an exception to the try of the test', function () {
     expect($said)->toBe('never saw [Lamp]');
     $page->assertTitle('');
 });
+it('goes on with the next one from a catch', function () {
+    $page = visit('/orders')->assertSee('Orders');
+    expect($this->firstOf($page, 'Lamp', 'Orders', 'Chair'))->toBe('Orders');
+    $page->assertTitle('..');
+    expect($this->firstOf($page, 'Lamp', 'Chair'))->toBeNull();
+    $page->assertTitle('....');
+});
