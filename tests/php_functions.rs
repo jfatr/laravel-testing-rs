@@ -959,6 +959,9 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("range($a, $b, -1)", "ii"),
     ("strcasecmp($a, $b)", "bb"),
     ("strncasecmp($a, $b, 2)", "bb"),
+    ("mb_strtoupper($a)", "b"),
+    ("mb_strtolower($a)", "b"),
+    ("strtr($a, ['a' => 'b'])", "b"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.

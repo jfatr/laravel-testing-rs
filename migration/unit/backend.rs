@@ -3484,7 +3484,8 @@ pub mod rust_backend {
 
     pub fn string(value: &Value) -> Result<String> {
         match value {
-            Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+            // Another letter in the place of a byte would be a wrong answer.
+            Text(bytes) => Ok(std::str::from_utf8(bytes).map_err(|_| "needs PHP (a text that isn't UTF-8)")?.to_owned()),
             Int(number) => Ok(number.to_string()),
             Float(number) => Ok(php_float(*number)),
             Bool(true) => Ok("1".into()),
