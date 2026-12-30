@@ -1363,6 +1363,37 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString(); })()", None),
     ("(function () { $a = \\Illuminate\\Support\\Facades\\Date::parse('2026-01-31'); $a->subDays(2); return $a->toDateString(); })()", None),
     ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $b->addDay(); return $a->toDateString(); })()", None),
+    // A collection is an object: true also when it is empty, and no array.
+    ("is_array(collect([]))", Some("false")),
+    ("is_object(collect([1]))", Some("true")),
+    ("empty(collect([]))", Some("false")),
+    ("!collect([])", Some("false")),
+    ("collect([]) ? 1 : 0", Some("1")),
+    ("collect([]) && true", Some("true")),
+    ("(function () { $a = collect([]); return is_array($a) || !$a; })()", Some("false")),
+    ("collect([1])->map(fn ($v) => $v) instanceof \\Illuminate\\Support\\Collection", Some("true")),
+    ("is_array(collect([1])->all())", Some("true")),
+    ("collect([1]) === [1]", Some("false")),
+    ("collect([1]) == [1]", Some("false")),
+    ("collect([]) ?: 'none'", Some("[]")),
+    ("collect([1]) === collect([1])", None),
+    // A date is an object too, whose JSON is another text; the end of a day has microseconds.
+    ("is_string(\\Carbon\\Carbon::parse('2026-07-12'))", Some("false")),
+    ("is_object(\\Carbon\\Carbon::parse('2026-07-12'))", Some("true")),
+    ("json_encode(\\Carbon\\Carbon::parse('2026-07-12 10:00:00'))", Some(r#""\"2026-07-12T10:00:00.000000Z\"""#)),
+    ("\\Carbon\\Carbon::parse('2026-07-12') === '2026-07-12 00:00:00'", Some("false")),
+    ("\\Carbon\\Carbon::parse('2026-07-12') instanceof \\DateTimeInterface", Some("true")),
+    ("\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->toJSON()", Some(r#""2026-07-12T23:59:59.999999Z""#)),
+    ("\\Carbon\\Carbon::parse('2026-07-12')->endOfMonth()->format('H:i:s.u')", Some(r#""23:59:59.999999""#)),
+    ("\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->toDateTimeString()", Some(r#""2026-07-12 23:59:59""#)),
+    ("\\Carbon\\Carbon::parse('2026-07-12')->diffInHours(\\Carbon\\Carbon::parse('2026-07-12')->endOfDay())", Some("23.99999999972222")),
+    ("\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->eq('2026-07-12 23:59:59')", Some("false")),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-07-12')->endOfDay(); return $a->gt('2026-07-12 23:59:59'); })()", Some("true")),
+    ("json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12')])", None),
+    ("\\Carbon\\Carbon::parse('2026-07-12') === \\Carbon\\Carbon::parse('2026-07-12')", None),
+    // Carbon divides from one unit to the next, and each division rounds.
+    ("\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')->diffInHours('1999-12-31 23:59:59')", Some("-232272.00027777752")),
+    ("\\Carbon\\Carbon::parse('2026-01-01')->diffInWeeks('2026-02-02 07:03:11')", Some("4.613411044973545")),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.

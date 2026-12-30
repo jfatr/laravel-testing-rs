@@ -6011,6 +6011,19 @@ pub mod rust_backend {
     const CHANGED: &str = " changed";
     const SAME_DATE: &str = " same date";
     const FIXED: &str = " fixed";
+    /// What a variable has: an object that is a text or an array here.
+    const MADE: &str = " made";
+
+    /// An object of PHP that the evaluator has as its text or its array, as far as the expression says so.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Made {
+        Date,
+        /// The last moment of a day or of another unit, whose microseconds the text leaves out.
+        End,
+        Collection,
+        /// An array that has a date.
+        Dates,
+    }
 
     impl Scope {
         /// `$users->map->only('id')`: Laravel calls the collection's method with a function that reads this of each item.
@@ -6204,7 +6217,8 @@ pub mod rust_backend {
                     Stmt::If(branches, otherwise) => {
                         let mut taken = false;
                         for (condition, body) in branches {
-                            if self.eval(condition)?.truthy() {
+                            let asked = self.eval(condition)?;
+                            if self.holds(condition, &asked) {
                                 taken = true;
                                 match self.run(body)? {
                                     Flow::Next => {}
@@ -6334,6 +6348,74 @@ pub mod rust_backend {
             Ok(())
         }
 
+        fn made(&self, expression: &Expr) -> Option<Made> {
+            const ANOTHER: [&str; 20] = [
+                "all", "average", "avg", "contains", "containsStrict", "count", "doesntContain", "every", "first", "firstWhere", "get", "has", "hasAny", "implode", "join", "last", "max", "min", "pipe", "pull",
+            ];
+            const MORE: [&str; 18] = [
+                "isEmpty", "isNotEmpty", "containsOneItem", "firstOrFail", "median", "mode", "percentage", "pop", "random", "reduce", "search", "shift", "sole", "some", "sum", "toArray", "toJson", "value",
+            ];
+            let is_date = |class: &str| matches!(short(class), "Carbon" | "CarbonImmutable" | "Date");
+            Some(match expression {
+                Expr::Variable(name) => match self.locals.iter().find(|(local, _)| local.strip_suffix(MADE) == Some(name))?.1 {
+                    Int(0) => Made::Date,
+                    Int(1) => Made::End,
+                    Int(2) => Made::Collection,
+                    _ => Made::Dates,
+                },
+                Expr::Assign(_, given) => self.made(given)?,
+                Expr::Call(name, _) => match name.trim_start_matches('\\') {
+                    "now" | "today" => Made::Date,
+                    "collect" => Made::Collection,
+                    _ => return None,
+                },
+                Expr::Static(class, name, _) if is_date(class) && matches!(name.as_str(), "parse" | "now" | "today" | "tomorrow" | "yesterday" | "createFromDate" | "createFromTimestamp") => Made::Date,
+                Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "make" | "times" | "range" | "wrap" | "empty") => Made::Collection,
+                Expr::Array(items) if items.iter().any(|(_, item, _)| matches!(self.made(item), Some(Made::Date | Made::End | Made::Dates))) => Made::Dates,
+                Expr::Method(object, name, ..) => match self.made(object)? {
+                    Made::Collection if !ANOTHER.contains(&name.as_str()) && !MORE.contains(&name.as_str()) => Made::Collection,
+                    Made::Date | Made::End if name.starts_with("endOf") => Made::End,
+                    Made::Date | Made::End if name.starts_with("startOf") || name.starts_with("setTime") && name != "setTimezone" => Made::Date,
+                    date @ (Made::Date | Made::End) if ["add", "sub", "set"].iter().any(|start| name.starts_with(start)) || matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable") => date,
+                    _ => return None,
+                },
+                _ => return None,
+            })
+        }
+
+        /// Whether PHP takes a value for true: a collection is one also when it is empty.
+        fn holds(&self, expression: &Expr, value: &Value) -> bool {
+            value.truthy() || self.made(expression) == Some(Made::Collection)
+        }
+
+        /// The last moment of a unit with its microseconds, for what reads them.
+        fn to_the_end(&self, expression: &Expr, value: Value) -> Value {
+            match value {
+                Text(date) if self.made(expression) == Some(Made::End) && date.len() == 19 => Text([&date[..], b".999999"].concat()),
+                value => value,
+            }
+        }
+
+        /// What a function asks of an object that is a text or an array here, when that answers another thing.
+        fn of_object(&self, name: &str, args: &[Expr], value: &Value) -> Result<Option<Value>> {
+            let Some(made) = args.first().and_then(|arg| self.made(arg)).filter(|_| *value != Null) else { return Ok(None) };
+            let name = name.trim_start_matches('\\');
+            Ok(match (name, made) {
+                ("is_object", Made::Dates) => None,
+                ("is_object", _) => Some(Bool(true)),
+                ("is_string" | "is_scalar", Made::Date | Made::End) | ("is_array", Made::Collection) => Some(Bool(false)),
+                ("gettype", Made::Date | Made::End | Made::Collection) => Some(text("object")),
+                ("json_encode", Made::Date | Made::End) if args.len() == 1 => {
+                    let date = method(&self.to_the_end(&args[0], value.clone()), &Expr::Literal(Null), "toJSON", Vec::new())?;
+                    Some(function("json_encode", vec![date])?)
+                }
+                ("json_encode" | "serialize" | "var_export" | "get_debug_type" | "get_class" | "print_r", Made::Date | Made::End | Made::Dates) | ("serialize" | "var_export" | "get_debug_type" | "get_class" | "print_r", Made::Collection) => {
+                    return Err(format!("needs PHP ({name}() of an object that the evaluator has as its value)").into());
+                }
+                _ => None,
+            })
+        }
+
         /// Whether a method like addDay() changes the date that an expression gives, or makes another one.
         fn changes(&self, date: &Expr) -> bool {
             let of_laravel = || !language::constant("now() is immutable").is_some_and(|fixed| fixed.truthy());
@@ -6398,7 +6480,7 @@ pub mod rust_backend {
                 Expr::Variable(name) if name != "this" => {
                     self.locals.retain(|(local, other)| match local.strip_suffix(SAME_DATE) {
                         Some(local) => local != name && *other != text(name),
-                        None => ![CHANGED, FIXED].iter().any(|note| local.strip_suffix(note) == Some(name)),
+                        None => ![CHANGED, FIXED, MADE].iter().any(|note| local.strip_suffix(note) == Some(name)),
                     });
                     self.locals.retain(|(local, _)| !(local.ends_with(NEXT_KEY) && local.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('['))));
                     match self.locals.iter_mut().find(|(local, _)| local == name) {
@@ -6556,7 +6638,11 @@ pub mod rust_backend {
                 Expr::Assign(target, value) => {
                     let given = value;
                     let value = self.eval(given)?;
+                    let made = self.made(given);
                     self.assign(target, value.clone())?;
+                    if let (Expr::Variable(name), Some(made), true) = (&**target, made, value != Null) {
+                        self.locals.push((format!("{name}{MADE}"), Int(made as i64)));
+                    }
                     if let (Expr::Variable(name), Text(date)) = (&**target, &value) {
                         if date.first().is_some_and(u8::is_ascii_digit) {
                             self.note_date(name, given);
@@ -6604,6 +6690,7 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Ternary(condition, then, otherwise) => {
+                    let asked = condition;
                     let condition = match (self.eval(condition), then) {
                         // `$module instanceof Module ? $module->value : $module` of what may be a case or its value: the
                         // answer is known when it's the same for both.
@@ -6616,7 +6703,7 @@ pub mod rust_backend {
                         }
                         (condition, _) => condition?,
                     };
-                    match (condition.truthy(), then) {
+                    match (self.holds(asked, &condition), then) {
                         (true, Some(then)) => self.eval(then)?,
                         (true, None) => condition,
                         (false, _) => self.eval(otherwise)?,
@@ -6816,13 +6903,23 @@ pub mod rust_backend {
                         return method(&target, object, name, Vec::new());
                     }
                     let own = plain_object(&target).and_then(|(class, _)| language::parameters(&class, name));
+                    let sources = args;
                     #[cfg(rust_data)]
                     let own = if target == Object(u64::MAX) && args.iter().any(|arg| matches!(arg, Expr::Named(..))) { data::case_parameters(name) } else { own };
                     let args: Vec<Value> = match own {
                         Some(function) => self.eval_for(args, Some(&function), &callee)?,
                         None => self.eval_named(args, &callee)?,
                     };
-                    let value = method(&target, object, name, args)?;
+                    // The microseconds of the last moment of a day, for the methods that read them.
+                    let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max"];
+                    let (read, args) = if reads.iter().any(|start| name.starts_with(start)) && !matches!(name.as_str(), "toImmutable" | "toMutable") {
+                        let sources = if sources.len() == args.len() { sources.as_slice() } else { &[] };
+                        let args = args.into_iter().enumerate().map(|(at, arg)| if let Some(source) = sources.get(at) { self.to_the_end(source, arg) } else { arg }).collect();
+                        (self.to_the_end(object, target.clone()), args)
+                    } else {
+                        (target.clone(), args)
+                    };
+                    let value = method(&read, object, name, args)?;
                     self.note_change(object, name, &target, &value);
                     value
                 }
@@ -6853,7 +6950,7 @@ pub mod rust_backend {
                 // empty($x): as !isset($x) || !$x.
                 Expr::Call(name, args) if name == "empty" && args.len() == 1 => {
                     let value = self.eval(&Expr::Binary("??", Box::new(args[0].clone()), Box::new(Expr::Literal(Null))))?;
-                    Bool(!value.truthy())
+                    Bool(!self.holds(&args[0], &value))
                 }
                 Expr::Call(name, args) if name == "__unset" => {
                     for target in args {
@@ -6918,9 +7015,16 @@ pub mod rust_backend {
                     };
                     Bool(match &value {
                         Callback(_) => short(&class) == "Closure",
-                        _ => match model(&value) {
-                            Some(found) => named(&found.class),
-                            None => plain_object(&value).is_some_and(|(actual, _)| named(&actual) || language::is_kind(&actual, &class)),
+                        _ => match (model(&value), self.made(&args[0]).filter(|_| value != Null)) {
+                            (Some(found), _) => named(&found.class),
+                            (None, Some(Made::Collection)) => matches!(short(&class), "Collection" | "Enumerable" | "Arrayable" | "Jsonable" | "Countable" | "ArrayAccess" | "Traversable" | "IteratorAggregate" | "JsonSerializable"),
+                            (None, Some(Made::Date | Made::End)) => match (short(&class), self.changes(&args[0])) {
+                                ("DateTimeInterface" | "CarbonInterface" | "JsonSerializable" | "Stringable", _) => true,
+                                ("CarbonImmutable" | "DateTimeImmutable", fixed) => !fixed,
+                                ("Carbon" | "DateTime", changes) => changes,
+                                _ => false,
+                            },
+                            (None, _) => plain_object(&value).is_some_and(|(actual, _)| named(&actual) || language::is_kind(&actual, &class)),
                         },
                     })
                 }
@@ -6992,11 +7096,17 @@ pub mod rust_backend {
                     result
                 }
                 Expr::Call(name, args) => {
+                    let sources = args;
                     let written = if helper(name).is_none() { php_function(name)? } else { None };
                     let args: Vec<Value> = match &written {
                         Some(function) => self.eval_for(args, Some(function), helper_name(name))?,
                         None => self.eval_named(args, helper_name(name))?,
                     };
+                    if let (None, Some(value)) = (&written, args.first()) {
+                        if let Some(answer) = self.of_object(name, sources, value)? {
+                            return Ok(answer);
+                        }
+                    }
                     match written {
                         Some(closure) => {
                             let id = STATE.with_borrow_mut(|state| {
@@ -7069,13 +7179,36 @@ pub mod rust_backend {
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
                     // && and || stop at the left operand, as PHP does.
-                    if *op == "&&" && !left.truthy() {
+                    if *op == "&&" && !self.holds(left_of, &left) {
                         return Ok(Bool(false));
                     }
-                    if *op == "||" && left.truthy() {
+                    if *op == "||" && self.holds(left_of, &left) {
                         return Ok(Bool(true));
                     }
                     let right = self.eval(right)?;
+                    if matches!(*op, "&&" | "||") {
+                        return Ok(Bool(self.holds(right_of, &right)));
+                    }
+                    let object = |made: Option<Made>| made.is_some_and(|made| made != Made::Dates);
+                    let (made, other) = (object(self.made(left_of)), object(self.made(right_of)));
+                    if matches!(*op, "===" | "!==") && (made || other) && left == right {
+                        return match (left_of, right_of) {
+                            (Expr::Variable(one), Expr::Variable(other)) if one == other => Ok(Bool(*op == "===")),
+                            // What is written in the test is no object.
+                            (Expr::Literal(_) | Expr::Array(_), _) | (_, Expr::Literal(_) | Expr::Array(_)) => Ok(Bool(*op == "!==")),
+                            _ => Err("needs PHP (whether two objects are the same one)".into()),
+                        };
+                    }
+                    if matches!(*op, "==" | "!=") && made != other && matches!((&left, &right), (Array(_), Array(_))) {
+                        return match (left_of, right_of) {
+                            (Expr::Array(_), _) | (_, Expr::Array(_)) => Ok(Bool(*op == "!=")),
+                            _ => Err("needs PHP (a collection and what may be an array)".into()),
+                        };
+                    }
+                    let (left, right) = match *op {
+                        "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" => (self.to_the_end(left_of, left), self.to_the_end(right_of, right)),
+                        _ => (left, right),
+                    };
                     match *op {
                         "." if [&left, &right].iter().any(|side| language::stringable(side).is_some()) => text(&(string(&left)? + &string(&right)?)),
                         "." => Text([left.concat_bytes()?, right.concat_bytes()?].concat()),
@@ -7090,8 +7223,6 @@ pub mod rust_backend {
                         }
                         "==" => Bool(loosely_equal(&left, &right).ok_or("a loose comparison")?),
                         "!=" => Bool(!loosely_equal(&left, &right).ok_or("a loose comparison")?),
-                        "&&" => Bool(left.truthy() && right.truthy()),
-                        "||" => Bool(left.truthy() || right.truthy()),
                         "+" => left.binary("plus", right)?,
                         "-" => left.binary("minus", right)?,
                         "*" => match (&left, &right) {
@@ -7124,7 +7255,10 @@ pub mod rust_backend {
                         other => return Err(format!("the operator {other}").into()),
                     }
                 }
-                Expr::Not(value) => Bool(!self.eval(value)?.truthy()),
+                Expr::Not(value) => {
+                    let found = self.eval(value)?;
+                    Bool(!self.holds(value, &found))
+                }
                 Expr::Lambda(params, body) => {
                     let closure = Closure { params: params.clone(), body: (**body).clone(), captured: self.locals.clone() };
                     STATE.with_borrow_mut(|state| {
@@ -7358,7 +7492,7 @@ pub mod rust_backend {
             locals.push((param.name.clone(), value));
         }
         // What is known of a variable outside says nothing of a parameter with its name.
-        let of_parameter = |local: &str| closure.params.iter().any(|param| [CHANGED, SAME_DATE, FIXED].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
+        let of_parameter = |local: &str| closure.params.iter().any(|param| [CHANGED, SAME_DATE, FIXED, MADE].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
         locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body);
