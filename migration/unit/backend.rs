@@ -5395,7 +5395,7 @@ pub mod rust_backend {
                 return Ok(Expr::Negate(Box::new(self.unary()?)));
             }
             if self.eat("+") {
-                return Ok(Expr::Binary("+", Box::new(Expr::Literal(Int(0))), Box::new(self.unary()?)));
+                return Ok(Expr::Negate(Box::new(Expr::Negate(Box::new(self.unary()?)))));
             }
             if self.eat("~") {
                 return Ok(Expr::Binary("^", Box::new(self.unary()?), Box::new(Expr::Literal(Int(-1)))));
@@ -6428,7 +6428,7 @@ pub mod rust_backend {
             let name = name.trim_start_matches('\\');
             Ok(match (name, made) {
                 ("is_object", Made::Dates) => None,
-                ("is_object", _) => Some(Bool(true)),
+                ("is_object", _) | ("(bool)" | "(boolean)" | "boolval", Made::Collection) => Some(Bool(true)),
                 ("is_string" | "is_scalar", Made::Date | Made::End) | ("is_array", Made::Collection) => Some(Bool(false)),
                 ("gettype", Made::Date | Made::End | Made::Collection) => Some(text("object")),
                 ("(string)" | "strval", Made::Date | Made::End) => match value {
@@ -8114,7 +8114,7 @@ pub mod rust_backend {
             ("data_get", [target, Null, rest @ ..]) if rest.len() <= 1 => target.clone(),
             ("data_get", [target, path, rest @ ..]) if rest.len() <= 1 => match model_path(target, &string(path)?.split('.').collect::<Vec<_>>())? {
                 // The default is for what isn't there: a null that is there stays.
-                Null if rest.iter().all(|default| *default == Null) || matches!(target, Array(_)) && language::static_call("Arr", "has", &[target.clone(), path.clone()])? == Some(Bool(true)) => Null,
+                Null if rest.iter().all(|default| *default == Null) || matches!(target, Array(_)) && language::is_there(target, &string(path)?)? => Null,
                 Null => language::function("value", rest)?.unwrap_or(Null),
                 found => found,
             },

@@ -618,6 +618,18 @@ pub(super) fn undot(value: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Whether an array has what data_get() reads at a path: each part of it is a key.
+pub(super) fn is_there(target: &Value, path: &str) -> Result<bool> {
+    let mut found = target;
+    for key in path.split('.') {
+        match entry(found, &array_key(&text(key))?)? {
+            Some(next) if matches!(found, Array(_)) => found = next,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Arr::forget() of one key: itself, or the path that its dots say.
 pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
     let Array(items) = value else { return Ok(value.clone()) };
@@ -1121,6 +1133,8 @@ fn formatted(format: &[u8], values: &[Value]) -> Result<Vec<u8>> {
                 if !number.is_finite() || places > 50 {
                     return Err("sprintf() of this number".into());
                 }
+                // The zero below zero has no sign here.
+                let number = number + 0.0;
                 if matches!(kind, b'f' | b'F') {
                     format!("{number:.places$}").into_bytes()
                 } else {
@@ -2239,6 +2253,10 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         // Arr::get() of one type: PHP throws at another.
         ("Arr", "array" | "string" | "integer" | "float" | "boolean", [Array(_), path, rest @ ..]) if rest.len() <= 1 => {
             let found = static_call(class, "get", args)?.unwrap_or(Null);
+            let is_own = |value: &Value| matches!((name, value), ("array", Array(_)) | ("string", Text(_)) | ("integer", Int(_)) | ("float", Float(_)) | ("boolean", Bool(_)) | (_, Null | Callback(_)));
+            if !rest.iter().all(is_own) {
+                return Err(format!("needs PHP (Arr::{name}() with a default of another type)").into());
+            }
             match (name, &found) {
                 ("array", Array(_)) | ("string", Text(_)) | ("integer", Int(_)) | ("float", Float(_)) | ("boolean", Bool(_)) => found,
                 _ => return Err(format!("Arr::{name}() of {}, for which PHP throws", shown(&found)).into()),

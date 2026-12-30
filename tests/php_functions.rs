@@ -962,6 +962,8 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("mb_strtoupper($a)", "b"),
     ("mb_strtolower($a)", "b"),
     ("strtr($a, ['a' => 'b'])", "b"),
+    ("sprintf('%.2f|%e|%05.1F|%s', $a * 0.0, $a * 0.0, $a * 0.0, $a * 0.0)", "m"),
+    ("+$a", "m"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.
@@ -1425,6 +1427,12 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("\\Carbon\\Carbon::parse('2026-03-29 02:30', 'Europe/Madrid')->getTimestamp()", Some("1774747800")),
     ("\\Carbon\\Carbon::parse('2026-10-28 02:30:01.5', 'Europe/Madrid')->utc()", None),
     ("\\Carbon\\Carbon::parse('2026-10-28 02:30', 'Europe/Madrid') < \\Carbon\\Carbon::parse('2026-10-28 02:00')", None),
+    // A few more that the second replay found.
+    ("data_get(['x.y' => 1], 'x.y', 'd')", Some(r#""d""#)),
+    ("boolval(collect([]))", Some("true")),
+    ("(bool) collect([])", Some("true")),
+    ("sprintf('%.2f', -0.0)", Some(r#""0.00""#)),
+    ("\\Illuminate\\Support\\Arr::integer([1, 0], '1', 'a')", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
