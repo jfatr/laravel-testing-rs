@@ -1339,6 +1339,10 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
 fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Result<Option<Value>> {
     let Some((_, _, source)) = crate::factories::SCOPES.iter().find(|(class, name, _)| *class == info.class && *name == scope) else { return Ok(None) };
     let given = std::iter::once(query.clone()).chain(args.iter().cloned()).collect();
+    // A helper `Task::scopeOpen` answers with the condition that the application in Rust has for it.
+    if let Some(answer) = scope.strip_prefix("scope:").and_then(|name| helper(&format!("{}::scope{}{}", short(info.class), name[..1].to_ascii_uppercase(), &name[1..]))) {
+        return answer(given).map(Some);
+    }
     let made = php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
         if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
     })?;
@@ -3275,6 +3279,8 @@ pub mod objects {
             Expr::Property(..) => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
+            // `->pluck('tags', 'name')->get('one')`: the column as each item has it.
+            Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
             Expr::Method(_, name, args, _) if is_array && name == "get" && args.first().is_some_and(|key| !matches!(key, Expr::Array(_))) && !value.is_list() => Kind::Plain,
             Expr::Method(_, name, ..) if is_array => {
