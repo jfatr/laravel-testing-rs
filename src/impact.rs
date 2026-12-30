@@ -626,14 +626,24 @@ pub struct Graph {
     psr4: Vec<(String, String)>,
     /// file → the files it reaches.
     edges: BTreeMap<String, BTreeSet<String>>,
-    /// The wiring files that name each file.
-    wired: HashMap<String, BTreeSet<String>>,
+    /// The files that some wiring file names.
+    wired: HashSet<String>,
     tests: BTreeSet<String>,
     /// The tests whose code reads files, themselves or through a helper of tests/.
     readers: BTreeSet<String>,
     /// Every string of each file, for the changed files that are not PHP.
     strings: HashMap<String, Vec<String>>,
 }
+
+/// The folders of the graph besides those that composer.json gives to classes, and tests/.
+const GRAPH_DIRS: [&str; 6] = [
+    "routes/",
+    "config/",
+    "bootstrap/",
+    "database/",
+    "resources/views/",
+    "lang/",
+];
 
 /// Configuration, providers, bootstrap, routes, migrations, seeders: Laravel reads them on every boot.
 fn is_wiring(file: &str) -> bool {
@@ -694,25 +704,15 @@ impl Graph {
             root: root.to_path_buf(),
             psr4,
             edges: BTreeMap::new(),
-            wired: HashMap::new(),
+            wired: HashSet::new(),
             tests: tests.iter().cloned().collect(),
             readers: BTreeSet::new(),
             strings: HashMap::new(),
         };
         let mut files: Vec<String> = Vec::new();
         let mut dirs: BTreeSet<String> = graph.psr4.iter().map(|(_, dir)| dir.clone()).collect();
-        dirs.extend(
-            [
-                "routes/",
-                "config/",
-                "bootstrap/",
-                "database/",
-                "resources/views/",
-                "lang/",
-                "tests/",
-            ]
-            .map(String::from),
-        );
+        dirs.extend(GRAPH_DIRS.map(String::from));
+        dirs.insert("tests/".into());
         for dir in &dirs {
             collect(root, &root.join(dir), &mut files);
         }
@@ -738,30 +738,26 @@ impl Graph {
             .filter(|file| file.starts_with("resources/views/"))
             .map(String::as_str)
             .collect();
-        let lang_files: BTreeMap<String, Vec<String>> = {
-            let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for file in known
-                .iter()
-                .filter(|file| file.starts_with("lang/") && file.ends_with(".php"))
+        let mut lang_files: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for file in &known {
+            // lang/es/policies.php → policies; lang/vendor/x/es/y.php is left out.
+            if let ["lang", _, name] = file.split('/').collect::<Vec<_>>()[..]
+                && name.ends_with(".php")
             {
-                // lang/es/policies.php → policies; lang/vendor/x/es/y.php is left out.
-                let parts: Vec<&str> = file.split('/').collect();
-                if parts.len() == 3 {
-                    map.entry(parts[2].trim_end_matches(".php").to_string())
-                        .or_default()
-                        .push(file.clone());
-                }
+                let group = name.trim_end_matches(".php");
+                lang_files.entry(group).or_default().push(file);
             }
-            map
-        };
+        }
         let commands = commands(&parsed);
         let schemas = schemas(&parsed, &known);
         for (file, result) in &parsed {
-            let mut targets: BTreeSet<String> = BTreeSet::new();
-            for class in &result.classes {
-                if let Some(target) = graph.class_file(class, &known) {
-                    targets.insert(target);
-                }
+            let mut targets: BTreeSet<String> = result
+                .classes
+                .iter()
+                .filter_map(|class| graph.class_file(class, &known))
+                .collect();
+            if is_wiring(file) {
+                graph.wired.extend(targets.iter().cloned());
             }
             for text in &result.strings {
                 if let Some(view) = view_file(text, &views) {
@@ -772,7 +768,7 @@ impl Graph {
                     && !text.contains(char::is_whitespace)
                     && let Some(found) = lang_files.get(group)
                 {
-                    targets.extend(found.iter().cloned());
+                    targets.extend(found.iter().map(|file| file.to_string()));
                 }
                 if let Some(command) = text.split_whitespace().next()
                     && let Some(found) = commands.get(command)
@@ -791,11 +787,6 @@ impl Graph {
                     .insert(file.clone());
             }
             if is_wiring(file) {
-                for class in &result.classes {
-                    if let Some(target) = graph.class_file(class, &known) {
-                        graph.wired.entry(target).or_default().insert(file.clone());
-                    }
-                }
                 let link = |from: &str, to: &[String], graph: &mut Graph| {
                     let Some(from) = graph.class_file(from, &known) else {
                         return;
@@ -809,14 +800,11 @@ impl Graph {
                     }
                 };
                 for statement in &result.statements {
-                    let unique: Vec<String> = statement
+                    let known: BTreeSet<&String> = statement
                         .iter()
                         .filter(|class| graph.class_file(class, &known).is_some())
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
                         .collect();
-                    if (2..=4).contains(&unique.len()) {
+                    if (2..=4).contains(&known.len()) {
                         link(&statement[0], &statement[1..], &mut graph);
                     }
                 }
@@ -1096,7 +1084,7 @@ impl Graph {
                 }
             }
             if reached == 0 && !placed {
-                let why = if seen.iter().any(|file| self.wired.contains_key(*file)) {
+                let why = if seen.iter().any(|file| self.wired.contains(*file)) {
                     "the wiring names it but no test reaches it"
                 } else {
                     "no test reaches it"
@@ -1111,16 +1099,7 @@ impl Graph {
         self.psr4
             .iter()
             .any(|(_, dir)| file.starts_with(dir.as_str()))
-            || [
-                "routes/",
-                "config/",
-                "bootstrap/",
-                "database/",
-                "resources/views/",
-                "lang/",
-            ]
-            .iter()
-            .any(|dir| file.starts_with(dir))
+            || GRAPH_DIRS.iter().any(|dir| file.starts_with(dir))
     }
 }
 
@@ -1190,21 +1169,17 @@ fn schemas(
     parsed: &BTreeMap<String, Parsed>,
     known: &HashSet<String>,
 ) -> HashMap<String, Vec<String>> {
+    let mut folders: HashMap<&str, Vec<&String>> = HashMap::new();
+    for file in known {
+        let folder = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        folders.entry(folder).or_default().push(file);
+    }
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for (file, result) in parsed {
         if !file.starts_with("app/JsonApi/") || !file.ends_with("Schema.php") {
             continue;
         }
         let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let siblings: Vec<String> = known
-            .iter()
-            .filter(|other| {
-                other
-                    .rsplit_once('/')
-                    .is_some_and(|(parent, _)| parent == dir)
-            })
-            .cloned()
-            .collect();
         let mut types = BTreeSet::new();
         let base = file
             .rsplit('/')
@@ -1239,7 +1214,7 @@ fn schemas(
         for name in types {
             map.entry(name)
                 .or_default()
-                .extend(siblings.iter().cloned());
+                .extend(folders[dir].iter().map(|file| file.to_string()));
         }
     }
     map
