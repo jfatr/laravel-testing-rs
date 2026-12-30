@@ -2,7 +2,7 @@
 //! puts itself in front of rustc for that file: it compiles the runtime once and the tests as some
 //! libraries, at the same time, and then the program that calls them. The file stays as it is, and
 //! without this it compiles whole, as with `cargo test`.
-use crate::suite::{digest, publish, reuse};
+use crate::suite::{digest, hex, publish, reuse};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -599,7 +599,7 @@ impl<'a> Program<'a> {
         for name in &one.externs {
             hash.update(digest(&work.join(format!("lib{name}.rlib")))?.as_bytes());
         }
-        let code = text(hash);
+        let code = hex(&hash.finalize());
         // What the compiler read for this code the last time: its files and variables can change alone.
         let known = cache.join(format!("{}.d", &code[..32]));
         let names = |key: &str| [key[..32].to_owned(), format!("{}.d", &code[..32])];
@@ -661,7 +661,7 @@ impl<'a> Program<'a> {
             let value = env::var_os(name).map(|value| value.into_encoded_bytes());
             hash.update(format!("{name}\0{value:?}\0"));
         }
-        text(hash)
+        hex(&hash.finalize())
     }
 
     fn externs(&self, command: &mut Command, work: &Path, names: &[String]) {
@@ -785,11 +785,6 @@ impl<'a> Program<'a> {
         }
         Ok(fs::write(list, written)?)
     }
-}
-
-fn text(hash: Sha256) -> String {
-    let bytes = hash.finalize();
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn jobs() -> usize {

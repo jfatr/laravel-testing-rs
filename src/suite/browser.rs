@@ -2009,10 +2009,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
         all.push_str(&super::digest(&suite.asset(name))?);
     }
     use sha2::Digest;
-    Ok(sha2::Sha256::digest(all.as_bytes())[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(super::hex(&sha2::Sha256::digest(all)[..8]))
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {

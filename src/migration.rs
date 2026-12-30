@@ -206,10 +206,7 @@ fn translator_digest() -> String {
         hash.update((body.len() as u64).to_le_bytes());
         hash.update(body);
     }
-    hash.finalize()[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::suite::hex(&hash.finalize()[..8])
 }
 
 pub fn extract(root: &Path) -> Result<()> {
@@ -226,10 +223,7 @@ pub fn extract(root: &Path) -> Result<()> {
 /// weeks goes.
 pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let packages: String = Sha256::digest(vendor)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let packages = crate::suite::hex(&Sha256::digest(vendor)[..8]);
     let root = folder.join(format!("{}-{packages}", translator()));
     let compiled = root.join("opcache");
     fs::create_dir_all(&compiled)?;

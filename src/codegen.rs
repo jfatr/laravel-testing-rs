@@ -307,8 +307,7 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
         .status()
         .context("Cannot run curl")?;
     ensure!(status.success(), "cannot download {url}");
-    let digest = Sha256::digest(fs::read(&archive)?);
-    let found: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let found = crate::suite::hex(&Sha256::digest(fs::read(&archive)?));
     ensure!(
         found == sha256,
         "the archive of Forge {FORGE_VERSION} has digest {found}, not {sha256}"
