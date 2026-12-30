@@ -12,15 +12,25 @@ pub mod browser_data {
     thread_local! {
         static HANDLED: Requests = Arc::default();
         static LOCALE: Arc<Mutex<Option<String>>> = Arc::default();
-        /// The log of the case, while the test reads it.
-        static LOG: std::cell::RefCell<Option<(Lines, tracing::subscriber::DefaultGuard)>> = const { std::cell::RefCell::new(None) };
+        /// The configuration of the case's application, by which its lines are told from those of another case.
+        static LOG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     type Line = (String, Value, Value);
-    type Lines = Arc<Mutex<Vec<Line>>>;
 
-    /// What the case's thread writes to the log, in the place of a subscriber that laravel-rust installs for a server.
-    struct Recorder(Lines);
+    /// The lines of the cases that read the log, by the configuration of their application.
+    static LOGS: Mutex<Vec<(usize, Vec<Line>)>> = Mutex::new(Vec::new());
+    static READS_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The subscriber of the whole process, where laravel-rust installs its own for a server: an application logs
+    /// from its tasks too, which run in other threads than their case.
+    struct Recorder;
+
+    /// Whose configuration the running code has: one for each application.
+    fn application() -> Option<usize> {
+        use laravel_core::context::Internals;
+        laravel_core::context::Context::current().map(|context| Arc::as_ptr(context.config()) as usize)
+    }
 
     #[derive(Default)]
     struct Fields(Vec<(&'static str, Value)>);
@@ -59,8 +69,12 @@ pub mod browser_data {
     }
 
     impl tracing::Subscriber for Recorder {
+        fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            if metadata.is_event() && is_of_the_application(metadata.target()) { tracing::subscriber::Interest::sometimes() } else { tracing::subscriber::Interest::never() }
+        }
+
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.is_event() && is_of_the_application(metadata.target())
+            READS_LOGS.load(std::sync::atomic::Ordering::Relaxed) && metadata.is_event() && is_of_the_application(metadata.target())
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -72,6 +86,10 @@ pub mod browser_data {
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
+            let Some(application) = application() else { return };
+            if !locked(&LOGS).iter().any(|(reads, _)| *reads == application) {
+                return;
+            }
             let mut fields = Fields::default();
             event.record(&mut fields);
             let level = match *event.metadata().level() {
@@ -83,7 +101,10 @@ pub mod browser_data {
             let told = |name: &str| fields.0.iter().find(|(field, _)| *field == name).map(|(_, value)| value.clone());
             // A field that is `None` is one that PHP gives as null.
             let context = event.metadata().fields().iter().filter(|field| field.name() != "message").map(|field| (text(field.name()), told(field.name()).unwrap_or(Null)));
-            locked(&self.0).push((level.to_owned(), told("message").unwrap_or_else(|| text("")), Array(context.collect())));
+            let line = (level.to_owned(), told("message").unwrap_or_else(|| text("")), Array(context.collect()));
+            if let Some((_, lines)) = locked(&LOGS).iter_mut().find(|(reads, _)| *reads == application) {
+                lines.push(line);
+            }
         }
 
         fn enter(&self, _: &tracing::span::Id) {}
@@ -93,21 +114,31 @@ pub mod browser_data {
 
     /// Reads the log from now on, until the case ends.
     pub fn logs() -> Result<()> {
-        LOG.with_borrow_mut(|log| {
-            if log.is_none() {
-                let lines = Lines::default();
-                *log = Some((lines.clone(), tracing::subscriber::set_default(Recorder(lines))));
-            }
-        });
+        if LOG.get().is_some() {
+            return Ok(());
+        }
+        static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| tracing::subscriber::set_global_default(Recorder).is_ok());
+        if !*INSTALLED {
+            return Err("needs PHP (the log: the tests have another subscriber of tracing)".into());
+        }
+        let application = application().ok_or("no Rust application is running")?;
+        LOG.set(Some(application));
+        locked(&LOGS).push((application, Vec::new()));
+        READS_LOGS.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     pub fn logged() -> Result<Vec<Line>> {
-        Ok(LOG.with_borrow(|log| log.as_ref().map(|(lines, _)| std::mem::take(&mut *locked(lines))).unwrap_or_default()))
+        let application = LOG.get();
+        Ok(locked(&LOGS).iter_mut().find(|(reads, _)| Some(*reads) == application).map(|(_, lines)| std::mem::take(lines)).unwrap_or_default())
     }
 
     pub fn forget_logs() {
-        LOG.with_borrow_mut(Option::take);
+        if let Some(application) = LOG.take() {
+            let mut logs = locked(&LOGS);
+            logs.retain(|(reads, _)| *reads != application);
+            READS_LOGS.store(!logs.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
