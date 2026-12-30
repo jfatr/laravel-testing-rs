@@ -378,7 +378,7 @@ fn said(rule: &str, field: &str, given: &[(&str, &str)]) -> Result<Option<String
 // --- Requests that no one sends ---------------------------------------------------------
 
 /// `Request::create($uri, $method, $parameters, $cookies, $files, $server, $content)`.
-fn request(args: &[Value]) -> Result<Value> {
+pub fn request(args: &[Value]) -> Result<Value> {
     let given = |at: usize| args.get(at).cloned().unwrap_or(Null);
     if [3, 4].iter().any(|at| !array_items(given(*at)).is_empty()) {
         return Err("needs PHP (Request::create() with cookies or files)".into());
@@ -424,6 +424,7 @@ fn request(args: &[Value]) -> Result<Value> {
         ("sent".into(), sent),
         ("content".into(), if given(6) == Null { text("") } else { given(6) }),
         ("server headers".into(), headers),
+        ("route".into(), Null),
         ("ip".into(), address),
         ("resolver".into(), Null),
     ]))
@@ -465,6 +466,23 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
         ("setUserResolver", [resolver @ Callback(_)]) => {
             set_property(target, "resolver", resolver.clone());
             target.clone()
+        }
+        ("setRouteResolver", [resolver @ Callback(_)]) => {
+            set_property(target, "route", resolver.clone());
+            target.clone()
+        }
+        ("route", wanted) if wanted.len() <= 2 => {
+            let route = match property(properties, "route") {
+                Null => Null,
+                resolver => invoke(resolver, Vec::new())?,
+            };
+            match (wanted, plain_object(&route)) {
+                ([], _) => route,
+                ([name, other @ ..], found) => {
+                    let parameters = found.map_or(Null, |(_, route)| property(&route, "parameters").clone());
+                    or_default(parameters.plain_entry(name).cloned().unwrap_or(Null), other)
+                }
+            }
         }
         ("user", rest) if rest.len() <= 1 => match property(properties, "resolver") {
             Null => super::rust_backend::method(&super::rust_backend::function("auth", Vec::new())?, &Expr::Literal(Null), "user", Vec::new())?,

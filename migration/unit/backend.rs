@@ -1396,6 +1396,8 @@ pub mod rust_backend {
         pub http_patterns: bool,
         /// The classes that the test bound to something of its own.
         doubles: Vec<String>,
+        /// Whether the case checks that a double gets no call.
+        asks_doubles: bool,
         /// What the models keep of their events, and the listeners of the test.
         pub events: events::Memory,
         /// The rows of a pivot that came with a model: the model, the name of the pivot and what it has.
@@ -8840,6 +8842,12 @@ pub mod rust_backend {
             let some = [&self.pushed, &self.bus].into_iter().flatten().any(|selection| !selection.all());
             if self.queue.is_some() && (some || self.pushed.is_none() && self.bus.is_none()) {
                 let queue = self.queue.as_ref().map(|queue| debug_strings(&format!("{queue:?}"), "recorded_jobs")).transpose()?.unwrap_or_default();
+                // The one that Notification::fake() put for the jobs that send them takes the carriers too.
+                #[cfg(not(php_application))]
+                if !some && self.notices.is_some() {
+                    self.queue = self.queue.take().map(|queue| self.with_carriers(queue));
+                    return Ok(());
+                }
                 if some || !queue.is_empty() {
                     return Err("needs PHP (Mail::fake() or Notification::fake() after another fake of the queue)".into());
                 }

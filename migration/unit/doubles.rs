@@ -20,12 +20,22 @@ fn bind(class: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Before anything enters the application: it has no place for what the test bound.
+/// Before anything enters the application: it has no place for what the test bound. A case that asks what a double was
+/// not called for can't be told; any other goes on without it, and one that then fails is one that needs PHP.
 pub fn unbound() -> Result<()> {
-    match STATE.with_borrow(|state| state.doubles.first().cloned()) {
-        Some(class) => Err(format!("needs PHP (the application in Rust doesn't take the double of {})", short(&class)).into()),
-        None => Ok(()),
+    let (bound, asks) = STATE.with_borrow(|state| (state.doubles.first().cloned(), state.asks_doubles));
+    let Some(class) = bound else { return Ok(()) };
+    let reason = format!("the application in Rust doesn't take the double of {}", short(&class));
+    if asks {
+        return Err(format!("needs PHP ({reason})").into());
     }
+    skip(reason);
+    Ok(())
+}
+
+/// Notes that the case checks that a double gets no call.
+fn asks() {
+    STATE.with_borrow_mut(|state| state.asks_doubles = true);
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -78,17 +88,28 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let expectation = || object(EXPECTATION, properties.clone());
     let unmet = |what: &str| format!("needs PHP (a double {what}, which the application in Rust doesn't call)").into();
     Ok(Some(match (name, args) {
-        ("shouldReceive" | "allows" | "shouldNotReceive", _) if class == DOUBLE => expectation(),
+        ("shouldReceive" | "allows", _) if class == DOUBLE => expectation(),
+        ("shouldNotReceive", _) if class == DOUBLE => {
+            asks();
+            expectation()
+        }
         ("makePartial" | "shouldIgnoreMissing" | "shouldAllowMockingProtectedMethods" | "shouldAllowMockingMethod", _) if class == DOUBLE => target.clone(),
         ("expects" | "shouldHaveReceived", _) if class == DOUBLE => return Err(unmet("that expects a call")),
-        // Nobody called it: what enters the application stops before.
-        ("shouldNotHaveReceived" | "shouldNotHaveBeenCalled", _) if class == DOUBLE => Null,
+        // One that the application could have is not known to have had none.
+        ("shouldNotHaveReceived" | "shouldNotHaveBeenCalled", _) if class == DOUBLE => {
+            asks();
+            unbound()?;
+            Null
+        }
         (
             "with" | "withArgs" | "withAnyArgs" | "withNoArgs" | "withSomeOfArgs" | "andReturn" | "andReturns" | "andReturnUsing" | "andReturnSelf" | "andReturnNull" | "andReturnTrue" | "andReturnFalse" | "andReturnArg" | "andReturnValues"
-            | "andThrow" | "andThrows" | "andThrowExceptions" | "andSet" | "never" | "zeroOrMoreTimes" | "atMost" | "byDefault" | "ordered" | "globally",
+            | "andThrow" | "andThrows" | "andThrowExceptions" | "andSet" | "zeroOrMoreTimes" | "atMost" | "byDefault" | "ordered" | "globally",
             _,
         ) if class == EXPECTATION => target.clone(),
-        ("times", [Int(0)]) if class == EXPECTATION => target.clone(),
+        ("never", []) | ("times", [Int(0)]) if class == EXPECTATION => {
+            asks();
+            target.clone()
+        }
         ("once" | "twice" | "times" | "atLeast" | "between", _) if class == EXPECTATION => return Err(unmet("that expects a call")),
         ("getMock", []) if class == EXPECTATION => object(DOUBLE, properties),
         _ => return Err(format!("needs PHP (->{name}() of a double)").into()),

@@ -751,7 +751,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     Ok(Some(match (facade(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
-        ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => made_request(uri, rest)?,
+        ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => super::forms::request(&std::iter::once(uri).chain(rest).cloned().collect::<Vec<_>>())?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
@@ -984,24 +984,6 @@ pub fn reflected_method(class: Value, name: &Value) -> Value {
     object(REFLECTED_METHOD, vec![("class".into(), class), ("name".into(), name.clone())])
 }
 
-/// `Request::create()`: a request that the test makes, to give it to what reads one.
-fn made_request(uri: &Value, rest: &[Value]) -> Result<Value> {
-    let method = rest.first().map_or(Ok("GET".to_owned()), string)?.to_uppercase();
-    let given = |at: usize, other: Value| rest.get(at).filter(|given| **given != Null).cloned().unwrap_or(other);
-    // The cookies and the files: nothing reads them from a request that no one sent.
-    if [2, 3].iter().any(|at| given(*at, list![]) != list![]) {
-        return Err("needs PHP (Request::create() with cookies or files)".into());
-    }
-    Ok(object(REQUEST, vec![
-        ("uri".into(), text(&string(uri)?)),
-        ("method".into(), text(&method)),
-        ("user".into(), Null),
-        ("route".into(), Null),
-        ("parameters".into(), given(1, list![])),
-        ("server".into(), given(4, list![])),
-        ("content".into(), given(5, text(""))),
-    ]))
-}
 
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
 fn canonical(value: &Value) -> Value {
@@ -1075,40 +1057,6 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 }
                 Bool(holds)
             }
-            _ => return Ok(None),
-        },
-        REQUEST => match (name, args) {
-            ("setUserResolver", [resolver]) => {
-                super::rust_backend::set_property(target, "user", resolver.clone());
-                target.clone()
-            }
-            ("setRouteResolver", [resolver]) => {
-                super::rust_backend::set_property(target, "route", resolver.clone());
-                target.clone()
-            }
-            ("route", wanted) if wanted.len() <= 1 => {
-                let route = match property(properties, "route") {
-                    Null => Null,
-                    resolver => super::rust_backend::invoke(resolver, Vec::new())?,
-                };
-                match (wanted.first(), super::rust_backend::plain_object(&route)) {
-                    (Some(name), Some((_, route))) => {
-                        let Array(parameters) = property(&route, "parameters") else { return Ok(Some(Null)) };
-                        parameters.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())
-                    }
-                    (Some(_), None) => Null,
-                    (None, _) => route,
-                }
-            }
-            ("input", [name]) => match property(properties, "parameters") {
-                Array(sent) => sent.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone()),
-                _ => Null,
-            },
-            ("user", []) => match property(properties, "user") {
-                Null => Null,
-                resolver => super::rust_backend::invoke(resolver, Vec::new())?,
-            },
-            ("method" | "getMethod", []) => property(properties, "method").clone(),
             _ => return Ok(None),
         },
         FILE => match (name, args) {

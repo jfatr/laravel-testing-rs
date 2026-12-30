@@ -113,7 +113,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             return Ok(Some(Null));
         }
     }
-    if short(class) != "Mail" || helper("Mail::messages").is_none() {
+    if short(class) != "Mail" || helper("Mail::messages").is_none() || by_hand() {
         return Ok(None);
     }
     Ok(match (name, args) {
@@ -125,8 +125,13 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
 
 /// `resolve('mailer')`, `app('mailer')`.
 pub fn function(name: &str, args: &[Value]) -> Option<Value> {
-    let mailer = matches!((name, args), ("resolve" | "app", [Text(service)]) if service == b"mailer") && helper("Mail::messages").is_some();
+    let mailer = matches!((name, args), ("resolve" | "app", [Text(service)]) if service == b"mailer") && helper("Mail::messages").is_some() && !by_hand();
     mailer.then(|| object(MAILER, Vec::new()))
+}
+
+/// Whether the mails of the case are those that it sends itself with `Mail::raw()`: forms.rs keeps them.
+fn by_hand() -> bool {
+    helper("Mail::deliver").is_some() && FAKES.with_borrow(|fakes| fakes.outbox.is_none())
 }
 
 /// The mailer of the tests, with the emails it has sent so far.
@@ -152,7 +157,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    let Some((class, properties)) = plain_object(target).filter(|_| !by_hand()) else { return Ok(None) };
     let property = |name: &str| Ok(Some(properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())));
     match (class.as_str(), name, args) {
         (MAILER, "getSymfonyTransport", []) => transport().map(Some),
