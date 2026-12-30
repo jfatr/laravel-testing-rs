@@ -17,6 +17,8 @@ use tokio::net::TcpStream;
 pub mod browser_data {
     use super::*;
 
+    pub const PAGE: bool = true;
+
     pub fn origin() -> String {
         String::new()
     }
@@ -27,6 +29,82 @@ pub mod browser_data {
 
     pub fn clock(_: Option<laravel::time::Timestamp>) -> Result<()> {
         Err("needs PHP (the clock of the test)".into())
+    }
+
+    pub fn configured(_: &[(Value, Value)]) -> Result<()> {
+        Err("needs PHP (config([...]) of the application in PHP)".into())
+    }
+
+    pub fn hears() -> Result<()> {
+        Err("needs PHP (a listener of the application in PHP)".into())
+    }
+
+    pub fn handled() -> Result<Vec<(String, String, i64)>> {
+        Ok(Vec::new())
+    }
+
+    pub fn unlike(_: String) {}
+
+    pub fn locale() -> Option<String> {
+        None
+    }
+
+    pub fn routed() -> Result<()> {
+        Err("needs PHP (a route of the test, outside of a browser test)".into())
+    }
+
+    /// The connection is that of the PHP process: another one wouldn't see the rows of the case.
+    pub fn database() -> Result<String> {
+        Err("needs PHP (the schemas of a tenant, outside of a browser test)".into())
+    }
+
+    /// A request of the test goes to the application in PHP, which is not here.
+    pub struct Asked;
+
+    impl Asked {
+        pub fn request(&self, _: laravel::http::Method, _: String) -> Self {
+            Self
+        }
+
+        pub fn header(self, _: &str, _: impl Into<String>) -> Self {
+            self
+        }
+
+        pub fn body(self, _: String) -> Self {
+            self
+        }
+
+        pub fn form(self, _: Vec<(String, String)>) -> Self {
+            self
+        }
+
+        pub fn send(self) -> Result<(i64, Vec<(Value, Value)>, Vec<u8>)> {
+            Err("needs PHP (a request of the test)".into())
+        }
+    }
+
+    pub fn answers() -> Result<()> {
+        Err("needs PHP (Http::fake() of the application in PHP)".into())
+    }
+
+    pub fn fake(facade: &str, _: serde_json::Value) -> Result<()> {
+        Err(format!("needs PHP ({facade}::fake() of the application in PHP)").into())
+    }
+
+    pub fn caught(facade: &str) -> Result<Vec<serde_json::Value>> {
+        Err(format!("needs PHP (what {facade}::fake() caught)").into())
+    }
+
+    pub fn disk(name: &str) -> Result<()> {
+        Err(format!("needs PHP (Storage::fake({name:?}))").into())
+    }
+
+    pub fn disk_root(_: Option<&str>) -> Result<std::path::PathBuf> {
+        Err("needs PHP (a disk of the application in PHP)".into())
+    }
+
+    pub fn disk_urls(_: Option<&str>, _: &str) -> Result<()> {
+        Err("needs PHP (a disk of the application in PHP)".into())
     }
 }
 

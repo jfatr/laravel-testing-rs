@@ -35,6 +35,7 @@ final class ExampleCase extends \Tests\BrowserCase {
     public function start(): static { \$this->setUp(); return \$this; }
 }
 (new \PHPUnit\TextUI\Configuration\Builder)->build(['phpunit','--no-configuration']);
+\\PestRustUnit\\projectFunctions();
 return \$GLOBALS['case'] = (new ExampleCase('scenario'))->start();
 }
 PHP
@@ -84,6 +85,8 @@ for topic in topics:
     for kind in ["", "Mistakes"]:
         source = Path(dest, "tests/Browser", f"{topic}{kind}Test.php").read_text()
         kept = {"it " + name for name in re.findall(r"^// Stays in PHP.*\nit\('((?:[^'\\]|\\.)*)'", source, re.M)}
+        # What the direct engine does not have.
+        only = {"it " + name for name in re.findall(r"^// On Playwright only.*\nit\('((?:[^'\\]|\\.)*)'", source, re.M)}
         for engine in ["playwright", "direct"]:
             for case in rows[engine]:
                 if case["file"] != f"tests/Browser/{topic}{kind}Test.php":
@@ -91,7 +94,7 @@ for topic in topics:
                 is_kept = case.get("page") == "php"
                 if is_kept != (case["pest_name"] in kept):
                     problems.append(f"{topic}{kind}, {engine}: {case['pest_name']}: {case.get('page_reason', 'Rust has it whole')}")
-                if not is_kept and engine == "direct" and case.get("engine") != "direct" and case.get("engine_reason") != "a second tab":
+                if not is_kept and engine == "direct" and case.get("engine") != "direct" and case.get("engine_reason") != "a second tab" and case["pest_name"] not in only:
                     problems.append(f"{topic}{kind}: {case['pest_name']} is not on the direct engine: {case.get('engine_reason')}")
                 if engine == "direct":
                     total += 1

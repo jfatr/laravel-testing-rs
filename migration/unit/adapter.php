@@ -21,6 +21,8 @@ final class Registry
     public static ?PageServer $server = null;
     public static bool $rustPage = false; // whether Rust drives the page that $server answers
     public static bool $idle = false; // whether a request runs while Rust is not waiting for PHP
+    public static array $folderHooks = []; // what uses()->beforeEach()->in() of the project's helper files has, by number
+    public static array $leaving = []; // the afterEach() of the folders, until they run
     public static array $snapshots = []; // name => how many this case has compared
     public static ?\Throwable $failure = null; // of $this->fail(), which a test can expect
     public static array $objects = [];
@@ -2323,6 +2325,13 @@ function rowsOf(int $step, array $args, \Closure $php): mixed
 function rowsMade(string $code, array $args, bool $strict, \Closure $php): mixed
 {
     if (!\class_exists(RustData::class,false)) return $php();
+    // `$factory->create()` of a factory that an earlier step gave.
+    if ($code[0]==="\1") {
+        if (!$kept = RustData::kept($code,$args)) return $php();
+        [$code,$args] = $kept;
+        $made = RustData::create($code,$args,$strict);
+        return $made!==null ? $made[0] : $php();
+    }
     $step = $code;
     $made = RustData::create($code,$args,$strict);
     if ($made!==null) return $made[0];
@@ -2330,6 +2339,20 @@ function rowsMade(string $code, array $args, bool $strict, \Closure $php): mixed
     if ($code===$step) return $php();
     $steps = expression($code,$strict,true);
     return \str_contains($code,"\2") ? inTest($steps)($args) : $steps($args);
+}
+
+// A factory that the test keeps: its rows are of a later step.
+function rowsLater(string $code, array $args, mixed $factory): mixed
+{
+    if (\class_exists(RustData::class,false) && $factory instanceof \Illuminate\Database\Eloquent\Factories\Factory) RustData::later($code,$args,$factory);
+    return $factory;
+}
+
+// A step after which PHP makes the rows, such as Event::fake().
+function rowsHeard(\Closure $php): mixed
+{
+    if (\class_exists(RustData::class,false)) RustData::heard();
+    return $php();
 }
 
 function testingStep(int $step, array $args): mixed
@@ -2599,6 +2622,11 @@ function callback(int $id): \Closure
 function teardown(?\Throwable $failure = null): void
 {
     $context = Registry::$context;
+    try {
+        if (Registry::$leaving) Project::leave();
+    } catch (\Throwable $error) {
+        $failure ??= $error;
+    }
     if ($context instanceof \Illuminate\Foundation\Testing\TestCase) {
         $cleanup = (function (): ?\Throwable {
             if (!$this->app) return null;
@@ -2952,6 +2980,27 @@ function phpunitExpectations(mixed $test, bool $verify = false): int
     return $count;
 }
 
+// The functions of the project's Pest.php that nobody loaded, for the classes of its tests. The adapter
+// calls it after the bootstrap. A bootstrap whose test case needs them in setUp() calls it before.
+function projectFunctions(): void
+{
+    foreach (['functions.php','functions-strict.php'] as $file) if (is_file(__DIR__.'/'.$file)) require_once __DIR__.'/'.$file;
+}
+
+// test() of Pest gives this test case to the project's classes, as in a test that Pest runs: test()->travelTo(...).
+function testOfPest(mixed $context): void
+{
+    if (!$context instanceof \PHPUnit\Framework\TestCase || !class_exists(\Pest\TestSuite::class)) return;
+    try { $suite = \Pest\TestSuite::getInstance(); }
+    catch (\Pest\Exceptions\InvalidPestCommand) {
+        // The bootstrap is no command of Pest, and getInstance() would run what its plugins do for one.
+        $suite = new \Pest\TestSuite(method_exists(\Illuminate\Container\Container::class,'getInstance')
+            && method_exists(\Illuminate\Container\Container::getInstance(),'basePath') ? \base_path() : (string)getcwd(),'tests');
+        (new \ReflectionProperty($suite,'instance'))->setValue(null,$suite);
+    }
+    $suite->test ??= $context;
+}
+
 // Hold a failed verification until teardown so afterEach still runs.
 function verifyPhpunitBody(object $context): ?\Throwable
 {
@@ -3148,8 +3197,16 @@ if (!isset($octaneStream)) {
     if (!$answers) throw new \RuntimeException('Cannot open the stream of the answers');
     putenv('UNIT_PROTOCOL_FD');
     unset($_ENV['UNIT_PROTOCOL_FD'],$_SERVER['UNIT_PROTOCOL_FD']);
+    // `suite data`: Rust makes the rows of this case, on its connection.
+    if ($data = getenv('LARAVEL_TESTING_RS_DATA_PHP')) {
+        require_once $data;
+        if ($project = getenv('LARAVEL_TESTING_RS_DATA_ROOT')) RustData::helpers($project);
+    }
     try {
-        runSession([STDIN,$answers],require $argv[1],false);
+        $context = require $argv[1];
+        projectFunctions();
+        testOfPest($context);
+        runSession([STDIN,$answers],$context,false);
     } catch (\Throwable $error) {
         // The handler that Laravel sets shows the error, and then PHP ends as if nothing happened:
         // a mock that nobody called, or another failure after the last step, would be a passed case.

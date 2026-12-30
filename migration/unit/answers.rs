@@ -1,0 +1,454 @@
+// What the facades compute from the answers of the application, without asking it: the text of a page, the fragments of
+// a JSON, the rows of a table, the values of a session. Compiled inside backend.rs, so that tests/php_functions.rs
+// compares it with PHP.
+
+pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
+    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
+}
+
+/// `Arr::wrap()`.
+pub fn wrapped(value: &Value) -> Vec<Value> {
+    match value {
+        Null => Vec::new(),
+        Array(items) => items.iter().map(|(_, item)| item.clone()).collect(),
+        other => vec![other.clone()],
+    }
+}
+
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend((data.len() as u64 * 8).to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 80];
+        for (word, bytes) in w.iter_mut().zip(block.chunks(4)) {
+            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for at in 16..80 {
+            w[at] = (w[at - 3] ^ w[at - 8] ^ w[at - 14] ^ w[at - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (at, word) in w.iter().enumerate() {
+            let (f, k) = match at {
+                0..20 => (b & c | !b & d, 0x5A82_7999),
+                20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..60 => (b & c | b & d | c & d, 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
+        }
+        for (sum, part) in h.iter_mut().zip([a, b, c, d, e]) {
+            *sum = sum.wrapping_add(part);
+        }
+    }
+    let mut out = [0; 20];
+    for (bytes, word) in out.chunks_mut(4).zip(h) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Laravel's CookieValuePrefix: what an encrypted cookie begins with, so that its value is of no other cookie.
+pub fn cookie_prefix(name: &str) -> Result<String> {
+    let key = crate::php_env::APP_KEY.ok_or("needs PHP (the PHP tests set no APP_KEY to encrypt with)")?;
+    let mut block = match key.strip_prefix("base64:") {
+        Some(encoded) => base64_decode(encoded.as_bytes(), false).ok_or("the APP_KEY of the PHP tests")?,
+        None => key.as_bytes().to_vec(),
+    };
+    if block.len() > 64 {
+        block = sha1(&block).to_vec();
+    }
+    block.resize(64, 0);
+    let inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).chain(format!("{name}v2").bytes()).collect();
+    let outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).chain(sha1(&inner)).collect();
+    Ok(format!("{}|", hex(&sha1(&outer))))
+}
+
+/// PHP's unserialize() of what has no objects.
+pub fn unserialize(data: &[u8]) -> Option<Value> {
+    fn until<'a>(data: &mut &'a [u8], end: u8) -> Option<&'a [u8]> {
+        let at = data.iter().position(|byte| *byte == end)?;
+        let (found, rest) = data.split_at(at);
+        *data = &rest[1..];
+        Some(found)
+    }
+    fn number(data: &mut &[u8], end: u8) -> Option<usize> {
+        std::str::from_utf8(until(data, end)?).ok()?.parse().ok()
+    }
+    fn next(data: &mut &[u8], depth: usize) -> Option<Value> {
+        if depth > 64 {
+            return None;
+        }
+        if data.starts_with(b"N;") {
+            *data = &data[2..];
+            return Some(Null);
+        }
+        let kind = *data.first()?;
+        *data = data.strip_prefix(&[kind, b':'])?;
+        Some(match kind {
+            b'b' => Bool(until(data, b';')? == b"1"),
+            b'i' => Int(std::str::from_utf8(until(data, b';')?).ok()?.parse().ok()?),
+            b'd' => match until(data, b';')? {
+                b"INF" => Float(f64::INFINITY),
+                b"-INF" => Float(f64::NEG_INFINITY),
+                b"NAN" => Float(f64::NAN),
+                number => Float(std::str::from_utf8(number).ok()?.parse().ok()?),
+            },
+            b's' => {
+                let length = number(data, b':')?;
+                let bytes = data.get(1..length.checked_add(1)?)?.to_vec();
+                *data = data.get(length + 1..)?.strip_prefix(b"\";")?;
+                Text(bytes)
+            }
+            b'a' => {
+                let count = number(data, b':')?;
+                *data = data.strip_prefix(b"{")?;
+                let mut items = Vec::new();
+                for _ in 0..count {
+                    items.push((next(data, depth + 1)?, next(data, depth + 1)?));
+                }
+                *data = data.strip_prefix(b"}")?;
+                Array(items)
+            }
+            _ => return None,
+        })
+    }
+    let mut rest = data;
+    next(&mut rest, 0).filter(|_| rest.is_empty())
+}
+
+/// PHP's order of the values that JSON has, for `Arr::sortRecursive()`. None where PHP 8 compares in another way.
+pub fn php_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    Some(match (a, b) {
+        (Text(a_text), Text(b_text)) if !(a.numeric() && b.numeric()) => a_text.cmp(b_text),
+        (Null, Null) => std::cmp::Ordering::Equal,
+        (Null | Bool(_), _) | (_, Null | Bool(_)) if !matches!((a, b), (Null, Text(_)) | (Text(_), Null)) => a.truthy().cmp(&b.truthy()),
+        (Null, Text(b)) => b"".as_slice().cmp(b),
+        (Text(a), Null) => a.as_slice().cmp(b""),
+        (Array(a), Array(b)) => {
+            if a.len() != b.len() {
+                return Some(a.len().cmp(&b.len()));
+            }
+            for (key, value) in a {
+                let other = b.iter().find(|(other, _)| other == key)?;
+                match php_order(value, &other.1)? {
+                    std::cmp::Ordering::Equal => {}
+                    order => return Some(order),
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        (Array(_), _) => std::cmp::Ordering::Greater,
+        (_, Array(_)) => std::cmp::Ordering::Less,
+        (Int(a), Int(b)) => a.cmp(b),
+        _ if a.numeric() && b.numeric() => {
+            // A text of digits too long for a float compares in another way.
+            let number = |value: &Value| if let Text(bytes) = value { std::str::from_utf8(bytes).ok()?.trim().parse::<f64>().ok().filter(|number| number.abs() <= (1_i64 << 53) as f64) } else { value.number().ok() };
+            number(a)?.partial_cmp(&number(b)?)?
+        }
+        // A number and a text that is none: as texts.
+        _ => string(a).ok()?.into_bytes().cmp(&string(b).ok()?.into_bytes()),
+    })
+}
+
+pub fn sorted(value: &Value) -> Result<Value> {
+    let Array(items) = value else { return Ok(value.clone()) };
+    let list = value.is_list();
+    let mut items = items.iter().map(|(key, item)| Ok((key.clone(), sorted(item)?))).collect::<Result<Vec<_>>>()?;
+    let side = |item: &(Value, Value)| if list { item.1.clone() } else { item.0.clone() };
+    // "9" < "10" < "2b" < "9": what PHP gives of these depends on how it sorts.
+    let texts: Vec<bool> = items.iter().map(side).filter(|value| matches!(value, Text(_))).map(|value| value.numeric()).collect();
+    let mut unknown = texts.contains(&true) && texts.contains(&false);
+    if !unknown {
+        items.sort_by(|a, b| {
+            php_order(&side(a), &side(b)).unwrap_or_else(|| {
+                unknown = true;
+                std::cmp::Ordering::Equal
+            })
+        });
+    }
+    if unknown {
+        return Err("needs PHP (the order of values of several types)".into());
+    }
+    Ok(if list { list_of(items.into_iter().map(|(_, item)| item)) } else { Array(items) })
+}
+
+/// Whether the body has each fragment, as Laravel looks for the JSON of its key and value.
+pub fn fragments(body: &Value, wanted: &[(Value, Value)]) -> Result<Vec<(String, bool)>> {
+    let written = |value: &Value| -> Result<String> {
+        let mut out = String::new();
+        php_json(value, JSON_UNESCAPED_UNICODE, &mut out)?;
+        Ok(out)
+    };
+    let body = match body {
+        Array(_) => sorted(body)?,
+        Null => list![],
+        other => list![other.clone()],
+    };
+    let actual = written(&body)?;
+    array_items(sorted(&Array(wanted.to_vec()))?)
+        .into_iter()
+        .map(|(key, value)| {
+            let pair = written(&Array(vec![(key, value)]))?;
+            let needle = &pair[1..pair.len() - 1];
+            Ok((needle.to_owned(), ["]", "}", ","].iter().any(|end| actual.contains(&format!("{needle}{end}")))))
+        })
+        .collect()
+}
+
+/// `Illuminate\Testing\Constraints\SeeInHtml`: the text without its tags, and one space where it has several.
+pub fn text_of_html(html: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let tag = &rest[at..];
+        // PHP keeps a < that a space follows.
+        if tag[1..].starts_with(char::is_whitespace) {
+            out.push('<');
+            rest = &tag[1..];
+            continue;
+        }
+        if tag.starts_with("<!--") {
+            rest = tag.find("-->").map_or("", |end| &tag[end + 3..]);
+            continue;
+        }
+        let (mut quote, mut inner) = (None, 0);
+        let end = tag.char_indices().skip(1).find(|(at, letter)| match (quote, letter) {
+            // A < inside of a tag takes the next > for itself.
+            (None, '<') => {
+                inner += i32::from(!tag[at + 1..].starts_with(char::is_whitespace));
+                false
+            }
+            (_, '>') if inner > 0 => {
+                inner -= 1;
+                false
+            }
+            (None, '>') => true,
+            (None, '"' | '\'') => {
+                quote = Some(*letter);
+                false
+            }
+            (Some(open), letter) if open == *letter => {
+                quote = None;
+                false
+            }
+            _ => false,
+        });
+        if inner > 0 || tag[1..end.map_or(tag.len(), |(end, _)| end)].contains("<!") {
+            return Err("needs PHP (the text of a page with a tag that doesn't end)".into());
+        }
+        rest = end.map_or("", |(end, _)| &tag[end + 1..]);
+    }
+    out.push_str(rest);
+    decoded(&out)
+}
+
+/// html_entity_decode() of a page.
+pub fn decoded(html: &str) -> Result<String> {
+    let mut decoded = String::new();
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        decoded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let name = rest.find(';').filter(|end| *end <= 10).map(|end| &rest[1..end]);
+        let letter = match name {
+            Some("amp") => Some('&'),
+            Some("lt") => Some('<'),
+            Some("gt") => Some('>'),
+            Some("quot") => Some('"'),
+            Some("apos") => Some('\''),
+            Some("nbsp") => Some('\u{a0}'),
+            Some(name) if name.starts_with('#') => match name[1..].strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => name[1..].parse().ok(),
+            }
+            .and_then(char::from_u32),
+            Some(name) if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric()) => return Err(format!("needs PHP (the entity &{name}; of a page)").into()),
+            _ => None,
+        };
+        match (letter, name) {
+            (Some(letter), Some(name)) => {
+                decoded.push(letter);
+                rest = &rest[name.len() + 2..];
+            }
+            _ => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    let trimmed = decoded.trim_matches([' ', '\n', '\r', '\t', '\u{b}', '\0']);
+    let mut line = String::new();
+    let mut space = false;
+    for letter in trimmed.chars() {
+        // `\s` of a pattern with /u, which has the spaces of Unicode.
+        if letter.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if std::mem::take(&mut space) {
+            line.push(' ');
+        }
+        line.push(letter);
+    }
+    if space {
+        line.push(' ');
+    }
+    Ok(line)
+}
+
+/// Whether the output has the rows of a table, its header first. Laravel compares the lines of Symfony's table and
+/// laravel-rust draws its own frame, so their cells are what both have.
+pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option<Vec<String>>> {
+    // The rows of each table: another one starts at its frame, or after a line of something else.
+    let mut tables: Vec<Vec<Vec<String>>> = vec![Vec::new()];
+    for line in output.lines() {
+        let line = line.trim();
+        let cells: Option<Vec<&str>> = if let Some(line) = line.strip_prefix('│') {
+            line.strip_suffix('│').map(|line| line.split(['┆', '│']).collect())
+        } else {
+            line.strip_prefix('|').and_then(|line| line.strip_suffix('|')).map(|line| line.split('|').collect())
+        };
+        match cells {
+            Some(cells) => tables.last_mut().ok_or("a table")?.push(cells.into_iter().map(|cell| cell.trim().to_owned()).collect()),
+            None if line.starts_with(['├', '+', '╞']) => {}
+            None => tables.push(Vec::new()),
+        }
+    }
+    let row = |cells: &Value| -> Result<Vec<String>> {
+        wrapped(cells)
+            .iter()
+            .map(|cell| {
+                let cell = string(cell).map_err(|_| "needs PHP (a cell of a table that is no text)")?;
+                if cell.contains(['\n', '|', '│', '┆', '<']) { Err(format!("needs PHP (the cell {cell:?} of a table)").into()) } else { Ok(cell.trim().to_owned()) }
+            })
+            .collect()
+    };
+    let wanted = std::iter::once(row(headers))
+        .filter(|header| header.as_ref().is_ok_and(|header| !header.is_empty()) || header.is_err())
+        .chain(wrapped(rows).iter().map(row))
+        .collect::<Result<Vec<_>>>()?;
+    // Laravel expects each line once, after the one before; a line that it doesn't expect is no failure.
+    let has = |table: &Vec<Vec<String>>| {
+        let mut printed = table.iter();
+        let times = |rows: &Vec<Vec<String>>, row: &Vec<String>| rows.iter().filter(|other| *other == row).count();
+        wanted.iter().all(|row| printed.any(|other| other == row) && times(table, row) == times(&wanted, row))
+    };
+    if tables.iter().any(has) {
+        return Ok(None);
+    }
+    // The first that no table has or, when all are there, the first of a table in another order.
+    let absent = wanted.iter().find(|row| !tables.iter().flatten().any(|printed| printed == *row));
+    Ok(absent.or(wanted.first()).cloned())
+}
+
+/// SQL as Laravel's query builder writes it, which is what a test looks for: `insert into "posts"` of an
+/// `INSERT INTO posts` that the application wrote.
+pub fn as_built(sql: &str) -> String {
+    const WORDS: [&str; 48] = [
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "join", "inner", "left", "right", "on", "and", "or", "not", "in", "is", "null", "exists", "order", "group", "by", "having", "limit", "offset", "asc",
+        "desc", "as", "returning", "for", "share", "skip", "locked", "nowait", "between", "like", "ilike", "union", "all", "distinct", "conflict", "do", "nothing", "using", "case", "when",
+    ];
+    let mut out = String::new();
+    let mut rest = sql.trim_start();
+    // Whether the next name is of a table.
+    let mut table = false;
+    while let Some(first) = rest.chars().next() {
+        let quoted = matches!(first, '"' | '\'' | '`');
+        let end = if quoted {
+            rest[1..].find(first).map_or(rest.len(), |end| end + 2)
+        } else if first.is_alphanumeric() || first == '_' {
+            rest.find(|letter: char| !(letter.is_alphanumeric() || letter == '_')).unwrap_or(rest.len())
+        } else if first.is_whitespace() {
+            rest.find(|letter: char| !letter.is_whitespace()).unwrap_or(rest.len())
+        } else {
+            first.len_utf8()
+        };
+        let (part, after) = rest.split_at(end);
+        rest = after;
+        if first.is_whitespace() {
+            out.push(' ');
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        if first == '`' {
+            out.push_str(&part.replace('`', "\""));
+            table = false;
+        } else if WORDS.contains(&lower.as_str()) {
+            out.push_str(&lower);
+            // `for update`, `do update set` name no table.
+            table = matches!(lower.as_str(), "from" | "into" | "join") || lower == "update" && !out.trim_end_matches("update").trim_end().ends_with(['r', 'o']);
+        } else if table && !quoted && first.is_alphabetic() {
+            out.push_str(&format!("\"{part}\""));
+            // The table of a schema: "tenant"."posts".
+            table = rest.starts_with('.');
+        } else {
+            out.push_str(part);
+            table = table && part == ".";
+        }
+    }
+    out
+}
+
+/// The statuses that Symfony's Response names, of which tests use these.
+pub fn status(class: &str, name: &str) -> Option<i64> {
+    if class.trim_start_matches('\\') != "Symfony\\Component\\HttpFoundation\\Response" && class.trim_start_matches('\\') != "Illuminate\\Http\\Response" {
+        return None;
+    }
+    Some(match name.strip_prefix("HTTP_")? {
+        "OK" => 200,
+        "CREATED" => 201,
+        "ACCEPTED" => 202,
+        "NO_CONTENT" => 204,
+        "MOVED_PERMANENTLY" => 301,
+        "FOUND" => 302,
+        "SEE_OTHER" => 303,
+        "NOT_MODIFIED" => 304,
+        "TEMPORARY_REDIRECT" => 307,
+        "BAD_REQUEST" => 400,
+        "UNAUTHORIZED" => 401,
+        "PAYMENT_REQUIRED" => 402,
+        "FORBIDDEN" => 403,
+        "NOT_FOUND" => 404,
+        "METHOD_NOT_ALLOWED" => 405,
+        "NOT_ACCEPTABLE" => 406,
+        "REQUEST_TIMEOUT" => 408,
+        "CONFLICT" => 409,
+        "GONE" => 410,
+        "REQUEST_ENTITY_TOO_LARGE" => 413,
+        "UNSUPPORTED_MEDIA_TYPE" => 415,
+        "UNPROCESSABLE_ENTITY" => 422,
+        "LOCKED" => 423,
+        "TOO_MANY_REQUESTS" => 429,
+        "INTERNAL_SERVER_ERROR" => 500,
+        "NOT_IMPLEMENTED" => 501,
+        "BAD_GATEWAY" => 502,
+        "SERVICE_UNAVAILABLE" => 503,
+        "GATEWAY_TIMEOUT" => 504,
+        _ => return None,
+    })
+}
+
+/// Whether an error of this Rust type is the exception of PHP. None when no name tells it: an error without a type of
+/// its own, or one of a crate, which PHP throws as something else.
+pub fn is_exception(rust: &str, class: &str) -> Option<bool> {
+    let name = rust.split('<').next().unwrap_or(rust).rsplit("::").next().unwrap_or(rust);
+    let bare = |name: &str| name.trim_end_matches("Exception").trim_end_matches("Error").to_ascii_lowercase();
+    if bare(name) == bare(short(class)) {
+        return Some(true);
+    }
+    // One type per exception: an error of the application with another name is another exception.
+    let own = |name: &str| !["laravel", "anyhow", "std", "core", "alloc", "sqlx", "reqwest"].iter().any(|root| name == *root || name.starts_with(&format!("{root}::")) || name.starts_with(&format!("{root}_")));
+    (own(rust) && rust.contains("::")).then_some(false)
+}

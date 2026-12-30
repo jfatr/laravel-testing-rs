@@ -2,6 +2,7 @@
 declare(strict_types=1);
 // Reuse the parser but keep hooks, assignments and review state local to each file.
 require_once __DIR__.'/migrate.php';
+require_once __DIR__.'/jobs.php';
 
 $onlyFiles=null;
 if ($argc===7 && $argv[3]==='--combined' && $argv[5]==='--only-files') {
@@ -51,12 +52,19 @@ $jobs = $modules = $cases = $sources = $rows = [];
 $review = 0;
 $pageInputs = browserPageInputs();
 if ($combined) BrowserCompiler::shareRuntime();
+$translated = doneApart($files,static function (string $path) use ($pageInputs,$preserveInactive): array {
+    [$report,$body] = translatePest(file_get_contents($path),null,$pageInputs,$preserveInactive,$path);
+    return [$report,$body,BrowserCompiler::takePrograms()];
+});
 foreach ($files as $path) {
     $relative = substr($path,strlen($root)+1);
     $id = substr(hash('sha256',$relative),0,16);
     $suite = $combined ? $prefix : $prefix.'_'.$id;
     $out = "tests/$suite.rs";
-    [$result, $body] = translatePest(file_get_contents($path),null,$pageInputs,$preserveInactive,$path);
+    if (($known = $translated($path)) !== null) {
+        [$result, $body, $programs] = $known;
+        $body = BrowserCompiler::addPrograms($body,$programs);
+    } else [$result, $body] = translatePest(file_get_contents($path),null,$pageInputs,$preserveInactive,$path);
     $review += $result['review'];
     if ($combined) {
         $module = "file_$id";

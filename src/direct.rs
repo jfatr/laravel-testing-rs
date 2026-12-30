@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::wait_limit;
+
 use ::laravel_browser::direct as engine;
 use ::laravel_browser::playwright_rs::protocol as pw;
 use ::laravel_browser::{Browse, CaseProxy};
@@ -53,7 +55,6 @@ pub mod playwright_rs {
     }
 }
 
-const LIMIT: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_millis(10);
 /// A year, in milliseconds.
 const FOREVER: f64 = 31_536_000_000.0;
@@ -232,9 +233,11 @@ impl TestApp {
                 options.follows_network = true;
                 let through = options.proxy.clone();
                 let context = async {
-                    engine::Browser::shared()?
-                        .context_with(&base, options)
-                        .await
+                    let browser = {
+                        let _alone = crate::starting();
+                        engine::Browser::shared()?
+                    };
+                    browser.context_with(&base, options).await
                 };
                 let context = context
                     .await
@@ -294,6 +297,8 @@ impl TestApp {
     pub async fn pest_desktop(&self, page: &Page) -> Result<Desktop> {
         let tab = page.0.page();
         tab.add_init_script(crate::frontend::SIGNALS).await?;
+        let first = crate::frontend::FIRST.replace("SIGNALS", crate::frontend::SIGNALS);
+        let _ = page.0.evaluate::<(), serde_json::Value>(&first, None).await;
         tab.set_timezone("UTC").await?;
         let desktop = Desktop(page.0.clone());
         self.pest_resize(page, &desktop, 1728, 1117).await?;
@@ -466,12 +471,17 @@ impl TestApp {
 
     #[doc(hidden)]
     pub async fn expect_enabled(locator: &Locator, enabled: bool) -> Result<()> {
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + wait_limit();
         let mut last = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let is_last = left.is_zero();
-            match timeout(if is_last { LIMIT } else { left }, locator.is_enabled()).await {
+            match timeout(
+                if is_last { wait_limit() } else { left },
+                locator.is_enabled(),
+            )
+            .await
+            {
                 Ok(Ok(actual)) if actual == enabled => return Ok(()),
                 Ok(Ok(_)) => {
                     last = Some(Error::AssertionTimeout(format!(
@@ -485,7 +495,10 @@ impl TestApp {
             }
             if is_last {
                 return Err(last.unwrap_or_else(|| {
-                    Error::Timeout("enabled state read exceeded 5000 ms".into())
+                    Error::Timeout(format!(
+                        "enabled state read exceeded {} ms",
+                        wait_limit().as_millis()
+                    ))
                 }));
             }
             pause(deadline, INTERVAL).await;
@@ -494,7 +507,7 @@ impl TestApp {
 
     #[doc(hidden)]
     pub async fn expect_hidden(locator: &Locator) -> Result<()> {
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + wait_limit();
         let mut last = String::from("still visible");
         loop {
             match Self::locator_visible(locator).await {
@@ -505,8 +518,9 @@ impl TestApp {
             }
             if !pause(deadline, INTERVAL).await {
                 return Err(Error::AssertionTimeout(format!(
-                    "expected {} to be hidden within {LIMIT:?}: {last}",
-                    locator.selector
+                    "expected {} to be hidden within {:?}: {last}",
+                    locator.selector,
+                    wait_limit()
                 )));
             }
         }
@@ -515,9 +529,12 @@ impl TestApp {
 
 /// One read, which has five seconds of its own however late it begins.
 async fn sample<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
-    timeout(LIMIT, read)
-        .await
-        .unwrap_or_else(|_| Err(Error::Timeout("browser read exceeded 5000 ms".into())))
+    timeout(wait_limit(), read).await.unwrap_or_else(|_| {
+        Err(Error::Timeout(format!(
+            "browser read exceeded {} ms",
+            wait_limit().as_millis()
+        )))
+    })
 }
 
 /// Wait for the next look at the page. False once the time is over.
@@ -1161,10 +1178,10 @@ pub struct Expectation {
 }
 
 /// Assert something about `locator`.
-pub const fn expect(locator: Locator) -> Expectation {
+pub fn expect(locator: Locator) -> Expectation {
     Expectation {
         locator,
-        limit: LIMIT,
+        limit: wait_limit(),
     }
 }
 
@@ -1188,8 +1205,8 @@ impl Expectation {
     /// Returns a timeout, or an error as soon as two match.
     pub async fn to_be_visible(self) -> Result<()> {
         let Locator { tab, selector } = &self.locator;
-        // The engine waits inside the page, and through two matches, which one of them can't have.
-        if self.limit == LIMIT && selector.ends_with(">> nth=0") {
+        // The engine waits its own 5 seconds inside the page, and through two matches, which one of them can't have.
+        if self.limit == Duration::from_secs(5) && selector.ends_with(">> nth=0") {
             return Ok(tab.page().assert_visibility(selector, true).await?);
         }
         self.holds("be visible", async || self.locator.is_visible().await)

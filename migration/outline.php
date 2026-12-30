@@ -15,13 +15,24 @@ final class SharedFunctions
     private const VALUE='/^_(?:result|local|param|actual|given|coalesce|dataset|choice)_\d+(?:_\d+)?$/';
     private const NAMES='/\'?\b[A-Za-z_]\w*/';
     private const LONG=40;
+    // Another file can have the same one, see ProjectModule.
+    private const SHORT=12;
     private array $texts=[];
     private array $functions=[];
+    private array $names=[];
     private string $module;
+
+    private function __construct(private bool $portable=false) {}
 
     public static function of(string $body): string
     {
         return (new self)->share($body);
+    }
+
+    // For a file whose functions run on either engine: the crate says which page and which TestApp those are.
+    public static function portable(string $body): string
+    {
+        return (new self(true))->share($body);
     }
 
     private function share(string $body): string
@@ -35,26 +46,38 @@ final class SharedFunctions
         },$body);
         // The role adapter can be inside of a test, with functions of its own.
         $pieces=preg_split('/^(?=(?:pub\(super\) )?async fn pest_)/m',$code);
-        $known=[];
+        // What calls itself stays as it is.
+        $first=$this->portable && !preg_match('/^(?:pub\(super\) )?async fn pest_/',$pieces[0]) ? array_shift($pieces) : '';
+        $known=$shapes=[];
         do {
             $blocks=[];
             foreach ($pieces as $at=>$piece) foreach ($this->innermost($piece) as [$from,$length,$name,$inside]) {
                 // Its names and its values stay the same while its blocks become calls.
-                $known[$at] ??= [self::declared($piece),self::values($piece)];
+                $known[$at] ??= [self::declared($piece),self::values($piece),self::engine($piece)==='' ? '' : 'direct'];
+                // A block that no other one is like is asked about in every round.
+                $shape=$shapes[$at][$inside] ??= $this->shape($inside,$known[$at][0],$known[$at][1]) ?? false;
                 // The page of one engine is not the one of the other.
-                if ($shape=$this->shape($inside,...$known[$at])) $blocks[$shape[0]."\0".(self::engine($piece)==='' ? '' : 'direct')][]=[$at,$from,$length,$name,$shape[1]];
+                if ($shape) $blocks[$shape[0]."\0".$known[$at][2]][]=[$at,$from,$length,$name,$shape[1]];
             }
             $changes=[];
             foreach ($blocks as $shape=>$calls) {
                 // The compiler takes longer with one long function than with its parts.
-                if (count($calls)<2 && substr_count($shape,"\n")<self::LONG) continue;
+                if (count($calls)<2 && substr_count($shape,"\n")<($this->portable ? self::SHORT : self::LONG)) continue;
                 $function=$this->write($shape,$calls[0][4],$pieces[$calls[0][0]]);
+                // A closure that the application calls waits for nothing.
+                [$before,$after]=$this->waits($shape) ? ['Box::pin(',').await?;'] : ['','?;'];
                 foreach ($calls as [$at,$from,$length,$name,$taken])
-                    $changes[$at][$from]=[$length,"let $name: Value = Box::pin($function(".implode(', ',array_map(static fn($one)=>self::TAKEN[$one][0] ?? "$one.clone()",$taken)).')).await?;'];
+                    $changes[$at][$from]=[$length,"let $name: Value = $before$function(".implode(', ',array_map(static fn($one)=>self::TAKEN[$one][0] ?? "$one.clone()",$taken)).')'.$after];
             }
             foreach ($changes as $at=>$ones) {
-                krsort($ones);
-                foreach ($ones as $from=>[$length,$call]) $pieces[$at]=substr_replace($pieces[$at],$call,$from,$length);
+                ksort($ones);
+                $written='';
+                $end=0;
+                foreach ($ones as $from=>[$length,$call]) {
+                    $written.=substr($pieces[$at],$end,$from-$end).$call;
+                    $end=$from+$length;
+                }
+                $pieces[$at]=$written.substr($pieces[$at],$end);
             }
             // The ones that only occur once keep their place, and are part of the one around them. A block whose parts
             // became calls is compared first.
@@ -62,7 +85,7 @@ final class SharedFunctions
             if (!$changes) $this->alone($pieces);
         } while ($changes || $this->opened);
         $texts=array_flip($this->texts);
-        return preg_replace_callback('/\x01(\d+)\x02/',static fn($found)=>$texts[(int)$found[1]],str_replace("\x03",'{',implode('',$pieces)).implode('',$this->functions));
+        return preg_replace_callback('/\x01(\d+)\x02/',static fn($found)=>$texts[(int)$found[1]],$first.str_replace("\x03",'{',implode('',$pieces)).implode('',$this->functions));
     }
 
     private bool $opened=false;
@@ -86,7 +109,7 @@ final class SharedFunctions
     {
         foreach ($pieces as &$piece) foreach (array_reverse($this->innermost($piece)) as [$from,,,$inside]) {
             $this->opened=true;
-            $piece=substr_replace($piece,"\x03",$from+strpos($inside,'{'),1);
+            $piece[$from+strpos($inside,'{')]="\x03";
         }
     }
 
@@ -113,12 +136,14 @@ final class SharedFunctions
         preg_match_all(self::NAMES,$inside,$names,PREG_OFFSET_CAPTURE);
         $own=self::declared($inside);
         foreach ($names[0] as [$name,$at]) {
+            // A closure can have a parameter with the name of what is around it.
+            if (isset(self::TAKEN[$name]) && !($at && $inside[$at-1]==='.')) $taken[$name]=true;
             if ($name[0]==="'" || isset($own[$name]) && $own[$name]<=$at) continue;
             // The name of a method or a field.
             if ($at && $inside[$at-1]==='.' && ($inside[$at-2] ?? '')!=='.') continue;
-            if (isset($own[$name])) return null;
-            if (isset(self::TAKEN[$name])) $taken[$name]=true;
-            elseif (preg_match(self::VALUE,$name)) {
+            if (isset($own[$name]) && !isset(self::TAKEN[$name])) return null;
+            if (isset(self::TAKEN[$name])) continue;
+            if (preg_match(self::VALUE,$name)) {
                 if (preg_match('/\b'.$name.' = (?!=)/',$inside) || !isset($values[$name])) return null;
                 $taken[$name]=true;
             } elseif (isset($outside[$name]) || preg_match('/_\d+$/',$name) && $name[0]==='_') return null;
@@ -154,7 +179,7 @@ final class SharedFunctions
         preg_match_all('/\blet (?:mut )?([^=;]+?)(?:: [^=;]+)? =|\bfor ([^{};]+?) in\b|[{,}]\s*([^{};,=]+?) => |\|([^|{};]*)\||(\w+) @/',$code,$found,PREG_OFFSET_CAPTURE|PREG_SET_ORDER);
         foreach ($found as $one) foreach (array_slice($one,1) as [$pattern,$at]) {
             if ($at<0) continue;
-            preg_match_all('/(?<![\w:.])[a-z_]\w*\b(?!\s*(?:\(|::))/',$pattern,$names,PREG_OFFSET_CAPTURE);
+            preg_match_all('/(?<![\w:.])[a-z_]\w*\b(?!\s*(?:[(!]|::))/',$pattern,$names,PREG_OFFSET_CAPTURE);
             foreach ($names[0] as [$name,$in]) if (!in_array($name,['mut','ref','_'],true)) $own[$name]=min($own[$name] ?? PHP_INT_MAX,$at+$in);
         }
         return $own;
@@ -174,17 +199,31 @@ final class SharedFunctions
         return preg_match('/^    #\[allow\(unused_imports\)\]\n    use on_direct::\{[^}]*\};\n/m',$piece,$found) ? $found[0] : '';
     }
 
+    private function waits(string $code): bool
+    {
+        return !$this->portable || str_contains($code,'.await');
+    }
+
     private function write(string $shape, array $taken, string $piece): string
     {
         [$code,$names]=explode("\0",$shape);
         $uses=self::engine($piece);
         $engine=$uses==='' ? '' : 'on_direct::';
         $name='project_'.$this->module.'_'.count($this->functions);
+        if ($this->portable) {
+            // By the name of the method, which ownBody() writes first in the block.
+            $name='project_'.(preg_match('/^[^\n]*\{\s*\x01(\d+)\x02/',$code,$first) && preg_match('/^\s*\/\/ (\w+)\(\)$/',array_search((int)$first[1],$this->texts,true),$method)
+                ? strtolower(preg_replace('/(?<=[a-z0-9])(?=[A-Z])/','_',$method[1])) : 'part');
+            $times=$this->names[$name]=($this->names[$name] ?? 0)+1;
+            if ($times>1) $name.="_$times";
+            if ($uses!=='') $uses="    #[cfg(direct_engine)]\n".$uses;
+        }
         $parameters=[];
-        foreach ($names==='' ? [] : explode(',',$names) as $one) $parameters[]="$one: ".str_replace('{engine}',$engine,self::TAKEN[$one][1] ?? 'Value');
+        foreach ($names==='' ? [] : explode(',',$names) as $one) $parameters[]="$one: ".(($this->portable && $engine!=='' ? ['page'=>'&EnginePage','browser'=>'&EngineApp'][$one] ?? null : null) ??
+            str_replace('{engine}',$engine,self::TAKEN[$one][1] ?? 'Value'));
         preg_match('/^let (\w+)/',$code,$given);
         $code=str_replace(['&mut app,','&mut app)'],['&mut *app,','&mut *app)'],str_replace("\x03",'{',$code));
-        $this->functions[]="#[allow(unused_labels, unused_variables)]\nasync fn $name(".implode(', ',$parameters).") -> Result<Value> {\n$uses    $code\n    Ok($given[1])\n}\n";
+        $this->functions[]="#[allow(unused_labels, unused_variables)]\n".($this->waits($code) ? 'async ' : '')."fn $name(".implode(', ',$parameters).") -> Result<Value> {\n$uses    $code\n    Ok($given[1])\n}\n";
         return $name;
     }
 }

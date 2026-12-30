@@ -9,6 +9,7 @@ abstract class BrowserCase extends TestCase
 {
     use Concerns\ChoosesHandlers;
     use Concerns\CompletesWizards;
+    use Concerns\EntersShop;
     use Concerns\HasFrontend;
     use Concerns\WaitsForPages;
 
@@ -19,6 +20,18 @@ abstract class BrowserCase extends TestCase
     protected function timesCounted(): int
     {
         return ++self::$counted;
+    }
+
+    // Only the test case can call it.
+    protected function portal(): string
+    {
+        return (string) config('shop.domain');
+    }
+
+    // PHP runs it, and it calls a function of Pest.php.
+    protected function countedPrice(): string
+    {
+        return ++self::$counted > 0 ? priceWithCurrency(User::query()->count()) : '';
     }
 
     // It writes a private property, which only this class can see.

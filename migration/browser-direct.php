@@ -31,11 +31,11 @@ trait BrowserDirectEngine
     // Functions of browser-ops.rs that touch the browser, and work the same over the direct engine.
     private const DIRECT_FUNCTIONS=['browser_script','browser_script_until','browser_check_document','browser_timezone',
         'browser_fields','browser_field','browser_click','browser_first_number','browser_wait_text','browser_poll_script',
-        'browser_capture','browser_select'];
+        'browser_capture','browser_select','browser_state','browser_init_script'];
     // Functions of browser-ops.rs and what the translator writes around the browser: they touch no page.
-    private const PLAIN=['browser_value','browser_script_subset','browser_string','browser_digit_count','browser_invalid_frontend_path',
+    private const PLAIN=['browser_failed','browser_thrown','browser_position','browser_value','browser_script_subset','browser_string','browser_digit_count','browser_invalid_frontend_path',
         'browser_frontend_path','browser_route_segment','browser_option_label','browser_explicit','browser_text_probe',
-        'browser_trim','browser_trim_cells','browser_split_list','hold','hold_eq','hold_ne','until_held',
+        'browser_trim','browser_trim_cells','leak','limit_waits','browser_split_list','hold','hold_eq','hold_ne','until_held',
         // The recorders of the application.
         'php_http_total','php_mail_count','php_mail_total','php_pushed_count','php_bus_count','php_mail_recipient_count',
         'assert_php_dispatched','assert_php_recipient','assert_sent','assert_queued','assert_pushed','request','fixture_directory',

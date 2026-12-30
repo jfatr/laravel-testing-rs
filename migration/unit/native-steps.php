@@ -81,7 +81,7 @@ final class RustSteps
             if ((($m[3][1] ?? -1)>=0)!==$this->strict) $new .= $this->strict ? '.weak_types()' : '.strict_types()';
             $at += (int)$fails;
             // An expectation takes the expression itself.
-            $given = $fails && preg_match('~\.(?:expect|to_\w+)\(\z~',$out) && ($mask[$at] ?? '')===')';
+            $given = $fails && preg_match('~\.(?:expect|to_\w+)\(\z~',substr($out,-80)) && ($mask[$at] ?? '')===')';
             $out .= $new.($given ? '' : ($fails ? '.now()' : '.result()'));
         }
         return $out.substr($code,$at);

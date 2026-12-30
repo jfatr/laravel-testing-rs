@@ -85,7 +85,11 @@ if (!class_exists(PhpParser\ParserFactory::class)) {
 try {
     $app = require $root.'/bootstrap/app.php';
     $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+// The application's own handler may say what failed and end as if nothing had.
+set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
     $central = Illuminate\Support\Facades\DB::getDefaultConnection();
+    require __DIR__.'/tenant-tables.php';
+    if ($boot!==null) TenantTables::before();
     if ($boot!==null) (static function () use ($boot, $app): void { require $boot; })();
 } catch (Throwable $e) {
     $ended = 'the application does not boot: '.$e::class.': '.$e->getMessage()." at {$e->getFile()}:{$e->getLine()}";
@@ -251,6 +255,7 @@ final class ModelWriter
                     if ($other!==null && !isset($this->models[$other]) && !isset($names[$other]) && !isset($this->failed[$other]) && !str_starts_with($other, 'Illuminate\\') && !(new ReflectionClass($other))->isAbstract()) { $names[$other] = null; $this->each(fn($class)=>$this->take($class, $this->classes[$class][0] ?? null), [$other]); }
             }
         }
+        if ($folders = json_decode((string)getenv('LARAVEL_TEST_BROWSER_TESTS'))) $this->reached($folders);
         foreach ($this->catalogs as $name=>$catalog) if ($catalog['driver']==='sqlite') $this->skip("connection $name", 'difference', 'dates', 'laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00 and Eloquent as 2026-03-31 10:20:30: both read either, but a query that compares them as text tells them apart');
         $this->uuids();
         // Once a row may be somewhere else, a model that names the default connection has to say so too: PHP keeps it there.
@@ -278,6 +283,48 @@ final class ModelWriter
         $this->each($this->around(...));
     }
 
+    // Only the models that the browser tests can reach: those they name, what the factories, the observers and the
+    // events of these name, and the relations that any of them says.
+    private function reached(array $folders): void
+    {
+        $said = '';
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root.'/tests', FilesystemIterator::SKIP_DOTS)) as $file) {
+            $path = substr((string)$file, strlen($this->root)+1);
+            if ($file->getExtension()==='php' && (!str_ends_with($path, 'Test.php') || array_any($folders, static fn($folder)=>str_starts_with($path, rtrim($folder, '/'))))) $said .= file_get_contents((string)$file);
+        }
+        // `use App\Models\{Project, Task};` names each of them.
+        $said .= implode("\n", array_merge(...array_map(static fn(array $use)=>array_map(static fn($name)=>'\\'.ltrim($use[1], '\\').trim((string)preg_replace('/\s+as\s.*/s', '', $name)).';', explode(',', $use[2])),
+            preg_match_all('/\buse\s+([\w\\\\]+\\\\)\{([^}]+)\}/', $said, $uses, PREG_SET_ORDER) ? $uses : [])));
+        $related = static function (string $said): array {
+            preg_match_all('/->(\w+)|[\'".]([a-z]\w*)(?=[\'".:])|(?:for|has)([A-Z]\w*)\(/', $said, $found);
+            return array_flip(array_map(lcfirst(...), array_filter([...$found[1],...$found[2],...$found[3]])));
+        };
+        $listeners = app('events')->getRawListeners();
+        $words = $related($said); $reached = [];
+        $pending = array_values(array_filter(array_keys($this->models), static fn($class)=>preg_match('/(?<![\w\\\\])\\\\?'.preg_quote($class, '/').'(?![\w\\\\])/', $said)===1));
+        while (($class = array_pop($pending))!==null) {
+            if (isset($reached[$class]) || !isset($this->models[$class])) continue;
+            $reached[$class] = true;
+            $files = array_map(static fn($trait)=>(new ReflectionClass($trait))->getFileName(), class_uses_recursive($class));
+            $files[] = $this->models[$class]['file']; $around = [];
+            try { if (method_exists($class, 'factory')) $around[] = (new ReflectionClass($class::factory()))->getFileName(); } catch (Throwable) {}
+            foreach ($listeners as $event=>$all) if (str_ends_with($event, ": $class")) foreach ($all as $one)
+                if (is_string($one) && class_exists($on=explode('@', $one)[0])) $around[] = (new ReflectionClass($on))->getFileName();
+            $files = array_filter([...$files,...$around], fn($file)=>is_string($file) && $this->own($file));
+            foreach (array_unique($files) as $file)
+                foreach ((new NodeFinder)->find($this->tree($file), static fn(Node $node)=>$node instanceof E\StaticCall || $node instanceof E\New_) as $node)
+                    if ($node->class instanceof Node\Name) $pending[] = (string)$node->class;
+            $own = $words+$related(implode("\n", array_map(file_get_contents(...), array_intersect($files, $around))));
+            foreach ($this->built($class) as $name=>$relation) {
+                if (!$relation instanceof R\Relation || !isset($own[$name])) continue;
+                $pending[] = $relation->getRelated()::class;
+                if ($relation instanceof R\BelongsToMany) $pending[] = $relation->getPivotClass();
+            }
+        }
+        foreach (array_diff_key($this->models, $reached) as $class=>$_) $this->skip($class, 'model', $class, 'the browser tests do not reach it');
+        $this->models = array_intersect_key($this->models, $reached);
+    }
+
     // A model whose table is there and that a row can be told by.
     private function take(string $class, ?string $file): void
     {
@@ -294,6 +341,12 @@ final class ModelWriter
             return;
         }
         if ($place===null) { $this->skip($class, 'model', $class, "no table $table"); return; }
+        // With a tenant started, everything of its database goes by the default connection.
+        if (TenantTables::shared($named)) {
+            if (!$place['tenant']) $place['place'] = TenantTables::name($named, $place['place']);
+            $place['tenant'] = !str_contains($place['place'], '.');
+            $named = null;
+        }
         $key = $model->getKeyName();
         $whole = null;
         $types = array_filter(array_map(static fn($column)=>self::TYPES[$column->udt_name] ?? '', $place['columns']), static fn($type)=>in_array($type, ['Uuid','String','i64','i32','i16'], true));
@@ -1044,6 +1097,11 @@ final class ModelWriter
             $all = array_values($listeners["eloquent.$event: $class"] ?? []); $ended = false;
             foreach ($all as $at=>$listener) {
                 $where = is_string($listener) ? $listener : ($listener instanceof Closure ? (static function (ReflectionFunction $one, string $root): string { return (str_starts_with((string)$one->getFileName(), $root) ? substr((string)$one->getFileName(), strlen($root)+1) : basename((string)$one->getFileName())).':'.$one->getStartLine(); })(new ReflectionFunction($listener), $this->root) : 'a callable');
+                // What these packages keep in the cache is of the application's process, not of the database.
+                if (is_string($listener) && str_starts_with($listener, 'Rennokki\\QueryCache\\FlushQueryCacheObserver@') || str_contains($where, 'RefreshesPermissionCache.php')) {
+                    $this->skip($class, 'difference', 'cache', "$where: a row written here empties no cache");
+                    continue;
+                }
                 // PHP never reaches it.
                 if ($ended) { $this->skip($class, 'difference', $event, "$where never runs, in PHP or here: a listener before it returns something"); continue; }
                 if (is_string($listener) || $listener instanceof Closure) try {
@@ -2683,7 +2741,7 @@ final class ModelWriter
             [$type, $value] = $this->typed($x->cond, $scope);
             $enum = str_starts_with($type, 'enum:') ? substr($type, 5) : null;
             if (!$enum && !in_array($type, ['str','int'], true)) $no();
-            $arms = []; $rest = null;
+            $arms = []; $rest = null; $asked = $type;
             foreach ($x->arms as $arm) {
                 $found = $arm->body instanceof E\Throw_ ? null : $this->typed($arm->body, $scope);
                 if ($arm->conds===null) { $rest = $found ?? ['const',null]; continue; }
@@ -2699,7 +2757,7 @@ final class ModelWriter
             if (!array_filter($arms, static fn($one)=>$one[0]!=='const' || !is_array($one[1]) || !array_is_list($one[1]) || array_filter($one[1], static fn($item)=>!is_string($item)))) {
                 $type = 'picks'; $written = array_map(static fn($one)=>'&['.implode(', ', array_map(quote(...), $one[1])).'][..]', $arms);
             } else [$type, $written] = $this->same($arms);
-            $on = $type!=='' && str_ends_with($value, '.clone()') && !$enum ? substr($value, 0, -8).'.as_str()' : ($enum ? $value : $value.($scope ? '' : ''));
+            $on = $type!=='' && str_ends_with($value, '.clone()') && !$enum ? substr($value, 0, -8).'.as_str()' : ($asked==='str' && preg_match('/\.to_(?:string|lowercase|uppercase|owned)\(\)$/', $value) ? $value.'.as_str()' : $value);
             return [$type, "match $on { ".implode(', ', array_map(static fn($case, $value)=>"$case => $value", array_keys($written), $written)).' }'];
         }
         // What a method of an enum says of each case.
@@ -4217,7 +4275,7 @@ final class ModelWriter
         $this->put($output.'/models/morphable.rs', $this->morphable());
         $mods .= "mod morphable;\n";
         $uses .= "pub use morphable::{Morphable, Morphed};\n";
-        $this->put($output.'/models/mod.rs', "#![allow(unreachable_code, unused_assignments, unused_imports, unused_mut, unused_parens, unused_variables)]\n\n$mods\n$uses");
+        $this->put($output.'/models/mod.rs', "#![allow(non_snake_case, unreachable_code, unused_assignments, unused_imports, unused_mut, unused_parens, unused_variables)]\n\n$mods\n$uses");
         ksort($this->enums);
         $rust = "use laravel::prelude::*;\nuse serde::{Deserialize, Serialize};\n";
         foreach ($this->enums as $class=>$name) {

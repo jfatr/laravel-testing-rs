@@ -31,6 +31,10 @@ function lit($s){
 }
 function quoteRs($s){
     $quoted = json_encode($s,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_LINE_TERMINATORS);
+    // Rust writes the control characters in another way than JSON.
+    $quoted = preg_replace_callback('/\\\\(?:u([0-9a-f]{4})|[bf]|.)/',static fn($m) => match (true) {
+        isset($m[1]) => '\\u{'.ltrim(substr($m[1],0,3),'0').$m[1][3].'}', $m[0]==='\\b' => '\\u{8}', $m[0]==='\\f' => '\\u{c}', default => $m[0],
+    },$quoted);
     // Keep directional formatting characters in the input, never in Rust source.
     return preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u',
         static fn($m) => '\\u{'.substr(json_encode($m[0]),3,4).'}',$quoted);

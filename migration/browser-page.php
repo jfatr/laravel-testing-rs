@@ -16,7 +16,8 @@ trait BrowserPageOperations
     // Pest leaves the wait to the driver, which answers sooner.
     private function expectation(string $locator): string
     {
-        return 'laravel_browser::playwright_rs::expect('.$locator.').with_poll_interval(std::time::Duration::from_millis(10))';
+        return 'laravel_browser::playwright_rs::expect('.$locator.').with_poll_interval(std::time::Duration::from_millis(10))'.
+            (BrowserWait::$timeout===5000 ? '' : '.with_timeout(laravel_testing::wait_limit())');
     }
 
     // Pest retries URL assertions during client-side navigation. Playwright
@@ -25,7 +26,7 @@ trait BrowserPageOperations
     {
         $this->usesOperations=true;
         return $this->driver('tab.wait_for_function('.quoteRs('() => '.$predicate).
-            ', pw::WaitForFunctionOptions::default().timeout(5000.0)).await').';';
+            ', pw::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').';';
     }
 
     private function awaitPattern(string $property, string $pattern): string
@@ -42,7 +43,7 @@ trait BrowserPageOperations
         $test='new RegExp('.json_encode($regex,JSON_THROW_ON_ERROR).').test(location.pathname.replace(/\/+$/, ""))';
         return '{ let predicate=format!("() => location.origin === {} && {}", serde_json::to_string(browser.url())?, '.
             quoteRs($test).'); '.$this->driver('tab.wait_for_function(&predicate, '.
-                'laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').'; }';
+                'laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').'; }';
     }
 
     private function pageNavigation(E\MethodCall $call, callable $input, bool $hook=false): string
@@ -161,7 +162,15 @@ trait BrowserPageOperations
         $this->usesOperations=true;
         return (self::needsText($method) ? 'if '.$given.'.is_empty() { return Err("Expected the value of '.$method.' to not be empty".into()); } ' : '').
             'let predicate=format!("() => {{ const given = {}; return {}; }}", serde_json::to_string(&'.$given.')?, '.quoteRs($test).'); '.
-            $this->driver('tab.wait_for_function(&predicate, laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout(5000.0)).await').';';
+            $this->driver('tab.wait_for_function(&predicate, laravel_browser::playwright_rs::protocol::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').';';
+    }
+
+    // Since 5.3 the plugin of the project keeps what every document says. Before, each one had its own.
+    private static function remembersDocuments(): bool
+    {
+        static $isKept=null;
+        $file=dirname((string)getenv('LARAVEL_TEST_PARSER_AUTOLOAD')).'/pestphp/pest-plugin-browser/src/Playwright/InitScript.php';
+        return $isKept ??= is_file($file) && str_contains((string)file_get_contents($file),'BINDING_NAME');
     }
 
     private function pageOperation(E\MethodCall $call, array $args, callable $value): string
@@ -199,7 +208,7 @@ trait BrowserPageOperations
             argsOf($call,0);
             $logs=$method==='assertNoJavaScriptErrors' ? 'false' : 'true';
             $errors=$method==='assertNoConsoleLogs' ? 'false' : 'true';
-            return "browser_check_document(&page, $logs, $errors).await?;";
+            return "browser_check_document(&page, $logs, $errors, ".(self::remembersDocuments() ? 'true' : 'false').').await?;';
         }
         if ($method==='assertNoBrokenImages' || $method==='assertNoMissingImages') {
             argsOf($call,0);

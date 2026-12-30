@@ -362,6 +362,7 @@ async fn main() {
     println!("Verified generated Rust page actions in Chromium");
 }
 RUST
+echo 'extern crate self as laravel_testing; fn starting() {} mod browser { pub(crate) use crate::wait_limit; }' >> "$dest/src/main.rs"
 echo 'mod browser_probe { use crate::laravel_browser;' >> "$dest/src/main.rs"
 cat src/browser_probe.rs >> "$dest/src/main.rs"
 echo '}' >> "$dest/src/main.rs"

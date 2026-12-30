@@ -908,10 +908,15 @@ function untypedClient() { return new Factory; }
     let read = |file: &str| &files.iter().find(|(p, _)| p.ends_with(file)).unwrap().1;
     let manifest: Value = serde_json::from_str(read("manifest.json")).unwrap();
     let row = &manifest["tests/HomeTest.php"];
-    assert_eq!(row["cases"].as_array().unwrap().len(), 2, "{row}");
-    assert!(read("HomeTest.rs").contains(".assert_nothing_sent()"));
-    assert_eq!(row["review"][0]["name"], "it unknown client");
-    assert!(read("HomeTest.rs").contains(".assert_sent_count(1)"));
+    assert_eq!(row["cases"].as_array().unwrap().len(), 3, "{row}");
+    let code = read("HomeTest.rs");
+    assert!(code.contains(".assert_nothing_sent()"));
+    assert!(code.contains(".assert_sent_count(1)"));
+    // A helper that doesn't say what it gives: PHP's own count tells whether the call checked anything.
+    let unknown = code.split("pub fn it_unknown_client()").nth(1).unwrap();
+    assert!(
+        unknown.contains("client.assert_sent_count(1)") && unknown.contains("Assert::get_count()")
+    );
 }
 
 #[test]

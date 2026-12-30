@@ -67,6 +67,7 @@ fn host() -> Option<&'static Host> {
 }
 
 fn launch() -> Result<Idle, laravel_browser::direct::Error> {
+    let _alone = crate::starting();
     Ok(Idle {
         browser: Browser::launch(&LaunchOptions::default())?,
         blank: None,

@@ -1,0 +1,1140 @@
+// What the steps of a test ask of PHP and Laravel besides its data: the console, files that it uploads, the queries
+// it listens to, the MCP server and more functions. Compiled inside backend.rs, as models.rs.
+
+const FILE: &str = "Illuminate\\Http\\UploadedFile";
+const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
+const IMAGE: &str = "GdImage";
+const APPLICATION: &str = "Illuminate\\Foundation\\Application";
+const AUTH: &str = "Illuminate\\Auth\\AuthManager";
+const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
+
+pub fn failed<T>(why: impl Into<String>) -> Result<T> {
+    Err(Box::new(Failed(why.into())))
+}
+
+pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
+    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
+}
+
+pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
+    properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
+}
+
+// --- Functions ----------------------------------------------------------------------
+
+pub fn constant(name: &str) -> Option<Value> {
+    Some(match name {
+        "PATHINFO_DIRNAME" => Int(1),
+        "PATHINFO_BASENAME" => Int(2),
+        "PATHINFO_EXTENSION" => Int(4),
+        "PATHINFO_FILENAME" => Int(8),
+        "INF" => Float(f64::INFINITY),
+        "NAN" => Float(f64::NAN),
+        "M_PI" => Float(std::f64::consts::PI),
+        "PHP_INT_MIN" => Int(i64::MIN),
+        "PHP_INT_SIZE" => Int(8),
+        "DIRECTORY_SEPARATOR" => text("/"),
+        "SORT_REGULAR" | "COUNT_NORMAL" => Int(0),
+        "SORT_NUMERIC" | "COUNT_RECURSIVE" => Int(1),
+        "SORT_STRING" => Int(2),
+        "ARRAY_FILTER_USE_KEY" => Int(2),
+        "ARRAY_FILTER_USE_BOTH" => Int(1),
+        "JSON_PRETTY_PRINT" => Int(128),
+        "JSON_HEX_TAG" => Int(1),
+        "JSON_HEX_AMP" => Int(2),
+        "JSON_HEX_APOS" => Int(4),
+        "JSON_HEX_QUOT" => Int(8),
+        "STR_PAD_RIGHT" => Int(1),
+        "STR_PAD_LEFT" => Int(0),
+        "PHP_QUERY_RFC1738" => Int(1),
+        "PHP_QUERY_RFC3986" => Int(2),
+        "UPLOAD_ERR_OK" => Int(0),
+        "CURLOPT_RESOLVE" => Int(10203),
+        _ => return None,
+    })
+}
+
+fn path_parts(path: &str) -> [Option<String>; 4] {
+    let trimmed = path.trim_end_matches('/');
+    let (folder, base) = trimmed.rsplit_once('/').map_or((None, trimmed), |(folder, base)| (Some(folder), base));
+    let folder = folder.map_or(".", |folder| if folder.is_empty() { "/" } else { folder });
+    let (stem, extension) = base.rsplit_once('.').map_or((base, None), |(stem, extension)| (stem, Some(extension)));
+    [Some(folder.to_owned()), Some(base.to_owned()), extension.map(str::to_owned), Some(stem.to_owned())]
+}
+
+/// `http_build_query()`: nested keys in brackets, true as 1, and null left out.
+fn query_of(prefix: Option<&str>, value: &Value, plus: bool, out: &mut Vec<String>) -> Result<()> {
+    let Array(items) = value else { return Err("http_build_query() of a value that is no array".into()) };
+    for (key, item) in items {
+        let key = string(key)?;
+        let name = prefix.map_or_else(|| key.clone(), |prefix| format!("{prefix}[{key}]"));
+        match item {
+            Null => {}
+            Array(_) => query_of(Some(&name), item, plus, out)?,
+            Bool(value) => out.push(format!("{}={}", url_encode(&name, plus), i32::from(*value))),
+            item => out.push(format!("{}={}", url_encode(&name, plus), url_encode(&string(item)?, plus))),
+        }
+    }
+    Ok(())
+}
+
+fn with_entry(items: &Value, keys: &[Value], value: Option<&Value>) -> Result<Value> {
+    let Some((key, rest)) = keys.split_first() else { return value.cloned().ok_or_else(|| "an entry without its key".into()) };
+    let Array(mut entries) = (if *items == Null { Array(Vec::new()) } else { items.clone() }) else { return Err(format!("an entry of {}", shown(items)).into()) };
+    let same = |other: &Value| other == key || string(other).ok() == string(key).ok();
+    match (entries.iter().position(|(other, _)| same(other)), value) {
+        (Some(at), None) if rest.is_empty() => {
+            entries.remove(at);
+        }
+        (None, None) => {}
+        (Some(at), _) => entries[at].1 = with_entry(&entries[at].1, rest, value)?,
+        (None, Some(_)) => entries.push((key.clone(), with_entry(&Null, rest, value)?)),
+    }
+    Ok(Array(entries))
+}
+
+/// PHPUnit's IsEqual: `==`, and two models by their attributes.
+fn equal(a: &Value, b: &Value) -> Result<bool> {
+    Ok(match (a, b) {
+        (Array(a), Array(b)) => {
+            a.len() == b.len()
+                && a.iter().try_fold(true, |same, (key, value)| -> Result<bool> {
+                    Ok(same && b.iter().find(|(other, _)| other == key).map(|(_, other)| equal(value, other)).transpose()?.unwrap_or(false))
+                })?
+        }
+        (Object(_), Object(_)) => match (model(a), model(b)) {
+            (Some(a), Some(b)) => a.class == b.class && a.attributes == b.attributes,
+            _ => match (plain_object(a), plain_object(b)) {
+                (Some(a), Some(b)) => a == b,
+                _ => a == b,
+            },
+        },
+        (Object(_) | Callback(_), _) | (_, Object(_) | Callback(_)) => a == b,
+        _ => loosely(a, b),
+    })
+}
+
+fn own_file(extension: &str) -> Result<std::path::PathBuf> {
+    let folder = string(&static_call("TemporaryFiles", "directory", Vec::new())?)?;
+    Ok(std::path::Path::new(&folder).join(format!("{}{extension}", random_text(12))))
+}
+
+pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some(value) = jobs::function(name, args)? {
+        return Ok(Some(value));
+    }
+    Ok(Some(match (name, args) {
+        ("app", []) => application(),
+        ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
+        ("pathinfo", [path]) => {
+            let parts = path_parts(&string(path)?);
+            Array(["dirname", "basename", "extension", "filename"].into_iter().zip(parts).filter_map(|(name, part)| part.map(|part| (text(name), text(&part)))).collect())
+        }
+        ("pathinfo", [path, flag]) => {
+            let index = int_of(flag)?.trailing_zeros() as usize;
+            text(&path_parts(&string(path)?).get(index).cloned().flatten().unwrap_or_default())
+        }
+        ("basename", [path, rest @ ..]) => {
+            let base = path_parts(&string(path)?)[1].clone().unwrap_or_default();
+            match rest.first() {
+                Some(suffix) => text(base.strip_suffix(&string(suffix)?).filter(|base| !base.is_empty()).unwrap_or(&base)),
+                None => text(&base),
+            }
+        }
+        ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
+        ("is_callable", [Callback(_)]) => Bool(true),
+        ("dirname", [path]) => text(&path_parts(&string(path)?)[0].clone().unwrap_or_default()),
+        ("sys_get_temp_dir", []) => static_call("TemporaryFiles", "directory", Vec::new())?,
+        ("tempnam", [_, _]) => {
+            let path = own_file("")?;
+            std::fs::write(&path, b"")?;
+            text(&path.display().to_string())
+        }
+        ("file_get_contents", [path]) if !string(path)?.contains("://") => Text(std::fs::read(string(path)?).map_err(|error| format!("file_get_contents({}): {error}", shown(path)))?),
+        ("filesize", [path]) => Int(std::fs::metadata(string(path)?)?.len() as i64),
+        ("storage_path", rest @ ([] | [_])) => {
+            let path = rest.first().map(string).transpose()?.unwrap_or_default();
+            text(&format!("{}/storage{}{}", crate::app_facts::ROOT, if path.is_empty() { "" } else { "/" }, path.trim_start_matches('/')))
+        }
+        ("random_bytes", [count]) => {
+            let mut bytes = Vec::new();
+            while bytes.len() < int_of(count)? as usize {
+                let hex = uuid4().replace('-', "");
+                // The bytes of a UUID that are not its version.
+                bytes.extend((0..6).filter_map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).ok()));
+            }
+            bytes.truncate(int_of(count)? as usize);
+            Text(bytes)
+        }
+        ("http_build_query", [values, rest @ ..]) => {
+            let mut parts = Vec::new();
+            query_of(None, values, rest.get(2).is_none_or(|kind| *kind != Int(2)), &mut parts)?;
+            text(&parts.join(&rest.get(1).filter(|glue| **glue != Null).map(string).transpose()?.unwrap_or_else(|| "&".to_owned())))
+        }
+        ("is_callable", [Null | Bool(_) | Int(_) | Float(_)]) => Bool(false),
+        ("array_fill_keys", [Array(keys), value]) => Array(keys.iter().map(|(_, key)| (key.clone(), value.clone())).collect()),
+        ("array_fill", [start, count, value]) => Array((0..int_of(count)?).map(|index| Ok((Int(int_of(start)? + index), value.clone()))).collect::<Result<_>>()?),
+        ("array_search", [needle, Array(items), rest @ ..]) => {
+            let strict = rest.first().is_some_and(Value::truthy);
+            items.iter().find(|(_, item)| if strict { item == needle } else { loosely(item, needle) }).map_or(Bool(false), |(key, _)| key.clone())
+        }
+        ("array_diff" | "array_intersect", [Array(items), others @ ..]) if others.iter().all(|other| matches!(other, Array(_))) => {
+            let has = |item: &Value| -> Result<bool> {
+                let item = string(item)?;
+                let mut found = others.iter().map(|other| array_items(other.clone()).iter().any(|(_, one)| string(one).is_ok_and(|one| one == item)));
+                Ok(if name == "array_diff" { !found.any(|found| found) } else { found.all(|found| found) })
+            };
+            Array(items.iter().map(|entry| Ok((has(&entry.1)?, entry.clone()))).collect::<Result<Vec<_>>>()?.into_iter().filter_map(|(kept, entry)| kept.then_some(entry)).collect())
+        }
+        ("array_diff_key" | "array_intersect_key", [Array(items), others @ ..]) if others.iter().all(|other| matches!(other, Array(_))) => {
+            let has = |other: &Value, key: &Value| array_items(other.clone()).iter().any(|(one, _)| one == key);
+            Array(items.iter().filter(|(key, _)| if name == "array_diff_key" { !others.iter().any(|other| has(other, key)) } else { others.iter().all(|other| has(other, key)) }).cloned().collect())
+        }
+        ("substr_count", [whole, part]) if *part != self::text("") => Int(string(whole)?.matches(&string(part)?).count() as i64),
+        ("offsetValue", [target, key]) if response_of(target).is_some() => descend(response_of(target).ok_or("a response")?.json(), &string(key)?),
+        ("offsetValue", [target @ Array(_), key]) => target.plain_entry(key).cloned().unwrap_or(Null),
+        // $this->app['auth'], the same as auth().
+        ("offsetValue", [target @ Object(_), Text(key)]) if *key == b"auth" && plain_object(target).is_some_and(|(class, _)| class == APPLICATION) => object(AUTH, Vec::new()),
+        ("stringOffset", [key @ Text(_)]) => key.clone(),
+        ("is_callable", [Text(name)]) if name.iter().any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'\\' | b':')) => Bool(false),
+        ("is_callable", [Array(items)]) if items.len() != 2 => Bool(false),
+        ("mb_strlen", [value]) => Int(string(value)?.chars().count() as i64),
+        ("value", [value]) if !matches!(value, Callback(_)) => value.clone(),
+        ("withEntry", [items, Array(keys), value]) => with_entry(items, &keys.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(), Some(value))?,
+        ("withoutEntry", [items, Array(keys)]) => with_entry(items, &keys.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(), None)?,
+        ("equality", [actual, method, expected, ..]) if *method == text("toEqual") => Bool(equal(actual, expected)?),
+        ("containsValue", [Text(subject), needle]) => Bool(String::from_utf8_lossy(subject).contains(&string(needle)?)),
+        ("containsValue", [Array(items), needle]) => Bool(items.iter().any(|(_, item)| item == needle)),
+        ("instanceMatches", [value, class]) => {
+            let class = string(class)?;
+            let is = |actual: &str| actual.trim_start_matches('\\') == class.trim_start_matches('\\');
+            if let Some(kind) = data::relation_kind_of(value) {
+                return Ok(Some(Bool(match short(&class) {
+                    "Relation" => true,
+                    "HasOneOrMany" => matches!(kind, "HasOne" | "HasMany" | "MorphOne" | "MorphMany"),
+                    "MorphOneOrMany" => matches!(kind, "MorphOne" | "MorphMany"),
+                    asked => asked == kind,
+                })));
+            }
+            match (model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)), value) {
+                (Some(actual), _) if is(&actual) => Bool(true),
+                (Some(_), _) if info(&class).is_ok() => Bool(false),
+                (None, Null | Bool(_) | Int(_) | Float(_)) => Bool(false),
+                _ => return Err(format!("whether {} is a {}", shown(value), short(&class)).into()),
+            }
+        }
+        ("pendingCommand" | "textResponse" | "apiResponse", [value]) => value.clone(),
+        ("responseJson", [response, key]) => {
+            let response = response_of(response).ok_or("the JSON of a value that is no response")?;
+            if *key == Null { response.json().clone() } else { descend(response.json(), &string(key)?) }
+        }
+        ("ob_start", _) => {
+            STATE.with_borrow_mut(|state| state.buffers.push(Vec::new()));
+            Bool(true)
+        }
+        ("ob_get_clean", []) => STATE.with_borrow_mut(|state| state.buffers.pop()).map_or(Bool(false), Text),
+        ("imagecreatetruecolor" | "imagecreate", [width, height]) => object(IMAGE, vec![("width".into(), width.clone()), ("height".into(), height.clone())]),
+        ("imagecolorallocate", [_, _, _, _]) => Int(0),
+        ("imagefill" | "imagefilledrectangle" | "imagedestroy", _) => Bool(true),
+        ("imagepng" | "imagejpeg", [image, rest @ ..]) => {
+            let (_, size) = plain_object(image).ok_or("an image")?;
+            let (width, height) = (int_of(property(&size, "width"))?, int_of(property(&size, "height"))?);
+            let bytes = if name == "imagepng" { png(width, height)? } else { jpeg(width, height)? };
+            match rest.first() {
+                Some(path) if *path != Null => std::fs::write(string(path)?, bytes)?,
+                _ => STATE.with_borrow_mut(|state| state.buffers.last_mut().map(|buffer| buffer.extend(bytes))).ok_or("an image written outside of ob_start()")?,
+            }
+            Bool(true)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+// --- Images -------------------------------------------------------------------------
+
+/// The black image that GD writes of a new canvas.
+fn png(width: i64, height: i64) -> Result<Vec<u8>> {
+    fn crc(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0, |crc, byte| (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 }))
+    }
+    if !(1..=20_000).contains(&width) || !(1..=20_000).contains(&height) {
+        return Err("an image of this size".into());
+    }
+    let size = (width as usize * 3 + 1) * height as usize;
+    // Zeros, packed as they are in GD's file: the first one, then repeats of it. An application may compare the
+    // file with the picture that it holds.
+    let mut bits = Bits::default();
+    bits.push(0b1, 1);
+    bits.push(0b01, 2);
+    bits.code(0b0011_0000, 8);
+    for _ in 0..(size - 1) / 258 {
+        // 258 bytes from one byte back.
+        bits.code(0b1100_0101, 8);
+        bits.code(0, 5);
+    }
+    for _ in 0..(size - 1) % 258 {
+        bits.code(0b0011_0000, 8);
+    }
+    bits.code(0, 7);
+    let mut packed = vec![0x78, 0x01];
+    packed.extend(bits.bytes);
+    // Adler-32 of zeros: only its second half counts them.
+    packed.extend((((size % 65_521) as u32) << 16 | 1).to_be_bytes());
+    let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend((width as u32).to_be_bytes());
+    header.extend((height as u32).to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    for (kind, data) in [(b"IHDR", header), (b"IDAT", packed), (b"IEND", Vec::new())] {
+        image.extend((data.len() as u32).to_be_bytes());
+        let mut chunk = kind.to_vec();
+        chunk.extend(data);
+        let sum = crc(&chunk);
+        image.extend(chunk);
+        image.extend(sum.to_be_bytes());
+    }
+    Ok(image)
+}
+
+/// The bits of a deflate block, from the lowest of each byte.
+#[derive(Default)]
+struct Bits {
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl Bits {
+    fn push(&mut self, value: u32, count: usize) {
+        for at in 0..count {
+            if self.used % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if let Some(last) = self.bytes.last_mut() {
+                *last |= ((value >> at & 1) as u8) << (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+
+    /// A Huffman code, which goes from its highest bit.
+    fn code(&mut self, value: u32, count: usize) {
+        for at in (0..count).rev() {
+            self.push(value >> at & 1, 1);
+        }
+    }
+}
+
+/// The black image of this size as a JPEG: one colour, so each block has only its mean, the same as the one before.
+fn jpeg(width: i64, height: i64) -> Result<Vec<u8>> {
+    let (Ok(wide @ 1..), Ok(high @ 1..)) = (u16::try_from(width), u16::try_from(height)) else { return Err("an image of this size".into()) };
+    let mut image = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\x01\0\x60\0\x60\0\0".to_vec();
+    // All the frequencies in steps of 8.
+    image.extend(b"\xff\xdb\0\x43\0");
+    image.extend([8; 64]);
+    image.extend(b"\xff\xc0\0\x11\x08");
+    image.extend(high.to_be_bytes());
+    image.extend(wide.to_be_bytes());
+    image.extend(b"\x03\x01\x11\0\x02\x11\0\x03\x11\0");
+    // The codes: 0 for the same mean, 10 for another one of 8 bits; and 0 for a block without more.
+    image.extend(b"\xff\xc4\0\x15\0\x01\x01");
+    image.extend([0; 14]);
+    image.extend([0, 8]);
+    image.extend(b"\xff\xc4\0\x14\x10\x01");
+    image.extend([0; 15]);
+    image.push(0);
+    image.extend(b"\xff\xda\0\x0c\x03\x01\0\x02\0\x03\0\0\x3f\0");
+    let blocks = usize::from(wide).div_ceil(8) * usize::from(high).div_ceil(8);
+    // The first one goes down from the middle grey, 128 steps; the colours stay in their middle.
+    let first = [true, false, false, true, true, true, true, true, true, true, false, false, false, false, false];
+    let bits: Vec<bool> = first.into_iter().chain(std::iter::repeat_n(false, (blocks - 1) * 6)).collect();
+    image.extend(bits.chunks(8).map(|bits| (0..8).fold(0u8, |byte, at| byte << 1 | u8::from(bits.get(at).copied().unwrap_or(true)))));
+    image.extend(b"\xff\xd9");
+    Ok(image)
+}
+
+// --- Files that a request uploads ------------------------------------------------------
+
+fn file(name: &Value, content: Vec<u8>, mime: Value) -> Value {
+    object(FILE, vec![("name".into(), name.clone()), ("content".into(), Text(content)), ("mime".into(), mime)])
+}
+
+/// Content of a size that reads as its type. PHP's fake file says that it is of the type it is asked for, or of the one
+/// of its name, whatever it has; the application in Rust gets only the content.
+fn content_of(mime: &str, size: usize) -> Vec<u8> {
+    let start: &[u8] = match mime {
+        "application/pdf" => b"%PDF-1.4\n",
+        "image/png" => b"\x89PNG\r\n\x1a\n",
+        "image/jpeg" => b"\xff\xd8\xff\xe0\0\x10JFIF\0",
+        "image/gif" => b"GIF89a",
+        "application/zip" => b"PK\x03\x04",
+        _ => b"",
+    };
+    let filling = if mime.starts_with("text/") { b' ' } else { 0 };
+    let mut content = vec![filling; size];
+    if let Some(head) = content.get_mut(..start.len()) {
+        head.copy_from_slice(start);
+    }
+    content
+}
+
+fn factory(name: &str, args: &[Value]) -> Result<Value> {
+    Ok(match (name, args) {
+        ("create" | "createWithContent", [name, content @ Text(_), rest @ ..]) => file(name, bytes_of(content)?, rest.first().cloned().unwrap_or(Null)),
+        ("create", [name, rest @ ..]) => {
+            let kilobytes = rest.first().map(Value::number).transpose()?.unwrap_or(0.0);
+            let mime = rest.get(1).cloned().unwrap_or(Null);
+            let kind = if mime == Null { mime_type(&string(name)?).to_owned() } else { string(&mime)? };
+            file(name, content_of(&kind, (kilobytes * 1024.0) as usize), mime)
+        }
+        ("image", [name, rest @ ..]) => {
+            let side = |at: usize| rest.get(at).map(int_of).transpose().map(|side| side.unwrap_or(10));
+            let content = match path_parts(&string(name)?)[2].as_deref() {
+                Some("png") => png(side(0)?, side(1)?)?,
+                None | Some("jpg" | "jpeg") => jpeg(side(0)?, side(1)?)?,
+                Some(other) => return Err(format!("an image of the type {other}").into()),
+            };
+            file(name, content, Null)
+        }
+        _ => return Err(format!("UploadedFile::fake()->{name}() with these arguments").into()),
+    })
+}
+
+/// Whether the body of a request has a file, at any depth.
+pub fn has_file(body: &Value) -> bool {
+    match body {
+        Array(items) => items.iter().any(|(_, item)| has_file(item)),
+        other => plain_object(other).is_some_and(|(class, _)| class == FILE),
+    }
+}
+
+/// Whether it has a value that JSON tells from its text, and a form doesn't.
+pub fn typed(body: &Value) -> bool {
+    match body {
+        Array(items) => items.is_empty() || items.iter().any(|(_, item)| typed(item)),
+        other => matches!(other, Null | Bool(_) | Int(_) | Float(_)),
+    }
+}
+
+/// The files of a form with their names, and its other fields: `photos[0]`, `data[title]`.
+#[allow(clippy::type_complexity)]
+pub fn form(prefix: Option<&str>, body: &Value, fields: &mut Vec<(String, String)>, files: &mut Vec<(String, String, Vec<u8>, Option<String>)>) -> Result<()> {
+    let Array(items) = body else { return Err("a form body is an array".into()) };
+    for (key, value) in items {
+        let key = string(key)?;
+        let name = prefix.map_or_else(|| key.clone(), |prefix| format!("{prefix}[{key}]"));
+        match plain_object(value) {
+            Some((class, parts)) if class == FILE => {
+                let mime = property(&parts, "mime");
+                files.push((name, string(property(&parts, "name"))?, bytes_of(property(&parts, "content"))?, (*mime != Null).then(|| string(mime)).transpose()?));
+            }
+            _ => match value {
+                Array(_) => form(Some(&name), value, fields, files)?,
+                Null => fields.push((name, String::new())),
+                value => fields.push((name, string(value)?)),
+            },
+        }
+    }
+    Ok(())
+}
+
+pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (short(class), args) {
+        ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
+        ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
+        ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
+        ("stdClass", []) => object("stdClass", Vec::new()),
+        _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+    }))
+}
+
+// --- The application, who acts and the console ------------------------------------------
+
+pub fn application() -> Value {
+    object(APPLICATION, Vec::new())
+}
+
+fn locale(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (name, args) {
+        ("setLocale", [locale]) => {
+            let locale = string(locale)?;
+            STATE.with_borrow_mut(|state| state.locale = Some(locale));
+            Null
+        }
+        ("getLocale" | "currentLocale", []) => match STATE.with_borrow(|state| state.locale.clone()).or_else(crate::browser_data::locale) {
+            Some(locale) => text(&locale),
+            None => read_config("app.locale", None)?,
+        },
+        ("isLocale", [locale]) => Bool(self::locale("getLocale", &[])?.as_ref() == Some(locale)),
+        _ => return Ok(None),
+    }))
+}
+
+fn who(name: &str, args: &[Value]) -> Result<Value> {
+    let actor = STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone()));
+    // Only the application knows whom a session of its own has.
+    let known = || -> Result<()> {
+        if actor.is_some() {
+            return Ok(());
+        }
+        if cfg!(php_application) && STATE.with_borrow(|state| state.requested) {
+            return Err(format!("needs PHP (auth()->{name}() after the application signed someone in or out)").into());
+        }
+        super::facades::untold(name)
+    };
+    Ok(match (name, args) {
+        ("guard", [] | [Null]) => object(AUTH, Vec::new()),
+        // The user of the test is the one of these: of another guard, only PHP knows.
+        ("guard", [guard]) if matches!(string(guard)?.as_str(), "web" | "sanctum") || read_config("auth.defaults.guard", None).is_ok_and(|default| default == *guard) => object(AUTH, Vec::new()),
+        ("guard", [guard]) => return Err(format!("needs PHP (Auth::guard({}))", shown(guard)).into()),
+        ("shouldUse", [_]) => Null,
+        ("forgetGuards" | "forgetUser", []) => {
+            super::facades::forget_guards()?;
+            Null
+        }
+        ("setUser" | "login" | "loginUsingId", [user, ..]) if model(user).is_some() => {
+            acting_as(user.clone(), list!["*"], &Null)?;
+            Null
+        }
+        ("logout" | "logoutCurrentDevice", []) if actor.is_some() || cfg!(not(php_application)) => {
+            super::facades::log_out()?;
+            Null
+        }
+        ("getName", []) => text(&super::facades::login_key("web")),
+        ("user", []) => {
+            known()?;
+            actor.unwrap_or(Null)
+        }
+        ("id", []) => {
+            known()?;
+            actor.as_ref().map(key).transpose()?.unwrap_or(Null)
+        }
+        ("check" | "guest", []) => {
+            known()?;
+            Bool(actor.is_some() == (name == "check"))
+        }
+        _ => return Err(format!("needs PHP (auth()->{name}())").into()),
+    })
+}
+
+fn pending(command: &Value, arguments: &Value) -> Value {
+    object(COMMAND, vec![("command".into(), command.clone()), ("arguments".into(), arguments.clone()), ("expects".into(), list![])])
+}
+
+#[cfg(not(php_application))]
+fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Value)]) -> Result<(i64, String)> {
+    use laravel::testing::MakesConsoleRequests;
+    events::unheard()?;
+    let command = string(command)?;
+    if command.contains('\\') {
+        return Err(format!("needs PHP (the command {}, by its class)", short(&command)).into());
+    }
+    // The values that config([...]) set, as before a request.
+    if let Err(restart) = configured() {
+        raise(restart);
+    }
+    let mut line: Vec<String> = Vec::new();
+    for part in command.split_whitespace() {
+        line.push(part.trim_matches(['"', '\'']).to_owned());
+    }
+    for (name, value) in array_items(arguments.clone()) {
+        let name = string(&name)?;
+        let values = if let Array(items) = value { items.into_iter().map(|(_, item)| item).collect() } else { vec![value] };
+        for value in values {
+            match (&value, name.starts_with('-')) {
+                (Bool(false), true) | (Null, false) => {}
+                // An option that comes without its value.
+                (Null, true) => line.push(name.clone()),
+                (Bool(true), true) => line.push(name.clone()),
+                (value, true) => line.push(format!("{name}={}", string(value)?)),
+                (value, false) => line.push(string(value)?),
+            }
+        }
+    }
+    let mut run = app()?.command_args(line.clone());
+    for (kind, question, answer) in answers {
+        run = match kind.as_str() {
+            "expectsConfirmation" => run.expects_confirmation(string(question)?, matches!(string(answer)?.as_str(), "yes" | "y" | "1")),
+            _ => run.expects_question(string(question)?, string(answer)?),
+        };
+    }
+    let done = wait(std::future::IntoFuture::into_future(run));
+    let said = format!("{}{}", done.output(), done.error_output());
+    if done.exit_code() != 0 && (said.contains("unrecognized subcommand") || said.contains("unexpected argument") || said.contains("unknown command")) {
+        return Err(format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default()).into());
+    }
+    STATE.with_borrow_mut(|state| (state.output, state.requested) = (said.clone(), true));
+    Ok((i64::from(done.exit_code()), said))
+}
+
+#[cfg(php_application)]
+fn run_command(command: &Value, _: &Value, _: &[(String, Value, Value)]) -> Result<(i64, String)> {
+    Err(format!("needs PHP (the command {} of the application in PHP)", shown(command)).into())
+}
+
+fn command(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+    if !matches!(name, "run" | "execute") {
+        let mut expects = property(properties, "expects").clone();
+        expects.push_item(list![name, list_of(args.iter().cloned())])?;
+        set_property(target, "expects", expects);
+        return Ok(target.clone());
+    }
+    let expects: Vec<(String, Vec<Value>)> = array_items(property(properties, "expects").clone())
+        .into_iter()
+        .map(|(_, expect)| {
+            let parts = array_items(expect);
+            Ok((string(&parts[0].1)?, array_items(parts[1].1.clone()).into_iter().map(|(_, arg)| arg).collect()))
+        })
+        .collect::<Result<_>>()?;
+    let answers: Vec<(String, Value, Value)> = expects
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "expectsQuestion" | "expectsConfirmation"))
+        .map(|(name, args)| (name.clone(), args.first().cloned().unwrap_or(Null), args.get(1).cloned().unwrap_or_else(|| text("no"))))
+        .collect();
+    let (code, output) = run_command(property(properties, "command"), property(properties, "arguments"), &answers)?;
+    // The console in Rust folds no lines, and the one in PHP folds those of a test as wide as they are.
+    let printed: Vec<&str> = output.lines().map(str::trim_end).collect();
+    // PHP expects each line once, and one after the other.
+    let mut after = 0;
+    let lines: Vec<String> = expects.iter().filter(|(name, args)| name == "expectsOutput" && args.len() == 1).map(|(_, args)| string(&args[0])).collect::<Result<_>>()?;
+    for line in &lines {
+        let wanted: Vec<&str> = line.trim_end().split('\n').map(str::trim_end).collect();
+        let found = |from: usize| (from..printed.len()).find(|at| printed[*at..].starts_with(&wanted));
+        after = match found(after) {
+            Some(at) => at + wanted.len(),
+            None if found(0).is_some() => return failed(format!("Output {line:?} was not printed after the one before, or not as many times: {output}")),
+            None => return failed(format!("Output {line:?} was not printed: {output}")),
+        };
+        let times = lines.iter().filter(|other| *other == line).count();
+        if !line.trim().is_empty() && wanted.len() == 1 && printed.iter().filter(|said| **said == wanted[0]).count() > times {
+            return failed(format!("Output {line:?} was printed more than {times} times: {output}"));
+        }
+    }
+    for (name, args) in expects {
+        match (name.as_str(), args.as_slice()) {
+            ("expectsQuestion" | "expectsConfirmation", _) => {}
+            ("assertSuccessful" | "assertOk", []) if code != 0 => return failed(format!("Expected status code 0 but received {code}: {output}")),
+            ("assertFailed", []) if code == 0 => return failed(format!("Expected a failure of the command: {output}")),
+            ("assertSuccessful" | "assertOk" | "assertFailed", []) => {}
+            ("assertExitCode", [wanted]) if *wanted != Int(code) => return failed(format!("Expected status code {} but received {code}: {output}", shown(wanted))),
+            ("assertNotExitCode", [wanted]) if *wanted == Int(code) => return failed(format!("Unexpected status code [{code}] was received.")),
+            ("assertExitCode" | "assertNotExitCode", [_]) => {}
+            ("expectsOutput", []) if output.trim().is_empty() => return failed("Output was expected and there was none."),
+            ("doesntExpectOutput", [line]) if printed.contains(&string(line)?.trim_end()) => return failed(format!("Output {} was printed: {output}", shown(line))),
+            ("expectsOutputToContain", [part]) if !output.contains(&string(part)?) => return failed(format!("Output does not contain {}: {output}", shown(part))),
+            ("doesntExpectOutput", []) if !output.trim().is_empty() => return failed(format!("Output was printed: {output}")),
+            ("doesntExpectOutputToContain", [part]) if output.contains(&string(part)?) => return failed(format!("Output contains {}: {output}", shown(part))),
+            ("expectsTable", [headers, rows]) => {
+                if let Some(row) = super::answers::missing_row(&output, headers, rows)? {
+                    return failed(format!("Output has no table with the row {row:?}: {output}"));
+                }
+            }
+            ("expectsOutput" | "expectsOutputToContain" | "doesntExpectOutput" | "doesntExpectOutputToContain", _) => {}
+            (other, _) => return Err(format!("->{other}() of a command").into()),
+        }
+    }
+    Ok(Int(code))
+}
+
+pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if crate::factories::MCP_SERVERS.iter().any(|(server, _)| *server == class.trim_start_matches('\\')) {
+        let server = object(mcp::PENDING, vec![("server".into(), text(class.trim_start_matches('\\'))), ("user".into(), Null)]);
+        return mcp::pending(&server, name, args).map(Some);
+    }
+    if let Some(value) = jobs::static_call(class, name, args)? {
+        return Ok(Some(value));
+    }
+    Ok(Some(match (short(class), name, args) {
+        ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
+        ("UploadedFile" | "File", "image", args) => factory("image", args)?,
+        ("File", "create", args) => factory("create", args)?,
+        ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
+        ("Auth", name, args) => who(name, args)?,
+        ("Artisan", "call", [command, rest @ ..]) if rest.len() <= 1 => Int(run_command(command, rest.first().unwrap_or(&list![]), &[])?.0),
+        ("Artisan", "output", []) => text(&STATE.with_borrow(|state| state.output.clone())),
+        ("FixtureBuffer", "start", []) => return function("ob_start", args),
+        ("FixtureBuffer", "output", [encoder, image, options @ ..]) => {
+            invoke(encoder, std::iter::once(image.clone()).chain(options.iter().cloned()).collect())?
+        }
+        // Sanctum's: `id|text` by its key, and any other text by its hash.
+        (_, "findToken", [token]) if class.trim_start_matches('\\') == crate::factories::TOKEN_MODEL => {
+            let token = string(token)?;
+            let (id, plain) = token.split_once('|').map_or((None, token.as_str()), |(id, plain)| (Some(id), plain));
+            let hash = text(&sha256_hex(plain.as_bytes()));
+            let mut query = super::rust_backend::static_call(class, "query", Vec::new())?;
+            query = super::data::query_method(&query, "where", &[text("token"), hash])?;
+            if let Some(id) = id {
+                query = super::data::query_method(&query, "whereKey", &[text(id)])?;
+            }
+            super::data::query_method(&query, "first", &[])?
+        }
+        ("FixtureBuffer", "take", []) => return function("ob_get_clean", args),
+        ("Collection", "times", [count, function @ Callback(_)]) => {
+            Array((1..=int_of(count)?).map(|index| Ok((Int(index - 1), invoke(function, vec![Int(index)])?))).collect::<Result<_>>()?)
+        }
+        ("Schema", "hasTable", [table]) => Bool(!super::data::table_columns(&string(table)?)?.is_empty()),
+        ("Schema", "hasColumn", [table, column]) => Bool(super::data::table_columns(&string(table)?)?.contains(&string(column)?)),
+        ("Schema", "hasColumns", [table, Array(columns)]) => {
+            let known = super::data::table_columns(&string(table)?)?;
+            Bool(columns.iter().all(|(_, column)| string(column).is_ok_and(|column| known.contains(&column))))
+        }
+        ("Cache", "flush", []) if cfg!(not(php_application)) => {
+            app()?;
+            wait(laravel::cache::flush()).map_err(|error| format!("Cache::flush(): {error:#}"))?;
+            Bool(true)
+        }
+        ("DB", "listen", [listener @ Callback(_)]) => {
+            queries()?;
+            listen()?;
+            // A listener that waits for a query as PHP writes it may never hear it, or do its part too late.
+            skip("DB::listen(): the queries of the application in Rust, told after each step".into());
+            STATE.with_borrow_mut(|state| state.query_listeners.push(listener.clone()));
+            // What it looks for is the SQL of Eloquent, and what it does would come in the middle of a request.
+            skip("DB::listen(): it hears the SQL of the application in Rust, when a request ends".into());
+            Null
+        }
+        ("DB", "enableQueryLog", []) => {
+            queries()?;
+            listen()?;
+            STATE.with_borrow_mut(|state| {
+                state.query_log.get_or_insert_with(Vec::new);
+            });
+            skip("DB::enableQueryLog(): the queries are those of the application in Rust, with its own SQL".into());
+            Null
+        }
+        ("DB", "disableQueryLog", []) => {
+            queries()?;
+            STATE.with_borrow_mut(|state| state.listening = false);
+            Null
+        }
+        ("DB", "flushQueryLog", []) => {
+            queries()?;
+            STATE.with_borrow_mut(|state| state.query_log = state.query_log.take().map(|_| Vec::new()));
+            Null
+        }
+        ("DB", "getQueryLog" | "getRawQueryLog", []) => {
+            queries()?;
+            list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
+        }
+        ("Str", "kebab", [value]) => {
+            let value = string(value)?;
+            if !value.is_empty() && value.bytes().all(|letter| letter.is_ascii_lowercase()) {
+                return Ok(Some(text(&value)));
+            }
+            // ucwords() without its spaces; then a hyphen before each capital of ASCII.
+            let mut out = String::new();
+            let mut starts = true;
+            for letter in value.chars() {
+                if letter.is_whitespace() {
+                    starts = true;
+                    continue;
+                }
+                let letter = if starts { letter.to_ascii_uppercase() } else { letter };
+                starts = false;
+                if letter.is_ascii_uppercase() && !out.is_empty() {
+                    out.push('-');
+                }
+                out.extend(letter.to_lowercase());
+            }
+            text(&out)
+        }
+        ("Assert", name, args) => return assertion(name, args),
+        _ => return Ok(None),
+    }))
+}
+
+fn assertion(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let holds = match (name, args) {
+        ("assertStringContainsString", [needle, value, ..]) => string(value)?.contains(&string(needle)?),
+        ("assertStringNotContainsString", [needle, value, ..]) => !string(value)?.contains(&string(needle)?),
+        ("assertStringStartsWith", [start, value, ..]) => string(value)?.starts_with(&string(start)?),
+        ("assertStringEndsWith", [end, value, ..]) => string(value)?.ends_with(&string(end)?),
+        ("assertSame", [expected, actual, ..]) => expected == actual,
+        ("assertNotSame", [expected, actual, ..]) => expected != actual,
+        ("assertEquals", [expected, actual, ..]) => equal(expected, actual)?,
+        ("assertNotEquals", [expected, actual, ..]) => !equal(expected, actual)?,
+        ("assertTrue", [value, ..]) => *value == Bool(true),
+        ("assertFalse", [value, ..]) => *value == Bool(false),
+        ("assertNull", [value, ..]) => *value == Null,
+        ("assertNotNull", [value, ..]) => *value != Null,
+        ("assertCount", [count, Array(items), ..]) => *count == Int(items.len() as i64),
+        ("assertSameSize", [Array(expected), Array(actual), ..]) => expected.len() == actual.len(),
+        ("assertNotSameSize", [Array(expected), Array(actual), ..]) => expected.len() != actual.len(),
+        ("assertObjectHasProperty" | "assertObjectNotHasProperty", [property, target, ..]) if plain_object(target).is_some_and(|(class, _)| class == "stdClass") => {
+            let property = string(property)?;
+            plain_object(target).is_some_and(|(_, properties)| properties.iter().any(|(name, _)| *name == property)) == (name == "assertObjectHasProperty")
+        }
+        ("assertArrayHasKey", [key, Array(items), ..]) => items.iter().any(|(other, _)| other == key),
+        ("assertContains", [needle, Array(items), ..]) => items.iter().any(|(_, item)| item == needle),
+        ("assertNotContains", [needle, Array(items), ..]) => !items.iter().any(|(_, item)| item == needle),
+        ("fail", args) => return failed(args.first().map(string).transpose()?.unwrap_or_default()),
+        _ => return Ok(None),
+    };
+    if holds { Ok(Some(Null)) } else { failed(format!("{name}({})", args.iter().map(shown).collect::<Vec<_>>().join(", "))) }
+}
+
+const SEQUENCE: &str = "Illuminate\\Http\\Client\\ResponseSequence";
+
+type Answers = std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<laravel::http::client::FakeHandler>, Option<Value>)>>;
+
+thread_local! {
+    static SEQUENCES: std::cell::RefCell<Vec<Answers>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `Http::sequence()`.
+pub fn sequence() -> Value {
+    let index = SEQUENCES.with_borrow_mut(|all| {
+        all.push(Answers::default());
+        all.len() - 1
+    });
+    object(SEQUENCE, vec![("index".into(), Int(index as i64))])
+}
+
+fn answers(sequence: &Value) -> Option<Answers> {
+    let (class, properties) = plain_object(sequence)?;
+    let index = int_of(property(&properties, "index")).ok()? as usize;
+    (class == SEQUENCE).then(|| SEQUENCES.with_borrow(|all| all.get(index).cloned())).flatten()
+}
+
+/// What gives the answers of a sequence one by one. An empty one fails to answer, as PHP's throws.
+pub fn next_answer(sequence: &Value) -> Option<impl Fn() -> laravel::http::client::FakeHandler + Send + Sync + 'static> {
+    let answers = answers(sequence)?;
+    Some(move || {
+        let mut answers = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = answers.0.pop_front();
+        next.or_else(|| answers.1.as_ref().and_then(|last| http_handler(last).ok())).unwrap_or_else(laravel::http::client::failed_connection)
+    })
+}
+
+fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> {
+    let answers = answers(target).ok_or("a sequence")?;
+    let answer = |body: Value, status: Value, headers: Value| array!["__http_response" => list![body, status, headers]];
+    let or = |index: usize, other: Value| args.get(index).cloned().unwrap_or(other);
+    let next = match name {
+        "push" => http_handler(&answer(or(0, text("")), or(1, Int(200)), or(2, list![])))?,
+        "pushStatus" => http_handler(&answer(text(""), or(0, Int(200)), or(1, list![])))?,
+        "pushResponse" => http_handler(&or(0, Null))?,
+        "pushFailedConnection" => laravel::http::client::failed_connection(),
+        "whenEmpty" | "dontFailWhenEmpty" => {
+            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = Some(or(0, answer(text(""), Int(200), list![])));
+            return Ok(target.clone());
+        }
+        "isEmpty" => return Ok(Bool(answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty())),
+        _ => return Err(format!("->{name}() of a sequence of answers").into()),
+    };
+    answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.push_back(next);
+    Ok(target.clone())
+}
+
+const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
+
+/// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
+fn canonical(value: &Value) -> Value {
+    let Array(items) = value else { return value.clone() };
+    let mut items: Vec<Value> = items.iter().map(|(_, item)| canonical(item)).collect();
+    items.sort_by_cached_key(shown);
+    list_of(items)
+}
+
+pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some(value) = jobs::method(target, class, properties, name, args)? {
+        return Ok(Some(value));
+    }
+    Ok(Some(match class {
+        FILES => factory(name, args)?,
+        SEQUENCE => sequence_method(target, name, args)?,
+        CANONICALIZING => match (name, args) {
+            ("evaluate", [value, rest @ ..]) => {
+                let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
+                if !holds && !rest.get(1).is_some_and(Value::truthy) {
+                    return failed(format!("{} is not equal, in any order, to {}", shown(value), shown(property(properties, "wanted"))));
+                }
+                Bool(holds)
+            }
+            _ => return Ok(None),
+        },
+        FILE => match (name, args) {
+            ("getClientOriginalName" | "name", []) => property(properties, "name").clone(),
+            ("getContent" | "get", []) => property(properties, "content").clone(),
+            ("getSize", []) => Int(bytes_of(property(properties, "content"))?.len() as i64),
+            ("getClientOriginalExtension" | "extension", []) => text(&path_parts(&string(property(properties, "name"))?)[2].clone().unwrap_or_default()),
+            ("getMimeType" | "getClientMimeType", []) if *property(properties, "mime") != Null => property(properties, "mime").clone(),
+            ("getRealPath" | "path" | "getPathname", []) => {
+                let path = own_file("")?;
+                std::fs::write(&path, bytes_of(property(properties, "content"))?)?;
+                text(&path.display().to_string())
+            }
+            ("size", [kilobytes]) => file(property(properties, "name"), vec![0; (kilobytes.number()? * 1024.0) as usize], property(properties, "mime").clone()),
+            ("mimeType", [mime]) => file(property(properties, "name"), bytes_of(property(properties, "content"))?, mime.clone()),
+            _ => return Err(format!("->{name}() of an uploaded file").into()),
+        },
+        APPLICATION => match (name, args) {
+            ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
+            ("call", [callable]) if jobs::called(callable)?.is_some() => Null,
+            ("runningUnitTests", []) => Bool(true),
+            ("environment", []) => text("testing"),
+            // laravel-rust only rolls a database back in the environment `testing`.
+            ("detectEnvironment", _) => return Err("needs PHP (app()->detectEnvironment(): the cases of laravel-rust only run in the environment testing)".into()),
+            ("basePath", args) => super::rust_backend::function("base_path", args.to_vec())?,
+            _ => match locale(name, args)? {
+                Some(value) => value,
+                None => return Err(format!("needs PHP (app()->{name}())").into()),
+            },
+        },
+        AUTH => who(name, args)?,
+        COMMAND => command(target, properties, name, args)?,
+        mcp::PENDING => mcp::pending(target, name, args)?,
+        mcp::ANSWER => mcp::answered(target, properties, name, args)?,
+        mcp::LISTED => mcp::listed(target, properties, name, args)?,
+        _ => return Ok(None),
+    }))
+}
+
+// --- Queries that the test listens to -----------------------------------------------------
+
+pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64, String)>>>;
+
+/// Whether the evaluator made this query, or a helper of the project.
+pub fn own_query(location: &std::panic::Location) -> bool {
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+}
+
+fn listen() -> Result<()> {
+    if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.listening, true)) {
+        return Ok(());
+    }
+    if STATE.with_borrow(|state| state.queries.is_some()) {
+        return Ok(());
+    }
+    if cfg!(php_application) {
+        return Err("needs PHP (the queries of the application in PHP)".into());
+    }
+    let heard = Heard::default();
+    STATE.with_borrow_mut(|state| state.queries = Some(heard.clone()));
+    laravel::db::default_connection().map_err(|error| error.to_string())?.listen(move |query| {
+        // Those of the application: the evaluator's own have no place in PHP's.
+        if !own_query(query.location) {
+            let query = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
+            heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(query);
+        }
+    });
+    Ok(())
+}
+
+/// Tells the test the queries that the application made since the last step.
+pub fn queries() -> Result<()> {
+    let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
+    let made = std::mem::take(&mut *heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let (listeners, listening) = STATE.with_borrow(|state| (state.query_listeners.clone(), state.listening));
+    for (sql, time, connection) in made {
+        let sql = super::answers::as_built(&sql);
+        STATE.with_borrow_mut(|state| {
+            if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
+                log.push(array!["query" => sql.as_str(), "bindings" => list![], "time" => Float(time)]);
+            }
+        });
+        for listener in &listeners {
+            let event = vec![("sql".into(), text(&sql)), ("bindings".into(), list![]), ("time".into(), Float(time)), ("connectionName".into(), text(&connection))];
+            invoke(listener, vec![object("Illuminate\\Database\\Events\\QueryExecuted", event)])?;
+        }
+    }
+    Ok(())
+}
+
+// --- The MCP server ------------------------------------------------------------------------
+
+/// `Server::actingAs($user)->tool(Tool::class, [...])`: the call as an assistant sends it to the application. Its
+/// token has the abilities of the helper `Server::abilities`, since the one of PHP's test has none and may do it all.
+pub mod mcp {
+    use super::*;
+
+    pub const PENDING: &str = "Laravel\\Mcp\\Server\\Testing\\PendingTestResponse";
+    pub const ANSWER: &str = "Laravel\\Mcp\\Server\\Testing\\TestResponse";
+    pub const LISTED: &str = "Laravel\\Mcp\\Server\\Testing\\TestListResponse";
+
+    pub fn is_answer(value: &Value) -> bool {
+        plain_object(value).is_some_and(|(class, _)| class == ANSWER)
+    }
+
+    /// The kind of a tool, a prompt or a resource, and its name or its address.
+    fn primitive(class: &Value) -> Result<(&'static str, &'static str)> {
+        let class = string(class)?;
+        let found = crate::factories::MCP.iter().find(|(known, ..)| *known == class.trim_start_matches('\\'));
+        found.map(|(_, kind, name)| (*kind, *name)).ok_or_else(|| format!("needs PHP ({}: the application names no such tool)", short(&class)).into())
+    }
+
+    fn ask(server: &str, user: &Value, method: &str, parameters: &str) -> Result<Value> {
+        let (_, uri) = crate::factories::MCP_SERVERS.iter().find(|(class, _)| *class == server).ok_or("a server")?;
+        if uri.is_empty() {
+            return Err(format!("needs PHP ({}: the application has no route to this server)", short(server)).into());
+        }
+        let actor = if *user == Null { STATE.with_borrow(|state| state.actor.clone().map(|(user, _)| user)) } else { Some(user.clone()) };
+        if let Some(user) = &actor {
+            let abilities = match helper(&format!("{}::abilities", short(server))) {
+                Some(abilities) => abilities(Vec::new())?,
+                None => list!["*"],
+            };
+            acting_as(user.clone(), abilities, &Null)?;
+        }
+        let message = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
+        let headers = array!["content-type" => "application/json", "accept" => "application/json, text/event-stream"];
+        let path = format!("/{}", uri.trim_start_matches('/'));
+        let response = request(vec![text("POST"), text(&path), text("raw"), text(&message), headers, Null, Null])?;
+        // The requests that follow are of the user, as the guard has it in PHP.
+        if let Some(user) = actor {
+            acting_as(user, list!["*"], &Null)?;
+        }
+        let response = response_of(&response).ok_or("the answer of the server")?;
+        let body = response.body.clone().unwrap_or_default();
+        let last = String::from_utf8_lossy(&body).lines().filter_map(|line| line.strip_prefix("data:").map(|line| line.trim().to_owned())).last();
+        let answer = last.map_or_else(|| parse_json(&body), |line| parse_json(line.as_bytes()));
+        answer.filter(|answer| matches!(answer, Array(_))).ok_or_else(|| -> Box<dyn std::error::Error> {
+            Box::new(Failed(format!("{path} answered {} to {method}: {}", response.status, String::from_utf8_lossy(&body).chars().take(300).collect::<String>())))
+        })
+    }
+
+    pub fn pending(target: &Value, name: &str, args: &[Value]) -> Result<Value> {
+        let (_, properties) = plain_object(target).ok_or("a server")?;
+        let server = string(property(&properties, "server"))?;
+        let user = property(&properties, "user").clone();
+        Ok(match (name, args) {
+            ("actingAs", [user, ..]) => object(PENDING, vec![("server".into(), text(&server)), ("user".into(), user.clone())]),
+            ("tool" | "prompt" | "resource", [class, rest @ ..]) if rest.len() <= 1 => {
+                let (kind, named) = primitive(class)?;
+                let mut arguments = String::new();
+                match rest.first() {
+                    Some(given @ Array(items)) if !items.is_empty() => encode_json(given, &mut arguments)?,
+                    _ => arguments.push_str("{}"),
+                }
+                let (method, member) = match kind {
+                    "tool" => ("tools/call", "name"),
+                    "prompt" => ("prompts/get", "name"),
+                    _ => ("resources/read", "uri"),
+                };
+                let mut named = named.to_owned();
+                if kind == "resource" {
+                    for (key, value) in array_items(rest.first().cloned().unwrap_or(Null)) {
+                        named = named.replace(&format!("{{{}}}", string(&key)?), &string(&value)?);
+                    }
+                }
+                let mut quoted = String::new();
+                encode_json(&text(&named), &mut quoted)?;
+                let answer = ask(&server, &user, method, &format!("{{\"{member}\":{quoted},\"arguments\":{arguments}}}"))?;
+                object(ANSWER, vec![("response".into(), answer), ("kind".into(), text(kind)), ("primitive".into(), text(&named))])
+            }
+            ("tools" | "prompts" | "resources", []) => {
+                let mut items = Vec::new();
+                let mut cursor = Null;
+                loop {
+                    let mut parameters = String::from("{}");
+                    if cursor != Null {
+                        parameters.clear();
+                        encode_json(&array!["cursor" => cursor.clone()], &mut parameters)?;
+                    }
+                    let answer = ask(&server, &user, &format!("{name}/list"), &parameters)?;
+                    items.extend(array_items(descend(&answer, &format!("result.{name}"))).into_iter().map(|(_, item)| item));
+                    cursor = descend(&answer, "result.nextCursor");
+                    if cursor == Null {
+                        break;
+                    }
+                }
+                object(LISTED, vec![("items".into(), list_of(items))])
+            }
+            _ => return Err(format!("needs PHP ({}->{name}() of an MCP server)", short(&server)).into()),
+        })
+    }
+
+    pub fn listed(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+        let names: Vec<Value> = array_items(property(properties, "items").clone()).iter().map(|(_, item)| descend(item, "name")).collect();
+        let [classes] = args else { return Err(format!("->{name}() of the tools of a server").into()) };
+        let classes = if let Array(items) = classes { items.iter().map(|(_, class)| class.clone()).collect() } else { vec![classes.clone()] };
+        for class in classes {
+            let has = names.contains(&text(primitive(&class)?.1));
+            match name {
+                "assertRegistered" if !has => return failed(format!("The expected class [{}] was not found in the response content.", string(&class)?)),
+                "assertNotRegistered" if has => return failed(format!("The expected class [{}] was found in the response content.", string(&class)?)),
+                "assertRegistered" | "assertNotRegistered" => {}
+                _ => return Err(format!("->{name}() of the tools of a server").into()),
+            }
+        }
+        Ok(target.clone())
+    }
+
+    pub fn answered(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+        let answer = property(properties, "response");
+        let kind = string(property(properties, "kind"))?;
+        let texts = |path: &str, members: [&str; 2]| -> Vec<String> {
+            array_items(descend(answer, path)).iter().filter_map(|(_, item)| members.iter().find_map(|member| string(&descend(item, member)).ok().filter(|said| !said.is_empty()))).collect()
+        };
+        let content = match kind.as_str() {
+            "tool" => texts("result.content", ["text", "data"]),
+            "prompt" => texts("result.messages", ["content.text", "content.data"]),
+            _ => texts("result.contents", ["text", "blob"]),
+        };
+        let errors = if descend(answer, "result.isError").truthy() {
+            content.clone()
+        } else {
+            string(&descend(answer, "error.message")).ok().filter(|message| !message.is_empty()).into_iter().collect()
+        };
+        let several = |value: &Value| -> Result<Vec<String>> { if let Array(items) = value { items.iter().map(|(_, item)| string(item)).collect() } else { Ok(vec![string(value)?]) } };
+        let said = || content.iter().chain(&errors).cloned().collect::<Vec<_>>().join("\n").chars().take(600).collect::<String>();
+        let structured = || descend(answer, "result.structuredContent");
+        match (name, args) {
+            ("assertOk" | "assertHasNoErrors" | "assertSuccessful", []) => {
+                if !errors.is_empty() {
+                    return failed(format!("The response has errors: {}", errors.join("; ")));
+                }
+            }
+            ("assertHasErrors", rest) if rest.len() <= 1 => {
+                if errors.is_empty() {
+                    return failed(format!("The response has no errors: {}", said()));
+                }
+                for message in rest.first().map(several).transpose()?.unwrap_or_default() {
+                    if !errors.iter().any(|error| error.contains(&message)) {
+                        return failed(format!("The expected error message [{message}] was not found in the response: {}", errors.join("; ")));
+                    }
+                }
+            }
+            ("assertSee" | "assertDontSee", [wanted, ..]) => {
+                for wanted in several(wanted)? {
+                    if content.iter().chain(&errors).any(|said| said.contains(&wanted)) != (name == "assertSee") {
+                        return failed(format!("The {} text [{wanted}] in the response content: {}", if name == "assertSee" { "expected" } else { "unexpected" }, said()));
+                    }
+                }
+            }
+            ("assertNotRegistered", []) => {
+                let named = string(property(properties, "primitive"))?;
+                if !errors.iter().any(|error| error.contains(&named) && error.contains("not found")) {
+                    return failed(format!("The {kind} [{named}] is registered: {}", said()));
+                }
+            }
+            ("assertStructuredContent", [wanted @ Array(_)]) => {
+                if structured() != *wanted {
+                    return failed(format!("The expected structured content does not match the actual one: {}", shown(&structured())));
+                }
+            }
+            ("assertStructuredContentPath", [path, wanted]) => {
+                let found = descend(&structured(), &string(path)?);
+                let holds = if matches!(wanted, Callback(_)) { invoke(wanted, vec![found.clone()])?.truthy() } else { found == *wanted };
+                if !holds {
+                    return failed(format!("The expected structured content at [{}] does not match {}", string(path)?, shown(&found)));
+                }
+            }
+            ("assertStructuredContentPaths", [Array(paths)]) => {
+                for (path, wanted) in paths {
+                    answered(target, properties, "assertStructuredContentPath", &[path.clone(), wanted.clone()])?;
+                }
+            }
+            ("assertStructuredContentCount", [count, rest @ ..]) => {
+                let found = rest.first().map_or_else(|| Ok(structured()), |path| string(path).map(|path| descend(&structured(), &path)))?;
+                if *count != Int(array_items(found).len() as i64) {
+                    return failed("The expected structured content count does not match the actual count.");
+                }
+            }
+            _ => return Err(format!("needs PHP (->{name}() of the answer of an MCP server)").into()),
+        }
+        Ok(target.clone())
+    }
+}

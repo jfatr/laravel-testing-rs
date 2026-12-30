@@ -44,6 +44,12 @@ function browserHelperPaths(): array
         if (!$file || !is_file($file) || !is_readable($file)) throw new RuntimeException('Missing browser helper source');
         $paths[]=$file;
     }
+    // Pest.php loads the others: require_once __DIR__.'/Helpers/orders.php'; out of any function.
+    for ($i=0; $i<count($paths); ++$i) {
+        if (!preg_match_all('~^require(?:_once)?\s*\(?\s*__DIR__\s*\.\s*([\'"])(/[^\'"$]+\.php)\1~m',(string)file_get_contents($paths[$i]),$loads)) continue;
+        foreach ($loads[2] as $load)
+            if (($file=realpath(dirname($paths[$i]).$load)) && !str_contains($file,'/vendor/') && !in_array($file,$paths,true)) $paths[]=$file;
+    }
     return $paths;
 }
 

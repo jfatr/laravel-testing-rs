@@ -159,7 +159,10 @@ trait Tables
     private function place(array $m, string $table): string
     {
         $prefix = $m['model']->getConnection()->getTablePrefix();
-        return $prefix==='' ? $table : substr_replace($table, $prefix, (int)strrpos('.'.$table, '.'), 0);
+        $table = $prefix==='' ? $table : substr_replace($table, $prefix, (int)strrpos('.'.$table, '.'), 0);
+        $name = $m['model']->getConnectionName();
+        if (!TenantTables::shared($name) || !str_contains($table, '.') && ($this->located($m['model']->getConnection(), $table)['tenant'] ?? false)) return $table;
+        return TenantTables::name($name, $table);
     }
 
     // The type of a column of a table that may have no model, such as a pivot.

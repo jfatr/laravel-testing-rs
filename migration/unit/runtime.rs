@@ -1091,6 +1091,7 @@ impl std::fmt::Display for ServiceException {
                 self.code.unwrap_or_default()
             )?,
             Some(id) => write!(out, "ServiceException at PHP binding {id}")?,
+            None if cfg!(rust_backend) => write!(out, "The test threw")?,
             None => write!(out, "ServiceException at PHP teardown")?,
         }
         let Array(classes) = &self.classes else {
@@ -1114,6 +1115,10 @@ impl std::fmt::Display for ServiceException {
             }
             write!(out, " ({})", String::from_utf8_lossy(bytes))?;
         }
+        let says = SAYS_MESSAGES.get() || cfg!(rust_data);
+        if let Some(message) = first_line(&self.message).filter(|_| says) {
+            write!(out, ": {message}")?;
+        }
         Ok(())
     }
 }
@@ -1124,32 +1129,37 @@ impl std::error::Error for ServiceException {}
 // are also used by libtest and by the standalone batch driver.
 pub fn suite_failure(error: &(dyn std::error::Error + 'static)) -> String {
     let summary = error.to_string();
-    let Some(ServiceException {
-        message: Text(bytes),
-        ..
-    }) = error.downcast_ref()
-    else {
+    let Some(ServiceException { message, .. }) = error.downcast_ref() else {
         return summary;
+    };
+    match first_line(message) {
+        Some(short) => format!("{summary}: {short}"),
+        None => summary,
+    }
+}
+
+thread_local! {
+    // Whether an exception of PHP says its message: in a browser case that serves the project's own application, as
+    // `suite` does, and not in a program that says nothing of the application's data.
+    pub static SAYS_MESSAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn first_line(message: &Value) -> Option<String> {
+    let Text(bytes) = message else {
+        return None;
     };
     let message = String::from_utf8_lossy(bytes);
-    let Some(line) = message
+    let line = message
         .split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
         .map(str::trim)
-        .find(|s| !s.is_empty())
-    else {
-        return summary;
-    };
+        .find(|s| !s.is_empty())?;
     let mut chars = line.chars().filter(|c| !c.is_control());
     let mut short: String = chars.by_ref().take(300).collect();
     if chars.next().is_some() {
         short.pop();
         short.push('…');
     }
-    if short.is_empty() {
-        summary
-    } else {
-        format!("{summary}: {short}")
-    }
+    (!short.is_empty()).then_some(short)
 }
 
 #[derive(Debug)]
@@ -1548,6 +1558,9 @@ impl Shared {
         Self(std::rc::Rc::new(std::cell::RefCell::new(value.into())))
     }
     pub fn get(&self) -> Value {
+        // What a listener of the test writes comes with what the application did since the last step.
+        #[cfg(rust_data)]
+        rust_backend::hear().or_raise();
         self.0.borrow().clone()
     }
     pub fn set(&self, value: impl Into<Value>) {

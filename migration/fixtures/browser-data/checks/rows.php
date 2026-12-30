@@ -12,7 +12,8 @@ function rows(PDO $pdo, string $key): array
 {
     $rows = [];
     foreach (TABLES as $table) {
-        $order = $table === 'project_tag' ? 'project_id, tag_id' : 'id';
+        // As they were written: two UUIDs of one millisecond may be in any order.
+        $order = $table === 'project_tag' ? 'project_id, tag_id' : ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite' ? 'rowid' : 'id');
         foreach ($pdo->query("select * from $table order by $order")->fetchAll(PDO::FETCH_ASSOC) as $row) {
             foreach ($row as $column => $value) {
                 $value = is_bool($value) ? (int) $value : $value;

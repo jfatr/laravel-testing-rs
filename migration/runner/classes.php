@@ -6,6 +6,7 @@ namespace PestRustUnit;
 use PHPUnit\Framework\TestCase;
 
 require_once dirname(__DIR__).'/unit/classes.php';
+require_once __DIR__.'/patched.php';
 
 // The PHPUnit classes of a suite. The context of such a file is an object of its own class, so that Rust
 // runs the bodies of its tests with its setUp(), its properties, its methods and its name.
@@ -19,14 +20,7 @@ final class TestClass
     {
         self::$loaded[$class] = $file;
         $path = Suite::root().'/'.$file;
-        SourceWithTrait::$code = self::withTrait((string)file_get_contents($path),substr(strrchr('\\'.$class,'\\'),1));
-        stream_wrapper_unregister('file');
-        stream_wrapper_register('file',SourceWithTrait::class);
-        try {
-            (static function (string $path): void { require_once $path; })($path);
-        } finally {
-            if (SourceWithTrait::$code!==null) SourceWithTrait::restore();
-        }
+        PatchedSource::load($path,self::withTrait((string)file_get_contents($path),substr(strrchr('\\'.$class,'\\'),1)));
         if (!class_exists($class,false)) throw new \RuntimeException("$file does not declare $class");
     }
 
@@ -67,63 +61,4 @@ final class TestClass
         $hooks = (new \PHPUnit\Metadata\Api\HookMethods(\PHPUnit\Event\Facade::emitter()))->hookMethods($test::class);
         foreach ($hooks[$phase]->methodNamesSortedByPriority() as $method) $test::$method();
     }
-}
-
-// Gives one file to `require`, and leaves files as they were as soon as PHP opens it.
-final class SourceWithTrait
-{
-    public static ?string $code = null;
-    public $context;
-    private string $text = '';
-    private int $at = 0;
-    private array $stat = [];
-
-    public static function restore(): void
-    {
-        self::$code = null;
-        stream_wrapper_restore('file');
-    }
-
-    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
-    {
-        $this->text = (string)self::$code;
-        self::restore();
-        $this->stat = ['size'=>strlen($this->text)]+(stat($path) ?: []);
-        return true;
-    }
-
-    public function stream_read(int $count): string
-    {
-        $part = substr($this->text,$this->at,$count);
-        $this->at += strlen($part);
-        return $part;
-    }
-
-    public function stream_eof(): bool
-    {
-        return $this->at>=strlen($this->text);
-    }
-
-    public function stream_stat(): array
-    {
-        return $this->stat;
-    }
-
-    public function url_stat(string $path, int $flags): array|false
-    {
-        $code = self::$code;
-        self::restore();
-        $stat = @stat($path);
-        self::$code = $code;
-        stream_wrapper_unregister('file');
-        stream_wrapper_register('file',self::class);
-        return $stat;
-    }
-
-    public function stream_set_option(int $option, int $first, ?int $second): bool
-    {
-        return false;
-    }
-
-    public function stream_close(): void {}
 }

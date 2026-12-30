@@ -3,7 +3,7 @@
 //! One process (migration/unit/data.rs) serves the PHP processes of a run. PHP lends it the connection of the
 //! case, so the rows are in the transaction of the case.
 use super::{Suite, browser};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -76,6 +76,37 @@ impl Data {
         }
         text
     }
+}
+
+/// `suite data [--config FILE] COMMAND [ARGUMENT]...`: runs a command, such as the browser tests of `migrate`,
+/// whose cases have a PHP process each, with the process of the data.
+pub(super) fn wrap(args: &[String]) -> Result<()> {
+    let (config, command) = match args {
+        [flag, config, command @ ..] if flag == "--config" => (config.as_str(), command),
+        _ => ("laravel-testing.toml", args),
+    };
+    let [program, arguments @ ..] = command else {
+        bail!("Usage: cargo laravel-test suite data [--config FILE] COMMAND [ARGUMENT]...");
+    };
+    let suite = Suite::load(&PathBuf::from(config))?;
+    let data = Data::start(&suite)?;
+    let status = Command::new(program)
+        .args(arguments)
+        .envs(data.variables())
+        // The PHP of the suite reads this file itself, and the one of a case does it for this variable.
+        .env(
+            "LARAVEL_TESTING_RS_DATA_PHP",
+            suite.asset("runner/rust-data.php"),
+        )
+        .env("LARAVEL_TESTING_RS_DATA_ROOT", &suite.root)
+        .status()
+        .with_context(|| format!("Cannot start {program}"))?;
+    println!("{}", data.report());
+    drop(data);
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
 
 fn summary(log: &str) -> String {

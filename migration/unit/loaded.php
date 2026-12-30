@@ -47,12 +47,14 @@ trait UnitLoadedNames
         return $found;
     }
 
-    private static function literalPath(E $x): ?string
+    // $folder: what __DIR__ is, where the file of the path is known.
+    public static function literalPath(E $x, ?string $folder = null): ?string
     {
         if ($x instanceof S\String_) return $x->value;
+        if ($x instanceof S\MagicConst\Dir) return $folder;
         if (!$x instanceof E\BinaryOp\Concat) return null;
-        $left = self::literalPath($x->left);
-        $right = self::literalPath($x->right);
+        $left = self::literalPath($x->left,$folder);
+        $right = self::literalPath($x->right,$folder);
         return $left===null || $right===null ? null : $left.$right;
     }
 

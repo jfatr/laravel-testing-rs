@@ -162,3 +162,24 @@ it('leaves in each model what the test gave to it', function () {
 it('asks for a variable that has no value yet', function () {
     expect(team()->name)->toBe('Nobody');
 });
+
+it('reads a condition after an orWhere() as SQL does', function () {
+    account('Ada');
+    account('Grace');
+    User::factory()->create(['name' => 'Joan', 'code' => '12345678']);
+
+    expect(User::query()->where('name', 'Ada')->orWhere('name', 'Joan')->where('code', 'other')->pluck('name')->all())->toBe(['Ada'])
+        ->and(User::query()->where('name', 'Ada')->orWhere('name', 'Joan')->where('code', '12345678')->count())->toBe(2)
+        ->and(User::query()->where('name', 'Ada')->where('code', 'other')->orWhere('name', 'Grace')->orWhere('name', 'Joan')->count())->toBe(2);
+});
+
+it('loads a relation once, and with what its function asks for', function () {
+    $team = Team::factory()->create();
+    User::factory()->create(['team_id' => $team->id, 'name' => 'Ada']);
+    $before = $team->users->count();
+    User::factory()->create(['team_id' => $team->id, 'name' => 'Grace']);
+
+    expect($before)->toBe(1)
+        ->and($team->users->count())->toBe(1)
+        ->and($team->load(['users' => fn ($query) => $query->where('name', 'Grace')])->users->pluck('name')->all())->toBe(['Grace']);
+});
