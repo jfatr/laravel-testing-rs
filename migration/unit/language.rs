@@ -720,14 +720,6 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
     let Array(items) = before else { return Err(format!("{name}() of {}", shown(before)).into()) };
     let keep = |items: Vec<(Value, Value)>| (Bool(true), Array(items));
     let relist = |items: Vec<(Value, Value)>| (Bool(true), listed(items.into_iter().map(|(_, item)| item)));
-    // Without the gaps of the numbers; the names stay.
-    let renumbered = |items: Vec<(Value, Value)>| -> Result<Value> {
-        let mut out = Array(Vec::new());
-        for (key, item) in items {
-            if let Int(_) = key { append(&mut out, item)? } else { out.put(key, item)? }
-        }
-        Ok(out)
-    };
     Ok(match (name, args) {
         ("sort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), false)?),
         ("rsort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), true)?),
@@ -756,8 +748,8 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
             (Int(array_items(after.clone()).len() as i64), after)
         }
         ("array_unshift", added) => {
-            let all: Vec<(Value, Value)> = added.iter().map(|item| (Int(0), item.clone())).chain(items.iter().cloned()).collect();
-            (Int(all.len() as i64), renumbered(all)?)
+            let all = added.iter().map(|item| (Int(0), item.clone())).chain(items.iter().cloned());
+            (Int((added.len() + items.len()) as i64), renumbered(all))
         }
         // What is left keeps its keys.
         ("array_pop", []) => {
@@ -767,7 +759,7 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         }
         ("array_shift", []) => match items.split_first() {
             None => (Null, before.clone()),
-            Some(((_, first), rest)) => (first.clone(), renumbered(rest.to_vec())?),
+            Some(((_, first), rest)) => (first.clone(), renumbered(rest.iter().cloned())),
         },
         ("array_splice", [offset, rest @ ..]) if rest.len() <= 2 => {
             let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
@@ -777,11 +769,18 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
                 Some(Null) => Vec::new(),
                 Some(one) => vec![(Int(0), one.clone())],
             };
-            let after: Vec<(Value, Value)> = items[..start].iter().cloned().chain(new).chain(items[end..].iter().cloned()).collect();
-            (renumbered(items[start..end].to_vec())?, renumbered(after)?)
+            let after = items[..start].iter().cloned().chain(new).chain(items[end..].iter().cloned());
+            (renumbered(items[start..end].iter().cloned()), renumbered(after))
         }
         _ => return Err(format!("{name}() with these arguments").into()),
     })
+}
+
+/// The items of an array without the gaps of its numbers; the names stay.
+fn renumbered(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
+    let mut numbers = 0..;
+    let number = |(key, item)| (if let Int(_) = key { Int(numbers.next().unwrap_or_default()) } else { key }, item);
+    Array(items.into_iter().map(number).collect())
 }
 
 fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Result<Value> {
@@ -1441,31 +1440,14 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("array_reverse", [Array(items), rest @ ..]) if rest.len() <= 1 => {
             let keep = rest.first().is_some_and(Value::truthy);
-            let mut out = Vec::new();
-            for (key, item) in items.iter().rev() {
-                let key = if matches!(key, Int(_)) && !keep { Int(out.iter().filter(|(key, _)| matches!(key, Int(_))).count() as i64) } else { key.clone() };
-                out.push((key, item.clone()));
-            }
-            Array(out)
+            let items = items.iter().rev().cloned();
+            if keep { Array(items.collect()) } else { renumbered(items) }
         }
         ("array_slice", [Array(items), offset, rest @ ..]) if rest.len() <= 2 => {
             let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
             let keep = rest.get(1).is_some_and(Value::truthy);
-            let mut number = -1;
-            Array(
-                items[start..end]
-                    .iter()
-                    .map(|(key, item)| {
-                        let key = if matches!(key, Int(_)) && !keep {
-                            number += 1;
-                            Int(number)
-                        } else {
-                            key.clone()
-                        };
-                        (key, item.clone())
-                    })
-                    .collect(),
-            )
+            let items = items[start..end].iter().cloned();
+            if keep { Array(items.collect()) } else { renumbered(items) }
         }
         ("array_combine", [Array(keys), Array(values)]) if keys.len() == values.len() => {
             let mut out = Array(Vec::new());
@@ -1483,12 +1465,8 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if missing.is_empty() {
                 return Ok(Some(args[0].clone()));
             }
-            let all: Vec<(Value, Value)> = if *size < 0 { missing.into_iter().chain(items.iter().cloned()).collect() } else { items.iter().cloned().chain(missing).collect() };
-            let mut out = Array(Vec::new());
-            for (key, item) in all {
-                if let Int(_) = key { append(&mut out, item)? } else { out.put(key, item)? }
-            }
-            out
+            let items = items.iter().cloned();
+            if *size < 0 { renumbered(missing.into_iter().chain(items)) } else { renumbered(items.chain(missing)) }
         }
         ("array_count_values", [Array(items)]) => {
             let mut out = Array(Vec::new());
