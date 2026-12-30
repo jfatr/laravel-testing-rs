@@ -1371,10 +1371,6 @@ pub mod rust_backend {
         let found = match (*segment, value) {
             ("{first}", Array(items)) => items.first().map(|(_, item)| item),
             ("{last}", Array(items)) => items.last().map(|(_, item)| item),
-            (name, Object(_)) => {
-                let held = plain_object(value).and_then(|(_, properties)| properties.into_iter().find(|(own, _)| own == name));
-                return held.map_or(Ok(Null), |(_, item)| model_path(&item, rest));
-            }
             _ => value.plain_entry(&key_of(segment)),
         };
         found.map_or(Ok(Null), |item| model_path(item, rest))
@@ -1510,7 +1506,13 @@ pub mod rust_backend {
                 evaluated(&php, values)
             }
             21 => {
-                let [subject, matcher, want] = <[Value; 3]>::try_from(args).map_err(|_| "invalid expectation step")?;
+                let [mut subject, mut matcher, mut want] = <[Value; 3]>::try_from(args).map_err(|_| "invalid expectation step")?;
+                // `toHaveKey('a.b', $value)`: the entry, and then whether it equals the value.
+                if let (Array(_), true, Array(pair)) = (&subject, matcher == text("toHaveKeyWith"), &want) {
+                    let [(_, key), (_, value)] = pair.as_slice() else { return Err("a key and its value".into()) };
+                    let Some(found) = subject.at_key(string(key)?.as_bytes()).cloned() else { return Ok(Bool(false)) };
+                    (subject, matcher, want) = (found, text("toEqual"), value.clone());
+                }
                 // PHPUnit takes two texts as texts to tell whether they are equal: "10.0" is not "10".
                 let equal = if matches!((&subject, &want), (Text(_), Text(_))) { "===" } else { "==" };
                 let code = match string(&matcher)?.as_str() {
@@ -6723,6 +6725,8 @@ pub mod rust_backend {
                 }
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
+            // The adapter's function that only says of which class the disk is.
+            ("filesystemAdapter", [disk]) => disk.clone(),
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
             // Its checks of a by-reference parameter, about classes that need PHP anyway.
@@ -7619,6 +7623,17 @@ pub mod rust_backend {
         let this = || disk.map_or_else(|| Object(u64::MAX), |disk| array!["__disk" => disk]);
         Ok(match (name, args) {
             ("get", [path]) => fs::read(file(path)?).map_or(Null, Text),
+            #[cfg(not(php_application))]
+            ("url", [path]) => {
+                reconfigured()?;
+                let (disk, path) = (disk.map(str::to_owned), string(path)?);
+                text(&wait(async move {
+                    match disk {
+                        Some(disk) => laravel::storage::disk(&disk)?.url(&path).await,
+                        None => laravel::storage::default_disk()?.url(&path).await,
+                    }
+                }).map_err(|error| format!("{error:#}"))?)
+            }
             ("json", [path]) => fs::read(file(path)?).ok().and_then(|body| parse_json(&body)).unwrap_or(Null),
             ("put", [path, contents @ (Text(_) | Int(_) | Float(_) | Null), ..]) => {
                 let path = file(path)?;

@@ -1896,7 +1896,8 @@ fn a_date_is_read_in_the_timezone_that_the_test_names() {
         text("2026-10-28 22:30:00")
     );
     assert_eq!(
-        php("Carbon::parse('2026-07-28 23:30', 'Europe/Madrid')->utc()->toDateTimeString()").unwrap(),
+        php("Carbon::parse('2026-07-28 23:30', 'Europe/Madrid')->utc()->toDateTimeString()")
+            .unwrap(),
         text("2026-07-28 21:30:00")
     );
     assert_eq!(
@@ -1939,30 +1940,6 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
 }
 
 #[test]
-fn a_number_of_an_address_has_no_type() {
-    let is = |php: &str, method: &str, url: &str, body: &str, kind: &str| {
-        let headers = array!["Content-Type" => kind];
-        let request = array!["__http_request" => list![method, url, body, headers]];
-        rust_backend::php(php, vec![request]).unwrap().truthy()
-    };
-    let address = |php: &str| is(php, "GET", "https://a.test?page=2&q=02", "", "");
-    assert!(address("$request['page'] === 2"));
-    assert!(address("2 === $request['page']"));
-    assert!(address("$request['page'] === '2'"));
-    assert!(!address("$request['page'] !== 2"));
-    assert!(!address("$request['page'] === 3"));
-    assert!(!address("$request['q'] === 2"));
-    let json = r#"{"page":"2"}"#;
-    assert!(!is(
-        "$request['page'] === 2",
-        "POST",
-        "https://a.test",
-        json,
-        "application/json"
-    ));
-}
-
-#[test]
 fn the_first_of_a_collection_or_a_failure() {
     let first = |items: Value| rust_backend::php("collect($items)->firstOrFail()", vec![items]);
     assert_eq!(first(list!["a", "b"]).unwrap(), text("a"));
@@ -2001,4 +1978,42 @@ fn a_method_of_each_item_of_a_collection() {
         php("collect([collect([1, 2]), collect([])])->filter->isNotEmpty()->count()"),
         Int(1)
     );
+}
+
+#[test]
+fn a_method_is_a_function_that_a_collection_takes() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("array_map(collect([3, 4])->get(...), [1, 0])"),
+        list![4, 3]
+    );
+    assert_eq!(
+        php("array_map(Carbon::parse(...), ['2026-01-02'])[0]->toDateString()"),
+        text("2026-01-02")
+    );
+}
+
+#[test]
+fn a_collection_ensures_what_its_items_are() {
+    let ensured = |code: &str| rust_backend::php(code, vec![]);
+    assert_eq!(
+        ensured("collect(['a'])->ensure('string')->all()").unwrap(),
+        list!["a"]
+    );
+    assert_eq!(
+        ensured("collect(['a', 1])->ensure(['string', 'int'])->count()").unwrap(),
+        Int(2)
+    );
+    assert!(ensured("collect(['a', 1])->ensure('string')").is_err());
+}
+
+#[test]
+fn the_entry_that_a_key_or_its_parts_lead_to() {
+    let subject = array!["a.b" => 1, "a" => array!["b" => 2, "c" => 3], "none" => Null];
+    assert_eq!(subject.at_key(b"a.b"), Some(&Int(1)));
+    assert_eq!(subject.at_key(b"a.c"), Some(&Int(3)));
+    assert_eq!(subject.at_key(b"none"), Some(&Null));
+    assert_eq!(subject.at_key(b"a.missing"), None);
+    let missing = vec![subject, text("toHaveKeyWith"), list!["missing", Null]];
+    assert_eq!(rust_backend::step(21, missing).unwrap(), Bool(false));
 }

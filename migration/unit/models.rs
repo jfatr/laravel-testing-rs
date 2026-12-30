@@ -1807,6 +1807,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         // Relations are read when the test asks for them.
         ("load", _) => {}
+        ("tap", [function @ Callback(_)]) => return invoke_on(function, query.clone()),
         _ => {
             if let Some(info) = model_info {
                 if let Some(made) = scoped(info, &format!("scope:{name}"), query, args)? {
@@ -3298,6 +3299,7 @@ pub mod objects {
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
             Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
+            Expr::Static(class, name, _) if is_array && short(class) == "Notification" && name == "sent" => Kind::Collection,
             Expr::Static(class, name, _) if is_array && returned(class, name).is_some() => returned(class, name)?,
             // `is_array($row) ? $row['status'] : $row->status`: a column, when what it read last is the value.
             Expr::Ternary(..) | Expr::Binary("??", ..) if !is_array && last() != Kind::Plain && SEEN.with_borrow(|seen| seen.last() == Some(value)) && reads_a_column(expression) => last(),
@@ -3340,6 +3342,11 @@ pub mod objects {
             None => matches!(value, Array(_)).then_some(Kind::Plain),
         };
         ANSWERED.set(Some((value.clone(), kind)));
+    }
+
+    /// The case of an enum that a helper of the project gives, for a method whose name doesn't tell which enum it is of.
+    pub fn case_of_enum(class: &str, value: Value) -> Value {
+        hold(Held::Case(class.trim_start_matches('\\').to_owned(), value))
     }
 
     /// What the step gives to the test. Where a date or a case could pass for its text, it needs PHP.
