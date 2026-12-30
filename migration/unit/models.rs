@@ -81,9 +81,7 @@ fn given_to_row(column: &'static str) {
 /// An argument of a factory's state, as the type that it declares.
 pub fn argument<T: serde::de::DeserializeOwned>(arguments: &[Value], index: usize) -> Result<T> {
     let value = arguments.get(index).ok_or_else(|| format!("the state needs its argument {}", index + 1))?;
-    let mut json = String::new();
-    encode_json(value, &mut json)?;
-    serde_json::from_str(&json).map_err(|error| format!("needs PHP (the argument {} of a state: {error})", shown(value)).into())
+    serde_json::from_str(&json_of(value)?).map_err(|error| format!("needs PHP (the argument {} of a state: {error})", shown(value)).into())
 }
 
 /// A model that a factory's state takes, by the key of the one that the test gives.
@@ -638,15 +636,17 @@ fn placeholder(binds: &[Value]) -> Result<String> {
     Ok(if driver()? == Driver::Postgres { format!("${}", binds.len()) } else { "?".to_owned() })
 }
 
+fn json_of(value: &Value) -> Result<String> {
+    let mut json = String::new();
+    encode_json(value, &mut json)?;
+    Ok(json)
+}
+
 /// What a column stores for a value of a test: a model is its key and a list is its JSON.
 fn plain(value: &Value) -> Result<Value> {
     Ok(match value {
         object @ Object(_) if model(object).is_some() => key(object)?,
-        Array(_) => {
-            let mut json = String::new();
-            encode_json(value, &mut json)?;
-            text(&json)
-        }
+        Array(_) => text(&json_of(value)?),
         other => other.clone(),
     })
 }
@@ -913,16 +913,8 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
     let kind = cast.split(':').next().unwrap_or(cast);
     Ok(match kind.to_ascii_lowercase().as_str() {
         "encrypted" if cast == "encrypted" => text(&encrypt_string(&string(&value)?)?),
-        "encrypted" => {
-            let mut json = String::new();
-            encode_json(&value, &mut json)?;
-            text(&encrypt_string(&json)?)
-        }
-        "array" | "json" | "object" | "collection" => {
-            let mut json = String::new();
-            encode_json(&value, &mut json)?;
-            text(&json)
-        }
+        "encrypted" => text(&encrypt_string(&json_of(&value)?)?),
+        "array" | "json" | "object" | "collection" => text(&json_of(&value)?),
         "hashed" => {
             let plain = string(&value)?;
             if plain.starts_with("$2y$") || plain.starts_with("$argon2") { value } else { text(&hashed(&plain)?) }
