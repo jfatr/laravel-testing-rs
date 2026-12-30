@@ -123,7 +123,7 @@ final class RustData
         if (preg_match(self::LISTENS,$php)) return '\PestRustUnit\rowsHeard(static fn()=>'.$php.')';
         if (!preg_match('/::factory\(|->create(?:One|Many)?\(|->(?:count|exists|doesntExist|value|sum|max|min)\(/',$php)) return $php;
         $tokens = self::joined(self::tokens($php));
-        $code = implode('',array_map(strval(...),$tokens));
+        $code = self::text($tokens);
         [$asked,$values] = self::marked($tokens) ?? ['',[]];
         if (self::asks($asked))
             return '\PestRustUnit\rowsOf(20,['.var_export($asked,true).','.($strict ? 'true' : 'false').($values ? ','.implode(',',$values) : '').'],static fn()=>'.$code.')';
@@ -178,7 +178,7 @@ final class RustData
                 continue;
             }
             [$end,$code,$values] = $made;
-            $own = implode('',array_map(strval(...),array_slice($tokens,$i,$end-$i)));
+            $own = self::text(array_slice($tokens,$i,$end-$i));
             $out .= '\PestRustUnit\RustData::made('.var_export($code,true).',['.implode(',',$values).'],'.($strict ? 'true' : 'false').',fn()=>'.$own.')';
             $i = $end-1;
         }
@@ -226,6 +226,30 @@ final class RustData
     private static function tokens(string $php): array
     {
         return array_slice(\PhpToken::tokenize('<?php '.$php),1);
+    }
+
+    /** @param list<\PhpToken|string> $tokens */
+    private static function text(array $tokens): string
+    {
+        return implode('',array_map(strval(...),$tokens));
+    }
+
+    // The marks of a step's values as variables, which PHP reads as tokens, and back.
+    private static function variables(string $code): string
+    {
+        return str_replace(["\1","\2"],['$_1','$_2'],$code);
+    }
+
+    private static function marks(string $php): string
+    {
+        return str_replace(['$_1','$_2'],["\1","\2"],$php);
+    }
+
+    /** The lines of the file with a function, or nothing for one of PHP itself. */
+    private static function lines(\ReflectionFunctionAbstract $function): string
+    {
+        $file = $function->getFileName();
+        return $file ? implode('',array_slice(file($file),$function->getStartLine()-1,$function->getEndLine()-$function->getStartLine()+1)) : '';
     }
 
     /** `(Issue::factory()->open())->create()` without the parentheses, which change nothing. */
@@ -460,7 +484,7 @@ final class RustData
     private static function places(string $code, array $values): array
     {
         [$places,$literals,$open,$key] = [[],[],[],null];
-        $tokens = array_values(array_filter(\PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code)),static fn(\PhpToken $token): bool => !$token->is([T_WHITESPACE,T_OPEN_TAG])));
+        $tokens = array_values(array_filter(self::tokens(self::variables($code)),static fn(\PhpToken $token): bool => !$token->is(T_WHITESPACE)));
         foreach ($tokens as $at=>$token) {
             $own = count($open)>0 ? end($open) : null;
             if ($token->text==='[' || $token->text==='(') {
@@ -613,9 +637,7 @@ final class RustData
     private static function states(string $code, array $args, bool $strict): array
     {
         if (!self::$unknown || preg_match('/\b(?:fn|function|match)\b|\x03/',$code)) return [$code,$args];
-        $tokens = \PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code));
-        array_shift($tokens);
-        $source = static fn(array $tokens): string => str_replace(['$_1','$_2'],["\1","\2"],implode('',array_map(strval(...),$tokens)));
+        $tokens = self::tokens(self::variables($code));
         $out = [];
         $at = 0;
         for ($i = 0; $i<count($tokens); $i++) {
@@ -631,7 +653,7 @@ final class RustData
             $known = self::$unknown[class_basename($class)];
             foreach ($calls as [$name,$own]) {
                 $values = count(array_filter($own,static fn(\PhpToken $token): bool => $token->text==='$_1'));
-                $text = $source($own);
+                $text = self::marks(self::text($own));
                 if (!isset($known[$name]) || str_contains($text,'::factory(') || !self::plain($class,$name)) {
                     // The factories inside of it have their states too.
                     [$inner,$given] = str_contains($text,'::factory(') ? self::states($text,array_slice($args,$at,$values),$strict) : [$text,null];
@@ -656,7 +678,7 @@ final class RustData
                 $i += count($own);
             }
         }
-        return [str_replace(['$_1','$_2'],["\1","\2"],implode('',array_map(strval(...),$out))),$args];
+        return [self::marks(self::text($out)),$args];
     }
 
     /**
@@ -682,20 +704,18 @@ final class RustData
     // Those with a factory or a closure stay: they wait for the row.
     private static function values(string $code, array $args, bool $strict): array
     {
-        $tokens = \PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code));
-        array_shift($tokens);
+        $tokens = self::tokens(self::variables($code));
         for ($start = 0; ($tokens[$start] ?? null) && $tokens[$start]->text!=='factory'; $start++);
         // Only the arguments of factory() itself are before the chain.
         if (($tokens[$start+2] ?? null)?->text!==')') return [$code,$args];
-        $source = static fn(array $tokens): string => implode('',array_map(strval(...),$tokens));
-        $out = $source(array_slice($tokens,0,$start+3));
+        $out = self::text(array_slice($tokens,0,$start+3));
         $at = $done = 0;
         foreach (self::calls($tokens,$start+3) as [$name,$own]) {
             $done += count($own);
             $count = count(array_filter($own,static fn(\PhpToken $token): bool => $token->text==='$_1'));
-            $text = $source(array_slice($own,3,-1));
+            $text = self::text(array_slice($own,3,-1));
             if (!preg_match('/^(?:\s*\$_1\s*,?)*$/',$text) && !preg_match('/::factory\(|\b(?:fn|function|match)\b|\x03|(?<![:?\w$])\w+:(?!:)/',$text)) {
-                $steps = expression('['.str_replace(['$_1','$_2'],["\1","\2"],$text).']',$strict,true);
+                $steps = expression('['.self::marks($text).']',$strict,true);
                 $given = (str_contains($text,'$_2') ? inTest($steps) : $steps)(array_slice($args,$at,$count));
                 if (array_is_list($given)) {
                     array_splice($args,$at,$count,$given);
@@ -710,9 +730,9 @@ final class RustData
                 }
             }
             $at += $count;
-            $out .= $source($own);
+            $out .= self::text($own);
         }
-        return [str_replace(['$_1','$_2'],["\1","\2"],$out.$source(array_slice($tokens,$start+3+$done))),$args];
+        return [self::marks($out.self::text(array_slice($tokens,$start+3+$done))),$args];
     }
 
     /** What a state gives to the columns, or null when it does something else or reads the other columns. */
@@ -734,7 +754,7 @@ final class RustData
             $function = new \ReflectionFunction($state);
             if ($function->getNumberOfParameters()>0) {
                 if (!$function->getFileName()) return null;
-                $lines = implode('',array_slice(file($function->getFileName()),$function->getStartLine()-1,$function->getEndLine()-$function->getStartLine()+1));
+                $lines = self::lines($function);
                 foreach ($function->getParameters() as $parameter) if (preg_match_all('/\$'.$parameter->getName().'\b/',$lines)!==1) return null;
             }
             $states[] = @$state->bindTo($made) ?: $state;
@@ -756,7 +776,7 @@ final class RustData
             $method = new \ReflectionMethod($factory,$name);
             if (!$method->getFileName()) return false;
             if (str_starts_with($method->getFileName(),self::framework())) return true;
-            $body = implode('',array_slice(file($method->getFileName()),$method->getStartLine()-1,$method->getEndLine()-$method->getStartLine()+1));
+            $body = self::lines($method);
             // An assignment, or a row of its own, before the state.
             if (!preg_match('/\)\s*(?::\s*[\w\\\\|?]+\s*)?\{\s*return\b/',$body)) return false;
             return !preg_match('/(?:->|::)(?:create|save|insert|update|delete|dispatch|forceCreate|firstOrCreate)\w*\(/',$body)
@@ -804,12 +824,12 @@ final class RustData
             }
             [$file,$line] = [(string)$code->getFileName(),(int)$code->getStartLine()];
             // One that the test turned off, `if (! $recording) return;` with a variable that is false now.
-            $guard = $known["guard $file:$line"] ??= is_file($file) && preg_match('/^[^{]*\{\s*if\s*\(\s*!\s*\$(\w+)\s*(?:\)|\|\|[^;{}]*\))\s*\{?\s*return;/s',implode('',array_slice(file($file),$line-1,$code->getEndLine()-$line+1)),$found) ? $found[1] : '';
+            $guard = $known["guard $file:$line"] ??= is_file($file) && preg_match('/^[^{]*\{\s*if\s*\(\s*!\s*\$(\w+)\s*(?:\)|\|\|[^;{}]*\))\s*\{?\s*return;/s',self::lines($code),$found) ? $found[1] : '';
             if ($guard!=='' && ($code->getStaticVariables()[$guard] ?? null)===false) continue;
-            if ($known["$file:$line"] ??= (static function () use ($own,$file,$line,$code): bool {
+            if ($known["$file:$line"] ??= (static function () use ($own,$file,$code): bool {
                 if (preg_match('~/Testing/|/vendor/(?:pestphp|phpunit)/~',$file)) return true;
                 if (str_starts_with($file,$own[1]) || str_starts_with($file,self::framework())) return false;
-                return !str_starts_with($file,$own[0]) || preg_match('/\bbindings\b|RawSql|->time\b/',implode('',array_slice(file($file),$line-1,$code->getEndLine()-$line+1)))===1;
+                return !str_starts_with($file,$own[0]) || preg_match('/\bbindings\b|RawSql|->time\b/',self::lines($code))===1;
             })()) return basename($file).":$line";
         }
         return null;
@@ -877,14 +897,10 @@ final class RustData
     {
         static $known = [];
         return $known[$model::class][$column] ??= (static function () use ($model,$column): bool {
-            $code = static function (\ReflectionMethod $method): string {
-                $file = $method->getFileName();
-                return $file ? implode('',array_slice(file($file),$method->getStartLine()-1,$method->getEndLine()-$method->getStartLine()+1)) : '';
-            };
             $cast = explode(':',(string)($model->getCasts()[$column] ?? ''))[0];
             if ($cast!=='' && class_exists($cast) && method_exists($cast,'set')) {
                 $set = new \ReflectionMethod($cast,'set');
-                $body = $code($set);
+                $body = self::lines($set);
                 foreach ([0,3] as $place) {
                     $parameter = $set->getParameters()[$place] ?? null;
                     if ($parameter && preg_match_all('/\$'.$parameter->getName().'\b/',$body)>1) return true;
@@ -893,7 +909,7 @@ final class RustData
             $studly = \Illuminate\Support\Str::studly($column);
             foreach (["set{$studly}Attribute",\Illuminate\Support\Str::camel($column)] as $at=>$name) {
                 if (!method_exists($model,$name) || $at===1 && !$model->hasAttributeMutator($column)) continue;
-                $body = $code(new \ReflectionMethod($model,$name));
+                $body = self::lines(new \ReflectionMethod($model,$name));
                 if ($at===1 && preg_match('/set:\s*(?:static\s+)?(?:fn|function)\s*\([^()]*,[^()]*\$(\w+)\)/',$body,$second) && preg_match_all('/\$'.$second[1].'\b/',$body)>1) return true;
                 if (preg_match('/\$this->(?!attributes\[[\'"]'.preg_quote($column,'/').'[\'"]\])\w+(?![\w(])/',$body)) return true;
             }
