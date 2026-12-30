@@ -285,14 +285,11 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
                 .as_ref()
                 .map_or(String::new(), |l| format!("//loaders\n{l}\n//functions\n"));
             let text = format!("\n{loaders}{}\n", own.join("\n"));
-            let mut marks = "#".to_string();
-            while text.contains(&format!("\"{marks}")) {
-                marks.push('#');
-            }
             writeln!(
                 tail,
-                "php_items{}!(r{marks}\"{text}\"{marks});",
-                if mode == 1 { "_strict" } else { "" }
+                "php_items{}!({});",
+                if mode == 1 { "_strict" } else { "" },
+                raw_string(&text)
             )?;
         }
         fs::write(
@@ -308,6 +305,15 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
         write_shared(dir, mode, items.values().copied())?;
     }
     Ok(())
+}
+
+/// The text as a raw string of Rust, with the marks that it needs.
+pub fn raw_string(text: &str) -> String {
+    let mut marks = "#".to_string();
+    while text.contains(&format!("\"{marks}")) {
+        marks.push('#');
+    }
+    format!("r{marks}\"{text}\"{marks}")
 }
 
 fn shared_name(function: &str) -> Option<&str> {

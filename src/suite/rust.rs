@@ -8,7 +8,7 @@ use super::{Suite, workers};
 use crate::source;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -208,9 +208,7 @@ pub(super) fn run(
     // The models of the application in PHP, its factories and what else a step may ask of it.
     let project = super::browser::Project::of_rust(suite, backend, &home)?;
     let models = project.write_facts(&home)?;
-    let mut signatures = signatures(&suite.root.join("tests"))?;
-    signatures.push_str(&php_test_env(suite));
-    write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+    write_signatures(suite, &home)?;
     let schema = match &backend.schema {
         Some(path) => fs::read(suite.resolve(path))?,
         None => dump_schema(suite)?,
@@ -429,10 +427,17 @@ fn notifies(krate: &Path) -> bool {
     false
 }
 
+/// What a step of the tests needs to know of their PHP.
+pub(super) fn write_signatures(suite: &Suite, home: &Path) -> Result<()> {
+    let mut signatures = signatures(&suite.root.join("tests"))?;
+    signatures.push_str(&php_test_env(suite));
+    write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())
+}
+
 /// The parameters of the PHP functions and methods under the application's tests, for the named
 /// arguments of a step: `("makeUser", &[("role", ""), ("projects", "[]")])`, each with its
 /// default ("" when it has none). A method is `Class::method`.
-pub(super) fn signatures(tests: &Path) -> Result<String> {
+fn signatures(tests: &Path) -> Result<String> {
     let mut files = Vec::new();
     let mut pending = vec![tests.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -449,7 +454,7 @@ pub(super) fn signatures(tests: &Path) -> Result<String> {
         }
     }
     files.sort();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = String::from(
         "// Written by `cargo laravel-test suite rust`: the PHP signatures of the tests' functions.\npub mod signatures {\n    pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n",
     );
@@ -473,7 +478,7 @@ pub(super) fn signatures(tests: &Path) -> Result<String> {
 /// The `APP_KEY` and `APP_CIPHER` the PHP tests run with, for the casts the evaluator encrypts as
 /// Laravel does: the suite's `[env]`, then phpunit.xml's `<env>` or `<server>`, then
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
-pub(super) fn php_test_env(suite: &Suite) -> String {
+fn php_test_env(suite: &Suite) -> String {
     let key = php_test_value(suite, "APP_KEY").filter(|key| !key.is_empty());
     let cipher = php_test_value(suite, "APP_CIPHER").filter(|cipher| !cipher.is_empty());
     format!(
@@ -745,7 +750,7 @@ fn modules(
     let mut rust = String::new();
     // The shared helpers' functions once, then each file's own: a case can call a function that
     // another file declares, so those of the files left out too.
-    let mut functions: std::collections::BTreeSet<String> =
+    let mut functions: BTreeSet<String> =
         source::shared_php_functions(tests)?.into_iter().collect();
     for file in plan {
         let FileCases { path, index, .. } = file;
@@ -787,17 +792,17 @@ fn modules(
             )?;
         }
     }
-    // The PHP functions of the files, which the evaluator runs when it reads all they do.
-    rust.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
-    for function in &functions {
-        let mut marks = "#".to_string();
-        while function.contains(&format!("\"{marks}")) {
-            marks.push('#');
-        }
-        writeln!(rust, "    r{marks}\"{function}\"{marks},")?;
-    }
-    rust.push_str("];\n");
+    rust.push_str(&functions_table(&functions));
     Ok(rust)
+}
+
+/// The PHP functions of the files, which the evaluator runs when it reads all they do.
+pub(super) fn functions_table(functions: &BTreeSet<String>) -> String {
+    let rows: String = functions
+        .iter()
+        .map(|function| format!("    {},\n", source::raw_string(function)))
+        .collect();
+    format!("pub static PHP_FUNCTIONS: &[&str] = &[\n{rows}];\n")
 }
 
 /// The test function of a case: `{stem}__{function}`, a Rust identifier, with the file's index

@@ -48,36 +48,28 @@ fn tests() -> Vec<String> {
     vec!["tests/Browser".into()]
 }
 
-/// What the runtime of both crates is made of.
-const RUNTIME: [(&str, &str); 27] = [
-    ("runtime.rs", "unit/runtime.rs"),
-    ("testing.rs", "unit/testing.rs"),
-    ("backend.rs", "unit/backend.rs"),
-    ("language.rs", "unit/language.rs"),
-    ("laravel_data.rs", "unit/laravel_data.rs"),
-    ("doubles.rs", "unit/doubles.rs"),
-    ("models.rs", "unit/models.rs"),
-    ("steps.rs", "unit/steps.rs"),
-    ("jobs.rs", "unit/jobs.rs"),
-    ("facades.rs", "unit/facades.rs"),
-    ("forms.rs", "unit/forms.rs"),
-    ("logs.rs", "unit/logs.rs"),
-    ("logs.rs", "unit/logs.rs"),
-    ("mailer.rs", "unit/mailer.rs"),
-    ("fixtures.rs", "unit/fixtures.rs"),
-    ("events.rs", "unit/events.rs"),
-    ("tenancy.rs", "unit/tenancy.rs"),
-    ("packages.rs", "unit/packages.rs"),
-    ("seeders.rs", "unit/seeders.rs"),
-    ("shared.rs", "unit/shared.rs"),
-    ("answers.rs", "unit/answers.rs"),
-    ("browser.rs", "unit/browser.rs"),
-    ("inputs.rs", "unit/inputs.rs"),
-    ("browser-runtime.rs", "browser-runtime.rs"),
-    ("browser-try.rs", "browser-try.rs"),
-    ("browser-ops.rs", "browser-ops.rs"),
-    ("browser-accessibility.rs", "browser-accessibility.rs"),
+/// The files of migration/unit that the evaluator (backend.rs) has as modules, in every crate.
+const EVALUATOR: [&str; 16] = [
+    "laravel_data.rs",
+    "doubles.rs",
+    "models.rs",
+    "steps.rs",
+    "jobs.rs",
+    "facades.rs",
+    "forms.rs",
+    "logs.rs",
+    "mailer.rs",
+    "fixtures.rs",
+    "events.rs",
+    "tenancy.rs",
+    "packages.rs",
+    "seeders.rs",
+    "shared.rs",
+    "answers.rs",
 ];
+
+/// What the crates that this file writes take of migration/unit besides.
+const RUNTIME: [&str; 4] = ["runtime.rs", "testing.rs", "backend.rs", "language.rs"];
 
 const BUILD: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -576,31 +568,7 @@ impl<'a> Project<'a> {
 
     /// What the evaluator knows of the application, beside the tests of `suite rust`, and the names of its models.
     pub(super) fn write_facts(&self, home: &Path) -> Result<String> {
-        for name in [
-            "models.rs",
-            "laravel_data.rs",
-            "doubles.rs",
-            "steps.rs",
-            "jobs.rs",
-            "facades.rs",
-            "forms.rs",
-            "logs.rs",
-            "logs.rs",
-            "mailer.rs",
-            "fixtures.rs",
-            "events.rs",
-            "tenancy.rs",
-            "packages.rs",
-            "seeders.rs",
-            "shared.rs",
-            "answers.rs",
-            "cases.rs",
-        ] {
-            write_if_changed(
-                &home.join(name),
-                &fs::read(self.suite.asset(&format!("unit/{name}")))?,
-            )?;
-        }
+        self.write_unit(home, &["cases.rs"])?;
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
@@ -608,6 +576,14 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("typed.rs"), self.typed(Side::Rust)?.as_bytes())?;
         let typed = fs::read_to_string(facts.join("typed.rs"))?;
         Ok(located(&typed, &app_models(&self.krate()?)?).1)
+    }
+
+    /// The evaluator's modules and these other files of migration/unit.
+    fn write_unit(&self, home: &Path, others: &[&str]) -> Result<()> {
+        for name in EVALUATOR.iter().chain(others) {
+            write_if_changed(&home.join(name), &self.asset(&format!("unit/{name}"))?)?;
+        }
+        Ok(())
     }
 
     /// A file of the runtime, for the laravel-rust of the application.
@@ -1049,17 +1025,22 @@ impl<'a> Project<'a> {
     fn write_crate(&self, side: Side, cases: &[Case]) -> Result<()> {
         let home = self.home.join(side.name());
         fs::create_dir_all(home.join("tests"))?;
-        for (name, asset) in RUNTIME {
-            write_if_changed(&home.join(name), &self.asset(asset)?)?;
+        self.write_unit(&home, &RUNTIME)?;
+        self.write_unit(&home, &["browser.rs", "inputs.rs"])?;
+        for name in [
+            "browser-runtime.rs",
+            "browser-try.rs",
+            "browser-ops.rs",
+            "browser-accessibility.rs",
+        ] {
+            write_if_changed(&home.join(name), &self.asset(name)?)?;
         }
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
         }
         write_if_changed(&home.join("typed.rs"), self.typed(side)?.as_bytes())?;
-        let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(self.suite));
-        write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+        rust::write_signatures(self.suite, &home)?;
         let app_jobs = match side {
             Side::Rust => "pub use laravel_test_jobs::*;\n".to_owned(),
             Side::Php => super::jobs::table(self.suite, None)?,
@@ -1196,40 +1177,13 @@ impl<'a> Project<'a> {
     fn write_data(&self) -> Result<()> {
         let home = self.home.join("process");
         fs::create_dir_all(home.join("src"))?;
-        for name in [
-            "runtime.rs",
-            "testing.rs",
-            "backend.rs",
-            "language.rs",
-            "laravel_data.rs",
-            "doubles.rs",
-            "models.rs",
-            "steps.rs",
-            "jobs.rs",
-            "facades.rs",
-            "forms.rs",
-            "logs.rs",
-            "logs.rs",
-            "mailer.rs",
-            "fixtures.rs",
-            "events.rs",
-            "tenancy.rs",
-            "packages.rs",
-            "seeders.rs",
-            "shared.rs",
-            "answers.rs",
-            "data.rs",
-        ] {
-            let asset = format!("unit/{name}");
-            write_if_changed(&home.join(name), &self.asset(&asset)?)?;
-        }
+        self.write_unit(&home, &RUNTIME)?;
+        self.write_unit(&home, &["data.rs"])?;
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs", "typed.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
         }
-        let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(self.suite));
-        write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+        rust::write_signatures(self.suite, &home)?;
         write_if_changed(
             &home.join("app_jobs.rs"),
             super::jobs::table(self.suite, None)?.as_bytes(),
@@ -1478,15 +1432,7 @@ impl<'a> Project<'a> {
                 )?;
             }
         }
-        out.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
-        for function in &functions {
-            let mut marks = "#".to_string();
-            while function.contains(&format!("\"{marks}")) {
-                marks.push('#');
-            }
-            writeln!(out, "    r{marks}\"{function}\"{marks},")?;
-        }
-        out.push_str("];\n");
+        out.push_str(&rust::functions_table(&functions));
         Ok(out)
     }
 
