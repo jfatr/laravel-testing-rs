@@ -17,6 +17,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "jobs.php",
     "project-module.php",
     "tenant-tables.php",
+    "relation-type.php",
     "browser-accessibility.rs",
     "browser-compiler.php",
     "browser-data.php",

@@ -39,6 +39,7 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
+require dirname(__DIR__).'/relation-type.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -701,16 +702,15 @@ foreach ($classes as $class) {
     foreach ($model->getAttributes() as $column => $value) {
         $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) === false ? 'null' : $json).')';
     }
-    // The belongsToMany relations, for ->relation()->attach(): methods that declare the return type.
+    // The belongsToMany relations, for ->relation()->attach(): relationType() says which methods are.
     $relations = [];
     $children = [];
     $parents = [];
     foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
-        $type = $method->getReturnType();
-        if ($method->isStatic() || $method->getNumberOfRequiredParameters() > 0 || !$type instanceof ReflectionNamedType) continue;
-        $hasMany = is_a($type->getName(), Illuminate\Database\Eloquent\Relations\HasOneOrMany::class, true);
-        $belongsTo = is_a($type->getName(), Illuminate\Database\Eloquent\Relations\BelongsTo::class, true);
-        if (!$hasMany && !$belongsTo && !is_a($type->getName(), Illuminate\Database\Eloquent\Relations\BelongsToMany::class, true)) continue;
+        if ($method->isStatic() || $method->getNumberOfRequiredParameters() > 0 || ($type = relationType($method)) === '') continue;
+        $hasMany = is_a($type, Illuminate\Database\Eloquent\Relations\HasOneOrMany::class, true);
+        $belongsTo = is_a($type, Illuminate\Database\Eloquent\Relations\BelongsTo::class, true);
+        if (!$hasMany && !$belongsTo && !is_a($type, Illuminate\Database\Eloquent\Relations\BelongsToMany::class, true)) continue;
         try {
             $relation = $model->{$method->getName()}();
         } catch (Throwable) {
@@ -1141,7 +1141,7 @@ function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator
         $type = $method->getReturnType();
         if ($method->isAbstract() || !str_starts_with($file, app_path().'/') || $method->getEndLine() - $method->getStartLine() > 60 || str_starts_with($method->name, '__') ||
             preg_match('/^scope[A-Z]|^(boot|booted|booting|casts|newFactory|newEloquentBuilder|newCollection)$|^(get|set)\w+Attribute$/', $method->name) ||
-            $type instanceof ReflectionNamedType && (is_a($type->getName(), Illuminate\Database\Eloquent\Relations\Relation::class, true) || is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true)) ||
+            relationType($method) !== '' || $type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true) ||
             $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope')) {
             if (($source = accessor($method, $class, $parser, $translator)) !== null) $found['get:'.Illuminate\Support\Str::snake(preg_replace('/^get(\w+)Attribute$/', '$1', $method->name))] = $source;
             continue;

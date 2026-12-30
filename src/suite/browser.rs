@@ -2097,6 +2097,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
     for name in [
         "models.php",
         "tenant-tables.php",
+        "relation-type.php",
         "models/tables.php",
         "models/deeds.php",
         "models/dates.rs",

@@ -28,6 +28,7 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
+require dirname(__DIR__).'/relation-type.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -243,8 +244,7 @@ foreach (array_unique($classes) as $class) {
         $returns = $method->getReturnType();
         $returns = $returns instanceof ReflectionNamedType ? $returns->getName() : '';
         // The methods of the framework's traits are the class's own for reflection.
-        // A trait of a package may say its relation in the comment alone.
-        if ($returns === '' && preg_match('/@return\s+\\\\?(Illuminate\\\\Database\\\\Eloquent\\\\Relations\\\\\w+)/', (string) $method->getDocComment(), $documented)) $returns = $documented[1];
+        if ($returns === '') $returns = relationType($method);
         $own = str_starts_with((string) $method->getFileName(), $root.'/') && !str_starts_with((string) $method->getFileName(), $root.'/vendor/');
         if (!$own && !is_a($returns, R\Relation::class, true) && $method->name !== 'notifications') continue;
         if (preg_match('/^get(\w+)Attribute$/', $method->name, $name)) $accessors[] = Str::snake($name[1]);
