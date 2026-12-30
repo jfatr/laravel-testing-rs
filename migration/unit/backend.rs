@@ -9735,12 +9735,13 @@ pub mod rust_backend {
                 // The [rust] helpers may read the application's configuration: config(key).
                 Some(read) => read(vec![text(key), default.cloned().unwrap_or(Null)])?,
                 // The keys that the tests name, as the application in PHP has them.
-                #[cfg(rust_data)]
-                None if crate::app_facts::CONFIG.iter().any(|(name, _)| *name == key) => {
-                    let (_, json) = crate::app_facts::CONFIG.iter().find(|(name, _)| *name == key).ok_or("a key")?;
-                    parse_json(json.as_bytes()).ok_or_else(|| format!("the value of {key}"))?
+                None => {
+                    #[cfg(rust_data)]
+                    if let Some((_, json)) = crate::app_facts::CONFIG.iter().find(|(name, _)| *name == key) {
+                        return parse_json(json.as_bytes()).ok_or_else(|| format!("the value of {key}").into());
+                    }
+                    return Err(format!("needs PHP (config('{key}') reads the application's configuration)").into());
                 }
-                None => return Err(format!("needs PHP (config('{key}') reads the application's configuration)").into()),
             },
         })
     }
