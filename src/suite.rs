@@ -2334,6 +2334,10 @@ struct Ran {
     passed: Cases,
     skipped: Cases,
     owed: Owed,
+    /// How long each case that did not fail took.
+    times: Timings,
+    /// How many cases no pool took, or were left when their batch ended.
+    unreached: usize,
 }
 
 // The cases that the files in `only` owe.
@@ -2718,14 +2722,9 @@ fn read_results(queue: &Path, batches: usize) -> Result<Outcome> {
     Ok(outcome)
 }
 
-// Keep what the next run needs: the cases that this one leaves owed, and the durations.
-fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Result<()> {
-    if o.failures.is_none() && o.timings.is_none() {
-        return Ok(());
-    }
+// What became of each case of the batches.
+fn sort_cases(suite: &Suite, queue: &Path, outcome: &Outcome) -> Result<Ran> {
     let mut ran = Ran::default();
-    let mut learned = Timings::new();
-    let mut unreached = 0;
     for (index, batch) in suite.batches.iter().enumerate() {
         let report = read_json(&batch.join("report.json"))?;
         if queue.join(index.to_string()).is_dir() {
@@ -2744,7 +2743,7 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
         for (file, name, rust) in cases(&report) {
             let ms = times.and_then(|times| times.get(rust));
             if let Some(ms) = ms {
-                let times = learned.entry(file.into()).or_default();
+                let times = ran.times.entry(file.into()).or_default();
                 times.insert(name.into(), *ms);
             }
             let list = if failed.contains(rust) {
@@ -2754,47 +2753,42 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
             } else if ms.is_some() {
                 &mut ran.passed
             } else {
-                // No pool took its batch, or the batch ended before it.
-                unreached += 1;
+                ran.unreached += 1;
                 &mut ran.owed.not_run
             };
             list.entry(file.into()).or_default().insert(name.into());
         }
+    }
+    Ok(ran)
+}
+
+// Keep what the next run needs: the cases that this one leaves owed, and the durations.
+fn remember(suite: &Suite, o: &Options, ran: &Ran) -> Result<()> {
+    if o.failures.is_none() && o.timings.is_none() {
+        return Ok(());
     }
     let manifest = source::read_manifest(&suite.tests)?;
     // Neither file waits for the other: an error of one does not lose the other.
     let kept = o.failures.as_ref().map_or(Ok(()), |path| {
         replace(path, || {
             let owed = load(path).with_context(|| start_over(path))?;
-            Ok(settle(owed, &ran, &suite.root, &manifest))
+            Ok(settle(owed, ran, &suite.root, &manifest))
         })
     });
-    if o.failures.is_some() && kept.is_ok() && unreached > 0 {
-        println!("Cases that did not run: {unreached}. suite test --failed runs them too");
+    if o.failures.is_some() && kept.is_ok() && ran.unreached > 0 {
+        println!(
+            "Cases that did not run: {}. suite test --failed runs them too",
+            ran.unreached
+        );
     }
     let timings = o.timings.as_ref().filter(|_| !o.fixed_timings);
     let timed = timings.map_or(Ok(()), |path| {
         replace(path, || {
             let history = load(path).unwrap_or_default();
-            Ok(learn(history, learned, &ran.skipped, &manifest))
+            Ok(learn(history, ran.times.clone(), &ran.skipped, &manifest))
         })
     });
     kept.and(timed)
-}
-
-// The test files with a case that failed or did not run.
-fn unfinished(suite: &Suite, outcome: &Outcome) -> Result<BTreeSet<String>> {
-    let mut files = BTreeSet::new();
-    for (index, batch) in suite.batches.iter().enumerate() {
-        let report = read_json(&batch.join("report.json"))?;
-        let times = outcome.times.get(&index);
-        for (file, _, rust) in cases(&report) {
-            if !times.is_some_and(|times| times.contains_key(rust)) {
-                files.insert(file.to_string());
-            }
-        }
-    }
-    Ok(files)
 }
 
 // `AT <file>:<line>`, which a batch writes after the FAIL line of a case.
@@ -3216,9 +3210,7 @@ fn write_report(path: &Path, report: &Value) -> Result<()> {
 struct Ended {
     report: Option<Value>,
     success: bool,
-    passed: Cases,
-    failed: Cases,
-    skipped: Cases,
+    ran: Ran,
     /// The failed cases are all that went wrong.
     whole: bool,
 }
@@ -3233,7 +3225,7 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
         tia_record: false,
         ..o
     };
-    let mut left = first.failed;
+    let mut left = first.ran.owed.failed;
     let mut flaky = Vec::new();
     // The last run can break after its cases passed.
     let mut ended_well = false;
@@ -3271,11 +3263,11 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             }
         };
         ended_well = ended.success;
-        for (file, names) in &ended.passed {
+        for (file, names) in &ended.ran.passed {
             for name in names {
                 // Another case of the file can have the same name.
                 let has = |cases: &Cases| cases.get(file).is_some_and(|names| names.contains(name));
-                if has(&ended.failed) || has(&ended.skipped) {
+                if has(&ended.ran.owed.failed) || has(&ended.ran.skipped) {
                     continue;
                 }
                 if left.get_mut(file).is_some_and(|left| left.remove(name)) {
@@ -3332,6 +3324,7 @@ struct Execution {
     elapsed: f64,
     completed: usize,
     expected: usize,
+    ran: Ran,
     remembered: Result<()>,
 }
 
@@ -3586,7 +3579,8 @@ fn execute(
     }
     let complete = outcome.check(readable.names)?;
     // Before anything else can end the run: the cases have already run.
-    let remembered = remember(suite, o, queue.path(), &outcome);
+    let ran = sort_cases(suite, queue.path(), &outcome)?;
+    let remembered = remember(suite, o, &ran);
     let status = status?;
     followed?;
     built?;
@@ -3610,6 +3604,7 @@ fn execute(
         elapsed,
         completed,
         expected,
+        ran,
         remembered,
     })
 }
@@ -3627,6 +3622,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         elapsed,
         completed,
         expected,
+        ran,
         remembered,
     } = execute(suite, o, output, pipeline, None, &[])?;
     let tia_dir = queue.path().join("tia");
@@ -3674,7 +3670,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
                 Err(_) => map.tests.clear(),
             }
         }
-        let unfinished = unfinished(suite, &outcome)?;
+        // The test files with a case that failed or did not run.
+        let owed = ran.owed.failed.keys().chain(ran.owed.not_run.keys());
+        let unfinished = owed.cloned().collect();
         let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit, &unfinished);
         if recorded == 0 {
             // Saved, it would claim this commit with what the tests ran on an earlier one.
@@ -3760,30 +3758,12 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
     // After the results: the next run needs those files, this one does not.
     remembered?;
     let whole = whole && broken.is_empty();
-    let mut ended = Ended {
+    Ok(Ended {
         report,
         success,
-        passed: Cases::new(),
-        failed: Cases::new(),
-        skipped: Cases::new(),
+        ran,
         whole,
-    };
-    for (index, batch) in suite.batches.iter().enumerate() {
-        let is = |rust: &str| (index, rust.to_string());
-        for (file, name, rust) in self::cases(&read_json(&batch.join("report.json"))?) {
-            let list = if outcome.failed.contains(&is(rust)) {
-                &mut ended.failed
-            } else if outcome.passed_case(index, rust) {
-                &mut ended.passed
-            } else if outcome.skips.get(&index).is_some_and(|c| c.contains(rust)) {
-                &mut ended.skipped
-            } else {
-                continue;
-            };
-            list.entry(file.into()).or_default().insert(name.into());
-        }
-    }
-    Ok(ended)
+    })
 }
 
 // Compare with this path's ancestors only: two aliases can both be selected.
@@ -4760,7 +4740,7 @@ pub fn main(args: &[String]) -> Result<()> {
             run(&suite, &o, &output, true)?
         }
     };
-    let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
+    let again = ended.whole && !ended.ran.owed.failed.is_empty() && o.retries > 0;
     if !(ended.success || again && retry(&mut suite, o, &output, ended)?) {
         // exit() runs no destructor, and these folders would stay.
         drop(suite);
@@ -5373,6 +5353,7 @@ mod tests {
                 failed: named(&[("tests/A.php", &["new"])]),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let after = settle(before, &ran, dir.path(), &manifest);
         assert_eq!(
