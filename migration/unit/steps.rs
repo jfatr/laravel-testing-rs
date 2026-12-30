@@ -230,6 +230,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             match (model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)), value) {
                 (Some(actual), _) if is(&actual) => Bool(true),
+                // An exception, whose parents are known.
+                (Some(actual), _) if language::known_parents(&actual).is_some() => Bool(language::is_kind(&actual, &class)),
                 (Some(_), _) if info(&class).is_ok() => Bool(false),
                 (None, Null | Bool(_) | Int(_) | Float(_)) => Bool(false),
                 _ => return Err(format!("whether {} is a {}", shown(value), short(&class)).into()),

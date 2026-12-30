@@ -5379,6 +5379,27 @@ pub mod rust_backend {
     }
 
     impl Scope {
+        /// `$users->map->only('id')`: Laravel calls the collection's method with a function that reads this of each item.
+        fn each_of(&mut self, object: &Expr, member: impl FnOnce(Box<Expr>) -> Expr) -> Result<Option<Value>> {
+            const PROXIES: &[&str] = &[
+                "avg", "contains", "doesntContain", "each", "every", "filter", "first", "flatMap", "groupBy", "keyBy", "last", "map", "max", "min", "partition", "reject", "skipUntil", "skipWhile", "some", "sortBy", "sortByDesc", "sum",
+                "takeUntil", "takeWhile", "unique",
+            ];
+            let Expr::Property(items, method, false) = object else { return Ok(None) };
+            if !PROXIES.contains(&method.as_str()) || matches!(&**items, Expr::Variable(this) if this == "this") {
+                return Ok(None);
+            }
+            let items = self.eval(items)?;
+            // A row or a model may have a column of that name.
+            let is_list = matches!(&items, Array(all) if all.iter().all(|(key, _)| matches!(key, Int(_))));
+            if !is_list || model(&items).is_some() {
+                return Ok(None);
+            }
+            let item = Param { name: "__item".into(), kind: String::new(), default: None, variadic: false };
+            let function = Expr::Lambda(vec![item], Box::new(member(Box::new(Expr::Variable("__item".into())))));
+            self.eval(&Expr::Method(Box::new(Expr::Literal(items)), method.clone(), vec![function], false)).map(Some)
+        }
+
         /// The arguments of a call to `callee` (`makeUser`, `Class::method`): its named arguments
         /// go to their parameters' places, and the places they skip take their defaults.
         fn eval_named(&mut self, args: &[Expr], callee: &str) -> Result<Vec<Value>> {
@@ -5820,6 +5841,9 @@ pub mod rust_backend {
                     language::instance(&class, args, &self.locals)?
                 }
                 Expr::Property(object, name, nullsafe) => {
+                    if let Some(value) = self.each_of(object, |item| Expr::Property(item, name.clone(), *nullsafe))? {
+                        return Ok(value);
+                    }
                     // An enum case is its value already: Status::Done->value, Status::Done->name.
                     if let Expr::Constant(class, case) = &**object {
                         match name.as_str() {
@@ -5890,6 +5914,9 @@ pub mod rust_backend {
                     text(&clock(laravel::now().timestamp()).strftime(&format).to_string())
                 }
                 Expr::Method(object, name, args, nullsafe) => {
+                    if let Some(value) = self.each_of(object, |item| Expr::Method(item, name.clone(), args.clone(), *nullsafe))? {
+                        return Ok(value);
+                    }
                     // tap($user)->update([...]): what the method was called on, not what it gives.
                     if let Expr::Call(tap, tapped) = &**object {
                         if let ("tap", [tapped]) = (tap.trim_start_matches('\\'), tapped.as_slice()) {
@@ -7292,6 +7319,23 @@ pub mod rust_backend {
                 let sent = http_sent()?.len();
                 if sent > 0 {
                     return Err(Box::new(Failed(format!("Http::assertNothingSent(): {sent} requests were sent"))));
+                }
+                Null
+            }
+            // Each request with the function, or the address, of its place.
+            ("Http", "assertSentInOrder", [Array(wanted)]) => {
+                let sent = http_sent()?;
+                if sent.len() != wanted.len() {
+                    return Err(Box::new(Failed(format!("Http::assertSentInOrder(): {} requests were sent, expected {}", sent.len(), wanted.len()))));
+                }
+                for ((_, wanted), request) in wanted.iter().zip(sent) {
+                    let is_wanted = match wanted {
+                        Callback(_) => invoke(wanted, vec![request.clone()])?.truthy(),
+                        address => php("$request->url() == $address", vec![request.clone(), address.clone()])?.truthy(),
+                    };
+                    if !is_wanted {
+                        return Err(Box::new(Failed(format!("Http::assertSentInOrder(): {} was not expected there", shown(&request)))));
+                    }
                 }
                 Null
             }
