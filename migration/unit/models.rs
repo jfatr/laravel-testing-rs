@@ -1346,12 +1346,7 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
         return Ok(Bool(true));
     }
     if soft_deletes(info) && !force {
-        let now = text(&now());
-        let mut changes = vec![(text("deleted_at"), now.clone())];
-        if let Some(updated) = info.updated_at {
-            changes.push((text(updated), now));
-        }
-        update_rows(info.table, &changes, &[list![key_name(info)?, "=", key]])?;
+        update_rows(info.table, &soft_deleted(info), &[list![key_name(info)?, "=", key]])?;
         refresh(value)?;
         for event in after {
             after_event(info, event, value)?;
@@ -1615,6 +1610,12 @@ fn scope_of(condition: &Value) -> Option<(String, String)> {
         [(_, scope), (_, op), (_, class)] if *op == text(SCOPE) => Some((string(scope).ok()?, string(class).ok()?)),
         _ => None,
     }
+}
+
+/// What a row has once it is soft deleted.
+fn soft_deleted(info: &ModelInfo) -> Vec<(Value, Value)> {
+    let now = text(&now());
+    ["deleted_at"].into_iter().chain(info.updated_at).map(|column| (text(column), now.clone())).collect()
 }
 
 pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
@@ -1916,13 +1917,8 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             if limit != Null {
                 return Err("a delete of a query with a limit".into());
             }
-            if name == "delete" && model_info.is_some_and(soft_deletes) {
-                let now = text(&now());
-                let mut changes = vec![(text("deleted_at"), now.clone())];
-                if let Some(updated) = model_info.and_then(|info| info.updated_at) {
-                    changes.push((text(updated), now));
-                }
-                return Ok(Int(update_rows(&table, &changes, &conditions)?));
+            if let Some(info) = model_info.filter(|info| name == "delete" && soft_deletes(info)) {
+                return Ok(Int(update_rows(&table, &soft_deleted(info), &conditions)?));
             }
             return Ok(Int(delete_rows(&table, &conditions)?));
         }
