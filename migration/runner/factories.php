@@ -46,6 +46,8 @@ if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
 
 function rustString(string $value): string
 {
+    // PHP with bytes that no Rust text has: a step that reads it finds an unknown function, and needs PHP.
+    if (!mb_check_encoding($value, 'UTF-8')) $value = 'textThatIsNotUtf8()';
     return '"'.addcslashes($value, "\"\\\n\r\t").'"';
 }
 

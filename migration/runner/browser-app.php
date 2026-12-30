@@ -160,7 +160,11 @@ foreach (array_unique($classes) as $class) {
     if (!is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
     $model = new $class;
     $short = class_basename($class);
-    $morphClasses[] = '    ('.rust($class).', '.rust($model->getMorphClass()).'),';
+    try {
+        $morphClasses[] = '    ('.rust($class).', '.rust($model->getMorphClass()).'),';
+    } catch (Illuminate\Database\ClassMorphViolationException) {
+        // The application asks for a morph map, which this model isn't in.
+    }
     $names = static fn (array $names): string => '&['.implode(', ', array_map(static fn (mixed $name) => rust((string) $name), array_values($names))).']';
     // A class that writes its arrays in its own way answers in PHP.
     if (!array_filter(['toArray', 'attributesToArray', 'relationsToArray', 'serializeDate'], static fn (string $method) => !str_starts_with((new ReflectionMethod($class, $method))->getDeclaringClass()->getName(), 'Illuminate\\')))

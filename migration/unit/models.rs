@@ -1560,7 +1560,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         ("whereMorphedTo", [relation, other]) if model(other).is_some() => {
             let relation = string(relation)?;
             let other_class = model(other).ok_or("a model")?.class;
-            let named = crate::app_facts::MORPH_CLASSES.iter().find(|(class, _)| *class == other_class).map_or(other_class.as_str(), |(_, name)| *name);
+            let named = morph_name(&other_class)?;
             conditions.push(list![format!("{relation}_type"), "=", named]);
             conditions.push(list![format!("{relation}_id"), "=", key(other)?]);
         }
@@ -2188,7 +2188,7 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
         ("only", [_, ..]) => return args.iter().map(column).collect::<Result<_>>().map(|columns| Some(Array(columns))),
         ("getAttributes", []) => return Ok(Some(Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect()))),
         ("getTable", []) => return Ok(Some(text(info(&found.class)?.table))),
-        ("getMorphClass", []) => return Ok(Some(text(crate::app_facts::MORPH_CLASSES.iter().find(|(class, _)| *class == found.class).map_or(found.class.as_str(), |(_, name)| name)))),
+        ("getMorphClass", []) => return Ok(Some(text(morph_name(&found.class)?))),
         _ => {}
     }
     let info = info(&found.class)?;
@@ -2318,6 +2318,12 @@ pub fn through_pivot(value: &Value, name: &str, query: Value) -> Result<Value> {
     let (of, table, mut conditions, orders, limit) = query_parts(&query)?;
     conditions.push(list![list![value.clone(), name], PIVOT, Null]);
     Ok(query_with(of, &table, conditions, orders, limit))
+}
+
+/// What a polymorphic column has for a model. One that the application's morph map lacks fails in PHP.
+fn morph_name(class: &str) -> Result<&'static str> {
+    let found = crate::app_facts::MORPH_CLASSES.iter().find(|(known, _)| *known == class);
+    Ok(found.ok_or_else(|| format!("needs PHP ({class} is not in the morph map of the application)"))?.1)
 }
 
 fn morph(class: &str, name: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str)> {
@@ -2938,7 +2944,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             remember(Model { class: found.class, attributes: found.attributes.into_iter().filter(|(column, _)| !left(column)).collect(), exists: false, original: Vec::new() })
         }
         ("unreadNotifications", []) if morph(info.class, "notifications").is_some() => query_method(&relation_query(target, "notifications")?.ok_or("a relation")?, "whereNull", &[text("read_at")])?,
-        ("getMorphClass", []) => text(crate::app_facts::MORPH_CLASSES.iter().find(|(class, _)| *class == info.class).ok_or("a model without its name")?.1),
+        ("getMorphClass", []) => text(morph_name(info.class)?),
         (relation, []) if relation_kind(info, relation).is_some() || morph(info.class, relation).is_some() => array!["__relation" => list![target.clone(), relation]],
         _ => return Ok(None),
     }))
