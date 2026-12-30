@@ -41,6 +41,10 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         _ => {}
     }
+    // The objects of Laravel stay the ones of the steps, though a project has helpers for some of their methods.
+    if let Some(made) = steps::construct(class, args)? {
+        return Ok(Some(made));
+    }
     Ok(has_helpers(class).then(|| object(class, vec![("arguments".into(), list_of(args.iter().cloned()))])))
 }
 
