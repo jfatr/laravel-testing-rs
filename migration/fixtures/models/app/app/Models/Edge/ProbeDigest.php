@@ -12,6 +12,6 @@ class ProbeDigest extends Model
 
     protected static function booted(): void
     {
-        static::created(function (ProbeDigest $row): void { Trail::query()->create(['event'=>md5($row->name),'about'=>'md5','order_id'=>$row->id]); });
+        static::created(function (ProbeDigest $row): void { Trail::query()->create(['event'=>sha1($row->name),'about'=>'sha1','order_id'=>$row->id]); });
     }
 }
