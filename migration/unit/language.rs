@@ -408,7 +408,7 @@ pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value
         return helper(args.to_vec()).map(Some);
     }
     let method = format!("{}->", short(class));
-    let known = crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method));
+    let known = super::rust_backend::helpers().iter().any(|(name, _)| name.starts_with(&method));
     Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), listed(args.iter().cloned()))])))
 }
 

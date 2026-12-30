@@ -102,13 +102,6 @@ pub mod rust_backend {
         include!("logs.rs");
     }
 
-    /// What the application writes to its log.
-    #[cfg(rust_data)]
-    pub mod logs {
-        use super::*;
-        include!("logs.rs");
-    }
-
     /// The emails that the mailer of the tests keeps.
     #[cfg(rust_data)]
     pub mod mailer {
@@ -1410,7 +1403,7 @@ pub mod rust_backend {
         /// What once() answered: the closure with the variables that it sees, and its value.
         pub once: Vec<(String, Value)>,
         /// What Mail::raw() sent without a fake.
-        pub mails: Vec<Value>,
+        pub sent_mails: Vec<Value>,
     }
 
     /// A folder that goes when the case ends.
@@ -7329,7 +7322,16 @@ pub mod rust_backend {
 
     pub(crate) fn helper(name: &str) -> Option<Helper> {
         let base = helper_name(name);
-        crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
+        static KNOWN: std::sync::OnceLock<HashMap<&'static str, Helper>> = std::sync::OnceLock::new();
+        // The first of a name wins.
+        let known = KNOWN.get_or_init(|| helpers().iter().rev().copied().collect());
+        known.get(base).copied()
+    }
+
+    /// The helpers of the project, which has hundreds: read once.
+    pub fn helpers() -> &'static [(&'static str, Helper)] {
+        static ALL: std::sync::OnceLock<Vec<(&'static str, Helper)>> = std::sync::OnceLock::new();
+        ALL.get_or_init(crate::helpers::helpers)
     }
 
     /// Notes what a step passed over: if its case then fails, it is one that needs PHP.
@@ -10676,7 +10678,7 @@ pub mod rust_backend {
                 all.extend(args);
                 let answer = helper(all)?;
                 #[cfg(rust_data)]
-                data::objects::answered(&answer);
+                data::objects::listed_by_helper(&answer);
                 return Ok(answer);
             }
             if let Some(value) = events::observer_method(&class, name, target, &args)? {

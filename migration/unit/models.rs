@@ -3369,24 +3369,14 @@ pub mod objects {
         static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
         /// The dates and the cases that the step read, as the evaluator has them.
         static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
-        static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
         /// The objects that the step got, each beside its value.
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The lists that helpers of the project gave for a method in this step: PHP's arrays, and no collections.
-        static ANSWERED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
-        /// The array that a function called by the step gave last, with its kind.
+        static LISTS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What a function called by the step gave last, with its kind.
         static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// Notes what kind of array a function gave: its body says it. One without a body is of the test in Rust, whose
-    /// collections are objects already.
-    pub fn answered(body: Option<&super::super::Expr>, value: &Value) {
-        if matches!(value, Array(_)) {
-            let kind = body.map_or(Some(Kind::Plain), |body| kind_of(body, value));
-            ANSWERED.set(Some((value.clone(), kind)));
-        }
         /// The columns that `$model->only()` read last, with what each one is.
         static PARTS: std::cell::RefCell<Vec<(Value, Value, Kind)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -3420,6 +3410,7 @@ pub mod objects {
         SEEN.take();
         CASES.take();
         ANSWERED.take();
+        LISTS.take();
         PARTS.take();
     }
 
@@ -3666,9 +3657,10 @@ pub mod objects {
         }
     }
 
-    pub fn answered(value: &Value) {
+    /// Notes a list that a helper of the project gave for a method.
+    pub fn listed_by_helper(value: &Value) {
         if matches!(value, Array(_)) {
-            ANSWERED.with_borrow_mut(|answered| answered.push(value.clone()));
+            LISTS.with_borrow_mut(|answered| answered.push(value.clone()));
         }
     }
 
@@ -3715,7 +3707,7 @@ pub mod objects {
             },
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
-            Expr::Method(..) if is_array && ANSWERED.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
+            Expr::Method(..) if is_array && LISTS.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
             // `->pluck('tags', 'name')->get('one')`: the column as each item has it.
             Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
@@ -3763,10 +3755,6 @@ pub mod objects {
             Expr::New(class, _) if short(class) == "Collection" => Kind::Collection,
             Expr::Assign(_, value_of) => return kind_of(value_of, value),
             // `(static fn(array $v) => $v)($value)`: the type that the test gives to its value.
-            Expr::Invoke(function, _) if !matches!(&**function, Expr::Lambda(..)) => {
-                let (given, kind) = ANSWERED.with_borrow(Clone::clone)?;
-                return kind.filter(|_| given == *value);
-            }
             Expr::Invoke(function, given) => {
                 let (Expr::Lambda(params, body), [given]) = (&**function, given.as_slice()) else {
                     return ANSWERED.take().filter(|(answer, _)| answer == value)?.1;

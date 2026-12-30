@@ -517,7 +517,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
         // A test calls a method that isn't public with it.
         ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => reflected_method(class.clone(), name),
-        ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(class)), name),
+        ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(&class)), name),
         ("Sequence", rows) if class.ends_with("Factories\\Sequence") && !rows.is_empty() => object(ROWS, vec![("rows".into(), list_of(rows.iter().cloned()))]),
         // A tool of a server of laravel/mcp, which a test may give by an object of it.
         (_, []) if crate::factories::MCP.iter().any(|(known, ..)| *known == class.trim_start_matches('\\')) => object(class, Vec::new()),
@@ -1045,7 +1045,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         REFLECTED => match (name, args) {
             ("newInstanceWithoutConstructor", []) => language::of_application(&string(property(properties, "name"))?, &[])?.ok_or_else(|| format!("needs PHP (an object of {})", shown(property(properties, "name"))))?,
             ("getMethod", [method @ Text(_)]) => {
-                let of = plain_object(property(properties, "object")).map(|(class, _)| text(class));
+                let of = plain_object(property(properties, "object")).map(|(class, _)| text(&class));
                 reflected_method(of.unwrap_or_else(|| property(properties, "name").clone()), method)
             }
             _ => return Ok(None),

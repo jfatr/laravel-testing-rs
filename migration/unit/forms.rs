@@ -9,7 +9,7 @@ const BINDING: &str = "Illuminate\\Container\\ContextualBindingBuilder";
 /// container, by its name.
 fn has_helpers(class: &str) -> bool {
     let method = format!("{}->", short(class));
-    info(class).is_err() && crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method))
+    info(class).is_err() && super::rust_backend::helpers().iter().any(|(name, _)| name.starts_with(&method))
 }
 
 /// Notes what a property of an object is: a case of an enum or a date, as the object of a helper says in its `enums`:
@@ -171,7 +171,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             Some(target.clone())
         }
         (MAILER, "getSymfonyTransport", []) => Some(object(TRANSPORT, Vec::new())),
-        (TRANSPORT, "messages", []) => Some(list_of(STATE.with_borrow(|state| state.mails.clone()))),
+        (TRANSPORT, "messages", []) => Some(list_of(STATE.with_borrow(|state| state.sent_mails.clone()))),
         (SENT, "getOriginalMessage", []) => Some(target.clone()),
         (SENT, "getTo" | "getCc", []) => Some(property(&properties, name).clone()),
         (ADDRESS, "getAddress", []) => Some(property(&properties, "address").clone()),
@@ -215,7 +215,7 @@ pub fn mail(name: &str, args: &[Value]) -> Result<Value> {
                     list_of(listed.into_iter().map(|(_, address)| object(ADDRESS, vec![("address".into(), address)])))
                 };
                 let sent = object(SENT, vec![("getTo".into(), addresses("to")), ("getCc".into(), addresses("cc"))]);
-                STATE.with_borrow_mut(|state| state.mails.push(sent));
+                STATE.with_borrow_mut(|state| state.sent_mails.push(sent));
             }
             Ok(Null)
         }

@@ -170,7 +170,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
                 "getCc" => "cc",
                 _ => "bcc",
             })?;
-            data::objects::answered(addresses.as_ref().unwrap_or(&Null));
+            data::objects::listed_by_helper(addresses.as_ref().unwrap_or(&Null));
             Ok(addresses)
         }
         (ADDRESS, "getAddress", []) => property("address"),
