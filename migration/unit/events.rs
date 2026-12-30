@@ -444,7 +444,7 @@ type Read = std::sync::Arc<std::sync::Mutex<Reads>>;
 
 #[cfg(all(rust_data, not(php_application)))]
 fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
-    read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    locked(read)
 }
 
 /// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run once
@@ -495,7 +495,7 @@ type Write = std::sync::Arc<std::sync::Mutex<Written>>;
 
 #[cfg(all(rust_data, not(php_application)))]
 fn noted(write: &Write) -> std::sync::MutexGuard<'_, Written> {
-    write.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    locked(&write)
 }
 
 /// The listeners that the test gives to the writes of a model hear those of the application in Rust: `creating` and
@@ -517,7 +517,7 @@ fn writes(class: &str) -> Result<()> {
             return work();
         }
         super::asks::on_case(&asked, "a listener of a model", move || Ok(work())).unwrap_or_else(|why| {
-            HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.clone()));
+            locked(&HANDLER_ERRORS).push((case, why.clone()));
             Err(laravel::Error::msg(why))
         })
     };

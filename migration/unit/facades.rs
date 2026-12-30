@@ -2,7 +2,7 @@
 // after a request, the session, what a response has, the exceptions that the application reported, the embeddings of
 // laravel/ai and the queries that the test waits for. Compiled inside backend.rs, as models.rs.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use super::answers::*;
 use super::steps::{failed, property};
@@ -523,10 +523,10 @@ static REPORTED: Mutex<Vec<(std::thread::ThreadId, String, String)>> = Mutex::ne
 /// The reporter of a case's application, which its errors go through beside those of its own.
 pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
     let case = std::thread::current().id();
-    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut reported = locked(&REPORTED);
     reported.retain(|(owner, ..)| *owner != case);
     move |error| {
-        let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reported = locked(&REPORTED);
         reported.push((case, error.type_name().to_owned(), error.to_string()));
     }
 }
@@ -534,7 +534,7 @@ pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
 /// The messages of what the application of this case reported.
 pub fn reported_messages() -> Vec<String> {
     let case = std::thread::current().id();
-    REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
+    locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
 }
 
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
@@ -543,14 +543,14 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
         app()?;
         crate::browser_data::quiet_reports();
         let case = std::thread::current().id();
-        REPORTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, ..)| *owner != case);
+        locked(&REPORTED).retain(|(owner, ..)| *owner != case);
         return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
     }
     if !held(|held| held.exceptions) {
         return Err(format!("needs PHP (Exceptions::{name}() without Exceptions::fake())").into());
     }
     let case = std::thread::current().id();
-    let all: Vec<(String, String)> = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
+    let all: Vec<(String, String)> = locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
     let list = || all.iter().map(|(kind, message)| format!("{kind}: {message}")).collect::<Vec<_>>().join("; ");
     match (name, args) {
         ("assertNothingReported", []) => if all.is_empty() { Ok(Null) } else { failed(format!("The following exceptions were reported: {}.", list())) },
@@ -687,7 +687,7 @@ pub fn answer_embeddings() -> Result<()> {
         let body = request.body().to_vec();
         let answer = if std::thread::current().id() == case { embed(&body) } else { asks::on_case(&asked, "Embeddings::fake()", move || embed(&body)) };
         answer.unwrap_or_else(|why| {
-            HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+            locked(&HANDLER_ERRORS).push((case, why));
             laravel::http::client::FakeHandler::from(500)
         })
     });
@@ -914,7 +914,7 @@ fn before_executing(function: &Value) -> Result<()> {
             // What the function throws is what the query fails with.
             Some(message) => laravel::Error::msg(message.to_owned()),
             None => {
-                HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why.clone()));
+                locked(&HANDLER_ERRORS).push((case, why.clone()));
                 laravel::Error::msg(why)
             }
         })
@@ -1002,7 +1002,7 @@ fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, eve
 fn on_case(case: std::thread::ThreadId, asked: &Option<asks::Case>, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
     let told = if std::thread::current().id() == case { work() } else { asks::on_case(asked, "a listener of the transactions", work) };
     if let Err(why) = told {
-        HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+        locked(&HANDLER_ERRORS).push((case, why));
     }
 }
 

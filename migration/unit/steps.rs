@@ -1004,7 +1004,7 @@ fn answers(sequence: &Value) -> Option<Answers> {
 pub fn next_answer(sequence: &Value) -> Option<impl Fn() -> laravel::http::client::FakeHandler + Send + Sync + 'static> {
     let answers = answers(sequence)?;
     Some(move || {
-        let mut answers = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut answers = locked(&answers);
         let next = answers.0.pop_front();
         next.or_else(|| answers.1.as_ref().and_then(|last| http_handler(last).ok())).unwrap_or_else(laravel::http::client::failed_connection)
     })
@@ -1020,13 +1020,13 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
         "pushResponse" => http_handler(&or(0, Null))?,
         "pushFailedConnection" => laravel::http::client::failed_connection(),
         "whenEmpty" | "dontFailWhenEmpty" => {
-            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = Some(or(0, answer(text(""), Int(200), list![])));
+            locked(&answers).1 = Some(or(0, answer(text(""), Int(200), list![])));
             return Ok(target.clone());
         }
-        "isEmpty" => return Ok(Bool(answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty())),
+        "isEmpty" => return Ok(Bool(locked(&answers).0.is_empty())),
         _ => return Err(format!("->{name}() of a sequence of answers").into()),
     };
-    answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.push_back(next);
+    locked(&answers).0.push_back(next);
     Ok(target.clone())
 }
 
@@ -1233,7 +1233,7 @@ fn listen() -> Result<()> {
         }
         let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
         let bindings = query.bindings.clone();
-        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((sql.clone(), time));
+        locked(&heard).push((sql.clone(), time));
         if !listened.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -1241,7 +1241,7 @@ fn listen() -> Result<()> {
         let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, time, &connection));
         let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
         if let Err(why) = told {
-            throws.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(why);
+            locked(&throws).get_or_insert(why);
         }
     });
     // laravel-rust's listener can't fail its query, as one that throws does in PHP: the next one fails for it.
@@ -1249,11 +1249,11 @@ fn listen() -> Result<()> {
         if own_query(query.location) {
             return Ok(());
         }
-        match threw.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        match locked(&threw).take() {
             Some(why) => Err(match why.strip_prefix('\0') {
                 Some(message) => laravel::Error::msg(message.to_owned()),
                 None => {
-                    super::HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.clone()));
+                    locked(&super::HANDLER_ERRORS).push((case, why.clone()));
                     laravel::Error::msg(why)
                 }
             }),
@@ -1268,12 +1268,12 @@ fn listen() -> Result<()> {
 #[cfg(rust_data)]
 pub fn unheard<T>(work: impl FnOnce() -> T) -> T {
     let (listened, heard) = STATE.with_borrow(|state| (state.listened.0.clone(), state.queries.clone()));
-    let count = || heard.as_ref().map_or(0, |heard| heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+    let count = || heard.as_ref().map_or(0, |heard| locked(&heard).len());
     let (told, before) = (listened.swap(false, std::sync::atomic::Ordering::Relaxed), count());
     let done = work();
     listened.store(told, std::sync::atomic::Ordering::Relaxed);
     if let Some(heard) = &heard {
-        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).truncate(before);
+        locked(&heard).truncate(before);
     }
     done
 }
@@ -1335,14 +1335,14 @@ fn tell_listeners(sql: &str, bindings: &[laravel::db::Binding], time: f64, conne
 /// The log has the queries that the application made since the last step.
 pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
-    let made = std::mem::take(&mut *heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let made = std::mem::take(&mut *locked(&heard));
     STATE.with_borrow_mut(|state| {
         let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
             log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_php(&sql).unwrap_or(sql), "bindings" => list![], "time" => Float(time)]));
         }
     });
-    match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
+    match STATE.with_borrow(|state| locked(&state.listened.1).take()) {
         None => Ok(()),
         Some(why) => Err(match why.strip_prefix('\0') {
             Some(message) => format!("needs PHP (DB::listen(): its function throws {message:?} after the last query, and laravel-rust can't fail it)").into(),

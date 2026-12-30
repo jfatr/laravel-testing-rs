@@ -290,6 +290,7 @@ pub mod rust_backend {
     /// locks) and keeps the session for the next connection with the same startup message (user,
     /// database, options). A session that doesn't come back clean is closed.
     mod relay {
+        use super::locked;
         use std::collections::HashMap;
         use std::sync::{Mutex, PoisonError};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -311,12 +312,12 @@ pub mod rust_backend {
 
         /// Whether the server closed a session, of any case, since each was [`take_lost`].
         pub fn any_lost() -> bool {
-            !LOST.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            !locked(&LOST).is_empty()
         }
 
         /// Whether the server closed a session of this database, which it then forgets.
         pub fn take_lost(database: &str) -> bool {
-            let mut lost = LOST.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut lost = locked(&LOST);
             let before = lost.len();
             lost.retain(|name| name != database);
             lost.len() < before
@@ -327,7 +328,7 @@ pub mod rust_backend {
             let fields: Vec<&[u8]> = startup.get(8..).unwrap_or_default().split(|byte| *byte == 0).collect();
             let field = |name: &[u8]| fields.chunks_exact(2).find(|pair| pair[0] == name).map(|pair| String::from_utf8_lossy(pair[1]).into_owned());
             if let Some(database) = field(b"database").or_else(|| field(b"user")) {
-                LOST.lock().unwrap_or_else(PoisonError::into_inner).push(database);
+                locked(&LOST).push(database);
             }
         }
 
@@ -366,7 +367,7 @@ pub mod rust_backend {
         }
 
         fn start(target: &str) -> std::io::Result<u16> {
-            let mut relays = RELAYS.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut relays = locked(&RELAYS);
             if let Some((_, port)) = relays.iter().find(|(known, _)| known == target) {
                 return Ok(*port);
             }
@@ -453,7 +454,7 @@ pub mod rust_backend {
 
         async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
             let Some(startup) = started(&mut client, &target).await? else { return Ok(()) };
-            let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
+            let kept = locked(&IDLE).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
             let mut client = Framed { stream: client, buffer: Vec::new() };
             let (mut server, greeting) = match kept {
                 Some((server, greeting)) => {
@@ -491,7 +492,7 @@ pub mod rust_backend {
             }
             drop(client);
             if reset(&mut server).await? {
-                IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+                locked(&IDLE).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
             }
             Ok(())
         }
@@ -666,7 +667,7 @@ pub mod rust_backend {
                     // A closure of Http::fake() that could not answer: the case's failure.
                     let case = std::thread::current().id();
                     let handler_error = {
-                        let mut errors = HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut errors = locked(&HANDLER_ERRORS);
                         let mine = errors.iter().position(|(thread, _)| *thread == case).map(|index| errors[index].1.clone());
                         errors.retain(|(thread, _)| *thread != case);
                         mine
@@ -814,6 +815,11 @@ pub mod rust_backend {
         array_items(thrown.classes.clone()).first().and_then(|(_, class)| string(class).ok())
     }
 
+    /// What a mutex holds, also when another case failed with it.
+    fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// What the closures of Http::fake() could not answer, by the thread of their case: the
     /// application's client got a 500, and the case fails with this.
     static HANDLER_ERRORS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> = std::sync::Mutex::new(Vec::new());
@@ -821,7 +827,7 @@ pub mod rust_backend {
     /// Fails the case of a thread for what its PHP could not answer the application.
     #[cfg(rust_data)]
     pub(crate) fn failed_answer(case: std::thread::ThreadId, why: &str) {
-        HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.to_owned()));
+        locked(&HANDLER_ERRORS).push((case, why.to_owned()));
     }
 
     /// Keeps what a listener or a double of the test threw into the application, which has an error with its message only.
@@ -870,7 +876,7 @@ pub mod rust_backend {
                 let asked = asks::sender();
                 laravel::http::client::FakeHandler::from(move |request: &laravel::http::client::Request| -> laravel::http::client::FakeHandler {
                     let fail = |why: String| {
-                        HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why));
+                        locked(&HANDLER_ERRORS).push((case, why));
                         laravel::http::client::FakeHandler::from(500)
                     };
                     #[cfg(rust_data)]
@@ -1041,7 +1047,7 @@ pub mod rust_backend {
                 asks::on_case(&self.case, "the double of a test", answer)
             };
             answered
-                .map_err(|why| HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((self.thread, why)))
+                .map_err(|why| locked(&HANDLER_ERRORS).push((self.thread, why)))
                 .ok()
         }
     }
@@ -1050,6 +1056,8 @@ pub mod rust_backend {
     /// answered.
     #[cfg(rust_data)]
     pub mod front {
+        #[cfg(not(php_application))]
+        use super::locked;
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
 
@@ -1067,11 +1075,6 @@ pub mod rust_backend {
             /// The language of the last request.
             pub locale: Arc<Mutex<Option<String>>>,
             pub routes: super::routes::Routes,
-        }
-
-        #[cfg(not(php_application))]
-        fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-            mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
         #[cfg(not(php_application))]
@@ -1253,7 +1256,7 @@ pub mod rust_backend {
                 asks::on_case(&self.case, "a route of the test", move || {
                     answer(closure, asked).map_err(|error| {
                         let error = error.to_string();
-                        HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((std::thread::current().id(), error.clone()));
+                        super::locked(&HANDLER_ERRORS).push((std::thread::current().id(), error.clone()));
                         error
                     })
                 })
