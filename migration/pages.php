@@ -705,6 +705,26 @@ final class BrowserPages
         return $flag instanceof E\ConstFetch && strtolower((string)$flag->name)==='true';
     }
 
+    // `$end = microtime(true) + 5` with the loop's `microtime(true) < $end`.
+    private function deadline(mixed $set, mixed $limit, array $params=[]): bool
+    {
+        return $set instanceof E\Assign && $set->var instanceof E\Variable &&
+            is_string($set->var->name) && !isset($params[$set->var->name]) &&
+            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
+            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
+            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name;
+    }
+
+    // A wait and its pauses, which the page gives in seconds.
+    private function milliseconds(mixed $timeout, mixed $pause, PhpParser\Node $at, string $why): array
+    {
+        return array_map(static function (mixed $duration) use ($at,$why): int {
+            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
+                $duration->value>=0.001 && $duration->value<=3600,$at,$why);
+            return (int)round($duration->value*1000);
+        },[$timeout,$pause]);
+    }
+
     private function handle(array $classes, string $field, E\MethodCall $call): void
     {
         argsOf($call,0);
@@ -1003,19 +1023,11 @@ final class BrowserPages
     {
         $set=$init->expr;
         $wait=$step->expr ?? null;
-        must($set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($params[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
-            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name &&
+        must($this->deadline($set,$limit,$params) &&
             $step instanceof T\Expression && $this->onField($wait,$field,'wait'),$init,'unsupported bounded pause');
         $timeout=$this->literal($set->expr->right,$class,$params);
         [$interval]=argsOf($wait,1);
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$init,'unsupported pause duration');
-        }
-        return [(int)round($timeout->value*1000),(int)round($interval->value*1000)];
+        return $this->milliseconds($timeout,$interval,$init,'unsupported pause duration');
     }
 
     // A nested snapshot owns its own deadline. Do not reduce it to one
@@ -1087,12 +1099,7 @@ final class BrowserPages
         [$init,$loop,$final] = $body;
         $set = $init->expr ?? null;
         $limit = $loop->cond;
-        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($locals[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
-            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name,
-            $loop,'invalid wait deadline');
+        must($init instanceof T\Expression && $this->deadline($set,$limit,$locals),$loop,'invalid wait deadline');
         $locals[$set->var->name] = true;
         $steps = $loop->stmts;
         // Consecutive early returns share a deadline. Combining their
@@ -1329,17 +1336,13 @@ final class BrowserPages
         }
         [$interval] = argsOf($wait->expr,1);
         $timeout = $this->literal($budget,$class,$params);
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported wait duration');
-        }
+        [$timeout,$interval]=$this->milliseconds($timeout,$interval,$loop,'unsupported wait duration');
         $action = clone $wait->expr;
         if (isset($observedCount)) $action->setAttribute('observedCount',$observedCount);
         if (isset($failureScript)) $action->setAttribute('failureScript',$failureScript);
         if (isset($failureRead)) $action->setAttribute('failureRead',$failureRead);
         if ($diagnosis) $action->setAttribute('screenDiagnosis',$diagnosis);
-        $action->setAttribute('guardedWait',[$predicate,(int)round($timeout->value*1000),
-            (int)round($interval->value*1000),$loop instanceof T\Do_]);
+        $action->setAttribute('guardedWait',[$predicate,$timeout,$interval,$loop instanceof T\Do_]);
         return $action;
     }
 
@@ -1417,12 +1420,7 @@ final class BrowserPages
             $test = $loop->cond->right;
             $limit = $loop->cond->left;
         }
-        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($params[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
-            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name,
-            $loop,'unsupported wait deadline');
+        must($init instanceof T\Expression && $this->deadline($set,$limit,$params),$loop,'unsupported wait deadline');
         $timeout = $set->expr->right;
         if ($timeout instanceof E\Variable && is_string($timeout->name)) $timeout = $params[$timeout->name] ?? null;
         must($test instanceof E\BooleanNot && $test->expr instanceof E\MethodCall,$loop,'unsupported wait condition');
@@ -1452,13 +1450,10 @@ final class BrowserPages
             [$key] = argsOf($final->expr,1);
             must($key instanceof E\Variable && $key->name===$target->name,$loop,'different wait selector');
         }
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported wait duration');
-        }
+        [$timeout,$interval]=$this->milliseconds($timeout,$interval,$loop,'unsupported wait duration');
         $final = clone $final;
         $final->expr = clone $final->expr;
-        $final->expr->setAttribute('visibilityPoll',[(int)round($timeout->value*1000),(int)round($interval->value*1000)]);
+        $final->expr->setAttribute('visibilityPoll',[$timeout,$interval]);
         return [$final,$return];
     }
 
