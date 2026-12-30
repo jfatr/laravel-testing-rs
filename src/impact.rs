@@ -335,42 +335,67 @@ fn reads_files(tokens: &[Token], classes: &[String]) -> bool {
         })
 }
 
+/// What the names of a PHP file stand for.
+#[derive(Default)]
+struct Names {
+    namespace: String,
+    /// By the short name, in lower case.
+    imports: HashMap<String, String>,
+}
+
+impl Names {
+    /// Adds the class of a `use`, if there is one, and returns its full name.
+    fn import(
+        &mut self,
+        prefix: &str,
+        name: Option<String>,
+        alias: Option<String>,
+    ) -> Option<String> {
+        let full = format!("{prefix}{}", name?.trim_start_matches('\\'));
+        let short = alias.as_deref().or(full.rsplit('\\').next());
+        let short = short.unwrap_or(&full).to_ascii_lowercase();
+        self.imports.insert(short, full.clone());
+        Some(full)
+    }
+
+    /// The class that a name of the code stands for. None: it is not one.
+    fn resolve(&self, name: &str) -> Option<String> {
+        if let Some(absolute) = name.strip_prefix('\\') {
+            return Some(absolute.to_string());
+        }
+        let (first, rest) = name
+            .split_once('\\')
+            .map_or((name, None), |(first, rest)| (first, Some(rest)));
+        let lower = first.to_ascii_lowercase();
+        if KEYWORDS.contains(&lower.as_str()) && rest.is_none() {
+            return None;
+        }
+        if let Some(imported) = self.imports.get(&lower) {
+            return Some(rest.map_or(imported.clone(), |rest| format!("{imported}\\{rest}")));
+        }
+        if !first.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        Some(if self.namespace.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{name}", self.namespace)
+        })
+    }
+}
+
 fn parse(source: &str) -> Parsed {
     let tokens = tokens(source);
     let mut parsed = Parsed::default();
-    let mut namespace = String::new();
-    let mut imports: HashMap<String, String> = HashMap::new();
+    let mut names = Names::default();
     let mut depth = 0usize;
     let mut statement: Vec<String> = Vec::new();
-    let resolve =
-        |name: &str, namespace: &str, imports: &HashMap<String, String>| -> Option<String> {
-            if let Some(absolute) = name.strip_prefix('\\') {
-                return Some(absolute.to_string());
-            }
-            let (first, rest) = name
-                .split_once('\\')
-                .map_or((name, None), |(first, rest)| (first, Some(rest)));
-            if KEYWORDS.contains(&first.to_ascii_lowercase().as_str()) && rest.is_none() {
-                return None;
-            }
-            if let Some(imported) = imports.get(&first.to_ascii_lowercase()) {
-                return Some(rest.map_or(imported.clone(), |rest| format!("{imported}\\{rest}")));
-            }
-            if !first.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return None;
-            }
-            Some(if namespace.is_empty() {
-                name.to_string()
-            } else {
-                format!("{namespace}\\{name}")
-            })
-        };
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i] {
             Token::Name(word) if word.eq_ignore_ascii_case("namespace") && depth == 0 => {
                 if let Some(Token::Name(name)) = tokens.get(i + 1) {
-                    namespace = name.trim_start_matches('\\').to_string();
+                    names.namespace = name.trim_start_matches('\\').to_string();
                     i += 2;
                     continue;
                 }
@@ -389,20 +414,6 @@ fn parse(source: &str) -> Parsed {
                 let mut prefix = String::new();
                 let mut current: Option<String> = None;
                 let mut alias: Option<String> = None;
-                let add = |prefix: &str,
-                           current: &Option<String>,
-                           alias: &Option<String>,
-                           imports: &mut HashMap<String, String>,
-                           classes: &mut Vec<String>| {
-                    if let Some(name) = current {
-                        let full = format!("{prefix}{}", name.trim_start_matches('\\'));
-                        let short = alias.clone().unwrap_or_else(|| {
-                            full.rsplit('\\').next().unwrap_or(&full).to_string()
-                        });
-                        imports.insert(short.to_ascii_lowercase(), full.clone());
-                        classes.push(full);
-                    }
-                };
                 while j < tokens.len() {
                     match &tokens[j] {
                         Token::Punct(";") => break,
@@ -417,9 +428,8 @@ fn parse(source: &str) -> Parsed {
                             }
                         }
                         Token::Punct(",") | Token::Punct("}") => {
-                            add(&prefix, &current, &alias, &mut imports, &mut parsed.classes);
-                            current = None;
-                            alias = None;
+                            let import = names.import(&prefix, current.take(), alias.take());
+                            parsed.classes.extend(import);
                         }
                         Token::Name(word) if word.eq_ignore_ascii_case("as") => {
                             if let Some(Token::Name(name)) = tokens.get(j + 1) {
@@ -432,7 +442,7 @@ fn parse(source: &str) -> Parsed {
                     }
                     j += 1;
                 }
-                add(&prefix, &current, &alias, &mut imports, &mut parsed.classes);
+                parsed.classes.extend(names.import(&prefix, current, alias));
                 i = j + 1;
                 continue;
             }
@@ -454,7 +464,7 @@ fn parse(source: &str) -> Parsed {
                     // function handle(Event $event)
                     let mut j = i + 3;
                     while let Some(Token::Name(kind)) = tokens.get(j) {
-                        if let Some(class) = resolve(kind, &namespace, &imports) {
+                        if let Some(class) = names.resolve(kind) {
                             parsed.handles = Some(class);
                             break;
                         }
@@ -473,7 +483,7 @@ fn parse(source: &str) -> Parsed {
                     && !matches!(before, Some(Token::Name(word)) if word.eq_ignore_ascii_case("new"));
                 if !member
                     && !call
-                    && let Some(class) = resolve(name, &namespace, &imports)
+                    && let Some(class) = names.resolve(name)
                 {
                     parsed.classes.push(class.clone());
                     statement.push(class);
@@ -506,7 +516,7 @@ fn parse(source: &str) -> Parsed {
         }
         let key = match (&tokens[at - 3], &tokens[at - 2], &tokens[at - 1]) {
             (Token::Name(name), Token::Punct("::"), Token::Name(class)) if class == "class" => {
-                resolve(name, &namespace, &imports)
+                names.resolve(name)
             }
             (_, _, Token::Str(text)) if text.contains('\\') => {
                 Some(text.trim_start_matches('\\').to_string())
@@ -529,7 +539,7 @@ fn parse(source: &str) -> Parsed {
                 Token::Punct(",") if level == 0 => break,
                 Token::Punct(";") => break,
                 Token::Name(name) if matches!(tokens.get(j + 1), Some(Token::Punct("::"))) => {
-                    if let Some(class) = resolve(name, &namespace, &imports) {
+                    if let Some(class) = names.resolve(name) {
                         values.push(class);
                     }
                 }
