@@ -95,6 +95,13 @@ pub mod rust_backend {
         include!("seeders.rs");
     }
 
+    /// What the application writes to its log.
+    #[cfg(rust_data)]
+    pub mod logs {
+        use super::*;
+        include!("logs.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -563,6 +570,11 @@ pub mod rust_backend {
                     };
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
+                    SLEEPS.with_borrow_mut(Option::take);
+                    #[cfg(rust_data)]
+                    facades::forget_events();
+                    #[cfg(rust_data)]
+                    crate::browser_data::forget_logs();
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).let_run() {
                         // A job that PHP runs went to the fake instead.
                         Some(reason) if !outcome_needs_php(&outcome) => Ok(Err(reason.into())),
@@ -649,6 +661,26 @@ pub mod rust_backend {
         }
     }
 
+    /// What the application slept since Sleep::fake(), each as the CarbonInterval that a test reads.
+    fn slept() -> Result<Vec<Value>> {
+        let slept = SLEEPS.with_borrow(|current| current.as_ref().map(laravel::task::SleepFake::slept)).ok_or("Sleep::assert…() without Sleep::fake()")?;
+        Ok(slept
+            .into_iter()
+            .map(|duration| {
+                let seconds = std::time::Duration::from(duration).as_secs_f64();
+                let total = |name: &str, unit: f64| (format!("total{name}"), Float(seconds / unit));
+                object("Carbon\\CarbonInterval", vec![total("Microseconds", 1e-6), total("Milliseconds", 1e-3), total("Seconds", 1.0), total("Minutes", 60.0), total("Hours", 3600.0)])
+            })
+            .collect())
+    }
+
+    fn slept_times(wanted: i64, found: usize) -> Result<Value> {
+        if wanted != found as i64 {
+            return Err(Box::new(Failed(format!("Sleep: expected {wanted} sleeps, the application had {found}"))));
+        }
+        Ok(Null)
+    }
+
     /// The first class of a thrown exception: the one the test named.
     fn thrown_class(thrown: &ServiceException) -> Option<String> {
         array_items(thrown.classes.clone()).first().and_then(|(_, class)| string(class).ok())
@@ -722,7 +754,13 @@ pub mod rust_backend {
 
     /// What a closure of Http::fake() answers a request, or why it can't.
     fn closure_answer(id: usize, request: &laravel::http::client::Request) -> std::result::Result<laravel::http::client::FakeHandler, String> {
-        match invoke(&Callback(id), vec![http_request_value(request)]).and_then(|answer| http_handler(&answer)) {
+        // A closure of the test in Rust throws by unwinding, which would end the case and not the request.
+        let answer = std::panic::AssertUnwindSafe(|| invoke(&Callback(id), vec![http_request_value(request)]).and_then(|answer| http_handler(&answer)));
+        let answer = std::panic::catch_unwind(answer).unwrap_or_else(|payload| match raised(payload) {
+            Ok(error) => Err(error),
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        match answer {
             Ok(handler) => Ok(handler),
             Err(error) => match error.downcast_ref::<ServiceException>() {
                 Some(thrown) if thrown_class(thrown).is_some_and(|class| short(&class) == "ConnectionException") => Ok(laravel::http::client::failed_connection()),
@@ -1182,6 +1220,10 @@ pub mod rust_backend {
     /// The `with_config` callback of a case's application: the values its config([...]) set.
     pub fn configure(config: &mut laravel::config::Config, overrides: &[(String, Value)], configure: Option<Configure>) {
         for (key, value) in overrides {
+            #[cfg(rust_data)]
+            if key == facades::RECORDS_EVENTS {
+                continue;
+            }
             if let Some(disk) = key.strip_prefix(FAKE_DISK) {
                 config.filesystems.add_disk(disk, laravel::config::filesystems::LocalDisk::new(format!("storage/framework/testing/disks/{disk}")));
                 continue;
@@ -1197,6 +1239,8 @@ pub mod rust_backend {
                 break;
             }
         }
+        #[cfg(rust_data)]
+        facades::record_events(config, overrides);
         #[cfg(rust_data)]
         if let Some(reason) = facades::unfinished_broadcaster(config) {
             CONFIG_ERROR.with_borrow_mut(|first| {
@@ -1248,6 +1292,8 @@ pub mod rust_backend {
         static CONFIG_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
         /// The HTTP client fake of Http::fake(), until the case ends.
         static HTTP: RefCell<Option<laravel::http::client::HttpFake>> = const { RefCell::new(None) };
+        /// What the application in Rust sleeps after Sleep::fake(), until the case ends.
+        static SLEEPS: RefCell<Option<laravel::task::SleepFake>> = const { RefCell::new(None) };
         /// The fakes of Mail::fake(), Notification::fake() and Queue::fake() or Bus::fake(), until
         /// the case ends.
         static FAKES: RefCell<Fakes> = RefCell::new(Fakes::default());
@@ -1302,6 +1348,8 @@ pub mod rust_backend {
         pub address: Option<String>,
         /// DB::listen() and DB::enableQueryLog(): what they get, and what waits for them.
         pub query_listeners: Vec<Value>,
+        #[cfg(rust_data)]
+        pub logs: logs::Logs,
         pub query_log: Option<Vec<Value>>,
         pub listening: bool,
         #[cfg(rust_data)]
@@ -2923,6 +2971,16 @@ pub mod rust_backend {
             ("whereKey", [value]) => conditions.push(condition(&text(&key_column), if matches!(value, Array(_)) { "in" } else { "=" }, value.clone())),
             ("whereNull", [column]) => conditions.push(condition(column, "=", Null)),
             ("whereNotNull", [column]) => conditions.push(condition(column, "!=", Null)),
+            // The rows of another query, which has only the column that it selects.
+            ("whereIn" | "whereNotIn", [column, query]) if query.plain_entry(&text("__query")).is_some() => {
+                let (of, from, rows, order, most) = query_parts(query)?;
+                let (selected, rows): (Vec<Value>, Vec<Value>) =
+                    rows.into_iter().partition(|condition| matches!(condition, Array(parts) if matches!(parts.as_slice(), [_, (_, kind), _] if *kind == text("reads the column"))));
+                let [Array(selected)] = selected.as_slice() else { return Err(format!("needs PHP ({name}() of a query that doesn't select one column)").into()) };
+                let values = query_method(&query_with(of, &from, rows, order, most), "pluck", &[selected[0].1.clone()])?;
+                let values = Array(array_items(values));
+                conditions.push(condition(column, if name == "whereIn" { "in" } else { "not in" }, values));
+            }
             ("whereIn" | "whereNotIn", [_, values]) if !matches!(values, Array(_)) => return Err(format!("needs PHP ({name}() of {})", shown(values)).into()),
             ("whereIn", [column, values]) => conditions.push(condition(column, "in", values.clone())),
             ("whereNotIn", [column, values]) => conditions.push(condition(column, "not in", values.clone())),
@@ -4332,6 +4390,7 @@ pub mod rust_backend {
     #[cfg(rust_data)]
     pub fn hear() -> Result<()> {
         steps::queries()?;
+        logs::tell()?;
         let listeners = STATE.with_borrow(|state| state.listeners.clone());
         if listeners.is_empty() {
             return Ok(());
@@ -4646,6 +4705,8 @@ pub mod rust_backend {
         Named(String, Box<Expr>),
         /// `new Class(...)`.
         New(String, Vec<Expr>),
+        /// `new $class(...)` and `new ($expression)(...)`.
+        NewDynamic(Box<Expr>, Vec<Expr>),
         /// `$object->{$name}`, nullsafe or not.
         DynamicProperty(Box<Expr>, Box<Expr>, bool),
         /// `match ($x) { 1, 2 => 'a', default => 'b' }`: each arm's conditions, none for `default`.
@@ -5401,12 +5462,27 @@ pub mod rust_backend {
                         let class = self.class_body("class@anonymous")?;
                         Expr::Anonymous(language::declare(class), args)
                     }
-                    "new" => {
-                        let Some(Token::Name(class)) = self.peek().cloned() else { return Err("new of a dynamic class".into()) };
+                    "new" if matches!(self.peek(), Some(Token::Name(_))) => {
+                        let Some(Token::Name(class)) = self.peek().cloned() else { return Err("new without a class".into()) };
                         self.at += 1;
                         let args = if self.eat("(") { self.arguments()? } else { Vec::new() };
                         Expr::New(class, args)
                     }
+                    "new" => {
+                        let class = self.peek().cloned();
+                        self.at += 1;
+                        let named = match class {
+                            Some(Token::Variable(name)) => Expr::Variable(name),
+                            Some(Token::Symbol("(")) => {
+                                let class = self.assignment()?;
+                                self.expect(")")?;
+                                class
+                            }
+                            _ => return Err("new of a dynamic class".into()),
+                        };
+                        Expr::NewDynamic(Box::new(named), if self.eat("(") { self.arguments()? } else { Vec::new() })
+                    }
+                    "require" | "require_once" | "include" | "include_once" => Expr::Call("require".into(), vec![self.unary()?]),
                     "match" if matches!(self.peek(), Some(Token::Symbol("("))) => {
                         self.at += 1;
                         let subject = self.assignment()?;
@@ -5616,6 +5692,10 @@ pub mod rust_backend {
             }
             Expr::Not(a) | Expr::Negate(a) | Expr::Append(a) | Expr::Increment(a, _) | Expr::Named(_, a) => collect_variables(a, names),
             Expr::New(_, args) => args.iter().for_each(|arg| collect_variables(arg, names)),
+            Expr::NewDynamic(class, args) => {
+                collect_variables(class, names);
+                args.iter().for_each(|arg| collect_variables(arg, names));
+            }
             Expr::DynamicProperty(object, member, _) => {
                 collect_variables(object, names);
                 collect_variables(member, names);
@@ -6611,6 +6691,10 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Named(name, _) => return Err(format!("the named argument {name}: outside a call").into()),
+                Expr::NewDynamic(class, args) => {
+                    let class = string(&self.eval(class)?)?;
+                    self.eval(&Expr::New(class, args.clone()))?
+                }
                 Expr::New(class, args) => {
                     let args: Vec<Value> = match language::parameters(class, "__construct") {
                         Some(function) => self.eval_for(args, Some(&function), class)?,
@@ -6632,6 +6716,10 @@ pub mod rust_backend {
                     }
                     if let Some(value) = language::new_of_test(class, &args)? {
                         return Ok(value);
+                    }
+                    // A service of the application in PHP that the [rust] helpers make: `InvoiceService::__construct`.
+                    if let Some(helper) = helper(&format!("{}::__construct", short(class))) {
+                        return helper(args);
                     }
                     match (info(class), args.as_slice()) {
                         // new Model([...]): a model not saved yet.
@@ -6720,7 +6808,10 @@ pub mod rust_backend {
                         _ => None,
                     };
                     let values = self.eval_for(args, closure.as_ref(), "a closure")?;
-                    language::call(&function, values)?
+                    let value = language::call(&function, values)?;
+                    #[cfg(rust_data)]
+                    data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
+                    value
                 }
                 Expr::Negate(value) => Int(0).binary("minus", self.eval(value)?)?,
                 Expr::Index(array, index) => {
@@ -7124,6 +7215,10 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
+        if let Some(value) = logs::function(name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = facades::function(name, &args)? {
             return Ok(value);
         }
@@ -7135,16 +7230,21 @@ pub mod rust_backend {
             ("now", []) => text(&now()),
             ("now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
+            // The application in Rust has registered its routes and its channels when the test loads their file again.
+            ("require", [file]) if string(file)?.contains("/routes/") => Null,
+            ("require", [file]) => return Err(format!("needs PHP (require {})", string(file)?).into()),
             // No PHP runs, so no double of Mockery or PHPUnit expects a call.
             ("mockExpectations", []) => Int(0),
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
-            (double, []) if double.starts_with("pestRustDouble_") => Null,
+            (double, []) if short(double).starts_with("pestRustDouble_") => Null,
             #[cfg(rust_data)]
             ("resolve" | "app", [Text(class)]) if seeders::is_seeder(&String::from_utf8_lossy(class)) => seeders::make(&String::from_utf8_lossy(class))?,
             ("mockTarget", [double]) => doubles::target(double),
             ("expectsTarget", [target]) => target.clone(),
             ("jsonApiType", [builder, kind]) => json_api_method(builder, "expects", std::slice::from_ref(kind))?,
+            // The [rust] helpers say which services of the application in PHP they have, by resolve().
+            ("app", [Text(_)]) if helper("resolve").is_some() => helper("resolve").ok_or("a helper")?(args)?,
             ("resolve" | "app", [Text(class)]) => {
                 doubles::unbound()?;
                 let class = String::from_utf8_lossy(class);
@@ -7153,6 +7253,8 @@ pub mod rust_backend {
                 }
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&class)).into());
             }
+            // The adapter's own check of the disk, before it asserts on it.
+            ("filesystemAdapter", [disk]) => disk.clone(),
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
             // Any object with __invoke, and `[$object, 'method']`.
@@ -7171,6 +7273,21 @@ pub mod rust_backend {
             ("response", []) => object(routes::FACTORY, Vec::new()),
             #[cfg(rust_data)]
             ("response", args) => routes::response("make", args)?,
+            ("throw_if" | "throw_unless", [condition, exception @ ..]) => {
+                if condition.truthy() != (name == "throw_if") {
+                    return Ok(condition.clone());
+                }
+                let (class, message) = match exception {
+                    [] => ("RuntimeException".to_owned(), text("")),
+                    [Text(class), message @ ..] if language::exception(&String::from_utf8_lossy(class), &[]).is_some() => {
+                        (String::from_utf8_lossy(class).into_owned(), message.first().cloned().unwrap_or_else(|| text("")))
+                    }
+                    [Text(message), ..] => ("RuntimeException".to_owned(), Text(message.clone())),
+                    [thrown, ..] => return Err(language::thrown(thrown)?),
+                };
+                let exception = language::exception(&class, &[message]).ok_or_else(|| format!("needs PHP ({name}() with {class})"))?;
+                return Err(language::thrown(&exception)?);
+            }
             ("tap", [value, function @ Callback(_)]) => {
                 invoke(function, vec![value.clone()])?;
                 value.clone()
@@ -7189,6 +7306,10 @@ pub mod rust_backend {
                 Null
             }
             ("(object)", [Array(properties)]) => object("stdClass", properties.iter().map(|(name, value)| Ok((string(name)?, value.clone()))).collect::<Result<_>>()?),
+            #[cfg(rust_data)]
+            ("(string)" | "strval", [value]) if plain_object(value).is_some_and(|(class, _)| helper(&format!("{}->__toString", short(&class))).is_some()) => {
+                method(value, &Expr::Literal(Null), "__toString", Vec::new())?
+            }
             ("(string)" | "strval", [value]) => Text(bytes_of(value)?),
             // str_replace with lists: each search by the replacement at its place, or "".
             ("str_replace", [Array(searches), replace, subject]) if !matches!(subject, Array(_)) => {
@@ -7562,6 +7683,20 @@ pub mod rust_backend {
         })
     }
 
+    /// The case from its start, in an application that has this value too, whatever it did until now.
+    #[cfg(rust_data)]
+    pub fn again_with(key: &str, value: Value) -> Box<dyn std::error::Error> {
+        STATE.with_borrow(|state| {
+            let set = [(key.to_owned(), value)];
+            let mut wanted = state.config.clone();
+            for (key, value) in state.config_set.iter().chain(&set) {
+                wanted.retain(|(other, _)| other != key);
+                wanted.push((key.clone(), value.clone()));
+            }
+            Box::new(Restart(wanted))
+        })
+    }
+
     /// Whether the application has the values that config([...]) set.
     #[cfg(rust_data)]
     pub fn as_configured() -> bool {
@@ -7689,6 +7824,10 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
+        if let Some(value) = logs::static_call(class, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = facades::static_call(class, name, &args)? {
             return Ok(value);
         }
@@ -7725,10 +7864,27 @@ pub mod rust_backend {
             ("FixtureEnvironment", "read", [name]) => std::env::var(string(name)?).map_or(Bool(false), |value| text(&value)),
             // Memoized values live in PHP; the Rust application keeps none between steps.
             ("Once", "flush", []) => Null,
-            // Sleep::fake() makes PHP's sleeps instant; the application in Rust sleeps nowhere a
-            // test waits on. What it slept needs PHP.
-            ("Sleep", "fake", _) => Null,
-            ("Sleep", _, _) => return Err(format!("needs PHP (Sleep::{name}(): laravel-rust records no sleeps)").into()),
+            // Sleep::fake(): the application in Rust sleeps in no time too, and tells how long.
+            ("Sleep", "fake", rest) => {
+                let fakes = rest.first().is_none_or(Value::truthy);
+                let travels = rest.get(1).is_some_and(Value::truthy);
+                SLEEPS.with_borrow_mut(|current| {
+                    // The one before has to go first: the last one made is the one that hears.
+                    *current = None;
+                    *current = fakes.then(|| if travels { laravel::task::fake_sleep().and_travel() } else { laravel::task::fake_sleep() });
+                });
+                Null
+            }
+            ("Sleep", "assertNeverSlept", []) => slept_times(0, slept()?.len())?,
+            ("Sleep", "assertSleptTimes", [Int(wanted)]) => slept_times(*wanted, slept()?.len())?,
+            ("Sleep", "assertSlept", [matches, rest @ ..]) if rest.len() <= 1 => {
+                let mut found = 0;
+                for duration in slept()? {
+                    found += usize::from(invoke(matches, vec![duration])?.truthy());
+                }
+                slept_times(rest.first().map_or(Ok(1), int_of)?, found)?
+            }
+            ("Sleep", _, _) => return Err(format!("needs PHP (Sleep::{name}())").into()),
             // Storage::fake('s3'): the disk of that name, faked in the application in Rust.
             ("Storage", "fake", args) => {
                 let disk = match args {
@@ -7775,6 +7931,13 @@ pub mod rust_backend {
             ("Response", _, _) => routes::response(name, &args)?,
             #[cfg(rust_data)]
             ("Storage", _, _) => storage_method(None, name, &args)?,
+            // Http::swap(new Factory): the client as it starts, with no answer given and no request recorded.
+            #[cfg(rust_data)]
+            ("Http", "swap", [client]) if plain_object(client).is_some_and(|(class, _)| class == steps::CLIENT) => {
+                HTTP.with_borrow_mut(|current| *current = None);
+                STATE.with_borrow_mut(|state| state.http_patterns = false);
+                Null
+            }
             ("Http", "fake", []) => {
                 http_fake(|fake| fake)?;
                 Null
@@ -7916,6 +8079,18 @@ pub mod rust_backend {
             (_, method, _) if QUERY_METHODS.contains(&method) && info(class).is_ok() => {
                 let query = query_new(text(info(class)?.class), info(class)?.table);
                 query_method(&query, name, &args)?
+            }
+            // The time of another timezone goes with its offset, which tells the moment.
+            ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, name @ Text(_), ..])
+                if zone().iana_name() != Some(string(name)?.as_str()) && string(value)?.get(4..5) == Some("-") =>
+            {
+                let written = parse_time(&string(value)?)?;
+                let there = laravel::time::tz::TimeZone::get(&string(name)?).map_err(|error| error.to_string())?;
+                if string(value)?.ends_with('Z') || string(value)?.contains('+') {
+                    return Err("needs PHP (a date with its own offset, read in a timezone)".into());
+                }
+                let moment = there.to_ambiguous_timestamp(clock(written).datetime()).compatible().map_err(|error| error.to_string())?;
+                text(&moment.to_zoned_datetime(there).strftime("%Y-%m-%d %H:%M:%S%:z").to_string())
             }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => {
                 let time = parse_time(&string(value)?)?;
@@ -8101,6 +8276,16 @@ pub mod rust_backend {
             ("missing", [path]) => Bool(!file(path)?.exists()),
             ("size", [path]) => Int(fs::metadata(file(path)?).map_err(|error| Failed(format!("Unable to retrieve the file_size for file at location: {}. {error}", shown(path))))?.len() as i64),
             ("path", [path]) => text(&file(path)?.display().to_string()),
+            #[cfg(not(php_application))]
+            ("url", [path]) => {
+                let path = string(path)?;
+                let disk = match disk {
+                    Some(name) => laravel::storage::disk(name),
+                    None => laravel::storage::default_disk(),
+                };
+                let disk = disk.map_err(|error| error.to_string())?;
+                text(&wait(disk.url(&path)).map_err(|error| error.to_string())?)
+            }
             ("files" | "allFiles", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allFiles", false)?),
             ("directories" | "allDirectories", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allDirectories", true)?),
             ("delete", [paths]) => {
@@ -8681,6 +8866,9 @@ pub mod rust_backend {
         }
     }
 
+    const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
+    const BUS_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\BusFake";
+
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
         let args: Vec<Value> = args.iter().map(imported).collect();
         let args = args.as_slice();
@@ -8723,7 +8911,8 @@ pub mod rust_backend {
                     FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
                 }
                 FAKES.with_borrow_mut(|fakes| *(if bus { &mut fakes.bus } else { &mut fakes.pushed }) = Some(selection));
-                return Ok(Null);
+                // `$queue = Queue::fake()`, whose methods are those of the facade.
+                return Ok(object(if bus { BUS_FAKE } else { QUEUE_FAKE }, Vec::new()));
             }
             _ => {}
         }
@@ -9632,6 +9821,12 @@ pub mod rust_backend {
         })
     }
 
+    /// The method of this name, for a caller that read the name as the case ran.
+    #[cfg(rust_data)]
+    pub fn call_method(target: &Value, name: &str, args: Vec<Value>) -> Result<Value> {
+        method(target, &Expr::Literal(target.clone()), name, args)
+    }
+
     fn method(target: &Value, source: &Expr, name: &str, args: Vec<Value>) -> Result<Value> {
         // Str::uuid()->toString(), a Stringable.
         if args.is_empty() && matches!(name, "toString" | "value") && matches!(target, Text(_)) && matches!(source, Expr::Method(_, from, ..) if matches!(from.as_str(), "string" | "str"))
@@ -9674,11 +9869,21 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         if let Some((class, properties)) = plain_object(target) {
-            if class == HANDLED {
+            // One that the test made with Request::create() has no path of its own: steps::method_of has it.
+            if class == HANDLED && properties.iter().any(|(name, _)| name == "path") {
                 if let Some(value) = forms::request_method(target, &properties, name, &args)? {
                     return Ok(value);
                 }
                 return handled_method(&properties, name, &args);
+            }
+            if let Some(value) = logs::method(target, &class, &properties, name, &args)? {
+                return Ok(value);
+            }
+            if class == QUEUE_FAKE || class == BUS_FAKE {
+                return fake_call(if class == BUS_FAKE { "Bus" } else { "Queue" }, name, &args);
+            }
+            if class == facades::EVENT_FAKE {
+                return static_call("Event", name, args);
             }
             if class == URI {
                 return uri_method(&properties, name, &args);

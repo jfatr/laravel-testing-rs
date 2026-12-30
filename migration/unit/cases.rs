@@ -12,6 +12,133 @@ pub mod browser_data {
     thread_local! {
         static HANDLED: Requests = Arc::default();
         static LOCALE: Arc<Mutex<Option<String>>> = Arc::default();
+        /// The configuration of the case's application, by which its lines are told from those of another case.
+        static LOG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    type Line = (String, Value, Value);
+
+    /// The lines of the cases that read the log, by the configuration of their application.
+    static LOGS: Mutex<Vec<(usize, Vec<Line>)>> = Mutex::new(Vec::new());
+    static READS_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The subscriber of the whole process, where laravel-rust installs its own for a server: an application logs
+    /// from its tasks too, which run in other threads than their case.
+    struct Recorder;
+
+    /// Whose configuration the running code has: one for each application.
+    fn application() -> Option<usize> {
+        use laravel_core::context::Internals;
+        laravel_core::context::Context::current().map(|context| Arc::as_ptr(context.config()) as usize)
+    }
+
+    #[derive(Default)]
+    struct Fields(Vec<(&'static str, Value)>);
+
+    impl tracing::field::Visit for Fields {
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.push((field.name(), Int(value)));
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.push((field.name(), i64::try_from(value).map_or_else(|_| Float(value as f64), Int)));
+        }
+
+        fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+            self.0.push((field.name(), Float(value)));
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.0.push((field.name(), Bool(value)));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name(), text(value)));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name(), text(&format!("{value:?}"))));
+        }
+    }
+
+    /// The crates below the application tell of their own work what Laravel tells nobody. The exceptions that
+    /// laravel-rust reports are of the application.
+    fn is_of_the_application(target: &str) -> bool {
+        const OTHERS: [&str; 12] = ["laravel", "sqlx", "hyper", "reqwest", "rustls", "tokio", "tower", "h2", "axum", "aws", "tungstenite", "log"];
+        target == "laravel::errors" || !OTHERS.iter().any(|other| target.starts_with(other))
+    }
+
+    impl tracing::Subscriber for Recorder {
+        fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            if metadata.is_event() && is_of_the_application(metadata.target()) { tracing::subscriber::Interest::sometimes() } else { tracing::subscriber::Interest::never() }
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            READS_LOGS.load(std::sync::atomic::Ordering::Relaxed) && metadata.is_event() && is_of_the_application(metadata.target())
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let Some(application) = application() else { return };
+            if !locked(&LOGS).iter().any(|(reads, _)| *reads == application) {
+                return;
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            let level = match *event.metadata().level() {
+                tracing::Level::ERROR => "error",
+                tracing::Level::WARN => "warning",
+                tracing::Level::INFO => "info",
+                _ => "debug",
+            };
+            let told = |name: &str| fields.0.iter().find(|(field, _)| *field == name).map(|(_, value)| value.clone());
+            // A field that is `None` is one that PHP gives as null.
+            let context = event.metadata().fields().iter().filter(|field| field.name() != "message").map(|field| (text(field.name()), told(field.name()).unwrap_or(Null)));
+            let line = (level.to_owned(), told("message").unwrap_or_else(|| text("")), Array(context.collect()));
+            if let Some((_, lines)) = locked(&LOGS).iter_mut().find(|(reads, _)| *reads == application) {
+                lines.push(line);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Reads the log from now on, until the case ends.
+    pub fn logs() -> Result<()> {
+        if LOG.get().is_some() {
+            return Ok(());
+        }
+        static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| tracing::subscriber::set_global_default(Recorder).is_ok());
+        if !*INSTALLED {
+            return Err("needs PHP (the log: the tests have another subscriber of tracing)".into());
+        }
+        let application = application().ok_or("no Rust application is running")?;
+        LOG.set(Some(application));
+        locked(&LOGS).push((application, Vec::new()));
+        READS_LOGS.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn logged() -> Result<Vec<Line>> {
+        let application = LOG.get();
+        Ok(locked(&LOGS).iter_mut().find(|(reads, _)| Some(*reads) == application).map(|(_, lines)| std::mem::take(lines)).unwrap_or_default())
+    }
+
+    pub fn forget_logs() {
+        if let Some(application) = LOG.take() {
+            let mut logs = locked(&LOGS);
+            logs.retain(|(reads, _)| *reads != application);
+            READS_LOGS.store(!logs.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

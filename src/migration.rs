@@ -166,6 +166,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/answers.rs",
     "unit/facades.rs",
     "unit/forms.rs",
+    "unit/logs.rs",
     "unit/language.rs",
     "unit/laravel_data.rs",
     "unit/doubles.rs",

@@ -368,6 +368,33 @@ fn jpeg(width: i64, height: i64) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// A black GIF. Its codes stay of 8 bits, one byte each, as a clear goes before they would need another bit.
+fn gif(width: i64, height: i64) -> Result<Vec<u8>> {
+    const CLEAR: u8 = 128;
+    const END: u8 = 129;
+    let (across, down) = (u16::try_from(width)?.to_le_bytes(), u16::try_from(height)?.to_le_bytes());
+    let mut image = b"GIF89a".to_vec();
+    // The size, and a table of 128 colors, all black.
+    image.extend(across.iter().chain(&down).chain(&[0xf6, 0, 0]));
+    image.extend([0; 128 * 3]);
+    image.push(b',');
+    image.extend([0; 4]);
+    image.extend(across.iter().chain(&down).chain(&[0, 7]));
+    let pixels = usize::try_from(width * height)?;
+    let mut codes = Vec::with_capacity(pixels + pixels / 100 + 2);
+    for row in vec![0; pixels].chunks(100) {
+        codes.push(CLEAR);
+        codes.extend_from_slice(row);
+    }
+    codes.push(END);
+    for block in codes.chunks(255) {
+        image.push(u8::try_from(block.len())?);
+        image.extend_from_slice(block);
+    }
+    image.extend(b"\0;");
+    Ok(image)
+}
+
 // --- Files that a request uploads ------------------------------------------------------
 
 fn file(name: &Value, content: Vec<u8>, mime: Value) -> Value {
@@ -407,6 +434,7 @@ fn factory(name: &str, args: &[Value]) -> Result<Value> {
             let content = match path_parts(&string(name)?)[2].as_deref() {
                 Some("png") => png(side(0)?, side(1)?)?,
                 None | Some("jpg" | "jpeg") => jpeg(side(0)?, side(1)?)?,
+                Some("gif") => gif(side(0)?, side(1)?)?,
                 Some(other) => return Err(format!("an image of the type {other}").into()),
             };
             file(name, content, Null)
@@ -461,6 +489,13 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
         ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
+        ("IsEqualWithDelta", [wanted, delta]) => object(WITHIN, vec![("wanted".into(), wanted.clone()), ("delta".into(), delta.clone())]),
+        // A route that the test makes, for a request that it makes too.
+        ("Route", [_, uri, _]) if class.trim_start_matches('\\') == ROUTE => object(ROUTE, vec![("uri".into(), uri.clone()), ("parameters".into(), list![])]),
+        // A test calls a method that isn't public with it: the project's helper for the method has it too.
+        ("ReflectionMethod", [_, name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+        ("ReflectionClass", [_]) => object(REFLECTED_CLASS, Vec::new()),
+        ("Factory", []) if class.trim_start_matches('\\') == CLIENT => object(CLIENT, Vec::new()),
         ("stdClass", []) => object("stdClass", Vec::new()),
         ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
         ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => object(REFLECTED_METHOD, vec![("class".into(), class.clone()), ("name".into(), name.clone())]),
@@ -680,6 +715,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     Ok(Some(match (facade(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
+        ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => made_request(uri, rest)?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
@@ -888,6 +924,47 @@ fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
     }
 }
 
+const WITHIN: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+const REFLECTED: &str = "ReflectionMethod";
+const REFLECTED_CLASS: &str = "ReflectionClass";
+pub const CLIENT: &str = "Illuminate\\Http\\Client\\Factory";
+const ROUTE: &str = "Illuminate\\Routing\\Route";
+const REQUEST: &str = "Illuminate\\Http\\Request";
+
+/// Whether the numbers of both, at every depth, are at most `delta` apart, and the rest is equal.
+fn within(a: &Value, b: &Value, delta: f64) -> Result<bool> {
+    Ok(match (a, b) {
+        (Int(_) | Float(_), Int(_) | Float(_)) => (a.number()? - b.number()?).abs() <= delta,
+        (Array(a), Array(b)) => {
+            let mut same = a.len() == b.len();
+            for (key, value) in a {
+                same = same && b.iter().find(|(other, _)| other == key).map(|(_, other)| within(value, other, delta)).transpose()?.unwrap_or(false);
+            }
+            same
+        }
+        _ => equal(a, b)?,
+    })
+}
+
+/// `Request::create()`: a request that the test makes, to give it to what reads one.
+fn made_request(uri: &Value, rest: &[Value]) -> Result<Value> {
+    let method = rest.first().map_or(Ok("GET".to_owned()), string)?.to_uppercase();
+    let given = |at: usize, other: Value| rest.get(at).filter(|given| **given != Null).cloned().unwrap_or(other);
+    // The cookies and the files: nothing reads them from a request that no one sent.
+    if [2, 3].iter().any(|at| given(*at, list![]) != list![]) {
+        return Err("needs PHP (Request::create() with cookies or files)".into());
+    }
+    Ok(object(REQUEST, vec![
+        ("uri".into(), text(&string(uri)?)),
+        ("method".into(), text(&method)),
+        ("user".into(), Null),
+        ("route".into(), Null),
+        ("parameters".into(), given(1, list![])),
+        ("server".into(), given(4, list![])),
+        ("content".into(), given(5, text(""))),
+    ]))
+}
+
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
 fn canonical(value: &Value) -> Value {
     let Array(items) = value else { return value.clone() };
@@ -930,6 +1007,15 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
             _ => return Ok(None),
         },
+        REFLECTED_CLASS => match (name, args) {
+            ("getMethod", [name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+            _ => return Ok(None),
+        },
+        REFLECTED => match (name, args) {
+            ("setAccessible", [_]) => Null,
+            ("invoke", [on, args @ ..]) => super::rust_backend::call_method(on, &string(property(properties, "name"))?, args.to_vec())?,
+            _ => return Ok(None),
+        },
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
@@ -938,6 +1024,50 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 }
                 Bool(holds)
             }
+            _ => return Ok(None),
+        },
+        WITHIN => match (name, args) {
+            ("evaluate", [value, rest @ ..]) => {
+                let holds = within(property(properties, "wanted"), value, property(properties, "delta").number()?)?;
+                if !holds && !rest.get(1).is_some_and(Value::truthy) {
+                    return failed(format!("{} is not {} within {}", shown(value), shown(property(properties, "wanted")), shown(property(properties, "delta"))));
+                }
+                Bool(holds)
+            }
+            _ => return Ok(None),
+        },
+        REQUEST => match (name, args) {
+            ("setUserResolver", [resolver]) => {
+                super::rust_backend::set_property(target, "user", resolver.clone());
+                target.clone()
+            }
+            ("setRouteResolver", [resolver]) => {
+                super::rust_backend::set_property(target, "route", resolver.clone());
+                target.clone()
+            }
+            ("route", wanted) if wanted.len() <= 1 => {
+                let route = match property(properties, "route") {
+                    Null => Null,
+                    resolver => super::rust_backend::invoke(resolver, Vec::new())?,
+                };
+                match (wanted.first(), super::rust_backend::plain_object(&route)) {
+                    (Some(name), Some((_, route))) => {
+                        let Array(parameters) = property(&route, "parameters") else { return Ok(Some(Null)) };
+                        parameters.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())
+                    }
+                    (Some(_), None) => Null,
+                    (None, _) => route,
+                }
+            }
+            ("input", [name]) => match property(properties, "parameters") {
+                Array(sent) => sent.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone()),
+                _ => Null,
+            },
+            ("user", []) => match property(properties, "user") {
+                Null => Null,
+                resolver => super::rust_backend::invoke(resolver, Vec::new())?,
+            },
+            ("method" | "getMethod", []) => property(properties, "method").clone(),
             _ => return Ok(None),
         },
         FILE => match (name, args) {
