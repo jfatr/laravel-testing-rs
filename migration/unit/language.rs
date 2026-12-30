@@ -1,6 +1,8 @@
 // PHP's own functions, operators and constants for the evaluator, and the classes that a test writes. Compiled
 // inside backend.rs, with the application's data or without it: tests/php_functions.rs compares them with PHP.
 
+use std::rc::Rc;
+
 fn listed(values: impl IntoIterator<Item = Value>) -> Value {
     make_list(values.into_iter().collect())
 }
@@ -271,23 +273,23 @@ pub(super) struct Class {
 }
 
 thread_local! {
-    static CLASSES: RefCell<Vec<Class>> = const { RefCell::new(Vec::new()) };
+    static CLASSES: RefCell<Vec<Rc<Class>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn declare(mut class: Class) -> usize {
     CLASSES.with_borrow_mut(|classes| {
         class.name = format!("{}#{}", class.name, classes.len());
-        classes.push(class);
+        classes.push(Rc::new(class));
         classes.len() - 1
     })
 }
 
-pub(super) fn declared(index: usize) -> Class {
+pub(super) fn declared(index: usize) -> Rc<Class> {
     CLASSES.with_borrow(|classes| classes[index].clone())
 }
 
 /// The class of an object of the tests by its name, read from its PHP the first time.
-fn class_of(name: &str) -> Result<Option<Class>> {
+fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
     let name = name.trim_start_matches('\\');
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
@@ -300,17 +302,17 @@ fn class_of(name: &str) -> Result<Option<Class>> {
     };
     let Some(source) = source else { return Ok(None) };
     let mut parser = Parser { tokens: tokens(&source)?, at: 0 };
-    let class = parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?;
+    let class = Rc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
 }
 
-pub(super) fn constructor(class: &Class) -> Option<Closure> {
+pub(super) fn constructor(class: &Rc<Class>) -> Option<Closure> {
     lineage(class).iter().find_map(|class| class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone()))
 }
 
 /// The class and those of the tests that it extends.
-fn lineage(class: &Class) -> Vec<Class> {
+fn lineage(class: &Rc<Class>) -> Vec<Rc<Class>> {
     let mut found = vec![class.clone()];
     while let Some(parent) = found.last().and_then(|class| class.parents.iter().find_map(|parent| class_of(parent).ok().flatten())) {
         found.push(parent);
@@ -319,7 +321,7 @@ fn lineage(class: &Class) -> Vec<Class> {
 }
 
 /// What the properties of an object start with, those of its parents under its own.
-fn property_values(class: &Class) -> Result<Vec<(String, Value)>> {
+fn property_values(class: &Rc<Class>) -> Result<Vec<(String, Value)>> {
     let mut found: Vec<(String, Value)> = Vec::new();
     for class in lineage(class).iter().rev() {
         #[cfg(rust_data)]
@@ -341,7 +343,7 @@ fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
 }
 
 /// An object of a class of the tests.
-pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
+pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
     // The methods and the state that a parent has are PHP's, or the application's.
     for parent in &class.parents {
         if parent.trim_start_matches('\\') == REQUEST_FACTORY {
@@ -361,7 +363,7 @@ pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Val
     let this = object(&class.name, property_values(class)?);
     if let Some(function) = constructor(class) {
         // The parent's, when the class has none of its own.
-        let promoted: Vec<String> = lineage(class).into_iter().find(|class| class.methods.iter().any(|(name, ..)| name.eq_ignore_ascii_case("__construct"))).map(|class| class.promoted).unwrap_or_default();
+        let promoted: Vec<String> = lineage(class).into_iter().find(|class| class.methods.iter().any(|(name, ..)| name.eq_ignore_ascii_case("__construct"))).map(|class| class.promoted.clone()).unwrap_or_default();
         for (index, param) in function.params.iter().enumerate().filter(|(_, param)| promoted.contains(&param.name)) {
             let value = match (args.get(index), &param.default) {
                 (Some(value), _) => value.clone(),
@@ -480,7 +482,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         return Ok(properties.into_iter().find(|(key, _)| *key == property).map(|(_, value)| value));
     }
     let mut next = class_of(&class)?;
-    let requests = next.as_ref().is_some_and(makes_requests);
+    let requests = next.as_ref().is_some_and(|class| makes_requests(class));
     while let Some(class) = next {
         if let Some((.., function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
             return bound(function.clone(), target, args.to_vec()).map(Some);
@@ -654,7 +656,7 @@ pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
 
 /// The parameters of a method of a class of the tests, for its named arguments.
 pub(super) fn parameters(class: &str, method: &str) -> Option<Closure> {
-    class_of(class).ok()??.methods.into_iter().find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function)
+    class_of(class).ok()??.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function.clone())
 }
 
 /// `Class::NAME` and the first value of `Class::$name`.
