@@ -12035,42 +12035,36 @@ pub mod rust_backend {
             ("isFuture", []) => return Ok(Bool(parsed > laravel::now().timestamp())),
             _ => {}
         }
-        // Months and years count on the calendar, in UTC.
-        let unit = name.trim_start_matches("sub").trim_start_matches("add").trim_end_matches('s');
-        if matches!(unit, "Month" | "Year") && (name.starts_with("sub") || name.starts_with("add")) {
-            use laravel::time::ToSpan;
-            let amount = match args.first() {
-                Some(Int(n)) => *n,
-                None => 1,
-                Some(other) => return Err(format!("->{name}({})", shown(other)).into()),
-            };
-            let amount = if name.starts_with("sub") { -amount } else { amount };
-            let span = if unit == "Month" { amount.months() } else { amount.years() };
-            return Ok(text(&format_time(on_the_calendar(parsed, span)?)));
-        }
         let amount = match args.first() {
             Some(Int(n)) => *n,
             None => 1,
             Some(other) => return Err(format!("->{name}({})", shown(other)).into()),
         };
-        #[cfg(rust_data)]
-        if matches!(unit, "Day" | "Week") && (name.starts_with("sub") || name.starts_with("add")) {
+        let (unit, amount) = match (name.strip_prefix("add"), name.strip_prefix("sub")) {
+            (Some(unit), _) => (unit, amount),
+            (_, Some(unit)) => (unit, -amount),
+            _ => return Err(format!("->{name}() of a date").into()),
+        };
+        use laravel::time::ToSpan;
+        let seconds = match unit.trim_end_matches('s') {
+            // Months and years count on the calendar, in UTC.
+            "Month" => return Ok(text(&format_time(on_the_calendar(parsed, amount.months())?))),
+            "Year" => return Ok(text(&format_time(on_the_calendar(parsed, amount.years())?))),
             // A day later is the same time of the next day, also when the clocks change.
-            use laravel::time::ToSpan;
-            let days = if unit == "Week" { amount * 7 } else { amount };
-            let days = if name.starts_with("sub") { -days } else { days };
-            return Ok(text(&format_time(clock(parsed).checked_add(days.days())?.timestamp())));
-        }
-        let seconds = match name.trim_start_matches("sub").trim_start_matches("add").trim_end_matches('s') {
+            #[cfg(rust_data)]
+            "Day" => return Ok(text(&format_time(clock(parsed).checked_add(amount.days())?.timestamp()))),
+            #[cfg(rust_data)]
+            "Week" => return Ok(text(&format_time(clock(parsed).checked_add((amount * 7).days())?.timestamp()))),
             "Second" => 1,
             "Minute" => 60,
             "Hour" => 3600,
+            #[cfg(not(rust_data))]
             "Day" => 86_400,
+            #[cfg(not(rust_data))]
             "Week" => 7 * 86_400,
             _ => return Err(format!("->{name}() of a date").into()),
         };
-        let sign = if name.starts_with("sub") { -1 } else if name.starts_with("add") { 1 } else { return Err(format!("->{name}() of a date").into()) };
-        let moved = parse_time(time)?.checked_add(laravel::time::SignedDuration::from_secs(sign * amount * seconds))?;
+        let moved = parsed.checked_add(laravel::time::SignedDuration::from_secs(amount * seconds))?;
         Ok(text(&format_time(moved)))
     }
 
