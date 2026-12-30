@@ -2290,7 +2290,7 @@ pub fn set_up_traits() -> Result<()> {
 
 fn own(info: &ModelInfo, name: &str, source: &str, args: Vec<Value>) -> Result<Value> {
     php(source, Vec::new()).and_then(|function| invoke(&function, args)).map_err(|error| {
-        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() { error } else { format!("needs PHP ({}::{name}(): {error})", short(info.class)).into() }
+        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}::{name}(): {error})", short(info.class)).into() }
     })
 }
 
@@ -2527,7 +2527,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, name, _)| *owner == own.class && *name == method).ok_or("a method")?;
             let given = std::iter::once(factory.clone()).chain(given.iter().cloned()).collect();
             return php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
-                if error.to_string().contains("needs PHP") || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->{method}(): {error})", short(own.class)).into() }
+                if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<Restart>() { error } else { format!("needs PHP (the factory of {}, ->{method}(): {error})", short(own.class)).into() }
             });
         }
         (magic, given) if (magic.starts_with("has") || magic.starts_with("for")) && magic.len() > 3 => {
@@ -2979,6 +2979,7 @@ pub mod objects {
         static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
         /// The dates and the cases that the step read, as the evaluator has them.
         static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
         /// The objects that the step got, each beside its value.
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
@@ -3286,8 +3287,13 @@ pub mod objects {
             Expr::Static(_, name, _) if is_array && matches!(name.as_str(), "all" | "get" | "pluck" | "find" | "findMany" | "create" | "createMany") => Kind::Collection,
             Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => Kind::Date,
             Expr::Call(name, _) if name.trim_start_matches('\\') == "collect" => Kind::Collection,
+            Expr::New(class, _) if short(class) == "Collection" => Kind::Collection,
             Expr::Assign(_, value_of) => return kind_of(value_of, value),
             // `(static fn(array $v) => $v)($value)`: the type that the test gives to its value.
+            Expr::Invoke(function, _) if !matches!(&**function, Expr::Lambda(..)) => {
+                let (given, kind) = ANSWERED.with_borrow(Clone::clone)?;
+                return kind.filter(|_| given == *value);
+            }
             Expr::Invoke(function, given) => {
                 let (Expr::Lambda(params, body), [given]) = (&**function, given.as_slice()) else { return None };
                 let ([param], Expr::Variable(named)) = (params.as_slice(), &**body) else { return None };
@@ -3307,6 +3313,16 @@ pub mod objects {
             Expr::Array(_) | Expr::Call(..) | Expr::Literal(_) | Expr::Variable(_) if is_array => Kind::Plain,
             _ => return None,
         })
+    }
+
+    /// What a function of the test gave last. One in Rust (without its body here) gives what the test holds, where a
+    /// collection, a date or a case is an object of its own already.
+    pub fn answered(body: Option<&super::super::Expr>, value: &Value) {
+        let kind = match body {
+            Some(body) => kind_of(body, value),
+            None => matches!(value, Array(_)).then_some(Kind::Plain),
+        };
+        ANSWERED.set(Some((value.clone(), kind)));
     }
 
     /// What the step gives to the test. Where a date or a case could pass for its text, it needs PHP.

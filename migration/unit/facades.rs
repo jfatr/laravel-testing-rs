@@ -807,7 +807,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             Null
         }
         // What `$mail->send($mailer)` gets, which the application's helper of that mail answers.
-        ("Mail", "mailer", [] | [Text(_)]) if cfg!(not(php_application)) && FAKES.with_borrow(|fakes| fakes.mail.is_none()) => {
+        ("Mail", "mailer", [] | [Text(_)]) if cfg!(not(php_application)) => {
             object(MAILER, vec![("name".into(), args.first().cloned().unwrap_or(Null))])
         }
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,

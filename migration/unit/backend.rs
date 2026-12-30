@@ -1356,6 +1356,10 @@ pub mod rust_backend {
         let found = match (*segment, value) {
             ("{first}", Array(items)) => items.first().map(|(_, item)| item),
             ("{last}", Array(items)) => items.last().map(|(_, item)| item),
+            (name, Object(_)) => {
+                let held = plain_object(value).and_then(|(_, properties)| properties.into_iter().find(|(own, _)| own == name));
+                return held.map_or(Ok(Null), |(_, item)| model_path(&item, rest));
+            }
             _ => value.plain_entry(&key_of(segment)),
         };
         found.map_or(Ok(Null), |item| model_path(item, rest))
@@ -5864,6 +5868,11 @@ pub mod rust_backend {
                     let format = strftime_of(&string(&self.eval(&args[0])?)?)?;
                     text(&clock(laravel::now().timestamp()).strftime(&format).to_string())
                 }
+                Expr::Method(object, name, args, _) if is_callable_syntax(args) => {
+                    let target = Box::new(Expr::Literal(self.eval(object)?));
+                    callable(|given| Expr::Method(target, name.clone(), given, false))
+                }
+                Expr::Static(class, name, args) if is_callable_syntax(args) => callable(|given| Expr::Static(class.clone(), name.clone(), given)),
                 Expr::Method(object, name, args, nullsafe) => {
                     // tap($user)->update([...]): what the method was called on, not what it gives.
                     if let Expr::Call(tap, tapped) = &**object {
@@ -6050,14 +6059,7 @@ pub mod rust_backend {
                         exception: Null,
                     }));
                 }
-                Expr::Call(name, args) if matches!(args.as_slice(), [Expr::Call(all, given)] if all == "..." && given.is_empty()) => {
-                    let given = Param { name: "given".into(), kind: String::new(), default: None, variadic: true };
-                    let body = Expr::Call(name.clone(), vec![Expr::Call("...".into(), vec![Expr::Variable("given".into())])]);
-                    STATE.with_borrow_mut(|state| {
-                        state.closures.push(Closure { params: vec![given], body, captured: Vec::new() });
-                        Callback(CLOSURES + state.closures.len() - 1)
-                    })
-                }
+                Expr::Call(name, args) if is_callable_syntax(args) => callable(|given| Expr::Call(name.clone(), given)),
                 // The evaluator has a case as its value: only the enum tells the names.
                 Expr::Call(name, args) if name == "array_column" && matches!(args.as_slice(), [Expr::Static(_, cases, given), _] if cases == "cases" && given.is_empty()) => {
                     let [Expr::Static(class, ..), column] = args.as_slice() else { return Err("array_column() of the cases".into()) };
@@ -6097,7 +6099,7 @@ pub mod rust_backend {
                                 CLOSURES + state.closures.len() - 1
                             });
                             invoke(&Callback(id), args).map_err(|error| -> Box<dyn std::error::Error> {
-                                if error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") {
+                                if error.is::<ServiceException>() || error.is::<Failed>() || error.is::<Restart>() || error.to_string().contains("needs PHP") {
                                     error
                                 } else {
                                     format!("needs PHP ({}(): {error})", short(name)).into()
@@ -6340,6 +6342,21 @@ pub mod rust_backend {
         Ok(if value.plain_entry(&text("__query")).is_some() { value } else { first.unwrap_or(Null) })
     }
 
+    /// `strlen(...)`: the only argument is the three dots.
+    fn is_callable_syntax(args: &[Expr]) -> bool {
+        matches!(args, [Expr::Call(all, given)] if all == "..." && given.is_empty())
+    }
+
+    /// The function that `strlen(...)`, `$user->notify(...)` or `Str::upper(...)` gives.
+    fn callable(call: impl FnOnce(Vec<Expr>) -> Expr) -> Value {
+        let given = Param { name: "given".into(), kind: String::new(), default: None, variadic: true };
+        let body = call(vec![Expr::Call("...".into(), vec![Expr::Variable("given".into())])]);
+        STATE.with_borrow_mut(|state| {
+            state.closures.push(Closure { params: vec![given], body, captured: Vec::new() });
+            Callback(CLOSURES + state.closures.len() - 1)
+        })
+    }
+
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
@@ -6347,7 +6364,10 @@ pub mod rust_backend {
         let Some(index) = id.checked_sub(CLOSURES) else {
             let mut app = Application::current()?;
             let callback = app.shared.borrow().callbacks.get(*id).cloned().ok_or("a callback of another case")?;
-            return callback(&mut app, args).map(|value| (value, None));
+            let value = callback(&mut app, args)?;
+            #[cfg(rust_data)]
+            data::objects::answered(None, &value);
+            return Ok((value, None));
         };
         let Some(closure) = STATE.with_borrow(|state| state.closures.get(index).cloned()) else { return Err("a closure of another case".into()) };
         let mut locals = Vec::new();
@@ -6367,6 +6387,8 @@ pub mod rust_backend {
         locals.extend(closure.captured.iter().cloned());
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body)?;
+        #[cfg(rust_data)]
+        data::objects::answered(Some(&closure.body), &value);
         let first = closure.params.first().and_then(|param| scope.locals.iter().find(|(name, _)| *name == param.name)).map(|(_, value)| value.clone());
         Ok((value, first))
     }
@@ -8071,8 +8093,8 @@ pub mod rust_backend {
     struct RecordedNotification {
         name: String,
         mail: Option<Vec<String>>,
-        /// The notification, its channels and whom it reaches, when they are told: what a callback gets.
-        value: Option<[Value; 3]>,
+        /// The notification, its channels, whom it reaches and in what language, when they are told: what a callback gets.
+        value: Option<Vec<Value>>,
     }
 
     fn recorded_notifications(fake: &laravel::notification::NotificationFake) -> Result<Vec<RecordedNotification>> {
@@ -8384,7 +8406,7 @@ pub mod rust_backend {
                         let is = is_a(mailable, &class, Kind::Mailable).ok_or_else(|| format!("needs PHP (Mail::{name}(): whether {mailable} is a {class}, which their names don't tell)"))?;
                         count += usize::from(is && filter.map(|filter| invoke(filter, vec![email.value.clone()])).transpose().map_err(|error| -> Box<dyn std::error::Error> {
                             // laravel-rust lists of a mail whom it goes to: its fields are of its Rust type.
-                            if error.is::<Failed>() || error.is::<ServiceException>() { error } else { format!("needs PHP (Mail::{name}() with a callback: {error})").into() }
+                            if error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP (Mail::{name}() with a callback: {error})").into() }
                         })?.is_none_or(|answer| answer.truthy()));
                     }
                     Ok(count)
@@ -8444,7 +8466,9 @@ pub mod rust_backend {
                         let part = |name: &str| properties.iter().find(|(own, _)| own == name).map_or(Null, |(_, value)| value.clone());
                         let notifiable = part("notifiable()");
                         let mail = Some(vec![string(&attribute(&notifiable, "email")?)?]);
-                        recorded.push(RecordedNotification { name, mail, value: Some([value, part("channels()"), notifiable]) });
+                        let locale = properties.iter().find(|(own, _)| own == "locale()").map(|(_, locale)| locale.clone());
+                        let given = [value, part("channels()"), notifiable].into_iter().chain(locale).collect();
+                        recorded.push(RecordedNotification { name, mail, value: Some(given) });
                     }
                     recorded
                 };
@@ -9348,6 +9372,7 @@ pub mod rust_backend {
                     ("get" | "string" | "integer" | "boolean" | "float" | "array", [key, rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first()),
                     // config()->set('key', value) and config()->set([...]): as config([...]).
                     ("set", [Array(values)]) => function("config", vec![Array(values.clone())]),
+                    ("set", [key]) => function("config", vec![array![string(key)?.as_str() => Null]]),
                     ("set", [key, value]) => function("config", vec![array![string(key)?.as_str() => value.clone()]]),
                     _ => Err(format!("config()->{name}()").into()),
                 };
@@ -9371,6 +9396,9 @@ pub mod rust_backend {
                 ("get", [header]) if is_headers => response.header(&string(header)?).map_or(Null, |value| text(&value)),
                 ("has", [header]) if is_headers => Bool(response.header(&string(header)?).is_some()),
                 ("json" | "collect", []) => response.body_json().cloned().unwrap_or(Null),
+                // laravel-json-api: the id of the resource that the response carries.
+                ("id", []) => descend(response.json(), "data.id"),
+                ("json", [Null]) => response.body_json().cloned().unwrap_or(Null),
                 ("json" | "collect", [path]) => descend(response.json(), &string(path)?),
                 ("status" | "getStatusCode", []) => Int(response.status),
                 ("isSuccessful", []) => Bool((200..300).contains(&response.status)),
@@ -9846,6 +9874,16 @@ pub mod rust_backend {
             ("doesntContain", [value]) if !matches!(value, Callback(_)) => Bool(!items.iter().any(|(_, item)| same(item, value))),
             ("doesntContain", [_, ..]) => Bool(wanted(args)?.is_empty()),
             ("every", [_, ..]) => Bool(wanted(args)?.len() == items.len()),
+            ("ensure", [kinds]) => {
+                let kinds: Vec<String> = whole(kinds).iter().map(string).collect::<Result<_>>()?;
+                for (_, item) in items {
+                    let is = kinds.iter().try_fold(false, |is, kind| -> Result<bool> { Ok(is || php(&format!("get_debug_type($item) === '{kind}' || $item instanceof \\{}\0item", kind.trim_start_matches('\\')), vec![item.clone()])?.truthy()) })?;
+                    if !is {
+                        return Err(Box::new(Failed(format!("->ensure() of a collection: {} is no {}", shown(item), kinds.join(" nor ")))));
+                    }
+                }
+                Array(items.to_vec())
+            }
             ("isEmpty", []) => Bool(items.is_empty()),
             ("isNotEmpty", []) => Bool(!items.is_empty()),
             ("has", [key]) => Bool(items.iter().any(|(found, _)| found == key)),

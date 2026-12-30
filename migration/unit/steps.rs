@@ -110,6 +110,8 @@ fn equal(a: &Value, b: &Value) -> Result<bool> {
             },
         },
         (Object(_) | Callback(_), _) | (_, Object(_) | Callback(_)) => a == b,
+        // PHPUnit takes two texts as texts: "10.0" is not "10".
+        (Text(a), Text(b)) => a == b,
         _ => loosely(a, b),
     })
 }
@@ -441,8 +443,12 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (short(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
+        ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone())]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         ("stdClass", []) => object("stdClass", Vec::new()),
+        // The evaluator has a collection as its array.
+        ("Collection", []) => Array(Vec::new()),
+        ("Collection", [items @ Array(_)]) => items.clone(),
         ("Factory", []) if class.trim_start_matches('\\') == super::facades::HTTP_FACTORY => object(super::facades::HTTP_FACTORY, Vec::new()),
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
@@ -813,6 +819,7 @@ thread_local! {
     static LOCKS: std::cell::RefCell<Vec<laravel::cache::Lock>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqual";
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
@@ -840,11 +847,12 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             };
             Bool(done.map_err(|error| format!("Cache::lock(): {error:#}"))?)
         }
-        CANONICALIZING => match (name, args) {
+        EQUAL | CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
-                let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
+                let wanted = property(properties, "wanted");
+                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (equal(&canonical(wanted), &canonical(value))?, ", in any order,") };
                 if !holds && !rest.get(1).is_some_and(Value::truthy) {
-                    return failed(format!("{} is not equal, in any order, to {}", shown(value), shown(property(properties, "wanted"))));
+                    return failed(format!("{} is not equal{how} to {}", shown(value), shown(wanted)));
                 }
                 Bool(holds)
             }
