@@ -1826,9 +1826,18 @@ pub mod rust_backend {
     const MODELS: u64 = 1 << 40;
 
     pub fn model(value: &Value) -> Option<Model> {
+        of_model(value, Model::clone)
+    }
+
+    /// What `read` takes of a model, without a copy of all its columns.
+    fn of_model<T>(value: &Value, read: impl FnOnce(&Model) -> T) -> Option<T> {
         let Object(id) = value else { return None };
         let index = id.checked_sub(MODELS)? as usize;
-        STATE.with_borrow(|state| state.models.get(index).cloned())
+        STATE.with_borrow(|state| state.models.get(index).map(read))
+    }
+
+    fn is_model(value: &Value) -> bool {
+        of_model(value, |_| ()).is_some()
     }
 
     // Plain PHP objects of the tests' own classes (a fixture's properties): their own range of ids.
@@ -1944,7 +1953,7 @@ pub mod rust_backend {
             };
             return Ok(answers::list_of(flat));
         }
-        if model(value).is_some() && !segment.starts_with('{') {
+        if is_model(value) && !segment.starts_with('{') {
             return model_path(&model_property(value, segment)?, rest);
         }
         // A property of a job or of another object that the test pushed.
@@ -1961,11 +1970,12 @@ pub mod rust_backend {
 
     /// A column of a model as it is stored, or a property of an object.
     pub fn attribute(value: &Value, name: &str) -> Result<Value> {
-        if let (None, Some((_, properties))) = (model(value), plain_object(value)) {
-            return properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", shown(value)).into());
+        let column = of_model(value, |model| model.attributes.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone()));
+        if let Some(column) = column {
+            return Ok(column);
         }
-        let model = model(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
-        Ok(model.attributes.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone()))
+        let (_, properties) = plain_object(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
+        properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", shown(value)).into())
     }
 
     /// `$model->name`: a column, or the model of a belongsTo relation. Anything else (an accessor,
@@ -2633,7 +2643,7 @@ pub mod rust_backend {
 
     /// What a factory writes for a value of its attributes: a model or another factory gives its key.
     fn expanded(value: Value) -> Result<Value> {
-        if model(&value).is_some() {
+        if is_model(&value) {
             return key(&value);
         }
         if value.plain_entry(&text("__factory")).is_none() {
@@ -3271,13 +3281,13 @@ pub mod rust_backend {
             Some(Array(extra)) => extra.clone(),
             _ => Vec::new(),
         };
-        let related_id = |value: &Value| -> Result<Value> { if model(value).is_some() { attribute(value, related_key) } else { Ok(value.clone()) } };
+        let related_id = |value: &Value| -> Result<Value> { if is_model(value) { attribute(value, related_key) } else { Ok(value.clone()) } };
         match args.first() {
             None | Some(Null) => {}
             Some(Array(items)) => {
                 for (key, item) in items {
                     match item {
-                        Array(attributes) if model(item).is_none() => ids.push((key.clone(), attributes.clone())),
+                        Array(attributes) if !is_model(item) => ids.push((key.clone(), attributes.clone())),
                         _ => ids.push((related_id(item)?, extra.clone())),
                     }
                 }
@@ -3517,7 +3527,7 @@ pub mod rust_backend {
 
     /// The value a condition compares, as PostgreSQL's text of it: a model is its key.
     fn query_bind(value: &Value) -> Result<String> {
-        let value = if model(value).is_some() { key(value)? } else { value.clone() };
+        let value = if is_model(value) { key(value)? } else { value.clone() };
         json_text(&json_value(&value))
     }
 
@@ -4360,7 +4370,7 @@ pub mod rust_backend {
                 }
                 out.push('}');
             }
-            object @ Object(_) if model(object).is_some() => encode_json(&key(object)?, out)?,
+            object @ Object(_) if is_model(object) => encode_json(&key(object)?, out)?,
             // A data object in an array: json_encode() asks it what it gives.
             data if plain_object(data).is_some_and(|(class, _)| laravel_data::class_of(&class).is_some()) => encode_json(&laravel_data::to_array(data)?, out)?,
             other => return Err(format!("{} has no JSON form here", shown(other)).into()),
@@ -6750,7 +6760,7 @@ pub mod rust_backend {
             let items = self.eval(items)?;
             // A row or a model may have a column of that name. A collection with keys, as the one of pluck(), has none.
             let is_list = matches!(&items, Array(all) if all.iter().all(|(key, _)| !matches!(key, Text(_)) || string(key).is_ok_and(|key| key != *method)));
-            if !is_list || model(&items).is_some() {
+            if !is_list || is_model(&items) {
                 return Ok(None);
             }
             let item = Param { name: "__item".into(), kind: String::new(), written: String::new(), default: None, variadic: false, by_reference: false };
@@ -7485,7 +7495,7 @@ pub mod rust_backend {
                     Expr::Property(of, name, _) if matches!(&**of, Expr::Variable(this) if this == "this") => STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, owner)| owner.clone())),
                     _ => None,
                 };
-                owner.is_some_and(|owner| model(&owner).is_some())
+                owner.is_some_and(|owner| is_model(&owner))
             });
             if !of_model && STATE.with_borrow(|state| !state.moved.is_empty() && has(value, &state.moved, &sure, &mut Vec::new())) {
                 return Err("needs PHP (a method changed a date that this may be)".into());
@@ -7647,7 +7657,7 @@ pub mod rust_backend {
                     if events::set_property(&object, name, value.clone()) {
                         return Ok(());
                     }
-                    if model(&object).is_some() {
+                    if is_model(&object) {
                         method(&object, target, "forceFill", vec![array![name.as_str() => value]])?;
                         return Ok(());
                     }
@@ -7972,7 +7982,7 @@ pub mod rust_backend {
                         return Ok(object);
                     }
                     // A row of the query builder is an array here. An array of PHP has no properties to read.
-                    if let (None, Array(row)) = (model(&object), &object) {
+                    if let Array(row) = &object {
                         let is_row = row.iter().all(|(column, _)| matches!(column, Text(column) if !column.starts_with(b"__")));
                         if let Some((_, value)) = row.iter().find(|(column, _)| is_row && *column == text(name)) {
                             return Ok(value.clone());
@@ -8616,7 +8626,7 @@ pub mod rust_backend {
                     }
                     let array = array_object(&array).unwrap_or(array);
                     // $model['column'], as its property.
-                    if model(&array).is_some() {
+                    if is_model(&array) {
                         return model_property(&array, &string(&index)?);
                     }
                     let Array(items) = &array else { return Err(format!("[] of {}", shown(&array)).into()) };
@@ -9460,7 +9470,7 @@ pub mod rust_backend {
             }
             ("getmypid", []) => Int(std::process::id() as i64),
             ("microtime", [Bool(true)]) => Float(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()),
-            ("class_basename", [object]) if model(object).is_some() || plain_object(object).is_some() => {
+            ("class_basename", [object]) if is_model(object) || plain_object(object).is_some() => {
                 let class = model(object).map(|found| found.class).or_else(|| plain_object(object).map(|(class, _)| class)).unwrap_or_default();
                 text(short(&class))
             }
@@ -12776,7 +12786,7 @@ pub mod rust_backend {
                 _ => return events::method(target, name, &args)?.ok_or_else(|| format!("->{name}() of a {} not saved yet", short(&found.class)).into()),
             });
         }
-        if model(target).is_some() {
+        if is_model(target) {
             return Ok(match (name, args.as_slice()) {
                 // Sanctum's $user->createToken($name, $abilities): ->plainTextToken and ->accessToken.
                 ("createToken", [token_name, rest @ ..]) if rest.len() <= 1 && rest.first().is_none_or(|abilities| matches!(abilities, Array(_))) => {
@@ -12862,7 +12872,7 @@ pub mod rust_backend {
         if let Array(items) = target {
             return Ok(match (name, args.as_slice()) {
                 #[cfg(rust_data)]
-                ("toArray", []) if items.iter().any(|(_, item)| model(item).is_some()) => Array(items.iter().map(|(key, item)| Ok((key.clone(), data::to_array(item)?))).collect::<Result<_>>()?),
+                ("toArray", []) if items.iter().any(|(_, item)| is_model(item)) => Array(items.iter().map(|(key, item)| Ok((key.clone(), data::to_array(item)?))).collect::<Result<_>>()?),
                 ("all" | "toArray", []) => target.clone(),
                 ("values", []) => answers::list_of(items.iter().map(|(_, item)| item.clone())),
                 ("keys", []) => answers::list_of(items.iter().map(|(key, _)| key.clone())),
@@ -12887,7 +12897,7 @@ pub mod rust_backend {
         }
         // Closure::call($newThis, ...$args): the case's `$this` is the test's already.
         if let (Callback(id), "call", [object, rest @ ..]) = (target, name, args.as_slice()) {
-            if plain_object(object).is_some() || model(object).is_some() {
+            if plain_object(object).is_some() || is_model(object) {
                 let closure = id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index).cloned()));
                 let mut closure = closure.ok_or("a closure of the test")?;
                 closure.captured.push(("this".to_owned(), object.clone()));

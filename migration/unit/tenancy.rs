@@ -51,7 +51,7 @@ fn find(id: &Value) -> Result<Value> {
 /// `tenancy()->initialize($tenant)`.
 pub fn initialize(tenant: &Value) -> Result<()> {
     let known = known().ok_or("the application has no tenants")?;
-    let tenant = if model(tenant).is_some() { tenant.clone() } else {
+    let tenant = if is_model(tenant) { tenant.clone() } else {
         match find(tenant)? {
             Null => {
                 let message = text(&format!("Tenant could not be identified by tenant_id: {}", string(tenant)?));

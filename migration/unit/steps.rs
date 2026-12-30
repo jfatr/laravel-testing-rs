@@ -170,7 +170,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
-        ("method_exists", [object, method]) if model(object).is_some() && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
+        ("method_exists", [object, method]) if is_model(object) && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
         ("method_exists", [object, method]) if model(object).is_some_and(|found| data::class_has_method(&found.class, &string(method).unwrap_or_default())) => Bool(true),
         // `$migration->{$direction}()`, and the class of an object whose methods the [rust] helpers have.
         ("enumCaseMethod", [target, method]) => super::rust_backend::call_method(target, &string(method)?, Vec::new())?,
@@ -638,7 +638,7 @@ fn who(name: &str, args: &[Value]) -> Result<Value> {
             super::facades::forget_guards()?;
             Null
         }
-        ("setUser" | "login" | "loginUsingId", [user, ..]) if model(user).is_some() => {
+        ("setUser" | "login" | "loginUsingId", [user, ..]) if is_model(user) => {
             acting_as(user.clone(), list!["*"], &Null)?;
             Null
         }

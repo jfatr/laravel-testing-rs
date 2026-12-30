@@ -125,7 +125,7 @@ fn field(value: &Value, kind: &str) -> Result<Json> {
     if let (Some(kind), Array(items)) = (inner("Vec<"), value) {
         return items.iter().map(|(_, item)| field(item, kind)).collect::<Result<Vec<_>>>().map(Json::from);
     }
-    if model(value).is_some() {
+    if is_model(value) {
         return field(&key(value)?, kind);
     }
     let whole = matches!(kind, "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize");
