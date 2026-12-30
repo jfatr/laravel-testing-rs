@@ -839,12 +839,10 @@ final class ModelWriter
 
     private array $trees = [];
 
-    // The syntax tree of a file. Only the last ones stay: a large application has thousands.
+    // The syntax tree of a file, read once: the methods of the models and their factories stay anyway.
     private function tree(string $file): array
     {
-        if (isset($this->trees[$file])) return $this->trees[$file];
-        if (count($this->trees)>40) array_shift($this->trees);
-        return $this->trees[$file] = (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($file)) ?? []);
+        return $this->trees[$file] ??= (new NodeTraverser(new NameResolver))->traverse((new ParserFactory)->createForHostVersion()->parse(file_get_contents($file)) ?? []);
     }
 
     private function parse(string $file, ?string $of = null): array
