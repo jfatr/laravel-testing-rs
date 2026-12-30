@@ -81,10 +81,13 @@ function stableHash(mixed $plain): string
     return $hash;
 }
 
-/** Whether a value is null, a number, a text, or arrays of them: what the evaluator has without PHP's classes. */
+/** Whether a value is null, a number, a text, or arrays of them, which JSON has: what the evaluator has without PHP's classes. */
 function plainValue(mixed $value): bool
 {
+    if (is_string($value)) return mb_check_encoding($value, 'UTF-8');
+    if (is_float($value)) return is_finite($value);
     if (!is_array($value)) return $value === null || is_scalar($value);
+    if (!mb_check_encoding(implode(array_keys($value)), 'UTF-8')) return false;
     foreach ($value as $item) if (!plainValue($item)) return false;
     return true;
 }

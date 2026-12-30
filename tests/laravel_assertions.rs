@@ -179,13 +179,15 @@ fn php_agrees() {
 fn the_runner_writes_a_value_of_php_as_the_same_one() {
     let code = r#"
         $file = file_get_contents('migration/runner/factories.php');
-        foreach (['rustString', 'rustValue'] as $name) {
+        foreach (['rustString', 'rustValue', 'plainValue'] as $name) {
             preg_match("/^function $name\(.*?^}\n/ms", $file, $function);
             eval($function[0]);
         }
         foreach ([['ratio' => 1.0, 'none' => -0.0], "\xff", ["\xff"], INF, "\u{202e}a\u{2069}", "\"\\\n"] as $value) {
             try { echo rustValue($value) ?? 'needs PHP', "\n"; } catch (JsonException) { echo "needs PHP\n"; }
         }
+        // What isn't plain here is left out before json_encode() throws for it.
+        foreach ([[1, 'é', null, 1.5], "\xff", [["\xff" => 1]], [INF]] as $value) echo json_encode(plainValue($value)), "\n";
     "#;
     let output = std::process::Command::new("php")
         .args(["-d", "serialize_precision=-1", "-r", code])
@@ -202,6 +204,10 @@ fn the_runner_writes_a_value_of_php_as_the_same_one() {
             "needs PHP",
             r#"text("\u{202e}a\u{2069}")"#,
             r#"text("\"\\\n")"#,
+            "true",
+            "false",
+            "false",
+            "false",
         ]
     );
 }
