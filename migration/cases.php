@@ -297,7 +297,9 @@ trait PestCasePlanning
         }
         if (!$tables) return [[$case,null,[],$exception]];
         // A table that PHP computes: Pest gave the names of its rows, and each case asks for its own.
-        if ($this instanceof UnitCompiler && ($known=$this->pestRows($case,$exception))) return $known;
+        // One that the test writes whole says its rows itself.
+        if ($this instanceof UnitCompiler && !array_all($tables,fn($table)=>$table instanceof E\Array_ && $this->literalValue($table)) &&
+            ($known=$this->pestRows($case,$exception))) return $known;
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
             $signature=[];

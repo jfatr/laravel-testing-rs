@@ -375,6 +375,17 @@ SOURCE;
         [$report,$rust] = translatePest($invalid);
         check($report['review']===1 && $rust==='', 'partial dataset or unrecognized lifecycle');
     }
+    // PHP told the rows of the two tests, for the table that it computes; the one written whole says its own.
+    $compiler = new UnitCompiler();
+    $rows = [['dataset "one"',[]],['dataset "two"',[]]];
+    $compiler->knownRows = ['written'=>$rows,'computed'=>$rows];
+    [$report,$code] = $compiler->compile(<<<'SOURCE'
+<?php
+test('written',function(string $color){ expect($color)->toBe($color); })->with(['one'=>['red'],'two'=>['blue']]);
+test('computed',function(string $color){ expect($color)->toBe($color); })->with(['one'=>[strtolower('RED')],'two'=>['blue']]);
+SOURCE);
+    check(array_map(static fn($case)=>$case['calls']>0,$report['cases'])===[false,false,true,true] &&
+        str_contains($code,'let color = text("red")'),'a data set written whole says its own rows');
     echo "Verified shared Pest registration, datasets, hook counts and atomic rejection\n";
     $report = auditTree("$dir/src");
     check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
