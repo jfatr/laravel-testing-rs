@@ -1417,6 +1417,14 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("is_null(json_decode('{\"\\\\u0000a\":1}'))", Some("true")),
     ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->format('H:i')", None),
     ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->addDay()", None),
+    // The hour that the clocks repeat is the second one in Madrid and the first one in New York.
+    ("\\Carbon\\Carbon::parse('2026-10-25 02:30', 'Europe/Madrid')->utc()->format('H:i')", Some(r#""01:30""#)),
+    ("\\Carbon\\Carbon::parse('2026-10-25 02:30', 'Europe/Madrid')->getTimestamp()", Some("1792891800")),
+    ("\\Carbon\\Carbon::parse('2026-11-01 01:30', 'America/New_York')->utc()->format('H:i')", Some(r#""05:30""#)),
+    ("\\Carbon\\Carbon::parse('2026-10-25 01:30', 'Europe/London')->getTimestamp()", Some("1792891800")),
+    ("\\Carbon\\Carbon::parse('2026-03-29 02:30', 'Europe/Madrid')->getTimestamp()", Some("1774747800")),
+    ("\\Carbon\\Carbon::parse('2026-10-28 02:30:01.5', 'Europe/Madrid')->utc()", None),
+    ("\\Carbon\\Carbon::parse('2026-10-28 02:30', 'Europe/Madrid') < \\Carbon\\Carbon::parse('2026-10-28 02:00')", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.

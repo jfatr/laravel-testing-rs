@@ -4052,8 +4052,12 @@ pub mod rust_backend {
         let value = if value.len() == 10 { format!("{value}T00:00:00") } else { value };
         #[cfg(rust_data)]
         if let Ok(local) = value.parse::<laravel::time::civil::DateTime>() {
-            // PHP reads an hour that the change of the clocks repeats as the first one.
-            return Ok(zone().to_ambiguous_timestamp(local).compatible()?);
+            let time = zone().to_ambiguous_timestamp(local);
+            // The text doesn't say which of the two it is.
+            if matches!(time.offset(), laravel::time::tz::AmbiguousOffset::Fold { .. }) {
+                return Err(format!("needs PHP ({value}, an hour that the change of the clocks repeats)").into());
+            }
+            return Ok(time.compatible()?);
         }
         Ok(format!("{value}Z").parse::<laravel::time::Timestamp>().map_err(|_| format!("{value:?} is not a date"))?)
     }
@@ -7231,6 +7235,9 @@ pub mod rust_backend {
                             _ => Err("needs PHP (a collection and what may be an array)".into()),
                         };
                     }
+                    if matches!(*op, "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>") && [&left, &right].iter().any(|side| matches!(side, Text(date) if told_with_offset(date))) && (made || other) {
+                        return Err("needs PHP (a date of another timezone, compared)".into());
+                    }
                     let (left, right) = match *op {
                         "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" => (self.to_the_end(left_of, left), self.to_the_end(right_of, right)),
                         _ => (left, right),
@@ -8697,7 +8704,15 @@ pub mod rust_backend {
                 let named = string(other)?;
                 let other = laravel::time::tz::TimeZone::get(&named).map_err(|_| format!("the timezone {named}"))?;
                 let local = local_time(&string(value)?).ok_or("a date")?;
-                let time = other.to_ambiguous_timestamp(local).compatible()?;
+                let time = other.to_ambiguous_timestamp(local);
+                // Of an hour that the change of the clocks repeats, PHP takes the one whose offset holds at that hour in UTC.
+                let time = match time.offset() {
+                    laravel::time::tz::AmbiguousOffset::Fold { after, .. } if other.to_offset(laravel::time::tz::TimeZone::UTC.to_timestamp(local)?) == after => time.later()?,
+                    _ => time.compatible()?,
+                };
+                if time.subsec_nanosecond() != 0 {
+                    return Err("needs PHP (a date of another timezone with a fraction)".into());
+                }
                 text(&time.to_zoned_datetime(other).strftime("%Y-%m-%d %H:%M:%S%:z").to_string())
             }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => {
