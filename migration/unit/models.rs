@@ -523,19 +523,22 @@ pub fn table_columns(table: &str) -> Result<Vec<String>> {
     Ok(columns(table)?.iter().map(|column| column.name.clone()).collect())
 }
 
+type Known<T> = std::sync::LazyLock<std::sync::Mutex<HashMap<String, T>>>;
+
 /// The columns of a table, read once: every case has the same schema.
-static KNOWN: std::sync::Mutex<Option<HashMap<String, std::sync::Arc<Vec<ColumnType>>>>> = std::sync::Mutex::new(None);
+static KNOWN: Known<std::sync::Arc<Vec<ColumnType>>> = Known::new(Default::default);
+
+fn locked<T>(known: &Known<T>) -> std::sync::MutexGuard<'_, HashMap<String, T>> {
+    known.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The columns of a table that a test makes or drops are others from there on.
 pub fn forget_columns(table: &str) {
-    if let Some(known) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
-        known.remove(table);
-    }
+    locked(&KNOWN).remove(table);
 }
 
-/// The columns of a table, read once: every case has the same schema.
 fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
-    if let Some(found) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(table) {
+    if let Some(found) = locked(&KNOWN).get(table) {
         return Ok(found.clone());
     }
     let rows = match driver()? {
@@ -570,7 +573,7 @@ fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
         found.push(ColumnType { name, declared, kind });
     }
     let found = std::sync::Arc::new(found);
-    KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(table.to_owned(), found.clone());
+    locked(&KNOWN).insert(table.to_owned(), found.clone());
     Ok(found)
 }
 
@@ -946,12 +949,12 @@ fn plain_model(value: Value) -> Result<Value> {
 
 fn hashed(plain: &str) -> Result<String> {
     // Each hash costs a while: the same text has the same one in the whole run, as a factory's `static::$password`.
-    static KNOWN: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
-    if let Some(hash) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(plain) {
+    static KNOWN: Known<String> = Known::new(Default::default);
+    if let Some(hash) = locked(&KNOWN).get(plain) {
         return Ok(hash.clone());
     }
     let hash = wait(laravel::hash::make(plain)).map_err(|error| error.to_string())?.into_string();
-    KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(plain.to_owned(), hash.clone());
+    locked(&KNOWN).insert(plain.to_owned(), hash.clone());
     Ok(hash)
 }
 
