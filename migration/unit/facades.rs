@@ -801,10 +801,10 @@ fn dispatched(class: &Value, filter: Option<&Value>) -> Result<Value> {
     let recorded = recorded.ok_or("needs PHP (Event::dispatched() without Event::fake())")?;
     let recorded = recorded.into_iter().map(|broadcast| {
         let payload = parse_json(broadcast.payload.to_string().as_bytes()).unwrap_or(Null);
-        let channels = Array(broadcast.channels.iter().enumerate().map(|(index, channel)| (Int(index as i64), text(channel))).collect());
+        let channels = list_of(broadcast.channels.iter().map(|channel| text(channel)));
         array!["name" => broadcast.name.as_str(), "channels" => channels, "payload" => payload, "queued" => Bool(broadcast.queued)]
     });
-    let recorded = Array(recorded.enumerate().map(|(index, broadcast)| (Int(index as i64), broadcast)).collect());
+    let recorded = list_of(recorded);
     let mut found = Vec::new();
     for event in wrapped(&events(vec![recorded])?) {
         if match filter {

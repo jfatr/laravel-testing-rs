@@ -1,13 +1,10 @@
 // What the tests ask of packages of PHP that keep their data in the database: the roles and permissions of
 // spatie/laravel-permission, the texts of spatie/laravel-translatable and the features of laravel/pennant. Compiled inside backend.rs, as models.rs.
+use super::answers::list_of;
 use super::data::{delete_rows, has_own, model_property, put_row, query_method};
 
 /// What `Feature::for(...)` gives.
 const SCOPED: &str = "Laravel\\Pennant\\PendingScopedFeatureInteraction";
-
-fn listed(values: Vec<Value>) -> Value {
-    Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
-}
 
 /// `collect($given)->flatten()`.
 fn flat(values: &[Value], all: &mut Vec<Value>) {
@@ -91,7 +88,7 @@ fn texts(target: &Value, info: &ModelInfo, name: &str, args: &[Value]) -> Result
         ("getTranslationWithoutFallback", [column, locale]) => read(column, locale, false)?,
         ("getTranslations", [column @ Text(_)]) => Array(translations::all(&of(column)?.1)?),
         ("getTranslations", [] | [Null]) => Array(columns.iter().map(|column| Ok((text(column), Array(translations::all(&of(&text(column))?.1)?)))).collect::<Result<_>>()?),
-        ("getTranslatedLocales", [column]) => listed(translations::all(&of(column)?.1)?.into_iter().map(|(locale, _)| locale).collect()),
+        ("getTranslatedLocales", [column]) => list_of(translations::all(&of(column)?.1)?.into_iter().map(|(locale, _)| locale)),
         ("hasTranslation", [column, rest @ ..]) if rest.len() <= 1 => {
             let locale = match rest.first().filter(|locale| locale.truthy()) {
                 Some(locale) => string(locale)?,
@@ -100,7 +97,7 @@ fn texts(target: &Value, info: &ModelInfo, name: &str, args: &[Value]) -> Result
             Bool(translations::all(&of(column)?.1)?.iter().any(|(known, _)| *known == text(&locale)))
         }
         ("isTranslatableAttribute", [column]) => Bool(translatable(info, &string(column)?).is_some()),
-        ("getTranslatableAttributes", []) => listed(columns.iter().map(|column| text(column)).collect()),
+        ("getTranslatableAttributes", []) => list_of(columns.iter().map(|column| text(column))),
         ("setTranslation", [column, locale, value]) => {
             let (_, stored, _) = of(column)?;
             // An array is the text of one language here, whatever its keys are.
@@ -159,7 +156,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     let class = class.trim_start_matches('\\');
     if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && !crate::app_facts::PENNANT.is_empty() {
         return Ok(Some(match (name, args) {
-            ("for", scopes) => object(SCOPED, vec![("scope".into(), listed(scopes.to_vec()))]),
+            ("for", scopes) => object(SCOPED, vec![("scope".into(), list_of(scopes.to_vec()))]),
             ("flushCache" | "useMorphMap", _) => Null,
             ("activateForEveryone", [names]) => for_everyone(names, Bool(true))?,
             ("activateForEveryone", [names, value]) => for_everyone(names, value.clone())?,
@@ -169,8 +166,8 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
                 Null
             }
             ("purge", [names]) => {
-                let names = names_of(names)?.iter().map(|name| text(name)).collect();
-                delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "in", listed(names)]])?;
+                let names: Vec<Value> = names_of(names)?.iter().map(|name| text(name)).collect();
+                delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "in", list_of(names)]])?;
                 Null
             }
             // Without a scope, that of who is signed in.
@@ -239,13 +236,13 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
         for (_, one) in array_items(model_property(target, relation)?) {
             has.push(key(&one)?);
         }
-        pivot(target, relation, "attach", &[listed(keys.into_iter().filter(|key| !has.contains(key)).collect())])?;
+        pivot(target, relation, "attach", &[list_of(keys.into_iter().filter(|key| !has.contains(key)))])?;
         #[cfg(rust_events)]
         events::forget(target, relation);
         Ok(())
     };
     let detach = |keys: Option<Vec<Value>>| -> Result<()> {
-        pivot(target, relation, "detach", &keys.map(listed).into_iter().collect::<Vec<_>>())?;
+        pivot(target, relation, "detach", &keys.map(list_of).into_iter().collect::<Vec<_>>())?;
         #[cfg(rust_events)]
         events::forget(target, relation);
         Ok(())
@@ -316,8 +313,8 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
         }
         // Each question here reads the rows again.
         ("forgetCachedPermissions", []) => Null,
-        ("getPermissionNames", []) => listed(direct()?.iter().map(|one| attribute(one, "name")).collect::<Result<_>>()?),
-        ("getDirectPermissions", []) => listed(direct()?),
+        ("getPermissionNames", []) => list_of(direct()?.iter().map(|one| attribute(one, "name")).collect::<Result<Vec<_>>>()?),
+        ("getDirectPermissions", []) => list_of(direct()?),
         // PHP orders these by all that the models are; no test that says an order gets one that is not its own.
         ("getPermissionsViaRoles", []) => sorted(through_roles()?)?,
         ("getAllPermissions", []) => {
@@ -340,7 +337,7 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
 fn sorted(models: Vec<Value>) -> Result<Value> {
     let mut keyed = models.into_iter().map(|one| Ok((int_of(&key(&one)?)?, one))).collect::<Result<Vec<_>>>()?;
     keyed.sort_by_key(|(key, _)| *key);
-    Ok(listed(keyed.into_iter().map(|(_, one)| one).collect()))
+    Ok(list_of(keyed.into_iter().map(|(_, one)| one)))
 }
 
 /// The role or the permission that a name, a key, an enum or the model itself is.
@@ -442,7 +439,7 @@ fn json(value: &Value) -> Result<Value> {
 }
 
 fn for_everyone(names: &Value, value: Value) -> Result<Value> {
-    let query = query_method(&static_call("DB", "table", vec![text(crate::app_facts::PENNANT[0].0)])?, "whereIn", &[text("name"), listed(names_of(names)?.iter().map(|name| text(name)).collect())])?;
+    let query = query_method(&static_call("DB", "table", vec![text(crate::app_facts::PENNANT[0].0)])?, "whereIn", &[text("name"), list_of(names_of(names)?.iter().map(|name| text(name)))])?;
     query_method(&query, "update", &[array!["value" => json(&value)?, "updated_at" => now().as_str()]])?;
     Ok(Null)
 }
@@ -524,7 +521,7 @@ fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Resul
     };
     let is_active = |feature: &Value| -> Result<bool> { Ok(value_of(&string(feature)?)? != Bool(false)) };
     Ok(match (name, args) {
-        ("for", scope) => object(SCOPED, vec![("scope".into(), listed(scopes.iter().chain(scope).cloned().collect()))]),
+        ("for", scope) => object(SCOPED, vec![("scope".into(), list_of(scopes.iter().chain(scope).cloned()))]),
         ("activate", [names]) => set(names, &Bool(true))?,
         ("activate", [names, value]) => set(names, value)?,
         ("deactivate", [names]) => set(names, &Bool(false))?,

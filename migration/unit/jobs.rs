@@ -435,7 +435,7 @@ fn exception_of(class: &str, error: laravel::Error) -> Result<Box<dyn std::error
         let parents = crate::factories::EXCEPTIONS.iter().find(|(known, ..)| *known == own).map_or(&[][..], |(_, parents, _)| parents);
         classes = std::iter::once(own).chain(parents.iter().copied()).chain(["Exception", "Throwable"]).map(text).collect();
     }
-    let classes = Array(classes.into_iter().enumerate().map(|(index, class)| (Int(index as i64), class)).collect());
+    let classes = list_of(classes);
     Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: Null }))
 }
 

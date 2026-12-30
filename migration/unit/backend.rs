@@ -1940,7 +1940,7 @@ pub mod rust_backend {
             } else {
                 found
             };
-            return Ok(Array(flat.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect()));
+            return Ok(answers::list_of(flat));
         }
         if model(value).is_some() && !segment.starts_with('{') {
             return model_path(&model_property(value, segment)?, rest);
@@ -3289,7 +3289,7 @@ pub mod rust_backend {
         let (foreign_column, related_column) = (quote(foreign)?, quote(related)?);
         let delete = |only: Option<&[Value]>| -> Result<()> {
             let mut json = String::new();
-            let ids = Array(only.unwrap_or_default().iter().enumerate().map(|(index, id)| (Int(index as i64), json_value(id))).collect());
+            let ids = answers::list_of(only.unwrap_or_default().iter().map(json_value));
             encode_json(&array![foreign => json_value(&owner), "ids" => ids], &mut json)?;
             let filter = match only {
                 Some(_) => format!(" AND t.{related_column}::text IN (SELECT jsonb_array_elements_text(($1::jsonb)->'ids'))"),
@@ -3517,8 +3517,7 @@ pub mod rust_backend {
     }
 
     fn query_with(class: Value, table: &str, conditions: Vec<Value>, orders: Vec<Value>, limit: Value) -> Value {
-        let list = |items: Vec<Value>| Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect());
-        array!["__query" => list![class, table, list(conditions), list(orders), limit]]
+        array!["__query" => list![class, table, answers::list_of(conditions), answers::list_of(orders), limit]]
     }
 
     /// The value a condition compares, as PostgreSQL's text of it: a model is its key.
@@ -3701,7 +3700,7 @@ pub mod rust_backend {
             }
             ("get" | "all", []) => {
                 let rows = query_rows(&class, &table, &conditions, &orders, &limit)?;
-                return Ok(Array(rows.into_iter().enumerate().map(|(index, row)| (Int(index as i64), row)).collect()));
+                return Ok(answers::list_of(rows));
             }
             _ => return Err(format!("->{name}() of a query").into()),
         }
@@ -3751,7 +3750,7 @@ pub mod rust_backend {
             ("sparseFields", [resource, fields]) => {
                 let name = format!("fields[{}]", string(resource)?);
                 let kept = array_items(query).into_iter().map(|(_, pair)| pair).filter(|pair| pair.plain_entry(&Int(0)) != Some(&text(&name)));
-                query = Array(kept.enumerate().map(|(index, pair)| (Int(index as i64), pair)).collect());
+                query = answers::list_of(kept);
                 query.push_item(list![name, joined(std::slice::from_ref(fields))?])?;
             }
             ("call", [method, uri, rest @ ..]) if rest.len() <= 1 && matches!(string(method)?.to_ascii_lowercase().as_str(), "get" | "post" | "patch" | "put" | "delete") => {
@@ -4850,7 +4849,7 @@ pub mod rust_backend {
                     let count = int(0, 3).max(0) as usize;
                     let items: Vec<String> = (0..count).map(|_| if formatter == "words" { self.pick(WORDS) } else { self.sentence() }).collect();
                     if !args.get(1).is_some_and(Value::truthy) {
-                        return Ok(Array(items.iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect()));
+                        return Ok(answers::list_of(items.iter().map(|item| text(item))));
                     }
                     items.join(if formatter == "paragraphs" { "\n\n" } else { " " })
                 }
@@ -5131,7 +5130,7 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         let (args, dates): (Vec<Value>, Vec<Places>) = args.iter().map(|arg| (data::objects::opened(arg), Scope::taken(arg))).unzip();
-        let all = Array(args.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
+        let all = answers::list_of(args.iter().cloned());
         let mut locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
         #[cfg(rust_data)]
         {
@@ -8877,7 +8876,7 @@ pub mod rust_backend {
         let mut args = args.into_iter();
         for param in &closure.params {
             let value = if param.variadic {
-                Array(args.by_ref().enumerate().map(|(index, value)| Ok((Int(index as i64), typed(param, value)?))).collect::<Result<_>>()?)
+                answers::list_of(args.by_ref().map(|value| typed(param, value)).collect::<Result<Vec<_>>>()?)
             } else {
                 match (args.next(), &param.default) {
                     // `fn (stdClass $row) => $row->total`: a row of the query builder, which is an array here.
@@ -8997,7 +8996,7 @@ pub mod rust_backend {
             let fits = actual.iter().all(|(_, item)| expected.iter().any(|wanted| subset(wanted, item)))
                 && expected.iter().all(|wanted| actual.iter().any(|(_, item)| subset(wanted, item)));
             if !fits {
-                return Err(format!("the list at /{pointer} is not only {}: {}", shown(&Array(expected.iter().cloned().enumerate().map(|(i, item)| (Int(i as i64), item)).collect())), shown_document()).into());
+                return Err(format!("the list at /{pointer} is not only {}: {}", shown(&answers::list_of(expected.iter().cloned())), shown_document()).into());
             }
             Ok(())
         };
@@ -9020,7 +9019,7 @@ pub mod rust_backend {
                 let expected = resources(expected)?;
                 let Some(Array(actual)) = at("data") else { return Err(format!("no list at /data: {}", shown_document()).into()) };
                 if expected.len() > actual.len() || !expected.iter().zip(&actual).all(|(wanted, (_, item))| subset(wanted, item)) {
-                    return Err(format!("/data is not in order {}: {}", shown(&Array(expected.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect())), shown_document()).into());
+                    return Err(format!("/data is not in order {}: {}", shown(&answers::list_of(expected)), shown_document()).into());
                 }
             }
             ("assertFetchedNone", []) => {
@@ -9526,7 +9525,7 @@ pub mod rust_backend {
             ("range", [from @ Int(_), to @ Int(_)]) => {
                 let (from, to) = (int_of(from)?, int_of(to)?);
                 let numbers: Vec<i64> = if from <= to { (from..=to).collect() } else { (to..=from).rev().collect() };
-                Array(numbers.into_iter().enumerate().map(|(index, value)| (Int(index as i64), Int(value))).collect())
+                answers::list_of(numbers.into_iter().map(Int))
             }
             ("implode", [glue, Array(items)]) => {
                 let parts: Vec<Vec<u8>> = items.iter().map(|(_, item)| bytes_of(item)).collect::<Result<_>>()?;
@@ -9537,7 +9536,7 @@ pub mod rust_backend {
                 if separator.is_empty() {
                     return Err("explode() with an empty separator, which throws".into());
                 }
-                Array(split_bytes(&value, &separator).into_iter().enumerate().map(|(index, part)| (Int(index as i64), Text(part.to_vec()))).collect())
+                answers::list_of(split_bytes(&value, &separator).into_iter().map(|part| Text(part.to_vec())))
             }
             ("e", [value]) => text(&string(value)?.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#039;")),
             ("str_contains", [haystack, needle]) => Bool(find_bytes(&bytes_of(haystack)?, &bytes_of(needle)?).is_some()),
@@ -9684,8 +9683,8 @@ pub mod rust_backend {
             #[cfg(rust_data)]
             ("test", []) => Object(u64::MAX),
             ("collect", []) => Array(Vec::new()),
-            ("array_values", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
-            ("array_keys", [Array(items)]) => Array(items.iter().enumerate().map(|(i, (key, _))| (Int(i as i64), key.clone())).collect()),
+            ("array_values", [Array(items)]) => answers::list_of(items.iter().map(|(_, item)| item.clone())),
+            ("array_keys", [Array(items)]) => answers::list_of(items.iter().map(|(key, _)| key.clone())),
             ("in_array", [needle, Array(items), rest @ ..]) => {
                 let strict = rest.first().is_some_and(Value::truthy);
                 let mut found = false;
@@ -10173,7 +10172,7 @@ pub mod rust_backend {
                 ]
             ],
             // Http::recorded(): [request, response] pairs; the response is not kept.
-            ("Http", "recorded", []) => Array(http_sent()?.into_iter().enumerate().map(|(index, request)| (Int(index as i64), list![request, Null])).collect()),
+            ("Http", "recorded", []) => answers::list_of(http_sent()?.into_iter().map(|request| list![request, Null])),
             ("Http", "assertSent" | "assertNotSent" | "recorded", [function @ Callback(_)]) => http_matching(name, function)?,
             ("Http", "assertNothingSent", []) => {
                 let sent = http_sent()?.len();
@@ -10494,7 +10493,7 @@ pub mod rust_backend {
                 one => vec![one.clone()],
             }
         };
-        let texts = |paths: Vec<String>| Array(paths.iter().enumerate().map(|(index, path)| (Int(index as i64), text(path))).collect());
+        let texts = |paths: Vec<String>| answers::list_of(paths.iter().map(|path| text(path)));
         let failed = |message: String| -> Result<Value> { Err(Box::new(Failed(message))) };
         let this = || disk.map_or_else(|| Object(u64::MAX), |disk| array!["__disk" => disk]);
         Ok(match (name, args) {
@@ -11095,7 +11094,7 @@ pub mod rust_backend {
                 };
                 // What it says of whom the mail goes to: `hasTo()` of a callback reads it.
                 let to = record.split_once("` to [").and_then(|(_, rest)| rest.split_once("]: ")).map(|(list, _)| addresses(list));
-                let known = to.map(|to| ("hasTo()".to_owned(), Array(to.iter().enumerate().map(|(index, address)| (Int(index as i64), text(address))).collect())));
+                let known = to.map(|to| ("hasTo()".to_owned(), answers::list_of(to.iter().map(|address| text(address)))));
                 Ok(RecordedEmail { name: name.to_owned(), queued, value: object(name, known.into_iter().collect()) })
             })
             .collect()
@@ -11201,7 +11200,7 @@ pub mod rust_backend {
         }
         let failed = |message: String| -> Result<Option<Value>> { Err(Box::new(Failed(format!("{facade}::{name}(): {message}")))) };
         match name {
-            "pushed" | "dispatched" => Ok(Some(Array(found.into_iter().enumerate().map(|(index, job)| (Int(index as i64), job)).collect()))),
+            "pushed" | "dispatched" => Ok(Some(answers::list_of(found))),
             "pushed()->count" | "dispatched()->count" => Ok(Some(Int(found.len() as i64))),
             "assertNotPushed" | "assertNotDispatched" if found.is_empty() => Ok(Some(Null)),
             "assertNotPushed" | "assertNotDispatched" => failed(format!("{} {class} were recorded", found.len())),
@@ -11301,7 +11300,6 @@ pub mod rust_backend {
                 }
                 Ok(found)
             };
-            let listing = |jobs: Vec<Value>| Array(jobs.into_iter().enumerate().map(|(index, job)| (Int(index as i64), job)).collect());
             return match (name, args) {
                 ("assertPushed" | "assertDispatched", [class, times @ Int(_)]) | ("assertPushedTimes" | "assertDispatchedTimes", [class, times]) => count_of(matching(class, None, &[])?.len(), times),
                 ("assertPushedTimes" | "assertDispatchedTimes" | "assertPushedOnce" | "assertDispatchedOnce", [class]) => count_of(matching(class, None, &[])?.len(), &Int(1)),
@@ -11326,14 +11324,14 @@ pub mod rust_backend {
                     let same = |(class, _, with, _): &(String, String, Vec<String>, Value)| *class == chain[0] && with[..] == chain[1..];
                     if caught.iter().any(same) { Ok(Null) } else { failed(format!("the chain {} was not dispatched", chain.join(", "))) }
                 }
-                ("pushed", [class, rest @ ..]) if rest.len() <= 1 => Ok(listing(matching(class, rest.first(), &[])?)),
+                ("pushed", [class, rest @ ..]) if rest.len() <= 1 => Ok(answers::list_of(matching(class, rest.first(), &[])?)),
                 ("dispatched" | "dispatchedSync" | "dispatchedAfterResponse", [class, rest @ ..]) if rest.len() <= 1 => {
                     let how = match name {
                         "dispatched" => "queued",
                         "dispatchedSync" => "sync",
                         _ => "after",
                     };
-                    Ok(listing(matching(class, rest.first(), &[how])?))
+                    Ok(answers::list_of(matching(class, rest.first(), &[how])?))
                 }
                 ("hasPushed" | "hasDispatched", [class]) => Ok(Bool(!matching(class, None, &[])?.is_empty())),
                 ("pushed()->count" | "dispatched()->count", [class]) => Ok(Int(matching(class, None, &[])?.len() as i64)),
@@ -11610,7 +11608,7 @@ pub mod rust_backend {
                             }
                         }
                         if values.len() == count {
-                            return Ok(Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect()));
+                            return Ok(answers::list_of(values));
                         }
                         return Ok(Array((0..count as i64).map(|index| (Int(index), object(&class, Vec::new()))).collect()));
                     }
@@ -12892,10 +12890,10 @@ pub mod rust_backend {
                 #[cfg(rust_data)]
                 ("toArray", []) if items.iter().any(|(_, item)| model(item).is_some()) => Array(items.iter().map(|(key, item)| Ok((key.clone(), data::to_array(item)?))).collect::<Result<_>>()?),
                 ("all" | "toArray", []) => target.clone(),
-                ("values", []) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
-                ("keys", []) => Array(items.iter().enumerate().map(|(i, (key, _))| (Int(i as i64), key.clone())).collect()),
+                ("values", []) => answers::list_of(items.iter().map(|(_, item)| item.clone())),
+                ("keys", []) => answers::list_of(items.iter().map(|(key, _)| key.clone())),
                 ("count", []) => Int(items.len() as i64),
-                ("pluck", [Null]) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
+                ("pluck", [Null]) => answers::list_of(items.iter().map(|(_, item)| item.clone())),
                 ("pluck", [path]) => {
                     let path = string(path)?;
                     let segments: Vec<&str> = path.split('.').collect();
@@ -12976,7 +12974,6 @@ pub mod rust_backend {
             Some(function @ Callback(_)) => invoke(function, vec![entry.1.clone()]),
             path => part(path, entry),
         };
-        let listed = |values: Vec<Value>| Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let same = |a: &Value, b: &Value| loosely_equal(a, b).unwrap_or(a == b);
         // array_diff() and array_intersect() compare what each is as text.
         let written = |a: &Value, b: &Value| match (string(a), string(b)) {
@@ -13176,7 +13173,7 @@ pub mod rust_backend {
                         None => found.push((key, vec![entry.1.clone()])),
                     }
                 }
-                Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
+                Array(found.into_iter().map(|(key, group)| (key, answers::list_of(group))).collect())
             }
             ("pluck", [path, by]) => keyed(items.iter().map(|entry| Ok((part(Some(by), entry)?, part(Some(path), entry)?))).collect::<Result<_>>()?)?,
             ("implode" | "join", [glue]) if !matches!(glue, Callback(_)) => text(&items.iter().map(|(_, item)| string(item)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
@@ -13235,7 +13232,7 @@ pub mod rust_backend {
                 let levels = if let [Int(levels)] = args { (*levels).max(1) } else { i64::MAX };
                 let mut found = Vec::new();
                 items.iter().for_each(|(_, item)| flat(item, levels, &mut found));
-                listed(found)
+                answers::list_of(found)
             }
             _ => return language::of_collection(items, name, args),
         }))

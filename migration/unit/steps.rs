@@ -12,9 +12,7 @@ pub fn failed<T>(why: impl Into<String>) -> Result<T> {
     Err(Box::new(Failed(why.into())))
 }
 
-pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
-    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
-}
+pub use super::answers::list_of;
 
 pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
     properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
