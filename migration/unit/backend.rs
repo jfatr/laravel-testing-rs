@@ -6991,7 +6991,11 @@ pub mod rust_backend {
                     data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
                     value
                 }
-                Expr::Negate(value) => Int(0).binary("minus", self.eval(value)?)?,
+                // PHP multiplies by -1: of 0.0 that is -0.0.
+                Expr::Negate(value) => match self.eval(value)? {
+                    Float(number) => Float(-number),
+                    value => Int(0).binary("minus", value)?,
+                },
                 Expr::Index(array, index) => {
                     let (array, index) = (self.eval(array)?, self.eval(index)?);
                     let array = array_object(&array).unwrap_or(array);

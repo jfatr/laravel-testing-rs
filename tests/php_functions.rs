@@ -945,6 +945,8 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "(function ($a) { return <<<'TEXT'\n  $a \\n\n  TEXT; })($a)",
         "s",
     ),
+    ("-0.0 . $a", "s"),
+    ("-$a", "m"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.
