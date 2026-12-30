@@ -624,7 +624,7 @@ final class ModelWriter
     // The last argument of Morphable::by_*(), which it has when some model of the map takes the connection of the row that asks.
     private function at(array $m, string $row): string
     {
-        if (!array_any(R\Relation::morphMap(), fn($class)=>isset($this->models[$class]) && $this->models[$class]['on']===null)) return '';
+        if (!array_any($this->morphs(), fn($class)=>isset($this->models[$class]) && $this->models[$class]['on']===null)) return '';
         return ', '.($this->where_is($m, $row) ?? 'None');
     }
 
@@ -992,7 +992,23 @@ final class ModelWriter
         $listeners = app('events')->getRawListeners();
         $deeds = ['saving'=>['',''],'creating'=>['',''],'updating'=>['','']];
         $acts = [];
-        foreach (['creating','created','saving','updating','updated','saved','forceDeleting','deleting','trashed','deleted','restoring','restored','forceDeleted'] as $event) {
+        // The events run in PHP, around each row that Rust inserts.
+        $remote = getenv('LARAVEL_TEST_MODELS_EVENTS')==='php';
+        if ($remote && array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class"))) {
+            $key = $m['fields'][$m['key']] ?? null;
+            if ($m['whole']!==null || !$key) $this->skip($class, 'events', 'created', 'PHP has to find the row that it hears of, and the table has no key of one column');
+            else {
+                $puts = $sets = '';
+                foreach ($m['fields'] as $column=>$field) {
+                    $own = "$name::".self::ident($field['field']);
+                    $puts .= '        given.put('.quote($column).", draft.get($own));\n";
+                    $sets .= "        changed.set(draft, $own, ".quote($column).")?;\n";
+                }
+                $deeds['creating'][0] = '        let mut given = crate::backend::Given::new('.quote($class).");\n$puts        let changed = crate::backend::before(given).await?;\n$sets";
+                $acts['created'] = 'let mut given = crate::backend::Given::new('.quote($class).'); given.put('.quote($m['key']).', Some(&row.'.self::ident($key['field'])."));\n        crate::backend::after(given).await?;";
+            }
+        }
+        foreach ($remote ? [] : ['creating','created','saving','updating','updated','saved','forceDeleting','deleting','trashed','deleted','restoring','restored','forceDeleted'] as $event) {
             $all = array_values($listeners["eloquent.$event: $class"] ?? []); $ended = false;
             foreach ($all as $at=>$listener) {
                 $where = is_string($listener) ? $listener : ($listener instanceof Closure ? (static function (ReflectionFunction $one, string $root): string { return (str_starts_with((string)$one->getFileName(), $root) ? substr((string)$one->getFileName(), strlen($root)+1) : basename((string)$one->getFileName())).':'.$one->getStartLine(); })(new ReflectionFunction($listener), $this->root) : 'a callable');
@@ -4016,6 +4032,7 @@ final class ModelWriter
         unset($m);
         $this->put($output.'/dates.rs', strtr(file_get_contents(__DIR__.'/models/dates.rs'), ['APP_TIMEZONE_NAME'=>config('app.timezone')]));
         $this->put($output.'/fake.rs', file_get_contents(__DIR__.'/models/fake.rs'));
+        if (getenv('LARAVEL_TEST_MODELS_EVENTS')==='php') $this->put($output.'/backend.rs', file_get_contents(__DIR__.'/models/backend.rs'));
         $this->connections($output);
         if (!is_dir($output.'/models')) mkdir($output.'/models');
         $mods = $uses = '';
@@ -4034,7 +4051,7 @@ final class ModelWriter
         $rust = "use laravel::prelude::*;\nuse serde::{Deserialize, Serialize};\n";
         foreach ($this->enums as $class=>$name) {
             $rust .= "\n/// `$class`\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Enum)]\npub enum $name {\n";
-            foreach ($class::cases() as $case) $rust .= '    #[serde(rename = '.quote($case->value).")]\n    ".self::variant($case->name).",\n";
+            foreach ($class::cases() as $case) $rust .= '    #[serde(rename = '.quote((string) $case->value).")]\n    ".self::variant($case->name).",\n";
             $rust .= "}\n";
         }
         $this->put($output.'/enums.rs', $rust);
@@ -4043,10 +4060,31 @@ final class ModelWriter
 
     // The models of the morph map. A morph key is a uuid, which a model holds as its key or in
     // its own `uuid` column, or a number, which is always the key.
+    /** @var array<string, class-string>|null */
+    private ?array $morphs = null;
+
+    // The name that a polymorphic relation stores => its model: the morph map and, for an application that
+    // does not require it, the name of the class of the others that have such a relation.
+    private function morphs(): array
+    {
+        if ($this->morphs!==null) return $this->morphs;
+        $morphs = R\Relation::morphMap();
+        if (!R\Relation::requiresMorphMap()) foreach ($this->models as $class=>$_) {
+            if (in_array($class, $morphs, true)) continue;
+            foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+                $type = $method->getReturnType();
+                if (!$type instanceof ReflectionNamedType || !is_a($type->getName(), R\MorphOneOrMany::class, true) && !is_a($type->getName(), R\MorphToMany::class, true)) continue;
+                $morphs[$class] = $class;
+                break;
+            }
+        }
+        return $this->morphs = $morphs;
+    }
+
     private function morphable(): string
     {
         $aliases = [];
-        foreach (R\Relation::morphMap() as $alias=>$class) if (isset($this->models[$class])) $aliases[$class][] = (string)$alias;
+        foreach ($this->morphs() as $alias=>$class) if (isset($this->models[$class])) $aliases[$class][] = (string)$alias;
             else $this->skip($class, 'morph', $alias, 'its model is not generated');
         ksort($aliases);
         $find = function (string $type) use ($aliases): string {

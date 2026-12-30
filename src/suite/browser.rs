@@ -19,7 +19,7 @@ use std::time::Instant;
 #[path = "../../migration/unit/inputs.rs"]
 mod inputs;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Browser {
     /// The browser test files and folders. Default: `tests/Browser`.
@@ -59,13 +59,16 @@ const RUNTIME: [(&str, &str); 10] = [
 
 const BUILD: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "unit_runtime"] {
+    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rustc-cfg=rust_backend");
     println!("cargo::rustc-cfg=rust_data");
     if std::env::var_os("CARGO_FEATURE_PHP").is_some() {
         println!("cargo::rustc-cfg=php_application");
+    }
+    if std::env::var_os("CARGO_FEATURE_EVENTS").is_some() {
+        println!("cargo::rustc-cfg=rust_events");
     }
     if std::env::var_os("CARGO_FEATURE_DIRECT").is_some() {
         println!("cargo::rustc-cfg=direct_engine");
@@ -155,7 +158,7 @@ pub(super) fn run(
         println!("Waiting for another `suite browser` of this project to finish.");
         lock.lock().context("Cannot lock .laravel-test/browser")?;
     }
-    let project = Project::new(suite, browser, home.clone())?;
+    let project = Project::new(suite, browser, home.clone(), false)?;
     project.models()?;
     let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     summary(&cases);
@@ -247,6 +250,41 @@ pub(super) fn run(
                 PASSES | "passes" | CANNOT | "needs PHP" | "skipped by the test"
             )
         }))
+}
+
+/// `rust_data`: the process that makes the rows of the factories in Rust, compiled for the application as it
+/// is now. It only reads the application, so a run with nothing new asks cargo and goes on.
+pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
+    let home = suite.base.join(".laravel-test/data");
+    fs::create_dir_all(&home)?;
+    write_if_changed(&home.join(".gitignore"), b"*\n")?;
+    let lock = fs::File::create(home.join("run.lock"))?;
+    lock.lock().context("Cannot lock .laravel-test/data")?;
+    let own = Browser::default();
+    let project = Project::new(
+        suite,
+        suite.config.browser.as_ref().unwrap_or(&own),
+        home.clone(),
+        true,
+    )?;
+    ensure!(
+        project.driver == "pgsql",
+        "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
+        project.driver
+    );
+    project.models()?;
+    project.write_data()?;
+    let status = Command::new("cargo")
+        .current_dir(home.join("process"))
+        .args(["build", "--quiet"])
+        .env("CARGO_TARGET_DIR", home.join("target"))
+        .status()
+        .context("Cannot start cargo")?;
+    ensure!(
+        status.success(),
+        "The models of the application in Rust do not compile: see the errors above"
+    );
+    Ok(home.join("target/debug/laravel-test-data"))
 }
 
 const PASSES: &str = "passes on both";
@@ -450,10 +488,12 @@ struct Project<'a> {
     env: BTreeMap<String, String>,
     driver: String,
     template: String,
+    /// The events of the models run in PHP (`rust_data`), and not in Rust.
+    remote: bool,
 }
 
 impl<'a> Project<'a> {
-    fn new(suite: &'a Suite, browser: &'a Browser, home: PathBuf) -> Result<Self> {
+    fn new(suite: &'a Suite, browser: &'a Browser, home: PathBuf, remote: bool) -> Result<Self> {
         let env = rust::php_env(suite);
         let driver = env
             .get("DB_CONNECTION")
@@ -466,7 +506,11 @@ impl<'a> Project<'a> {
         let template = if driver == "sqlite" {
             home.join("template.sqlite").display().to_string()
         } else {
-            format!("{}_browser", suite.config.database)
+            format!(
+                "{}_{}",
+                suite.config.database,
+                if remote { "data" } else { "browser" }
+            )
         };
         Ok(Self {
             suite,
@@ -475,6 +519,7 @@ impl<'a> Project<'a> {
             env,
             driver,
             template,
+            remote,
         })
     }
 
@@ -533,12 +578,20 @@ impl<'a> Project<'a> {
             self.php("models.php")
                 .arg(&self.suite.root)
                 .arg(models.join("written"))
+                .env(
+                    "LARAVEL_TEST_MODELS_EVENTS",
+                    if self.remote { "php" } else { "rust" },
+                )
                 .stdout(Stdio::null()),
             "write the models of the application in Rust",
         )?;
         let facts = self.home.join("facts");
         self.done(
             self.php("runner/browser-app.php")
+                .env(
+                    "LARAVEL_TEST_MODELS_EVENTS",
+                    if self.remote { "php" } else { "rust" },
+                )
                 .arg(&self.suite.root)
                 .arg(models.join("written"))
                 .arg(&facts),
@@ -552,7 +605,7 @@ impl<'a> Project<'a> {
             "read the factories of the application in PHP",
         )?;
         copy_changed(&models.join("written"), &models.join("src"))?;
-        write_if_changed(&models.join("src/lib.rs"), b"// Written by `cargo laravel-test suite browser`.\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n")?;
+        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
         write_if_changed(&facts.join("schema.sql"), &self.schema()?)?;
         ensure!(
             inputs::state(&self.suite.root) == state,
@@ -814,22 +867,11 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
         write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
 
-        let feature = match self.driver.as_str() {
-            "pgsql" => "database-postgres",
-            "sqlite" => "database-sqlite",
-            _ => "database-mysql",
-        };
+        let feature = self.feature();
         let (application, laravel) = match side {
             Side::Php => {
-                let laravel = self
-                    .krate()
-                    .and_then(|krate| rust::app_package(&krate))
-                    .map_or_else(|_| LARAVEL.to_owned(), |(_, laravel)| laravel);
+                let laravel = self.models_crate(feature)?;
                 let models = self.home.join("models");
-                write_if_changed(
-                    &models.join("Cargo.toml"),
-                    format!("# Written by `cargo laravel-test suite browser`.\n[package]\nname = \"laravel-test-models\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n\n[workspace]\n").as_bytes(),
-                )?;
                 (
                     format!(
                         "app = {{ package = \"laravel-test-models\", path = {:?} }}",
@@ -885,6 +927,62 @@ impl<'a> Project<'a> {
         write_if_changed(
             &home.join("tests/suite.rs"),
             self.suite_rs(side, cases)?.as_bytes(),
+        )
+    }
+
+    fn feature(&self) -> &'static str {
+        match self.driver.as_str() {
+            "pgsql" => "database-postgres",
+            "sqlite" => "database-sqlite",
+            _ => "database-mysql",
+        }
+    }
+
+    /// The crate of the models that models.php writes, and the laravel-rust that it uses.
+    fn models_crate(&self, feature: &str) -> Result<String> {
+        let laravel = self
+            .krate()
+            .and_then(|krate| rust::app_package(&krate))
+            .map_or_else(|_| LARAVEL.to_owned(), |(_, laravel)| laravel);
+        write_if_changed(
+            &self.home.join("models/Cargo.toml"),
+            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-models\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n\n[workspace]\n").as_bytes(),
+        )?;
+        Ok(laravel)
+    }
+
+    /// The crate of the process that makes the rows of `suite test` (unit/data.rs).
+    fn write_data(&self) -> Result<()> {
+        let home = self.home.join("process");
+        fs::create_dir_all(home.join("src"))?;
+        for name in [
+            "runtime.rs",
+            "testing.rs",
+            "backend.rs",
+            "models.rs",
+            "data.rs",
+        ] {
+            let asset = self.suite.asset(&format!("unit/{name}"));
+            write_if_changed(&home.join(name), &fs::read(asset)?)?;
+        }
+        let facts = self.home.join("facts");
+        for name in ["app.rs", "factories.rs", "typed.rs"] {
+            write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
+        }
+        let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
+        signatures.push_str(&rust::php_test_env(&self.suite.root));
+        write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+        write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
+        write_if_changed(
+            &home.join("src/main.rs"),
+            b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app::models;\nmod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\npub static PHP_FUNCTIONS: &[&str] = &[];\n",
+        )?;
+        let feature = self.feature();
+        let laravel = self.models_crate(feature)?;
+        let models = self.home.join("models").display().to_string();
+        write_if_changed(
+            &home.join("Cargo.toml"),
+            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n[workspace]\n").as_bytes(),
         )
     }
 
@@ -1361,6 +1459,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
         "models.php",
         "models/deeds.php",
         "models/dates.rs",
+        "models/backend.rs",
         "models/fake.rs",
         "runner/browser-app.php",
         "runner/factories.php",

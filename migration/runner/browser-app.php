@@ -80,7 +80,8 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/ap
     }
 }
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
-$facts = $parents = $casts = $related = $one = $constrained = [];
+$remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
+$facts = $setters = $parents = $casts = $related = $one = $constrained = [];
 $typed = '';
 foreach (array_unique($classes) as $class) {
     if (!is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
@@ -90,14 +91,22 @@ foreach (array_unique($classes) as $class) {
     $first = static fn (string $kind, string $what) => isset($of[$kind]) ? "$what of $short has no Rust form: {$of[$kind][0][0]}, {$of[$kind][0][1]}" : null;
     $gap = $updates = null;
     if (!isset($written[$class])) $gap = $first('model', 'the model') ?? "$short has no model in Rust";
-    $gap ??= $first('column', 'a column') ?? $first('default', 'a default') ?? $first('setter', 'a setter');
+    $gap ??= $first('column', 'a column') ?? $first('default', 'a default');
+    // With the events in PHP, what a test gives to a column goes through the model of PHP too.
+    if (!$remote) $gap ??= $first('setter', 'a setter');
+    foreach ($remote ? $of['setter'] ?? [] : [] as [$name, $why]) {
+        $setters[] = '    ('.rust($class).', '.rust($name).'),';
+        $file = method_exists($class, 'factory') ? (static function () use ($class) { try { return (new ReflectionClass($class::factory()))->getFileName(); } catch (Throwable) { return false; } })() : false;
+        // The values of the factory itself do not.
+        if ($file && preg_match('/\b(?:'.preg_quote($name, '/').'|'.preg_quote(strtoupper($name), '/').')\b/', (string) file_get_contents($file))) $gap ??= "the factory of $short gives $name, whose mutator has no Rust form: $why";
+    }
     foreach ($of['events'] ?? [] as [$event, $why]) {
         $said = "$short runs PHP on its event $event ($why)";
         if (in_array($event, ['creating', 'created', 'saving', 'saved'], true)) $gap ??= $said;
         if (!in_array($event, ['creating', 'created'], true)) $updates ??= $said;
     }
     foreach ($of['difference'] ?? [] as [$name, $why]) if (in_array($name, ['creating', 'saving', 'updating'], true)) $gap ??= "$short: $why";
-    foreach ($of['cast'] ?? [] as [$name, $why]) if (str_starts_with($why, 'the class')) $gap ??= "$short->$name has a cast of PHP ($why)";
+    foreach ($remote ? [] : $of['cast'] ?? [] as [$name, $why]) if (str_starts_with($why, 'the class')) $gap ??= "$short->$name has a cast of PHP ($why)";
     $states = $accessors = $relations = [];
     $afterCreating = false;
     $factory = null;
@@ -148,7 +157,7 @@ foreach (array_unique($classes) as $class) {
     }
     $columns = array_values($written[$class]['columns'] ?? []);
     // An accessor over a column is what reading the column gives.
-    foreach (array_intersect($accessors, $columns) as $name) $gap ??= "$short->$name is changed by an accessor of PHP";
+    if (!$remote) foreach (array_intersect($accessors, $columns) as $name) $gap ??= "$short->$name is changed by an accessor of PHP";
     $facts[$class] = ['gap' => $gap, 'updates' => $updates, 'states' => $states, 'afterCreating' => $afterCreating, 'relations' => $relations,
         'accessors' => array_values(array_diff($accessors, $columns)), 'columns' => $columns];
     foreach ($model->getCasts() as $column => $cast) {
@@ -166,6 +175,7 @@ do {
     }
 } while ($changed);
 
+$names = array_column($written, 'name');
 foreach ($written as $class => $model) {
     if (!isset($facts[$class])) continue;
     $name = $model['name'];
@@ -176,8 +186,10 @@ foreach ($written as $class => $model) {
         if ($why !== null) continue;
         $function = Str::snake($state);
         ['async' => $async, 'result' => $result, 'types' => $types] = $model['states'][$function];
-        $arguments = implode(', ', array_map(static function (int $i, string $type): string {
+        $arguments = implode(', ', array_map(static function (int $i, string $type) use ($names): string {
             $type = preg_match('/^impl Into<(.+)>$/', $type, $into) ? $into[1] : $type;
+            // `&Product`: the model that the test gives, read by its key.
+            if (preg_match('/^&(\w+)$/', $type, $of) && in_array($of[1], $names, true)) return "&parent::<crate::models::$of[1]>(&arguments, $i)?";
             return "argument::<$type>(&arguments, $i)?";
         }, array_keys($types), $types));
         $typed .= '        '.rust($state)." => |factory, arguments| { factory.$function($arguments)".($async ? '.await' : '').($result ? '?' : '')." }, //@ the state $state of {$name}Factory\n";
@@ -213,6 +225,7 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
 sort($routes);
 file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`: the configuration of the application in PHP that its tests' data reads.\n".
     'pub static TIMEZONE: &str = '.rust(config('app.timezone')).";\n\n/// The casts of each model: class, column, cast.\npub static CASTS: &[(&str, &str, &str)] = &[\n".implode("\n", $casts)."\n];\n\n".
+    "/// The columns whose mutators have no Rust form.\npub static SETTERS: &[(&str, &str)] = &[\n".implode("\n", $setters)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".

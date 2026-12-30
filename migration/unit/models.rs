@@ -63,6 +63,12 @@ pub fn argument<T: serde::de::DeserializeOwned>(arguments: &[Value], index: usiz
     serde_json::from_str(&json).map_err(|error| format!("needs PHP (the argument {} of a state: {error})", shown(value)).into())
 }
 
+/// A model that a factory's state takes, by the key of the one that the test gives.
+pub fn parent<M: Typed>(arguments: &[Value], index: usize) -> Result<M> {
+    let value = arguments.get(index).ok_or_else(|| format!("the state needs its argument {}", index + 1))?;
+    find(&super::key(value)?)
+}
+
 /// The columns of `row` that the model has a setter for; one that it lacks fails the case.
 pub fn columns_of<'a, M: Typed>(setters: &'a [Setter<M>], class: &str, row: &Array_) -> Result<Vec<&'a Setter<M>>> {
     row.iter()
@@ -427,9 +433,13 @@ fn eloquent_dates() -> Result<()> {
 /// An expression with a row of `t` as JSON, each column as PDO gives it to PHP: numbers of a decimal
 /// column, dates and JSON are text.
 fn row_json(table: &str) -> Result<String> {
+    json_object(columns(table)?.iter())
+}
+
+fn json_object<'a>(columns: impl Iterator<Item = &'a ColumnType>) -> Result<String> {
     let driver = driver()?;
     let mut parts = Vec::new();
-    for column in columns(table)?.iter() {
+    for column in columns {
         let name = quoted(&column.name)?;
         let read = match (driver, column.kind) {
             (Driver::Postgres, Kind::Bool | Kind::Int | Kind::Float) => format!("t.{name}"),
@@ -555,6 +565,29 @@ pub fn decoded(table: &str, row: &Array_) -> Result<Row> {
     select(&format!("SELECT {}", parts.join(", ")), binds)?.into_iter().next().ok_or_else(|| "a row of values".into())
 }
 
+/// Typed values of columns, each bound by its function, as PHP's model holds them: what a cast of laravel-rust
+/// stores, the database reads.
+#[cfg(rust_events)]
+pub fn encoded(table: &str, given: Vec<(&'static str, Box<dyn FnOnce(laravel::db::Query<'static>) -> laravel::db::Query<'static> + Send>)>) -> Result<Vec<(String, Value)>> {
+    let mut parts = Vec::new();
+    let mut known = Vec::new();
+    for (index, (column, _)) in given.iter().enumerate() {
+        let column = column_type(table, column)?;
+        parts.push(format!("${}::{} AS {}", index + 1, column.declared, quoted(&column.name)?));
+        known.push(column);
+    }
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {} FROM (SELECT {}) t", json_object(known.iter())?, parts.join(", "));
+    let query = given.into_iter().fold(query(&sql, Vec::new())?, |query, (_, bind)| bind(query));
+    let row = wait(query.select()).map_err(database_error)?.into_iter().next().ok_or("a row of values")?;
+    let json: String = row.try_get(0).map_err(|error| error.to_string())?;
+    let Some(Array(mut columns)) = parse_json(json.as_bytes()) else { return Err("a row that is not an object".into()) };
+    columns.sort_by_key(|(column, _)| known.iter().position(|known| text(&known.name) == *column));
+    columns.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect()
+}
+
 /// The rows of `table` as PHP's models hold them.
 fn read(table: &str, tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, Value)>>> {
     let sql = format!("SELECT {} FROM {} AS t{tail}", row_json(table)?, quoted(table)?);
@@ -571,7 +604,7 @@ fn read(table: &str, tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, V
         .collect()
 }
 
-fn read_key(info: &ModelInfo, key: &Value) -> Result<Option<Vec<(String, Value)>>> {
+pub fn read_key(info: &ModelInfo, key: &Value) -> Result<Option<Vec<(String, Value)>>> {
     let mut binds = Vec::new();
     let condition = condition(info.table, key_name(info)?, "=", key, &mut binds)?;
     Ok(read(info.table, &format!(" WHERE {condition}"), binds)?.into_iter().next())
@@ -755,6 +788,16 @@ fn stored(info: &ModelInfo, attributes: Vec<(Value, Value)>) -> Result<Vec<(Stri
         }
         // A factory as a parent: its row goes in first.
         let value = if value.plain_entry(&text("__factory")).is_some() { key(&factory_method(&value, "create", &[])?)? } else { value };
+        #[cfg(rust_events)]
+        if crate::app_facts::SETTERS.contains(&(info.class, column.as_str())) || cast_of(info, &column).is_some_and(|cast| cast.contains('\\') && !cast.starts_with("enum:")) {
+            for (column, value) in crate::data::stored(info.class, &column, value)? {
+                match row.iter_mut().find(|(name, _)| *name == column) {
+                    Some(entry) => entry.1 = value,
+                    None => row.push((column, value)),
+                }
+            }
+            continue;
+        }
         let value = cast_set(info, &column, value)?;
         match row.iter_mut().find(|(name, _)| *name == column) {
             Some(entry) => entry.1 = value,

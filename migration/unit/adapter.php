@@ -2337,6 +2337,8 @@ function testingStep(int $step, array $args): mixed
             apiResponse($response)->$method(...$values);
             return null;
         case 20:
+            // Only the runner of a suite with [data] has it.
+            if (\class_exists(RustData::class,false) && ($made = RustData::create($args[0],\array_slice($args,2)))!==null) return $made[0];
             $steps = expression($args[0],$args[1]);
             return (\str_contains($args[0],"\2") ? inTest($steps) : $steps)(\array_slice($args,2));
         case 21:

@@ -5,6 +5,7 @@ use crate::{codegen, impact, migration, source, tia};
 
 mod bisect;
 mod browser;
+mod data;
 mod doctor;
 mod order;
 mod phpunit;
@@ -102,6 +103,9 @@ struct Config {
     tia_granularity: String,
     /// The application in Rust that the tests of `tests` also run against (`suite rust`).
     rust: Option<rust::Backend>,
+    /// `suite test` makes the rows of the factories in Rust, on the connection of each case (PostgreSQL).
+    #[serde(default)]
+    rust_data: bool,
     /// The browser tests whose data is written in Rust (`suite browser`).
     browser: Option<browser::Browser>,
 }
@@ -3524,6 +3528,14 @@ fn execute(
         .arg(queue.path())
         .args(&binaries);
     command.envs(env.iter().copied());
+    let data = config
+        .rust_data
+        .then(|| data::Data::start(suite))
+        .transpose()?;
+    match &data {
+        Some(data) => command.envs(data.variables()),
+        None => command.env_remove("LARAVEL_TESTING_RS_DATA"),
+    };
     if pipeline {
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
@@ -3583,6 +3595,9 @@ fn execute(
         (status, followed, built)
     });
     let elapsed = started.elapsed().as_secs_f64();
+    if let Some(data) = data.filter(|_| !quiet) {
+        println!("{}", data.report());
+    }
     let outcome = read_results(queue.path(), suite.batches.len())?;
     // A bisect replay requests only part of each batch. Shuffle still owes every case.
     if let Some(sequence) = sequence {

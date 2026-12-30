@@ -601,6 +601,7 @@ trait Deeds
         }
         $kind = function (E $x) use ($scope): ?array {
             if (!$x instanceof E\Instanceof_ || !$x->class instanceof Node\Name || !$x->expr instanceof E\Variable || ($scope[$x->expr->name][0] ?? '')!=='?morphable' || !isset($this->models[(string)$x->class])) return null;
+            if (!in_array((string)$x->class, $this->morphs(), true)) throw new NoRust('no polymorphic relation stores '.class_basename((string)$x->class));
             return [$scope[$x->expr->name][1],$this->models[(string)$x->class]['name'],$x->expr->name,(string)$x->class];
         };
         if ($found = $kind($x)) return "matches!(&{$found[0]}, Some(crate::models::Morphable::{$found[1]}(_)))";

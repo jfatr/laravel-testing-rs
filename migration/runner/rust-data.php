@@ -1,0 +1,258 @@
+<?php
+declare(strict_types=1);
+
+namespace PestRustUnit;
+
+use Illuminate\Database\Eloquent\Model;
+
+// The rows of `Issue::factory()->...->create()`, made by the process of `[data]` (unit/data.rs) on this
+// process's own connection to PostgreSQL. What Rust can't make, or a case where it would not be the same,
+// stays with PHP: create() answers null.
+final class RustData
+{
+    /** @var resource|\Socket|null */
+    private static $socket = null;
+    private static ?\PDO $lent = null;
+    private static bool $off = false;
+    /** Steps that Rust refused: their code => the reason. */
+    private static array $php = [];
+    /** Whether the case changed what the models do when they are saved. */
+    private static ?object $changed = null;
+
+    /** @return array{mixed}|null */
+    public static function create(string $code, array $args): ?array
+    {
+        if (self::$off) return null;
+        if (isset(self::$php[$code])) return self::refuse($code,self::$php[$code],false);
+        // From here on the case hears its models itself, or stops hearing them.
+        if (preg_match('/::(?:creating|created|saving|saved|observe|withoutEvents|flushEventListeners|unsetEventDispatcher|listen)\(|\bEvent::|DB::(?:enableQueryLog|listen)|expectsDatabaseQueryCount/',$code)) {
+            self::$changed = app();
+            return null;
+        }
+        if (!preg_match('/^\\\\?([\w\\\\]+)::factory\(.*->(?:create|createOne|createMany)\([^()]*(?:\([^()]*\)[^()]*)*\)$/s',$code,$match)) return null;
+        $path = getenv('LARAVEL_TESTING_RS_DATA');
+        if (!$path) {
+            self::$off = true;
+            return null;
+        }
+        if (self::$changed===app()) return null;
+        $why = null;
+        try {
+            $connection = self::connection($match[1],$why);
+            if (!$connection) return self::refuse($code,$why,false);
+            $values = self::$held = [];
+            foreach ($args as $value) $values[] = self::out($value);
+            if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
+            $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
+            [self::$pending,self::$made,self::$thrown] = [[],[],null];
+            for ($answer = self::ask(['code'=>$code,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
+                try {
+                    $columns = self::columns($answer['columns']);
+                    $told = match ($answer['event']) {
+                        'before'=>self::before($answer['class'],$columns),
+                        'after'=>self::after($answer['class'],$columns),
+                        'set'=>self::set($answer['class'],$columns),
+                    };
+                } catch (\Throwable $e) {
+                    self::$thrown = $e;
+                    $told = ['error'=>$e->getMessage()];
+                }
+            }
+            // What an event throws is what create() throws.
+            if (self::$thrown) throw self::$thrown;
+        } catch (\UnexpectedValueException $value) {
+            return self::refuse($code,$value->getMessage(),false);
+        }
+        if (isset($answer['php'])) return self::refuse($code,$answer['php'],str_contains($answer['php'],'needs PHP'));
+        self::note('rust',$code,'');
+        return [self::in($answer['value'])];
+    }
+
+    /** The models whose events began, the last one last, and those with their row, by class and key. */
+    private static array $pending = [];
+    private static array $made = [];
+    private static ?\Throwable $thrown = null;
+
+    /** The objects of the step that Rust gives back as they are. */
+    private static array $held = [];
+
+    // What the columns store for a value of a test.
+    private static function set(string $class, array $columns): array
+    {
+        $model = new $class;
+        $had = $model->getAttributes();
+        foreach ($columns as $name=>$value) $model->setAttribute($name,$value);
+        $changed = [];
+        foreach ($model->getAttributes() as $name=>$value) {
+            if (isset($columns[$name]) || !array_key_exists($name,$had) || $value!==$had[$name]) $changed[] = [$name,self::out($value)];
+        }
+        return ['columns'=>['array'=>$changed]];
+    }
+
+    private static function columns(array $columns): array
+    {
+        $row = [];
+        foreach ($columns as [$name,$value]) $row[$name] = self::in($value);
+        return $row;
+    }
+
+    // What Model::save() does before its insert, with the row that the factory in Rust gives.
+    private static function before(string $class, array $columns): array
+    {
+        $model = new $class;
+        $model->setRawAttributes($columns);
+        // As Factory::store() names it, for Model::is().
+        $model->setConnection($model->getConnection()->getName());
+        $fire = (static fn(string $event) => $model->fireModelEvent($event))->bindTo(null,$class);
+        if ($fire('saving')===false || $fire('creating')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
+        self::$pending[] = $model;
+        $changed = [];
+        foreach ($model->getAttributes() as $name=>$value) {
+            if (!array_key_exists($name,$columns) || $value!==$columns[$name]) $changed[] = [$name,self::out($value)];
+        }
+        return ['columns'=>['array'=>$changed]];
+    }
+
+    // And after it.
+    private static function after(string $class, array $columns): array
+    {
+        $model = array_pop(self::$pending);
+        if (!$model || $model::class!==$class) throw new \LogicException("The row of $class is not the one that its events began with");
+        $model->setRawAttributes($columns);
+        $model->exists = $model->wasRecentlyCreated = true;
+        (static function () use ($model): void {
+            $model->fireModelEvent('created',false);
+            $model->finishSave([]);
+        })->bindTo(null,$class)();
+        self::$made[$class][(string)$model->getKey()] = $model;
+        return ['columns'=>['array'=>[]]];
+    }
+
+    private static function refuse(string $code, ?string $why, bool $always): null
+    {
+        if ($always) self::$php[$code] = $why;
+        self::note('php',$code,(string)$why);
+        return null;
+    }
+
+    // LARAVEL_TESTING_RS_DATA_LOG: who made the rows of each step, for `suite test --data-report`.
+    private static function note(string $who, string $code, string $why): void
+    {
+        static $log = null;
+        $log ??= getenv('LARAVEL_TESTING_RS_DATA_LOG') ?: '';
+        if ($log!=='') file_put_contents($log,json_encode([$who,str_replace("\1",'$value',$code),$why],JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)."\n",FILE_APPEND|LOCK_EX);
+    }
+
+    private static function connection(string $class, ?string &$why): ?\Illuminate\Database\PostgresConnection
+    {
+        if (!is_subclass_of($class,Model::class)) return null;
+        $connection = (new $class)->getConnection();
+        if (!$connection instanceof \Illuminate\Database\PostgresConnection) { $why = 'it is not PostgreSQL'; return null; }
+        if ($connection!==app('db')->connection()) { $why = 'its model has another connection'; return null; }
+        // Without a transaction of the case, PHP may ask for a new connection at any time.
+        if ($connection->transactionLevel()<1) { $why = 'the case has no transaction'; return null; }
+        if ($connection->logging()) { $why = 'the case reads the query log'; return null; }
+        return $connection;
+    }
+
+    // Gives the process in Rust the socket of this connection: both keep it open, and use it by turns.
+    private static function lend(\Illuminate\Database\PostgresConnection $connection, string $path): bool
+    {
+        self::close();
+        $port = $connection->selectOne('select inet_client_port() as port, current_setting(\'ssl\') as ssl')->port ?? null;
+        $sockets = [];
+        foreach (scandir('/dev/fd') ?: [] as $number) {
+            if ((int)$number<3 || !($file = @fopen("php://fd/$number",'r+'))) continue;
+            if (((fstat($file)['mode'] ?? 0)&0170000)===0140000) $sockets[] = $file;
+        }
+        $socket = socket_create(AF_UNIX,SOCK_STREAM,0);
+        if (!$port || !$sockets || count($sockets)>250 || !@socket_connect($socket,$path)) {
+            self::$off = true;
+            return false;
+        }
+        self::$socket = $socket;
+        self::send(['port'=>(int)$port,'key'=>(string)config('app.key')]);
+        socket_sendmsg($socket,['iov'=>['s'],'control'=>[['level'=>SOL_SOCKET,'type'=>SCM_RIGHTS,'data'=>$sockets]]]);
+        if ((self::receive()['ready'] ?? null)!==true) {
+            self::$off = true;
+            return false;
+        }
+        self::$lent = $connection->getPdo();
+        return true;
+    }
+
+    private static function close(): void
+    {
+        if (self::$socket) socket_close(self::$socket);
+        self::$socket = self::$lent = null;
+    }
+
+    private static function ask(array $request): array
+    {
+        self::send($request);
+        return self::receive();
+    }
+
+    private static function send(array $message): void
+    {
+        $json = json_encode($message,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_PRESERVE_ZERO_FRACTION);
+        if ($json===false) throw new \UnexpectedValueException('a value that is not text');
+        $bytes = pack('N',strlen($json)).$json;
+        for ($sent = 0; $sent<strlen($bytes); $sent += $count) {
+            $count = socket_write(self::$socket,substr($bytes,$sent));
+            if ($count===false) throw new \RuntimeException('The process of the data in Rust ended');
+        }
+    }
+
+    private static function receive(): array
+    {
+        $read = static function (int $length): string {
+            for ($bytes = ''; strlen($bytes)<$length; $bytes .= $part) {
+                $part = socket_read(self::$socket,$length-strlen($bytes));
+                // The rows that it had begun are in the transaction of the case: the case fails.
+                if ($part===false || $part==='') throw new \RuntimeException('The process of the data in Rust ended');
+            }
+            return $bytes;
+        };
+        return json_decode($read(unpack('N',$read(4))[1]),true,512,JSON_THROW_ON_ERROR);
+    }
+
+    private static function out(mixed $value): mixed
+    {
+        if ($value instanceof \BackedEnum) return $value->value;
+        if ($value instanceof Model) {
+            if (!$value->exists) throw new \UnexpectedValueException('a model without its row');
+            return ['model'=>[$value::class,self::out($value->getAttributes())]];
+        }
+        if ($value instanceof \DateTimeInterface) return $value->format('Y-m-d H:i:s');
+        if (is_array($value)) {
+            $items = [];
+            foreach ($value as $key=>$item) $items[] = [$key,self::out($item)];
+            return ['array'=>$items];
+        }
+        if (is_scalar($value) || $value===null) return $value;
+        self::$held[] = $value;
+        return ['held'=>count(self::$held)-1];
+    }
+
+    private static function in(mixed $value): mixed
+    {
+        if (!is_array($value)) return $value;
+        if (isset($value['held'])) return self::$held[$value['held']];
+        if (isset($value['model'])) {
+            [$class,$columns] = $value['model'];
+            $model = new $class;
+            // The one that its events had.
+            if ($heard = self::$made[$class][(string)array_column($columns,1,0)[$model->getKeyName()]] ?? null) return $heard;
+            // As Eloquent leaves the model that it has just inserted.
+            $model->setRawAttributes(array_column($columns,1,0),true);
+            $model->setConnection($model->getConnection()->getName());
+            $model->exists = $model->wasRecentlyCreated = true;
+            return $model;
+        }
+        $items = [];
+        foreach ($value['array'] as [$key,$item]) $items[self::in($key)] = self::in($item);
+        $first = reset($items);
+        return $first instanceof Model ? $first->newCollection($items) : $items;
+    }
+}
