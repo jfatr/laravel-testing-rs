@@ -296,6 +296,7 @@ fn run(target: &Value, class: &str, properties: &[(String, Value)], error: Optio
     };
     let body = (job.body)(fields, error);
     let ended = wait(crate::app_jobs::by_hand(running, body, attempt)).map_err(|error| error.to_string())?;
+    super::events::heard()?;
     let (mut released, mut deleted, mut failed, mut thrown) = (Null, false, None, None);
     match ended {
         Ended::Done => {}
@@ -362,6 +363,7 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     super::events::unheard()?;
     reconfigured()?;
     let sent = wait(app()?.scope(async move || (job.send)(fields, now).await));
+    super::events::heard()?;
     sent.map_err(|error| exception(&error))?;
     Ok(if now { Null } else { object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()) })
 }

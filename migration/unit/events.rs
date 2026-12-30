@@ -17,6 +17,9 @@ pub struct Memory {
     properties: HashMap<(u64, String), Value>,
     /// `Task::creating(fn)` of the test: class, event and function.
     heard: Vec<(String, String, Value)>,
+    /// The models whose reads by the application the listeners of the test hear.
+    #[cfg(not(php_application))]
+    reads: Vec<(String, Read)>,
     /// The classes whose listeners flushEventListeners() took away.
     flushed: HashSet<String>,
     /// Event::fake() of every event, which the models dispatch to as well.
@@ -364,16 +367,123 @@ pub fn retrieved(values: Vec<Value>) -> Result<Vec<Value>> {
 // --- What the test asks of the events --------------------------------------------------------
 
 /// A listener that the test adds is not one of the application in Rust, whose own reads and writes it means to
-/// hear. So a step that enters the application needs PHP while there is one.
+/// hear. So a step that enters the application needs PHP while there is one, but for `retrieved()`: see `reads()`.
 pub fn unheard() -> Result<()> {
     super::doubles::unbound()?;
     if memory(|memory| memory.kept) {
         skip("Event::fake(): the listeners of the application in Rust hear its events".into());
     }
-    match memory(|memory| memory.heard.first().map(|(class, event, _)| (class.clone(), event.clone()))) {
-        Some((class, event)) => Err(format!("needs PHP (the application in Rust doesn't call the listener that the test gives to {}::{event}())", short(&class)).into()),
-        None => Ok(()),
+    let heard = memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect::<Vec<_>>());
+    for (class, event) in heard {
+        #[cfg(not(php_application))]
+        if event == "retrieved" {
+            reads(&class)?;
+            continue;
+        }
+        return Err(untold(&class, &event).into());
     }
+    Ok(())
+}
+
+fn untold(class: &str, event: &str) -> String {
+    format!("needs PHP (the application in Rust doesn't call the listener that the test gives to {}::{event}())", short(class))
+}
+
+/// The classes that the application read since their listeners ran, and the reason why one can't.
+#[cfg(not(php_application))]
+#[derive(Default)]
+struct Reads {
+    classes: Vec<String>,
+    untold: Option<String>,
+}
+
+#[cfg(not(php_application))]
+type Read = std::sync::Arc<std::sync::Mutex<Reads>>;
+
+#[cfg(not(php_application))]
+fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
+    read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run between
+/// the query that reads the row and the next one, as those of Eloquent do. laravel-rust tells the SQL of a query and
+/// not its rows, so the table has to have a single one.
+#[cfg(not(php_application))]
+fn reads(class: &str) -> Result<()> {
+    let info = info(class)?;
+    if memory(|memory| memory.reads.iter().any(|(listened, _)| listened == class)) {
+        return Ok(());
+    }
+    if wait(laravel::db::table(info.table).count()).map_err(|error| error.to_string())? != 1 {
+        return Err(format!("{}: laravel-rust doesn't tell which rows of {} it read", untold(class, "retrieved"), info.table).into());
+    }
+    let read = Read::default();
+    memory(|memory| memory.reads.push((class.to_owned(), read.clone())));
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let (made, listened, case) = (read.clone(), class.to_owned(), std::thread::current().id());
+    connection.listen(move |query| {
+        if !steps::own_query(query.location) && reads_rows(&query.sql, info.table) {
+            if std::thread::current().id() == case {
+                known(&made).classes.push(listened.clone());
+            } else {
+                known(&made).untold = Some(untold(&listened, "retrieved"));
+            }
+        }
+    });
+    connection.before_executing(move |query| {
+        if !steps::own_query(query.location) && std::thread::current().id() == case {
+            tell(&read);
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
+/// Runs the listeners of what the application read. What stops one is told when the step ends: the application would
+/// answer for it.
+#[cfg(not(php_application))]
+fn tell(read: &Read) {
+    let classes = std::mem::take(&mut known(read).classes);
+    for class in classes {
+        let told = info(&class).and_then(|info| {
+            let rows = without(&["retrieved"], || php("$class::query()->withoutGlobalScopes()->get()", vec![text(&class)]))?;
+            for (_, row) in array_items(rows) {
+                fire(info, "retrieved", &row, false)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = told {
+            known(read).untold.get_or_insert(error.to_string());
+        }
+    }
+}
+
+/// The application answered: the listeners of its last reads.
+pub fn heard() -> Result<()> {
+    #[cfg(not(php_application))]
+    for (_, read) in memory(|memory| memory.reads.clone()) {
+        tell(&read);
+        if let Some(reason) = known(&read).untold.take() {
+            return Err(reason.into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the query reads rows of the table, and doesn't count them or only ask for one.
+#[cfg(not(php_application))]
+fn reads_rows(sql: &str, table: &str) -> bool {
+    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let Some(columns) = sql.strip_prefix("select ") else { return false };
+    let mut depth = 0;
+    let from = columns.char_indices().find(|(at, letter)| {
+        depth += i32::from(*letter == '(') - i32::from(*letter == ')');
+        depth == 0 && columns[*at..].starts_with(" from ")
+    });
+    let Some((at, _)) = from else { return false };
+    let (columns, rest) = (&columns[..at], &columns[at + " from ".len()..]);
+    let one = columns.parse::<i64>().is_ok() || ["count(", "exists(", "exists (", "sum(", "min(", "max("].iter().any(|start| columns.starts_with(start));
+    !one && rest.split([' ', ',']).next() == Some(table)
 }
 
 /// `Event::fake()`: the steps dispatch no event but those of the models, which a fake of all of them keeps. What the

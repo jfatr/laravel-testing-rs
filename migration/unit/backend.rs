@@ -1902,6 +1902,7 @@ pub mod rust_backend {
                 request = request.header("cookie", cookies);
             }
             let response = wait(std::future::IntoFuture::into_future(request));
+            events::heard()?;
             let headers: Vec<(Value, Value)> = response.headers().iter().map(|(name, value)| (text(name.as_str()), Text(value.as_bytes().to_vec()))).collect();
             #[cfg(rust_data)]
             facades::answered(&headers, response.session("_auth.web"), response.session("_token").is_some(), own_token)?;
@@ -6403,6 +6404,11 @@ pub mod rust_backend {
                     }
                     let object = self.eval(object)?;
                     if object == Object(u64::MAX) {
+                        // `$this` of a method that a trait gives to the test.
+                        #[cfg(rust_data)]
+                        if name == "app" {
+                            return Ok(steps::application());
+                        }
                         return STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())).ok_or_else(|| format!("$this->{name} is not set").into());
                     }
                     if object == Null && *nullsafe {

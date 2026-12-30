@@ -629,6 +629,7 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
         };
     }
     let done = wait(std::future::IntoFuture::into_future(run));
+    events::heard()?;
     let said = format!("{}{}", done.output(), done.error_output());
     if done.exit_code() != 0 && (said.contains("unrecognized subcommand") || said.contains("unexpected argument") || said.contains("unknown command")) {
         return Err(format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default()).into());

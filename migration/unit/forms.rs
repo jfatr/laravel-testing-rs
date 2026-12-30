@@ -45,6 +45,10 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some(made) = steps::construct(class, args)? {
         return Ok(Some(made));
     }
+    // What the evaluator makes itself, before an object that only keeps its arguments.
+    if let Some(value) = steps::construct(class, args)? {
+        return Ok(Some(value));
+    }
     Ok(has_helpers(class).then(|| object(class, vec![("arguments".into(), list_of(args.iter().cloned()))])))
 }
 

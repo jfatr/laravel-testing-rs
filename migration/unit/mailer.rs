@@ -104,11 +104,18 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (EMAIL, "getSubject", []) => property("subject"),
         (EMAIL, "getHtmlBody", []) => property("html"),
         (EMAIL, "getTextBody", []) => property("text"),
-        (EMAIL, "getFrom", []) => property("from"),
-        (EMAIL, "getReplyTo", []) => property("replyTo"),
-        (EMAIL, "getTo", []) => property("to"),
-        (EMAIL, "getCc", []) => property("cc"),
-        (EMAIL, "getBcc", []) => property("bcc"),
+        // Arrays, where the messages of the transport are a collection.
+        (EMAIL, "getFrom" | "getReplyTo" | "getTo" | "getCc" | "getBcc", []) => {
+            let addresses = property(match name {
+                "getFrom" => "from",
+                "getReplyTo" => "replyTo",
+                "getTo" => "to",
+                "getCc" => "cc",
+                _ => "bcc",
+            })?;
+            data::objects::answered(addresses.as_ref().unwrap_or(&Null));
+            Ok(addresses)
+        }
         (ADDRESS, "getAddress", []) => property("address"),
         (ADDRESS, "getName", []) => property("name"),
         (MAILER | TRANSPORT | SENT | EMAIL | ADDRESS, ..) => Err(format!("needs PHP (->{name}() of {class})").into()),
