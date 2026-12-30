@@ -3689,7 +3689,12 @@ pub mod rust_backend {
 
     /// `$array[] = $value`: at the key after the highest number, also when the array is not a list.
     fn append(array: &mut Value, value: Value) -> Result<()> {
-        let Array(items) = &*array else { return Err(format!("[] of {}", shown(array)).into()) };
+        let next = append_key(array)?;
+        array.put(next, value)
+    }
+
+    fn append_key(array: &Value) -> Result<Value> {
+        let Array(items) = array else { return Err(format!("[] of {}", shown(array)).into()) };
         let mut last = None;
         for (key, _) in items {
             if let Int(key) = array_key(key)? {
@@ -3697,7 +3702,7 @@ pub mod rust_backend {
             }
         }
         let next = last.map_or(Some(0), |last| last.checked_add(1)).ok_or("an array without a next key")?;
-        array.put(Int(next), value)
+        Ok(Int(next))
     }
 
     const JSON_UNESCAPED_SLASHES: i64 = 64;
@@ -5989,6 +5994,8 @@ pub mod rust_backend {
         if of_application { class } else { short(class) }
     }
 
+    const NEXT_KEY: &str = " next key";
+
     impl Scope {
         /// `$users->map->only('id')`: Laravel calls the collection's method with a function that reads this of each item.
         fn each_of(&mut self, object: &Expr, member: impl FnOnce(Box<Expr>) -> Expr) -> Result<Option<Value>> {
@@ -6273,9 +6280,44 @@ pub mod rust_backend {
         }
 
         /// `$name = ...`, `$this->name = ...`, `$list[] = ...`, `$array['key'] = ...`.
+        /// The place of an array for next_key(): `$a` or `$a['b']['c']`, with keys that the code writes.
+        fn place(array: &Expr) -> Option<String> {
+            match array {
+                Expr::Variable(name) => Some(format!("{name}[")),
+                Expr::Index(array, key) if matches!(**key, Expr::Literal(_)) => Some(format!("{}{key:?}[", Self::place(array)?)),
+                _ => None,
+            }
+        }
+
+        /// The key of the next `$array[] =`, when unset() took the last one of the array. It is kept as one more
+        /// variable, whose name no variable of PHP can have, until its place gets another array.
+        fn next_key(&self, array: &Expr) -> Option<i64> {
+            let place = Self::place(array)?;
+            self.locals.iter().find(|(local, _)| local.strip_suffix(NEXT_KEY) == Some(&place)).and_then(|(_, next)| integer(next))
+        }
+
+        fn keep_next_key(&mut self, array: &Expr, next: i64) -> Result<()> {
+            let place = Self::place(array).ok_or("unset() of the last item of an array that has no name")?;
+            self.locals.push((format!("{place}{NEXT_KEY}"), Int(next)));
+            Ok(())
+        }
+
+        /// The array of a place, with something else in it: the next keys of the others stay.
+        fn assign_within(&mut self, array: &Expr, value: Value, changed: Option<&Expr>) -> Result<()> {
+            let mut kept: Vec<(String, Value)> = self.locals.iter().filter(|(local, _)| local.ends_with(NEXT_KEY)).cloned().collect();
+            self.assign(array, value)?;
+            if let Some(changed) = changed.and_then(Self::place) {
+                kept.retain(|(local, _)| !local.starts_with(&changed));
+            }
+            self.locals.retain(|(local, _)| !local.ends_with(NEXT_KEY));
+            self.locals.extend(kept);
+            Ok(())
+        }
+
         fn assign(&mut self, target: &Expr, value: Value) -> Result<()> {
             match target {
                 Expr::Variable(name) if name != "this" => {
+                    self.locals.retain(|(local, _)| !(local.ends_with(NEXT_KEY) && local.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('['))));
                     match self.locals.iter_mut().find(|(local, _)| local == name) {
                         Some(entry) => entry.1 = value,
                         None => self.locals.insert(0, (name.clone(), value)),
@@ -6319,8 +6361,14 @@ pub mod rust_backend {
                         set_property(&current, "storage", storage);
                         return Ok(());
                     }
-                    append(&mut current, value)?;
-                    self.assign(array, current)
+                    match self.next_key(array) {
+                        Some(next) => {
+                            let after = append_key(&current)?;
+                            current.put(if integer(&after) > Some(next) { after } else { Int(next) }, value)?;
+                        }
+                        None => append(&mut current, value)?,
+                    }
+                    self.assign_within(array, current, Some(array))
                 }
                 Expr::Index(array, index) => {
                     let index = self.eval(index)?;
@@ -6334,7 +6382,7 @@ pub mod rust_backend {
                         return Ok(());
                     }
                     put_key(&mut current, index, value)?;
-                    self.assign(array, current)
+                    self.assign_within(array, current, Some(target))
                 }
                 // [$a, $b] = ..., ['name' => $name] = ...: PHP warns of a missing key, which fails the test.
                 Expr::Array(parts) if parts.iter().all(|(_, _, spread)| !spread) && matches!(value, Array(_)) => {
@@ -6719,8 +6767,19 @@ pub mod rust_backend {
                             Expr::Index(base, key) => {
                                 let key = self.eval(key)?;
                                 if let Array(mut items) = self.eval(base)? {
-                                    items.retain(|(existing, _)| !existing.loose_equals(&key).unwrap_or(false));
-                                    self.assign(base, Array(items))?;
+                                    let key = array_key(&key)?;
+                                    let next = match append_key(&Array(items.clone())) {
+                                        Ok(Int(next)) => next,
+                                        _ => return Err("unset() of an array without a next key".into()),
+                                    };
+                                    items.retain(|(existing, _)| !array_key(existing).is_ok_and(|existing| existing == key));
+                                    // PHP doesn't give the number of an item that went to the next one.
+                                    let goes_back = append_key(&Array(items.clone()))? != Int(next);
+                                    let told = self.next_key(base).unwrap_or(next).max(next);
+                                    self.assign_within(base, Array(items), Some(base))?;
+                                    if goes_back || told != next {
+                                        self.keep_next_key(base, told)?;
+                                    }
                                 }
                             }
                             Expr::Variable(_) => self.assign(target, Null)?,

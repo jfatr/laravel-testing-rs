@@ -947,6 +947,14 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ),
     ("-0.0 . $a", "s"),
     ("-$a", "m"),
+    (
+        "(function ($a) { $s = ['x', 'y', 'z']; unset($s['1'], $s[null]); $s[$a] = 1; unset($s[true], $s[$a]); return $s; })($a)",
+        "k",
+    ),
+    (
+        "(function ($a) { unset($a[$b = 1]); unset($a['0']); $a[] = 'n'; $a['z'] = 1; $a[] = 'm'; return $a; })($a)",
+        "l",
+    ),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.
