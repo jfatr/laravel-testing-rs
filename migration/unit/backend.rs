@@ -1863,9 +1863,14 @@ pub mod rust_backend {
         Ok(())
     }
 
+    /// The value that a step gave to `$this->$name`.
+    fn of_this(name: &str) -> Option<Value> {
+        STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()))
+    }
+
     /// `$this->$name` of the test, for a helper.
     pub fn this(name: &str) -> Result<Value> {
-        STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())).ok_or_else(|| format!("$this->{name} has no value yet").into())
+        of_this(name).ok_or_else(|| format!("$this->{name} has no value yet").into())
     }
 
     /// A PHP object of a class of the tests, with these properties: `$fx->admin`, `$fx->leader()`.
@@ -7805,7 +7810,7 @@ pub mod rust_backend {
                     let name = string(&self.eval(member)?)?;
                     let object = if matches!(&**object, Expr::Variable(this) if this == "this") { Object(u64::MAX) } else { self.eval(object)? };
                     if object == Object(u64::MAX) {
-                        return STATE.with_borrow(|state| state.this.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone())).ok_or_else(|| format!("$this->{name} is not set").into());
+                        return of_this(&name).ok_or_else(|| format!("$this->{name} is not set").into());
                     }
                     if object == Null && *nullsafe {
                         return Ok(Null);
@@ -7905,7 +7910,7 @@ pub mod rust_backend {
                         if name == "app" {
                             return Ok(steps::application());
                         }
-                        return match STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())) {
+                        return match of_this(name) {
                             Some(value) => Ok(value),
                             // WithFaker of the test case, or the generator of a factory whose columns this reads.
                             None if name == "faker" => Ok(array!["__faker" => Null]),
@@ -7919,7 +7924,7 @@ pub mod rust_backend {
                         if name == "app" {
                             return Ok(steps::application());
                         }
-                        return STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())).ok_or_else(|| format!("$this->{name} is not set").into());
+                        return of_this(name).ok_or_else(|| format!("$this->{name} is not set").into());
                     }
                     if object == Null && *nullsafe {
                         return Ok(Null);
