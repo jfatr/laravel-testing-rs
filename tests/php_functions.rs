@@ -1337,6 +1337,13 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(function () { $a = [null, 2]; data_fill($a, '*', 1); return $a; })()", Some("[null,2]")),
     ("(function () { $a = ['a' => 5]; data_set($a, 'a.b', 1); return $a; })()", Some(r#"{"a":{"b":1}}"#)),
     ("(function () { $a = [['b' => null], []]; data_fill($a, '*.b', 1); return $a; })()", Some(r#"[{"b":null},{"b":1}]"#)),
+    // max(), min() and avg() give a function the item alone, and filter() takes no path.
+    ("collect([null, 1, 3])->max(fn ($v) => $v ?? 9)", Some("3")),
+    ("collect([null, 1, 3])->min(fn ($v) => $v ?? 0)", Some("0")),
+    ("collect([null, 1, 3])->avg(fn ($v) => $v ?? 5)", Some("3")),
+    ("collect([1, 3])->max(fn ($v, $k) => $k)", None),
+    ("collect([1, 3])->avg(fn ($v, $k) => $k)", None),
+    ("collect([['id' => 1]])->filter('id')", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.

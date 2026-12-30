@@ -11028,6 +11028,11 @@ pub mod rust_backend {
                 Some(path) => model_path(item, &string(path)?.split('.').collect::<Vec<_>>()),
             }
         };
+        // max(), min() and avg() give a function the item without its key.
+        let alone = |entry: &(Value, Value)| match args.first() {
+            Some(function @ Callback(_)) => invoke(function, vec![entry.1.clone()]),
+            path => part(path, entry),
+        };
         let listed = |values: Vec<Value>| Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let same = |a: &Value, b: &Value| loosely_equal(a, b).unwrap_or(a == b);
         // array_diff() and array_intersect() compare what each is as text.
@@ -11112,6 +11117,7 @@ pub mod rust_backend {
                 }
                 Array(items.to_vec())
             }
+            ("filter", [Text(_)]) => return Err("needs PHP (->filter() with the name of a function)".into()),
             ("filter", [] | [_]) => Array(kept(&|entry| Ok(part(chosen, entry)?.truthy()))?),
             ("reject", [Callback(_)]) => Array(kept(&|entry| Ok(!part(chosen, entry)?.truthy()))?),
             ("reject", [value]) => Array(kept(&|(_, item)| Ok(!same(item, value)))?),
@@ -11180,7 +11186,10 @@ pub mod rust_backend {
             ("max" | "min", [] | [_]) => {
                 let mut found = Null;
                 for entry in items {
-                    let value = part(chosen, entry)?;
+                    if name == "max" && entry.1 == Null {
+                        continue;
+                    }
+                    let value = alone(entry)?;
                     let better = if name == "max" { 1 } else { -1 };
                     if value != Null && (found == Null || language::spaceship(&value, &found)? == better) {
                         found = value;

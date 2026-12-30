@@ -2822,7 +2822,10 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {
-                let value = part(args.first().unwrap_or(&Null), entry)?;
+                let value = match args.first() {
+                    Some(function @ Callback(_)) => invoke(function, vec![entry.1.clone()])?,
+                    by => part(by.unwrap_or(&Null), entry)?,
+                };
                 if value != Null {
                     values.push((Int(values.len() as i64), value));
                 }
