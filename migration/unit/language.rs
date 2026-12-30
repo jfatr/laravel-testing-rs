@@ -1635,6 +1635,10 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
 fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let bytes = |at: usize| bytes_of(&args[at]);
     let order = |ordering: std::cmp::Ordering| Int(ordering as i64);
+    // How long each part of the text is.
+    let size = |given: Option<&Value>, other: i64| -> Result<usize> {
+        usize::try_from(given.map_or(Ok(other), int_of)?).ok().filter(|size| *size > 0).ok_or_else(|| format!("{name}() of this length, which throws").into())
+    };
     // Where a part is, after an offset that counts from the end when it is negative.
     let position = |haystack: &[u8], needle: &[u8], offset: Option<&Value>| -> Result<Value> {
         let offset = offset.map_or(Ok(0), int_of)?;
@@ -1712,15 +1716,13 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Text([fill(before), value.concat(), fill(missing - before)].concat())
         }
         ("str_split", [_, rest @ ..]) if rest.len() <= 1 => {
-            let size = usize::try_from(rest.first().map_or(Ok(1), int_of)?).ok().filter(|size| *size > 0).ok_or("str_split() of this length, which throws")?;
-            listed(bytes(0)?.chunks(size).map(|part| Text(part.to_vec())))
+            listed(bytes(0)?.chunks(size(rest.first(), 1)?).map(|part| Text(part.to_vec())))
         }
         ("mb_str_split", [value, rest @ ..]) if rest.len() <= 1 => {
-            let size = usize::try_from(rest.first().map_or(Ok(1), int_of)?).ok().filter(|size| *size > 0).ok_or("mb_str_split() of this length, which throws")?;
-            listed(utf8(value)?.chars().collect::<Vec<_>>().chunks(size).map(|part| text(&part.iter().collect::<String>())))
+            listed(utf8(value)?.chars().collect::<Vec<_>>().chunks(size(rest.first(), 1)?).map(|part| text(&part.iter().collect::<String>())))
         }
         ("chunk_split", [_, rest @ ..]) if rest.len() <= 2 => {
-            let size = usize::try_from(rest.first().map_or(Ok(76), int_of)?).ok().filter(|size| *size > 0).ok_or("chunk_split() of this length, which throws")?;
+            let size = size(rest.first(), 76)?;
             let end = rest.get(1).map_or(Ok(b"\r\n".to_vec()), bytes_of)?;
             let value = bytes(0)?;
             if value.is_empty() {
@@ -1804,7 +1806,8 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         // Each search of a list, in every text of another one.
         ("str_replace" | "str_ireplace", [search, replace, Array(subjects)]) => Array(subjects.iter().map(|(key, subject)| Ok((key.clone(), super::function(name, vec![search.clone(), replace.clone(), subject.clone()])?))).collect::<Result<_>>()?),
-        ("str_ireplace", [Array(searches), replace, subject]) => {
+        // Each search of a list, one after another, with its replacement.
+        ("str_ireplace" | "preg_replace", [Array(searches), replace, subject]) => {
             let mut subject = subject.clone();
             for (index, (_, search)) in searches.iter().enumerate() {
                 let replacement = match replace {
@@ -1953,17 +1956,6 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             out.extend(&subject[at..]);
             Text(out)
-        }
-        ("preg_replace", [Array(patterns), replacement, subject]) => {
-            let mut subject = subject.clone();
-            for (index, (_, pattern)) in patterns.iter().enumerate() {
-                let replacement = match replacement {
-                    Array(replacements) => replacements.get(index).map_or_else(|| text(""), |(_, value)| value.clone()),
-                    other => other.clone(),
-                };
-                subject = super::function(name, vec![pattern.clone(), replacement, subject])?;
-            }
-            subject
         }
         _ => return Ok(None),
     }))
