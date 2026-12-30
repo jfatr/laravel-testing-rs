@@ -2804,15 +2804,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         ("newModel", []) => return unsaved(own, Vec::new()),
         ("getRawAttributes", [_]) => return all_of(own, &states, &relations, &Null, Vec::new(), Made::Columns),
         ("callAfterCreating", [models, parent]) => {
-            for (_, model) in array_items(models.clone()) {
-                for (_, state) in array_items(states.clone()) {
-                    if let [(_, kind), (_, function)] = array_items(state).as_slice() {
-                        if *kind == text("after") {
-                            invoke(function, vec![model.clone(), parent.clone()])?;
-                        }
-                    }
-                }
-            }
+            items_of(models).iter().try_for_each(|made| after_creating(&states, made, parent))?;
             return Ok(Null);
         }
         ("make" | "makeOne", given) if given.len() <= 1 => {
@@ -2887,15 +2879,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             return Ok(Array(columns.iter().map(|(column, _)| Ok((text(column), model_property(&made, column)?))).collect::<Result<_>>()?));
         }
         ("callAfterCreating", [models, ..]) => {
-            for (_, made) in array_items(models.clone()) {
-                for (_, state) in array_items(states.clone()) {
-                    if let [(_, kind), (_, function)] = array_items(state).as_slice() {
-                        if *kind == text("after") {
-                            invoke(function, vec![made.clone(), Null])?;
-                        }
-                    }
-                }
-            }
+            items_of(models).iter().try_for_each(|made| after_creating(&states, made, &Null))?;
             return Ok(Null);
         }
         (magic, given) if (magic.starts_with("has") || magic.starts_with("for")) && magic.len() > 3 => {
@@ -2916,6 +2900,18 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         _ => return Err(format!("{}::factory()->{name}()", short(&class)).into()),
     }
     Ok(array!["__factory" => list![class.as_str(), states, relations, count]])
+}
+
+/// Calls the functions of `->afterCreating()` with a row that the factory made.
+fn after_creating(states: &Value, made: &Value, parent: &Value) -> Result<()> {
+    for state in items_of(states) {
+        if let [kind, function] = items_of(&state).as_slice() {
+            if *kind == text("after") {
+                invoke(function, vec![made.clone(), parent.clone()])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 enum Relation {
@@ -3040,13 +3036,7 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
                 _ => return Err(format!("needs PHP (->has() through {name} of {})", short(info.class)).into()),
             }
         }
-        for state in items_of(states) {
-            if let [kind, function] = items_of(&state).as_slice() {
-                if *kind == text("after") {
-                    invoke(function, vec![made.clone(), Null])?;
-                }
-            }
-        }
+        after_creating(states, &made, &Null)?;
         Ok(made)
     };
     Ok(match count {
