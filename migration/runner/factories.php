@@ -52,6 +52,22 @@ function rustString(string $value): string
     return '"'.addcslashes($value, "\"\\\n\r\t").'"';
 }
 
+const PLAIN_JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION;
+
+/** @return iterable<SplFileInfo> the PHP files of a folder and of those inside it. */
+function phpFiles(string $directory): iterable
+{
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS)) as $file) {
+        if ($file->getExtension() === 'php') yield $file;
+    }
+}
+
+/** Whether the class of a call or a property is written `self` or `static`. */
+function isSelf(Node $class): bool
+{
+    return $class instanceof Node\Name && in_array(strtolower($class->toString()), ['self', 'static'], true);
+}
+
 /** A tuple of texts: a row of a table of factories.rs, or a part of one. */
 function rustTuple(string ...$values): string
 {
@@ -179,19 +195,19 @@ final class FactoryTranslator
                     return new E\FuncCall(new Node\Name('fake'));
                 }
                 if ($node instanceof E\Variable && $node->name === 'this') return new E\Variable($this->self);
-                if ($node instanceof E\StaticCall && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true)) {
+                if ($node instanceof E\StaticCall && isSelf($node->class)) {
                     return $this->class === null ? new E\MethodCall(new E\Variable($this->self), $node->name, $node->args)
                         : new E\StaticCall(new Node\Name\FullyQualified($this->class), $node->name, $node->args);
                 }
-                if ($this->class !== null && $node instanceof E\New_ && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true))
+                if ($this->class !== null && $node instanceof E\New_ && isSelf($node->class))
                     $node->class = new Node\Name\FullyQualified($this->class);
-                if ($this->keeps !== null && $node instanceof E\StaticPropertyFetch && $node->name instanceof Node\VarLikeIdentifier && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true)) {
+                if ($this->keeps !== null && $node instanceof E\StaticPropertyFetch && $node->name instanceof Node\VarLikeIdentifier && isSelf($node->class)) {
                     return new E\StaticPropertyFetch(new Node\Name\FullyQualified($this->keeps), $node->name);
                 }
                 if ($node instanceof E\StaticPropertyFetch && !($this->keeps !== null && $node->class instanceof Node\Name && $node->class->toString() === $this->keeps) || $node instanceof E\Yield_ ||
                     $node instanceof Node\Name && strtolower($node->toString()) === 'parent') $this->whole = false;
                 if (!$node instanceof E\ClassConstFetch) return null;
-                if ($this->class !== null && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true))
+                if ($this->class !== null && isSelf($node->class))
                     $node->class = new Node\Name\FullyQualified($this->class);
                 return $this->constants->written($node);
             }
@@ -224,7 +240,7 @@ final class FactoryTranslator
                     return new E\FuncCall(new Node\Name('fake'));
                 }
                 if (($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch || $node instanceof E\StaticPropertyFetch) &&
-                    $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true)) $node->class = new Node\Name\FullyQualified($this->class);
+                    isSelf($node->class)) $node->class = new Node\Name\FullyQualified($this->class);
                 // parent::method() is that of the class it extends, on the same object.
                 if ($node instanceof E\StaticCall && $this->parent && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent') $node->class = new Node\Name\FullyQualified($this->parent);
                 return $node instanceof E\ClassConstFetch ? $this->constants->written($node) : null;
@@ -572,7 +588,7 @@ function placed(Illuminate\Database\Eloquent\Model $model): string
 /** Whether PHP calls a method of its own class by `self::` or `static::`, which a column alone doesn't know. */
 function callsItself(?Node $node): bool
 {
-    return $node !== null && (new PhpParser\NodeFinder)->findFirst($node, static fn (Node $inner) => $inner instanceof E\StaticCall && $inner->class instanceof Node\Name && in_array(strtolower($inner->class->toString()), ['self', 'static'], true)) !== null;
+    return $node !== null && (new PhpParser\NodeFinder)->findFirst($node, static fn (Node $inner) => $inner instanceof E\StaticCall && isSelf($inner->class)) !== null;
 }
 
 /**
@@ -640,8 +656,7 @@ if (is_dir($directory)) {
 
 // The models: every Eloquent model of app/, the factories' models and Sanctum's tokens.
 $classes = array_keys($factories);
-foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/app', FilesystemIterator::SKIP_DOTS)) as $file) {
-    if ($file->getExtension() !== 'php') continue;
+foreach (phpFiles($root.'/app') as $file) {
     $source = file_get_contents($file->getPathname());
     if (!preg_match('/^namespace\s+([^;]+);/m', $source, $namespace) ||
         !preg_match('/^(?:final\s+|abstract\s+|readonly\s+)*(class|enum)\s+(\w+)/m', $source, $declared)) continue;
@@ -650,8 +665,7 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/ap
 // The classes of the tests' own, for their constants, and the models of packages that the tests import.
 $testSources = '';
 $testClasses = [];
-if (is_dir($root.'/tests')) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests', FilesystemIterator::SKIP_DOTS)) as $file) {
-    if ($file->getExtension() !== 'php') continue;
+if (is_dir($root.'/tests')) foreach (phpFiles($root.'/tests') as $file) {
     $source = file_get_contents($file->getPathname());
     $testSources .= $source;
     preg_match_all('/^use\s+([\w\\\\]+)(?:\s+as\s+\w+)?;/m', $source, $imports);
@@ -670,9 +684,7 @@ if (is_dir($root.'/tests')) foreach (new RecursiveIteratorIterator(new Recursive
 // The listeners and the methods of the models ask the enums too.
 foreach (['Models', 'Observers', 'Providers'] as $directory) {
     if (!is_dir("$root/app/$directory")) continue;
-    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/app/$directory", FilesystemIterator::SKIP_DOTS)) as $file) {
-        if ($file->getExtension() === 'php') $testSources .= file_get_contents($file->getPathname());
-    }
+    foreach (phpFiles("$root/app/$directory") as $file) $testSources .= file_get_contents($file->getPathname());
 }
 // What the bell of a user has.
 if (is_dir($root.'/app')) $classes[] = Illuminate\Notifications\DatabaseNotification::class;
@@ -714,7 +726,7 @@ foreach ($classes as $class) {
                 $value = $constant->getValue();
                 if (!is_scalar($value) && $value !== null && !(is_array($value) && array_filter($value, fn ($item) => !is_scalar($item) && $item !== null) === [])) continue;
                 // Bytes that are no text, and INF: JSON doesn't keep them.
-                $json = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION);
+                $json = json_encode($value, PLAIN_JSON);
                 if ($json !== false) $enums[] = [$class, $constant->getName(), $json];
             }
         }
@@ -837,7 +849,7 @@ foreach ($models as $class => $info) {
         foreach ((new ReflectionClass($factoryClass))->getDefaultProperties() as $name => $value) {
             $property = new ReflectionProperty($factoryClass, $name);
             if ($property->isStatic() && $property->isDefault() && plainValue($value) && !str_starts_with($property->getDeclaringClass()->getName(), 'Illuminate\\'))
-                $factoryStatics .= '    '.rustTuple(class_basename($factoryClass)."::\$$name", json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).",\n";
+                $factoryStatics .= '    '.rustTuple(class_basename($factoryClass)."::\$$name", json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).",\n";
         }
         foreach (factoryMethods($factoryClass, $node, $root, $parser) as $name => $method) {
             if ($name === 'definition' || $name === 'create') continue;
@@ -1108,7 +1120,7 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
             if ($property->hasDefaultValue) {
                 $value = $property->defaultValue instanceof BackedEnum ? $property->defaultValue->value : $property->defaultValue;
                 if ($value instanceof Spatie\LaravelData\Optional) $default = 'Some("optional")';
-                elseif (plainValue($value)) $default = 'Some('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).')';
+                elseif (plainValue($value)) $default = 'Some('.rustString(json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).')';
                 else $gaps[] = "the default of $property->name";
             }
             $properties[] = '('.rustString($property->name).', &['.implode(', ', array_map(rustString(...), $types)).'], '.($property->type->isOptional ? 'true' : 'false').', '.($property->type->isNullable ? 'true' : 'false').", $default)";
@@ -1292,7 +1304,7 @@ function testCase(string $class, array $testClasses): ?array
         foreach ($type->getDefaultProperties() as $name => $value) {
             $property = $type->getProperty($name);
             if ($property->isStatic() || !$property->hasDefaultValue() || !isset($testClasses[$property->getDeclaringClass()->getName()]) || !plainValue($value)) continue;
-            $properties[$name] = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
+            $properties[$name] = json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR);
         }
         return [$order, $properties];
     } catch (Throwable) {
@@ -1333,16 +1345,15 @@ function testUses(string $root, array $testClasses, PhpParser\Parser $parser, Fa
     $found = ['constants' => $carbon ? ['the version of Carbon' => (string) $carbon] : [], 'signatures' => [], 'exceptions' => [], 'classes' => []];
     if (!is_dir($root.'/tests')) return $found;
     $finder = new PhpParser\NodeFinder;
-    $json = static fn (mixed $value): string|false => plainValue($value) ? json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION) : false;
+    $json = static fn (mixed $value): string|false => plainValue($value) ? json_encode($value, PLAIN_JSON) : false;
     $exception = static function (string $class) use (&$found): void {
         if (!class_exists($class) || !is_subclass_of($class, Throwable::class)) return;
         $constructor = (new ReflectionClass($class))->getConstructor()?->getDeclaringClass()->getName();
         $found['exceptions'][ltrim($class, '\\')] = [[...array_values(class_parents($class)), ...array_values(class_implements($class))], in_array($constructor, [Exception::class, Error::class], true)];
     };
-    $files = iterator_to_array(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests', FilesystemIterator::SKIP_DOTS)), false);
+    $files = iterator_to_array(phpFiles($root.'/tests'), false);
     usort($files, static fn ($a, $b) => strcmp($a->getPathname(), $b->getPathname()));
     foreach ($files as $file) {
-        if ($file->getExtension() !== 'php') continue;
         try {
             // Nothing asks for the tests again, and the trees of all of them take most of the memory.
             $tree = str_ends_with($file->getFilename(), 'Test.php') ? tree($file->getPathname(), $parser) : parsed($file->getPathname(), $parser);
@@ -1499,8 +1510,8 @@ function mcpServers(string $root): array
         $class = (new ReflectionFunction($closure))->getStaticVariables()['serverClass'] ?? null;
         if (is_string($class)) $servers[ltrim($class, '\\')] = $route->uri();
     }
-    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/app', FilesystemIterator::SKIP_DOTS)) as $file) {
-        if ($file->getExtension() !== 'php' || !preg_match('/^namespace\s+([^;]+);/m', $source = (string) file_get_contents($file->getPathname()), $namespace) ||
+    foreach (phpFiles($root.'/app') as $file) {
+        if (!preg_match('/^namespace\s+([^;]+);/m', $source = (string) file_get_contents($file->getPathname()), $namespace) ||
             !preg_match('/^(?:final\s+|readonly\s+)*class\s+(\w+)/m', $source, $declared)) continue;
         $class = $namespace[1].'\\'.$declared[1];
         try {
@@ -1609,7 +1620,7 @@ function enumMethods(string $class, array $called): array
                 foreach ($method->isStatic() ? [null] : $class::cases() as $case) {
                     $value = $plain($method->invoke($case));
                     if (!plainValue($value) || $method->isStatic() && $value !== $plain($method->invoke($case))) continue 3;
-                    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR;
+                    $flags = PLAIN_JSON | JSON_THROW_ON_ERROR;
                     $answers[$language][] = [json_encode($case?->value, $flags), json_encode($value, $flags)];
                 }
             }
@@ -1700,7 +1711,7 @@ function methodParameters(?ReflectionMethod $method): array
 {
     $params = [];
     foreach ($method?->getParameters() ?? [] as $param) {
-        $default = $param->isDefaultValueAvailable() ? json_encode($param->getDefaultValue(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION) : '';
+        $default = $param->isDefaultValueAvailable() ? json_encode($param->getDefaultValue(), PLAIN_JSON) : '';
         $type = $param->getType();
         $params[] = [$param->getName(), (string) $default, $type instanceof ReflectionNamedType ? $type->getName() : ''];
     }
@@ -1844,7 +1855,7 @@ function modelProperties(string $class): array
     $defaults = (new ReflectionClass($class))->getDefaultProperties();
     foreach ((new ReflectionClass($class))->getProperties() as $property) {
         if ($property->isStatic() || property_exists(Illuminate\Database\Eloquent\Model::class, $property->name) || !str_starts_with((string) $property->getDeclaringClass()->getFileName(), app_path().'/')) continue;
-        $json = json_encode($defaults[$property->name] ?? null, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION);
+        $json = json_encode($defaults[$property->name] ?? null, PLAIN_JSON);
         if ($json !== false && (!$property->hasType() || array_key_exists($property->name, $defaults))) $found[$property->name] = preg_match('/\$this->'.preg_quote($property->name, '/').'\b/', $setterSource) ? '' : $json;
     }
     return $found;
