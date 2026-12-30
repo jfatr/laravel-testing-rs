@@ -1384,6 +1384,11 @@ function calledWith(E\CallLike $node, array $named, array $models): array
         }
         if (($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) && $node->name instanceof Node\Identifier) {
             $method = $node->name->toString();
+            // `resolve(Search::class)->find(term: 'x')`: a service that the application makes.
+            $made = $node->var instanceof E\FuncCall && $node->var->name instanceof Node\Name && in_array($node->var->name->getLast(), ['resolve', 'app'], true) ? ($node->var->args[0]->value ?? null) : null;
+            if ($made instanceof E\ClassConstFetch && $made->class instanceof Node\Name && method_exists($made->class->toString(), $method)) {
+                return [$short($made->class->toString()).'::'.$method => new ReflectionMethod($made->class->toString(), $method)];
+            }
             foreach ([Illuminate\Database\Eloquent\Builder::class, Illuminate\Database\Query\Builder::class, Illuminate\Database\Eloquent\Model::class, Illuminate\Support\Collection::class, Illuminate\Http\Client\PendingRequest::class,
                 Illuminate\Testing\TestResponse::class, Illuminate\Http\Testing\FileFactory::class, Illuminate\Database\Eloquent\Factories\Factory::class, Illuminate\Support\Stringable::class, Illuminate\Filesystem\FilesystemAdapter::class] as $class) {
                 if (!method_exists($class, $method)) continue;

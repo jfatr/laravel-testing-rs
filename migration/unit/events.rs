@@ -446,7 +446,7 @@ fn tell(read: &Read) {
     let classes = std::mem::take(&mut known(read).classes);
     for class in classes {
         let told = info(&class).and_then(|info| {
-            let rows = without(&["retrieved"], || php("$class::query()->withoutGlobalScopes()->get()", vec![text(&class)]))?;
+            let rows = without(&["retrieved"], || php(&format!("\\{class}::query()->withoutGlobalScopes()->get()"), Vec::new()))?;
             for (_, row) in array_items(rows) {
                 fire(info, "retrieved", &row, false)?;
             }

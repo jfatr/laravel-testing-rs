@@ -12,7 +12,8 @@ fn has_helpers(class: &str) -> bool {
     info(class).is_err() && crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method))
 }
 
-/// Notes what a property of an object is: a case of an enum, as the object of a helper says in its `enums`: [name => class].
+/// Notes what a property of an object is: a case of an enum or a date, as the object of a helper says in its `enums`:
+/// [name => class, name => `datetime`].
 pub fn reads(class: &str, properties: &[(String, Value)], name: &str) {
     // When a job is to run is a date, as whoever sent it gave it.
     if name == "delay" && class.contains("\\Jobs\\") && matches!(property(properties, name), Text(_)) {
@@ -20,7 +21,9 @@ pub fn reads(class: &str, properties: &[(String, Value)], name: &str) {
     }
     let class = properties.iter().find(|(key, _)| key == "enums").and_then(|(_, enums)| enums.plain_entry(&text(name)).cloned());
     if let (Some(Text(class)), value) = (class, property(properties, name)) {
-        data::objects::read(Some(&format!("enum:{}", String::from_utf8_lossy(&class))), value);
+        let class = String::from_utf8_lossy(&class);
+        let cast = if class == "datetime" { class.into_owned() } else { format!("enum:{class}") };
+        data::objects::read(Some(&cast), value);
     }
 }
 

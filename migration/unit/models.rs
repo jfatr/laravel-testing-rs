@@ -3657,6 +3657,11 @@ pub mod objects {
             Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
             Expr::Property(..) => last(),
+            // `(fn () => $this->type)->call($notification)`: what the closure reads.
+            Expr::Method(function, name, ..) if name == "call" && matches!(&**function, Expr::Lambda(..)) => match &**function {
+                Expr::Lambda(_, body) => return kind_of(body, value),
+                _ => return None,
+            },
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
             Expr::Method(..) if is_array && ANSWERED.with_borrow(|answered| answered.contains(value)) => Kind::Plain,

@@ -140,6 +140,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("app", []) => application(),
         ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
+        ("resolve" | "app", [Text(class)]) if *class == b"auth" => object(AUTH, Vec::new()),
         ("pathinfo", [path]) => {
             let parts = path_parts(&string(path)?);
             Array(["dirname", "basename", "extension", "filename"].into_iter().zip(parts).filter_map(|(name, part)| part.map(|part| (text(name), text(&part)))).collect())
@@ -526,7 +527,7 @@ fn locale(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("getLocale" | "currentLocale", []) => match STATE.with_borrow(|state| state.locale.clone()).or_else(crate::browser_data::locale) {
             Some(locale) => text(&locale),
-            None => read_config("app.locale", None)?,
+            None => text(&current_locale()),
         },
         ("isLocale", [locale]) => Bool(self::locale("getLocale", &[])?.as_ref() == Some(locale)),
         _ => return Ok(None),

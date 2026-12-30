@@ -2002,6 +2002,11 @@ impl Application {
             let value = if matches!(value, Text(_) | Int(_)) {
                 value
             } else {
+                #[cfg(rust_backend)]
+                {
+                    text(&crate::rust_backend::string(&value)?)
+                }
+                #[cfg(not(rust_backend))]
                 self.call((1 << 62) | 5, vec![value])?
             };
             out.extend(value.concat_bytes()?);

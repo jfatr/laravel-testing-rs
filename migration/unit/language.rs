@@ -347,7 +347,9 @@ pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Val
         if super::seeders::is_framework(parent) {
             continue;
         }
-        if !matches!(parent.trim_start_matches('\\'), "Stringable" | "JsonSerializable" | "Countable") && class_of(parent)?.is_none() {
+        // The double of a class whose helper `Converter::instance` tells the application in Rust to answer as it does.
+        let doubled = super::rust_backend::helper(&format!("{}::instance", short(parent))).is_some();
+        if !doubled && !matches!(parent.trim_start_matches('\\'), "Stringable" | "JsonSerializable" | "Countable") && class_of(parent)?.is_none() {
             return Err(format!("a class of the test that is a {}: a PHP class", short(parent)).into());
         }
     }
