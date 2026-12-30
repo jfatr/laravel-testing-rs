@@ -268,7 +268,7 @@ fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Options {
     phase: String,
     config_path: PathBuf,
@@ -339,30 +339,7 @@ fn options(args: &[String]) -> Result<Options> {
     let mut o = Options {
         phase,
         config_path: "laravel-testing.toml".into(),
-        output: None,
-        workers: None,
-        jobs: None,
-        cache: None,
-        timings: None,
-        report: None,
-        only: Vec::new(),
-        failed: false,
-        failures: None,
-        tia: false,
-        changed: None,
-        tia_map: None,
-        tia_record: false,
-        tia_granularity: None,
-        timeout: None,
-        retries: 0,
-        shard: None,
-        split: None,
-        fixed_timings: false,
-        shuffle: false,
-        seed: None,
-        order: None,
-        cases: Cases::new(),
-        victim: None,
+        ..Options::default()
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -374,20 +351,15 @@ fn options(args: &[String]) -> Result<Options> {
             o.only.push(flag.clone());
             continue;
         }
-        if flag == "--failed" {
-            o.failed = true;
-            continue;
-        }
-        if flag == "--shuffle" {
-            o.shuffle = true;
-            continue;
-        }
-        if flag == "--tia" {
-            o.tia = true;
-            continue;
-        }
-        if flag == "--tia-record" {
-            o.tia_record = true;
+        let switch = match flag.as_str() {
+            "--failed" => Some(&mut o.failed),
+            "--shuffle" => Some(&mut o.shuffle),
+            "--tia" => Some(&mut o.tia),
+            "--tia-record" => Some(&mut o.tia_record),
+            _ => None,
+        };
+        if let Some(switch) = switch {
+            *switch = true;
             continue;
         }
         let value = it
