@@ -339,10 +339,16 @@ pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option
         .filter(|header| header.as_ref().is_ok_and(|header| !header.is_empty()) || header.is_err())
         .chain(wrapped(rows).iter().map(row))
         .collect::<Result<Vec<_>>>()?;
-    if tables.contains(&wanted) {
+    // Laravel expects each line once, after the one before; a line that it doesn't expect is no failure.
+    let has = |table: &Vec<Vec<String>>| {
+        let mut printed = table.iter();
+        let times = |rows: &Vec<Vec<String>>, row: &Vec<String>| rows.iter().filter(|other| *other == row).count();
+        wanted.iter().all(|row| printed.any(|other| other == row) && times(table, row) == times(&wanted, row))
+    };
+    if tables.iter().any(has) {
         return Ok(None);
     }
-    // The first that no table has or, when all are there, the first of the table that is another.
+    // The first that no table has or, when all are there, the first of a table in another order.
     let absent = wanted.iter().find(|row| !tables.iter().flatten().any(|printed| printed == *row));
     Ok(absent.or(wanted.first()).cloned())
 }

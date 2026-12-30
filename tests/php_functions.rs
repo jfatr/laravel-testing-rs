@@ -1846,15 +1846,15 @@ fn a_row_of_a_table_is_told_by_its_cells() {
             Some(vec!["Ana B".to_owned()])
         );
     }
-    // Every row, in its order and no other.
+    // Each row once and in its order; the table can have others.
     let rows = "| N |\n+---+\n| 1 |\n| 2 |\n| 3 |";
     let missing = |rows_wanted: Value| {
         rust_backend::answers::missing_row(rows, &list!["N"], &rows_wanted).unwrap()
     };
     assert_eq!(missing(list![list![1], list![2], list![3]]), None);
+    assert_eq!(missing(list![list![1], list![3]]), None);
     for wanted in [
         list![list![2], list![1], list![3]],
-        list![list![1], list![2]],
         list![list![1], list![2], list![3], list![3]],
     ] {
         assert!(missing(wanted).is_some());
