@@ -33,6 +33,12 @@ pub mod rust_backend {
         include!("laravel_data.rs");
     }
 
+    /// The doubles of Mockery.
+    pub mod doubles {
+        use super::*;
+        include!("doubles.rs");
+    }
+
     /// The console, the files, the queries and the MCP server of the application, as the steps ask for them.
     #[cfg(rust_data)]
     pub mod steps {
@@ -1233,6 +1239,10 @@ pub mod rust_backend {
         pub held: facades::Held,
         /// Whether Http::fake() answers some addresses already.
         pub http_patterns: bool,
+        /// `$this->withoutExceptionHandling()`.
+        unhandled: bool,
+        /// The classes that the test bound to something of its own.
+        doubles: Vec<String>,
         /// What the models keep of their events, and the listeners of the test.
         pub events: events::Memory,
         /// The rows of a pivot that came with a model: the model, the name of the pivot and what it has.
@@ -1720,6 +1730,10 @@ pub mod rust_backend {
         #[cfg(not(php_application))]
         if let Some(language) = language.map(|language| string(&language)).transpose()? {
             STATE.with_borrow_mut(|state| state.locale = Some(language));
+        }
+        // PHP throws what the handler would have written as this response.
+        if status >= 400 && STATE.with_borrow(|state| state.unhandled) {
+            return Err(format!("needs PHP ($this->withoutExceptionHandling(): what the application throws, whose response is a {status})").into());
         }
         let parts = list![Int(status), Array(headers), Text(body)];
         Response::remember(id, parts)?;
@@ -6846,6 +6860,7 @@ pub mod rust_backend {
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
             ("resolve" | "app", [Text(class)]) => {
+                doubles::unbound()?;
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.
@@ -7373,6 +7388,9 @@ pub mod rust_backend {
         if let Some(value) = facades::static_call(class, name, &args)? {
             return Ok(value);
         }
+        if let Some(value) = doubles::static_call(class, name, &args)? {
+            return Ok(value);
+        }
         if let Some(value) = laravel_data::static_call(class, name, &args)? {
             return Ok(value);
         }
@@ -7594,6 +7612,9 @@ pub mod rust_backend {
             _ => {
                 if let Some(helper) = helper(&format!("{}::{name}", short(class))) {
                     return helper(args);
+                }
+                if let ("Event", "fake" | "fakeExcept") = (facade(class), name) {
+                    return events::fake(name, &args);
                 }
                 #[cfg(rust_data)]
                 if let Some(value) = data::own_static(class, name, &args)? {
@@ -9227,6 +9248,15 @@ pub mod rust_backend {
         if let Some(value) = language::method(target, name, &args)? {
             return Ok(value);
         }
+        if let Some(value) = doubles::method(target, name, &args)? {
+            return Ok(value);
+        }
+        // What the project has for one of its services comes first.
+        if helper(&format!("TestCase::{name}")).is_none() {
+            if let Some(value) = doubles::bound(target, name, &args)? {
+                return Ok(value);
+            }
+        }
         if let Some(value) = laravel_data::method(target, name, &args)? {
             return Ok(value);
         }
@@ -9335,6 +9365,10 @@ pub mod rust_backend {
                 ("travelBack", []) => {
                     app()?.travel_back();
                     Null
+                }
+                ("withoutExceptionHandling", []) | ("withExceptionHandling", []) => {
+                    STATE.with_borrow_mut(|state| state.unhandled = name == "withoutExceptionHandling");
+                    target.clone()
                 }
                 // $this->jsonApi('posts'): a JSON:API request, built until its method names the URI.
                 ("jsonApi", rest) if rest.len() <= 1 => array!["__jsonapi" => list![list![], list![], Null, Null, rest.first().cloned().unwrap_or(Null)]],

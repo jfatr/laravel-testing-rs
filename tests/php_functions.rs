@@ -72,7 +72,13 @@ mod factories {
             &[
                 ("rate", &["float"], true, false, None),
                 ("name", &["string"], true, true, None),
-                ("status", &["App\\Enums\\Status"], false, false, Some("\"open\"")),
+                (
+                    "status",
+                    &["App\\Enums\\Status"],
+                    false,
+                    false,
+                    Some("\"open\""),
+                ),
                 ("most", &["int"], false, true, None),
                 ("tags", &["array"], true, false, Some("optional")),
                 ("inner", &["App\\Data\\Inner"], true, true, Some("null")),
@@ -1971,18 +1977,48 @@ fn evaluated_json(code: &str) -> std::result::Result<String, String> {
 
 #[test]
 fn a_data_class_takes_and_gives_what_the_package_does() {
-    let of = |given: &str| evaluated_json(&format!("\\App\\Data\\Limits::from({given})->toArray()"));
+    let of =
+        |given: &str| evaluated_json(&format!("\\App\\Data\\Limits::from({given})->toArray()"));
     // What nobody gives is null, its default, or nothing at all when it is Optional; an unknown key goes away.
-    assert_eq!(of("['other' => 1]").unwrap(), r#"{"status":"open","most":null,"inner":null}"#);
-    assert_eq!(of("['rate' => 2, 'name' => 7, 'most' => '5', 'status' => 'done', 'tags' => ['a']]").unwrap(), r#"{"rate":2,"name":"7","status":"done","most":5,"tags":["a"],"inner":null}"#);
-    assert_eq!(of("['inner' => ['city' => 'Lugo']]").unwrap(), r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#);
-    for refused in ["['rate' => null]", "['status' => 'gone']", "['most' => 'many']", "['inner' => []]"] {
+    assert_eq!(
+        of("['other' => 1]").unwrap(),
+        r#"{"status":"open","most":null,"inner":null}"#
+    );
+    assert_eq!(
+        of("['rate' => 2, 'name' => 7, 'most' => '5', 'status' => 'done', 'tags' => ['a']]")
+            .unwrap(),
+        r#"{"rate":2,"name":"7","status":"done","most":5,"tags":["a"],"inner":null}"#
+    );
+    assert_eq!(
+        of("['inner' => ['city' => 'Lugo']]").unwrap(),
+        r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#
+    );
+    for refused in [
+        "['rate' => null]",
+        "['status' => 'gone']",
+        "['most' => 'many']",
+        "['inner' => []]",
+    ] {
         let why = of(refused).unwrap_err();
         assert!(!why.contains("needs PHP"), "{refused}: {why}");
     }
-    assert!(evaluated_json("\\App\\Data\\Strange::from([])").unwrap_err().contains("needs PHP"));
-    assert!(evaluated_json("\\App\\Data\\Inner::from(['city' => 'a'])->toArray()").unwrap_err().contains("needs PHP"));
-    assert_eq!(evaluated_json("\\App\\Data\\Limits::from([])->rate instanceof \\Spatie\\LaravelData\\Optional").unwrap(), "true");
+    assert!(
+        evaluated_json("\\App\\Data\\Strange::from([])")
+            .unwrap_err()
+            .contains("needs PHP")
+    );
+    assert!(
+        evaluated_json("\\App\\Data\\Inner::from(['city' => 'a'])->toArray()")
+            .unwrap_err()
+            .contains("needs PHP")
+    );
+    assert_eq!(
+        evaluated_json(
+            "\\App\\Data\\Limits::from([])->rate instanceof \\Spatie\\LaravelData\\Optional"
+        )
+        .unwrap(),
+        "true"
+    );
 }
 
 #[test]
@@ -1992,12 +2028,27 @@ fn faker_gives_what_its_arguments_ask_for() {
             ("count(fake()->words(4))", "4"),
             ("is_string(fake()->words(2, true))", "true"),
             ("strlen(fake()->text(20)) <= 20", "true"),
-            ("preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))", "1"),
-            ("preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))", "1"),
-            ("\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3", "true"),
+            (
+                "preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))",
+                "1",
+            ),
+            (
+                "preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))",
+                "1",
+            ),
+            (
+                "\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3",
+                "true",
+            ),
             ("strlen((string) fake()->randomNumber(9, true))", "9"),
-            ("in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)", "true"),
-            ("count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))", "3"),
+            (
+                "in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)",
+                "true",
+            ),
+            (
+                "count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))",
+                "3",
+            ),
             ("strlen(fake()->iban('ES'))", "24"),
         ] {
             assert_eq!(evaluated_json(code), Ok(expected.to_owned()), "{code}");
@@ -2008,7 +2059,45 @@ fn faker_gives_what_its_arguments_ask_for() {
 #[test]
 fn a_class_of_the_application_is_not_the_facade_of_its_name() {
     use rust_backend::facade;
-    assert_eq!(facade("Illuminate\\Support\\Facades\\Notification"), "Notification");
+    assert_eq!(
+        facade("Illuminate\\Support\\Facades\\Notification"),
+        "Notification"
+    );
     assert_eq!(facade("\\Notification"), "Notification");
-    assert_eq!(facade("\\App\\Models\\Misc\\Notification"), "App\\Models\\Misc\\Notification");
+    assert_eq!(
+        facade("\\App\\Models\\Misc\\Notification"),
+        "App\\Models\\Misc\\Notification"
+    );
+}
+
+#[test]
+fn a_double_is_an_object_until_somebody_has_to_call_it() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    for made in [
+        "\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send')->with(\\Mockery::any())->andReturn(true)",
+        "\\Mockery::spy('App\\Services\\Mailer', fn ($mock) => $mock->shouldReceive('send')->andReturnNull())->shouldNotHaveReceived('send')",
+        "\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send')->never()",
+        "\\Mockery::close()",
+    ] {
+        run(made).unwrap();
+    }
+    for asks in [
+        "->shouldReceive('send')->once()",
+        "->shouldHaveReceived('send')",
+        "->send()",
+        "->expects('send')",
+    ] {
+        let why = run(&format!("\\Mockery::spy('App\\Services\\Mailer'){asks}")).unwrap_err();
+        assert!(why.contains("needs PHP"), "{asks}: {why}");
+    }
+    // The application doesn't have it, so nothing may enter it from then on.
+    rust_backend::doubles::unbound().unwrap();
+    run("$this->mock('App\\Services\\Mailer')").unwrap();
+    assert!(
+        rust_backend::events::unheard()
+            .unwrap_err()
+            .to_string()
+            .contains("the double of Mailer")
+    );
 }

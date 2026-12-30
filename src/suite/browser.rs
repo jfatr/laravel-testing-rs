@@ -49,12 +49,13 @@ fn tests() -> Vec<String> {
 }
 
 /// What the runtime of both crates is made of.
-const RUNTIME: [(&str, &str); 17] = [
+const RUNTIME: [(&str, &str); 18] = [
     ("runtime.rs", "unit/runtime.rs"),
     ("testing.rs", "unit/testing.rs"),
     ("backend.rs", "unit/backend.rs"),
     ("language.rs", "unit/language.rs"),
     ("laravel_data.rs", "unit/laravel_data.rs"),
+    ("doubles.rs", "unit/doubles.rs"),
     ("models.rs", "unit/models.rs"),
     ("steps.rs", "unit/steps.rs"),
     ("jobs.rs", "unit/jobs.rs"),
@@ -569,6 +570,7 @@ impl<'a> Project<'a> {
         for name in [
             "models.rs",
             "laravel_data.rs",
+            "doubles.rs",
             "steps.rs",
             "jobs.rs",
             "facades.rs",
@@ -1182,6 +1184,7 @@ impl<'a> Project<'a> {
             "backend.rs",
             "language.rs",
             "laravel_data.rs",
+            "doubles.rs",
             "models.rs",
             "steps.rs",
             "jobs.rs",

@@ -21,6 +21,8 @@ pub struct Memory {
     flushed: HashSet<String>,
     /// Event::fake() of every event, which the models dispatch to as well.
     faked: bool,
+    /// Event::fake() of the test, of some events or of all.
+    kept: bool,
     /// The events that a write doesn't fire: increment() has no saving.
     muted: Vec<&'static str>,
     /// The events that the listeners of the test heard already, of a write that goes on another way, and whether
@@ -364,10 +366,37 @@ pub fn retrieved(values: Vec<Value>) -> Result<Vec<Value>> {
 /// A listener that the test adds is not one of the application in Rust, whose own reads and writes it means to
 /// hear. So a step that enters the application needs PHP while there is one.
 pub fn unheard() -> Result<()> {
+    super::doubles::unbound()?;
+    if memory(|memory| memory.kept) {
+        skip("Event::fake(): the listeners of the application in Rust hear its events".into());
+    }
     match memory(|memory| memory.heard.first().map(|(class, event, _)| (class.clone(), event.clone()))) {
         Some((class, event)) => Err(format!("needs PHP (the application in Rust doesn't call the listener that the test gives to {}::{event}())", short(&class)).into()),
         None => Ok(()),
     }
+}
+
+/// `Event::fake()`: the steps dispatch no event but those of the models, which a fake of all of them keeps. What the
+/// test asks of the fake afterwards needs PHP.
+pub fn fake(name: &str, args: &[Value]) -> Result<Value> {
+    let named: Vec<Value> = match args {
+        [] | [Null] => Vec::new(),
+        [Array(events)] => events.iter().map(|(_, event)| event.clone()).collect(),
+        [event] => vec![event.clone()],
+        _ => return Err(format!("Event::{name}() with these arguments").into()),
+    };
+    for event in &named {
+        match event {
+            Text(event) if !event.starts_with(b"eloquent.") && !event.contains(&b'*') => {}
+            _ => return Err(format!("needs PHP (Event::{name}() of the events of the models)").into()),
+        }
+    }
+    memory(|memory| {
+        memory.kept = true;
+        // Everything but these: also what the models say.
+        memory.faked = memory.faked || name == "fakeExcept" || named.is_empty();
+    });
+    Ok(Null)
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
