@@ -3823,6 +3823,12 @@ final class ModelWriter
         return ['decimal', 'fake.decimal('.(int)$from.'..='.(int)$to.", $scale)"];
     }
 
+    // What is a whole number, as an i64.
+    private static function integer(array $one): ?string
+    {
+        return match (true) { $one[0]==='int'=>$one[1], is_int($one[1])=>"{$one[1]}_i64", $one[0]==='column:i64'=>$one[1], in_array($one[0], ['column:i32','column:i16'], true)=>"i64::from({$one[1]})", default=>null };
+    }
+
     private function condition_(E $x, array $scope): string
     {
         if (($known=$this->folded($x, $scope))!==null) return $known ? 'true' : 'false';
@@ -3834,8 +3840,7 @@ final class ModelWriter
             [$left, $right] = [$this->typed($x->left, $scope), $this->typed($x->right, $scope)];
             if (($left[0]==='int' || is_int($left[1])) && ($right[0]==='int' || is_int($right[1]))) return "{$left[1]} $sign {$right[1]}";
             {
-                $number = static fn(array $one)=>match (true) { $one[0]==='int'=>$one[1], is_int($one[1])=>"{$one[1]}_i64", $one[0]==='column:i64'=>$one[1], in_array($one[0], ['column:i32','column:i16'], true)=>"i64::from({$one[1]})", default=>null };
-                if (($a=$number($left))!==null && ($b=$number($right))!==null) return "($a) $sign ($b)";
+                if (($a=self::integer($left))!==null && ($b=self::integer($right))!==null) return "($a) $sign ($b)";
                 $kind = static fn(array $one)=>['column:Decimal'=>'Decimal','decimal'=>'Decimal','column:f64'=>'f64','float'=>'f64','column:Date'=>'Date','date'=>'Date'][$one[0]] ?? null;
                 if ($kind($left) && $kind($left)===$kind($right)) return "({$left[1]}) $sign ({$right[1]})";
                 if (array_filter([$left,$right], static fn($one)=>in_array($one[0], ['float','decimal','column:Decimal','column:f64'], true) || str_starts_with($one[0], 'decimal:'))) return '('.$this->real(...$left).") $sign (".$this->real(...$right).')';
@@ -3882,8 +3887,7 @@ final class ModelWriter
             if ($left[0]==='str' && $right[0]==='str') return "{$left[1]} $sign {$right[1]}";
             if ($left[0]==='str' && $right[0]==='const' && is_string($right[1])) return "{$left[1]} $sign ".quote($right[1]);
             if ($this->label && ($right[0]!=='const' || is_int($right[1]))) {
-                $number = static fn(array $one)=>match (true) { $one[0]==='int'=>$one[1], is_int($one[1])=>"{$one[1]}_i64", $one[0]==='column:i64'=>$one[1], in_array($one[0], ['column:i32','column:i16'], true)=>"i64::from({$one[1]})", default=>null };
-                if (($a=$number($left))!==null && ($b=$number($right))!==null) return "($a) $sign ($b)";
+                if (($a=self::integer($left))!==null && ($b=self::integer($right))!==null) return "($a) $sign ($b)";
             }
             if ($this->label && $left[0]==='column:bool' && $right[0]==='const' && is_bool($right[1])) return "{$left[1]} $sign ".var_export($right[1], true);
             if (in_array($left[0], ['int','bool'], true) && $right[0]==='const' && is_scalar($right[1])) return "{$left[1]} $sign ".var_export($right[1], true);
