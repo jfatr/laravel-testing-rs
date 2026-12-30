@@ -228,6 +228,8 @@ fn ini(config: &BTreeMap<String, String>, millis: u64) -> BTreeMap<String, Strin
             ("opcache.jit_buffer_size".to_string(), "128M".to_string()),
         ])
     };
+    // PCOV takes over how PHP runs each function, which turns the JIT off, and nothing here reads its coverage.
+    ini.insert("pcov.enabled".to_string(), "0".to_string());
     ini.extend(config.clone());
     ini
 }
@@ -5144,6 +5146,11 @@ mod tests {
         assert_eq!(ini(&none, 2_000)["opcache.enable_cli"], "0");
         assert_eq!(ini(&none, 60_000)["opcache.jit"], "tracing");
         assert!(!ini(&none, 60_000).contains_key("opcache.enable_cli"));
+        for millis in [2_000, 60_000] {
+            assert_eq!(ini(&none, millis)["pcov.enabled"], "0");
+        }
+        let covered = BTreeMap::from([("pcov.enabled".to_string(), "1".to_string())]);
+        assert_eq!(ini(&covered, 60_000)["pcov.enabled"], "1");
         let set = BTreeMap::from([("opcache.enable_cli".to_string(), "1".to_string())]);
         assert_eq!(ini(&set, 2_000)["opcache.enable_cli"], "1");
         // Only `suite test`, which has a folder for it, keeps what it compiles.

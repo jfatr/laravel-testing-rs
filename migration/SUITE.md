@@ -464,6 +464,9 @@ as is said below. A run with less than
 15 s of cases leaves OPcache and its JIT off, which cost it more than they save. Do not use the `function`
 mode, which can hang PHP 8.5 on ARM.
 
+It also turns off PCOV (`pcov.enabled = "0"`), when PHP has that extension: PHP has no JIT while PCOV is on,
+and `suite test` reads no coverage. `"pcov.enabled" = "1"` in `[ini]` leaves it on.
+
 With PHP 8.5 or later, when there is a `.laravel-test/` folder, as `suite test` makes, a run with less than 40 s of cases keeps
 its PHP compiled in `.laravel-test/compiled/` instead, in OPcache files, and the next run starts from
 them: about 100 MB for a large application. What was compiled before the last change of a file goes at the
