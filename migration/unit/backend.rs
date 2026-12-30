@@ -8139,6 +8139,9 @@ pub mod rust_backend {
         }
     }
 
+    const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
+    const BUS_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\BusFake";
+
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
         let args: Vec<Value> = args.iter().map(imported).collect();
         let args = args.as_slice();
@@ -8183,7 +8186,8 @@ pub mod rust_backend {
                     FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
                 }
                 FAKES.with_borrow_mut(|fakes| *(if bus { &mut fakes.bus } else { &mut fakes.pushed }) = Some(selection));
-                return Ok(Null);
+                // `$queue = Queue::fake()`, whose methods are those of the facade.
+                return Ok(object(if bus { BUS_FAKE } else { QUEUE_FAKE }, Vec::new()));
             }
             _ => {}
         }
@@ -9104,6 +9108,9 @@ pub mod rust_backend {
             }
             if let Some(value) = logs::method(target, &class, &properties, name, &args)? {
                 return Ok(value);
+            }
+            if class == QUEUE_FAKE || class == BUS_FAKE {
+                return fake_call(if class == BUS_FAKE { "Bus" } else { "Queue" }, name, &args);
             }
             if class == facades::EVENT_FAKE {
                 return static_call("Event", name, args);
