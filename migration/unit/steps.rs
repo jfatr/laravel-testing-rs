@@ -156,6 +156,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 None => text(&base),
             }
         }
+        ("databaseHas", [_, Array(_), _]) => super::rust_backend::step(2, args.to_vec())?,
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
@@ -484,6 +485,10 @@ pub fn form(prefix: Option<&str>, body: &Value, fields: &mut Vec<(String, String
     Ok(())
 }
 
+/// The rows that the models of a factory take by turns: `new Sequence([...], [...])`.
+pub const ROWS: &str = "Illuminate\\Database\\Eloquent\\Factories\\Sequence";
+const CURSOR: &str = "Illuminate\\Pagination\\Cursor";
+
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (facade(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
@@ -500,6 +505,12 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         // A test calls a method that isn't public with it.
         ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => reflected_method(class.clone(), name),
         ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(class)), name),
+        ("Sequence", rows) if class.ends_with("Factories\\Sequence") && !rows.is_empty() => object(ROWS, vec![("rows".into(), list_of(rows.iter().cloned()))]),
+        ("Cursor", [parameters @ Array(_), rest @ ..]) if class.ends_with("Pagination\\Cursor") && rest.len() <= 1 => {
+            object(CURSOR, vec![("parameters".into(), parameters.clone()), ("next".into(), rest.first().cloned().unwrap_or(Bool(true)))])
+        }
+        // A tool of a server of laravel/mcp, which a test may give by an object of it.
+        (_, []) if crate::factories::MCP.iter().any(|(known, ..)| *known == class.trim_start_matches('\\')) => object(class, Vec::new()),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
         ("Request", asked) if class.trim_start_matches('\\') == "Laravel\\Ai\\Tools\\Request" && asked.len() <= 1 => {
             object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
@@ -534,8 +545,16 @@ fn locale(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }))
 }
 
+/// `app()->environment()`: `testing`, or what `detectEnvironment()` said.
+fn environment() -> Value {
+    STATE.with_borrow(|state| state.config_set.iter().find(|(key, _)| key == "app.env").map_or_else(|| text("testing"), |(_, name)| name.clone()))
+}
+
 fn who(name: &str, args: &[Value]) -> Result<Value> {
-    let actor = STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone()));
+    let actor = match STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone())) {
+        None if matches!(name, "user" | "id" | "check" | "guest") => super::facades::remembered()?.filter(|user| *user != Null),
+        actor => actor,
+    };
     // Only the application knows whom a session of its own has.
     let known = || -> Result<()> {
         if actor.is_some() {
@@ -565,6 +584,7 @@ fn who(name: &str, args: &[Value]) -> Result<Value> {
             Null
         }
         ("getName", []) => text(&super::facades::login_key("web")),
+        ("getRecallerName", []) => text(&super::facades::login_key("web").replacen("login", "remember", 1)),
         ("user", []) => {
             known()?;
             actor.unwrap_or(Null)
@@ -772,11 +792,10 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("DB", "listen", [listener @ Callback(_)]) => {
             queries()?;
             listen()?;
-            // A listener that waits for a query as PHP writes it may never hear it, or do its part too late.
-            skip("DB::listen(): the queries of the application in Rust, told after each step".into());
+            // A listener that waits for a query as Eloquent writes it may never hear it.
+            skip("DB::listen(): it hears the SQL of the application in Rust".into());
             STATE.with_borrow_mut(|state| state.query_listeners.push(listener.clone()));
-            // What it looks for is the SQL of Eloquent, and what it does would come in the middle of a request.
-            skip("DB::listen(): it hears the SQL of the application in Rust, when a request ends".into());
+            STATE.with_borrow(|state| state.listened.0.store(true, std::sync::atomic::Ordering::Relaxed));
             Null
         }
         ("DB", "enableQueryLog", []) => {
@@ -1101,11 +1120,18 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 double.clone()
             }
             ("runningUnitTests", []) => Bool(true),
-            ("environment", []) => text("testing"),
-            ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), text("testing")])?,
-            ("environment", patterns) => super::rust_backend::static_call("Str", "is", vec![list_of(patterns.iter().cloned()), text("testing")])?,
-            // laravel-rust only rolls a database back in the environment `testing`.
-            ("detectEnvironment", _) => return Err("needs PHP (app()->detectEnvironment(): the cases of laravel-rust only run in the environment testing)".into()),
+            ("environment", []) => environment(),
+            ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), environment()])?,
+            ("environment", patterns) => super::rust_backend::static_call("Str", "is", vec![list_of(patterns.iter().cloned()), environment()])?,
+            // laravel-rust only rolls a database back in the environment `testing`, so the project's `configure` sets
+            // what another one changes in its application, or says that it can't.
+            ("detectEnvironment", [function @ Callback(_)]) => {
+                let environment = invoke(function, Vec::new())?;
+                if environment != text("testing") {
+                    super::rust_backend::function("config", vec![array!["app.env" => environment.clone()]])?;
+                }
+                environment
+            }
             ("basePath", args) => super::rust_backend::function("base_path", args.to_vec())?,
             _ => match locale(name, args)? {
                 Some(value) => value,
@@ -1113,6 +1139,16 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             },
         },
         AUTH => who(name, args)?,
+        CURSOR => match (name, args) {
+            // Laravel's own base64 for addresses, of the parameters and of which way the cursor goes.
+            ("encode", []) => {
+                let mut items = array_items(property(properties, "parameters").clone());
+                items.push((text("_pointsToNextItems"), property(properties, "next").clone()));
+                let json = bytes_of(&super::rust_backend::function("json_encode", vec![Array(items)])?)?;
+                text(&super::rust_backend::base64_encode(&json).replace('+', "-").replace('/', "_").replace('=', ""))
+            }
+            _ => return Err(format!("needs PHP (->{name}() of a cursor)").into()),
+        },
         COMMAND => command(target, properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
@@ -1123,7 +1159,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
 
 // --- Queries that the test listens to -----------------------------------------------------
 
-pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64, String)>>>;
+pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
@@ -1142,34 +1178,80 @@ fn listen() -> Result<()> {
     }
     let heard = Heard::default();
     STATE.with_borrow_mut(|state| state.queries = Some(heard.clone()));
-    laravel::db::default_connection().map_err(|error| error.to_string())?.listen(move |query| {
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let (listened, threw) = STATE.with_borrow(|state| state.listened.clone());
+    let (case, asked) = (std::thread::current().id(), super::asks::sender());
+    let throws = threw.clone();
+    connection.listen(move |query| {
         // Those of the application: the evaluator's own have no place in PHP's.
-        if !own_query(query.location) {
-            let query = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
-            heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(query);
+        if own_query(query.location) {
+            return;
+        }
+        let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
+        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((sql.clone(), time));
+        if !listened.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // They run now, in the transaction of the query: what they write is there for the next one.
+        let work = move || super::data::objects::aside(|| tell_listeners(&sql, time, &connection));
+        let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
+        if let Err(why) = told {
+            throws.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(why);
+        }
+    });
+    // laravel-rust's listener can't fail its query, as one that throws does in PHP: the next one fails for it.
+    connection.before_executing(move |query| {
+        if own_query(query.location) {
+            return Ok(());
+        }
+        match threw.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            Some(why) => Err(match why.strip_prefix('\0') {
+                Some(message) => laravel::Error::msg(message.to_owned()),
+                None => {
+                    super::HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.clone()));
+                    laravel::Error::msg(why)
+                }
+            }),
+            None => Ok(()),
         }
     });
     Ok(())
 }
 
-/// Tells the test the queries that the application made since the last step.
+/// Whether the test listens to the queries, and what a listener of its own threw.
+pub type Listened = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+/// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
+fn tell_listeners(sql: &str, time: f64, connection: &str) -> std::result::Result<(), String> {
+    let sql = super::answers::as_built(sql);
+    for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
+        // Its bindings are of Rust: a listener that reads them needs PHP.
+        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), object("the bindings of a query", Vec::new())), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
+        invoke(&listener, vec![object("Illuminate\\Database\\Events\\QueryExecuted", event)]).map_err(|error| match error.downcast_ref::<ServiceException>() {
+            Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
+            None => error.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// The log has the queries that the application made since the last step.
 pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
     let made = std::mem::take(&mut *heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    let (listeners, listening) = STATE.with_borrow(|state| (state.query_listeners.clone(), state.listening));
-    for (sql, time, connection) in made {
-        let sql = super::answers::as_built(&sql);
-        STATE.with_borrow_mut(|state| {
-            if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
-                log.push(array!["query" => sql.as_str(), "bindings" => list![], "time" => Float(time)]);
-            }
-        });
-        for listener in &listeners {
-            let event = vec![("sql".into(), text(&sql)), ("bindings".into(), list![]), ("time".into(), Float(time)), ("connectionName".into(), text(&connection))];
-            invoke(listener, vec![object("Illuminate\\Database\\Events\\QueryExecuted", event)])?;
+    STATE.with_borrow_mut(|state| {
+        let listening = state.listening;
+        if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
+            log.extend(made.into_iter().map(|(sql, time)| array!["query" => super::answers::as_built(&sql), "bindings" => list![], "time" => Float(time)]));
         }
+    });
+    match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
+        None => Ok(()),
+        Some(why) => Err(match why.strip_prefix('\0') {
+            Some(message) => format!("needs PHP (DB::listen(): its function throws {message:?} after the last query, and laravel-rust can't fail it)").into(),
+            None => why.into(),
+        }),
     }
-    Ok(())
 }
 
 // --- The MCP server ------------------------------------------------------------------------
@@ -1189,7 +1271,10 @@ pub mod mcp {
 
     /// The kind of a tool, a prompt or a resource, and its name or its address.
     fn primitive(class: &Value) -> Result<(&'static str, &'static str)> {
-        let class = string(class)?;
+        let class = match plain_object(class) {
+            Some((class, _)) => class,
+            None => string(class)?,
+        };
         let found = crate::factories::MCP.iter().find(|(known, ..)| *known == class.trim_start_matches('\\'));
         found.map(|(_, kind, name)| (*kind, *name)).ok_or_else(|| format!("needs PHP ({}: the application names no such tool)", short(&class)).into())
     }

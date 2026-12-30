@@ -18,7 +18,7 @@ pub struct Memory {
     /// `Task::creating(fn)` of the test: class, event and function.
     heard: Vec<(String, String, Value)>,
     /// The models whose reads by the application the listeners of the test hear.
-    #[cfg(not(php_application))]
+    #[cfg(all(rust_data, not(php_application)))]
     reads: Vec<(String, Read)>,
     /// The classes whose listeners flushEventListeners() took away.
     flushed: HashSet<String>,
@@ -375,7 +375,7 @@ pub fn unheard() -> Result<()> {
     }
     let heard = memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect::<Vec<_>>());
     for (class, event) in heard {
-        #[cfg(not(php_application))]
+        #[cfg(all(rust_data, not(php_application)))]
         if event == "retrieved" {
             reads(&class)?;
             continue;
@@ -390,17 +390,17 @@ fn untold(class: &str, event: &str) -> String {
 }
 
 /// The classes that the application read since their listeners ran, and the reason why one can't.
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 #[derive(Default)]
 struct Reads {
     classes: Vec<String>,
     untold: Option<String>,
 }
 
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 type Read = std::sync::Arc<std::sync::Mutex<Reads>>;
 
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
     read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -408,7 +408,7 @@ fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
 /// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run between
 /// the query that reads the row and the next one, as those of Eloquent do. laravel-rust tells the SQL of a query and
 /// not its rows, so the table has to have a single one.
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 fn reads(class: &str) -> Result<()> {
     let info = info(class)?;
     if memory(|memory| memory.reads.iter().any(|(listened, _)| listened == class)) {
@@ -441,7 +441,7 @@ fn reads(class: &str) -> Result<()> {
 
 /// Runs the listeners of what the application read. What stops one is told when the step ends: the application would
 /// answer for it.
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 fn tell(read: &Read) {
     let classes = std::mem::take(&mut known(read).classes);
     for class in classes {
@@ -460,7 +460,7 @@ fn tell(read: &Read) {
 
 /// The application answered: the listeners of its last reads.
 pub fn heard() -> Result<()> {
-    #[cfg(not(php_application))]
+    #[cfg(all(rust_data, not(php_application)))]
     for (_, read) in memory(|memory| memory.reads.clone()) {
         tell(&read);
         if let Some(reason) = known(&read).untold.take() {
@@ -471,7 +471,7 @@ pub fn heard() -> Result<()> {
 }
 
 /// Whether the query reads rows of the table, and doesn't count them or only ask for one.
-#[cfg(not(php_application))]
+#[cfg(all(rust_data, not(php_application)))]
 fn reads_rows(sql: &str, table: &str) -> bool {
     let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     let Some(columns) = sql.strip_prefix("select ") else { return false };

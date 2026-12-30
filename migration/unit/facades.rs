@@ -198,9 +198,46 @@ pub fn forget_guards() -> Result<()> {
     let user = held(|held| held.user.clone());
     STATE.with_borrow_mut(|state| (state.actor, state.token) = (None, None));
     match user {
+        // The application has that session, and it says whether the user is still in: the requests go without a token.
+        Some(_) if held(|held| !held.jar.is_empty()) => Ok(()),
         Some(user) => signs_in(&key(&user)?),
         None => Ok(()),
     }
+}
+
+/// Whom the guard finds in the session that the test keeps, when it has forgotten its user.
+pub fn remembered() -> Result<Option<Value>> {
+    match held(|held| held.user.clone().filter(|_| !held.jar.is_empty())) {
+        Some(user) => self::user(&key(&user)?).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The cookie of the session with the values that the test leaves in it, for a `cookie` driver.
+fn seal_session() -> Result<()> {
+    let (jar, values) = held(|held| (held.jar.clone(), held.session.clone()));
+    let mut sealed = Vec::new();
+    for (name, raw) in jar {
+        let prefix = cookie_prefix(&name)?;
+        let plain = decrypt_string(&url_decode(&raw))?;
+        let stored = plain.strip_prefix(&prefix).and_then(|plain| parse_json(plain.as_bytes())).filter(|_| is_session_id(&name));
+        let Some(Array(mut stored)) = stored else {
+            sealed.push((name, raw));
+            continue;
+        };
+        let old = stored.iter_mut().find(|(key, _)| *key == text("data")).ok_or("the data of a session")?;
+        let mut json = String::new();
+        old.1 = if matches!(&old.1, Text(data) if data.starts_with(b"{")) {
+            encode_json(&Array(values.clone()), &mut json)?;
+            text(&std::mem::take(&mut json))
+        } else {
+            Text(serialize(&Array(values.clone()))?)
+        };
+        encode_json(&Array(stored), &mut json)?;
+        sealed.push((name, url_encode(&encrypt_string(&format!("{prefix}{json}"))?, false)));
+    }
+    held(|held| held.jar = sealed);
+    Ok(())
 }
 
 pub fn log_out() -> Result<()> {
@@ -213,7 +250,7 @@ pub fn log_out() -> Result<()> {
 }
 
 fn session(name: &str, args: &[Value]) -> Result<Value> {
-    if let ("get" | "has" | "exists" | "missing" | "pull" | "all", Some(why)) = (name, held(|held| held.untold.clone())) {
+    if let ("get" | "has" | "exists" | "missing" | "pull" | "all" | "token", Some(why)) = (name, held(|held| held.untold.clone())) {
         return Err(format!("needs PHP (session()->{name}(): {why})").into());
     }
     let values = || Array(held(|held| held.session.clone()));
@@ -234,6 +271,7 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
             Bool(found.iter().all(|found| *found) == (name != "missing"))
         }
         ("all", []) => values(),
+        ("token", []) => at(&values(), "_token").cloned().unwrap_or(Null),
         ("put", [wanted, value]) => {
             let wanted = string(wanted)?;
             if wanted.contains('.') {
@@ -243,6 +281,7 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
                 held.session.retain(|(name, _)| *name != text(&wanted));
                 held.session.push((text(&wanted), value.clone()));
             });
+            seal_session()?;
             // The key that a sign-in writes: the guard finds that user.
             if wanted == login_key("web") {
                 signs_in(value)?;
@@ -251,11 +290,11 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
         }
         ("forget", [wanted]) => {
             let wanted = wrapped(wanted).iter().map(string).collect::<Result<Vec<_>>>()?;
-            // The application has its session already, and gets no other.
-            if wanted.iter().any(|key| key.contains('.')) || held(|held| !held.jar.is_empty()) {
-                return Err("needs PHP (session()->forget() of a session of the application)".into());
+            if wanted.iter().any(|key| key.contains('.')) {
+                return Err("needs PHP (session()->forget() inside of a value)".into());
             }
             held(|held| held.session.retain(|(name, _)| !wanted.iter().any(|key| *name == text(key))));
+            seal_session()?;
             Null
         }
         ("flush" | "invalidate", []) => {
@@ -874,11 +913,62 @@ fn before_executing(function: &Value) -> Result<()> {
     Ok(())
 }
 
+/// `html_entity_decode()` with the flags that it has by default, of HTML 4.01. A name that this doesn't have needs PHP.
+fn entities_decoded(html: &str) -> Result<String> {
+    let mut decoded = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        decoded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find(';').filter(|end| *end > 1 && rest[1..*end].bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'#'));
+        let Some(end) = end else {
+            decoded.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let number = match name.strip_prefix('#') {
+            Some(number) => match number.strip_prefix(['x', 'X']) {
+                Some(digits) => u32::from_str_radix(digits, 16).ok(),
+                None => number.parse().ok(),
+            },
+            None => None,
+        };
+        match (name, number.and_then(char::from_u32)) {
+            // The control characters, which HTML 4.01 has no entity for.
+            (_, Some(letter)) if !letter.is_control() || matches!(letter, '\t' | '\n' | '\r') => decoded.push(letter),
+            ("amp", _) => decoded.push('&'),
+            ("lt", _) => decoded.push('<'),
+            ("gt", _) => decoded.push('>'),
+            ("quot", _) => decoded.push('"'),
+            ("nbsp", _) => decoded.push('\u{a0}'),
+            ("copy", _) => decoded.push('©'),
+            // HTML 4.01 doesn't have this one.
+            ("apos", _) => decoded.push_str("&apos;"),
+            _ if name.starts_with('#') => decoded.push_str(&rest[..=end]),
+            _ => return Err(format!("needs PHP (html_entity_decode() of &{name};)").into()),
+        }
+        rest = &rest[end + 1..];
+    }
+    decoded.push_str(rest);
+    Ok(decoded)
+}
+
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("session", []) => object(SESSION, Vec::new()),
         ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
         ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
+        ("strtotime", [value]) => Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()),
+        ("html_entity_decode", [value]) => text(&entities_decoded(&string(value)?)?),
+        ("serialize", [value]) => Text(serialize(value)?),
+        ("encrypt", [value]) => {
+            let plain = String::from_utf8(serialize(value)?).map_err(|_| "needs PHP (encrypt() of bytes that are not UTF-8)")?;
+            text(&encrypt_string(&plain)?)
+        }
+        ("encrypt", [value, Bool(false)]) => text(&encrypt_string(&string(value)?)?),
+        ("decrypt", [value]) => unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?,
+        ("decrypt", [value, Bool(false)]) => text(&decrypt_string(&string(value)?)?),
         _ => return Ok(None),
     }))
 }

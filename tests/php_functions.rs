@@ -1797,6 +1797,59 @@ fn the_text_of_a_page_is_the_one_that_laravel_sees() {
 }
 
 #[test]
+fn the_entities_of_a_page_decode_as_in_php() {
+    let parts = [
+        "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#039;", "&#x41;", "&#X41;", "&#65;", "&#0;", "&#1;",
+        "&#128;", "&#x110000;", "&#13;", "&#9;", "&nbsp;", "&copy;", "&euro;", "&bogus;", "&", ";", "#", "a", "é", " ",
+        "&#", "&#x", "amp;",
+    ];
+    let mut random = Random(0x7e11_ab1e);
+    let pages: Vec<String> = (0..4000)
+        .map(|_| (0..random.below(7)).map(|_| random.pick(&parts)).collect())
+        .collect();
+    let expected = php_lines(
+        "while (($line = fgets(STDIN)) !== false) echo bin2hex(html_entity_decode(hex2bin(trim($line)))), PHP_EOL;",
+        &pages.iter().map(|page| hex(page.as_bytes())).collect::<Vec<_>>(),
+    );
+    let mut answered = 0;
+    for (page, expected) in pages.iter().zip(expected) {
+        if let Ok(found) = rust_backend::php("html_entity_decode($value0)", vec![text(page)]) {
+            answered += 1;
+            assert_eq!(found, Text(unhex(&expected)), "{page:?}");
+        }
+    }
+    assert!(answered > 1500, "{answered}");
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_cursor_encodes_as_laravel_writes_it() {
+    let encoded = |php: &str| rust_backend::php(php, vec![]).unwrap();
+    // echo str_replace(['+', '/', '='], ['-', '_', ''], base64_encode(json_encode([...])));
+    assert_eq!(
+        encoded("(new \\Illuminate\\Pagination\\Cursor(['id' => 7, 'at' => 'a/é']))->encode()"),
+        text("eyJpZCI6NywiYXQiOiJhXC9cdTAwZTkiLCJfcG9pbnRzVG9OZXh0SXRlbXMiOnRydWV9")
+    );
+    assert_eq!(
+        encoded("(new \\Illuminate\\Pagination\\Cursor(['id' => 7], false))->encode()"),
+        text("eyJpZCI6NywiX3BvaW50c1RvTmV4dEl0ZW1zIjpmYWxzZX0")
+    );
+}
+
+#[test]
+fn a_date_with_its_zone_is_a_number_of_seconds() {
+    let seconds = |date: &str| rust_backend::php("strtotime($value0)", vec![text(date)]).unwrap();
+    assert_eq!(seconds("2026-01-15 00:00:00 UTC"), Int(1_768_435_200));
+    assert_eq!(seconds("2026-01-15 00:00:00"), Int(1_768_435_200));
+}
+
+#[test]
 fn the_values_of_a_session_read_as_php_wrote_them() {
     let mut random = Random(0x0bad_cafe);
     let mut values = vec![
@@ -1824,6 +1877,8 @@ fn the_values_of_a_session_read_as_php_wrote_them() {
             .collect();
         let read = rust_backend::answers::unserialize(&bytes);
         assert_eq!(read.as_ref().map(as_json), Some(as_json(value)));
+        let written = rust_backend::answers::serialize(&read.unwrap()).unwrap();
+        assert_eq!(hex(&written), serialized);
         assert!(rust_backend::answers::unserialize(&bytes[..bytes.len() - 1]).is_none());
     }
     assert!(rust_backend::answers::unserialize(b"O:8:\"stdClass\":0:{}").is_none());
@@ -2505,4 +2560,28 @@ fn the_entry_that_a_key_or_its_parts_lead_to() {
     assert_eq!(subject.at_key(b"a.missing"), None);
     let missing = vec![subject, text("toHaveKeyWith"), list!["missing", Null]];
     assert_eq!(rust_backend::step(21, missing).unwrap(), Bool(false));
+}
+
+#[test]
+fn an_array_object_is_the_same_one_for_all_that_have_it() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("(function () {
+            $seen = new ArrayObject;
+            $hear = function (string $word) use ($seen): void { $seen[] = $word; };
+            $hear('a');
+            $hear('b');
+            $seen['key'] = 'c';
+            $before = $seen->exchangeArray(['d']);
+            $seen->append('e');
+            return [$before, $seen[0], $seen[9] ?? null, count($seen), $seen->getArrayCopy()];
+        })()"),
+        list![
+            array![0 => "a", 1 => "b", "key" => "c"],
+            "d",
+            Null,
+            2,
+            list!["d", "e"]
+        ]
+    );
 }

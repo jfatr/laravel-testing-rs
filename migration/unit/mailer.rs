@@ -51,10 +51,67 @@ pub fn email(email: &laravel::mail::Email) -> Value {
     )
 }
 
+/// The listeners of the test for the emails that the application sends, and how many each one has heard of.
+#[derive(Default)]
+pub struct Listening {
+    listeners: Vec<(&'static str, Value)>,
+    heard: usize,
+}
+
+/// `Event::listen(MessageSending::class, ...)`, and `NotificationSending` when the project says which notification of
+/// PHP an email is: the helper `Notification::mailed`, given its place among those of `Mail::messages`.
+fn listen(event: &str, listener: &Value) -> Result<bool> {
+    let event = match event.trim_start_matches('\\') {
+        "Illuminate\\Mail\\Events\\MessageSending" => "MessageSending",
+        "Illuminate\\Notifications\\Events\\NotificationSending" if helper("Notification::mailed").is_some() => "NotificationSending",
+        _ => return Ok(false),
+    };
+    if FAKES.with_borrow(|fakes| fakes.mail.is_some() || fakes.notification.is_some()) {
+        return Ok(false);
+    }
+    outbox(|_| ())?;
+    let sent = array_items(helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?).len();
+    STATE.with_borrow_mut(|state| {
+        if state.mails.listeners.is_empty() {
+            state.mails.heard = sent;
+        }
+        state.mails.listeners.push((event, listener.clone()));
+    });
+    Ok(true)
+}
+
+/// Tells the test the emails that the application sent since the last step.
+pub fn told() -> Result<()> {
+    let (listeners, heard) = STATE.with_borrow(|state| (state.mails.listeners.clone(), state.mails.heard));
+    if listeners.is_empty() {
+        return Ok(());
+    }
+    let sent = array_items(helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?);
+    STATE.with_borrow_mut(|state| state.mails.heard = sent.len());
+    for (index, (_, email)) in sent.into_iter().enumerate().skip(heard) {
+        for (event, listener) in &listeners {
+            let heard = match *event {
+                "MessageSending" => object("Illuminate\\Mail\\Events\\MessageSending", vec![("message".into(), email.clone())]),
+                _ => match helper("Notification::mailed").ok_or("Notification::mailed")?(vec![Int(index as i64)])? {
+                    Null => continue,
+                    notification => object("Illuminate\\Notifications\\Events\\NotificationSending", vec![("notification".into(), notification), ("channel".into(), text("mail"))]),
+                },
+            };
+            invoke(listener, vec![heard])?;
+        }
+    }
+    Ok(())
+}
+
 /// `Mail::mailer()`, `Mail::getSymfonyTransport()`, and a notification that the test sends itself.
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if short(class) == "Notification" && name == "sendNow" && FAKES.with_borrow(|fakes| fakes.notification.is_none()) {
         return helper("Notification::sendNow").map(|send| send(args.to_vec())).transpose();
+    }
+    if let ("Event", "listen", [Text(event), listener @ Callback(_)]) = (short(class), name, args) {
+        if helper("Mail::messages").is_some() && listen(&String::from_utf8_lossy(event), listener)? {
+            return Ok(Some(Null));
+        }
     }
     if short(class) != "Mail" || helper("Mail::messages").is_none() {
         return Ok(None);

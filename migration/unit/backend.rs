@@ -1375,8 +1375,12 @@ pub mod rust_backend {
         pub logs: logs::Logs,
         pub query_log: Option<Vec<Value>>,
         pub listening: bool,
+        /// Whether the test took the middleware ThrottleRequests away.
+        pub unthrottled: bool,
         #[cfg(rust_data)]
         pub queries: Option<steps::Heard>,
+        #[cfg(rust_data)]
+        pub listened: steps::Listened,
         #[cfg(rust_data)]
         pub held: facades::Held,
         #[cfg(rust_data)]
@@ -1384,6 +1388,9 @@ pub mod rust_backend {
         /// What `URL::forceRootUrl()` gave.
         #[cfg(rust_data)]
         pub root: Option<String>,
+        /// Who listens to the emails that the application sends.
+        #[cfg(rust_data)]
+        pub mails: mailer::Listening,
         /// Whether Http::fake() answers some addresses already.
         pub http_patterns: bool,
         /// The classes that the test bound to something of its own.
@@ -1476,7 +1483,13 @@ pub mod rust_backend {
         STATE.with_borrow(|state| state.objects.get(index).cloned())
     }
 
-    fn set_property(value: &Value, name: &str, new: Value) -> bool {
+    /// What an ArrayObject holds.
+    pub fn array_object(value: &Value) -> Option<Value> {
+        let (class, properties) = plain_object(value)?;
+        (class == "ArrayObject").then(|| properties.into_iter().next().map(|(_, storage)| storage))?
+    }
+
+    pub fn set_property(value: &Value, name: &str, new: Value) -> bool {
         let Object(id) = value else { return false };
         let Some(index) = id.checked_sub(OBJECTS) else { return false };
         STATE.with_borrow_mut(|state| match state.objects.get_mut(index as usize) {
@@ -1913,6 +1926,9 @@ pub mod rust_backend {
         let hidden = STATE.with_borrow(|state| state.unhandled) && status >= 400;
         UNSHOWN.set(hidden.then(|| format!("needs PHP (which exception is behind the answer {status}, without exception handling)")));
         STATE.with_borrow_mut(|state| state.last_request = format!("{} -> {status}", state.last_request));
+        if status == 429 && STATE.with_borrow(|state| state.unthrottled) {
+            return Err("needs PHP ($this->withoutMiddleware(ThrottleRequests::class): the application in Rust refused the request for its limits)".into());
+        }
         #[cfg(not(php_application))]
         if let Some(language) = language.map(|language| string(&language)).transpose()? {
             STATE.with_borrow_mut(|state| state.locale = Some(language));
@@ -4440,6 +4456,7 @@ pub mod rust_backend {
     pub fn hear() -> Result<()> {
         steps::queries()?;
         logs::tell()?;
+        mailer::told()?;
         let listeners = STATE.with_borrow(|state| state.listeners.clone());
         if listeners.is_empty() {
             return Ok(());
@@ -6207,6 +6224,12 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
+                    // An object stays the same one for all that have it.
+                    if let Some(mut storage) = array_object(&current) {
+                        append(&mut storage, value)?;
+                        set_property(&current, "storage", storage);
+                        return Ok(());
+                    }
                     append(&mut current, value)?;
                     self.assign(array, current)
                 }
@@ -6216,6 +6239,11 @@ pub mod rust_backend {
                         Ok(Null) | Err(_) => Array(Vec::new()),
                         Ok(current) => current,
                     };
+                    if let Some(mut storage) = array_object(&current) {
+                        put_key(&mut storage, index, value)?;
+                        set_property(&current, "storage", storage);
+                        return Ok(());
+                    }
                     put_key(&mut current, index, value)?;
                     self.assign(array, current)
                 }
@@ -6875,6 +6903,7 @@ pub mod rust_backend {
                 Expr::Negate(value) => Int(0).binary("minus", self.eval(value)?)?,
                 Expr::Index(array, index) => {
                     let (array, index) = (self.eval(array)?, self.eval(index)?);
+                    let array = array_object(&array).unwrap_or(array);
                     let Array(items) = &array else { return Err(format!("[] of {}", shown(&array)).into()) };
                     // $request['key'] of a request of the HTTP client.
                     if let [(key, Array(parts))] = items.as_slice() {
@@ -7491,6 +7520,7 @@ pub mod rust_backend {
                 None => Null,
             },
             ("count", [Array(items)]) => Int(items.len() as i64),
+            ("count", [held]) if array_object(held).is_some() => Int(array_object(held).map_or(0, |storage| array_items(storage).len()) as i64),
             ("is_int", [value]) => Bool(matches!(value, Int(_))),
             ("is_float", [value]) => Bool(matches!(value, Float(_))),
             ("is_string", [value]) => Bool(matches!(value, Text(_))),
@@ -7766,6 +7796,13 @@ pub mod rust_backend {
                 Err(Box::new(Restart(wanted)) as Box<dyn std::error::Error>)
             }
         })
+    }
+
+    /// Whether the test sets this key in a step that is still to come. The application in Rust has the value from the
+    /// start, and PHP's doesn't yet: a helper that does what a listener of PHP does asks this first.
+    #[cfg(rust_data)]
+    pub fn sets_later(key: &str) -> bool {
+        STATE.with_borrow(|state| state.config.iter().any(|(own, _)| own == key) && !state.config_set.iter().any(|(own, _)| own == key))
     }
 
     /// The case from its start, in an application that has this value too, whatever it did until now.
@@ -10199,6 +10236,12 @@ pub mod rust_backend {
                     app()?.travel_to(parse_time(&string(time)?)?);
                     Null
                 }
+                // The application in Rust has its own middleware: this holds while it refuses no request for it.
+                #[cfg(rust_data)]
+                ("withoutMiddleware", [Text(class)]) if short(&String::from_utf8_lossy(class)) == "ThrottleRequests" => {
+                    STATE.with_borrow_mut(|state| state.unthrottled = true);
+                    Object(u64::MAX)
+                }
                 ("withHeaders", [Array(values)]) => {
                     for (header, value) in values {
                         default_header(header.clone(), value.clone());
@@ -10638,6 +10681,7 @@ pub mod rust_backend {
                     refresh(&copy)?
                 }
                 ("getKey" | "getAuthIdentifier", []) => key(target)?,
+                ("getRememberToken", []) => attribute(target, "remember_token")?,
                 ("getRouteKey", []) if model(target).is_some_and(|found| info(&found.class).is_ok_and(|info| info.route_key.is_some())) => {
                     let class = model(target).ok_or("expected a model")?.class;
                     attribute(target, info(&class)?.route_key.ok_or("expected a route key")?)?

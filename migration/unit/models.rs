@@ -2683,6 +2683,21 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
         let attributes = Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect());
         return own(info, name, source, vec![value.clone(), Null, attributes]);
     }
+    // `morphTo()`: the columns say the class and the key, unless the class is one that no model has.
+    let of = |end: &str| {
+        let column = format!("{}_{end}", snake(name));
+        found.attributes.iter().find(|(known, _)| *known == column).map(|(_, stored)| stored.clone())
+    };
+    if let (Some(class), Some(id)) = (of("type"), of("id")) {
+        if class == Null || id == Null {
+            return Ok(Null);
+        }
+        let named = string(&class)?;
+        let class = crate::app_facts::MORPH_CLASSES.iter().find(|(_, morph)| *morph == named).map_or(named.as_str(), |(class, _)| *class);
+        let related = self::info(class).map_err(|_| format!("needs PHP (->{name} of {}: no model is a {named})", short(&found.class)))?;
+        events::load(value, name);
+        return php(&format!("\\{}::query()->find($id)", related.class), vec![id]);
+    }
     // A column that nobody gave the model yet, or that its query didn't select.
     if !crate::app_facts::ACCESSORS.contains(&(info.class, name)) && table_columns(info.table).is_ok_and(|columns| columns.iter().any(|column| column == name)) {
         return Ok(Null);
@@ -2748,6 +2763,10 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
     match (name, args) {
         ("count" | "times", [number]) => count = Int(int_of(number)?),
         ("state" | "set", [Text(column), value]) if name == "set" => states.push_item(list!["columns", Array(vec![(Text(column.clone()), value.clone())])])?,
+        ("state", [sequence]) if plain_object(sequence).is_some_and(|(class, _)| class == super::super::steps::ROWS) => {
+            let rows = plain_object(sequence).and_then(|(_, properties)| properties.into_iter().find(|(name, _)| name == "rows")).ok_or("the rows of a sequence")?.1;
+            states.push_item(list!["sequence", rows])?;
+        }
         ("state", [Array(columns)]) => states.push_item(list!["columns", Array(columns.clone())])?,
         ("state", [function @ Callback(_)]) => states.push_item(list!["function", function.clone()])?,
         ("afterCreating", [function @ Callback(_)]) => states.push_item(list!["after", function.clone()])?,

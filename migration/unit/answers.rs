@@ -126,6 +126,34 @@ pub fn unserialize(data: &[u8]) -> Option<Value> {
     next(&mut rest, 0).filter(|_| rest.is_empty())
 }
 
+/// PHP's serialize() of what has no objects.
+pub fn serialize(value: &Value) -> Result<Vec<u8>> {
+    Ok(match value {
+        Null => b"N;".to_vec(),
+        Bool(value) => format!("b:{};", u8::from(*value)).into_bytes(),
+        Int(number) => format!("i:{number};").into_bytes(),
+        Float(number) if number.is_nan() => b"d:NAN;".to_vec(),
+        Float(number) if number.is_infinite() => format!("d:{}INF;", if *number < 0.0 { "-" } else { "" }).into_bytes(),
+        // With all its digits, as JSON has them, which echo rounds.
+        Float(number) => {
+            let mut digits = String::new();
+            encode_json(&Float(*number), &mut digits)?;
+            format!("d:{};", digits.strip_suffix(".0").unwrap_or(&digits).replace('e', "E")).into_bytes()
+        }
+        Text(bytes) => [format!("s:{}:\"", bytes.len()).as_bytes(), bytes, b"\";"].concat(),
+        Array(items) => {
+            let mut all = format!("a:{}:{{", items.len()).into_bytes();
+            for (key, item) in items {
+                all.extend(serialize(key)?);
+                all.extend(serialize(item)?);
+            }
+            all.push(b'}');
+            all
+        }
+        other => return Err(format!("needs PHP (serialize() of {})", shown(other)).into()),
+    })
+}
+
 /// PHP's order of the values that JSON has, for `Arr::sortRecursive()`. None where PHP 8 compares in another way.
 pub fn php_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     Some(match (a, b) {

@@ -384,6 +384,9 @@ pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> 
     if let Some(helper) = helper(&format!("{}::__construct", short(class))).filter(|_| crate::factories::TEST_CLASSES.iter().any(|(own, _)| *own == class.trim_start_matches('\\'))) {
         return helper(args.to_vec()).map(Some);
     }
+    if let ("ArrayObject", [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
+        return Ok(Some(object("ArrayObject", vec![("storage".into(), args.first().cloned().unwrap_or_else(|| Array(Vec::new())))])));
+    }
     let Some(class) = class_of(class)? else { return Ok(None) };
     instance(&class, args.to_vec(), &[]).map(Some)
 }
@@ -428,6 +431,23 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     if class == STRINGABLE {
         return of_stringable(&properties[0].1, name, args).map(Some);
+    }
+    if class == "ArrayObject" {
+        let mut storage = properties[0].1.clone();
+        return Ok(Some(match (name, args) {
+            ("getArrayCopy", []) => storage,
+            ("count", []) => Int(array_items(storage).len() as i64),
+            ("append", [value]) => {
+                append(&mut storage, value.clone())?;
+                set_property(target, "storage", storage);
+                Null
+            }
+            ("exchangeArray", [new @ Array(_)]) => {
+                set_property(target, "storage", new.clone());
+                storage
+            }
+            _ => return Err(format!("needs PHP (->{name}() of an ArrayObject)").into()),
+        }));
     }
     if let ("getMessage" | "getCode" | "getPrevious", []) = (name, args) {
         let property = name[3..].to_ascii_lowercase();
