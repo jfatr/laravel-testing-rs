@@ -101,7 +101,13 @@ pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
     };
     let mut paths = vec![suite.resolve(&backend.krate)];
     paths.extend(backend.helpers.iter().map(|path| suite.resolve(path)));
-    paths.extend(backend.schema.iter().chain(&backend.rows).map(|path| suite.resolve(path)));
+    paths.extend(
+        backend
+            .schema
+            .iter()
+            .chain(&backend.rows)
+            .map(|path| suite.resolve(path)),
+    );
     paths
 }
 
@@ -236,7 +242,11 @@ pub(super) fn run(
         "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\n{jobs}app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n{dependencies}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{jobs_profile}\n[workspace]\n",
         krate.display().to_string(),
         jobs = super::jobs::DEPENDENCY,
-        dependencies = backend.dependencies.iter().map(|(name, version)| format!("{name} = {version}\n")).collect::<String>(),
+        dependencies = backend
+            .dependencies
+            .iter()
+            .map(|(name, version)| format!("{name} = {version}\n"))
+            .collect::<String>(),
         jobs_profile = super::jobs::PROFILE,
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;

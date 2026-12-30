@@ -125,7 +125,10 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
     let base = dir.path();
     project(base);
     write(&base.join("schema.sql"), "create table roles (name text);");
-    write(&base.join("rows.sql"), "insert into roles values ('admin');");
+    write(
+        &base.join("rows.sql"),
+        "insert into roles values ('admin');",
+    );
     let config = base.join("laravel-testing.toml");
     let whole = std::fs::read_to_string(&config).unwrap()
         + "rows = \"rows.sql\"\n\n[rust.dependencies]\nhex = { version = \"0.4\", default-features = false }\n";
@@ -138,9 +141,8 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let made = |name: &str| {
-        std::fs::read_to_string(base.join(".laravel-test/rust").join(name)).unwrap()
-    };
+    let made =
+        |name: &str| std::fs::read_to_string(base.join(".laravel-test/rust").join(name)).unwrap();
     assert_eq!(
         made("schema.sql"),
         "create table roles (name text);\ninsert into roles values ('admin');"
@@ -150,8 +152,5 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         manifest["dependencies"]["hex"]["version"].as_str(),
         Some("0.4")
     );
-    assert_eq!(
-        manifest["dependencies"]["serde_json"].as_str(),
-        Some("1")
-    );
+    assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
 }
