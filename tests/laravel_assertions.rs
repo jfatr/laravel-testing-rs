@@ -176,6 +176,37 @@ fn php_agrees() {
 }
 
 #[test]
+fn the_runner_writes_a_value_of_php_as_the_same_one() {
+    let code = r#"
+        $file = file_get_contents('migration/runner/factories.php');
+        foreach (['rustString', 'rustValue'] as $name) {
+            preg_match("/^function $name\(.*?^}\n/ms", $file, $function);
+            eval($function[0]);
+        }
+        foreach ([['ratio' => 1.0, 'none' => -0.0], "\xff", ["\xff"], INF, "\u{202e}a\u{2069}", "\"\\\n"] as $value) {
+            try { echo rustValue($value) ?? 'needs PHP', "\n"; } catch (JsonException) { echo "needs PHP\n"; }
+        }
+    "#;
+    let output = std::process::Command::new("php")
+        .args(["-d", "serialize_precision=-1", "-r", code])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            r#"parse_json("{\"ratio\":1.0,\"none\":-0.0}".as_bytes()).unwrap_or(Null)"#,
+            "needs PHP",
+            "needs PHP",
+            "needs PHP",
+            r#"text("\u{202e}a\u{2069}")"#,
+            r#"text("\"\\\n")"#,
+        ]
+    );
+}
+
+#[test]
 fn a_header_with_underscores_is_the_same_header() {
     let response = Response {
         status: 200,

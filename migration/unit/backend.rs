@@ -2231,7 +2231,7 @@ pub mod rust_backend {
             }
         };
         for (column, json) in info.defaults {
-            set(&mut row, column, parse_json(json.as_bytes()).unwrap_or(Null));
+            set(&mut row, column, default_of(column, json)?);
         }
         let given: Vec<(String, Value)> = attributes
             .into_iter()
@@ -2367,9 +2367,9 @@ pub mod rust_backend {
             .defaults
             .iter()
             .filter(|(column, _)| !replaced.iter().any(|name| name == column))
-            .map(|(column, json)| ((*column).to_owned(), parse_json(json.as_bytes()).unwrap_or(Null)))
-            .chain(written)
-            .collect();
+            .map(|(column, json)| Ok(((*column).to_owned(), default_of(column, json)?)))
+            .chain(written.into_iter().map(Ok))
+            .collect::<Result<_>>()?;
         Ok((row, defaults))
     }
 
@@ -2526,10 +2526,15 @@ pub mod rust_backend {
         }
     }
 
+    /// What a model has in a column before anything is given to it. Not every value of PHP has a JSON.
+    fn default_of(column: &str, json: &str) -> Result<Value> {
+        parse_json(json.as_bytes()).ok_or_else(|| format!("needs PHP (the default of the column {column})").into())
+    }
+
     /// A model not saved yet (`new Model([...])`, `->relation()->make([...])`): the model's
     /// defaults, under the given attributes cast as a setter casts them, as PHP's model has them.
     fn unsaved(info: &ModelInfo, attributes: Vec<(String, Value)>) -> Result<Value> {
-        let mut all: Vec<(String, Value)> = info.defaults.iter().map(|(column, json)| ((*column).to_owned(), parse_json(json.as_bytes()).unwrap_or(Null))).collect();
+        let mut all: Vec<(String, Value)> = info.defaults.iter().map(|(column, json)| Ok(((*column).to_owned(), default_of(column, json)?))).collect::<Result<_>>()?;
         for (column, value) in attributes {
             let value = cast_set(info, &column, value)?;
             match all.iter_mut().find(|(name, _)| *name == column) {

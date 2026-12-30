@@ -49,7 +49,8 @@ function rustString(string $value): string
 {
     // PHP with bytes that no Rust text has: a step that reads it finds an unknown function, and needs PHP.
     if (!mb_check_encoding($value, 'UTF-8')) $value = 'textThatIsNotUtf8()';
-    return '"'.addcslashes($value, "\"\\\n\r\t").'"';
+    // Rust compiles no text with the marks that change the direction of a line.
+    return '"'.preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', static fn (array $mark) => sprintf('\u{%x}', mb_ord($mark[0], 'UTF-8')), addcslashes($value, "\"\\\n\r\t")).'"';
 }
 
 // PHP's value of a constant expression as the runtime's Value.
@@ -61,8 +62,8 @@ function rustValue(mixed $value): ?string
         is_bool($value) => 'Bool('.($value ? 'true' : 'false').')',
         is_int($value) => "Int($value)",
         is_float($value) => is_finite($value) ? 'Float('.var_export($value, true).')' : null,
-        is_string($value) => 'text('.rustString($value).')',
-        is_array($value) => 'parse_json('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)).'.as_bytes()).unwrap_or(Null)',
+        is_string($value) => mb_check_encoding($value, 'UTF-8') ? 'text('.rustString($value).')' : null,
+        is_array($value) => 'parse_json('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).'.as_bytes()).unwrap_or(Null)',
         default => null,
     };
 }
@@ -728,7 +729,7 @@ foreach ($classes as $class) {
     };
     $defaults = [];
     foreach ($model->getAttributes() as $column => $value) {
-        $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) === false ? 'null' : $json).')';
+        $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION)) === false ? 'not in JSON' : $json).')';
     }
     // The belongsToMany relations, for ->relation()->attach(): relationType() says which methods are.
     $relations = [];
