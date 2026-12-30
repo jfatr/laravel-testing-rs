@@ -12,11 +12,11 @@ fn listed(values: Vec<Value>) -> Value {
 /// `collect($given)->flatten()`.
 fn flat(values: &[Value], all: &mut Vec<Value>) {
     for value in values {
-        match value {
-            Array(items) if model(value).is_none() && !items.iter().any(|(key, _)| matches!(key, Text(key) if key.starts_with(b"__"))) => {
+        match plain_array(value) {
+            Some(items) => {
                 flat(&items.iter().map(|(_, item)| item.clone()).collect::<Vec<_>>(), all);
             }
-            value => all.push(value.clone()),
+            None => all.push(value.clone()),
         }
     }
 }
@@ -34,6 +34,10 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         return if class == SCOPED { features(&properties, name, args).map(Some) } else { Ok(None) };
     }
     let Some(found) = model(target) else { return Ok(None) };
+    // The evaluator reads the database each time: it has no query kept to forget.
+    if matches!(name, "flushQueryCache" | "flushQueryCacheWithTag") && crate::app_facts::CACHED.contains(&found.class.as_str()) && !has_own(info(&found.class)?, name) {
+        return Ok(Some(Bool(true)));
+    }
     let Some(guards) = crate::app_facts::GUARDED.iter().find(|(class, ..)| *class == found.class) else { return Ok(None) };
     // What the application writes over the package's is of its PHP.
     if !NAMES.contains(&name) || has_own(info(&found.class)?, name) {
@@ -66,7 +70,10 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     let Some(&(permission, role)) = crate::app_facts::ROLES.first() else { return Ok(None) };
     let known = |known: &'static str| (class == known || !class.contains('\\') && class == short(known)).then_some(known);
-    match known(permission).or_else(|| known(role)) {
+    // A test may name the class of the package, which that of the application extends.
+    let own = |package: &str, own: &'static str| (class == package).then_some(own);
+    let given = known(permission).or_else(|| known(role)).or_else(|| own("Spatie\\Permission\\Models\\Permission", permission)).or_else(|| own("Spatie\\Permission\\Models\\Role", role));
+    match given {
         Some(class) if !crate::factories::MODEL_METHODS.iter().any(|(owner, method, _)| *owner == class && *method == name) => catalogue(class, class == permission, name, args),
         _ => Ok(None),
     }

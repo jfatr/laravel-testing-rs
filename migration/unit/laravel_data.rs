@@ -4,12 +4,13 @@
 const OPTIONAL: &str = "Spatie\\LaravelData\\Optional";
 
 /// A property: its name, the types that it takes, whether it is Optional or null when nobody gives it, and its default
-/// as JSON (`optional` for `new Optional`).
-pub type Property = (&'static str, &'static [&'static str], bool, bool, Option<&'static str>);
+/// as JSON (`optional` for `new Optional`). Then its other name in what makes the object, the one in what the object gives,
+/// and the data class of its items: empty without them.
+pub type Property = (&'static str, &'static [&'static str], bool, bool, Option<&'static str>, [&'static str; 3]);
 
 /// A data class: its name, what of it has no Rust form, the same of its toArray(), what its constructor does with the
-/// object, in PHP, and its properties in order.
-pub type DataClass = (&'static str, &'static str, &'static str, &'static str, &'static [Property]);
+/// object, in PHP, its properties in order, and why `new` of it has no Rust form.
+pub type DataClass = (&'static str, &'static str, &'static str, &'static str, &'static [Property], &'static str);
 
 pub fn class_of(name: &str) -> Option<&'static DataClass> {
     let name = name.trim_start_matches('\\');
@@ -26,13 +27,16 @@ fn refused(class: &str, property: &str, value: &Value) -> Box<dyn std::error::Er
 
 /// What a parameter of these types gets of a value: PHP turns a scalar into another one of its type, the package makes
 /// the enums and the inner data.
-fn taken(class: &str, (name, types, optional, nullable, _): &Property, value: &Value) -> Result<Value> {
+fn taken(class: &str, (name, types, optional, nullable, _, [.., items]): &Property, value: &Value) -> Result<Value> {
     let takes = |kind: &str| types.contains(&kind);
     if *value == Null {
         return if *nullable || takes("mixed") { Ok(Null) } else { Err(refused(class, name, value)) };
     }
     if is_optional(value) {
         return if *optional { Ok(value.clone()) } else { Err(refused(class, name, value)) };
+    }
+    if let (Array(entries), false) = (value, items.is_empty()) {
+        return Ok(Array(entries.iter().map(|(key, item)| Ok((key.clone(), from(items, item)?))).collect::<Result<_>>()?));
     }
     for kind in types.iter().filter(|kind| class_of(kind).is_some()) {
         if matches!(value, Array(_)) || plain_object(value).is_some_and(|(given, _)| given == *kind) {
@@ -85,7 +89,7 @@ fn taken(class: &str, (name, types, optional, nullable, _): &Property, value: &V
 
 /// `SomeData::from([...])`.
 pub fn from(class: &str, value: &Value) -> Result<Value> {
-    let (class, gap, _, constructor, properties) = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
+    let (class, gap, _, constructor, properties, _) = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
     if !gap.is_empty() {
         return Err(format!("needs PHP (the data class {} has {gap})", short(class)).into());
     }
@@ -103,8 +107,10 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
     };
     let mut made = Vec::new();
     for property in *properties {
-        let (name, _, optional, nullable, default) = property;
-        let value = match (items.iter().find(|(key, _)| *key == text(name)), default) {
+        let (name, _, optional, nullable, default, [other, ..]) = property;
+        // The name that it has outside goes before its own.
+        let named = |name: &str| items.iter().find(|(key, _)| !name.is_empty() && *key == text(name));
+        let value = match (named(other).or_else(|| named(name)), default) {
             (Some((_, given)), _) => taken(class, property, given)?,
             (None, Some("optional")) => object(OPTIONAL, Vec::new()),
             (None, Some(json)) => parse_json(json.as_bytes()).ok_or("a default of a data class")?,
@@ -114,7 +120,10 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
         };
         made.push(((*name).to_owned(), value));
     }
-    let made = object(class, made);
+    constructed(class, constructor, object(class, made))
+}
+
+fn constructed(class: &str, constructor: &str, made: Value) -> Result<Value> {
     if !constructor.is_empty() {
         let own = php(constructor, Vec::new()).and_then(|function| invoke(&function, vec![made.clone()]));
         own.map_err(|error| if error.to_string().contains("needs PHP") || error.is::<ServiceException>() { error } else { format!("needs PHP (the constructor of {}: {error})", short(class)).into() })?;
@@ -122,17 +131,60 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
     Ok(made)
 }
 
+/// `new SomeData($first, other: $second)`: PHP's own constructor, that turns no array into data and no text into a case.
+pub fn new(class: &str, given: Vec<(Option<String>, Value)>) -> Result<Value> {
+    let (class, _, _, constructor, properties, gap) = class_of(class).ok_or("a data class")?;
+    if !gap.is_empty() {
+        return Err(format!("needs PHP (new {}: its constructor has {gap})", short(class)).into());
+    }
+    let mut slots: Vec<Option<Value>> = vec![None; properties.len()];
+    for (at, (name, value)) in given.into_iter().enumerate() {
+        let place = match &name {
+            Some(name) => properties.iter().position(|(own, ..)| own == name).ok_or_else(|| Failed(format!("Unknown named parameter ${name}")))?,
+            None => at,
+        };
+        // PHP leaves out the arguments that a constructor doesn't have.
+        if let Some(slot) = slots.get_mut(place) {
+            *slot = Some(value);
+        }
+    }
+    let mut made = Vec::new();
+    for (property, given) in properties.iter().zip(slots) {
+        let (name, types, _, _, default, [.., items]) = property;
+        let value = match (given, default) {
+            // An object of the application or a date: the type is what PHP looks at.
+            (Some(value), _) if types.iter().any(|kind| kind.contains('\\') && class_of(kind).is_none() && !crate::factories::ENUMS.iter().any(|(owner, ..)| owner == kind)) => value,
+            (Some(value @ Array(_)), _) if types.contains(&"array") && !items.is_empty() => value,
+            (Some(value @ Array(_)), _) if !types.contains(&"array") && !types.contains(&"mixed") => return Err(refused(class, name, &value)),
+            (Some(value), _) => taken(class, property, &value)?,
+            (None, Some("optional")) => object(OPTIONAL, Vec::new()),
+            (None, Some(json)) => parse_json(json.as_bytes()).ok_or("a default of a data class")?,
+            (None, None) => return Err(Box::new(Failed(format!("Too few arguments to function {class}::__construct(): ${name}")))),
+        };
+        made.push(((*name).to_owned(), value));
+    }
+    constructed(class, constructor, object(class, made))
+}
+
 /// `$data->toArray()`: what is Optional is not in it.
 pub fn to_array(value: &Value) -> Result<Value> {
     let (class, properties) = plain_object(value).filter(|(class, _)| class_of(class).is_some()).ok_or("expected a data object")?;
+    let own = class_of(&class).ok_or("a data class")?.4;
+    let given = |name: &str, value: &Value| match plain_object(value) {
+        Some((inner, _)) if class_of(&inner).is_some() => to_array(value),
+        Some((inner, _)) => Err(format!("needs PHP (->{name} of {} is a {})", short(&class), short(&inner)).into()),
+        None if model(value).is_some() => Err(format!("needs PHP (->{name} of {} is a model)", short(&class)).into()),
+        None => Ok(value.clone()),
+    };
     let mut items = Vec::new();
     for (name, value) in properties.iter().filter(|(_, value)| !is_optional(value)) {
-        let value = match plain_object(value) {
-            Some((inner, _)) if class_of(&inner).is_some() => to_array(value)?,
-            Some((inner, _)) => return Err(format!("needs PHP (->{name} of {} is a {})", short(&class), short(&inner)).into()),
-            None => value.clone(),
+        let known = own.iter().find(|(own, ..)| own == name).map(|(.., names)| names);
+        let value = match (value, known) {
+            (Array(entries), Some([_, _, of])) if !of.is_empty() => Array(entries.iter().map(|(key, item)| Ok((key.clone(), given(name, item)?))).collect::<Result<_>>()?),
+            _ => given(name, value)?,
         };
-        items.push((text(name), value));
+        let outside = known.map(|[_, outside, _]| *outside).filter(|outside| !outside.is_empty());
+        items.push((text(outside.unwrap_or(name)), value));
     }
     Ok(Array(items))
 }

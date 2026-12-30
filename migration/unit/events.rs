@@ -20,6 +20,9 @@ pub struct Memory {
     /// The models whose reads by the application the listeners of the test hear.
     #[cfg(all(rust_data, not(php_application)))]
     reads: Vec<(String, Read)>,
+    /// The models whose writes by the application the listeners of the test hear.
+    #[cfg(all(rust_data, not(php_application)))]
+    writes: Vec<(String, Write)>,
     /// The classes whose listeners flushEventListeners() took away.
     flushed: HashSet<String>,
     /// Event::fake() of every event, which the models dispatch to as well.
@@ -367,7 +370,8 @@ pub fn retrieved(values: Vec<Value>) -> Result<Vec<Value>> {
 // --- What the test asks of the events --------------------------------------------------------
 
 /// A listener that the test adds is not one of the application in Rust, whose own reads and writes it means to
-/// hear. So a step that enters the application needs PHP while there is one, but for `retrieved()`: see `reads()`.
+/// hear. So a step that enters the application needs PHP while there is one, but for those that the queries of the
+/// application tell: see `reads()` and `writes()`.
 pub fn unheard() -> Result<()> {
     super::doubles::unbound()?;
     if memory(|memory| memory.kept) {
@@ -380,6 +384,11 @@ pub fn unheard() -> Result<()> {
             reads(&class)?;
             continue;
         }
+        #[cfg(all(rust_data, not(php_application)))]
+        if matches!(event.as_str(), "creating" | "created" | "updating") {
+            writes(&class)?;
+            continue;
+        }
         return Err(untold(&class, &event).into());
     }
     Ok(())
@@ -387,6 +396,23 @@ pub fn unheard() -> Result<()> {
 
 fn untold(class: &str, event: &str) -> String {
     format!("needs PHP (the application in Rust doesn't call the listener that the test gives to {}::{event}())", short(class))
+}
+
+/// A step calls a service of the application itself: the listeners of the test hear what it writes too. One that can't
+/// is only told when the case fails, as many services write none of what the test listens to.
+#[cfg(all(rust_data, not(php_application)))]
+pub fn heard_by_service() {
+    let heard = memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect::<Vec<_>>());
+    for (class, event) in heard {
+        let hooked = match event.as_str() {
+            "retrieved" => reads(&class),
+            "creating" | "created" | "updating" => writes(&class),
+            _ => Err(untold(&class, &event).into()),
+        };
+        if let Err(why) = hooked {
+            skip(why.to_string().trim_start_matches("needs PHP (").trim_end_matches(')').to_owned());
+        }
+    }
 }
 
 /// The classes that the application read since their listeners ran, and the reason why one can't.
@@ -405,8 +431,8 @@ fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
     read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run between
-/// the query that reads the row and the next one, as those of Eloquent do. laravel-rust tells the SQL of a query and
+/// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run once
+/// the query that reads the row is done, as those of Eloquent do. laravel-rust tells the SQL of a query and
 /// not its rows, so the table has to have a single one.
 #[cfg(all(rust_data, not(php_application)))]
 fn reads(class: &str) -> Result<()> {
@@ -420,22 +446,156 @@ fn reads(class: &str) -> Result<()> {
     let read = Read::default();
     memory(|memory| memory.reads.push((class.to_owned(), read.clone())));
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
-    let (made, listened, case) = (read.clone(), class.to_owned(), std::thread::current().id());
+    let (listened, case, asked) = (class.to_owned(), std::thread::current().id(), super::asks::sender());
     connection.listen(move |query| {
-        if !steps::own_query(query.location) && reads_rows(&query.sql, info.table) {
-            if std::thread::current().id() == case {
-                known(&made).classes.push(listened.clone());
-            } else {
-                known(&made).untold = Some(untold(&listened, "retrieved"));
-            }
+        if steps::own_query(query.location) || !reads_rows(&query.sql, info.table) {
+            return;
+        }
+        // Now, as Eloquent does: what they write is no part of a transaction that the application begins later.
+        known(&read).classes.push(listened.clone());
+        let asking = read.clone();
+        let work = move || super::data::objects::aside(|| Ok::<(), String>(tell(&asking)));
+        let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "retrieved()", work) };
+        if let Err(why) = told {
+            known(&read).untold.get_or_insert(why);
         }
     });
+    Ok(())
+}
+
+/// The rows that the table had before an insert of the application, and what a listener after it threw.
+#[cfg(all(rust_data, not(php_application)))]
+#[derive(Default)]
+struct Written {
+    keys: Option<Vec<Value>>,
+    threw: Option<laravel::Error>,
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+type Write = std::sync::Arc<std::sync::Mutex<Written>>;
+
+#[cfg(all(rust_data, not(php_application)))]
+fn noted(write: &Write) -> std::sync::MutexGuard<'_, Written> {
+    write.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The listeners that the test gives to the writes of a model hear those of the application in Rust: `creating` and
+/// `updating` right before the query, which what they throw stops, and `created` right after it. laravel-rust tells
+/// the SQL of a query and not its values, so a listener that asks for one of them needs PHP.
+#[cfg(all(rust_data, not(php_application)))]
+fn writes(class: &str) -> Result<()> {
+    let info = info(class)?;
+    if memory(|memory| memory.writes.iter().any(|(listened, _)| listened == class)) {
+        return Ok(());
+    }
+    let write = Write::default();
+    memory(|memory| memory.writes.push((class.to_owned(), write.clone())));
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let (case, asked) = (std::thread::current().id(), super::asks::sender());
+    let on_case = move |work: Box<dyn FnOnce() -> laravel::Result<()> + Send>| {
+        if std::thread::current().id() == case {
+            return work();
+        }
+        super::asks::on_case(&asked, "a listener of a model", move || Ok(work())).unwrap_or_else(|why| {
+            HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.clone()));
+            Err(laravel::Error::msg(why))
+        })
+    };
+    let (note, ask) = (write.clone(), on_case.clone());
     connection.before_executing(move |query| {
-        if !steps::own_query(query.location) && std::thread::current().id() == case {
-            tell(&read);
+        if steps::own_query(query.location) {
+            return Ok(());
         }
-        Ok(())
+        if let Some(error) = noted(&note).threw.take() {
+            return Err(error);
+        }
+        let Some(wrote) = writes_model(&query.sql, info) else { return Ok(()) };
+        let note = note.clone();
+        ask(Box::new(move || super::doubles::for_application(|| about_to_write(info, &wrote, &note))))
     });
+    connection.listen(move |query| {
+        if steps::own_query(query.location) || writes_model(&query.sql, info) != Some(Wrote::Insert) {
+            return;
+        }
+        let Some(before) = noted(&write).keys.take() else { return };
+        if let Err(error) = on_case(Box::new(move || super::doubles::for_application(|| inserted(info, &before)))) {
+            noted(&write).threw.get_or_insert(error);
+        }
+    });
+    Ok(())
+}
+
+/// A query that writes one model, as laravel-rust makes it.
+#[cfg(all(rust_data, not(php_application)))]
+#[derive(Clone, Debug, PartialEq)]
+enum Wrote {
+    Insert,
+    /// The columns that it sets.
+    Update(Vec<String>),
+}
+
+/// Eloquent fires nothing for a write through a query, whose SQL has another form: an insert that doesn't give its
+/// row back, or an update with other conditions than the key.
+#[cfg(all(rust_data, not(php_application)))]
+fn writes_model(sql: &str, info: &ModelInfo) -> Option<Wrote> {
+    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    if let Some(rest) = sql.strip_prefix("insert into ") {
+        return (rest.split([' ', '(']).next() == Some(info.table) && rest.contains(" returning ") && !rest.contains(" on conflict ")).then_some(Wrote::Insert);
+    }
+    let (columns, condition) = sql.strip_prefix(&format!("update {} set ", info.table))?.rsplit_once(" where ")?;
+    let key = key_name(info).ok()?;
+    let condition = condition.strip_prefix(&format!("{}.", info.table)).unwrap_or(condition);
+    let number = condition.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim_start().strip_prefix('$')?;
+    if number.is_empty() || !number.chars().all(|letter| letter.is_ascii_digit()) {
+        return None;
+    }
+    // Each `column = value`: a comma inside of a value is not followed by a name and its `=`.
+    Some(Wrote::Update(columns.split(", ").filter_map(|set| set.split_once(" = ").map(|(column, _)| column.to_owned())).collect()))
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn rows(info: &ModelInfo) -> Result<Vec<Value>> {
+    let found = without(&["retrieved"], || php(&format!("\\{}::query()->withoutGlobalScopes()->get()", info.class), Vec::new()))?;
+    Ok(array_items(found).into_iter().map(|(_, row)| row).collect())
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
+    let event = if *wrote == Wrote::Insert { "creating" } else { "updating" };
+    let listeners = of_test(info.class, event);
+    let value = if !listeners.iter().any(asks_for_argument) {
+        Null
+    } else if let Wrote::Update(columns) = wrote {
+        let rows = rows(info)?;
+        let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, event), info.table).into()) };
+        let mut found = model(row).ok_or("expected a model")?;
+        for column in columns.iter().filter(|column| *column != "updated_at") {
+            put(&mut found.attributes, column, object("a value that laravel-rust doesn't tell", Vec::new()));
+        }
+        replace(row, found);
+        row.clone()
+    } else {
+        return Err(format!("{}: laravel-rust doesn't tell the values that it inserts", untold(info.class, event)).into());
+    };
+    if !listeners.is_empty() && !fire(info, event, &value, false)? {
+        return Err(format!("{}: it stops the write without an error", untold(info.class, event)).into());
+    }
+    if *wrote == Wrote::Insert && !of_test(info.class, "created").is_empty() {
+        let keys = rows(info)?.iter().map(key).collect::<Result<_>>()?;
+        noted(note).keys = Some(keys);
+    }
+    Ok(())
+}
+
+/// The row that the application inserted: the one that was not there before.
+#[cfg(all(rust_data, not(php_application)))]
+fn inserted(info: &ModelInfo, before: &[Value]) -> Result<()> {
+    for row in rows(info)? {
+        if !before.contains(&key(&row)?) {
+            memory(|memory| memory.created.insert(id_of(&row)));
+            fire(info, "created", &row, false)?;
+        }
+    }
     Ok(())
 }
 
@@ -465,6 +625,13 @@ pub fn heard() -> Result<()> {
         tell(&read);
         if let Some(reason) = known(&read).untold.take() {
             return Err(reason.into());
+        }
+    }
+    // laravel-rust can't fail a query that ran: the next one fails for what a listener threw, and there was none.
+    #[cfg(all(rust_data, not(php_application)))]
+    for (class, write) in memory(|memory| memory.writes.clone()) {
+        if let Some(error) = noted(&write).threw.take() {
+            return Err(format!("{}, which threw {error} after the last query", untold(&class, "created")).into());
         }
     }
     Ok(())

@@ -138,7 +138,7 @@ pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, 
             None => Ok(()),
         }
     };
-    let sent = held(|held| !held.jar.is_empty());
+    let sent = held(|held| held.user.is_some() && !held.jar.is_empty());
     let set = cookies_of(headers.iter().filter_map(|(name, value)| match (name, value) {
         (Text(name), Text(value)) => Some((name.as_slice(), value.as_slice())),
         _ => None,
@@ -157,9 +157,11 @@ pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, 
         };
         let key = login_key("web");
         let user = values.iter().find(|(name, _)| *name == text(&key)).map(|(_, id)| id.clone());
+        // One with only what every session has says nothing to the next request; a second step waits in one without a user.
+        let tells = user.is_some() || values.iter().any(|(name, _)| !["_token", "_flash", "_previous"].iter().any(|own| *name == text(own)));
         held(|held| {
             held.session = values;
-            held.jar = opened.iter().filter(|(other, id)| user.is_some() && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
+            held.jar = opened.iter().filter(|(other, id)| tells && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
         });
         return known(user, sent);
     }
@@ -539,6 +541,8 @@ pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
     if name == "fake" {
         held(|held| held.exceptions = true);
+        app()?;
+        crate::browser_data::quiet_reports();
         let case = std::thread::current().id();
         REPORTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, ..)| *owner != case);
         return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
@@ -913,6 +917,115 @@ fn before_executing(function: &Value) -> Result<()> {
     Ok(())
 }
 
+// --- The transactions ------------------------------------------------------------------------------
+
+const BEGINNING: &str = "Illuminate\\Database\\Events\\TransactionBeginning";
+const COMMITTED: &str = "Illuminate\\Database\\Events\\TransactionCommitted";
+const ROLLED_BACK: &str = "Illuminate\\Database\\Events\\TransactionRolledBack";
+
+/// The transactions that are open on the connection of the case, besides the one that its rows are in.
+#[derive(Default)]
+struct Transactions {
+    open: std::sync::atomic::AtomicI64,
+    has_listeners: std::sync::atomic::AtomicBool,
+    /// Those that began and have no statement yet.
+    begun: std::sync::atomic::AtomicI64,
+}
+
+thread_local! {
+    static TRANSACTIONS: RefCell<(std::sync::Arc<Transactions>, Vec<(&'static str, Value)>)> = RefCell::default();
+}
+
+/// What a statement of laravel-rust does to the transactions: how many it opens, and the event of Laravel.
+fn transaction_event(sql: &str) -> Option<(i64, &'static str)> {
+    let saved = |start: &str| sql.strip_prefix(start).is_some_and(|rest| rest.starts_with("SAVEPOINT laravel_savepoint_"));
+    match sql {
+        "BEGIN" | "BEGIN IMMEDIATE" => Some((1, BEGINNING)),
+        "COMMIT" => Some((-1, COMMITTED)),
+        "ROLLBACK" => Some((-1, ROLLED_BACK)),
+        _ if saved("") => Some((1, BEGINNING)),
+        _ if saved("RELEASE ") => Some((-1, COMMITTED)),
+        _ if saved("ROLLBACK TO ") => Some((-1, ROLLED_BACK)),
+        _ => None,
+    }
+}
+
+/// From the start of a case: a transaction may be open when its PHP first asks.
+pub fn watch_transactions() {
+    let transactions = std::sync::Arc::new(Transactions::default());
+    TRANSACTIONS.set((transactions.clone(), Vec::new()));
+    // A case without a database has none.
+    let Ok(connection) = laravel::db::default_connection() else { return };
+    let case = std::thread::current().id();
+    let asked = asks::sender();
+    connection.listen(move |query| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((opened, event)) = transaction_event(&query.sql) else { return };
+        transactions.open.fetch_add(opened, SeqCst);
+        if !transactions.has_listeners.load(SeqCst) {
+            return;
+        }
+        if event == BEGINNING {
+            transactions.begun.fetch_add(1, SeqCst);
+            return;
+        }
+        tell_transaction(case, &asked, event, &query.connection);
+    });
+}
+
+fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, event: &'static str, connection: &str) {
+    let name = connection.to_owned();
+    let work = move || {
+        data::objects::aside(|| {
+            for (_, listener) in TRANSACTIONS.with_borrow(|(_, listeners)| listeners.clone()).into_iter().filter(|(heard, _)| *heard == event) {
+                let connection = object(CONNECTION, vec![("getName()".into(), text(&name))]);
+                let event = object(event, vec![("connection".into(), connection), ("connectionName".into(), text(&name))]);
+                catching(|| invoke(&listener, vec![event])).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+    };
+    let told = if std::thread::current().id() == case { work() } else { asks::on_case(asked, "a listener of the transactions", work) };
+    if let Err(why) = told {
+        HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+    }
+}
+
+/// `Event::listen(TransactionBeginning::class, ...)`: the function runs in the transaction, as in PHP. laravel-rust lets
+/// nobody else use one until its first statement, so it runs right before that one.
+fn hear_transactions(event: &str, listener: &Value) -> Result<bool> {
+    let Some(event) = [BEGINNING, COMMITTED, ROLLED_BACK].into_iter().find(|known| *known == event.trim_start_matches('\\')) else { return Ok(false) };
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    let (transactions, heard) = TRANSACTIONS.with_borrow_mut(|(transactions, listeners)| {
+        listeners.push((event, listener.clone()));
+        (transactions.clone(), transactions.has_listeners.swap(true, std::sync::atomic::Ordering::SeqCst))
+    });
+    if !heard {
+        let (case, asked) = (std::thread::current().id(), asks::sender());
+        laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
+            for _ in 0..transactions.begun.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                tell_transaction(case, &asked, BEGINNING, &query.connection);
+            }
+            Ok(())
+        });
+    }
+    Ok(true)
+}
+
+/// `DB::transactionLevel()`: the transactions of the application and of the test, in the one that the rows of a case
+/// are in, as with RefreshDatabase.
+fn transaction_level() -> Result<Value> {
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    if mailer::is_telling() {
+        return Err("needs PHP (DB::transactionLevel() when the email is sent: laravel-rust tells it once the step is over)".into());
+    }
+    Ok(Int(1 + TRANSACTIONS.with_borrow(|(transactions, _)| transactions.open.load(std::sync::atomic::Ordering::SeqCst))))
+}
+
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("session", []) => object(SESSION, Vec::new()),
@@ -948,6 +1061,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             Null
         }
         ("Http", "preventStrayRequests", _) if held(|held| held.strays) => return Err("needs PHP (Http::preventStrayRequests() after Embeddings::fake() or Event::fake())".into()),
+        ("Notification", "swap", [manager]) if cfg!(not(php_application)) && plain_object(manager).is_some_and(|(class, _)| class == jobs::CHANNELS) => {
+            #[cfg(not(php_application))]
+            forms::send_notices();
+            Null
+        }
         // A client as it was made: without fakes nor the requests that it recorded.
         ("Http", "swap", [factory]) if cfg!(not(php_application)) && plain_object(factory).is_some_and(|(class, _)| class == HTTP_FACTORY) => {
             if held(|held| held.embeds || held.broadcasts) {
@@ -982,7 +1100,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             Bool(super::rust_backend::has_line(&string(key)?, locale.as_deref(), name == "has" && rest.get(1).is_none_or(Value::truthy)))
         }
         ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
-        ("Http", "failedConnection", []) => object(FAILED_CONNECTION, Vec::new()),
+        ("Http", "failedConnection", [] | [Null | Text(_)]) => object(FAILED_CONNECTION, vec![("message".into(), args.first().cloned().unwrap_or(Null))]),
         // Its bindings have the types that PHP gives them: a statement with some needs PHP.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
             let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
@@ -997,6 +1115,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("DB", "connection", []) | ("Schema", "getConnection", []) => object(CONNECTION, Vec::new()),
         // The fake itself, whose methods are those of the facade.
         ("Queue", "getFacadeRoot", []) if FAKES.with_borrow(|fakes| fakes.queue.is_some()) => object(QUEUE_FAKE, Vec::new()),
+        ("DB", "transactionLevel", []) => transaction_level()?,
+        ("Event", "listen", [Text(event), listener @ Callback(_)]) if hear_transactions(&String::from_utf8_lossy(event), listener)? => Null,
         ("DB", "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null
@@ -1038,7 +1158,11 @@ fn signed_route(route: &Value, parameters: Option<&Value>, expiration: Option<&V
 }
 
 pub fn is_failed_connection(answer: &Value) -> bool {
-    plain_object(answer).is_some_and(|(class, _)| class == FAILED_CONNECTION)
+    let Some((_, properties)) = plain_object(answer).filter(|(class, _)| class == FAILED_CONNECTION) else { return false };
+    if let Some((_, Text(message))) = properties.into_iter().next() {
+        CONNECTION_FAILURE.set(Some(message));
+    }
+    true
 }
 
 /// `Password::createToken()`: the link of the user in the table of the resets, where it replaces the one before.
@@ -1070,6 +1194,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (BROKER, "createToken", [user]) => reset_token(user)?,
         (QUEUE_FAKE, ..) => fake_call("Queue", name, args)?,
         (CONNECTION, "getDriverName", []) => text("pgsql"),
+        (CONNECTION, "transactionLevel", []) => transaction_level()?,
         (CONNECTION, "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null
@@ -1098,4 +1223,3 @@ pub fn signature(callee: &str) -> Option<&'static [(&'static str, &'static str)]
         _ => return None,
     })
 }
-

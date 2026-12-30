@@ -56,6 +56,12 @@ pub fn email(email: &laravel::mail::Email) -> Value {
 pub struct Listening {
     listeners: Vec<(&'static str, Value)>,
     heard: usize,
+    /// Whether a listener runs now, after the step whose email it hears.
+    is_telling: bool,
+}
+
+pub fn is_telling() -> bool {
+    STATE.with_borrow(|state| state.mails.is_telling)
 }
 
 /// `Event::listen(MessageSending::class, ...)`, and `NotificationSending` when the project says which notification of
@@ -97,7 +103,10 @@ pub fn told() -> Result<()> {
                     notification => object("Illuminate\\Notifications\\Events\\NotificationSending", vec![("notification".into(), notification), ("channel".into(), text("mail"))]),
                 },
             };
-            invoke(listener, vec![heard])?;
+            STATE.with_borrow_mut(|state| state.mails.is_telling = true);
+            let told = invoke(listener, vec![heard]);
+            STATE.with_borrow_mut(|state| state.mails.is_telling = false);
+            told?;
         }
     }
     Ok(())

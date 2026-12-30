@@ -335,42 +335,67 @@ fn reads_files(tokens: &[Token], classes: &[String]) -> bool {
         })
 }
 
+/// What the names of a PHP file stand for.
+#[derive(Default)]
+struct Names {
+    namespace: String,
+    /// By the short name, in lower case.
+    imports: HashMap<String, String>,
+}
+
+impl Names {
+    /// Adds the class of a `use`, if there is one, and returns its full name.
+    fn import(
+        &mut self,
+        prefix: &str,
+        name: Option<String>,
+        alias: Option<String>,
+    ) -> Option<String> {
+        let full = format!("{prefix}{}", name?.trim_start_matches('\\'));
+        let short = alias.as_deref().or(full.rsplit('\\').next());
+        let short = short.unwrap_or(&full).to_ascii_lowercase();
+        self.imports.insert(short, full.clone());
+        Some(full)
+    }
+
+    /// The class that a name of the code stands for. None: it is not one.
+    fn resolve(&self, name: &str) -> Option<String> {
+        if let Some(absolute) = name.strip_prefix('\\') {
+            return Some(absolute.to_string());
+        }
+        let (first, rest) = name
+            .split_once('\\')
+            .map_or((name, None), |(first, rest)| (first, Some(rest)));
+        let lower = first.to_ascii_lowercase();
+        if KEYWORDS.contains(&lower.as_str()) && rest.is_none() {
+            return None;
+        }
+        if let Some(imported) = self.imports.get(&lower) {
+            return Some(rest.map_or(imported.clone(), |rest| format!("{imported}\\{rest}")));
+        }
+        if !first.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        Some(if self.namespace.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{name}", self.namespace)
+        })
+    }
+}
+
 fn parse(source: &str) -> Parsed {
     let tokens = tokens(source);
     let mut parsed = Parsed::default();
-    let mut namespace = String::new();
-    let mut imports: HashMap<String, String> = HashMap::new();
+    let mut names = Names::default();
     let mut depth = 0usize;
     let mut statement: Vec<String> = Vec::new();
-    let resolve =
-        |name: &str, namespace: &str, imports: &HashMap<String, String>| -> Option<String> {
-            if let Some(absolute) = name.strip_prefix('\\') {
-                return Some(absolute.to_string());
-            }
-            let (first, rest) = name
-                .split_once('\\')
-                .map_or((name, None), |(first, rest)| (first, Some(rest)));
-            if KEYWORDS.contains(&first.to_ascii_lowercase().as_str()) && rest.is_none() {
-                return None;
-            }
-            if let Some(imported) = imports.get(&first.to_ascii_lowercase()) {
-                return Some(rest.map_or(imported.clone(), |rest| format!("{imported}\\{rest}")));
-            }
-            if !first.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return None;
-            }
-            Some(if namespace.is_empty() {
-                name.to_string()
-            } else {
-                format!("{namespace}\\{name}")
-            })
-        };
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i] {
             Token::Name(word) if word.eq_ignore_ascii_case("namespace") && depth == 0 => {
                 if let Some(Token::Name(name)) = tokens.get(i + 1) {
-                    namespace = name.trim_start_matches('\\').to_string();
+                    names.namespace = name.trim_start_matches('\\').to_string();
                     i += 2;
                     continue;
                 }
@@ -389,20 +414,6 @@ fn parse(source: &str) -> Parsed {
                 let mut prefix = String::new();
                 let mut current: Option<String> = None;
                 let mut alias: Option<String> = None;
-                let add = |prefix: &str,
-                           current: &Option<String>,
-                           alias: &Option<String>,
-                           imports: &mut HashMap<String, String>,
-                           classes: &mut Vec<String>| {
-                    if let Some(name) = current {
-                        let full = format!("{prefix}{}", name.trim_start_matches('\\'));
-                        let short = alias.clone().unwrap_or_else(|| {
-                            full.rsplit('\\').next().unwrap_or(&full).to_string()
-                        });
-                        imports.insert(short.to_ascii_lowercase(), full.clone());
-                        classes.push(full);
-                    }
-                };
                 while j < tokens.len() {
                     match &tokens[j] {
                         Token::Punct(";") => break,
@@ -417,9 +428,8 @@ fn parse(source: &str) -> Parsed {
                             }
                         }
                         Token::Punct(",") | Token::Punct("}") => {
-                            add(&prefix, &current, &alias, &mut imports, &mut parsed.classes);
-                            current = None;
-                            alias = None;
+                            let import = names.import(&prefix, current.take(), alias.take());
+                            parsed.classes.extend(import);
                         }
                         Token::Name(word) if word.eq_ignore_ascii_case("as") => {
                             if let Some(Token::Name(name)) = tokens.get(j + 1) {
@@ -432,7 +442,7 @@ fn parse(source: &str) -> Parsed {
                     }
                     j += 1;
                 }
-                add(&prefix, &current, &alias, &mut imports, &mut parsed.classes);
+                parsed.classes.extend(names.import(&prefix, current, alias));
                 i = j + 1;
                 continue;
             }
@@ -454,7 +464,7 @@ fn parse(source: &str) -> Parsed {
                     // function handle(Event $event)
                     let mut j = i + 3;
                     while let Some(Token::Name(kind)) = tokens.get(j) {
-                        if let Some(class) = resolve(kind, &namespace, &imports) {
+                        if let Some(class) = names.resolve(kind) {
                             parsed.handles = Some(class);
                             break;
                         }
@@ -473,7 +483,7 @@ fn parse(source: &str) -> Parsed {
                     && !matches!(before, Some(Token::Name(word)) if word.eq_ignore_ascii_case("new"));
                 if !member
                     && !call
-                    && let Some(class) = resolve(name, &namespace, &imports)
+                    && let Some(class) = names.resolve(name)
                 {
                     parsed.classes.push(class.clone());
                     statement.push(class);
@@ -506,7 +516,7 @@ fn parse(source: &str) -> Parsed {
         }
         let key = match (&tokens[at - 3], &tokens[at - 2], &tokens[at - 1]) {
             (Token::Name(name), Token::Punct("::"), Token::Name(class)) if class == "class" => {
-                resolve(name, &namespace, &imports)
+                names.resolve(name)
             }
             (_, _, Token::Str(text)) if text.contains('\\') => {
                 Some(text.trim_start_matches('\\').to_string())
@@ -529,7 +539,7 @@ fn parse(source: &str) -> Parsed {
                 Token::Punct(",") if level == 0 => break,
                 Token::Punct(";") => break,
                 Token::Name(name) if matches!(tokens.get(j + 1), Some(Token::Punct("::"))) => {
-                    if let Some(class) = resolve(name, &namespace, &imports) {
+                    if let Some(class) = names.resolve(name) {
                         values.push(class);
                     }
                 }
@@ -626,14 +636,24 @@ pub struct Graph {
     psr4: Vec<(String, String)>,
     /// file → the files it reaches.
     edges: BTreeMap<String, BTreeSet<String>>,
-    /// The wiring files that name each file.
-    wired: HashMap<String, BTreeSet<String>>,
+    /// The files that some wiring file names.
+    wired: HashSet<String>,
     tests: BTreeSet<String>,
     /// The tests whose code reads files, themselves or through a helper of tests/.
     readers: BTreeSet<String>,
     /// Every string of each file, for the changed files that are not PHP.
     strings: HashMap<String, Vec<String>>,
 }
+
+/// The folders of the graph besides those that composer.json gives to classes, and tests/.
+const GRAPH_DIRS: [&str; 6] = [
+    "routes/",
+    "config/",
+    "bootstrap/",
+    "database/",
+    "resources/views/",
+    "lang/",
+];
 
 /// Configuration, providers, bootstrap, routes, migrations, seeders: Laravel reads them on every boot.
 fn is_wiring(file: &str) -> bool {
@@ -694,25 +714,15 @@ impl Graph {
             root: root.to_path_buf(),
             psr4,
             edges: BTreeMap::new(),
-            wired: HashMap::new(),
+            wired: HashSet::new(),
             tests: tests.iter().cloned().collect(),
             readers: BTreeSet::new(),
             strings: HashMap::new(),
         };
         let mut files: Vec<String> = Vec::new();
         let mut dirs: BTreeSet<String> = graph.psr4.iter().map(|(_, dir)| dir.clone()).collect();
-        dirs.extend(
-            [
-                "routes/",
-                "config/",
-                "bootstrap/",
-                "database/",
-                "resources/views/",
-                "lang/",
-                "tests/",
-            ]
-            .map(String::from),
-        );
+        dirs.extend(GRAPH_DIRS.map(String::from));
+        dirs.insert("tests/".into());
         for dir in &dirs {
             collect(root, &root.join(dir), &mut files);
         }
@@ -738,30 +748,26 @@ impl Graph {
             .filter(|file| file.starts_with("resources/views/"))
             .map(String::as_str)
             .collect();
-        let lang_files: BTreeMap<String, Vec<String>> = {
-            let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for file in known
-                .iter()
-                .filter(|file| file.starts_with("lang/") && file.ends_with(".php"))
+        let mut lang_files: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for file in &known {
+            // lang/es/policies.php → policies; lang/vendor/x/es/y.php is left out.
+            if let ["lang", _, name] = file.split('/').collect::<Vec<_>>()[..]
+                && name.ends_with(".php")
             {
-                // lang/es/policies.php → policies; lang/vendor/x/es/y.php is left out.
-                let parts: Vec<&str> = file.split('/').collect();
-                if parts.len() == 3 {
-                    map.entry(parts[2].trim_end_matches(".php").to_string())
-                        .or_default()
-                        .push(file.clone());
-                }
+                let group = name.trim_end_matches(".php");
+                lang_files.entry(group).or_default().push(file);
             }
-            map
-        };
+        }
         let commands = commands(&parsed);
         let schemas = schemas(&parsed, &known);
         for (file, result) in &parsed {
-            let mut targets: BTreeSet<String> = BTreeSet::new();
-            for class in &result.classes {
-                if let Some(target) = graph.class_file(class, &known) {
-                    targets.insert(target);
-                }
+            let mut targets: BTreeSet<String> = result
+                .classes
+                .iter()
+                .filter_map(|class| graph.class_file(class, &known))
+                .collect();
+            if is_wiring(file) {
+                graph.wired.extend(targets.iter().cloned());
             }
             for text in &result.strings {
                 if let Some(view) = view_file(text, &views) {
@@ -772,7 +778,7 @@ impl Graph {
                     && !text.contains(char::is_whitespace)
                     && let Some(found) = lang_files.get(group)
                 {
-                    targets.extend(found.iter().cloned());
+                    targets.extend(found.iter().map(|file| file.to_string()));
                 }
                 if let Some(command) = text.split_whitespace().next()
                     && let Some(found) = commands.get(command)
@@ -791,11 +797,6 @@ impl Graph {
                     .insert(file.clone());
             }
             if is_wiring(file) {
-                for class in &result.classes {
-                    if let Some(target) = graph.class_file(class, &known) {
-                        graph.wired.entry(target).or_default().insert(file.clone());
-                    }
-                }
                 let link = |from: &str, to: &[String], graph: &mut Graph| {
                     let Some(from) = graph.class_file(from, &known) else {
                         return;
@@ -809,14 +810,11 @@ impl Graph {
                     }
                 };
                 for statement in &result.statements {
-                    let unique: Vec<String> = statement
+                    let known: BTreeSet<&String> = statement
                         .iter()
                         .filter(|class| graph.class_file(class, &known).is_some())
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
                         .collect();
-                    if (2..=4).contains(&unique.len()) {
+                    if (2..=4).contains(&known.len()) {
                         link(&statement[0], &statement[1..], &mut graph);
                     }
                 }
@@ -1096,7 +1094,7 @@ impl Graph {
                 }
             }
             if reached == 0 && !placed {
-                let why = if seen.iter().any(|file| self.wired.contains_key(*file)) {
+                let why = if seen.iter().any(|file| self.wired.contains(*file)) {
                     "the wiring names it but no test reaches it"
                 } else {
                     "no test reaches it"
@@ -1111,16 +1109,7 @@ impl Graph {
         self.psr4
             .iter()
             .any(|(_, dir)| file.starts_with(dir.as_str()))
-            || [
-                "routes/",
-                "config/",
-                "bootstrap/",
-                "database/",
-                "resources/views/",
-                "lang/",
-            ]
-            .iter()
-            .any(|dir| file.starts_with(dir))
+            || GRAPH_DIRS.iter().any(|dir| file.starts_with(dir))
     }
 }
 
@@ -1190,21 +1179,17 @@ fn schemas(
     parsed: &BTreeMap<String, Parsed>,
     known: &HashSet<String>,
 ) -> HashMap<String, Vec<String>> {
+    let mut folders: HashMap<&str, Vec<&String>> = HashMap::new();
+    for file in known {
+        let folder = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        folders.entry(folder).or_default().push(file);
+    }
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for (file, result) in parsed {
         if !file.starts_with("app/JsonApi/") || !file.ends_with("Schema.php") {
             continue;
         }
         let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let siblings: Vec<String> = known
-            .iter()
-            .filter(|other| {
-                other
-                    .rsplit_once('/')
-                    .is_some_and(|(parent, _)| parent == dir)
-            })
-            .cloned()
-            .collect();
         let mut types = BTreeSet::new();
         let base = file
             .rsplit('/')
@@ -1239,7 +1224,7 @@ fn schemas(
         for name in types {
             map.entry(name)
                 .or_default()
-                .extend(siblings.iter().cloned());
+                .extend(folders[dir].iter().map(|file| file.to_string()));
         }
     }
     map
@@ -1758,6 +1743,11 @@ fn ignored<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Vec<Stri
         .collect()
 }
 
+/// Where each item is among them.
+fn positions<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> HashMap<T, u32> {
+    items.zip(0..).collect()
+}
+
 /// In the map's reads, any file: the test started a process, which can read them all.
 const ANY: &str = "*";
 
@@ -1955,11 +1945,7 @@ pub fn record(
         .filter(|path| path != ANY && !path.ends_with(".php") && !path.ends_with('/'))
         .collect();
     let paths: BTreeSet<&String> = known_reads.values().flatten().collect();
-    let path_ids: HashMap<&str, u32> = paths
-        .iter()
-        .enumerate()
-        .map(|(at, path)| (path.as_str(), at as u32))
-        .collect();
+    let path_ids = positions(paths.iter().copied());
     // The map keeps the files and functions some test still runs, in order.
     let used: BTreeSet<u32> = known.values().flatten().copied().collect();
     let mut order: Vec<u32> = used.into_iter().collect();
@@ -1970,16 +1956,8 @@ pub fn record(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let file_ids: HashMap<&str, u32> = files
-        .iter()
-        .enumerate()
-        .map(|(at, file)| (file.as_str(), at as u32))
-        .collect();
-    let renumber: HashMap<u32, u32> = order
-        .iter()
-        .enumerate()
-        .map(|(at, id)| (*id, at as u32))
-        .collect();
+    let file_ids = positions(files.iter());
+    let renumber = positions(order.iter());
     let map_functions = order
         .iter()
         .map(|id| {
@@ -1991,7 +1969,7 @@ pub fn record(
                     name.clone()
                 },
                 spans: vec![tia::Span {
-                    file: file_ids[file.as_str()],
+                    file: file_ids[file],
                     start: *start,
                     end: *end,
                 }],
@@ -2011,7 +1989,7 @@ pub fn record(
                 js_gaps: Vec::new(),
                 reads: known_reads[&name]
                     .iter()
-                    .map(|path| path_ids[path.as_str()])
+                    .map(|path| path_ids[path])
                     .collect(),
                 name,
             }

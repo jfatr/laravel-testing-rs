@@ -1,8 +1,15 @@
 // PHP's own functions, operators and constants for the evaluator, and the classes that a test writes. Compiled
 // inside backend.rs, with the application's data or without it: tests/php_functions.rs compares them with PHP.
 
+use std::rc::Rc;
+
 fn listed(values: impl IntoIterator<Item = Value>) -> Value {
-    Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
+    make_list(values.into_iter().collect())
+}
+
+/// The items of a list, or a value alone, as the functions that take one or many read it.
+fn each_of(given: &Value) -> Vec<Value> {
+    if let Array(items) = given { items.iter().map(|(_, item)| item.clone()).collect() } else { vec![given.clone()] }
 }
 
 fn utf8(value: &Value) -> Result<String> {
@@ -254,7 +261,9 @@ pub(super) fn caught(thrown: &ServiceException) -> Value {
 #[derive(Clone, Default)]
 pub(super) struct Class {
     pub(super) name: String,
+    /// The class that it extends.
     pub(super) parents: Vec<String>,
+    pub(super) interfaces: Vec<String>,
     pub(super) constants: Vec<(String, Expr)>,
     /// Each property: its name, whether it is static, and its default, none for a typed one without it.
     pub(super) properties: Vec<(String, bool, Option<Expr>)>,
@@ -266,69 +275,85 @@ pub(super) struct Class {
 }
 
 thread_local! {
-    static CLASSES: RefCell<Vec<Class>> = const { RefCell::new(Vec::new()) };
+    static CLASSES: RefCell<Vec<Rc<Class>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn declare(mut class: Class) -> usize {
     CLASSES.with_borrow_mut(|classes| {
         class.name = format!("{}#{}", class.name, classes.len());
-        classes.push(class);
+        classes.push(Rc::new(class));
         classes.len() - 1
     })
 }
 
-pub(super) fn declared(index: usize) -> Class {
+pub(super) fn declared(index: usize) -> Rc<Class> {
     CLASSES.with_borrow(|classes| classes[index].clone())
 }
 
+/// Whether the file of the case is the test of this class of the application, which makes data for the others.
+fn is_tested(name: &str) -> bool {
+    let known = crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name);
+    let uses = STATE.with_borrow(|state| state.uses);
+    known && uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| short(name).strip_suffix("Service").unwrap_or(short(name)) == subject.strip_suffix("Service").unwrap_or(subject))
+}
+
 /// The class of an object of the tests by its name, read from its PHP the first time.
-fn class_of(name: &str) -> Result<Option<Class>> {
+fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
     let name = name.trim_start_matches('\\');
+    if !["Tests\\", "Database\\"].iter().any(|own| name.starts_with(own)) && is_tested(name) {
+        return Err(format!("needs PHP ({} is the class that the test is about)", short(name)).into());
+    }
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
     }
     let source = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name).map(|(_, source)| (*source).to_owned());
-    #[cfg(rust_data)]
     let source = match source {
         None => super::seeders::source(name)?,
         source => source,
     };
     let Some(source) = source else { return Ok(None) };
     let mut parser = Parser { tokens: tokens(&source)?, at: 0 };
-    let class = parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?;
+    let class = Rc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
 }
 
 pub(super) fn constructor(class: &Class) -> Option<Closure> {
-    lineage(class).iter().find_map(|class| class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone()))
+    class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone())
 }
 
-/// The class and those of the tests that it extends.
-fn lineage(class: &Class) -> Vec<Class> {
+/// The class and those that it extends, up to one that is not of the tests.
+fn lineage(class: &Rc<Class>) -> Result<Vec<Rc<Class>>> {
     let mut found = vec![class.clone()];
-    while let Some(parent) = found.last().and_then(|class| class.parents.iter().find_map(|parent| class_of(parent).ok().flatten())) {
-        found.push(parent);
+    while let Some(parent) = found.last().and_then(|last| last.parents.first().cloned()) {
+        match class_of(&parent)? {
+            Some(parent) => found.push(parent),
+            None => break,
+        }
     }
-    found
+    Ok(found)
 }
 
 /// What the properties of an object start with, those of its parents under its own.
-fn property_values(class: &Class) -> Result<Vec<(String, Value)>> {
+fn property_values(class: &Rc<Class>) -> Result<Vec<(String, Value)>> {
     let mut found: Vec<(String, Value)> = Vec::new();
-    for class in lineage(class).iter().rev() {
-        #[cfg(rust_data)]
+    for class in lineage(class)?.iter().rev() {
         if class.parents.iter().any(|parent| parent.trim_start_matches('\\') == super::seeders::SEEDER) {
             found.extend([("container".to_owned(), Null), ("command".to_owned(), Null)]);
         }
         for (name, value) in own_values(class)? {
-            match found.iter_mut().find(|(known, _)| *known == name) {
-                Some(entry) => entry.1 = value,
-                None => found.push((name, value)),
-            }
+            set_entry(&mut found, name, value);
         }
     }
     Ok(found)
+}
+
+/// Gives a column or a property its value, in the place that it had if it had one.
+pub(super) fn set_entry(entries: &mut Vec<(String, Value)>, name: String, value: Value) {
+    match entries.iter_mut().find(|(known, _)| *known == name) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((name, value)),
+    }
 }
 
 fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
@@ -336,47 +361,76 @@ fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
 }
 
 /// An object of a class of the tests.
-pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
+pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
     // The methods and the state that a parent has are PHP's, or the application's.
-    for parent in &class.parents {
+    let lineage = lineage(class)?;
+    if let Some(parent) = lineage.last().and_then(|last| last.parents.first()) {
         if parent.trim_start_matches('\\') == REQUEST_FACTORY {
             let given = |at: usize| args.get(at).cloned().unwrap_or_else(|| list![]);
             return Ok(object(&class.name, ["attributes", "without", "hooks"].into_iter().enumerate().map(|(at, name)| (name.to_owned(), given(at))).chain(property_values(class)?).collect()));
         }
-        #[cfg(rust_data)]
-        if super::seeders::is_framework(parent) {
-            continue;
-        }
         // The double of a class whose helper `Converter::instance` tells the application in Rust to answer as it does.
-        let doubled = super::rust_backend::helper(&format!("{}::instance", short(parent))).is_some();
-        if !doubled && !matches!(parent.trim_start_matches('\\'), "Stringable" | "JsonSerializable" | "Countable") && class_of(parent)?.is_none() {
+        let doubled = helper(&format!("{}::instance", short(parent))).is_some();
+        if !doubled && !super::seeders::is_framework(parent) {
+            // The project may make it: a double that stands for something the application in Rust has too.
+            #[cfg(rust_data)]
+            if let Some(helper) = helper(&format!("{}::__construct", short(&class.name))) {
+                return helper(args);
+            }
             return Err(format!("a class of the test that is a {}: a PHP class", short(parent)).into());
         }
     }
     let this = object(&class.name, property_values(class)?);
-    if let Some(function) = constructor(class) {
-        // The parent's, when the class has none of its own.
-        let promoted: Vec<String> = lineage(class).into_iter().find(|class| class.methods.iter().any(|(name, ..)| name.eq_ignore_ascii_case("__construct"))).map(|class| class.promoted).unwrap_or_default();
-        for (index, param) in function.params.iter().enumerate().filter(|(_, param)| promoted.contains(&param.name)) {
-            let value = match (args.get(index), &param.default) {
-                (Some(value), _) => value.clone(),
-                (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
-                (None, None) => return Err(format!("{} needs ${}", short(&class.name), param.name).into()),
-            };
-            set_property(&this, &param.name, value);
-        }
-        bound(function, &this, args)?;
+    if let Some(class) = lineage.iter().find(|class| constructor(class).is_some()) {
+        construct(class, &this, args)?;
     }
     Ok(this)
 }
 
+/// The constructor that this class writes, on an object of it or of one that extends it.
+fn construct(class: &Class, this: &Value, args: Vec<Value>) -> Result<Value> {
+    let function = constructor(class).ok_or("a constructor")?;
+    for (index, param) in function.params.iter().enumerate().filter(|(_, param)| class.promoted.contains(&param.name)) {
+        let value = match (args.get(index), &param.default) {
+            (Some(value), _) => value.clone(),
+            (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
+            (None, None) => return Err(format!("{} needs ${}", short(&class.name), param.name).into()),
+        };
+        set_property(this, &param.name, value);
+    }
+    bound(function, this, args)
+}
+
+/// `Parent::method()`, as `parent::method()` is written, in a method of an object: on that object.
+pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((actual, _)) = plain_object(this) else { return Ok(None) };
+    if !is_kind(&actual, class) && actual != class.trim_start_matches('\\') {
+        return Ok(None);
+    }
+    let Some(class) = class_of(class)? else { return Ok(None) };
+    for class in lineage(&class)? {
+        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
+            return match (*shared, name.eq_ignore_ascii_case("__construct")) {
+                (true, _) => Ok(None),
+                (_, true) => construct(&class, this, args.to_vec()).map(Some),
+                _ => bound(function.clone(), this, args.to_vec()).map(Some),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value> {
     function.captured = vec![("this".to_owned(), this.clone())];
-    let id = STATE.with_borrow_mut(|state| {
+    invoke(&kept(function), args)
+}
+
+/// A function as a value that can be called.
+fn kept(function: Closure) -> Value {
+    STATE.with_borrow_mut(|state| {
         state.closures.push(function);
-        CLOSURES + state.closures.len() - 1
-    });
-    invoke(&Callback(id), args)
+        Callback(CLOSURES + state.closures.len() - 1)
+    })
 }
 
 const CURSOR: &str = "Illuminate\\Pagination\\Cursor";
@@ -412,6 +466,36 @@ pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value
     Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), listed(args.iter().cloned()))])))
 }
 
+/// The object that Laravel's container makes of a class of the tests: what `given` names, the default of the rest,
+/// and a service for each class. One of the application has only what the helpers of the project give it: anything
+/// else that is asked of it needs PHP.
+pub(super) fn injected(class: &str, given: &[(Value, Value)]) -> Result<Option<Value>> {
+    if class_of(class)?.is_none() {
+        return Ok(None);
+    }
+    let mut args = Vec::new();
+    for param in parameters(class, "__construct").map(|made| made.params).unwrap_or_default() {
+        args.push(match (given.iter().find(|(name, _)| *name == text(&param.name)), &param.default) {
+            (Some((_, value)), _) => value.clone(),
+            (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
+            (None, None) => of_container(&param.kind)?.ok_or_else(|| format!("{} needs ${}", short(class), param.name))?,
+        });
+    }
+    new_of_test(class, &args)
+}
+
+/// What the container gives to a parameter of this type: nothing for one that is no class.
+pub(super) fn of_container(kind: &str) -> Result<Option<Value>> {
+    let kind = kind.trim_start_matches('\\');
+    if !kind.contains('\\') {
+        return Ok(None);
+    }
+    Ok(Some(match injected(kind, &[])? {
+        Some(made) => made,
+        None => of_application(kind, &[])?.unwrap_or_else(|| object(kind, Vec::new())),
+    }))
+}
+
 /// The class of an exception that the test made or caught.
 fn thrown_class(value: &Value) -> Option<Value> {
     let (class, properties) = plain_object(value)?;
@@ -427,7 +511,7 @@ pub(super) fn is_kind(actual: &str, class: &str) -> bool {
         return true;
     }
     match class_of(actual) {
-        Ok(Some(found)) => found.parents.iter().any(|parent| parent.trim_start_matches('\\') == class || is_kind(parent, class)),
+        Ok(Some(found)) => found.parents.iter().chain(&found.interfaces).any(|parent| parent.trim_start_matches('\\') == class || is_kind(parent, class)),
         _ => false,
     }
 }
@@ -470,46 +554,35 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         let property = name[3..].to_ascii_lowercase();
         return Ok(properties.into_iter().find(|(key, _)| *key == property).map(|(_, value)| value));
     }
-    let mut next = class_of(&class)?;
-    let requests = next.as_ref().is_some_and(makes_requests);
-    while let Some(class) = next {
-        if let Some((.., function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
-            return bound(function.clone(), target, args.to_vec()).map(Some);
+    let name_of = class;
+    let Some(class) = class_of(&name_of)? else { return super::seeders::method(target, &name_of, name, args) };
+    for class in lineage(&class)? {
+        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
+            return if *shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
         }
         if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
             return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
         }
-        next = None;
-        for parent in &class.parents {
-            if let Some(parent) = class_of(parent)? {
-                next = Some(parent);
-            }
-        }
     }
-    #[cfg(rust_data)]
-    if let Some(value) = super::seeders::method(target, &class, name, args)? {
-        return Ok(Some(value));
-    }
-    if requests {
+    if makes_requests(&class) {
         return request_factory(target, &properties, name, args).map(Some);
     }
-    Ok(None)
-}
-
-/// `parent::method()`, which classes of the tests have as `Parent::method()`: that of the class, on the same object.
-pub(super) fn method_of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    if !plain_object(this).is_some_and(|(actual, _)| actual != class && is_kind(&actual, class)) {
-        return Ok(None);
-    }
-    let Some(found) = class_of(class)? else { return Ok(None) };
-    let method = lineage(&found).iter().find_map(|class| class.methods.iter().find(|(method, shared, _)| !shared && method.eq_ignore_ascii_case(name)).map(|(.., function)| function.clone()));
-    method.map(|function| bound(function, this, args.to_vec())).transpose()
+    super::seeders::method(target, &class.name, name, args)
 }
 
 /// A static method that a class of the tests has from its parent.
 pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let Some(found) = class_of(class)? else { return Ok(None) };
-    if let Some((.., function)) = found.methods.iter().find(|(method, shared, _)| *shared && method.eq_ignore_ascii_case(name)) {
+    let Some(found) = class_of(class)? else {
+        // FormRequest::factory(), which the package adds: the factory of the tests has the name of the request.
+        let own = format!("\\{}Factory", class.trim_start_matches('\\'));
+        let factory = crate::factories::TEST_CLASSES.iter().find(|(known, _)| name == "factory" && args.is_empty() && known.ends_with(&own));
+        return match factory {
+            Some((factory, _)) if class_of(factory)?.is_some_and(|factory| makes_requests(&factory)) => static_method(factory, "new", &[]),
+            _ => Ok(None),
+        };
+    };
+    let lineage = lineage(&found)?;
+    if let Some((.., function)) = lineage.iter().flat_map(|class| &class.methods).find(|(method, shared, _)| *shared && method.eq_ignore_ascii_case(name)) {
         let id = STATE.with_borrow_mut(|state| {
             state.closures.push(function.clone());
             CLOSURES + state.closures.len() - 1
@@ -649,13 +722,14 @@ pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
 
 /// The parameters of a method of a class of the tests, for its named arguments.
 pub(super) fn parameters(class: &str, method: &str) -> Option<Closure> {
-    class_of(class).ok()??.methods.into_iter().find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function)
+    let class = class_of(class).ok()??;
+    lineage(&class).ok()?.iter().flat_map(|class| &class.methods).find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function.clone())
 }
 
 /// `Class::NAME` and the first value of `Class::$name`.
 pub(super) fn class_constant(class: &str, name: &str) -> Result<Option<Value>> {
     let Some(class) = class_of(class)? else { return Ok(None) };
-    class.constants.iter().find(|(constant, _)| constant == name).map(|(_, value)| Scope { locals: Vec::new() }.eval(value)).transpose()
+    lineage(&class)?.iter().flat_map(|class| &class.constants).find(|(constant, _)| constant == name).map(|(_, value)| Scope { locals: Vec::new() }.eval(value)).transpose()
 }
 
 pub(super) fn static_property(member: &str) -> Result<Option<Value>> {
@@ -720,14 +794,6 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
     let Array(items) = before else { return Err(format!("{name}() of {}", shown(before)).into()) };
     let keep = |items: Vec<(Value, Value)>| (Bool(true), Array(items));
     let relist = |items: Vec<(Value, Value)>| (Bool(true), listed(items.into_iter().map(|(_, item)| item)));
-    // Without the gaps of the numbers; the names stay.
-    let renumbered = |items: Vec<(Value, Value)>| -> Result<Value> {
-        let mut out = Array(Vec::new());
-        for (key, item) in items {
-            if let Int(_) = key { append(&mut out, item)? } else { out.put(key, item)? }
-        }
-        Ok(out)
-    };
     Ok(match (name, args) {
         ("sort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), false)?),
         ("rsort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), true)?),
@@ -756,8 +822,8 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
             (Int(array_items(after.clone()).len() as i64), after)
         }
         ("array_unshift", added) => {
-            let all: Vec<(Value, Value)> = added.iter().map(|item| (Int(0), item.clone())).chain(items.iter().cloned()).collect();
-            (Int(all.len() as i64), renumbered(all)?)
+            let all = added.iter().map(|item| (Int(0), item.clone())).chain(items.iter().cloned());
+            (Int((added.len() + items.len()) as i64), renumbered(all))
         }
         // What is left keeps its keys.
         ("array_pop", []) => {
@@ -767,21 +833,28 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         }
         ("array_shift", []) => match items.split_first() {
             None => (Null, before.clone()),
-            Some(((_, first), rest)) => (first.clone(), renumbered(rest.to_vec())?),
+            Some(((_, first), rest)) => (first.clone(), renumbered(rest.iter().cloned())),
         },
         ("array_splice", [offset, rest @ ..]) if rest.len() <= 2 => {
-            let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(items.len(), offset, rest.first())?;
             let new = match rest.get(1) {
                 None => Vec::new(),
                 Some(Array(new)) => new.iter().map(|(_, item)| (Int(0), item.clone())).collect(),
                 Some(Null) => Vec::new(),
                 Some(one) => vec![(Int(0), one.clone())],
             };
-            let after: Vec<(Value, Value)> = items[..start].iter().cloned().chain(new).chain(items[end..].iter().cloned()).collect();
-            (renumbered(items[start..end].to_vec())?, renumbered(after)?)
+            let after = items[..start].iter().cloned().chain(new).chain(items[end..].iter().cloned());
+            (renumbered(items[start..end].iter().cloned()), renumbered(after))
         }
         _ => return Err(format!("{name}() with these arguments").into()),
     })
+}
+
+/// The items of an array without the gaps of its numbers; the names stay.
+fn renumbered(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
+    let mut numbers = 0..;
+    let number = |(key, item)| (if let Int(_) = key { Int(numbers.next().unwrap_or_default()) } else { key }, item);
+    Array(items.into_iter().map(number).collect())
 }
 
 fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Result<Value> {
@@ -846,15 +919,15 @@ fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &
 }
 
 /// `[$offset, $length]` of a list, of a text or of an array: where it starts and ends.
-fn window(size: usize, offset: i64, length: Option<i64>) -> (usize, usize) {
-    let size = size as i64;
+fn window(size: usize, offset: &Value, length: Option<&Value>) -> Result<(usize, usize)> {
+    let (size, offset) = (size as i64, int_of(offset)?);
     let start = if offset < 0 { (size + offset).max(0) } else { offset.min(size) };
-    let end = match length {
+    let end = match length.filter(|length| **length != Null).map(int_of).transpose()? {
         None => size,
         Some(length) if length < 0 => (size + length).max(start),
         Some(length) => start.saturating_add(length).min(size),
     };
-    (start as usize, end as usize)
+    Ok((start as usize, end as usize))
 }
 
 // --- Operators ---------------------------------------------------------------------
@@ -1378,8 +1451,6 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
-    // The entry of a key: a text as "7" and the number 7 are one.
-    let key_of = |value: &Value| array_key(value);
     Ok(Some(match (name, args) {
         ("array_replace" | "array_replace_recursive", [Array(_), others @ ..]) => {
             fn replaced(target: &Value, with: &Value, deep: bool) -> Result<Value> {
@@ -1435,37 +1506,20 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 if !matches!(item, Int(_) | Text(_)) {
                     return Err("array_flip() of a value that can't be a key, which warns".into());
                 }
-                out.put(key_of(item)?, key.clone())?;
+                out.put(array_key(item)?, key.clone())?;
             }
             out
         }
         ("array_reverse", [Array(items), rest @ ..]) if rest.len() <= 1 => {
             let keep = rest.first().is_some_and(Value::truthy);
-            let mut out = Vec::new();
-            for (key, item) in items.iter().rev() {
-                let key = if matches!(key, Int(_)) && !keep { Int(out.iter().filter(|(key, _)| matches!(key, Int(_))).count() as i64) } else { key.clone() };
-                out.push((key, item.clone()));
-            }
-            Array(out)
+            let items = items.iter().rev().cloned();
+            if keep { Array(items.collect()) } else { renumbered(items) }
         }
         ("array_slice", [Array(items), offset, rest @ ..]) if rest.len() <= 2 => {
-            let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(items.len(), offset, rest.first())?;
             let keep = rest.get(1).is_some_and(Value::truthy);
-            let mut number = -1;
-            Array(
-                items[start..end]
-                    .iter()
-                    .map(|(key, item)| {
-                        let key = if matches!(key, Int(_)) && !keep {
-                            number += 1;
-                            Int(number)
-                        } else {
-                            key.clone()
-                        };
-                        (key, item.clone())
-                    })
-                    .collect(),
-            )
+            let items = items[start..end].iter().cloned();
+            if keep { Array(items.collect()) } else { renumbered(items) }
         }
         ("array_combine", [Array(keys), Array(values)]) if keys.len() == values.len() => {
             let mut out = Array(Vec::new());
@@ -1483,12 +1537,8 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if missing.is_empty() {
                 return Ok(Some(args[0].clone()));
             }
-            let all: Vec<(Value, Value)> = if *size < 0 { missing.into_iter().chain(items.iter().cloned()).collect() } else { items.iter().cloned().chain(missing).collect() };
-            let mut out = Array(Vec::new());
-            for (key, item) in all {
-                if let Int(_) = key { append(&mut out, item)? } else { out.put(key, item)? }
-            }
-            out
+            let items = items.iter().cloned();
+            if *size < 0 { renumbered(missing.into_iter().chain(items)) } else { renumbered(items.chain(missing)) }
         }
         ("array_count_values", [Array(items)]) => {
             let mut out = Array(Vec::new());
@@ -1496,7 +1546,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 if !matches!(item, Int(_) | Text(_)) {
                     return Err("array_count_values() of a value that can't be a key, which warns".into());
                 }
-                let key = key_of(item)?;
+                let key = array_key(item)?;
                 let count = out.plain_entry(&key).map_or(Ok(0), int_of)?;
                 out.put(key, Int(count + 1))?;
             }
@@ -1577,7 +1627,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 let value = if *column == Null { Some(row.clone()) } else { entry(row, column)?.cloned() };
                 let Some(value) = value else { continue };
                 match rest.first().filter(|by| **by != Null).map(|by| entry(row, by)).transpose()?.flatten() {
-                    Some(key) => out.put(key_of(key)?, value)?,
+                    Some(key) => out.put(array_key(key)?, value)?,
                     None => append(&mut out, value)?,
                 }
             }
@@ -1657,6 +1707,10 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
 fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let bytes = |at: usize| bytes_of(&args[at]);
     let order = |ordering: std::cmp::Ordering| Int(ordering as i64);
+    // How long each part of the text is.
+    let size = |given: Option<&Value>, other: i64| -> Result<usize> {
+        usize::try_from(given.map_or(Ok(other), int_of)?).ok().filter(|size| *size > 0).ok_or_else(|| format!("{name}() of this length, which throws").into())
+    };
     // Where a part is, after an offset that counts from the end when it is negative.
     let position = |haystack: &[u8], needle: &[u8], offset: Option<&Value>| -> Result<Value> {
         let offset = offset.map_or(Ok(0), int_of)?;
@@ -1669,16 +1723,16 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("substr", [_, offset, rest @ ..]) if rest.len() <= 1 => {
             let value = bytes(0)?;
-            let (start, end) = window(value.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(value.len(), offset, rest.first())?;
             Text(value[start..end].to_vec())
         }
         ("mb_substr", [value, offset, rest @ ..]) if rest.len() <= 1 => {
             let letters: Vec<char> = utf8(value)?.chars().collect();
-            let (start, end) = window(letters.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(letters.len(), offset, rest.first())?;
             text(&letters[start..end].iter().collect::<String>())
         }
         ("substr_replace", [Text(value), replacement, offset, rest @ ..]) if rest.len() <= 1 && !matches!(replacement, Array(_)) => {
-            let (start, end) = window(value.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(value.len(), offset, rest.first())?;
             Text([&value[..start], &bytes_of(replacement)?, &value[end..]].concat())
         }
         ("strpos", [_, _, rest @ ..]) if rest.len() <= 1 => position(&bytes(0)?, &bytes(1)?, rest.first())?,
@@ -1734,15 +1788,13 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Text([fill(before), value.concat(), fill(missing - before)].concat())
         }
         ("str_split", [_, rest @ ..]) if rest.len() <= 1 => {
-            let size = usize::try_from(rest.first().map_or(Ok(1), int_of)?).ok().filter(|size| *size > 0).ok_or("str_split() of this length, which throws")?;
-            listed(bytes(0)?.chunks(size).map(|part| Text(part.to_vec())))
+            listed(bytes(0)?.chunks(size(rest.first(), 1)?).map(|part| Text(part.to_vec())))
         }
         ("mb_str_split", [value, rest @ ..]) if rest.len() <= 1 => {
-            let size = usize::try_from(rest.first().map_or(Ok(1), int_of)?).ok().filter(|size| *size > 0).ok_or("mb_str_split() of this length, which throws")?;
-            listed(utf8(value)?.chars().collect::<Vec<_>>().chunks(size).map(|part| text(&part.iter().collect::<String>())))
+            listed(utf8(value)?.chars().collect::<Vec<_>>().chunks(size(rest.first(), 1)?).map(|part| text(&part.iter().collect::<String>())))
         }
         ("chunk_split", [_, rest @ ..]) if rest.len() <= 2 => {
-            let size = usize::try_from(rest.first().map_or(Ok(76), int_of)?).ok().filter(|size| *size > 0).ok_or("chunk_split() of this length, which throws")?;
+            let size = size(rest.first(), 76)?;
             let end = rest.get(1).map_or(Ok(b"\r\n".to_vec()), bytes_of)?;
             let value = bytes(0)?;
             if value.is_empty() {
@@ -1826,7 +1878,8 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         // Each search of a list, in every text of another one.
         ("str_replace" | "str_ireplace", [search, replace, Array(subjects)]) => Array(subjects.iter().map(|(key, subject)| Ok((key.clone(), super::function(name, vec![search.clone(), replace.clone(), subject.clone()])?))).collect::<Result<_>>()?),
-        ("str_ireplace", [Array(searches), replace, subject]) => {
+        // Each search of a list, one after another, with its replacement.
+        ("str_ireplace" | "preg_replace", [Array(searches), replace, subject]) => {
             let mut subject = subject.clone();
             for (index, (_, search)) in searches.iter().enumerate() {
                 let replacement = match replace {
@@ -1975,17 +2028,6 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             out.extend(&subject[at..]);
             Text(out)
-        }
-        ("preg_replace", [Array(patterns), replacement, subject]) => {
-            let mut subject = subject.clone();
-            for (index, (_, pattern)) in patterns.iter().enumerate() {
-                let replacement = match replacement {
-                    Array(replacements) => replacements.get(index).map_or_else(|| text(""), |(_, value)| value.clone()),
-                    other => other.clone(),
-                };
-                subject = super::function(name, vec![pattern.clone(), replacement, subject])?;
-            }
-            subject
         }
         _ => return Ok(None),
     }))
@@ -2148,19 +2190,18 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         Ok(true)
     };
-    let listed_keys = |keys: &Value| if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
     Ok(Some(match (class, name, args) {
         ("Arr", "has", [target @ Array(items), keys]) => {
-            let keys = listed_keys(keys);
+            let keys = each_of(keys);
             if items.is_empty() || keys.is_empty() {
                 return Ok(Some(Bool(false)));
             }
             Bool(keys.iter().try_fold(true, |all, key| -> Result<bool> { Ok(all && has(target, key)?) })?)
         }
-        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(listed_keys(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
-        ("Arr", "except", [target @ Array(_), keys]) => listed_keys(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
+        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(each_of(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
+        ("Arr", "except", [target @ Array(_), keys]) => each_of(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
         ("Arr", "only", [Array(items), keys]) => {
-            let keys = listed_keys(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+            let keys = each_of(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
             Array(items.iter().filter(|(key, _)| keys.contains(key)).cloned().collect())
         }
         ("Arr", "get", [target, path, rest @ ..]) if rest.len() <= 1 => {
@@ -2173,13 +2214,22 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             }
             return super::function("value", vec![rest.first().cloned().unwrap_or(Null)]).map(Some);
         }
-        // Arr::get() of one type: PHP throws at another.
-        ("Arr", "array" | "string" | "integer" | "float" | "boolean", [Array(_), path, rest @ ..]) if rest.len() <= 1 => {
-            let found = static_call(class, "get", args)?.unwrap_or(Null);
-            match (name, &found) {
-                ("array", Array(_)) | ("string", Text(_)) | ("integer", Int(_)) | ("float", Float(_)) | ("boolean", Bool(_)) => found,
-                _ => return Err(format!("Arr::{name}() of {}, for which PHP throws", shown(&found)).into()),
-            }
+        // Arr::get() that refuses a value of another type.
+        ("Arr", "array" | "integer" | "string" | "float" | "boolean", [Array(_), key, ..]) if args.len() <= 3 => {
+            let found = static_call("Arr", "get", args)?.unwrap_or(Null);
+            let is = match (name, &found) {
+                ("array", Array(_)) | ("integer", Int(_)) | ("string", Text(_)) | ("float", Float(_)) | ("boolean", Bool(_)) => return Ok(Some(found)),
+                (_, Null) => "NULL",
+                (_, Array(_)) => "array",
+                (_, Int(_)) => "integer",
+                (_, Text(_)) => "string",
+                (_, Float(_)) => "double",
+                (_, Bool(_)) => "boolean",
+                _ => return Ok(None),
+            };
+            let article = if matches!(name, "array" | "integer") { "an" } else { "a" };
+            let message = format!("Array value for key [{}] must be {article} {name}, {is} found.", string(key)?);
+            return Err(thrown(&exception("InvalidArgumentException", &[text(&message)]).ok_or("an exception")?)?);
         }
         ("Arr", "wrap", [value]) => match value {
             Null => list![],
@@ -2212,7 +2262,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             }
             return super::function("value", vec![rest.first().cloned().unwrap_or(Null)]).map(Some);
         }
-        ("Arr", "flatten", [Array(items)]) => collected(items, "flatten", &[])?.ok_or("a list")?,
+        ("Arr", "flatten", [Array(items), levels @ ..]) => collected(items, "flatten", levels)?.ok_or("a list")?,
         ("Arr", "collapse", [Array(items)]) => collected(items, "collapse", &[])?.ok_or("a list")?,
         ("Arr", "pluck", [Array(items), rest @ ..]) => match rest {
             [path, by] => collected(items, "pluck", &[path.clone(), by.clone()])?.ok_or("a list")?,
@@ -2244,7 +2294,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             let read = |value: &Value| -> Result<String> { Ok(if fold { utf8(value)?.to_lowercase() } else { utf8(value)? }) };
             let value = read(value)?;
             let mut found = false;
-            for needle in listed_keys(needles) {
+            for needle in each_of(needles) {
                 let needle = read(&needle)?;
                 found |= !needle.is_empty() && value.contains(&needle);
             }
@@ -2253,7 +2303,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         ("Str", "startsWith" | "endsWith", [value, needles]) => {
             let value = bytes_of(value)?;
             let mut found = false;
-            for needle in listed_keys(needles) {
+            for needle in each_of(needles) {
                 let needle = bytes_of(&needle)?;
                 found |= !needle.is_empty() && if name == "startsWith" { value.starts_with(&needle) } else { value.ends_with(&needle) };
             }
@@ -2619,8 +2669,7 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
     if let Some(unit) = name.strip_prefix("diffIn") {
         // Carbon 3 gives the part of a unit too, and a date before this one as negative; Carbon 2, neither.
         let (from, absolute) = match args {
-            [] => (now(), false),
-            [Null] => (now(), false),
+            [] | [Null] => (now(), false),
             [from] => (string(from)?, false),
             [from, Bool(absolute)] => (if *from == Null { now() } else { string(from)? }, *absolute),
             _ => return Ok(None),
@@ -2844,12 +2893,11 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             None => default.clone(),
         },
         ("hasAny", [keys]) => {
-            let keys = if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
+            let keys = each_of(keys);
             Bool(items.iter().any(|(key, _)| keys.contains(key)))
         }
         ("has", keys) if !keys.is_empty() => {
-            let keys = keys.iter().flat_map(|key| if let Array(keys) = key { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![key.clone()] });
-            Bool(keys.into_iter().all(|key| items.iter().any(|(known, _)| *known == key)))
+            Bool(keys.iter().flat_map(each_of).all(|key| items.iter().any(|(known, _)| *known == key)))
         }
         ("mapToGroups", [function @ Callback(_)]) => {
             let mut found: Vec<(Value, Vec<Value>)> = Vec::new();

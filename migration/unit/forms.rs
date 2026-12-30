@@ -38,17 +38,14 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
             let given = |index: usize, other: Value| args.get(index).cloned().unwrap_or(other);
             return Ok(Some(array!["__http_response" => list![given(2, Null), given(0, Int(200)), given(1, list![])]]));
         }
-        ("GuzzleHttp\\Exception\\ConnectException", _) => return facades::static_call("Http", "failedConnection", &[]),
+        ("GuzzleHttp\\Exception\\ConnectException", args) => return facades::static_call("Http", "failedConnection", &args[..args.len().min(1)]),
         ("GuzzleHttp\\Psr7\\Request", [_, _, ..]) => {
             return Ok(Some(object(class, vec![("getMethod()".into(), args[0].clone()), ("getUri()".into(), object(URI, vec![("address".into(), args[1].clone())]))])));
         }
         _ => {}
     }
-    // The objects of Laravel stay the ones of the steps, though a project has helpers for some of their methods.
-    if let Some(made) = steps::construct(class, args)? {
-        return Ok(Some(made));
-    }
-    // What the evaluator makes itself, before an object that only keeps its arguments.
+    // What the evaluator makes itself, before an object that only keeps its arguments: the objects of Laravel stay the
+    // ones of the steps, though a project has helpers for some of their methods.
     if let Some(value) = steps::construct(class, args)? {
         return Ok(Some(value));
     }
@@ -59,7 +56,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     match (name, args) {
         ("resolve" | "app", [Text(class)]) => {
             let class = String::from_utf8_lossy(class).into_owned();
-            Ok(if class.contains('\\') && has_helpers(&class) { construct(&class, &[])? } else { None })
+            if class.trim_start_matches('\\') == jobs::CHANNELS {
+                return Ok(Some(object(jobs::CHANNELS, Vec::new())));
+            }
+            Ok(if class.contains('\\') && has_helpers(&class) && helper(&format!("{}::resolve", short(&class))).is_none() { construct(&class, &[])? } else { None })
         }
         // The adapters of the steps, which only name the type of what they are given.
         ("filesystemAdapter", [disk]) => Ok(Some(disk.clone())),
@@ -525,7 +525,7 @@ pub struct Notices {
 }
 
 /// The jobs that send notifications.
-fn notice_jobs() -> Vec<&'static crate::app_jobs::AppJob> {
+pub fn notice_jobs() -> Vec<&'static crate::app_jobs::AppJob> {
     let Some(helper) = helper("Notification::jobs") else { return Vec::new() };
     let names = helper(Vec::new()).map(array_items).unwrap_or_default();
     names.iter().filter_map(|(_, name)| jobs::app_job(&string(name).ok()?)).collect()
@@ -586,6 +586,19 @@ pub fn fake_notices() -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// `Notification::swap(new ChannelManager(app()))`: the notifications go out again, with the jobs that send them.
+#[cfg(not(php_application))]
+pub fn send_notices() {
+    FAKES.with_borrow_mut(|fakes| {
+        fakes.notification = None;
+        fakes.notices = None;
+        // The fake of the queue that Notification::fake() put for those jobs alone, when the test asked for none.
+        if fakes.pushed.is_none() && fakes.bus.is_none() {
+            fakes.queue = None;
+        }
+    });
 }
 
 /// The mails that the application sent since Notification::fake(), for the project's helper.
@@ -653,7 +666,10 @@ pub fn notices(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 continue;
             }
             let taken = match filter.filter(|filter| **filter != Null) {
-                Some(filter) => invoke(filter, notice.parts.to_vec())?.truthy(),
+                Some(filter) => {
+                    let [notification, notifiable, channels, locale] = notice.parts.clone();
+                    invoke(filter, vec![notification, channels, notifiable, locale])?.truthy()
+                }
                 None => true,
             };
             if taken {

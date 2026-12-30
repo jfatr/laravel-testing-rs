@@ -3,6 +3,7 @@
 
 const BLUEPRINT: &str = "Illuminate\\Database\\Schema\\Blueprint";
 const COLUMN: &str = "Illuminate\\Database\\Schema\\ColumnDefinition";
+const STRINGS: &str = "Illuminate\\Support\\Str";
 const FINDER: &str = "Symfony\\Component\\Process\\ExecutableFinder";
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -18,6 +19,18 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if exists(path)? { native(args)? } else { Bool(false) }
         }
         ("touch", [_]) | ("rename" | "copy", [_, _]) => native(args)?,
+        ("is_link", [path]) => Bool(std::path::Path::new(&string(path)?).is_symlink()),
+        // What it makes is the link.
+        ("symlink", [to, link]) => native(&[link.clone(), to.clone()])?,
+        // unlink() of a link that the test made, by the adapter's name: anything else is a mistake of the test.
+        ("removeTestingLink", [path]) => {
+            if !std::path::Path::new(&string(path)?).is_symlink() {
+                return Err("Expected test symlink".into());
+            }
+            static_call("TemporaryFiles", "nativeWrite", vec![text("unlink"), path.clone()])?
+        }
+        // `str()` without a text: what calls the functions of Str.
+        ("str", []) => object(STRINGS, Vec::new()),
         ("glob", [pattern]) => {
             let found = paths(&string(pattern)?)?;
             list_of(found.iter().map(|path| text(path)))
@@ -117,6 +130,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
             _ => Ok(None),
         },
+        STRINGS => static_call("Str", name, args.to_vec()).map(Some),
         BLUEPRINT => blueprint(target, properties, name, args).map(Some),
         COLUMN => {
             let value = match (name, args) {

@@ -32,6 +32,18 @@ mod helpers {
                     vec![("weight".into(), args[0].clone())],
                 ))
             }),
+            // The one of the container has what the application gives it.
+            ("Parcel::resolve", |_| {
+                Ok(rust_backend::object(
+                    "App\\Services\\Parcel",
+                    vec![("weight".into(), Int(5))],
+                ))
+            }),
+            // Where the application in Rust gets the object that a test puts in the container.
+            ("Parcel::instance", |args| {
+                rust_backend::php("$parcel->weight * 2\0parcel", vec![args[0].clone()])?;
+                Err("the parcel reached the application".into())
+            }),
             ("Scale->reads", |args| {
                 rust_backend::php("$parcel->weight * 2\0parcel", vec![args[1].clone()])
             }),
@@ -92,28 +104,68 @@ mod factories {
             "",
             "",
             &[
-                ("rate", &["float"], true, false, None),
-                ("name", &["string"], true, true, None),
+                ("rate", &["float"], true, false, None, ["", "", ""]),
+                ("name", &["string"], true, true, None, ["", "", ""]),
                 (
                     "status",
                     &["App\\Enums\\Status"],
                     false,
                     false,
                     Some("\"open\""),
+                    ["", "", ""],
                 ),
-                ("most", &["int"], false, true, None),
-                ("tags", &["array"], true, false, Some("optional")),
-                ("inner", &["App\\Data\\Inner"], true, true, Some("null")),
+                ("most", &["int"], false, true, None, ["", "", ""]),
+                (
+                    "roomSize",
+                    &["int"],
+                    true,
+                    true,
+                    Some("optional"),
+                    ["room_size", "size", ""],
+                ),
+                (
+                    "places",
+                    &["array"],
+                    true,
+                    false,
+                    Some("optional"),
+                    ["", "", "App\\Data\\Inner"],
+                ),
+                (
+                    "tags",
+                    &["array"],
+                    true,
+                    false,
+                    Some("optional"),
+                    ["", "", ""],
+                ),
+                (
+                    "inner",
+                    &["App\\Data\\Inner"],
+                    true,
+                    true,
+                    Some("null"),
+                    ["", "", ""],
+                ),
             ],
+            "",
         ),
         (
             "App\\Data\\Inner",
             "",
             "its own toArray()",
             "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
-            &[("city", &["string"], false, false, None)],
+            &[("city", &["string"], false, false, None, ["", "", ""])],
+            "",
         ),
-        ("App\\Data\\Strange", "a pipeline() of its own", "", "", &[]),
+        (
+            "App\\Data\\Strange",
+            "a pipeline() of its own",
+            "",
+            "",
+            &[],
+            "a parameter that is no property",
+        ),
     ];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[
@@ -125,6 +177,7 @@ mod factories {
     pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
     pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
     pub static CONSTANTS: &[&str] = &[];
+    pub static SEEDERS: &[(&str, &str)] = &[];
     pub static PHP_CONSTANTS: &[(&str, &str)] =
         &[("TEST_SIZE", "[1,2]"), ("the version of Carbon", "3")];
     pub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[(
@@ -132,6 +185,7 @@ mod factories {
         &[("value", ""), ("flags", "0"), ("depth", "512")],
     )];
     pub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[];
+    pub static COLLECTIONS: &[&str] = &[];
     pub static TEST_CLASSES: &[(&str, &str)] = &[
         (
             "Tests\\Support\\WideBasket",
@@ -144,6 +198,38 @@ mod factories {
          public function __construct(private readonly string $name = 'basket') {} \
          public function add(string $item, int $times = 1): static { for ($i = 0; $i < $times; $i++) { $this->items[] = $item; } return $this; } \
          public function shown(): string { return $this->name . ':' . implode(',', $this->items); } }",
+        ),
+        // `static`, `self` and `parent` come as the names of their classes (classBody() of factories.php).
+        (
+            "Database\\Seeders\\OwnerMaker",
+            "{ protected ?string $document = null; protected string $kind = 'other'; private static int $made = 0; \
+         protected function __construct(protected readonly string $name, protected \\Tests\\Support\\Basket $basket) {} \
+         public function with(string $document): static { $this->document = $document; return $this; } \
+         public function make(): string { \\Database\\Seeders\\OwnerMaker::$made++; return $this->kind() . ' ' . $this->described() . ' ' . \\Database\\Seeders\\OwnerMaker::$made; } \
+         protected function described(): string { return $this->name . '/' . $this->document; } }",
+        ),
+        (
+            "Database\\Seeders\\CompanyMaker",
+            "extends \\Database\\Seeders\\OwnerMaker implements \\App\\Contracts\\Maker { protected string $kind = 'company'; \
+         public static function of(string $name, string $basket = 'none'): self { return new \\Database\\Seeders\\CompanyMaker($name, new \\Tests\\Support\\Basket($basket)); } \
+         protected function kind(): string { return $this->kind; } \
+         protected function described(): string { return '<' . \\Database\\Seeders\\OwnerMaker::described() . '>'; } }",
+        ),
+        // The container gives it what `make()` doesn't say.
+        (
+            "Database\\Seeders\\StockMaker",
+            "{ public function __construct(private string $name, private \\Tests\\Support\\Basket $basket, private \\App\\Services\\Stock $stock, private int $size = 7) {} \
+         public static function of(string $name): self { return app(\\Database\\Seeders\\StockMaker::class, ['name' => $name]); } \
+         public function shown(): string { return $this->name . $this->basket->shown() . $this->size; } \
+         public function count(): int { return $this->stock->count(); } }",
+        ),
+        (
+            "Database\\Seeders\\AllSeeder",
+            "extends \\Illuminate\\Database\\Seeder { public function run(): void { $this->call([\\Database\\Seeders\\OneSeeder::class]); $this->callWith(\\Database\\Seeders\\OneSeeder::class, ['by' => 5]); } }",
+        ),
+        (
+            "Database\\Seeders\\OneSeeder",
+            "extends \\Illuminate\\Database\\Seeder { public static int $ran = 0; public function run(int $by = 1): void { \\Database\\Seeders\\OneSeeder::$ran += $by; } }",
         ),
     ];
     pub static QUEUED_LISTENERS: &[&str] = &[];
@@ -692,6 +778,7 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("range('a', 'k', 4)", "s"),
     ("count($a, 1)", "L"),
     ("substr($a, $b)", "bi"),
+    ("bin2hex($a[$b] ?? 'none')", "bi"),
     ("substr($a, $b, $c)", "bii"),
     ("mb_substr($a, $b)", "si"),
     ("mb_substr($a, $b, $c)", "sii"),
@@ -1061,6 +1148,39 @@ fn a_class_of_the_tests_runs() {
     );
     let weighed = r"(new class { use \App\Concerns\Scales; public function twice($a) { return $this->weigh($a) * 2; } })->twice(4)";
     assert_eq!(run(weighed).unwrap(), Int(8));
+    // The state and the methods of the class that it extends, its own first.
+    let maker = r"\Database\Seeders\CompanyMaker";
+    let made = run(&format!(
+        "{maker}::of(basket: 'b', name: 'Ada')->with('X1')->make()"
+    ));
+    assert_eq!(made.unwrap(), text("company <Ada/X1> 1"));
+    assert_eq!(
+        run(&format!(
+            r"{maker}::of('Ada') instanceof \Database\Seeders\OwnerMaker && {maker}::of('Ada') instanceof \App\Contracts\Maker"
+        ))
+        .unwrap(),
+        Bool(true)
+    );
+    // The class that a value is of, and the one that it names.
+    let made = run(
+        r"(function () { $made = new \Tests\Support\Basket; $class = $made::class; return $class . $class::LIMIT . $made::LIMIT . (new $class('n'))->shown(); })()",
+    );
+    assert_eq!(made.unwrap(), text(r"Tests\Support\Basket33n:"));
+    assert!(run(r"(function () { $class = 'Basket'; return $class::class; })()").is_err());
+    // What the container makes, and a service of the application that only PHP has.
+    let stock = r"\Database\Seeders\StockMaker::of('x')";
+    assert_eq!(
+        run(&format!("{stock}->shown()")).unwrap(),
+        text("xbasket:7")
+    );
+    let service = run(&format!("{stock}->count()")).unwrap_err();
+    assert!(
+        service.to_string().contains("needs PHP (Stock->count())"),
+        "{service}"
+    );
+    // A seeder runs those that it calls.
+    let seeded = r"(function () { (new \Database\Seeders\AllSeeder)->run(); return \Database\Seeders\OneSeeder::$ran; })()";
+    assert_eq!(run(seeded).unwrap(), Int(6));
     // What the class of the application or of a package does is PHP's.
     let other = run(r"new class extends \App\Mail\Welcome {}").unwrap_err();
     assert!(other.to_string().contains("needs PHP"), "{other}");
@@ -1080,6 +1200,8 @@ fn a_class_of_the_helpers_is_made() {
         let read = run(&format!(r"{scale}->reads(new \App\Services\Parcel(21))"));
         assert_eq!(read.unwrap(), Int(42), "{scale}");
     }
+    let read = run(r"(new \App\Services\Scale)->reads(app(\App\Services\Parcel::class))");
+    assert_eq!(read.unwrap(), Int(10));
     // Nothing answers for this one.
     assert!(run(r"(new \App\Services\Crane)->lift()").is_err());
 }
@@ -1098,6 +1220,16 @@ fn laravel_values_answer_as_theirs() {
             "(function () { $f = fn ($a) => once(fn () => $a . random_int(1, 1000000000)); return json_encode([$f(1) === $f(1), $f(1) === $f(2)]); })()",
             "[true,false]",
         ),
+        // The class of an object that a property holds.
+        (
+            "(function () { $o = new class { public $n; public function __construct() { $this->n = new ArrayObject([1]); } }; return $o->n::class; })()",
+            "ArrayObject",
+        ),
+        // What PHP prints for `$a && ($b = ...)` has no parentheses.
+        (
+            "(function ($a) { if ($a > 1 && $b = $a * 2) { return $b; } if (!$c = $a - 1) { return 'none'; } return $c; })(1)",
+            "none",
+        ),
         // A variable taken by reference keeps what the last call left in it.
         (
             "(function () { $n = 0; $f = function () use (&$n) { $n++; return $n; }; $g = function () use ($n) { $n++; return $n; }; return json_encode([$f(), $f(), $g(), $g()]); })()",
@@ -1106,6 +1238,22 @@ fn laravel_values_answer_as_theirs() {
         (
             "json_encode(collect([3, 4, 5])->search(fn ($n) => $n > 3))",
             "1",
+        ),
+        (
+            r"json_encode([\Illuminate\Support\Arr::array(['a' => ['b' => [1]]], 'a.b'), \Illuminate\Support\Arr::integer([], 'a', 4)])",
+            "[[1],4]",
+        ),
+        (
+            r"(function () { $a = ['a' => ['b' => 1]]; $r = \Illuminate\Support\Arr::set($a, 'a.c', 2); \Illuminate\Support\Arr::forget($a, 'a.b'); return json_encode([$r, $a]); })()",
+            r#"[{"b":1,"c":2},{"a":{"c":2}}]"#,
+        ),
+        (
+            r"json_encode([collect([[1, [2, [3]]], 4])->flatten(1)->all(), collect([[1, [2, [3]]], 4])->flatten()->all(), \Illuminate\Support\Arr::flatten([[1, [2, [3]]]], 2)])",
+            "[[1,[2,[3]],4],[1,2,3,4],[1,2,[3]]]",
+        ),
+        (
+            r"(function () { try { \Illuminate\Support\Arr::string(['a' => 1.5], 'a'); } catch (InvalidArgumentException $error) { return $error->getMessage(); } })()",
+            "Array value for key [a] must be a string, double found.",
         ),
         ("json_encode(collect([3, 4])->search('9'))", "false"),
         (
@@ -1235,6 +1383,7 @@ fn an_increment_within_an_expression_needs_php() {
         "$s[$i - 1] = ++$i; return $s;",
         "$s[(++$i)] = $i; return $s;",
         "$s[++$i][] = 1; return $s;",
+        "$s[++$i] = 1; return $s;",
         "$i += ++$i; return $i;",
         "return $i + (++$i);",
         "return $i + ($x = ++$i);",
@@ -1243,6 +1392,25 @@ fn an_increment_within_an_expression_needs_php() {
         let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
         let result = rust_backend::php(&step, vec![Int(1)]);
         assert!(result.is_err(), "{code}: {result:?}");
+    }
+    // One that the statement doesn't read again has one value.
+    for (code, expected) in [
+        ("return [++$i];", list![2]),
+        (
+            "$s[] = ['order' => ++$i]; $s[] = ['order' => ++$i]; return array_column($s, 'order');",
+            list![2, 3],
+        ),
+        (
+            "foreach ([5, 6] as $n) { $s[] = $n + --$i; } return $s;",
+            list![5, 5],
+        ),
+    ] {
+        let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
+        assert_eq!(
+            rust_backend::php(&step, vec![Int(1)]).unwrap(),
+            expected,
+            "{code}"
+        );
     }
 }
 
@@ -2252,6 +2420,23 @@ fn a_method_of_each_item_of_a_collection() {
         php("collect([collect([1, 2]), collect([])])->filter->isNotEmpty()->count()"),
         Int(1)
     );
+    // With keys, as those of pluck('status', 'key').
+    assert_eq!(
+        php("collect(['one' => collect([1, 2]), 'two' => collect([3])])->map->count()->all()"),
+        array!["one" => 2, "two" => 1]
+    );
+    // A row may have a column of that name.
+    assert_eq!(
+        php("((object) ['map' => 'of the city'])->map"),
+        text("of the city")
+    );
+}
+
+#[test]
+fn a_ulid_has_its_length_and_is_new_each_time() {
+    let is = |php: &str| rust_backend::php(php, vec![]).unwrap();
+    assert_eq!(is("strlen((string) Str::ulid())"), Int(26));
+    assert_eq!(is("Str::ulid() === Str::ulid()"), Bool(false));
 }
 
 fn evaluated_json(code: &str) -> std::result::Result<String, String> {
@@ -2277,6 +2462,29 @@ fn a_data_class_takes_and_gives_what_the_package_does() {
     assert_eq!(
         of("['inner' => ['city' => 'Lugo']]").unwrap(),
         r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#
+    );
+    // Its name outside goes before its own, and each item of a list is an object of its class.
+    let mapped =
+        of("['roomSize' => 1, 'room_size' => 2, 'places' => ['a' => ['city' => 'Vigo']]]").unwrap();
+    assert!(
+        mapped.contains(r#""size":2,"places":{"a":{"city":"VIGO"}}"#),
+        "{mapped}"
+    );
+    let new = |code: &str| evaluated_json(&format!("(new \\App\\Data\\Limits({code}))->toArray()"));
+    assert_eq!(new("1.5, most: 3").unwrap_err().contains("$name"), true,);
+    assert_eq!(
+        new("1, 'a', status: 'done', most: 3").unwrap(),
+        r#"{"rate":1,"name":"a","status":"done","most":3,"inner":null}"#
+    );
+    assert!(
+        !new("1, 'a', inner: ['city' => 'Vigo']")
+            .unwrap_err()
+            .contains("needs PHP")
+    );
+    assert!(
+        evaluated_json("new \\App\\Data\\Strange()")
+            .unwrap_err()
+            .contains("needs PHP")
     );
     for refused in [
         "['rate' => null]",
@@ -2368,15 +2576,42 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
     ] {
         run(made).unwrap();
     }
-    for asks in [
+    let why =
+        run("\\Mockery::spy('App\\Services\\Mailer')->shouldHaveReceived('send')").unwrap_err();
+    assert!(why.contains("needs PHP"), "{why}");
+    // One that expects a call gets it before the end, and one that nobody could call has no place in the application.
+    for expects in [
         "->shouldReceive('send')->once()",
-        "->shouldHaveReceived('send')",
-        "->send()",
         "->expects('send')",
+        "->shouldReceive('send')->atLeast()->once()",
     ] {
-        let why = run(&format!("\\Mockery::spy('App\\Services\\Mailer'){asks}")).unwrap_err();
-        assert!(why.contains("needs PHP"), "{asks}: {why}");
+        run(&format!(
+            "\\Mockery::mock('App\\Services\\Mailer'){expects}"
+        ))
+        .unwrap();
+        let why = run("\\Mockery::close()").unwrap_err();
+        assert!(why.contains("needs PHP"), "{expects}: {why}");
+        assert!(why.contains("Method send() should be called"), "{why}");
+        run(&format!(
+            "(function () {{ $mailer = \\Mockery::mock('App\\Services\\Mailer'); $mailer{expects}->andReturn(3); return $mailer->send('a'); }})()"
+        ))
+        .map(|answer| assert_eq!(answer, Int(3)))
+        .unwrap();
+        run("\\Mockery::close()").unwrap();
     }
+    // The second call of one that expects a single one fails the case, without PHP.
+    run("(function () { $mailer = \\Mockery::mock('App\\Services\\Mailer'); $mailer->shouldReceive('send')->once(); $mailer->send(); $mailer->send(); })()")
+        .unwrap();
+    let why = run("\\Mockery::close()").unwrap_err();
+    assert!(!why.contains("needs PHP"), "{why}");
+    assert!(why.contains("but called 2 times"), "{why}");
+    // The project says where the application in Rust takes this one, and gets the object itself.
+    let told = run("$this->instance('App\\Services\\Parcel', new \\App\\Services\\Parcel(2))")
+        .unwrap_err();
+    assert!(
+        told.contains("the parcel reached the application"),
+        "{told}"
+    );
     // The application doesn't have it, so nothing may enter it from then on.
     rust_backend::doubles::unbound().unwrap();
     run("$this->mock('App\\Services\\Mailer')").unwrap();
@@ -2673,4 +2908,23 @@ fn arr_gives_a_value_of_the_type_that_is_asked() {
     );
     assert!(evaluated("array(['a' => 'x'], 'a')").is_err());
     assert!(evaluated("integer(['a' => '1'], 'a')").is_err());
+}
+
+#[test]
+fn an_address_is_written_as_a_browser_does() {
+    for (given, written) in [
+        ("/a?kind=two words", "/a?kind=two%20words"),
+        ("/a?filter[name]=á%20b", "/a?filter[name]=%C3%A1%20b"),
+        ("https://a.test/x#top", "https://a.test/x#top"),
+    ] {
+        assert_eq!(rust_backend::written_uri(given), written);
+    }
+}
+
+#[test]
+fn faker_has_its_formatters_by_name() {
+    assert_eq!(
+        evaluated_json("strlen(fake()->format('numerify', ['###']))").unwrap(),
+        "3"
+    );
 }

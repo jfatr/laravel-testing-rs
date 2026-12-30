@@ -167,6 +167,9 @@ pub mod browser_data {
 
     // --- The application in Rust ------------------------------------------------------
 
+    /// The page stays signed in from a request to the next.
+    pub fn signed_out() {}
+
     pub fn sign_in(user: SignIn) -> Result<()> {
         SIGNED.with_borrow(|signed| *locked(signed) = Some(user));
         Ok(())
@@ -287,6 +290,8 @@ pub mod browser_data {
     }
 
     pub fn forget_logs() {}
+
+    pub fn quiet_reports() {}
 
     #[cfg(not(php_application))]
     pub fn hears() -> Result<()> {

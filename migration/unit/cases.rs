@@ -12,14 +12,18 @@ pub mod browser_data {
     thread_local! {
         static HANDLED: Requests = Arc::default();
         static LOCALE: Arc<Mutex<Option<String>>> = Arc::default();
+        static SIGNED: Signed = Arc::default();
         /// The configuration of the case's application, by which its lines are told from those of another case.
         static LOG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// The same, once the case called Exceptions::fake().
+        static SILENCED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     type Line = (String, Value, Value);
 
     /// The lines of the cases that read the log, by the configuration of their application.
     static LOGS: Mutex<Vec<(usize, Vec<Line>)>> = Mutex::new(Vec::new());
+    static UNREPORTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static READS_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// The subscriber of the whole process, where laravel-rust installs its own for a server: an application logs
@@ -90,6 +94,10 @@ pub mod browser_data {
             if !locked(&LOGS).iter().any(|(reads, _)| *reads == application) {
                 return;
             }
+            // Exceptions::fake() has what Laravel would report, which doesn't reach its log.
+            if event.metadata().target() == "laravel::errors" && locked(&UNREPORTED).contains(&application) {
+                return;
+            }
             let mut fields = Fields::default();
             event.record(&mut fields);
             let level = match *event.metadata().level() {
@@ -133,7 +141,18 @@ pub mod browser_data {
         Ok(locked(&LOGS).iter_mut().find(|(reads, _)| Some(*reads) == application).map(|(_, lines)| std::mem::take(lines)).unwrap_or_default())
     }
 
+    /// After Exceptions::fake(): what the application reports isn't written to its log.
+    pub fn quiet_reports() {
+        if let Some(application) = application() {
+            SILENCED.set(Some(application));
+            locked(&UNREPORTED).push(application);
+        }
+    }
+
     pub fn forget_logs() {
+        if let Some(application) = SILENCED.take() {
+            locked(&UNREPORTED).retain(|silenced| *silenced != application);
+        }
         if let Some(application) = LOG.take() {
             let mut logs = locked(&LOGS);
             logs.retain(|(reads, _)| *reads != application);
@@ -147,12 +166,13 @@ pub mod browser_data {
 
     /// The routes of the test, and what it asks of the requests, before the application's own middleware.
     pub fn front() -> Front {
-        let (handled, locale) = (HANDLED.with(Clone::clone), LOCALE.with(Clone::clone));
+        let (handled, locale, signed) = (HANDLED.with(Clone::clone), LOCALE.with(Clone::clone), SIGNED.with(Clone::clone));
         locked(&handled).clear();
         *locked(&locale) = None;
+        *locked(&signed) = None;
         let routes = rust_backend::routes::all();
         rust_backend::routes::locked(&routes).clear();
-        Front { signed: Arc::default(), stale: Arc::default(), handled, locale, routes }
+        Front { signed, stale: Arc::default(), handled, locale, routes }
     }
 
     /// Where the URLs of the application in PHP start in its tests.
@@ -166,8 +186,14 @@ pub mod browser_data {
         Err("a step signs its user in with a token".into())
     }
 
-    pub fn sign_in(_: SignIn) -> Result<()> {
-        Err("a step signs its user in with a token".into())
+    /// Who the next request is of, for a project whose guard refuses the token of somebody that actingAs() lets in.
+    pub fn sign_in(user: SignIn) -> Result<()> {
+        SIGNED.with(|signed| *locked(signed) = Some(user));
+        Ok(())
+    }
+
+    pub fn signed_out() {
+        SIGNED.with(|signed| *locked(signed) = None);
     }
 
     pub fn configured(_: &[(Value, Value)]) -> Result<()> {

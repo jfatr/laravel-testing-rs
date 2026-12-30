@@ -67,15 +67,18 @@ pub fn initialize(tenant: &Value) -> Result<()> {
         return Ok(());
     }
     end()?;
-    let schema = match attribute(&tenant, "tenancy_db_name")? {
-        Null => format!("{}{}{}", known.prefix, string(&key(&tenant)?)?, known.suffix),
-        name => string(&name)?,
-    };
-    if !known.schemas {
-        return Err(format!("needs PHP (tenancy()->initialize(): the database {schema} of a tenant)").into());
+    // The rows of each one are told apart by the scope of the package, whose code reads tenancy().
+    if !known.shared {
+        let schema = match attribute(&tenant, "tenancy_db_name")? {
+            Null => format!("{}{}{}", known.prefix, string(&key(&tenant)?)?, known.suffix),
+            name => string(&name)?,
+        };
+        if !known.schemas {
+            return Err(format!("needs PHP (tenancy()->initialize(): the database {schema} of a tenant)").into());
+        }
+        let path: Vec<&str> = std::iter::once(schema.as_str()).chain(known.central.iter().copied()).collect();
+        schemas(&path)?;
     }
-    let path: Vec<&str> = std::iter::once(schema.as_str()).chain(known.central.iter().copied()).collect();
-    schemas(&path)?;
     STATE.with_borrow_mut(|state| state.tenancy = Current { tenant: Some(tenant.clone()), ..Current::default() });
     for (column, names) in known.config {
         let value = attribute(&tenant, column)?;
@@ -96,12 +99,23 @@ pub fn end() -> Result<()> {
         return Ok(());
     }
     let known = known().ok_or("the application has no tenants")?;
-    schemas(known.central)?;
+    if !known.shared {
+        schemas(known.central)?;
+    }
     STATE.with_borrow_mut(|state| state.tenancy = Current::default());
     if let Some(ended) = helper("Tenancy::ended") {
         ended(Vec::new())?;
     }
     Ok(())
+}
+
+/// Before a new row of a table that the tenants share, which the package gives to the tenant that there is.
+pub fn fills(class: &str, given: &[(Value, Value)]) -> Result<()> {
+    if tenant() == Null || !known().is_some_and(|known| known.shared) || given.iter().any(|(column, value)| *column == text("tenant_id") && *value != Null) {
+        return Ok(());
+    }
+    let scoped = crate::factories::SCOPES.iter().any(|(known, scope, _)| *known == class && *scope == "Stancl\\Tenancy\\Database\\TenantScope");
+    if scoped { Err(format!("needs PHP (a new {} while a tenant is initialized, which the package gives to it)", short(class)).into()) } else { Ok(()) }
 }
 
 fn back_to(before: &Value) -> Result<()> {

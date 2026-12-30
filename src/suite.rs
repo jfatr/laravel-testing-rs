@@ -268,7 +268,7 @@ fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Options {
     phase: String,
     config_path: PathBuf,
@@ -339,30 +339,7 @@ fn options(args: &[String]) -> Result<Options> {
     let mut o = Options {
         phase,
         config_path: "laravel-testing.toml".into(),
-        output: None,
-        workers: None,
-        jobs: None,
-        cache: None,
-        timings: None,
-        report: None,
-        only: Vec::new(),
-        failed: false,
-        failures: None,
-        tia: false,
-        changed: None,
-        tia_map: None,
-        tia_record: false,
-        tia_granularity: None,
-        timeout: None,
-        retries: 0,
-        shard: None,
-        split: None,
-        fixed_timings: false,
-        shuffle: false,
-        seed: None,
-        order: None,
-        cases: Cases::new(),
-        victim: None,
+        ..Options::default()
     };
     while let Some(flag) = it.next() {
         if !flag.starts_with('-') {
@@ -374,20 +351,15 @@ fn options(args: &[String]) -> Result<Options> {
             o.only.push(flag.clone());
             continue;
         }
-        if flag == "--failed" {
-            o.failed = true;
-            continue;
-        }
-        if flag == "--shuffle" {
-            o.shuffle = true;
-            continue;
-        }
-        if flag == "--tia" {
-            o.tia = true;
-            continue;
-        }
-        if flag == "--tia-record" {
-            o.tia_record = true;
+        let switch = match flag.as_str() {
+            "--failed" => Some(&mut o.failed),
+            "--shuffle" => Some(&mut o.shuffle),
+            "--tia" => Some(&mut o.tia),
+            "--tia-record" => Some(&mut o.tia_record),
+            _ => None,
+        };
+        if let Some(switch) = switch {
+            *switch = true;
             continue;
         }
         let value = it
@@ -600,7 +572,13 @@ impl Suite {
         })
     }
 
-    // Group the Rust tests into batches, after checking that they match the application's tests.
+    fn backend(&self) -> Result<&rust::Backend> {
+        self.config
+            .rust
+            .as_ref()
+            .context("Add a [rust] section to run the tests against the application in Rust")
+    }
+
     // tests/Feature/UserTest.php, from any way to write it: without .php, absolute, or the Rust file.
     fn select(&self, paths: &[String]) -> Result<Vec<String>> {
         let mut found = Vec::new();
@@ -662,11 +640,7 @@ impl Suite {
     // Those of these test files that have no translation or that changed after it, themselves or a
     // file they took something from, such as the value of a constant.
     fn stale(&self, files: &[String]) -> Result<Vec<String>> {
-        let known = if self.tests.join("manifest.json").is_file() {
-            source::read_manifest(&self.tests)?
-        } else {
-            BTreeMap::new()
-        };
+        let known = manifest(&self.tests)?;
         let whole = self.config.translate.untranslated == Untranslated::Php;
         let left_out = self.left_out()?;
         let mut stale = Vec::new();
@@ -699,17 +673,17 @@ impl Suite {
     }
 
     // The contexts map of the configuration.
-    fn map(&self) -> Option<PathBuf> {
+    fn map(&self) -> PathBuf {
         let map = match &self.config.contexts {
             Some(map) => self.resolve(map),
             None => self.tests.join("contexts.php"),
         };
         // As `tests` is, so that `--tia` sees whether it is there.
         let folder = map.parent().and_then(|folder| folder.canonicalize().ok());
-        Some(match (folder, map.file_name()) {
+        match (folder, map.file_name()) {
             (Some(folder), Some(name)) => folder.join(name),
             _ => map,
-        })
+        }
     }
 
     // The version of contexts.php: what another one answered is asked for again.
@@ -759,13 +733,10 @@ impl Suite {
     // The test files to ask Pest for before a run of `files`: the ones that changed since their
     // answer. Some(empty): all. None: nothing.
     fn to_ask(&self, files: &[String]) -> Result<Option<Vec<String>>> {
-        let Some(map) = self.map() else {
-            return Ok(None);
-        };
         if files.is_empty() {
             return Ok(None);
         }
-        let answers = Answers::read(&map);
+        let answers = Answers::read(&self.map());
         if !answers.are_whole(&self.asker()?) {
             return Ok(Some(Vec::new()));
         }
@@ -827,8 +798,8 @@ impl Suite {
                 selected.display()
             );
             if selected.is_dir() {
-                folders.push((self.root.join(path), false));
-            } else if is_test(path) && self.root.join(path).is_file() {
+                folders.push((selected, false));
+            } else if is_test(path) && selected.is_file() {
                 files.insert(path.clone());
             }
         }
@@ -838,9 +809,10 @@ impl Suite {
                 .filter(|file| source::selected(only, file) && self.root.join(file).is_file())
                 .cloned(),
         );
-        if only.is_empty() && self.root.join("tests").is_dir() {
-            ensure!(!self.root.join("tests").is_symlink(), "Linked tests folder");
-            folders.push((self.root.join("tests"), false));
+        let tests = self.root.join("tests");
+        if only.is_empty() && tests.is_dir() {
+            ensure!(!tests.is_symlink(), "Linked tests folder");
+            folders.push((tests, false));
         }
         while let Some((folder, linked)) = folders.pop() {
             for entry in fs::read_dir(&folder)? {
@@ -902,17 +874,18 @@ impl Suite {
     // The tests of each file that phpunit.xml's excluded groups leave out of the suite.
     fn excluded(&self) -> Result<BTreeMap<String, Vec<String>>> {
         // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
-        let excluded = self.map().map(|map| map.with_file_name(EXCLUDED));
-        Ok(match excluded {
-            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("Invalid {}", path.display()))?,
-            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
-            Some(path) if self.phpunit.excludes_groups() => bail!(
-                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
-                path.display()
-            ),
-            _ => BTreeMap::new(),
-        })
+        let path = self.map().with_file_name(EXCLUDED);
+        if path.is_file() {
+            return serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()));
+        }
+        // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+        ensure!(
+            !self.phpunit.excludes_groups(),
+            "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+            path.display()
+        );
+        Ok(BTreeMap::new())
     }
 
     // Whether a run of these paths has a test. False: the files are there, but their tests are
@@ -937,6 +910,7 @@ impl Suite {
         Ok(files == 0)
     }
 
+    // Group the Rust tests into batches, after checking that they match the application's tests.
     // `cases`: the only cases to run of the files it has.
     fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
@@ -1170,7 +1144,7 @@ impl Suite {
                     .map(String::from),
             );
             // Its answers change with each test. What they change for others is in the map.
-            let answers = self.map().map(|map| Answers::path(&map));
+            let answers = Answers::path(&self.map());
             for file in files {
                 if let Some(test) = file.strip_suffix(".rs") {
                     let elsewhere = format!("{test}.php");
@@ -1185,7 +1159,7 @@ impl Suite {
                     });
                 } else if file != "manifest.json"
                     && file != source::ENUMS
-                    && answers.as_ref() != Some(&self.tests.join(&file))
+                    && answers != self.tests.join(&file)
                 {
                     bail!("the Rust tests' {file} changed");
                 }
@@ -1428,7 +1402,7 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2364,6 +2338,10 @@ struct Ran {
     passed: Cases,
     skipped: Cases,
     owed: Owed,
+    /// How long each case that did not fail took.
+    times: Timings,
+    /// How many cases no pool took, or were left when their batch ended.
+    unreached: usize,
 }
 
 // The cases that the files in `only` owe.
@@ -2461,21 +2439,23 @@ fn settle(mut owed: Owed, ran: &Ran, root: &Path, manifest: &BTreeMap<String, Va
     owed
 }
 
+// The file with this end after its whole name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
 // Replace a JSON file that several runs write: each one applies its change to what the last one
 // left, one at a time. The lock is the file `<path>.lock`, which stays. When the change fails the
 // file stays as it was.
 fn replace<T: serde::Serialize>(path: &Path, change: impl FnOnce() -> Result<T>) -> Result<()> {
-    let beside = |end: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(end);
-        PathBuf::from(name)
-    };
-    let lock = beside(".lock");
+    let lock = beside(path, ".lock");
     let lock =
         fs::File::create(&lock).with_context(|| format!("Cannot write {}", lock.display()))?;
     lock.lock()
         .with_context(|| format!("Cannot lock {}", path.display()))?;
-    let stage = beside(".tmp");
+    let stage = beside(path, ".tmp");
     fs::write(&stage, serde_json::to_vec(&change()?)?)?;
     fs::rename(stage, path)?;
     Ok(())
@@ -2748,14 +2728,9 @@ fn read_results(queue: &Path, batches: usize) -> Result<Outcome> {
     Ok(outcome)
 }
 
-// Keep what the next run needs: the cases that this one leaves owed, and the durations.
-fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Result<()> {
-    if o.failures.is_none() && o.timings.is_none() {
-        return Ok(());
-    }
+// What became of each case of the batches.
+fn sort_cases(suite: &Suite, queue: &Path, outcome: &Outcome) -> Result<Ran> {
     let mut ran = Ran::default();
-    let mut learned = Timings::new();
-    let mut unreached = 0;
     for (index, batch) in suite.batches.iter().enumerate() {
         let report = read_json(&batch.join("report.json"))?;
         if queue.join(index.to_string()).is_dir() {
@@ -2774,7 +2749,7 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
         for (file, name, rust) in cases(&report) {
             let ms = times.and_then(|times| times.get(rust));
             if let Some(ms) = ms {
-                let times = learned.entry(file.into()).or_default();
+                let times = ran.times.entry(file.into()).or_default();
                 times.insert(name.into(), *ms);
             }
             let list = if failed.contains(rust) {
@@ -2784,47 +2759,42 @@ fn remember(suite: &Suite, o: &Options, queue: &Path, outcome: &Outcome) -> Resu
             } else if ms.is_some() {
                 &mut ran.passed
             } else {
-                // No pool took its batch, or the batch ended before it.
-                unreached += 1;
+                ran.unreached += 1;
                 &mut ran.owed.not_run
             };
             list.entry(file.into()).or_default().insert(name.into());
         }
+    }
+    Ok(ran)
+}
+
+// Keep what the next run needs: the cases that this one leaves owed, and the durations.
+fn remember(suite: &Suite, o: &Options, ran: &Ran) -> Result<()> {
+    if o.failures.is_none() && o.timings.is_none() {
+        return Ok(());
     }
     let manifest = source::read_manifest(&suite.tests)?;
     // Neither file waits for the other: an error of one does not lose the other.
     let kept = o.failures.as_ref().map_or(Ok(()), |path| {
         replace(path, || {
             let owed = load(path).with_context(|| start_over(path))?;
-            Ok(settle(owed, &ran, &suite.root, &manifest))
+            Ok(settle(owed, ran, &suite.root, &manifest))
         })
     });
-    if o.failures.is_some() && kept.is_ok() && unreached > 0 {
-        println!("Cases that did not run: {unreached}. suite test --failed runs them too");
+    if o.failures.is_some() && kept.is_ok() && ran.unreached > 0 {
+        println!(
+            "Cases that did not run: {}. suite test --failed runs them too",
+            ran.unreached
+        );
     }
     let timings = o.timings.as_ref().filter(|_| !o.fixed_timings);
     let timed = timings.map_or(Ok(()), |path| {
         replace(path, || {
             let history = load(path).unwrap_or_default();
-            Ok(learn(history, learned, &ran.skipped, &manifest))
+            Ok(learn(history, ran.times.clone(), &ran.skipped, &manifest))
         })
     });
     kept.and(timed)
-}
-
-// The test files with a case that failed or did not run.
-fn unfinished(suite: &Suite, outcome: &Outcome) -> Result<BTreeSet<String>> {
-    let mut files = BTreeSet::new();
-    for (index, batch) in suite.batches.iter().enumerate() {
-        let report = read_json(&batch.join("report.json"))?;
-        let times = outcome.times.get(&index);
-        for (file, _, rust) in cases(&report) {
-            if !times.is_some_and(|times| times.contains_key(rust)) {
-                files.insert(file.to_string());
-            }
-        }
-    }
-    Ok(files)
 }
 
 // `AT <file>:<line>`, which a batch writes after the FAIL line of a case.
@@ -3127,16 +3097,9 @@ fn follow(
 ) -> Result<()> {
     let mut log = fs::File::open(path)?;
     let mut pending = Vec::new();
-    let mut chunk = vec![0; 1 << 16];
     loop {
         let done = finished.load(Ordering::SeqCst);
-        loop {
-            let read = std::io::Read::read(&mut log, &mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            pending.extend_from_slice(&chunk[..read]);
-        }
+        std::io::Read::read_to_end(&mut log, &mut pending)?;
         let complete = if done {
             pending.len()
         } else {
@@ -3246,9 +3209,7 @@ fn write_report(path: &Path, report: &Value) -> Result<()> {
 struct Ended {
     report: Option<Value>,
     success: bool,
-    passed: Cases,
-    failed: Cases,
-    skipped: Cases,
+    ran: Ran,
     /// The failed cases are all that went wrong.
     whole: bool,
 }
@@ -3263,7 +3224,7 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
         tia_record: false,
         ..o
     };
-    let mut left = first.failed;
+    let mut left = first.ran.owed.failed;
     let mut flaky = Vec::new();
     // The last run can break after its cases passed.
     let mut ended_well = false;
@@ -3301,11 +3262,11 @@ fn retry(suite: &mut Suite, o: Options, output: &Path, first: Ended) -> Result<b
             }
         };
         ended_well = ended.success;
-        for (file, names) in &ended.passed {
+        for (file, names) in &ended.ran.passed {
             for name in names {
                 // Another case of the file can have the same name.
                 let has = |cases: &Cases| cases.get(file).is_some_and(|names| names.contains(name));
-                if has(&ended.failed) || has(&ended.skipped) {
+                if has(&ended.ran.owed.failed) || has(&ended.ran.skipped) {
                     continue;
                 }
                 if left.get_mut(file).is_some_and(|left| left.remove(name)) {
@@ -3362,6 +3323,7 @@ struct Execution {
     elapsed: f64,
     completed: usize,
     expected: usize,
+    ran: Ran,
     remembered: Result<()>,
 }
 
@@ -3487,7 +3449,7 @@ fn execute(
         "fresh": config.fresh,
         "limits": config.limits,
         "timeout": o.timeout.unwrap_or(config.timeout),
-        "contexts": suite.map().filter(|map| map.is_file()),
+        "contexts": Some(suite.map()).filter(|map| map.is_file()),
         "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
     });
     let settings_path = queue.path().join("suite.json");
@@ -3616,7 +3578,8 @@ fn execute(
     }
     let complete = outcome.check(readable.names)?;
     // Before anything else can end the run: the cases have already run.
-    let remembered = remember(suite, o, queue.path(), &outcome);
+    let ran = sort_cases(suite, queue.path(), &outcome)?;
+    let remembered = remember(suite, o, &ran);
     let status = status?;
     followed?;
     built?;
@@ -3640,6 +3603,7 @@ fn execute(
         elapsed,
         completed,
         expected,
+        ran,
         remembered,
     })
 }
@@ -3657,6 +3621,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         elapsed,
         completed,
         expected,
+        ran,
         remembered,
     } = execute(suite, o, output, pipeline, None, &[])?;
     let tia_dir = queue.path().join("tia");
@@ -3704,7 +3669,9 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
                 Err(_) => map.tests.clear(),
             }
         }
-        let unfinished = unfinished(suite, &outcome)?;
+        // The test files with a case that failed or did not run.
+        let owed = ran.owed.failed.keys().chain(ran.owed.not_run.keys());
+        let unfinished = owed.cloned().collect();
         let recorded = impact::record(&mut map, &tia_dir, &suite.root, &commit, &unfinished);
         if recorded == 0 {
             // Saved, it would claim this commit with what the tests ran on an earlier one.
@@ -3790,30 +3757,12 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
     // After the results: the next run needs those files, this one does not.
     remembered?;
     let whole = whole && broken.is_empty();
-    let mut ended = Ended {
+    Ok(Ended {
         report,
         success,
-        passed: Cases::new(),
-        failed: Cases::new(),
-        skipped: Cases::new(),
+        ran,
         whole,
-    };
-    for (index, batch) in suite.batches.iter().enumerate() {
-        let is = |rust: &str| (index, rust.to_string());
-        for (file, name, rust) in self::cases(&read_json(&batch.join("report.json"))?) {
-            let list = if outcome.failed.contains(&is(rust)) {
-                &mut ended.failed
-            } else if outcome.passed_case(index, rust) {
-                &mut ended.passed
-            } else if outcome.skips.get(&index).is_some_and(|c| c.contains(rust)) {
-                &mut ended.skipped
-            } else {
-                continue;
-            };
-            list.entry(file.into()).or_default().insert(name.into());
-        }
-    }
-    Ok(ended)
+    })
 }
 
 // Compare with this path's ancestors only: two aliases can both be selected.
@@ -4072,7 +4021,7 @@ fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
 // Keep the new answers beside the map, and write the map and the list of excluded tests that come
 // from all of them. `whole`: the new ones are for all the test files.
 fn store_contexts(suite: &Suite, (new, whole): (Answers, bool)) -> Result<()> {
-    let map = suite.map().context("Set contexts in the configuration")?;
+    let map = suite.map();
     let locked = lock(&suite.tests)?;
     if map.exists() && !map.is_file() {
         bail!("Cannot write {}", map.display());
@@ -4124,11 +4073,7 @@ fn store_contexts(suite: &Suite, (new, whole): (Answers, bool)) -> Result<()> {
 // Write the files that do not have this content, in order, and give their paths. None is replaced
 // until all are written, so a full disk leaves the old ones. Another run can read them meanwhile.
 fn write_changed(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>> {
-    let stage = |path: &Path| {
-        let mut stage = path.as_os_str().to_owned();
-        stage.push(".tmp");
-        PathBuf::from(stage)
-    };
+    let stage = |path: &Path| beside(path, ".tmp");
     let changed: Vec<_> = files
         .iter()
         .filter(|(path, text)| !fs::read(path).is_ok_and(|now| now == *text))
@@ -4361,10 +4306,8 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     if !only.is_empty() {
         source::merge(&suite.tests, stage.path())?;
     }
-    {
-        for path in kept.keys().filter(|path| source::selected(only, path)) {
-            let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
-        }
+    for path in kept.keys().filter(|path| source::selected(only, path)) {
+        let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
     }
     kept.retain(|path, _| !source::selected(only, path));
     for path in source::shared_files(&suite.tests)
@@ -4606,16 +4549,7 @@ pub fn main(args: &[String]) -> Result<()> {
         let outside: Vec<PathBuf> = if o.phase == "rust" {
             // Out of the test files a change reaches, only those of [rust] tests run here.
             if o.only.is_empty() {
-                o.only = suite.select(
-                    &suite
-                        .config
-                        .rust
-                        .as_ref()
-                        .context(
-                            "Add a [rust] section to run the tests against the application in Rust",
-                        )?
-                        .tests,
-                )?;
+                o.only = suite.select(&suite.backend()?.tests)?;
             }
             let mut paths = rust::inputs(&suite);
             paths.push(o.config_path.clone());
@@ -4664,17 +4598,8 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
-            let targets = suite.select(
-                &suite
-                    .config
-                    .rust
-                    .as_ref()
-                    .context(
-                        "Add a [rust] section to run the tests against the application in Rust",
-                    )?
-                    .tests,
-            )?;
-            let _lock = rust::lock(&suite)?;
+            let targets = suite.select(&suite.backend()?.tests)?;
+            let _lock = rust::lock(&suite, "rust")?;
             let mut files = suite.test_files(&o.only)?;
             files.retain(|path| source::selected(&targets, path));
             prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
@@ -4722,10 +4647,7 @@ pub fn main(args: &[String]) -> Result<()> {
                     return Ok(());
                 }
             }
-            if chosen && !drop_idle(&suite, &mut o.only)? {
-                return Ok(());
-            }
-            if !take_part(&suite, &mut o)? {
+            if chosen && !drop_idle(&suite, &mut o.only)? || !take_part(&suite, &mut o)? {
                 return Ok(());
             }
             fs::create_dir_all(&home)?;
@@ -4750,10 +4672,7 @@ pub fn main(args: &[String]) -> Result<()> {
             o.cases = cases;
         }
         _ => {
-            if chosen && !drop_idle(&suite, &mut o.only)? {
-                return Ok(());
-            }
-            if !take_part(&suite, &mut o)? {
+            if chosen && !drop_idle(&suite, &mut o.only)? || !take_part(&suite, &mut o)? {
                 return Ok(());
             }
             suite.plan(&o.only, &Cases::new())?
@@ -4763,10 +4682,8 @@ pub fn main(args: &[String]) -> Result<()> {
         .output
         .clone()
         .context("Set --output to a directory for the binaries")?;
-    let output = {
-        fs::create_dir_all(&output)?;
-        output.canonicalize()?
-    };
+    fs::create_dir_all(&output)?;
+    let output = output.canonicalize()?;
     let _lock = lock_output(&output, o.phase == "run")?;
     let jobs = o.jobs.unwrap_or_else(workers);
     let cache = o
@@ -4790,7 +4707,7 @@ pub fn main(args: &[String]) -> Result<()> {
             run(&suite, &o, &output, true)?
         }
     };
-    let again = ended.whole && !ended.failed.is_empty() && o.retries > 0;
+    let again = ended.whole && !ended.ran.owed.failed.is_empty() && o.retries > 0;
     if !(ended.success || again && retry(&mut suite, o, &output, ended)?) {
         // exit() runs no destructor, and these folders would stay.
         drop(suite);
@@ -5403,6 +5320,7 @@ mod tests {
                 failed: named(&[("tests/A.php", &["new"])]),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let after = settle(before, &ran, dir.path(), &manifest);
         assert_eq!(

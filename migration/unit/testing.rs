@@ -80,7 +80,7 @@ impl __Fixture {
             Self::Float(n) => Float(*n),
             Self::Text(s) => text(s),
             Self::Bytes(b) => Text(b.to_vec()),
-            Self::List(items) => Array(items.iter().enumerate().map(|(i, v)| (Int(i as i64), v.value())).collect()),
+            Self::List(items) => make_list(items.iter().map(Self::value).collect()),
             Self::Array(items) => Array(items.iter().map(|(k, v)| (k.value(), v.value())).collect()),
         }
     }
@@ -195,7 +195,7 @@ impl std::future::IntoFuture for TestRequest {
 /// `["author", "tags"]` where a list of values goes.
 impl<const N: usize> From<[&str; N]> for Value {
     fn from(items: [&str; N]) -> Self {
-        Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect())
+        make_list(items.into_iter().map(text).collect())
     }
 }
 
@@ -302,8 +302,7 @@ pub struct JsonApiRequest {
 impl JsonApiRequest {
     pub fn wait(self) -> Result<Value> {
         let JsonApi { app, resource, steps, user, guard } = self.request;
-        let steps = Array(steps.into_iter().enumerate().map(|(index, step)| (Int(index as i64), step)).collect());
-        app.step(6, "the JSON:API request", vec![resource, steps, text(self.method), self.uri, user, guard])
+        app.step(6, "the JSON:API request", vec![resource, make_list(steps), text(self.method), self.uri, user, guard])
     }
 }
 
@@ -337,8 +336,7 @@ impl Value {
     #[track_caller]
     pub fn assert_document(&self, method: &str, status: i64, args: Vec<Value>) -> &Self {
         let response = self.response();
-        let args = Array(args.into_iter().enumerate().map(|(index, arg)| (Int(index as i64), arg)).collect());
-        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), args]));
+        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), make_list(args)]));
         if let Err(error) = checked {
             panic!("{method}: {error}\n\n{}", response.excerpt());
         }
@@ -487,11 +485,7 @@ impl Php {
 
     /// A static method of a class, `new` for its constructor or `::new` for a method of that name.
     pub fn of_class(class: &str, name: &str, args: Vec<(&str, Php)>) -> Php {
-        if name == "new" {
-            return Php::new(format!("(new \\{class}"), Vec::new())._arguments(args)._then(")");
-        }
-        let name = name.trim_start_matches(':');
-        Php::new(format!("\\{class}::{name}"), Vec::new())._arguments(args)
+        Php::scoped(&format!("\\{class}"), name, args)
     }
 
     // The usual Rust callback has zero or one parameter and no default to evaluate.
@@ -507,9 +501,7 @@ impl Php {
     }
 
     pub fn closure_of(start: &str, parameters: &[String], kind: &str, body: Php) -> Php {
-        let mut php = Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new());
-        php._add("", body);
-        php._then(")")
+        Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new())._operator_of(body, ")")
     }
 
     /// A function with statements. USED is what it takes from the step: the values of its placeholders.
@@ -518,9 +510,7 @@ impl Php {
             used.push(USED.to_string());
         }
         let used = if used.is_empty() { String::new() } else { format!(" use ({})", used.join(", ")) };
-        let mut php = Php::new(format!("({start}function({}){used}{kind} {{ ", parameters.join(", ")), Vec::new());
-        php._add("", body);
-        php._then("})")
+        Php::new(format!("({start}function({}){used}{kind} {{ ", parameters.join(", ")), Vec::new())._operator_of(body, "})")
     }
 
     /// The object of an anonymous class, whose code has every value in it.
@@ -597,9 +587,7 @@ impl Php {
 
     /// What a PHP file returns.
     pub fn required(file: impl Into<Php>) -> Php {
-        let mut php = Php::new("(require ", Vec::new());
-        php._add("", file.into());
-        php._then(")")
+        Php::new("(require ", Vec::new())._operator_of(file.into(), ")")
     }
 
     /// `php_match!(role; ["admin", "owner"] => 1, _ => 2)`: the value of the first equal case. PHP raises without one.
@@ -745,7 +733,7 @@ fn evaluate(php: Php) -> Result<Value> {
     #[cfg(rust_data)]
     let kind = typed_parameter(&code).map(|(kind, _)| kind.to_owned());
     #[cfg(rust_backend)]
-    let value = app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
+    let value = app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), make_list(args)]);
     // A case written in the call itself, `accepts(Role::ADMIN)`, comes back as its value alone.
     #[cfg(rust_data)]
     let value = value.map(|value| kind.and_then(|kind| rust_backend::data::objects::case_of_parameter(&value, &kind)).unwrap_or(value));
@@ -901,9 +889,7 @@ pub trait Subject {
         Php::function("asClosure", vec![("", self.as_php())])
     }
     fn apply(&self, args: Vec<(&str, Php)>) -> Php {
-        let mut php = Php::new("(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")._arguments(args)
+        Php::new("(", Vec::new())._operator_of(self.as_php(), ")")._arguments(args)
     }
     /// A method whose name is a value.
     fn call_named(&self, name: impl Into<Php>, args: Vec<(&str, Php)>) -> Php
@@ -945,7 +931,6 @@ pub trait Subject {
     {
         self.as_php()._operator(" ?? ", other.into())
     }
-    /// Throws this exception.
     /// A method as a value: `$this->sync(...)`.
     fn callable(&self, method: &str) -> Php {
         self.as_php()._then(&format!("->{method}(...)"))
@@ -979,52 +964,35 @@ pub trait Subject {
         self.as_php()._then("::$")._then(name)
     }
     fn negated(&self) -> Php {
-        let mut php = Php::new("(-", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(-", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// Without the warnings that PHP gives: `@unlink($path)`.
     fn quietly(&self) -> Php {
-        let mut php = Php::new("(@", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(@", Vec::new())._operator_of(self.as_php(), ")")
     }
+    /// Throws this exception.
     fn throw(&self) -> Php {
-        let mut php = Php::new("(throw ", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(throw ", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// A property that only the object itself can read.
     fn hidden_attr(&self, name: &str) -> Php {
-        let mut php = Php::new(format!("(fn() => $this->{name})->call("), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(fn() => $this->{name})->call("), Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_set(&self) -> Php {
-        let mut php = Php::new("isset(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("isset(", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_blank(&self) -> Php {
-        let mut php = Php::new("empty(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("empty(", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_not(&self) -> Php {
-        let mut php = Php::new("(!", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(!", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn cloned(&self) -> Php {
-        let mut php = Php::new("(clone ", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(clone ", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// `(string) $value`, and the same for int, float, bool, array and object.
     fn cast(&self, kind: &str) -> Php {
-        let mut php = Php::new(format!("(({kind})"), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(({kind})"), Vec::new())._operator_of(self.as_php(), ")")
     }
     /// The two values with an operator of PHP: `total.op("+", 1)`.
     fn op(&self, operator: &str, other: impl Into<Php>) -> Php
@@ -1053,9 +1021,7 @@ pub trait Subject {
     }
     /// An object of the class that this names.
     fn construct(&self, args: Vec<(&str, Php)>) -> Php {
-        let mut php = Php::new("(new (", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")._arguments(args)._then(")")
+        Php::new("(new (", Vec::new())._operator_of(self.as_php(), ")")._arguments(args)._then(")")
     }
     /// The name of its class: `$user::class`.
     fn class_of(&self) -> Php {
@@ -1065,9 +1031,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        let mut php = Php::new("(", Vec::new());
-        php._add("", self.as_php());
-        php._then(&format!(" instanceof {})", class.type_name()))
+        Php::new("(", Vec::new())._operator_of(self.as_php(), &format!(" instanceof {})", class.type_name()))
     }
     /// Whether PHP takes it as true in a condition.
     #[track_caller]
@@ -1079,9 +1043,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        let mut php = Php::new(format!("(static fn({} $v) => $v)(", kind.type_name()), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(static fn({} $v) => $v)(", kind.type_name()), Vec::new())._operator_of(self.as_php(), ")")
     }
     /// What a URL has for the model.
     fn route_key(&self) -> Php {
@@ -2085,23 +2047,26 @@ impl Value {
 // --- Database --------------------------------------------------------------
 
 impl Application {
+    fn in_database(&self, step: usize, table: Value, columns: Option<Value>, expected: Value) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step, table, columns, expected, connection: Null }
+    }
     pub fn assert_database_has(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(true), connection: Null }
+        self.in_database(2, table.into(), Some(columns.into()), Bool(true))
     }
     pub fn assert_database_missing(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(false), connection: Null }
+        self.in_database(2, table.into(), Some(columns.into()), Bool(false))
     }
     pub fn assert_database_count(&self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 3, table: table.into(), columns: None, expected: count.into(), connection: Null }
+        self.in_database(3, table.into(), None, count.into())
     }
     pub fn assert_database_empty(&self, table: impl Into<Value>) -> DatabaseAssertion {
         self.assert_database_count(table, 0)
     }
     pub fn assert_model_exists(&self, model: &Value) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(true), connection: Null }
+        self.in_database(4, model.clone(), None, Bool(true))
     }
     pub fn assert_model_missing(&self, model: &Value) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(false), connection: Null }
+        self.in_database(4, model.clone(), None, Bool(false))
     }
 }
 
@@ -2190,6 +2155,8 @@ pub fn show(value: &Value, out: &mut String) {
             }
             out.push(if list { ']' } else { '}' });
         }
+        #[cfg(rust_data)]
+        Object(_) if rust_backend::data::objects::told(value).is_some() => out.push_str(&rust_backend::data::objects::told(value).unwrap_or_default()),
         Object(_) | Callback(_) | Stream(_) => out.push_str("a PHP object"),
     }
 }
@@ -2585,7 +2552,7 @@ pub fn get_path(value: &Value, segments: &[&str]) -> Value {
         } else {
             found
         };
-        return Array(flat.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect());
+        return make_list(flat);
     }
     let found = match (*segment, value) {
         ("{first}", Array(items)) => items.first().map(|(_, item)| item),

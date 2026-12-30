@@ -175,6 +175,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("filesize", [path]) => Int(std::fs::metadata(string(path)?)?.len() as i64),
         ("storage_path", rest @ ([] | [_])) => {
             let path = rest.first().map(string).transpose()?.unwrap_or_default();
+            // Laravel's folder for what the tests leave: here each case has its own.
+            if cfg!(not(php_application)) && path.trim_start_matches('/').starts_with("framework/testing") {
+                return Ok(Some(text(&format!("{}/{}", string(&static_call("TemporaryFiles", "directory", Vec::new())?)?, path.trim_start_matches('/')))));
+            }
             text(&format!("{}/storage{}{}", crate::app_facts::ROOT, if path.is_empty() { "" } else { "/" }, path.trim_start_matches('/')))
         }
         ("random_bytes", [count]) => {
@@ -240,6 +244,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("instanceMatches", [value, class]) => {
             let class = string(class)?;
             let is = |actual: &str| actual.trim_start_matches('\\') == class.trim_start_matches('\\');
+            if let Some(is) = super::doubles::is_a(value, &class) {
+                return Ok(Some(Bool(is)));
+            }
             if let Some(kind) = data::relation_kind_of(value) {
                 return Ok(Some(Bool(match short(&class) {
                     "Relation" => true,
@@ -249,9 +256,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 })));
             }
             match (model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)), value) {
-                (Some(actual), _) if is(&actual) => Bool(true),
+                (Some(actual), _) if is(&actual) || language::is_kind(&actual, &class) => Bool(true),
                 // An exception, whose parents are known.
-                (Some(actual), _) if language::known_parents(&actual).is_some() => Bool(language::is_kind(&actual, &class)),
+                (Some(actual), _) if language::known_parents(&actual).is_some() => Bool(false),
                 (Some(_), _) if info(&class).is_ok() => Bool(false),
                 (None, Null | Bool(_) | Int(_) | Float(_)) => Bool(false),
                 _ => return Err(format!("whether {} is a {}", shown(value), short(&class)).into()),
@@ -507,11 +514,14 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
         ("Collection", rest @ ([] | [Array(_)])) if class.trim_start_matches('\\').starts_with("Illuminate\\") => rest.first().cloned().unwrap_or_else(|| list![]),
+        // A collection of a package, which is an array here as Laravel's own is.
+        (_, rest @ ([] | [Array(_)])) if crate::factories::COLLECTIONS.contains(&class.trim_start_matches('\\')) => rest.first().cloned().unwrap_or_else(|| list![]),
         ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
         ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         // A route that the test makes, for a request that it makes too.
         ("Route", [_, uri, _]) if class.trim_start_matches('\\') == ROUTE => object(ROUTE, vec![("uri".into(), uri.clone()), ("parameters".into(), list![])]),
+        ("ChannelManager", [_]) if class.trim_start_matches('\\') == jobs::CHANNELS => object(jobs::CHANNELS, Vec::new()),
         ("Factory", []) if class.trim_start_matches('\\') == CLIENT => object(CLIENT, Vec::new()),
         ("stdClass", []) => object("stdClass", Vec::new()),
         ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
@@ -792,6 +802,24 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             wait(laravel::cache::flush()).map_err(|error| format!("Cache::flush(): {error:#}"))?;
             Bool(true)
         }
+        // The application in Rust has one store of its test, which is the one that the configuration of PHP's names.
+        ("Cache", "store" | "driver", [] | [Null]) if cfg!(not(php_application)) => object(STORE, Vec::new()),
+        ("Cache", "store" | "driver", [name]) if cfg!(not(php_application)) => match read_config("cache.default", None)? {
+            default if default == *name => object(STORE, Vec::new()),
+            _ => return Err(format!("needs PHP (Cache::store({}): not the store of the test)", shown(name)).into()),
+        },
+        ("Cache", "has", [key]) if cfg!(not(php_application)) => {
+            app()?;
+            Bool(wait(laravel::cache::has(&string(key)?)).map_err(|error| format!("Cache::has(): {error:#}"))?)
+        }
+        ("Cache", "missing", [key]) if cfg!(not(php_application)) => {
+            app()?;
+            Bool(!wait(laravel::cache::has(&string(key)?)).map_err(|error| format!("Cache::missing(): {error:#}"))?)
+        }
+        ("Cache", "forget" | "delete", [key]) if cfg!(not(php_application)) => {
+            app()?;
+            Bool(wait(laravel::cache::forget(&string(key)?)).map_err(|error| format!("Cache::forget(): {error:#}"))?)
+        }
         // The locks of the store that the application in Rust locks in.
         ("Cache", "lock", [name, seconds]) if cfg!(not(php_application)) => {
             app()?;
@@ -863,7 +891,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
 
 fn assertion(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let holds = match (name, args) {
-        ("assertStringContainsString", [needle, value, ..]) => string(value)?.contains(&string(needle)?),
+        ("assertStringContainsString", [needle, value, ..]) => text(&string(value)?).check("toContain", &text(&string(needle)?))?,
         ("assertStringNotContainsString", [needle, value, ..]) => !string(value)?.contains(&string(needle)?),
         ("assertStringStartsWith", [start, value, ..]) => string(value)?.starts_with(&string(start)?),
         ("assertStringEndsWith", [end, value, ..]) => string(value)?.ends_with(&string(end)?),
@@ -947,6 +975,7 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 const REFLECTED: &str = "ReflectionClass";
 const REFLECTED_METHOD: &str = "ReflectionMethod";
 const LOCK: &str = "Illuminate\\Cache\\Lock";
+const STORE: &str = "Illuminate\\Cache\\Repository";
 
 thread_local! {
     static LOCKS: std::cell::RefCell<Vec<laravel::cache::Lock>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1076,13 +1105,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         },
         APPLICATION => match (name, args) {
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
+            ("make" | "makeWith", [class, given]) => super::rust_backend::function("resolve", vec![class.clone(), given.clone()])?,
             ("call", [callable]) if jobs::called(callable)?.is_some() => Null,
-            // The double of a class of the application: the helper `Converter::instance` tells the application in Rust to use it.
-            ("instance", [Text(class), double]) if helper(&format!("{}::instance", short(&String::from_utf8_lossy(class)))).is_some() => {
-                let class = String::from_utf8_lossy(class).into_owned();
-                helper(&format!("{}::instance", short(&class))).ok_or("a helper")?(vec![double.clone()])?;
-                double.clone()
-            }
             ("runningUnitTests", []) => Bool(true),
             ("environment", []) => environment(),
             ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), environment()])?,
@@ -1096,6 +1120,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 }
                 environment
             }
+            // The application in Rust makes the services of a request for that request.
+            ("forgetScopedInstances", []) => Null,
             ("basePath", args) => super::rust_backend::function("base_path", args.to_vec())?,
             _ => match locale(name, args)? {
                 Some(value) => value,
@@ -1103,6 +1129,10 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             },
         },
         AUTH => who(name, args)?,
+        STORE => match static_call_of("Illuminate\\Support\\Facades\\Cache", name, args)? {
+            Some(value) => value,
+            None => return Err(format!("needs PHP (Cache::store()->{name}())").into()),
+        },
         COMMAND => command(target, properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
@@ -1186,12 +1216,24 @@ fn of_sign_in(sql: &str) -> bool {
     STATE.with_borrow(|state| state.actor.is_some()) && is_token_use(sql)
 }
 
+/// A query as Eloquent writes it. laravel-rust names each column of a model that it reads, where Eloquent asks for `*`.
+fn as_eloquent(sql: &str) -> String {
+    let sql = super::answers::as_built(sql);
+    let Some((columns, rest)) = sql.strip_prefix("select ").and_then(|read| read.split_once(" from ")) else { return sql };
+    let table = rest.split([' ', ',']).next().unwrap_or_default();
+    let prefix = format!("{table}.");
+    let named: Option<std::collections::BTreeSet<&str>> = columns.split(", ").map(|column| Some(column.strip_prefix(&prefix)?.trim_matches('"'))).collect();
+    let of_table = |class: &str| info(class).is_ok_and(|info| table.trim_matches('"') == info.table);
+    let whole = named.is_some_and(|named| data::MODELS.iter().any(|typed| of_table(typed.class) && (typed.columns)().into_iter().collect::<std::collections::BTreeSet<_>>() == named));
+    if whole { format!("select * from {rest}") } else { sql }
+}
+
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
 fn tell_listeners(sql: &str, time: f64, connection: &str) -> std::result::Result<(), String> {
     if of_sign_in(sql) {
         return Ok(());
     }
-    let sql = super::answers::as_built(sql);
+    let sql = as_eloquent(sql);
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         // Its bindings are of Rust: a listener that reads them needs PHP.
         let event = vec![("sql".into(), text(&sql)), ("bindings".into(), object("the bindings of a query", Vec::new())), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
@@ -1211,7 +1253,7 @@ pub fn queries() -> Result<()> {
     STATE.with_borrow_mut(|state| {
         let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
-            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => super::answers::as_built(&sql), "bindings" => list![], "time" => Float(time)]));
+            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_eloquent(&sql), "bindings" => list![], "time" => Float(time)]));
         }
     });
     match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {

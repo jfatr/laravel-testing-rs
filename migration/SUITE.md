@@ -1133,7 +1133,10 @@ test application (`laravel::Application::scope`): a request step goes through
   `->map()`. Their bodies may assign variables, `foreach` (also into `[$a, $b]`), `if`/`else`,
   `return`, `$n++`, `+=`, `.=`, `$list[] = ...`, `unset($list[$key])`, use `? :` and strings with
   `{$variables}`. A closure that the case's Rust registers (`app.register`) is called the same
-  way. `DB::transaction(fn)` runs the closure as committed; one that throws needs PHP.
+  way. `DB::transaction(fn)` runs the closure in a transaction of the application's connection,
+  which one that throws undoes. `DB::transactionLevel()` counts it, those that the application has
+  open, and the one of the case. Listeners of `TransactionBeginning`, `TransactionCommitted` and
+  `TransactionRolledBack` hear those of the application, and run right after their statement.
 - **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,

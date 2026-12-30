@@ -50,6 +50,8 @@ pub mod browser_data {
 
     pub fn forget_logs() {}
 
+    pub fn quiet_reports() {}
+
     pub fn handled() -> Result<Vec<(String, String, i64)>> {
         Ok(Vec::new())
     }

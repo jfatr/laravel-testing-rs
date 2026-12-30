@@ -396,12 +396,8 @@ trait BrowserPolling
         $init=$body[0]->expr;
         $loop=$body[1];
         $end=$body[2]->expr;
-        $limit=$loop->cond;
-        must($init instanceof E\Assign && $init->var instanceof E\Variable && is_string($init->var->name) &&
-            $init->expr instanceof E\BinaryOp\Plus && $this->clock($init->expr->left) &&
+        must($this->deadline($init,$loop->cond) &&
             $init->expr->right instanceof E\Variable && $init->expr->right->name===$seconds &&
-            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
-            $limit->right instanceof E\Variable && $limit->right->name===$init->var->name &&
             count($loop->stmts)===3,$call,'unsupported backend deadline');
         [$assignment,$guard,$wait]=$loop->stmts;
         $set=$assignment->expr ?? null;
@@ -426,11 +422,8 @@ trait BrowserPolling
         $parts=called($message,['sprintf']) ? argsOf($message,count($message->args)) : [$message];
         foreach ($parts as $part) $this->diagnostic($part,[$label=>true,$seconds=>true]);
         [$interval]=argsOf($wait->expr,1);
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported backend duration');
-        }
-        return [$callback,$args[1],(int)round($timeout->value*1000),(int)round($interval->value*1000),$step];
+        [$timeout,$interval]=$this->milliseconds($timeout,$interval,$loop,'unsupported backend duration');
+        return [$callback,$args[1],$timeout,$interval,$step];
     }
 
     // A table can finish with rows or any one of a list of empty states.

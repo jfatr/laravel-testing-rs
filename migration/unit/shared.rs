@@ -60,6 +60,31 @@ fn field(startup: &[u8], name: &str) -> Option<String> {
     fields.chunks_exact(2).find(|pair| pair[0] == name.as_bytes()).map(|pair| String::from_utf8_lossy(pair[1]).into_owned())
 }
 
+/// The database that laravel-rust lends to the test is a numbered copy, `app_1`, and only its default connection goes
+/// there: that of a tenant still names `app`. Of the databases in use, the copy of the one that this names.
+fn lent<'a>(asked: &str, using: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut using = using.filter(|name| {
+        let number = name.strip_prefix(asked).and_then(|rest| rest.strip_prefix('_'));
+        number.is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    using.next()
+}
+
+/// The startup message for another database.
+fn to_database(startup: &[u8], name: &str) -> Vec<u8> {
+    let mut fields: Vec<&[u8]> = startup.get(8..).unwrap_or_default().split(|byte| *byte == 0).collect();
+    for pair in fields.chunks_exact_mut(2) {
+        if pair[0] == b"database" {
+            pair[1] = name.as_bytes();
+        }
+    }
+    let body = fields.join(&0);
+    let mut message = (body.len() as u32 + 8).to_be_bytes().to_vec();
+    message.extend(&startup[4..8]);
+    message.extend(body);
+    message
+}
+
 /// The statement that gives a connection the search_path that it began with.
 fn first_path(startup: &[u8]) -> Vec<u8> {
     let given = field(startup, "options").and_then(|options| {
@@ -152,9 +177,18 @@ async fn leave(lines: &Lines, key: &[u8], line: &Arc<Turns<Line>>) -> std::io::R
 
 async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let Some(startup) = started(&mut stream, &target).await? else { return Ok(()) };
+    let Some(mut startup) = started(&mut stream, &target).await? else { return Ok(()) };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let key = format!("{}\0{}", field(&startup, "user").unwrap_or_default(), field(&startup, "database").unwrap_or_default()).into_bytes();
+    let (user, mut database) = (field(&startup, "user").unwrap_or_default(), field(&startup, "database").unwrap_or_default());
+    {
+        let lines = lines.lock().await;
+        let using = lines.keys().filter_map(|key| std::str::from_utf8(key).ok()?.split_once('\0')).filter(|(of, _)| *of == user).map(|(_, name)| name);
+        if let Some(copy) = lent(&database, using) {
+            database = copy.to_owned();
+            startup = to_database(&startup, &database);
+        }
+    }
+    let key = format!("{user}\0{database}").into_bytes();
     let mut client = Framed { stream, buffer: Vec::new() };
     let line = {
         let mut lines = lines.lock().await;

@@ -9,7 +9,7 @@ const COMMAND: &str = "Illuminate\\Database\\Console\\Seeds\\SeedCommand";
 
 /// Whether the evaluator has what a parent of a class of these gives.
 pub fn is_framework(parent: &str) -> bool {
-    matches!(parent.trim_start_matches('\\'), SEEDER | WITHOUT_EVENTS)
+    parent.trim_start_matches('\\') == SEEDER
 }
 
 /// The PHP of a seeder, read when a test asks for it: all of them are too much for the program.
@@ -30,9 +30,10 @@ pub fn operation(path: &str) -> Result<Value> {
     language::new_of_test(&class, &[])?.ok_or_else(|| format!("needs PHP (the operation {name})").into())
 }
 
-/// The seeder that the container makes.
+/// The seeder that the container makes. A service that its constructor asks for has no code here: a seeder that calls
+/// it needs PHP then, and one that doesn't runs.
 pub fn make(class: &str) -> Result<Value> {
-    language::new_of_test(class, &[])?.ok_or_else(|| format!("needs PHP (the seeder {})", short(class)).into())
+    language::injected(class, &[])?.ok_or_else(|| format!("needs PHP (the seeder {})", short(class)).into())
 }
 
 /// `$this->seed(Seeder::class)`, as `db:seed --class` does.
@@ -65,13 +66,16 @@ fn invoked(seeder: &Value, class: &str, parameters: &[(Value, Value)]) -> Result
         let named = parameters.iter().find(|(name, _)| *name == text(&param.name) || *name == Int(index as i64));
         match named {
             Some((_, value)) => args.push(value.clone()),
-            // The rest have their defaults.
-            None if param.default.is_some() => break,
-            None => return Err(format!("needs PHP ({}::run(${}): what the container of the application gives)", short(class), param.name).into()),
+            None if param.default.is_some() => args.push(param.default.as_ref().map_or(Ok(Null), |default| Scope { locals: Vec::new() }.eval(default))?),
+            None => args.push(language::of_container(&param.kind)?.ok_or_else(|| format!("{}::run() needs ${}", short(class), param.name))?),
         }
     }
     let work = || language::method(seeder, "run", &args)?.ok_or_else(|| "a seeder without run()".into());
-    if language::is_kind(class, WITHOUT_EVENTS) { super::data::quietly(work) } else { work() }
+    #[cfg(rust_data)]
+    if language::is_kind(class, WITHOUT_EVENTS) {
+        return super::data::quietly(work);
+    }
+    work()
 }
 
 /// What a seeder has from Laravel's class.
