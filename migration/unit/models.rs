@@ -2385,7 +2385,7 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
     }
     let info = info(&found.class)?;
     let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && *method == name) else { return role_method(target, name, args) };
-    own(info, name, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
+    run_source(info.class, name, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
 }
 
 /// What HasRoles of spatie/laravel-permission asks of the roles of a model: by their names, any of them or all.
@@ -2452,8 +2452,13 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
 }
 
 fn run_source(class: &str, name: &str, source: &str, args: Vec<Value>) -> Result<Value> {
+    run_written(source, args, || format!("{}::{name}()", short(class)))
+}
+
+/// Runs a function that the application or the tests wrote. An error that isn't of the case says which function it is.
+fn run_written(source: &str, args: Vec<Value>, named: impl FnOnce() -> String) -> Result<Value> {
     php(source, Vec::new()).and_then(|function| invoke(&function, args)).map_err(|error| {
-        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}::{name}(): {error})", short(class)).into() }
+        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}: {error})", named()).into() }
     })
 }
 
@@ -2562,12 +2567,6 @@ pub fn set_up_traits() -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn own(info: &ModelInfo, name: &str, source: &str, args: Vec<Value>) -> Result<Value> {
-    php(source, Vec::new()).and_then(|function| invoke(&function, args)).map_err(|error| {
-        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}::{name}(): {error})", short(info.class)).into() }
-    })
 }
 
 /// The query of `$project->tasks()`.
@@ -2682,7 +2681,7 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
     }
     if let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && method.strip_prefix("get:") == Some(name)) {
         let attributes = Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect());
-        return own(info, name, source, vec![value.clone(), Null, attributes]);
+        return run_source(info.class, name, source, vec![value.clone(), Null, attributes]);
     }
     // `morphTo()`: the columns say the class and the key, unless the class is one that no model has.
     let of = |end: &str| {
@@ -2715,9 +2714,7 @@ const PARENT: &str = "parent_";
 fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value]) -> Result<Value> {
     let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, name, _)| *owner == own.class && *name == method).ok_or("a method")?;
     let given = std::iter::once(factory.clone()).chain(given.iter().cloned()).collect();
-    php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
-        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP (the factory of {}, ->{method}(): {error})", short(own.class)).into() }
-    })
+    run_written(source, given, || format!("the factory of {}, ->{method}()", short(own.class)))
 }
 
 /// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
@@ -3069,7 +3066,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
     }
     let Ok(info) = info(class) else { return Ok(None) };
     if let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && method.strip_prefix("::") == Some(name)) {
-        return own(info, name, source, args.to_vec()).map(Some);
+        return run_source(info.class, name, source, args.to_vec()).map(Some);
     }
     if let ("withoutEvents", [function @ Callback(_)]) = (name, args) {
         return quietly(|| invoke(function, Vec::new())).map(Some);
