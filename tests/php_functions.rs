@@ -1405,6 +1405,18 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->toDateTimeString('minute')", None),
     ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->timestampMs", None),
     ("\\Illuminate\\Support\\Str::slug('foo_bar baz', 'World')", None),
+    // A date that says its offset is told there.
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toDateTimeString()", None),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->getTimestamp()", Some("1769847630")),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->eq('2026-01-31 08:20:30')", None),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toJSON()", Some(r#""2026-01-31T08:20:30.000000Z""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31 23:30:00-0500')->toDateString()", None),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30Z')->format('H:i')", Some(r#""10:20""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+00:00')->format('H:i')", Some(r#""10:20""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->utc()->format('H:i')", Some(r#""08:20""#)),
+    ("is_null(json_decode('{\"\\\\u0000a\":1}'))", Some("true")),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->format('H:i')", None),
+    ("\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->addDay()", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.

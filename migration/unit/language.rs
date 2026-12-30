@@ -2458,6 +2458,10 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut items: A) -> std::result::Result<Value, A::Error> {
             let mut found: Vec<(String, Value)> = Vec::new();
             while let Some(name) = items.next_key::<String>()? {
+                // PHP has no property with such a name, and gives null for the whole.
+                if name.starts_with('\0') {
+                    return Err(serde::de::Error::custom("a property that starts with \\0"));
+                }
                 let value = items.next_value_seed(Seen)?;
                 match found.iter_mut().find(|(known, _)| *known == name) {
                     Some((_, before)) => *before = value,
@@ -2468,7 +2472,7 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
         }
     }
     use serde::de::DeserializeSeed as _;
-    Ok(Some(Seen.deserialize(&mut serde_json::Deserializer::from_slice(json))?))
+    Ok(Seen.deserialize(&mut serde_json::Deserializer::from_slice(json)).ok())
 }
 
 pub(super) const JSON_FORCE_OBJECT: i64 = 16;

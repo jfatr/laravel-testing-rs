@@ -4020,6 +4020,19 @@ pub mod rust_backend {
         if hour.is_empty() { format!("{value}T00:00:00") } else { value.replacen(' ', "T", 1) }.parse().ok()
     }
 
+    /// The offset that a date says after its hour: `+02:00`, `-0500` or `Z`.
+    fn offset_of(value: &str) -> Option<laravel::time::tz::Offset> {
+        let hour = value.trim().get(11..)?;
+        let (sign, digits) = match hour.find(['+', '-']) {
+            None => return hour.ends_with(['Z', 'z']).then_some(laravel::time::tz::Offset::UTC),
+            Some(at) => (if hour[at..].starts_with('-') { -1 } else { 1 }, hour[at + 1..].replace(':', "")),
+        };
+        if digits.len() != 4 || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        laravel::time::tz::Offset::from_seconds(sign * (digits[..2].parse::<i32>().ok()? * 3600 + digits[2..].parse::<i32>().ok()? * 60)).ok()
+    }
+
     /// A date that `Carbon::parse($text, 'Europe/Madrid')` gave: `2026-10-28 23:30:00+01:00`.
     fn told_with_offset(time: &[u8]) -> bool {
         matches!(time, [.., b' ', _, _, b':', _, _, b':', _, _, b'+' | b'-', _, _, b':', _, _]) && time.len() == 25
@@ -8689,6 +8702,13 @@ pub mod rust_backend {
             }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => {
                 let time = parse_time(&string(value)?)?;
+                // One that says an offset stays at it, and not at the timezone of the application.
+                if let Some(offset) = offset_of(&string(value)?).filter(|offset| *offset != clock(time).offset()) {
+                    if time.subsec_nanosecond() != 0 {
+                        return Err("needs PHP (a date of another offset with a fraction)".into());
+                    }
+                    return Ok(text(&time.to_zoned_datetime(offset.to_time_zone()).strftime("%Y-%m-%d %H:%M:%S%:z").to_string()));
+                }
                 // The fraction that the test writes: travelTo() and format('u') read it.
                 text(&if string(value)?.contains('.') && time.subsec_nanosecond() != 0 { clock(time).strftime("%Y-%m-%d %H:%M:%S.%6f").to_string() } else { format_time(time) })
             }
@@ -11002,6 +11022,8 @@ pub mod rust_backend {
                 return match name {
                     "utc" if zone() == laravel::time::tz::TimeZone::UTC => Ok(text(&instant.strftime("%Y-%m-%d %H:%M:%S").to_string())),
                     "getTimestamp" => Ok(Int(instant.as_second())),
+                    // The same moment wherever it is told.
+                    "toJSON" | "toISOString" | "isPast" | "isFuture" if args.is_empty() => time_method(&format_time(instant), name, &args),
                     _ => Err(format!("needs PHP (->{name}() of a date of another timezone)").into()),
                 };
             }
