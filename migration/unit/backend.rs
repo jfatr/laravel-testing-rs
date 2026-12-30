@@ -9051,6 +9051,9 @@ pub mod rust_backend {
         if let Some(value) = facades::method(target, name, &args)?.map_or_else(|| forms::method(target, name, &args), |value| Ok(Some(value)))? {
             return Ok(value);
         }
+        if let Some((_, properties)) = plain_object(target).filter(|(class, _)| class == URI) {
+            return uri_method(&properties, name, &args);
+        }
         #[cfg(rust_data)]
         if let Some((class, properties)) = plain_object(target) {
             if class == HANDLED {
@@ -9058,9 +9061,6 @@ pub mod rust_backend {
                     return Ok(value);
                 }
                 return handled_method(&properties, name, &args);
-            }
-            if class == URI {
-                return uri_method(&properties, name, &args);
             }
             if class == routes::ROUTE {
                 return routes::method(target, &properties, name, &args);
