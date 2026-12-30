@@ -1174,6 +1174,15 @@ fn wordwrap(value: &[u8], width: i64, glue: &[u8], cut: bool) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// strcasecmp(): how far apart the first two letters that differ are, or 1 and -1 for the longer text.
+fn caseless(a: &[u8], b: &[u8]) -> i64 {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    match a.iter().zip(&b).find(|(a, b)| a != b) {
+        Some((a, b)) => i64::from(*a) - i64::from(*b),
+        None => a.len().cmp(&b.len()) as i64,
+    }
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1804,14 +1813,15 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         // Only the sign says something: some builds of PHP give the difference of the bytes.
         ("strcmp", [_, _]) => order(bytes(0)?.cmp(&bytes(1)?)),
-        ("strcasecmp", [_, _]) => order(bytes(0)?.to_ascii_lowercase().cmp(&bytes(1)?.to_ascii_lowercase())),
+        ("strcasecmp", [_, _]) => Int(caseless(&bytes(0)?, &bytes(1)?)),
         ("strncmp" | "strncasecmp", [_, _, Int(size @ 0..)]) => {
             let cut = |at: usize| -> Result<Vec<u8>> {
                 let mut value = bytes(at)?;
                 value.truncate(*size as usize);
-                Ok(if name == "strncmp" { value } else { value.to_ascii_lowercase() })
+                Ok(value)
             };
-            order(cut(0)?.cmp(&cut(1)?))
+            let (a, b) = (cut(0)?, cut(1)?);
+            if name == "strncmp" { order(a.cmp(&b)) } else { Int(caseless(&a, &b)) }
         }
         ("str_ireplace", [search, replace, _]) if !matches!(search, Array(_)) && !matches!(replace, Array(_)) => {
             let (search, replace, value) = (bytes(0)?.to_ascii_lowercase(), bytes(1)?, bytes(2)?);
