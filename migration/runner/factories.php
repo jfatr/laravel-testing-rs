@@ -536,9 +536,7 @@ function ownCreate(string $factory, PhpParser\Parser $parser, FactoryTranslator 
 {
     $method = new ReflectionMethod($factory, 'create');
     if ($method->getDeclaringClass()->getName() === Illuminate\Database\Eloquent\Factories\Factory::class) return null;
-    $node = (new PhpParser\NodeFinder)->findFirst(parsed($method->getFileName(), $parser), static fn (Node $node) =>
-        $node instanceof T\ClassMethod && $node->name->toString() === 'create' && $node->getStartLine() <= $method->getStartLine() && $node->getEndLine() >= $method->getEndLine());
-    if (!$node instanceof T\ClassMethod) return '';
+    if (!$node = methodNode($method, $parser)) return '';
     // Laravel's own create() has another name for the evaluator, or this one would call itself.
     $laravel = new class extends PhpParser\NodeVisitorAbstract {
         public function leaveNode(Node $node)
@@ -1113,7 +1111,7 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
         $constructor = '';
         $method = $type->getConstructor();
         if ($method && $method->getFileName() !== false) {
-            $node = (new PhpParser\NodeFinder)->findFirst(parsed((string) $method->getFileName(), $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === '__construct' && $node->getEndLine() === $method->getEndLine());
+            $node = methodNode($method, $parser);
             foreach ($node?->params ?? [] as $param) if (!$param->isPromoted()) $gaps[] = 'a parameter that is no property';
             if ($node?->stmts) {
                 $constructor = $translator->portable('case', [], $node->stmts, $name) ?? '';
@@ -1163,11 +1161,22 @@ function parsed(string $file, PhpParser\Parser $parser): array
     return $known[$file] ??= tree($file, $parser);
 }
 
+/** The code of a method, wherever its class takes it from. */
+function methodNode(ReflectionMethod $method, PhpParser\Parser $parser): ?T\ClassMethod
+{
+    static $known = [];
+    $file = (string) $method->getFileName();
+    if (!isset($known[$file])) {
+        $known[$file] = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf(parsed($file, $parser), T\ClassMethod::class) as $node) $known[$file][$node->name->toString().':'.$node->getEndLine()] ??= $node;
+    }
+    return $known[$file][$method->name.':'.$method->getEndLine()] ?? null;
+}
+
 /** @return array<string, string> what the application wrote for a model, but its relations, scopes and accessors. */
 function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator $translator): array
 {
     $found = [];
-    $finder = new PhpParser\NodeFinder;
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $file = (string) $method->getFileName();
         $type = $method->getReturnType();
@@ -1178,8 +1187,7 @@ function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator
             if (($source = accessor($method, $class, $parser, $translator)) !== null) $found['get:'.Illuminate\Support\Str::snake(preg_replace('/^get(\w+)Attribute$/', '$1', $method->name))] = $source;
             continue;
         }
-        $node = $finder->findFirst(parsed($file, $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === $method->name && $node->getEndLine() === $method->getEndLine());
-        if ($node && ($source = $translator->portable('model', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
+        if (($node = methodNode($method, $parser)) && ($source = $translator->portable('model', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
     }
     return $found;
 }
@@ -1227,9 +1235,7 @@ function accessor(ReflectionMethod $method, string $class, PhpParser\Parser $par
     $old = preg_match('/^get\w+Attribute$/', $method->name) === 1;
     $type = $method->getReturnType();
     if ($method->isStatic() || !str_starts_with($file, app_path().'/') || !$old && !($type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true))) return null;
-    $finder = new PhpParser\NodeFinder;
-    $node = $finder->findFirst(parsed($file, $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === $method->name && $node->getEndLine() === $method->getEndLine());
-    if (!$node instanceof T\ClassMethod) return null;
+    if (!$node = methodNode($method, $parser)) return null;
     if ($old) return $translator->portable('model', $node->params, $node->stmts ?? [], $class);
     $made = count($node->stmts ?? []) === 1 && $node->stmts[0] instanceof T\Return_ ? $node->stmts[0]->expr : null;
     if ((!$made instanceof E\StaticCall && !$made instanceof E\New_) || !$made->class instanceof Node\Name || ltrim($made->class->toString(), '\\') !== Illuminate\Database\Eloquent\Casts\Attribute::class) return null;
@@ -1524,9 +1530,7 @@ function scopes(string $class, PhpParser\Parser $parser, FactoryTranslator $tran
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $marked = $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope') !== [];
         if (!$marked && !preg_match('/^scope[A-Z]/', $method->name) || $method->isStatic() || !$method->getFileName() || str_contains($method->getFileName(), '/vendor/')) continue;
-        $node = $finder->findFirst(parsed($method->getFileName(), $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === $method->name &&
-            $node->getStartLine() <= $method->getStartLine() && $node->getEndLine() === $method->getEndLine());
-        if ($node && ($source = scope($node, $translator)) !== null) $found['scope:'.($marked ? $method->name : lcfirst(substr($method->name, 5)))] = $source;
+        if (($node = methodNode($method, $parser)) && ($source = scope($node, $translator)) !== null) $found['scope:'.($marked ? $method->name : lcfirst(substr($method->name, 5)))] = $source;
     }
     return $found;
 }
@@ -1801,8 +1805,7 @@ function observerMethods(string $class, PhpParser\Parser $parser, FactoryTransla
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $file = (string) $method->getFileName();
         if ($method->isAbstract() || !str_starts_with($file, app_path().'/') || str_starts_with($method->name, '__')) continue;
-        $node = (new PhpParser\NodeFinder)->findFirst(parsed($file, $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === $method->name && $node->getEndLine() === $method->getEndLine());
-        if ($node && ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
+        if (($node = methodNode($method, $parser)) && ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
     }
     return $found;
 }
