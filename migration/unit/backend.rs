@@ -6100,7 +6100,11 @@ pub mod rust_backend {
             for arg in args {
                 match arg {
                     Expr::Call(name, inner) if name == "..." => {
-                        for (_, item) in array_items(self.eval(&inner[0])?) {
+                        for (key, item) in array_items(self.eval(&inner[0])?) {
+                            // In PHP it goes to the parameter of that name, or keeps it in a variadic one.
+                            if !matches!(key, Int(_)) {
+                                return Err("needs PHP (...$array with names, which are named arguments)".into());
+                            }
                             values.push(item);
                         }
                     }

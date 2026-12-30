@@ -1274,6 +1274,10 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(fn (string $a) => $a)(9)", None),
     ("(fn (string ...$a) => $a)(9)", None),
     ("(fn (array $a) => $a)('x')", None),
+    // An array with names, spread into the arguments of a call.
+    ("(fn (...$a) => $a)(...[3 => 'x', 1 => 'y'])", Some(r#"["x","y"]"#)),
+    ("(fn (...$a) => $a)(...['b' => 1])", None),
+    ("(fn ($a, $b) => $a)(...['b' => 1, 'a' => 2])", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
