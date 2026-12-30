@@ -8008,9 +8008,6 @@ pub mod rust_backend {
                     if let Text(time) = &object {
                         return time_property(&String::from_utf8_lossy(time), name);
                     }
-                    if let ("count", Some(Array(parts))) = (name.as_str(), object.plain_entry(&text("__factory"))) {
-                        return Ok(parts.get(3).map_or(Null, |(_, count)| count.clone()));
-                    }
                     model_property(&object, name)?
                 }
                 // A date is text to the second here, and PHP's now has its fraction.
@@ -9324,8 +9321,6 @@ pub mod rust_backend {
             #[cfg(rust_data)]
             ("applicationFunction", [function @ Text(_), ..]) => function.clone(),
             #[cfg(rust_data)]
-            ("jsonApiType", [builder, resource]) => json_api_method(builder, "expects", std::slice::from_ref(resource))?,
-            #[cfg(rust_data)]
             ("loadOperation", [file, _]) => seeders::operation(&string(file)?)?,
             // Its checks of a by-reference parameter, about classes that need PHP anyway.
             ("byValue", [value, _, _]) | ("byValueCall", [value, _]) => value.clone(),
@@ -10546,16 +10541,6 @@ pub mod rust_backend {
             ("missing", [path]) => Bool(!file(path)?.exists()),
             ("size", [path]) => Int(fs::metadata(file(path)?).map_err(|error| Failed(format!("Unable to retrieve the file_size for file at location: {}. {error}", shown(path))))?.len() as i64),
             ("path", [path]) => text(&file(path)?.display().to_string()),
-            #[cfg(not(php_application))]
-            ("url", [path]) => {
-                let path = string(path)?;
-                let disk = match disk {
-                    Some(name) => laravel::storage::disk(name),
-                    None => laravel::storage::default_disk(),
-                };
-                let disk = disk.map_err(|error| error.to_string())?;
-                text(&wait(disk.url(&path)).map_err(|error| error.to_string())?)
-            }
             ("files" | "allFiles", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allFiles", false)?),
             ("directories" | "allDirectories", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allDirectories", true)?),
             ("delete", [paths]) => {
@@ -10576,17 +10561,6 @@ pub mod rust_backend {
                 let (from, to) = (file(from)?, file(to)?);
                 fs::create_dir_all(to.parent().ok_or("a path of a file")?)?;
                 Bool(if name == "copy" { fs::copy(from, to).is_ok() } else { fs::rename(from, to).is_ok() })
-            }
-            // As the application gives it, with the address of its disk.
-            #[cfg(not(php_application))]
-            ("url", [path]) => {
-                let disk = match disk {
-                    Some(disk) => laravel::storage::disk(disk),
-                    None => laravel::storage::default_disk(),
-                };
-                let path = relative(path)?;
-                let url = disk.map(|disk| wait(async { disk.url(&path).await })).and_then(|url| url);
-                text(&url.map_err(|error| format!("needs PHP (the URL of a file of the disk: {error:#})"))?)
             }
             ("mimeType", [path]) => {
                 if !file(path)?.is_file() {
@@ -12468,10 +12442,6 @@ pub mod rust_backend {
                 }
                 ("withoutExceptionHandling", []) | ("withExceptionHandling", []) => {
                     STATE.with_borrow_mut(|state| state.unhandled = name == "withoutExceptionHandling");
-                    Object(u64::MAX)
-                }
-                ("flushHeaders", []) => {
-                    STATE.with_borrow_mut(|state| state.headers.clear());
                     Object(u64::MAX)
                 }
                 ("withHeader", [header, value]) => {
