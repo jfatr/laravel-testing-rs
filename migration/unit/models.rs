@@ -2337,25 +2337,38 @@ pub fn case_method(name: &str, args: &[Value]) -> Result<Option<Value>> {
     run_source(class, name, source, std::iter::once(Object(u64::MAX)).chain(args.iter().cloned()).collect()).map(Some)
 }
 
-/// How the uses of a file name the class of its test case.
+/// How the uses of a file name the class of its test case and the traits that Pest.php gives it.
 const TEST_CASE: &str = "$this ";
 
-fn test_case() -> Option<&'static (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)])> {
-    let class = STATE.with_borrow(|state| state.uses).iter().find_map(|class| class.strip_prefix(TEST_CASE))?;
-    crate::factories::TEST_CASES.iter().find(|(known, ..)| *known == class)
+type TestCase = (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)]);
+
+/// The class of the test case, then the traits that Pest.php gives it.
+fn test_case() -> impl Iterator<Item = &'static TestCase> {
+    let uses = STATE.with_borrow(|state| state.uses);
+    let given = uses.iter().filter_map(|class| class.strip_prefix(TEST_CASE));
+    given.filter_map(|class| crate::factories::TEST_CASES.iter().find(|(known, ..)| *known == class))
 }
 
-/// The class of the test case, its traits and its parents, as PHP looks for a method.
-fn lineage() -> &'static [&'static str] {
-    test_case().map_or(&[], |(_, classes, _)| classes)
+/// The traits that Pest.php gives, the class of the test case, its traits and its parents, as PHP looks for a method.
+fn lineage() -> Vec<&'static str> {
+    let mut given: Vec<_> = test_case().map(|(_, classes, _)| *classes).collect();
+    // Pest writes a class with the traits that extends the test case.
+    if !given.is_empty() {
+        given.rotate_left(1);
+    }
+    given.concat()
 }
 
-/// `protected $tenant = 'acme';` of the test case, before anything of the case.
+/// `protected $tenant = 'acme';` of the test case and of the traits that the file gives it, before anything of the case.
 pub fn give_properties() -> Result<()> {
-    let Some((.., properties)) = test_case() else { return Ok(()) };
-    for (name, json) in *properties {
+    let uses = STATE.with_borrow(|state| state.uses);
+    let traits = crate::factories::TEST_CASES.iter().filter(|(class, ..)| uses.contains(class));
+    for (name, json) in test_case().chain(traits).flat_map(|(.., properties)| *properties) {
         let value = parse_json(json.as_bytes()).ok_or("a property of the test case")?;
-        STATE.with_borrow_mut(|state| state.this.push(((*name).to_owned(), value)));
+        STATE.with_borrow_mut(|state| {
+            state.this.retain(|(known, _)| known != name);
+            state.this.push(((*name).to_owned(), value));
+        });
     }
     Ok(())
 }
@@ -2382,8 +2395,8 @@ pub fn set_up() -> Result<()> {
 /// The `setUpName()` of the traits that the file of the test imports or its test case has, which Laravel calls before each case.
 pub fn set_up_traits() -> Result<()> {
     let uses = STATE.with_borrow(|state| state.uses);
-    let inherited = lineage().iter().filter(|class| !uses.contains(class));
-    for (class, own) in uses.iter().map(|class| (class, true)).chain(inherited.map(|class| (class, false))) {
+    let inherited: Vec<_> = lineage().into_iter().filter(|class| !uses.contains(class)).collect();
+    for (class, own) in uses.iter().map(|class| (class, true)).chain(inherited.iter().map(|class| (class, false))) {
         let method = format!("setUp{}", short(class));
         if let Some(set_up) = helper(&format!("{}::{method}", short(class))) {
             set_up(Vec::new())?;

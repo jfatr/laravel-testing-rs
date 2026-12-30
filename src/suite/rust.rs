@@ -679,8 +679,9 @@ fn plan<'a>(
     Ok(plan)
 }
 
-/// The class that `uses(...)->in(...)` of Pest.php gives to each file, from what `suite contexts` wrote.
-fn bases(suite: &Suite) -> BTreeMap<String, String> {
+/// The class and the traits that `uses(...)->in(...)` of Pest.php gives to each file, from what
+/// `suite contexts` wrote.
+fn bases(suite: &Suite) -> BTreeMap<String, Vec<String>> {
     let answers: serde_json::Value = suite
         .map()
         .and_then(|map| fs::read(map.with_extension("answers.json")).ok())
@@ -688,7 +689,17 @@ fn bases(suite: &Suite) -> BTreeMap<String, String> {
         .unwrap_or_default();
     let files = answers["files"].as_object().into_iter().flatten();
     files
-        .filter_map(|(path, file)| Some((path.clone(), file["base"].as_str()?.to_owned())))
+        .filter_map(|(path, file)| {
+            let traits = file["traits"].as_array().into_iter().flatten();
+            let classes = std::iter::once(&file["base"]).chain(traits);
+            file["base"].as_str()?;
+            Some((
+                path.clone(),
+                classes
+                    .filter_map(|class| Some(class.as_str()?.to_owned()))
+                    .collect(),
+            ))
+        })
         .collect()
 }
 
@@ -709,7 +720,7 @@ fn modules(
     tests: &Path,
     plan: &[FileCases],
     compile: Compile,
-    bases: &BTreeMap<String, String>,
+    bases: &BTreeMap<String, Vec<String>>,
 ) -> Result<String> {
     let mut rust = String::new();
     // The shared helpers' functions once, then each file's own: a case can call a function that
@@ -730,8 +741,9 @@ fn modules(
             continue;
         }
         let mut uses = source::file_php_uses(&code)?;
-        // The class of its test case, whose properties and methods `$this` has.
-        uses.extend(bases.get(*path).map(|class| format!("$this {class}")));
+        // The class and traits of its test case, whose properties and methods `$this` has.
+        let given = bases.get(*path).into_iter().flatten();
+        uses.extend(given.map(|class| format!("$this {class}")));
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
         writeln!(

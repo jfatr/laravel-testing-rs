@@ -810,7 +810,7 @@ foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_ex
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
-$rust .= "];\n\n/// The test cases of the project: each class, itself with its traits and its parents of the tests in the order that PHP looks for a method, and the values of its properties.\npub static TEST_CASES: &[(&str, &[&str], &[(&str, &str)])] = &[\n";
+$rust .= "];\n\n/// The test cases of the project and their traits: each class, itself with its traits and its parents of the tests in the order that PHP looks for a method, and the values of its properties.\npub static TEST_CASES: &[(&str, &[&str], &[(&str, &str)])] = &[\n";
 foreach (array_keys($testClasses) as $class) if ($found = testCase($class, $testClasses)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $found[0])).'], &['.implode(', ', array_map(static fn ($name, $value) => '('.rustString((string) $name).', '.rustString($value).')', array_keys($found[1]), $found[1]))."]),\n";
 [$servers, $primitives] = mcpServers($root);
 $rust .= "];\n\n/// The MCP servers of the application and the address of each one.\npub static MCP_SERVERS: &[(&str, &str)] = &[\n";
@@ -942,7 +942,9 @@ function ownKey(Illuminate\Database\Eloquent\Model $model): ?string
 function testCase(string $class, array $testClasses): ?array
 {
     try {
-        if (!class_exists($class) || !is_subclass_of($class, PHPUnit\Framework\TestCase::class)) return null;
+        // A trait too: a file gives it to its cases with uses().
+        $trait = trait_exists($class);
+        if (!$trait && (!class_exists($class) || !is_subclass_of($class, PHPUnit\Framework\TestCase::class))) return null;
         $order = $properties = [];
         for ($type = new ReflectionClass($class); $type && isset($testClasses[$type->getName()]); $type = $type->getParentClass()) {
             $order[] = $type->getName();

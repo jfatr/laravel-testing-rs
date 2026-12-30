@@ -1615,21 +1615,27 @@ impl<'a> Project<'a> {
                         .map(|(_, item)| item.to_owned())
                 });
             let said = message["message"].as_str().unwrap_or_default().to_owned();
-            // The macro asks for the factory: its line is the first of the model.
+            // The macro asks for the factory, or the type is no model there (a `join_row`): its line
+            // is the first of the model.
             let factory = said.contains("named `factory` found");
             let item = item.or_else(|| {
                 all.iter()
                     .filter(|span| {
-                        factory
-                            && span["file_name"]
-                                .as_str()
-                                .is_some_and(|name| name.ends_with("typed.rs"))
+                        span["file_name"]
+                            .as_str()
+                            .is_some_and(|name| name.ends_with("typed.rs"))
                     })
                     .find_map(|span| {
                         lines
                             .get(span["line_start"].as_u64()? as usize)?
                             .split_once("//@ the model ")
-                            .map(|(_, model)| format!("the factory of {model}"))
+                            .map(|(_, model)| {
+                                if factory {
+                                    format!("the factory of {model}")
+                                } else {
+                                    format!("the model {model}")
+                                }
+                            })
                     })
             });
             match item {
