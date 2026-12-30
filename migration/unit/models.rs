@@ -112,7 +112,7 @@ pub fn optional<T>(arguments: &[Value], index: usize, read: fn(&[Value], usize) 
 /// The models of a list, or of the arguments of a variadic parameter.
 pub fn parents<M: Typed>(arguments: &[Value], index: usize) -> Result<Vec<M>> {
     let given: Vec<Value> = match arguments.get(index) {
-        Some(list @ Array(_)) => array_items(list.clone()).into_iter().map(|(_, item)| item).collect(),
+        Some(list @ Array(_)) => items_of(list),
         _ => arguments.iter().skip(index).cloned().collect(),
     };
     given.iter().map(|model| find(&super::key(model)?)).collect()
@@ -1385,8 +1385,8 @@ fn as_sql_reads(conditions: &[Value]) -> Vec<Value> {
             _ => false,
         };
         if let (Some(at), false, false, None) = (either, sides, is_note(condition), scope_of(condition)) {
-            let parts: Vec<Value> = array_items(read[at].clone()).into_iter().map(|(_, part)| part).collect();
-            let mut alternatives: Vec<Value> = array_items(parts[0].clone()).into_iter().map(|(_, side)| side).collect();
+            let parts = items_of(&read[at]);
+            let mut alternatives = items_of(&parts[0]);
             if let Some(last) = alternatives.pop() {
                 alternatives.push(list![list![last, condition.clone()], ALL, Null]);
             }
@@ -1416,7 +1416,7 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
             }
             continue;
         }
-        let part: Vec<Value> = array_items(part.clone()).into_iter().map(|(_, part)| part).collect();
+        let part = items_of(part);
         let [column, op, value] = part.as_slice() else { return Err("a condition".into()) };
         if NOTES.iter().any(|note| *op == text(note)) {
             continue;
@@ -1638,7 +1638,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         let mut binds = Vec::new();
         let mut tail = where_sql(&table, conditions, &mut binds)?;
         for (index, order) in orders.iter().enumerate() {
-            let parts: Vec<Value> = array_items(order.clone()).into_iter().map(|(_, part)| part).collect();
+            let parts = items_of(order);
             let [column, direction] = parts.as_slice() else { return Err("an order".into()) };
             tail.push_str(if index == 0 { " ORDER BY " } else { ", " });
             // orderByRaw(): its SQL and its values.
@@ -2150,7 +2150,7 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
     if let Some(info) = info {
         attributes = super::tenancy::opened(info.class, attributes)?;
         for count in notes_of(conditions, COUNTS) {
-            let count: Vec<Value> = array_items(count).into_iter().map(|(_, part)| part).collect();
+            let count = items_of(&count);
             let [kind, relation, function] = count.as_slice() else { return Err("a relation to count".into()) };
             let relation = string(relation)?;
             let (relation, alias) = relation.split_once(" as ").map_or((relation.as_str(), None), |(relation, alias)| (relation, Some(alias.to_owned())));
@@ -2239,7 +2239,7 @@ fn related_count(value: &Value, relation: &str, inside: &Value) -> Result<i64> {
     let (first, rest) = relation.split_once('.').map_or((relation, None), |(first, rest)| (first, Some(rest)));
     let class = model(value).ok_or("expected a model")?.class;
     let query = relation_query(value, first)?.ok_or_else(|| format!("the relation {first} of {}", short(&class)))?;
-    let inside: Vec<Value> = array_items(inside.clone()).into_iter().map(|(_, given)| given).filter(|given| *given != Null).collect();
+    let inside: Vec<Value> = items_of(inside).into_iter().filter(|given| *given != Null).collect();
     let query = match (rest, inside.as_slice()) {
         (Some(rest), [] | [Callback(_)]) => query_method(&query, "whereHas", &std::iter::once(text(rest)).chain(inside.iter().cloned()).collect::<Vec<_>>())?,
         (Some(rest), _) => query_method(&query, "whereRelation", &std::iter::once(text(rest)).chain(inside.iter().cloned()).collect::<Vec<_>>())?,
@@ -2252,7 +2252,7 @@ fn related_count(value: &Value, relation: &str, inside: &Value) -> Result<i64> {
 
 /// The keys of the rows of a model that have so many of a relation.
 fn keys_with(wanted: &Value) -> Result<(&'static ModelInfo, Value)> {
-    let wanted: Vec<Value> = array_items(wanted.clone()).into_iter().map(|(_, part)| part).collect();
+    let wanted = items_of(wanted);
     let [class, relation, inside, op, count] = wanted.as_slice() else { return Err("a relation to have".into()) };
     let (info, relation, op, count) = (info(&string(class)?)?, string(relation)?, string(op)?, int_of(count)?);
     let mut keys = Vec::new();
@@ -2344,6 +2344,11 @@ pub fn relation_kind_of(value: &Value) -> Option<&'static str> {
     morph(own.class, &relation).map(|_| if one { "MorphOne" } else { "MorphMany" })
 }
 
+/// The items of a list, without their places.
+fn items_of(list: &Value) -> Vec<Value> {
+    if let Array(items) = list { items.iter().map(|(_, item)| item.clone()).collect() } else { Vec::new() }
+}
+
 /// The query that a function of `where()` leaves: the one it gets, with its conditions.
 fn invoke_on(function: &Value, query: Value) -> Result<Value> {
     match invoke_changing(function, query)? {
@@ -2364,7 +2369,7 @@ fn key_column(info: Option<&'static ModelInfo>) -> Result<&'static str> {
 fn equal_pairs(conditions: &[Value]) -> Vec<(Value, Value)> {
     conditions
         .iter()
-        .filter_map(|condition| match array_items(condition.clone()).into_iter().map(|(_, part)| part).collect::<Vec<_>>().as_slice() {
+        .filter_map(|condition| match items_of(condition).as_slice() {
             [column, op, value] if *op == text("=") && *value != Null => Some((column.clone(), value.clone())),
             _ => None,
         })
@@ -2727,8 +2732,7 @@ fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value
 /// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
 /// `["for", name, parent]` or `["has", name, factory, pivot]`.
 pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Value> {
-    let Some(Array(parts)) = factory.plain_entry(&text("__factory")) else { return Err("expected a factory".into()) };
-    let parts: Vec<Value> = parts.iter().map(|(_, part)| part.clone()).collect();
+    let parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
     let [class, states, relations, count] = parts.as_slice() else { return Err("expected a factory".into()) };
     let class = string(class)?;
     let own = info(&class)?;
@@ -2958,9 +2962,8 @@ fn make_all(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
 
 fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>, made_as: Made) -> Result<Value> {
     let total = if let Int(count) = count { *count } else { 1 };
-    let part = |value: &Value| -> Vec<Value> { array_items(value.clone()).into_iter().map(|(_, part)| part).collect() };
     let is_factory = |value: &Value| value.plain_entry(&text("__factory")).is_some();
-    let relations: Vec<Vec<Value>> = part(relations).iter().map(part).collect();
+    let relations: Vec<Vec<Value>> = items_of(relations).iter().map(items_of).collect();
     // The parents first: one for all the rows, and any state may still replace its key.
     let mut parents = Vec::new();
     for relation in relations.iter().filter(|relation| relation[0] == text("for")) {
@@ -2975,17 +2978,17 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
         if !parents.is_empty() {
             layers.push(Layer::Columns(stored(info, parents.clone())?));
         }
-        for state in part(states) {
-            let state = part(&state);
+        for state in items_of(states) {
+            let state = items_of(&state);
             let kind = string(&state[0])?;
             if kind == "after" {
                 continue;
             }
             layers.push(match kind.as_str() {
                 "function" => Layer::Function(state[1].clone()),
-                "state" => Layer::State(string(&state[1])?, part(&state[2])),
+                "state" => Layer::State(string(&state[1])?, items_of(&state[2])),
                 "sequence" => {
-                    let rows = part(&state[1]);
+                    let rows = items_of(&state[1]);
                     let row = match &rows[index as usize % rows.len()] {
                         function @ Callback(_) => {
                             let sequence = object("Illuminate\\Database\\Eloquent\\Factories\\Sequence", vec![("index".into(), Int(index)), ("count".into(), Int(total))]);
@@ -3037,8 +3040,8 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
                 _ => return Err(format!("needs PHP (->has() through {name} of {})", short(info.class)).into()),
             }
         }
-        for state in part(states) {
-            if let [kind, function] = part(&state).as_slice() {
+        for state in items_of(states) {
+            if let [kind, function] = items_of(&state).as_slice() {
                 if *kind == text("after") {
                     invoke(function, vec![made.clone(), Null])?;
                 }
