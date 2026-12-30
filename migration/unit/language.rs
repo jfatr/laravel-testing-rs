@@ -377,11 +377,15 @@ pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Val
 
 fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value> {
     function.captured = vec![("this".to_owned(), this.clone())];
-    let id = STATE.with_borrow_mut(|state| {
+    invoke(&kept(function), args)
+}
+
+/// A function as a value that can be called.
+fn kept(function: Closure) -> Value {
+    STATE.with_borrow_mut(|state| {
         state.closures.push(function);
-        CLOSURES + state.closures.len() - 1
-    });
-    invoke(&Callback(id), args)
+        Callback(CLOSURES + state.closures.len() - 1)
+    })
 }
 
 const CURSOR: &str = "Illuminate\\Pagination\\Cursor";
@@ -515,11 +519,7 @@ pub(super) fn method_of_parent(this: &Value, class: &str, name: &str, args: &[Va
 pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some(found) = class_of(class)? else { return Ok(None) };
     if let Some((.., function)) = found.methods.iter().find(|(method, shared, _)| *shared && method.eq_ignore_ascii_case(name)) {
-        let id = STATE.with_borrow_mut(|state| {
-            state.closures.push(function.clone());
-            CLOSURES + state.closures.len() - 1
-        });
-        return invoke(&Callback(id), args.to_vec()).map(Some);
+        return invoke(&kept(function.clone()), args.to_vec()).map(Some);
     }
     if name == "new" && makes_requests(&found) && args.len() <= 1 {
         let made = instance(&found, Vec::new(), &[])?;
