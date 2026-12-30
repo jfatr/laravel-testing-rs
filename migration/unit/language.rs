@@ -379,10 +379,16 @@ fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value>
     invoke(&Callback(id), args)
 }
 
+const CURSOR: &str = "Illuminate\\Pagination\\Cursor";
+
 pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> {
     // A class of the tests over one of the application: the project says what the object is.
     if let Some(helper) = helper(&format!("{}::__construct", short(class))).filter(|_| crate::factories::TEST_CLASSES.iter().any(|(own, _)| *own == class.trim_start_matches('\\'))) {
         return helper(args.to_vec()).map(Some);
+    }
+    if let (CURSOR, [parameters @ Array(_)] | [parameters @ Array(_), _]) = (class.trim_start_matches('\\'), args) {
+        let next = args.get(1).cloned().unwrap_or(Bool(true));
+        return Ok(Some(object(CURSOR, vec![("parameters".into(), parameters.clone()), ("next".into(), next)])));
     }
     if let ("ArrayObject", [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
         return Ok(Some(object("ArrayObject", vec![("storage".into(), args.first().cloned().unwrap_or_else(|| Array(Vec::new())))])));
@@ -431,6 +437,17 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     if class == STRINGABLE {
         return of_stringable(&properties[0].1, name, args).map(Some);
+    }
+    if class == CURSOR {
+        let [(_, Array(parameters)), (_, next)] = properties.as_slice() else { return Ok(None) };
+        if name != "encode" || !args.is_empty() {
+            return Err(format!("needs PHP (->{name}() of a cursor)").into());
+        }
+        // Laravel's own base64 for addresses, of the parameters and of which way the cursor goes.
+        let mut items = parameters.clone();
+        items.push((text("_pointsToNextItems"), next.clone()));
+        let json = bytes_of(&super::rust_backend::function("json_encode", vec![Array(items)])?)?;
+        return Ok(Some(text(&super::rust_backend::base64_encode(&json).replace('+', "-").replace('/', "_").replace('=', ""))));
     }
     if class == "ArrayObject" {
         let mut storage = properties[0].1.clone();
@@ -1343,6 +1360,11 @@ fn url_decoded(value: &[u8], plus: bool) -> Vec<u8> {
 /// A function of PHP; None for one that isn't here.
 pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let name = name.trim_start_matches('\\');
+    match (name, args) {
+        ("strtotime", [value]) => return Ok(Some(Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()))),
+        ("html_entity_decode", [value]) => return Ok(Some(text(&super::answers::entities_decoded(&string(value)?)?))),
+        _ => {}
+    }
     if let Some(value) = of_arrays(name, args)? {
         return Ok(Some(value));
     }

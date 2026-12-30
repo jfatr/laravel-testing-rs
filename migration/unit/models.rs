@@ -2763,7 +2763,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
     match (name, args) {
         ("count" | "times", [number]) => count = Int(int_of(number)?),
         ("state" | "set", [Text(column), value]) if name == "set" => states.push_item(list!["columns", Array(vec![(Text(column.clone()), value.clone())])])?,
-        ("state", [sequence]) if plain_object(sequence).is_some_and(|(class, _)| class == super::super::steps::ROWS) => {
+        ("state", [sequence]) if plain_object(sequence).is_some_and(|(class, _)| class == steps::ROWS) => {
             let rows = plain_object(sequence).and_then(|(_, properties)| properties.into_iter().find(|(name, _)| name == "rows")).ok_or("the rows of a sequence")?.1;
             states.push_item(list!["sequence", rows])?;
         }

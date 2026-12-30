@@ -913,54 +913,11 @@ fn before_executing(function: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `html_entity_decode()` with the flags that it has by default, of HTML 4.01. A name that this doesn't have needs PHP.
-fn entities_decoded(html: &str) -> Result<String> {
-    let mut decoded = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(at) = rest.find('&') {
-        decoded.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let end = rest.find(';').filter(|end| *end > 1 && rest[1..*end].bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'#'));
-        let Some(end) = end else {
-            decoded.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let name = &rest[1..end];
-        let number = match name.strip_prefix('#') {
-            Some(number) => match number.strip_prefix(['x', 'X']) {
-                Some(digits) => u32::from_str_radix(digits, 16).ok(),
-                None => number.parse().ok(),
-            },
-            None => None,
-        };
-        match (name, number.and_then(char::from_u32)) {
-            // The control characters, which HTML 4.01 has no entity for.
-            (_, Some(letter)) if !letter.is_control() || matches!(letter, '\t' | '\n' | '\r') => decoded.push(letter),
-            ("amp", _) => decoded.push('&'),
-            ("lt", _) => decoded.push('<'),
-            ("gt", _) => decoded.push('>'),
-            ("quot", _) => decoded.push('"'),
-            ("nbsp", _) => decoded.push('\u{a0}'),
-            ("copy", _) => decoded.push('©'),
-            // HTML 4.01 doesn't have this one.
-            ("apos", _) => decoded.push_str("&apos;"),
-            _ if name.starts_with('#') => decoded.push_str(&rest[..=end]),
-            _ => return Err(format!("needs PHP (html_entity_decode() of &{name};)").into()),
-        }
-        rest = &rest[end + 1..];
-    }
-    decoded.push_str(rest);
-    Ok(decoded)
-}
-
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("session", []) => object(SESSION, Vec::new()),
         ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
         ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
-        ("strtotime", [value]) => Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()),
-        ("html_entity_decode", [value]) => text(&entities_decoded(&string(value)?)?),
         ("serialize", [value]) => Text(serialize(value)?),
         ("encrypt", [value]) => {
             let plain = String::from_utf8(serialize(value)?).map_err(|_| "needs PHP (encrypt() of bytes that are not UTF-8)")?;

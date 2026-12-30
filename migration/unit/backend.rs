@@ -10123,6 +10123,9 @@ pub mod rust_backend {
                 return Ok(answer);
             }
         }
+        if let Some((_, properties)) = plain_object(target).filter(|(class, _)| class == URI) {
+            return uri_method(&properties, name, &args);
+        }
         if let Some(value) = language::method(target, name, &args)? {
             return Ok(value);
         }

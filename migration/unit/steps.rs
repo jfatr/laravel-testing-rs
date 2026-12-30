@@ -487,7 +487,6 @@ pub fn form(prefix: Option<&str>, body: &Value, fields: &mut Vec<(String, String
 
 /// The rows that the models of a factory take by turns: `new Sequence([...], [...])`.
 pub const ROWS: &str = "Illuminate\\Database\\Eloquent\\Factories\\Sequence";
-const CURSOR: &str = "Illuminate\\Pagination\\Cursor";
 
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (facade(class), args) {
@@ -506,9 +505,6 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => reflected_method(class.clone(), name),
         ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(class)), name),
         ("Sequence", rows) if class.ends_with("Factories\\Sequence") && !rows.is_empty() => object(ROWS, vec![("rows".into(), list_of(rows.iter().cloned()))]),
-        ("Cursor", [parameters @ Array(_), rest @ ..]) if class.ends_with("Pagination\\Cursor") && rest.len() <= 1 => {
-            object(CURSOR, vec![("parameters".into(), parameters.clone()), ("next".into(), rest.first().cloned().unwrap_or(Bool(true)))])
-        }
         // A tool of a server of laravel/mcp, which a test may give by an object of it.
         (_, []) if crate::factories::MCP.iter().any(|(known, ..)| *known == class.trim_start_matches('\\')) => object(class, Vec::new()),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
@@ -1139,16 +1135,6 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             },
         },
         AUTH => who(name, args)?,
-        CURSOR => match (name, args) {
-            // Laravel's own base64 for addresses, of the parameters and of which way the cursor goes.
-            ("encode", []) => {
-                let mut items = array_items(property(properties, "parameters").clone());
-                items.push((text("_pointsToNextItems"), property(properties, "next").clone()));
-                let json = bytes_of(&super::rust_backend::function("json_encode", vec![Array(items)])?)?;
-                text(&super::rust_backend::base64_encode(&json).replace('+', "-").replace('/', "_").replace('=', ""))
-            }
-            _ => return Err(format!("needs PHP (->{name}() of a cursor)").into()),
-        },
         COMMAND => command(target, properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
@@ -1221,8 +1207,22 @@ fn listen() -> Result<()> {
 /// Whether the test listens to the queries, and what a listener of its own threw.
 pub type Listened = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>);
 
+/// The use of a token, which an application notes once a second.
+fn is_token_use(sql: &str) -> bool {
+    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    sql.starts_with("update personal_access_tokens set last_used_at")
+}
+
+/// `actingAs()` signs in with a token, where PHP's guard has the user and makes no query.
+fn of_sign_in(sql: &str) -> bool {
+    STATE.with_borrow(|state| state.actor.is_some()) && is_token_use(sql)
+}
+
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
 fn tell_listeners(sql: &str, time: f64, connection: &str) -> std::result::Result<(), String> {
+    if of_sign_in(sql) {
+        return Ok(());
+    }
     let sql = super::answers::as_built(sql);
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         // Its bindings are of Rust: a listener that reads them needs PHP.
@@ -1240,9 +1240,9 @@ pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
     let made = std::mem::take(&mut *heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     STATE.with_borrow_mut(|state| {
-        let listening = state.listening;
+        let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
-            log.extend(made.into_iter().map(|(sql, time)| array!["query" => super::answers::as_built(&sql), "bindings" => list![], "time" => Float(time)]));
+            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => super::answers::as_built(&sql), "bindings" => list![], "time" => Float(time)]));
         }
     });
     match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {

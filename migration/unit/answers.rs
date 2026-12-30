@@ -126,6 +126,19 @@ pub fn unserialize(data: &[u8]) -> Option<Value> {
     next(&mut rest, 0).filter(|_| rest.is_empty())
 }
 
+/// A float as serialize() and var_export() write it, with the digits that tell it from any other: `echo` rounds it.
+fn all_digits(number: f64) -> String {
+    let scientific = format!("{number:e}");
+    let Some((digits, exponent)) = scientific.split_once('e') else { return scientific };
+    match exponent.parse::<i32>() {
+        Ok(exponent) if !(-4..17).contains(&exponent) => {
+            let sign = if exponent < 0 { "-" } else { "+" };
+            format!("{digits}{}E{sign}{}", if digits.contains('.') { "" } else { ".0" }, exponent.abs())
+        }
+        _ => format!("{number}"),
+    }
+}
+
 /// PHP's serialize() of what has no objects.
 pub fn serialize(value: &Value) -> Result<Vec<u8>> {
     Ok(match value {
@@ -134,12 +147,7 @@ pub fn serialize(value: &Value) -> Result<Vec<u8>> {
         Int(number) => format!("i:{number};").into_bytes(),
         Float(number) if number.is_nan() => b"d:NAN;".to_vec(),
         Float(number) if number.is_infinite() => format!("d:{}INF;", if *number < 0.0 { "-" } else { "" }).into_bytes(),
-        // With all its digits, as JSON has them, which echo rounds.
-        Float(number) => {
-            let mut digits = String::new();
-            encode_json(&Float(*number), &mut digits)?;
-            format!("d:{};", digits.strip_suffix(".0").unwrap_or(&digits).replace('e', "E")).into_bytes()
-        }
+        Float(number) => format!("d:{};", all_digits(*number)).into_bytes(),
         Text(bytes) => [format!("s:{}:\"", bytes.len()).as_bytes(), bytes, b"\";"].concat(),
         Array(items) => {
             let mut all = format!("a:{}:{{", items.len()).into_bytes();
@@ -479,4 +487,45 @@ pub fn is_exception(rust: &str, class: &str) -> Option<bool> {
     // One type per exception: an error of the application with another name is another exception.
     let own = |name: &str| !["laravel", "anyhow", "std", "core", "alloc", "sqlx", "reqwest"].iter().any(|root| name == *root || name.starts_with(&format!("{root}::")) || name.starts_with(&format!("{root}_")));
     (own(rust) && rust.contains("::")).then_some(false)
+}
+
+/// `html_entity_decode()` with the flags that it has by default, of HTML 4.01. A name that this doesn't have needs PHP.
+pub fn entities_decoded(html: &str) -> Result<String> {
+    let mut decoded = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        decoded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find(';').filter(|end| *end > 1 && rest[1..*end].bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'#'));
+        let Some(end) = end else {
+            decoded.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let number = match name.strip_prefix('#') {
+            Some(number) => match number.strip_prefix(['x', 'X']) {
+                Some(digits) => u32::from_str_radix(digits, 16).ok(),
+                None => number.parse().ok(),
+            },
+            None => None,
+        };
+        match (name, number.and_then(char::from_u32)) {
+            // The control characters, which HTML 4.01 has no entity for.
+            (_, Some(letter)) if !letter.is_control() || matches!(letter, '\t' | '\n' | '\r') => decoded.push(letter),
+            ("amp", _) => decoded.push('&'),
+            ("lt", _) => decoded.push('<'),
+            ("gt", _) => decoded.push('>'),
+            ("quot", _) => decoded.push('"'),
+            ("nbsp", _) => decoded.push('\u{a0}'),
+            ("copy", _) => decoded.push('©'),
+            // HTML 4.01 doesn't have this one.
+            ("apos", _) => decoded.push_str("&apos;"),
+            _ if name.starts_with('#') => decoded.push_str(&rest[..=end]),
+            _ => return Err(format!("needs PHP (html_entity_decode() of &{name};)").into()),
+        }
+        rest = &rest[end + 1..];
+    }
+    decoded.push_str(rest);
+    Ok(decoded)
 }
