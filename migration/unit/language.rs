@@ -329,13 +329,18 @@ fn property_values(class: &Rc<Class>) -> Result<Vec<(String, Value)>> {
             found.extend([("container".to_owned(), Null), ("command".to_owned(), Null)]);
         }
         for (name, value) in own_values(class)? {
-            match found.iter_mut().find(|(known, _)| *known == name) {
-                Some(entry) => entry.1 = value,
-                None => found.push((name, value)),
-            }
+            set_entry(&mut found, name, value);
         }
     }
     Ok(found)
+}
+
+/// Gives a column or a property its value, in the place that it had if it had one.
+pub(super) fn set_entry(entries: &mut Vec<(String, Value)>, name: String, value: Value) {
+    match entries.iter_mut().find(|(known, _)| *known == name) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((name, value)),
+    }
 }
 
 fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {

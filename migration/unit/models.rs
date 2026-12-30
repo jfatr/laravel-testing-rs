@@ -1048,18 +1048,12 @@ fn stored(info: &ModelInfo, attributes: Vec<(Value, Value)>) -> Result<Vec<(Stri
         #[cfg(rust_events)]
         if crate::app_facts::SETTERS.contains(&(info.class, column.as_str())) || cast_of(info, &column).is_some_and(|cast| cast.contains('\\') && !cast.starts_with("enum:")) {
             for (column, value) in crate::data::stored(info.class, &column, value)? {
-                match row.iter_mut().find(|(name, _)| *name == column) {
-                    Some(entry) => entry.1 = value,
-                    None => row.push((column, value)),
-                }
+                super::language::set_entry(&mut row, column, value);
             }
             continue;
         }
         let value = cast_set(info, &column, value)?;
-        match row.iter_mut().find(|(name, _)| *name == column) {
-            Some(entry) => entry.1 = value,
-            None => row.push((column, value)),
-        }
+        super::language::set_entry(&mut row, column, value);
     }
     Ok(row)
 }
