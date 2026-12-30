@@ -652,6 +652,8 @@ foreach ($classes as $class) {
     $keyType = match (true) {
         isset($traits[Illuminate\Database\Eloquent\Concerns\HasUuids::class]) || isset($traits['Illuminate\Database\Eloquent\Concerns\HasVersion7Uuids']) => 'uuid',
         isset($traits[Illuminate\Database\Eloquent\Concerns\HasUlids::class]) => 'ulid',
+        // A trait of the application's own that makes the key.
+        ($own = ownKey($model)) !== null => $own,
         $model->getIncrementing() => 'int',
         default => 'string',
     };
@@ -808,6 +810,8 @@ foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_ex
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+$rust .= "];\n\n/// The test cases of the project: each class, itself with its traits and its parents of the tests in the order that PHP looks for a method, and the values of its properties.\npub static TEST_CASES: &[(&str, &[&str], &[(&str, &str)])] = &[\n";
+foreach (array_keys($testClasses) as $class) if ($found = testCase($class, $testClasses)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $found[0])).'], &['.implode(', ', array_map(static fn ($name, $value) => '('.rustString((string) $name).', '.rustString($value).')', array_keys($found[1]), $found[1]))."]),\n";
 [$servers, $primitives] = mcpServers($root);
 $rust .= "];\n\n/// The MCP servers of the application and the address of each one.\npub static MCP_SERVERS: &[(&str, &str)] = &[\n";
 foreach ($servers as $class => $uri) $rust .= '    ('.rustString($class).', '.rustString($uri)."),\n";
@@ -915,6 +919,52 @@ function accessor(ReflectionMethod $method, string $class, PhpParser\Parser $par
     return $translator->portable('model', $get->params, $get->getStmts(), $class);
 }
 
+/** The kind of key that newUniqueId() of a model gives, whatever trait it comes from. */
+function ownKey(Illuminate\Database\Eloquent\Model $model): ?string
+{
+    try {
+        if (!method_exists($model, 'newUniqueId') || !in_array($model->getKeyName(), $model->uniqueIds(), true)) return null;
+        $key = $model->newUniqueId();
+        return match (true) {
+            Illuminate\Support\Str::isUuid($key) => 'uuid',
+            Illuminate\Support\Str::isUlid($key) => 'ulid',
+            default => null,
+        };
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+/**
+ * @param array<string, string> $testClasses
+ * @return array{list<string>, array<string, string>}|null the classes and traits of a test case, and its properties
+ */
+function testCase(string $class, array $testClasses): ?array
+{
+    try {
+        if (!class_exists($class) || !is_subclass_of($class, PHPUnit\Framework\TestCase::class)) return null;
+        $order = $properties = [];
+        for ($type = new ReflectionClass($class); $type && isset($testClasses[$type->getName()]); $type = $type->getParentClass()) {
+            $order[] = $type->getName();
+            $traits = $type->getTraitNames();
+            while ($trait = array_shift($traits)) {
+                if (!isset($testClasses[$trait]) || in_array($trait, $order, true)) continue;
+                $order[] = $trait;
+                $traits = [...$traits, ...(new ReflectionClass($trait))->getTraitNames()];
+            }
+        }
+        $type = new ReflectionClass($class);
+        foreach ($type->getDefaultProperties() as $name => $value) {
+            $property = $type->getProperty($name);
+            if ($property->isStatic() || !$property->hasDefaultValue() || !isset($testClasses[$property->getDeclaringClass()->getName()]) || !plainValue($value)) continue;
+            $properties[$name] = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
+        }
+        return [$order, $properties];
+    } catch (Throwable) {
+        return null;
+    }
+}
+
 /** @return array<string, string> the methods that a class or a trait of the tests writes. */
 function testMethods(string $class, string $file, PhpParser\Parser $parser, FactoryTranslator $translator): array
 {
@@ -926,8 +976,10 @@ function testMethods(string $class, string $file, PhpParser\Parser $parser, Fact
     }
     foreach ($type?->getMethods() ?? [] as $method) {
         $name = $method->name->toString();
-        if ($method->stmts === null || str_starts_with($name, '__') || in_array($name, ['setUp', 'tearDown'], true) || $method->getEndLine() - $method->getStartLine() > 60) continue;
-        if (($source = $translator->portable('case', $method->params, $method->stmts, $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$name] = $source;
+        if ($method->stmts === null || str_starts_with($name, '__') || $name === 'tearDown' || $method->getEndLine() - $method->getStartLine() > 60) continue;
+        // The one of Laravel makes the application, which is there.
+        $statements = $name !== 'setUp' ? $method->stmts : array_values(array_filter($method->stmts, static fn (Node $node) => !($node instanceof T\Expression && $node->expr instanceof E\StaticCall && $node->expr->class instanceof Node\Name && $node->expr->class->toString() === 'parent' && $node->expr->name instanceof Node\Identifier && $node->expr->name->toString() === 'setUp')));
+        if (($source = $translator->portable('case', $method->params, $statements, $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$name] = $source;
     }
     return $found;
 }

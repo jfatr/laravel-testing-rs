@@ -94,7 +94,7 @@ pub(super) enum Side {
 }
 
 /// What the application in Rust uses next to the one in PHP, whose drivers have names of their own.
-const OWN_STORES: [(&str, &str); 6] = [
+pub(super) const OWN_STORES: [(&str, &str); 6] = [
     ("BROADCAST_CONNECTION", "discard"),
     ("CACHE_STORE", "memory"),
     ("FILESYSTEM_DISK", "local"),
@@ -545,6 +545,15 @@ impl<'a> Project<'a> {
         let mut browser = suite.config.browser.clone().unwrap_or_default();
         browser.krate = Some(backend.krate.clone());
         browser.tests = backend.tests.clone();
+        if browser.database.is_none()
+            && backend.schema.is_none()
+            && rust::php_env(suite)
+                .get("DB_CONNECTION")
+                .is_some_and(|driver| driver == "pgsql")
+            && rust::begins_with_rows(&suite.root)
+        {
+            browser.database = Some(suite.config.database.clone());
+        }
         let home = home.join("data");
         fs::create_dir_all(&home)?;
         write_if_changed(&home.join(".gitignore"), b"*\n")?;
@@ -1027,7 +1036,7 @@ impl<'a> Project<'a> {
         }
         write_if_changed(&home.join("typed.rs"), self.typed(side)?.as_bytes())?;
         let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(&self.suite.root));
+        signatures.push_str(&rust::php_test_env(self.suite));
         write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
         let app_jobs = match side {
             Side::Rust => "pub use laravel_test_jobs::*;\n".to_owned(),
@@ -1186,7 +1195,7 @@ impl<'a> Project<'a> {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
         }
         let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(&self.suite.root));
+        signatures.push_str(&rust::php_test_env(self.suite));
         write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
         write_if_changed(
             &home.join("app_jobs.rs"),
@@ -1346,7 +1355,7 @@ impl<'a> Project<'a> {
                 .unwrap_or_default();
             env.extend(self.browser.env.clone());
             // What the test encrypts, the application reads.
-            if let Some(key) = rust::php_test_value(&self.suite.root, "APP_KEY") {
+            if let Some(key) = rust::php_test_value(self.suite, "APP_KEY") {
                 env.entry("APP_KEY".into()).or_insert(key);
             }
             let database = if self.driver == "sqlite" {
@@ -1382,7 +1391,7 @@ impl<'a> Project<'a> {
             if side == Side::Rust {
                 writeln!(
                     out,
-                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    {application}()\n        .with_migrations(laravel_test_browser_rust::schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n}}\n"
+                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    {application}()\n        .with_migrations(laravel_test_browser_rust::schema())\n        .refresh_database()\n        .with_envs(rust_backend::relayed(&[{envs}]))\n}}\n"
                 )?;
             } else {
                 // The database of the case is a copy that the server reads: nothing makes it again, as the tests of

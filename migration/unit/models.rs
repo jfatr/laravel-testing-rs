@@ -2329,19 +2329,71 @@ pub fn case_method(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let uses = STATE.with_borrow(|state| state.uses);
     let mut written = crate::factories::TEST_METHODS.iter().filter(|(_, method, _)| *method == name);
     // The trait that the file of the test imports comes first.
-    let Some((class, _, source)) = written.clone().find(|(class, ..)| uses.contains(class)).or_else(|| written.next()) else { return Ok(None) };
-    if !uses.contains(class) && written.any(|(_, _, other)| other != source) {
+    let own = lineage().iter().find_map(|class| written.clone().find(|(owner, ..)| owner == class));
+    let Some((class, _, source)) = written.clone().find(|(class, ..)| uses.contains(class)).or(own).or_else(|| written.next()) else { return Ok(None) };
+    if !uses.contains(class) && own.is_none() && written.any(|(_, _, other)| other != source) {
         return Err(format!("needs PHP ($this->{name}(): several classes of the tests have one)").into());
     }
     run_source(class, name, source, std::iter::once(Object(u64::MAX)).chain(args.iter().cloned()).collect()).map(Some)
 }
 
-/// The `setUpName()` of the traits that the file of the test imports, which Laravel calls before each case.
+/// How the uses of a file name the class of its test case.
+const TEST_CASE: &str = "$this ";
+
+fn test_case() -> Option<&'static (&'static str, &'static [&'static str], &'static [(&'static str, &'static str)])> {
+    let class = STATE.with_borrow(|state| state.uses).iter().find_map(|class| class.strip_prefix(TEST_CASE))?;
+    crate::factories::TEST_CASES.iter().find(|(known, ..)| *known == class)
+}
+
+/// The class of the test case, its traits and its parents, as PHP looks for a method.
+fn lineage() -> &'static [&'static str] {
+    test_case().map_or(&[], |(_, classes, _)| classes)
+}
+
+/// `protected $tenant = 'acme';` of the test case, before anything of the case.
+pub fn give_properties() -> Result<()> {
+    let Some((.., properties)) = test_case() else { return Ok(()) };
+    for (name, json) in *properties {
+        let value = parse_json(json.as_bytes()).ok_or("a property of the test case")?;
+        STATE.with_borrow_mut(|state| state.this.push(((*name).to_owned(), value)));
+    }
+    Ok(())
+}
+
+/// The helper of the project for a method of the test case: by its class, by one of its parents or by `TestCase`.
+pub fn case_helper(method: &str) -> Option<Helper> {
+    lineage().iter().map(|class| short(class)).chain(["TestCase"]).find_map(|class| helper(&format!("{class}::{method}")))
+}
+
+/// setUp() of the test case as its PHP says it, from the parent to the class, when the project has no helper for it.
+pub fn set_up() -> Result<()> {
+    for class in lineage().iter().rev() {
+        let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == "setUp") else { continue };
+        match run_source(class, "setUp", source, vec![Object(u64::MAX)]) {
+            Err(error) if error.is::<Restart>() => return Err(error),
+            // Most cases ask nothing of what it left undone: one that fails says so.
+            Err(error) => skip(format!("{}::setUp(): {error}", short(class))),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The `setUpName()` of the traits that the file of the test imports or its test case has, which Laravel calls before each case.
 pub fn set_up_traits() -> Result<()> {
-    for class in STATE.with_borrow(|state| state.uses) {
+    let uses = STATE.with_borrow(|state| state.uses);
+    let inherited = lineage().iter().filter(|class| !uses.contains(class));
+    for (class, own) in uses.iter().map(|class| (class, true)).chain(inherited.map(|class| (class, false))) {
         let method = format!("setUp{}", short(class));
-        if let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == method) {
-            run_source(class, &method, source, vec![Object(u64::MAX)])?;
+        if let Some(set_up) = helper(&format!("{}::{method}", short(class))) {
+            set_up(Vec::new())?;
+        } else if let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == method) {
+            match run_source(class, &method, source, vec![Object(u64::MAX)]) {
+                Ok(_) => {}
+                // Every case has the traits of its test case, whatever it asks of them.
+                Err(error) if !own && !error.is::<Restart>() => skip(format!("{}::{method}(): {error}", short(class))),
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())

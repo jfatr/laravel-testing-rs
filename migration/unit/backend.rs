@@ -457,11 +457,25 @@ pub mod rust_backend {
                         if embeds {
                             facades::answer_embeddings()?;
                         }
+                        #[cfg(rust_data)]
+                        {
+                            data::give_properties()?;
+                            // What a project does before the transaction of the case, such as to choose its tenant.
+                            if let Some(begin) = data::case_helper("beginDatabaseTransaction") {
+                                begin(Vec::new())?;
+                            }
+                            match data::case_helper("setUp") {
+                                Some(set_up) => {
+                                    set_up(Vec::new())?;
+                                }
+                                None => data::set_up()?,
+                            }
+                            data::set_up_traits()?;
+                        }
+                        #[cfg(not(rust_data))]
                         if let Some(set_up) = helper("TestCase::setUp") {
                             set_up(Vec::new())?;
                         }
-                        #[cfg(rust_data)]
-                        data::set_up_traits()?;
                         case()
                     };
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
@@ -6531,7 +6545,7 @@ pub mod rust_backend {
             .ok_or_else(|| format!("{class}::{name}").into())
     }
 
-    fn helper(name: &str) -> Option<Helper> {
+    pub(crate) fn helper(name: &str) -> Option<Helper> {
         let base = helper_name(name);
         crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
     }
