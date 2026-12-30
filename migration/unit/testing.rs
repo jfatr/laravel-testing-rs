@@ -2047,23 +2047,26 @@ impl Value {
 // --- Database --------------------------------------------------------------
 
 impl Application {
+    fn in_database(&self, step: usize, table: Value, columns: Option<Value>, expected: Value) -> DatabaseAssertion {
+        DatabaseAssertion { app: self.same(), step, table, columns, expected, connection: Null }
+    }
     pub fn assert_database_has(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(true), connection: Null }
+        self.in_database(2, table.into(), Some(columns.into()), Bool(true))
     }
     pub fn assert_database_missing(&self, table: impl Into<Value>, columns: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 2, table: table.into(), columns: Some(columns.into()), expected: Bool(false), connection: Null }
+        self.in_database(2, table.into(), Some(columns.into()), Bool(false))
     }
     pub fn assert_database_count(&self, table: impl Into<Value>, count: impl Into<Value>) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 3, table: table.into(), columns: None, expected: count.into(), connection: Null }
+        self.in_database(3, table.into(), None, count.into())
     }
     pub fn assert_database_empty(&self, table: impl Into<Value>) -> DatabaseAssertion {
         self.assert_database_count(table, 0)
     }
     pub fn assert_model_exists(&self, model: &Value) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(true), connection: Null }
+        self.in_database(4, model.clone(), None, Bool(true))
     }
     pub fn assert_model_missing(&self, model: &Value) -> DatabaseAssertion {
-        DatabaseAssertion { app: self.same(), step: 4, table: model.clone(), columns: None, expected: Bool(false), connection: Null }
+        self.in_database(4, model.clone(), None, Bool(false))
     }
 }
 
