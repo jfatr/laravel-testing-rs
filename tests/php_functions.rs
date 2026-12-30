@@ -2122,6 +2122,12 @@ fn the_container_gives_the_services_that_have_a_helper() {
 
 #[test]
 fn carbon_makes_the_days_that_exist() {
+    // The time that it is now is the application's.
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(app.scope(async || {
     let run =
         |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
     for (code, expected) in [
@@ -2141,6 +2147,7 @@ fn carbon_makes_the_days_that_exist() {
         Ok(Value::Bool(true))
     ));
     assert!(run("\\Carbon\\Carbon::createFromDate(2023, 2, 29)").is_err());
+    }));
 }
 
 #[test]
