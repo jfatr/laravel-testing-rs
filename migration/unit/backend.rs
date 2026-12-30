@@ -9148,15 +9148,20 @@ pub mod rust_backend {
         });
     }
 
+    /// The helper of the project for an event of a model, unless nothing hears that event now.
+    fn hook(info: &ModelInfo, event: &str) -> Option<Helper> {
+        #[cfg(rust_data)]
+        if data::quiet() {
+            return None;
+        }
+        helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event))
+    }
+
     /// An event before a write (`saving`, `creating`, `updating`), wherever the write comes from
     /// (a step, a helper): the helper `Task::updating`
     /// gets the columns written and the model (null when new) and gives the columns back.
     fn before_event(info: &ModelInfo, event: &str, row: &mut Vec<(String, Value)>, model: &Value) -> Result<()> {
-        #[cfg(rust_data)]
-        if data::quiet() {
-            return Ok(());
-        }
-        if let Some(hook) = helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event)) {
+        if let Some(hook) = hook(info, event) {
             let columns = events::columns(row);
             if let Array(changed) = hook(vec![columns, model.clone()])? {
                 *row = by_name(changed)?;
@@ -9168,11 +9173,7 @@ pub mod rust_backend {
     /// An event after a write (`created`, `updated`, `saved`) or around a delete (`deleting`,
     /// `deleted`): the helper gets the model.
     fn after_event(info: &ModelInfo, event: &str, model: &Value) -> Result<()> {
-        #[cfg(rust_data)]
-        if data::quiet() {
-            return Ok(());
-        }
-        if let Some(hook) = helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event)) {
+        if let Some(hook) = hook(info, event) {
             hook(vec![model.clone()])?;
         }
         Ok(())
