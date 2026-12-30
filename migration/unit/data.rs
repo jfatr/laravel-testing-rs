@@ -409,9 +409,9 @@ fn made(app: &laravel::Application, session: &Shared, request: &serde_json::Valu
     };
     let reply = std::sync::Mutex::new(None);
     let outcome = rust_backend::served("data", &|_| app.clone(), &[], &|| {
-        let code = Text(request["code"].as_str().ok_or("no code")?.as_bytes().to_vec());
-        let args = request["args"].as_array().ok_or("no arguments")?.iter().enumerate().map(|(index, value)| Ok((Int(index as i64), value_of(value)?))).collect::<Result<Vec<_>>>()?;
-        let value = rust_backend::step(20, vec![code, Array(args)])?;
+        let step = request["step"].as_u64().ok_or("no step")? as usize;
+        let args = request["args"].as_array().ok_or("no arguments")?.iter().map(value_of).collect::<Result<Vec<_>>>()?;
+        let value = rust_backend::step(step, args)?;
         let inserted = rust_backend::wait(session.lock()).inserted.clone();
         *reply.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(json_of(&value, &inserted)?);
         Ok(())

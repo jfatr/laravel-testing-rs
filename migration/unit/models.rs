@@ -956,6 +956,9 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
 }
 
 fn where_sql(table: &str, conditions: &[Value], binds: &mut Vec<Value>) -> Result<String> {
+    if let Some((scope, class)) = conditions.iter().find_map(scope_of) {
+        return Err(format!("needs PHP ({} has the global scope {scope})", short(&class)).into());
+    }
     let mut parts = Vec::new();
     for part in conditions {
         let part: Vec<Value> = array_items(part.clone()).into_iter().map(|(_, part)| part).collect();
@@ -1051,13 +1054,24 @@ fn delete_rows(table: &str, conditions: &[Value]) -> Result<i64> {
 
 // --- Queries ----------------------------------------------------------------------
 
+/// The operator of a condition that stands for a global scope of PHP.
+const SCOPE: &str = "global scope";
+
 /// A query of a model's rows, those that its soft deletes leave out apart.
 fn query_of(info: &ModelInfo) -> Result<Value> {
-    if let Some(scope) = info.scopes.iter().find(|scope| !scope.ends_with("\\SoftDeletingScope")) {
-        return Err(format!("needs PHP ({} has the global scope {scope})", short(info.class)).into());
-    }
-    let query = query_with(text(info.class), info.table, Vec::new(), Vec::new(), Null);
+    // A scope of the application has no Rust form: the query fails unless something takes the scope away.
+    let scopes = info.scopes.iter().filter(|scope| !scope.ends_with("\\SoftDeletingScope")).map(|scope| list![text(scope), SCOPE, text(info.class)]).collect();
+    let query = query_with(text(info.class), info.table, scopes, Vec::new(), Null);
     if soft_deletes(info) { query_method(&query, "whereNull", &[text("deleted_at")]) } else { Ok(query) }
+}
+
+/// The scope and the model that a condition stands for.
+fn scope_of(condition: &Value) -> Option<(String, String)> {
+    let Array(parts) = condition else { return None };
+    match parts.as_slice() {
+        [(_, scope), (_, op), (_, class)] if *op == text(SCOPE) => Some((string(scope).ok()?, string(class).ok()?)),
+        _ => None,
+    }
 }
 
 pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
@@ -1122,6 +1136,18 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 "withoutTrashed" => conditions.push(trashed),
                 _ => {}
             }
+        }
+        ("withoutGlobalScopes", []) => {
+            let trashed = list!["deleted_at", "=", Null];
+            let soft = model_info.is_some_and(soft_deletes);
+            conditions.retain(|condition| scope_of(condition).is_none() && !(soft && *condition == trashed));
+        }
+        ("withoutGlobalScope", [scope]) => {
+            let scope = string(scope)?;
+            if scope.ends_with("\\SoftDeletingScope") {
+                return query_method(query, "withTrashed", &[]);
+            }
+            conditions.retain(|condition| scope_of(condition).is_none_or(|(known, _)| known != scope));
         }
         // The rows, not their models.
         ("count", []) => {

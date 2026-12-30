@@ -2306,6 +2306,19 @@ function testResponse(\Illuminate\Testing\TestResponse $response, int $id): stri
 
 // The steps that Rust names itself, for requests, models and the database. Their ids
 // start at 2^62, above those of the PHP snippets.
+// A question about the rows: with rust_data, Rust asks it on the same connection. LARAVEL_TESTING_RS_DATA_CHECK
+// asks both and says where they differ.
+function rowsOf(int $step, array $args, \Closure $php): mixed
+{
+    if (!\class_exists(RustData::class,false)) return $php();
+    $rust = RustData::read($step,$args);
+    if (!$rust) return $php();
+    if (!\getenv('LARAVEL_TESTING_RS_DATA_CHECK')) return $rust[0];
+    $answer = $php();
+    if ($answer!==$rust[0]) RustData::note('differs',\is_string($args[0]) ? $args[0] : $args[0]::class,'PHP says '.\var_export(\is_object($answer) ? $answer::class : $answer,true).' and Rust '.\var_export(\is_object($rust[0]) ? $rust[0]::class : $rust[0],true),'reads');
+    return $answer;
+}
+
 function testingStep(int $step, array $args): mixed
 {
     $test = context();
@@ -2315,9 +2328,9 @@ function testingStep(int $step, array $args): mixed
             if ($user!==null) $test->actingAs($user,$guard);
             return $kind==='json' ? $test->json($method,$uri,$data,$headers)
                 : $test->{strtolower($method)}($uri,...($method==='GET' ? [$headers] : [$data,$headers]));
-        case 2: return databaseHas(...$args);
-        case 3: return databaseQuery(...$args)->count();
-        case 4: return databaseHas($args[0],[],null);
+        case 2: return rowsOf($step,$args,static fn()=>databaseHas(...$args));
+        case 3: return rowsOf($step,$args,static fn()=>databaseQuery(...$args)->count());
+        case 4: return rowsOf($step,$args,static fn()=>databaseHas($args[0],[],null));
         case 5: return (string)$args[0];
         case 6:
             [$resource,$parts,$method,$uri,$user,$guard] = $args;
@@ -2341,7 +2354,8 @@ function testingStep(int $step, array $args): mixed
             // Only the runner of a suite with rust_data has it.
             if (\class_exists(RustData::class,false) && ($made = RustData::create($code,$given,$args[1]))!==null) return $made[0];
             $steps = expression($code,$args[1]);
-            return (\str_contains($code,"\2") ? inTest($steps) : $steps)($given);
+            $answer = static fn(): mixed => (\str_contains($code,"\2") ? inTest($steps) : $steps)($given);
+            return \class_exists(RustData::class,false) && RustData::asks($code) ? rowsOf($step,[$code,$args[1],...$given],$answer) : $answer();
         case 21:
             try { return holds(...$args); }
             catch (\ErrorException $error) { throw Registry::$failure = $error; }

@@ -71,7 +71,7 @@ impl Data {
     pub(super) fn report(&self) -> String {
         let steps = std::fs::read_to_string(self.log()).unwrap_or_default();
         let mut text = summary(&steps);
-        if steps.contains("[\"php\"") && std::fs::write(&self.kept, &steps).is_ok() {
+        if !steps.is_empty() && std::fs::write(&self.kept, &steps).is_ok() {
             text.push_str(&format!("\n  All of them: {}", self.kept.display()));
         }
         text
@@ -79,27 +79,37 @@ impl Data {
 }
 
 fn summary(log: &str) -> String {
-    let (mut rust, mut php) = (0, 0);
+    let steps: Vec<(String, String, String, String)> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let count = |who: &str, kind: &str| {
+        steps
+            .iter()
+            .filter(|step| step.0 == who && step.3 == kind)
+            .count()
+    };
+    let mut text = format!(
+        "Factories: {} in Rust, {} in PHP. Questions about the rows: {} in Rust, {} in PHP",
+        count("rust", "rows"),
+        count("php", "rows"),
+        count("rust", "reads"),
+        count("php", "reads")
+    );
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-    for line in log.lines() {
-        let Ok((who, _, why)) = serde_json::from_str::<(String, String, String)>(line) else {
-            continue;
-        };
-        if who == "rust" {
-            rust += 1;
-        } else {
-            php += 1;
-            let why = why.trim_start_matches("needs PHP (").trim_end_matches(')');
-            *reasons
-                .entry(why.lines().next().unwrap_or_default().to_owned())
-                .or_default() += 1;
-        }
+    for (_, _, why, _) in steps.iter().filter(|step| step.0 == "php") {
+        let why = why.trim_start_matches("needs PHP (").trim_end_matches(')');
+        *reasons
+            .entry(why.lines().next().unwrap_or_default().to_owned())
+            .or_default() += 1;
     }
     let mut reasons: Vec<(String, usize)> = reasons.into_iter().collect();
     reasons.sort_by(|(a, one), (b, other)| other.cmp(one).then_with(|| a.cmp(b)));
-    let mut text = format!("Factories: {rust} steps in Rust, {php} in PHP");
     for (why, count) in reasons.iter().take(10) {
         text.push_str(&format!("\n  {count} in PHP: {why}"));
+    }
+    for (_, step, why, _) in steps.iter().filter(|step| step.0 == "differs") {
+        text.push_str(&format!("\n  Differs: {step}: {why}"));
     }
     text
 }
@@ -116,10 +126,10 @@ impl Drop for Data {
 mod tests {
     #[test]
     fn the_summary_says_why_php_made_the_rows() {
-        let log = "[\"rust\",\"A::factory()->create()\",\"\"]\n[\"php\",\"B::factory()->create()\",\"needs PHP (B runs PHP)\"]\nhalf a li";
+        let log = "[\"rust\",\"A::factory()->create()\",\"\",\"rows\"]\n[\"php\",\"B::factory()->create()\",\"needs PHP (B runs PHP)\",\"rows\"]\n[\"rust\",\"assertDatabaseHas\",\"\",\"reads\"]\n[\"differs\",\"A::count()\",\"PHP says 1 and Rust 2\",\"reads\"]\nhalf a li";
         assert_eq!(
             super::summary(log),
-            "Factories: 1 steps in Rust, 1 in PHP\n  1 in PHP: B runs PHP"
+            "Factories: 1 in Rust, 1 in PHP. Questions about the rows: 1 in Rust, 0 in PHP\n  1 in PHP: B runs PHP\n  Differs: A::count(): PHP says 1 and Rust 2"
         );
     }
 }

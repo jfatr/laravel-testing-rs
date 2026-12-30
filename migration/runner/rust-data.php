@@ -47,32 +47,88 @@ final class RustData
         [$code,$args] = self::called($code,array_values($args),$strict);
         try {
             [$told,$given] = self::told($code,$args);
-            $values = self::$held = [];
-            foreach ($given as $value) $values[] = self::out($value);
-            if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
-            $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
-            [self::$pending,self::$made,self::$thrown] = [[],[],null];
-            for ($answer = self::ask(['code'=>$told,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
-                try {
-                    $columns = self::columns($answer['columns']);
-                    $told = match ($answer['event']) {
-                        'before'=>self::before($answer['class'],$columns),
-                        'after'=>self::after($answer['class'],$columns),
-                        'set'=>self::set($answer['class'],$columns),
-                    };
-                } catch (\Throwable $e) {
-                    self::$thrown = $e;
-                    $told = ['error'=>$e->getMessage()];
-                }
-            }
-            // What an event throws is what create() throws.
-            if (self::$thrown) throw self::$thrown;
+            $answer = self::exchange($connection,$path,20,[$told,$given]);
+            if ($answer===null) return null;
         } catch (\UnexpectedValueException $value) {
             return self::refuse($step,$value->getMessage(),false);
         }
         if (isset($answer['php'])) return self::refuse($step,$answer['php'],str_contains($answer['php'],'needs PHP'));
         self::note('rust',$step,'');
         return [self::in($answer['value'])];
+    }
+
+    /** Asks Rust for a step, and runs in PHP the events that it says meanwhile. */
+    private static function exchange(\Illuminate\Database\PostgresConnection $connection, string $path, int $step, array $args): ?array
+    {
+        self::$held = [];
+        $values = array_map(self::out(...),array_values($args));
+        if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
+        $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
+        [self::$pending,self::$made,self::$thrown] = [[],[],null];
+        for ($answer = self::ask(['step'=>$step,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
+            try {
+                $columns = self::columns($answer['columns']);
+                $told = match ($answer['event']) {
+                    'before'=>self::before($answer['class'],$columns),
+                    'after'=>self::after($answer['class'],$columns),
+                    'set'=>self::set($answer['class'],$columns),
+                };
+            } catch (\Throwable $e) {
+                self::$thrown = $e;
+                $told = ['error'=>$e->getMessage()];
+            }
+        }
+        // What an event throws is what create() throws.
+        if (self::$thrown) throw self::$thrown;
+        return $answer;
+    }
+
+    /**
+     * What a question about the rows gives, such as the one of assertDatabaseHas(): Rust asks it too.
+     *
+     * @return array{mixed}|null
+     */
+    public static function read(int $step, array $args): ?array
+    {
+        $path = getenv('LARAVEL_TESTING_RS_DATA');
+        if (self::$off || !$path || self::$changed===app()) return null;
+        $name = ['','','assertDatabaseHas','assertDatabaseCount','assertModelExists'][$step] ?? $args[0];
+        if (isset(self::$php[$name])) return self::refuse($name,self::$php[$name],false,'reads');
+        $why = null;
+        $model = is_string($args[0]) ? null : $args[0]::class;
+        if ($step===20) {
+            if (!preg_match('/^\\\\?([\w\\\\]+)::/',$args[0],$class) || !is_subclass_of($class[1],Model::class)) return null;
+            $model = $class[1];
+            // value() reads the column through the model: a cast or an accessor of PHP gives what it gives.
+            if (preg_match('/->value\(\s*(?:(\x01)|[\'"](\w+)[\'"])\s*\)$/',$args[0],$column)) {
+                $key = ($column[1] ?? '')!=='' ? end($args) : $column[2];
+                $row = new $model;
+                if (is_string($key) && ($row->hasCast($key) || $row->hasGetMutator($key) || $row->hasAttributeGetMutator($key))) return self::refuse($name,'value() of a column with a cast',false,'reads');
+            }
+        }
+        $connection = self::connection($model,$why);
+        if (!$connection) return self::refuse($name,$why,false,'reads');
+        try {
+            if ($step===20) {
+                [$code,$given] = self::told($args[0],array_slice($args,2));
+                $args = [$code,$given];
+            } else foreach ($args as &$one) if (is_array($one)) foreach ($one as $column=>$value) $one[$column] = self::column($value);
+            unset($one);
+            $answer = self::exchange($connection,$path,$step,$args);
+        } catch (\UnexpectedValueException $value) {
+            return self::refuse($name,$value->getMessage(),false,'reads');
+        }
+        if ($answer===null) return null;
+        if (isset($answer['php'])) return self::refuse($name,$answer['php'],$step===20 && str_contains($answer['php'],'needs PHP'),'reads');
+        self::note('rust',$name,'','reads');
+        return [self::in($answer['value'])];
+    }
+
+    /** Whether a step is a question about the rows of a model, with an answer that is no object. */
+    public static function asks(string $code): bool
+    {
+        return preg_match('/^\\\\?[\w\\\\]+::(?:(?!factory\b)\w+\(.*?->)?(?:count|exists|doesntExist|value|sum|max|min)\((?:[^()]|\([^()]*\))*\)$/s',$code)===1
+            && !preg_match('/\b(?:fn|function|create|update|delete|insert|save|increment|decrement|upsert|restore|forceDelete|firstOrCreate|updateOrCreate|DB|Cache|Queue|Bus|Event)\b/',$code);
     }
 
     // The step with the values that only PHP has in the place of $this->user and of the constants of classes.
@@ -193,27 +249,32 @@ final class RustData
         return ['columns'=>['array'=>[]]];
     }
 
-    private static function refuse(string $code, ?string $why, bool $always): null
+    private static function refuse(string $code, ?string $why, bool $always, string $kind = 'rows'): null
     {
         if ($always) self::$php[$code] = $why;
-        self::note('php',$code,(string)$why);
+        self::note('php',$code,(string)$why,$kind);
         return null;
     }
 
     // LARAVEL_TESTING_RS_DATA_LOG: who made the rows of each step, for `suite test --data-report`.
-    private static function note(string $who, string $code, string $why): void
+    public static function note(string $who, string $code, string $why, string $kind = 'rows'): void
     {
         static $log = null;
         $log ??= getenv('LARAVEL_TESTING_RS_DATA_LOG') ?: '';
-        if ($log!=='') file_put_contents($log,json_encode([$who,str_replace("\1",'$value',$code),$why],JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)."\n",FILE_APPEND|LOCK_EX);
+        if ($log!=='') file_put_contents($log,json_encode([$who,str_replace("\1",'$value',$code),$why,$kind],JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)."\n",FILE_APPEND|LOCK_EX);
     }
 
-    private static function connection(string $class, ?string &$why): ?\Illuminate\Database\PostgresConnection
+    /** @param class-string|null $class the model of the step, or null for a table */
+    private static function connection(?string $class, ?string &$why): ?\Illuminate\Database\PostgresConnection
     {
-        if (!is_subclass_of($class,Model::class)) return null;
-        $connection = (new $class)->getConnection();
+        if ($class!==null && !is_subclass_of($class,Model::class)) return null;
+        $database = app('db');
+        if (!$database instanceof \Illuminate\Database\DatabaseManager || $database instanceof \Mockery\MockInterface) { $why = 'the case has its own database'; return null; }
+        $connection = $class===null ? $database->connection() : (new $class)->getConnection();
         if (!$connection instanceof \Illuminate\Database\PostgresConnection) { $why = 'it is not PostgreSQL'; return null; }
-        if ($connection!==app('db')->connection()) { $why = 'its model has another connection'; return null; }
+        if ($connection!==$database->connection()) { $why = 'its model has another connection'; return null; }
+        // PHP counts the queries that it hears.
+        if (Registry::$queryCounts) { $why = 'the case counts its queries'; return null; }
         // Without a transaction of the case, PHP may ask for a new connection at any time.
         if ($connection->transactionLevel()<1) { $why = 'the case has no transaction'; return null; }
         if ($connection->logging()) { $why = 'the case reads the query log'; return null; }
