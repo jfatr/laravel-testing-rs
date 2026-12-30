@@ -12218,6 +12218,11 @@ pub mod rust_backend {
         })
     }
 
+    /// What the helper of a method gets: the object that it is of, and its arguments.
+    fn with_target(target: &Value, args: Vec<Value>) -> Vec<Value> {
+        std::iter::once(target.clone()).chain(args).collect()
+    }
+
     /// The method of this name, for a caller that read the name as the case ran.
     #[cfg(rust_data)]
     pub fn call_method(target: &Value, name: &str, args: Vec<Value>) -> Result<Value> {
@@ -12317,9 +12322,7 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         if let Some(helper) = model(target).and_then(|found| helper(&format!("{}->{name}", short(&found.class)))) {
             let relation = args.is_empty();
-            let mut all = vec![target.clone()];
-            all.extend(args);
-            let mut found = helper(all)?;
+            let mut found = helper(with_target(target, args))?;
             // $customer->products() of the project's own: its query, which attach() and sync() ask whose it is.
             if relation && found.plain_entry(&text("__query")).is_some() {
                 found = data::through_pivot(target, name, found)?;
@@ -12733,9 +12736,7 @@ pub mod rust_backend {
             if let Some(helper) = helper(&format!("{}->{name}", short(&class))) {
                 #[cfg(all(rust_data, not(php_application)))]
                 events::heard_by_service();
-                let mut all = vec![target.clone()];
-                all.extend(args);
-                let answer = helper(all)?;
+                let answer = helper(with_target(target, args))?;
                 #[cfg(rust_data)]
                 data::objects::listed_by_helper(&answer);
                 return Ok(answer);
@@ -12844,9 +12845,7 @@ pub mod rust_backend {
                 _ => {
                     let class = model(target).map(|found| found.class).unwrap_or_default();
                     if let Some(helper) = helper(&format!("{}->{name}", short(&class))) {
-                        let mut all = vec![target.clone()];
-                        all.extend(args);
-                        return helper(all);
+                        return helper(with_target(target, args));
                     }
                     #[cfg(rust_data)]
                     if let Some(value) = data::own_method(target, name, &args)? {
