@@ -4,7 +4,7 @@
 const FILE: &str = "Illuminate\\Http\\UploadedFile";
 const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
-const APPLICATION: &str = "Illuminate\\Foundation\\Application";
+pub const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const AUTH: &str = "Illuminate\\Auth\\AuthManager";
 const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
 

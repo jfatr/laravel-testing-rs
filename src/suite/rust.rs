@@ -41,6 +41,12 @@ pub(super) struct Backend {
     /// PHP test database without Laravel's `migrations` table, with the connection of the
     /// application's .env.testing or .env. A file is loaded as it is.
     schema: Option<PathBuf>,
+    /// The rows that the PHP test case finds in its database before the first case, as SQL: what
+    /// its preparation seeds.
+    rows: Option<PathBuf>,
+    /// The crates that its helpers use beside those of the generated one, as Cargo.toml has them.
+    #[serde(default)]
+    dependencies: BTreeMap<String, toml::Value>,
 }
 
 /// `selected` builds in a fraction of the time and disk when few cases of a large suite run.
@@ -95,7 +101,7 @@ pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
     };
     let mut paths = vec![suite.resolve(&backend.krate)];
     paths.extend(backend.helpers.iter().map(|path| suite.resolve(path)));
-    paths.extend(backend.schema.iter().map(|path| suite.resolve(path)));
+    paths.extend(backend.schema.iter().chain(&backend.rows).map(|path| suite.resolve(path)));
     paths
 }
 
@@ -202,6 +208,10 @@ pub(super) fn run(
         Some(path) => fs::read(suite.resolve(path))?,
         None => dump_schema(suite)?,
     };
+    let schema = match &backend.rows {
+        Some(path) => [schema, fs::read(suite.resolve(path))?].join(&b"\n"[..]),
+        None => schema,
+    };
     write_if_changed(&home.join("schema.sql"), &schema)?;
     write_if_changed(
         &home.join("migrations/2000_01_01_000000_load_schema.rs"),
@@ -223,9 +233,10 @@ pub(super) fn run(
         ),
     )?;
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\n{jobs}app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{jobs_profile}\n[workspace]\n",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\n{jobs}app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n{dependencies}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{jobs_profile}\n[workspace]\n",
         krate.display().to_string(),
         jobs = super::jobs::DEPENDENCY,
+        dependencies = backend.dependencies.iter().map(|(name, version)| format!("{name} = {version}\n")).collect::<String>(),
         jobs_profile = super::jobs::PROFILE,
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;

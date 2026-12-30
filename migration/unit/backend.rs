@@ -1066,14 +1066,16 @@ pub mod rust_backend {
         };
         Ok(match (name, args) {
             ("url", []) => url.clone(),
-            ("method", []) => method.clone(),
-            ("body", []) => body.clone(),
+            ("getUri", []) => object(URI, vec![("address".into(), url.clone())]),
+            ("method" | "getMethod", []) => method.clone(),
+            ("body" | "getBody", []) => body.clone(),
+            ("getHeaderLine", [wanted]) => header(&string(wanted)?).unwrap_or_else(|| text("")),
             ("data", []) => http_request_data(request)?,
             ("json", []) => parse_json(&body.clone().concat_bytes()?).unwrap_or(Null),
             ("isForm", []) => Bool(header("content-type").and_then(|kind| string(&kind).ok()).is_some_and(|kind| kind == FORM)),
             ("isJson", []) => Bool(header("content-type").and_then(|kind| string(&kind).ok()).is_some_and(|kind| kind.contains("json"))),
             ("isMultipart", []) => Bool(header("content-type").and_then(|kind| string(&kind).ok()).is_some_and(|kind| kind.contains("multipart"))),
-            ("header", [wanted]) => match header(&string(wanted)?) {
+            ("header" | "getHeader", [wanted]) => match header(&string(wanted)?) {
                 Some(value) => list![value],
                 None => list![],
             },
@@ -5731,7 +5733,7 @@ pub mod rust_backend {
                     }
                     if let Some((class, properties)) = plain_object(&object) {
                         #[cfg(rust_data)]
-                        forms::reads(&properties, &name);
+                        forms::reads(&class, &properties, &name);
                         return properties.into_iter().find(|(key, _)| *key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
                     }
                     model_property(&object, &name)?
@@ -5817,7 +5819,16 @@ pub mod rust_backend {
                         return Ok(Null);
                     }
                     if let Some((class, properties)) = plain_object(&object) {
-                        return properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
+                        #[cfg(rust_data)]
+                        forms::reads(&class, &properties, name);
+                        if let Some((_, value)) = properties.into_iter().find(|(key, _)| key == name) {
+                            return Ok(value);
+                        }
+                        // One that changes after the object is made: the helper `Client->$requests`.
+                        return match helper(&format!("{}->${name}", short(&class))) {
+                            Some(read) => read(vec![object]),
+                            None => Err(format!("->{name} of {} is not set", short(&class)).into()),
+                        };
                     }
                     if response_of(&object).is_some() {
                         if name == "headers" {
@@ -7633,8 +7644,6 @@ pub mod rust_backend {
         /// The records of Notification::fake(), for an application that sends its notifications with jobs of its own.
         #[cfg(rust_data)]
         notices: Option<forms::Notices>,
-        #[cfg(rust_data)]
-        events: Option<forms::Events>,
     }
 
     /// The jobs a fake takes: those of Queue::fake([...]) (`only`), or all but those of
@@ -8931,6 +8940,12 @@ pub mod rust_backend {
         }
     }
 
+    /// The last request and its status, for a helper that tells what it did: `GET /api/invoices/7/pdf -> 200`.
+    #[cfg(rust_data)]
+    pub fn last_request() -> String {
+        STATE.with_borrow(|state| state.last_request.clone())
+    }
+
     /// The language of the last request as the application leaves it.
     fn current_locale() -> String {
         #[cfg(rust_data)]
@@ -9005,9 +9020,9 @@ pub mod rust_backend {
             ("withPort", [port]) => made(scheme, host, Some(&string(port)?), path),
             ("withScheme", [scheme]) => made(&string(scheme)?, host, port, path),
             ("withPath", [new]) => made(scheme, host, port, &format!("/{}{}", string(new)?.trim_start_matches('/'), path.find(['?', '#']).map_or("", |at| &path[at..]))),
-            ("host", []) => text(host),
+            ("host" | "getHost", []) => text(host),
             ("port", []) => port.map_or(Null, |port| Int(port.parse().unwrap_or(0))),
-            ("scheme", []) => text(scheme),
+            ("scheme" | "getScheme", []) => text(scheme),
             ("value" | "toString" | "__toString", []) => text(&address),
             _ => return Err(format!("needs PHP (->{name}() of a Uri)").into()),
         })

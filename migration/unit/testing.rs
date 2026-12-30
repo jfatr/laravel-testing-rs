@@ -738,7 +738,7 @@ fn evaluate(php: Php) -> Result<Value> {
     // A parameter gives its value as it came: a date and a case stay the objects that they are.
     #[cfg(rust_data)]
     if let ([value], Some((kind, "\u{1}"))) = (args.as_slice(), typed_parameter(&code)) {
-        if let Some(value) = typed_value(kind, value).or_else(|| rust_backend::data::objects::is_of(value, kind).then(|| value.clone())) {
+        if let Some(value) = typed_value(kind, value).or_else(|| rust_backend::data::objects::is_of(value, kind).then(|| value.clone())).or_else(|| rust_backend::data::objects::case_of_parameter(value, kind)) {
             return Ok(value);
         }
     }

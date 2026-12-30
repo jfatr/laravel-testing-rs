@@ -3126,6 +3126,12 @@ pub mod objects {
         if let Some(Held::Collection(items)) = held(value) { Some(items) } else { None }
     }
 
+    /// The case that a parameter `?Status $status` got, whose value alone doesn't say that it is one.
+    pub fn case_of_parameter(value: &Value, kind: &str) -> Option<Value> {
+        let class = kind.strip_prefix('?').filter(|class| is_enum(class))?;
+        matches!(value, Text(_) | Int(_)).then(|| enum_object(class, value.clone()))
+    }
+
     /// Whether the object is of a type that a parameter has: an enum, a date or a collection.
     pub fn is_of(value: &Value, kind: &str) -> bool {
         let Some(held) = held(value) else { return false };
@@ -3249,6 +3255,7 @@ pub mod objects {
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
             Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
+            Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,
             Expr::Static(class, name, _) if is_array && returned(class, name).is_some() => returned(class, name)?,
             // `is_array($row) ? $row['status'] : $row->status`: a column, when what it read last is the value.
             Expr::Ternary(..) | Expr::Binary("??", ..) if !is_array && last() != Kind::Plain && SEEN.with_borrow(|seen| seen.last() == Some(value)) && reads_a_column(expression) => last(),

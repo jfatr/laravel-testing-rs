@@ -1881,4 +1881,13 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
         text("z")
     );
     assert!(rust_backend::http_request_entry(&list!["a"], &Int(0)).is_none());
+
+    // The names that a request of PSR-7 has for the same.
+    let request = array!["__http_request" => list!["POST", "https://a.test:8080/b", "hi", array!["TTL" => "60"]]];
+    let read = |code: &str| rust_backend::php(code, vec![request.clone()]).unwrap();
+    assert_eq!(read("$value0->getMethod()"), text("POST"));
+    assert_eq!(read("(string) $value0->getBody()"), text("hi"));
+    assert_eq!(read("$value0->getHeaderLine('ttl')"), text("60"));
+    assert_eq!(read("$value0->getHeaderLine('Urgency')"), text(""));
+    assert_eq!(read("$value0->getUri()->getHost()"), text("a.test"));
 }

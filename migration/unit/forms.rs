@@ -2,6 +2,9 @@
 // helpers for. backend.rs includes it, with the data in Rust.
 use super::steps::{list_of, property};
 
+/// A contextual binding that a step is writing: `app()->when(Service::class)`.
+const BINDING: &str = "Illuminate\\Container\\ContextualBindingBuilder";
+
 /// The helpers of the project for the methods of a class: `Report->total`. It is made, or resolved from the
 /// container, by its name.
 fn has_helpers(class: &str) -> bool {
@@ -9,8 +12,12 @@ fn has_helpers(class: &str) -> bool {
     info(class).is_err() && crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method))
 }
 
-/// A property that is a case of an enum, as the object of a helper says in its `enums`: [name => class].
-pub fn reads(properties: &[(String, Value)], name: &str) {
+/// Notes what a property of an object is: a case of an enum, as the object of a helper says in its `enums`: [name => class].
+pub fn reads(class: &str, properties: &[(String, Value)], name: &str) {
+    // When a job is to run is a date, as whoever sent it gave it.
+    if name == "delay" && class.contains("\\Jobs\\") && matches!(property(properties, name), Text(_)) {
+        data::objects::read(Some("datetime"), property(properties, name));
+    }
     let class = properties.iter().find(|(key, _)| key == "enums").and_then(|(_, enums)| enums.plain_entry(&text(name)).cloned());
     if let (Some(Text(class)), value) = (class, property(properties, name)) {
         data::objects::read(Some(&format!("enum:{}", String::from_utf8_lossy(&class))), value);
@@ -21,6 +28,18 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     let class = class.trim_start_matches('\\');
     if let Some(made) = helper(&format!("{}::__construct", short(class))) {
         return made(args.to_vec()).map(Some);
+    }
+    // What a double of the client answers: the same as the fake of `Http` does.
+    match (class, args) {
+        ("GuzzleHttp\\Psr7\\Response", _) if args.len() <= 3 => {
+            let given = |index: usize, other: Value| args.get(index).cloned().unwrap_or(other);
+            return Ok(Some(array!["__http_response" => list![given(2, Null), given(0, Int(200)), given(1, list![])]]));
+        }
+        ("GuzzleHttp\\Exception\\ConnectException", _) => return facades::static_call("Http", "failedConnection", &[]),
+        ("GuzzleHttp\\Psr7\\Request", [_, _, ..]) => {
+            return Ok(Some(object(class, vec![("getMethod()".into(), args[0].clone()), ("getUri()".into(), object(URI, vec![("address".into(), args[1].clone())]))])));
+        }
+        _ => {}
     }
     Ok(has_helpers(class).then(|| object(class, vec![("arguments".into(), list_of(args.iter().cloned()))])))
 }
@@ -67,7 +86,16 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
     let class = class.trim_start_matches('\\');
     match (class, name) {
         (HANDLED, "create") => request(args).map(Some),
-        _ if short(class) == "Event" => events(name, args),
+        _ if short(class) == "Str" && name == "is" && args.len() == 2 => {
+            let patterns = if let Array(patterns) = &args[0] { patterns.iter().map(|(_, pattern)| pattern.clone()).collect() } else { vec![args[0].clone()] };
+            let value = string(&args[1])?;
+            for pattern in patterns {
+                if like_star(&string(&pattern)?, &value) {
+                    return Ok(Some(Bool(true)));
+                }
+            }
+            Ok(Some(Bool(false)))
+        }
         _ if short(class) == "Validator" && name == "make" && args.len() == 2 => validator(&args[0], &args[1]).map(Some),
         _ if short(class) == "DB" && matches!((name, args), ("getDefaultConnection", [])) => super::rust_backend::read_config("database.default", None).map(Some),
         _ if short(class) == "DB" && matches!((name, args), ("getDatabaseName", [])) => database_name().map(Some),
@@ -96,7 +124,24 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     }
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     Ok(match (class.as_str(), name, args) {
-        (EVENT_FAKE, ..) => events(name, args)?,
+        // `app()->when(Service::class)->needs(Client::class)->give(fn)`: the double goes to the helper of the project
+        // `Service::given`, which puts it where the application in Rust asks for the same.
+        (steps::APPLICATION, "when", [class @ Text(_)]) => Some(object(BINDING, vec![("class".into(), class.clone())])),
+        (BINDING, "needs", [needed]) => {
+            let mut properties = properties.clone();
+            properties.push(("needs".into(), needed.clone()));
+            Some(object(BINDING, properties))
+        }
+        (BINDING, "give", [given]) => {
+            let class = string(property(&properties, "class"))?;
+            let needed = property(&properties, "needs").clone();
+            let Some(put) = helper(&format!("{}::given", short(&class))) else {
+                return Err(format!("needs PHP (the container gives {} its own {})", short(&class), short(&string(&needed)?)).into());
+            };
+            let given = if let Callback(_) = given { invoke(given, Vec::new())? } else { given.clone() };
+            put(vec![needed, given])?;
+            Some(Null)
+        }
         (facades::CONNECTION, "getDatabaseName", []) => Some(database_name()?),
         (VALIDATOR, "fails", []) => Some(Bool(!array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "passes", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
@@ -590,92 +635,5 @@ pub fn notices(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Ok(Some(all))
         }
         _ => Err(format!("needs PHP (Notification::{name}() with these arguments)").into()),
-    }
-}
-
-// --- Events that the application dispatches ---------------------------------------------------
-//
-// Only the project knows which event of its application each class of PHP is. Its helper `Event::recorded` reads them
-// with `events_of` and gives a list of [class, event], in the order that they were dispatched in.
-
-/// What Event::fake() holds, and the classes that it takes: all without any.
-pub struct Events {
-    fake: std::rc::Rc<laravel::event::EventFake>,
-    only: bool,
-    classes: Vec<String>,
-}
-
-const EVENT_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\EventFake";
-
-/// The events that the application dispatched since Event::fake(), for the project's helper.
-pub fn events_of<T>(read: impl FnOnce(&laravel::event::EventFake) -> T) -> Option<T> {
-    let fake = FAKES.with_borrow(|fakes| fakes.events.as_ref().map(|events| events.fake.clone()));
-    fake.map(|fake| read(&fake))
-}
-
-fn events(name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let Some(told) = helper("Event::recorded") else { return Ok(None) };
-    if matches!(name, "fake" | "fakeExcept") {
-        let classes = match args {
-            [] | [Null] => Vec::new(),
-            [Array(classes)] => classes.iter().map(|(_, class)| string(class)).collect::<Result<Vec<_>>>()?,
-            [class @ Text(_)] => vec![string(class)?],
-            _ => return Ok(None),
-        };
-        // The one before goes first: a fake gives way to the one that it found.
-        drop(FAKES.with_borrow_mut(|fakes| fakes.events.take()));
-        let fake = std::rc::Rc::new(laravel::event::fake());
-        let events = Events { fake, only: name == "fake" && !classes.is_empty(), classes };
-        FAKES.with_borrow_mut(|fakes| fakes.events = Some(events));
-        return Ok(None);
-    }
-    let Some((only, classes)) = FAKES.with_borrow(|fakes| fakes.events.as_ref().map(|events| (events.only, events.classes.clone()))) else { return Ok(None) };
-    if name == "getFacadeRoot" {
-        return Ok(Some(object(EVENT_FAKE, Vec::new())));
-    }
-    let own = |class: &str, other: &str| class.trim_start_matches('\\') == other.trim_start_matches('\\');
-    let mut recorded = Vec::new();
-    for (_, one) in array_items(told(Vec::new())?) {
-        let [(_, class), (_, event)] = array_items(one).try_into().map_err(|_| "an event of Event::recorded has its class and itself")?;
-        let class = string(&class)?;
-        if classes.iter().any(|other| own(&class, other)) == only || classes.is_empty() {
-            recorded.push((class, event));
-        }
-    }
-    let matching = |class: &Value, filter: Option<&Value>| -> Result<Vec<Value>> {
-        let class = string(class)?;
-        if !classes.is_empty() && classes.iter().any(|other| own(&class, other)) != only {
-            return Err(format!("needs PHP (Event::{name}() of {}, which Event::fake() lets through)", short(&class)).into());
-        }
-        let mut found = Vec::new();
-        for (_, event) in recorded.iter().filter(|(other, _)| own(&class, other)) {
-            let taken = match filter.filter(|filter| **filter != Null) {
-                Some(filter) => invoke(filter, vec![event.clone()])?.truthy(),
-                None => true,
-            };
-            if taken {
-                found.push(event.clone());
-            }
-        }
-        Ok(found)
-    };
-    let fail = |message: String| -> Result<Option<Value>> { Err(Box::new(Failed(format!("Event::{name}(): {message}")))) };
-    let counted = |count: usize, expected: i64| if count as i64 == expected { Ok(Some(Null)) } else { fail(format!("{count} dispatched, {expected} expected")) };
-    match (name, args) {
-        ("assertDispatched", [class, Int(times)]) | ("assertDispatchedTimes", [class, Int(times)]) => counted(matching(class, None)?.len(), *times),
-        ("assertDispatchedTimes" | "assertDispatchedOnce", [class]) => counted(matching(class, None)?.len(), 1),
-        ("assertDispatched" | "assertNotDispatched", [class @ Text(_), filter @ ..]) if filter.len() <= 1 => {
-            let count = matching(class, filter.first())?.len();
-            if (count > 0) == (name == "assertDispatched") {
-                return Ok(Some(Null));
-            }
-            fail(format!("{count} {} like that; dispatched: {}", short(&string(class)?), recorded.iter().map(|(class, _)| short(class)).collect::<Vec<_>>().join(", ")))
-        }
-        ("assertNothingDispatched", []) if recorded.is_empty() => Ok(Some(Null)),
-        ("assertNothingDispatched", []) => fail(format!("dispatched {}", recorded.iter().map(|(class, _)| short(class)).collect::<Vec<_>>().join(", "))),
-        ("hasDispatched", [class]) => Ok(Some(Bool(!matching(class, None)?.is_empty()))),
-        // What a listener gets: the event alone.
-        ("dispatched", [class, filter @ ..]) if filter.len() <= 1 => Ok(Some(list_of(matching(class, filter.first())?.into_iter().map(|event| list![event])))),
-        _ => Ok(None),
     }
 }
