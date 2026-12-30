@@ -1030,6 +1030,16 @@ pub mod rust_backend {
         Some(http_request_data(&parts).and_then(|data| data.get(key)))
     }
 
+    /// Whether the values of a request went as text, in its address or in a form, where a number has no type.
+    fn is_untyped_request(request: &Value) -> bool {
+        let Array(items) = request else { return false };
+        let [(kind, Array(parts))] = items.as_slice() else { return false };
+        let Some((_, headers)) = parts.get(3).filter(|_| *kind == text("__http_request")) else { return false };
+        !array_items(headers.clone()).iter().any(|(name, kind)| {
+            string(name).is_ok_and(|name| name.eq_ignore_ascii_case("content-type")) && string(kind).is_ok_and(|kind| kind.contains("json"))
+        })
+    }
+
     /// What the application sent, as `$request->data()` and `$request['key']` read it: the fields of a form, those of a
     /// JSON body and, of a GET request, its query.
     fn http_request_data(request: &[Value]) -> Result<Value> {
@@ -5124,7 +5134,18 @@ pub mod rust_backend {
                             self.at += 1;
                             match word.to_ascii_lowercase().as_str() {
                                 "static" => shared = true,
-                                "use" => return Err("a trait of a class of the test".into()),
+                                "use" => {
+                                    while let Some(Token::Name(used)) = self.peek().cloned() {
+                                        class.traits.push(used);
+                                        self.at += 1;
+                                        self.eat(",");
+                                    }
+                                    // `{ a as b; }` gives the methods other names.
+                                    if !self.eat(";") {
+                                        return Err("a trait of a class of the test, with changes".into());
+                                    }
+                                    break;
+                                }
                                 "const" => {
                                     let mut constant = String::new();
                                     while !self.eat("=") {
@@ -5673,6 +5694,13 @@ pub mod rust_backend {
             }
         }
 
+        /// `$request['page']` of a request whose values went as text.
+        fn is_in_an_address(&self, expression: &Expr) -> bool {
+            let Expr::Index(request, _) = expression else { return false };
+            let Expr::Variable(request) = &**request else { return false };
+            self.locals.iter().any(|(local, value)| local == request && is_untyped_request(value))
+        }
+
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
             if let Some((facade, read, args)) = translated_fake(expression) {
                 let args = self.eval_named(args, &format!("{facade}::{read}"))?;
@@ -5808,7 +5836,13 @@ pub mod rust_backend {
                         return Ok(Null);
                     }
                     if let Some((class, properties)) = plain_object(&object) {
-                        return properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
+                        let value = properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value);
+                        // A queue in Rust knows when the job is for: PHP has it as a date.
+                        #[cfg(rust_data)]
+                        if let Some(value) = value.as_ref().filter(|value| name == "delay" && matches!(value, Text(_)) && jobs::app_job(&class).is_some()) {
+                            data::objects::read(Some("datetime"), value);
+                        }
+                        return value.ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
                     }
                     if response_of(&object).is_some() {
                         if name == "headers" {
@@ -6104,11 +6138,12 @@ pub mod rust_backend {
                             let attributes = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
                             unsaved(info, attributes)?
                         }
-                        _ => return Err(format!("new {}: a PHP class", short(class)).into()),
+                        (_, args) => language::of_application(class, args)?.ok_or_else(|| format!("new {}: a PHP class", short(class)))?,
                     }
                 }
                 Expr::Binary(op, left, right) => {
-                    let left = match &**left {
+                    let (left_of, right_of) = (&**left, &**right);
+                    let left = match left_of {
                         // A variable that no statement has set yet.
                         Expr::Variable(name) if *op == "??" && name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Null,
                         left => self.eval(left)?,
@@ -6127,8 +6162,15 @@ pub mod rust_backend {
                     match *op {
                         "." if [&left, &right].iter().any(|side| language::stringable(side).is_some()) => text(&(string(&left)? + &string(&right)?)),
                         "." => Text([left.concat_bytes()?, right.concat_bytes()?].concat()),
-                        "===" => Bool(left == right),
-                        "!==" => Bool(left != right),
+                        "===" | "!==" => {
+                            let same = left == right
+                                || match (&left, &right) {
+                                    (Text(_), Int(_)) => self.is_in_an_address(left_of) && left == text(&string(&right)?),
+                                    (Int(_), Text(_)) => self.is_in_an_address(right_of) && right == text(&string(&left)?),
+                                    _ => false,
+                                };
+                            Bool(same == (*op == "==="))
+                        }
                         "==" => Bool(loosely_equal(&left, &right).ok_or("a loose comparison")?),
                         "!=" => Bool(!loosely_equal(&left, &right).ok_or("a loose comparison")?),
                         "&&" => Bool(left.truthy() && right.truthy()),
@@ -6587,6 +6629,9 @@ pub mod rust_backend {
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
             ("resolve" | "app", [Text(class)]) => {
+                if let Some(object) = language::of_application(&String::from_utf8_lossy(class), &[])? {
+                    return Ok(object);
+                }
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.

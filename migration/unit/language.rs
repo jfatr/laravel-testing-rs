@@ -260,6 +260,8 @@ pub(super) struct Class {
     pub(super) properties: Vec<(String, bool, Option<Expr>)>,
     /// The parameters of the constructor that are properties.
     pub(super) promoted: Vec<String>,
+    /// Traits of the application, whose methods are the project's helpers: `Trait->method`.
+    pub(super) traits: Vec<String>,
     pub(super) methods: Vec<(String, bool, Closure)>,
 }
 
@@ -341,9 +343,27 @@ pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> 
     instance(&class, args.to_vec(), &[]).map(Some)
 }
 
+/// `resolve(Scoring::class)` or `new Scoring($rates)` of a class of the application that the project has helpers for:
+/// each helper of its methods, `Scoring->score`, gets the object first, with what the constructor took as its
+/// `arguments`. A helper `Scoring::__construct` makes the object instead.
+pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value>> {
+    if info(class).is_ok() {
+        return Ok(None);
+    }
+    if let Some(helper) = helper(&format!("{}::__construct", short(class))) {
+        return helper(args.to_vec()).map(Some);
+    }
+    let method = format!("{}->", short(class));
+    let known = crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method));
+    Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), listed(args.iter().cloned()))])))
+}
+
 pub(super) fn is_kind(actual: &str, class: &str) -> bool {
     let class = class.trim_start_matches('\\');
     if known_parents(actual).is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
+        return true;
+    }
+    if actual.trim_start_matches('\\') == "Laravel\\Ai\\AnonymousAgent" && matches!(class, "Laravel\\Ai\\Contracts\\Agent" | "Laravel\\Ai\\Contracts\\Conversational" | "Laravel\\Ai\\Contracts\\HasTools") {
         return true;
     }
     match class_of(actual) {
@@ -367,6 +387,9 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     while let Some(class) = next {
         if let Some((.., function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
             return bound(function.clone(), target, args.to_vec()).map(Some);
+        }
+        if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
+            return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
         }
         next = None;
         for parent in &class.parents {
