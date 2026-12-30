@@ -446,8 +446,7 @@ pub fn restart_sequences() -> Result<()> {
         JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
         WHERE CASE WHEN s.relkind = 'S' THEN pg_sequence_last_value(s.oid) END IS NOT NULL";
     for row in select(used, Vec::new())? {
-        let restart: String = row.try_get(0).map_err(|error| error.to_string())?;
-        select(&restart, Vec::new())?;
+        select(&decoded_at::<String>(&row, 0)?, Vec::new())?;
     }
     Ok(())
 }
@@ -457,11 +456,16 @@ fn select(sql: &str, binds: Vec<Value>) -> Result<Vec<Row>> {
     wait(query(sql, binds)?.select()).map_err(database_error)
 }
 
+/// A column of a row by its place.
+fn decoded_at<T: laravel::db::Decode>(row: &Row, index: usize) -> Result<T> {
+    row.try_get(index).map_err(|error| error.to_string().into())
+}
+
 /// The rows of a query whose only column is JSON.
 fn json_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for row in select(sql, binds)? {
-        let json: Option<String> = row.try_get(0).map_err(|error| error.to_string())?;
+        let json: Option<String> = decoded_at(&row, 0)?;
         values.push(json.and_then(|json| parse_json(json.as_bytes())).unwrap_or(Null));
     }
     Ok(values)
@@ -550,8 +554,8 @@ fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
     }
     let mut found = Vec::new();
     for row in rows {
-        let name: String = row.try_get(0).map_err(|error| error.to_string())?;
-        let declared: String = row.try_get(1).map_err(|error| error.to_string())?;
+        let name: String = decoded_at(&row, 0)?;
+        let declared: String = decoded_at(&row, 1)?;
         let base = declared.split(['(', ' ']).next().unwrap_or_default();
         let kind = match base {
             "boolean" | "bool" => Kind::Bool,
@@ -793,7 +797,7 @@ pub fn encoded(table: &str, given: Vec<(&'static str, Box<dyn FnOnce(laravel::db
     let sql = format!("SELECT {} FROM (SELECT {}) t", json_object(known.iter())?, parts.join(", "));
     let query = given.into_iter().fold(query(&sql, Vec::new())?, |query, (_, bind)| bind(query));
     let row = wait(query.select()).map_err(database_error)?.into_iter().next().ok_or("a row of values")?;
-    let json: String = row.try_get(0).map_err(|error| error.to_string())?;
+    let json: String = decoded_at(&row, 0)?;
     let Some(Array(mut columns)) = parse_json(json.as_bytes()) else { return Err("a row that is not an object".into()) };
     columns.sort_by_key(|(column, _)| known.iter().position(|known| text(&known.name) == *column));
     columns.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect()
@@ -862,8 +866,7 @@ pub fn statement(sql: &str) -> Result<()> {
 }
 
 fn number(sql: &str, binds: Vec<Value>) -> Result<i64> {
-    let row = select(sql, binds)?.into_iter().next().ok_or("expected a count")?;
-    row.try_get::<i64>(0).map_err(|error| error.to_string().into())
+    decoded_at(&select(sql, binds)?.into_iter().next().ok_or("expected a count")?, 0)
 }
 
 pub fn count_rows(table: &str, wanted: &[(Value, Value)]) -> Result<i64> {
@@ -2355,8 +2358,7 @@ fn invoke_on(function: &Value, query: Value) -> Result<Value> {
 }
 
 fn select_one(sql: &str, binds: Vec<Value>) -> Result<Option<String>> {
-    let row = select(sql, binds)?.into_iter().next().ok_or("expected a value")?;
-    row.try_get(0).map_err(|error| error.to_string().into())
+    decoded_at(&select(sql, binds)?.into_iter().next().ok_or("expected a value")?, 0)
 }
 
 fn key_column(info: Option<&'static ModelInfo>) -> Result<&'static str> {
