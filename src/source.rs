@@ -881,35 +881,28 @@ pub(crate) fn skip_php_literal(rest: &str) -> Option<usize> {
     if let Some(length) = php_literal(rest) {
         return Some(length);
     }
-    if let Some(body) = rest.strip_prefix('"') {
-        let mut escaped = false;
-        return Some(
-            body.char_indices()
-                .find(|(_, c)| {
-                    let end = *c == '"' && !escaped;
-                    escaped = *c == '\\' && !escaped;
-                    end
-                })
-                .map_or(rest.len(), |(i, _)| i + 2),
-        );
+    if rest.starts_with('"') {
+        return Some(quoted_end(rest));
     }
     rest.starts_with("<<<")
         .then(|| document(rest, 3 + usize::from(rest.starts_with("<<<\""))))
 }
 
+/// The length of the PHP string that starts here, up to the quote like its first one that no
+/// backslash escapes.
+fn quoted_end(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut at = 1;
+    while at < bytes.len() && bytes[at] != bytes[0] {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(rest.len())
+}
+
 /// The length of the single-quoted string, nowdoc or comment that starts here.
 pub(crate) fn php_literal(rest: &str) -> Option<usize> {
-    if let Some(body) = rest.strip_prefix('\'') {
-        let mut escaped = false;
-        return Some(
-            body.char_indices()
-                .find(|(_, c)| {
-                    let end = *c == '\'' && !escaped;
-                    escaped = *c == '\\' && !escaped;
-                    end
-                })
-                .map_or(rest.len(), |(i, _)| i + 2),
-        );
+    if rest.starts_with('\'') {
+        return Some(quoted_end(rest));
     }
     if let Some(body) = rest.strip_prefix("/*") {
         return Some(body.find("*/").map_or(rest.len(), |i| i + 4));
@@ -933,7 +926,7 @@ fn factory_steps(function: &str, strict: bool) -> String {
     let mut at = 0;
     while at < function.len() {
         let rest = &function[at..];
-        if let Some(length) = php_text(rest) {
+        if let Some(length) = skip_php_literal(rest) {
             at += length;
             continue;
         }
@@ -969,26 +962,6 @@ fn factory_steps(function: &str, strict: bool) -> String {
     out
 }
 
-/// The length of a text or a comment of PHP that starts here.
-fn php_text(rest: &str) -> Option<usize> {
-    if rest.starts_with("<<<") {
-        return Some(document(
-            rest,
-            3 + usize::from(rest.starts_with("<<<\"") || rest.starts_with("<<<'")),
-        ));
-    }
-    let Some(body) = rest.strip_prefix('"') else {
-        return php_literal(rest);
-    };
-    let mut escaped = false;
-    let end = body.char_indices().find(|(_, c)| {
-        let end = *c == '"' && !escaped;
-        escaped = *c == '\\' && !escaped;
-        end
-    });
-    Some(end.map_or(rest.len(), |(i, _)| i + 2))
-}
-
 /// Where the chain that starts with `::factory(` makes its rows: after its first `->create(...)`.
 fn rows_end(chain: &str) -> Option<usize> {
     let mut at = 2;
@@ -1002,7 +975,7 @@ fn rows_end(chain: &str) -> Option<usize> {
         loop {
             let rest = &chain[at..];
             let next = rest.chars().next()?;
-            at += php_text(rest).unwrap_or(next.len_utf8());
+            at += skip_php_literal(rest).unwrap_or(next.len_utf8());
             match next {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth -= 1,
@@ -1028,7 +1001,7 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
     let mut at = 0;
     while at < code.len() {
         let rest = &code[at..];
-        if let Some(length) = php_text(rest) {
+        if let Some(length) = skip_php_literal(rest) {
             let text = &rest[..length];
             if !text.starts_with('\'') && (!text.starts_with('"') || text.contains('$')) {
                 return None;
