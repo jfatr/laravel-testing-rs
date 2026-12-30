@@ -116,6 +116,14 @@ pub mod rust_backend {
         include!("mailer.rs");
     }
 
+    /// The files, the folders and the tables that a test makes for itself.
+    #[cfg(rust_data)]
+    pub mod fixtures {
+        use super::*;
+        use super::steps::{list_of, property};
+        include!("fixtures.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -2132,8 +2140,10 @@ pub mod rust_backend {
     }
 
     /// The columns of a definition that the evaluator runs as it is written: `fn` columns wait for the others.
-    pub fn written_definition(source: &'static str) -> Result<Vec<(&'static str, Attr)>> {
-        let columns = super::rust_backend::php(source, Vec::new()).and_then(|function| invoke(&function, vec![Null]))?;
+    pub fn written_definition(class: &str, source: &'static str) -> Result<Vec<(&'static str, Attr)>> {
+        // `$this->plan()` and `self::plan()` are methods of a factory of the class.
+        let factory = array!["__factory" => list![text(class), list![], list![], Null]];
+        let columns = super::rust_backend::php(source, Vec::new()).and_then(|function| invoke(&function, vec![factory]))?;
         array_items(columns).into_iter().map(|(column, value)| Ok((&*Box::leak(string(&column)?.into_boxed_str()), Attr::Value(value)))).collect()
     }
 
@@ -4943,6 +4953,25 @@ pub mod rust_backend {
             };
             self.at += 1;
             let value = self.assignment()?;
+            // `(int) $ids['es'] ??= 1` and `!$found = find()`: PHP gives the cast what the assignment gives.
+            let mut target = target;
+            let mut around = Vec::new();
+            loop {
+                target = match target {
+                    Expr::Not(inner) => {
+                        around.push(None);
+                        *inner
+                    }
+                    Expr::Call(cast, mut inner) if cast.starts_with('(') && inner.len() == 1 => {
+                        around.push(Some(cast));
+                        inner.remove(0)
+                    }
+                    target => break self.assigned(target, op, value, around),
+                };
+            }
+        }
+
+        fn assigned(&self, target: Expr, op: &str, value: Expr, around: Vec<Option<String>>) -> std::result::Result<Expr, String> {
             let value = match op {
                 "=" => value,
                 "+=" => Expr::Binary("+", Box::new(target.clone()), Box::new(value)),
@@ -4955,7 +4984,10 @@ pub mod rust_backend {
                 "&=" => Expr::Binary("&", Box::new(target.clone()), Box::new(value)),
                 _ => Expr::Binary("??", Box::new(target.clone()), Box::new(value)),
             };
-            Ok(Expr::Assign(Box::new(target), Box::new(value)))
+            Ok(around.into_iter().rev().fold(Expr::Assign(Box::new(target), Box::new(value)), |inner, cast| match cast {
+                Some(cast) => Expr::Call(cast, vec![inner]),
+                None => Expr::Not(Box::new(inner)),
+            }))
         }
 
         /// `$total = &$args[1]->value`, how the adapter gives a closure a variable of the test: from here on the
@@ -6210,7 +6242,7 @@ pub mod rust_backend {
                     }
                     Ok(())
                 }
-                Expr::Property(object, name, _) if self.eval(object)? == Object(u64::MAX) => {
+                Expr::Property(object, name, _) if name.contains("::$") || self.eval(object)? == Object(u64::MAX) => {
                     STATE.with_borrow_mut(|state| match state.this.iter_mut().find(|(key, _)| key == name) {
                         Some(entry) => entry.1 = value,
                         None => state.this.push((name.clone(), value)),
@@ -6442,7 +6474,8 @@ pub mod rust_backend {
                             _ => {}
                         }
                     }
-                    if matches!(&**object, Expr::Variable(this) if this == "this") && !self.locals.iter().any(|(local, _)| local == "this") {
+                    // A static property is of no object, also in the method of one.
+                    if matches!(&**object, Expr::Variable(this) if this == "this") && (name.contains("::$") || !self.locals.iter().any(|(local, _)| local == "this")) {
                         #[cfg(rust_data)]
                         if name == "app" {
                             return Ok(steps::application());

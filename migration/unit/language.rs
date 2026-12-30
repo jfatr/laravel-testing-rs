@@ -660,6 +660,9 @@ pub(super) fn class_constant(class: &str, name: &str) -> Result<Option<Value>> {
 
 pub(super) fn static_property(member: &str) -> Result<Option<Value>> {
     let Some((class, name)) = member.split_once("::$") else { return Ok(None) };
+    if let Some((_, first)) = crate::factories::FACTORY_STATICS.iter().find(|(known, _)| *known == member) {
+        return Ok(parse_json(first.as_bytes()));
+    }
     let mut known = crate::factories::TEST_CLASSES.iter().filter(|(known, _)| short(known) == class);
     let (Some((class, _)), None) = (known.next(), known.next()) else { return Ok(None) };
     let Some(class) = class_of(class)? else { return Ok(None) };

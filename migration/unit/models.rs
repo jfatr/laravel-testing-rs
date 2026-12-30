@@ -522,8 +522,17 @@ pub fn table_columns(table: &str) -> Result<Vec<String>> {
 }
 
 /// The columns of a table, read once: every case has the same schema.
+static KNOWN: std::sync::Mutex<Option<HashMap<String, std::sync::Arc<Vec<ColumnType>>>>> = std::sync::Mutex::new(None);
+
+/// The columns of a table that a test makes or drops are others from there on.
+pub fn forget_columns(table: &str) {
+    if let Some(known) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        known.remove(table);
+    }
+}
+
+/// The columns of a table, read once: every case has the same schema.
 fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
-    static KNOWN: std::sync::Mutex<Option<HashMap<String, std::sync::Arc<Vec<ColumnType>>>>> = std::sync::Mutex::new(None);
     if let Some(found) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(table) {
         return Ok(found.clone());
     }

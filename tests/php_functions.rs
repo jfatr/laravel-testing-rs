@@ -123,6 +123,7 @@ mod factories {
     pub static ANCESTORS: &[(&str, &[&str])] = &[];
     pub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[];
     pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
+    pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
     pub static CONSTANTS: &[&str] = &[];
     pub static PHP_CONSTANTS: &[(&str, &str)] =
         &[("TEST_SIZE", "[1,2]"), ("the version of Carbon", "3")];
@@ -1031,6 +1032,11 @@ fn a_class_of_the_tests_runs() {
     let wide = run(r"(new \Tests\Support\WideBasket('wide'))->add('a')->shown()");
     assert_eq!(wide.unwrap(), text("wide:a!"));
     assert_eq!(run("TEST_SIZE").unwrap(), list![1, 2]);
+    // The static property of a factory, which the case keeps, and an assignment inside of a cast.
+    let kept = r"(function () { $id = (int) \Database\Factories\AuthorFactory::$ids['es'] ??= '7'; return [$id, \Database\Factories\AuthorFactory::$ids]; })()";
+    assert_eq!(run(kept).unwrap(), list![7, array!["es" => "7"]]);
+    let found = "(function () { if (!$one = '') { return [$one]; } return 1; })()";
+    assert_eq!(run(found).unwrap(), list![""]);
     // A class of the application that the project has helpers for, and one of its traits.
     let scored = list![list!["fast"], 3];
     assert_eq!(

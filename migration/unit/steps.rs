@@ -125,6 +125,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some(value) = jobs::function(name, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = fixtures::function(name, args)? {
+        return Ok(Some(value));
+    }
     Ok(Some(match (name, args) {
         ("keyEquals", [subject, key, wanted]) => {
             let Array(items) = subject else { return Err(format!("needs PHP (a key of {})", shown(subject)).into()) };
@@ -523,7 +526,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
             object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
         }
         ("Factory", []) if class.trim_start_matches('\\') == super::facades::HTTP_FACTORY => object(super::facades::HTTP_FACTORY, Vec::new()),
-        _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
+        _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)).or_else(|| fixtures::construct(class, args)) {
             Some(value) => value,
             None => return Ok(None),
         },
@@ -741,6 +744,9 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         return mcp::pending(&server, name, args).map(Some);
     }
     if let Some(value) = jobs::static_call(class, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = fixtures::static_call_of(class, name, args)? {
         return Ok(Some(value));
     }
     Ok(Some(match (facade(class), name, args) {
@@ -1009,6 +1015,9 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     if let Some(value) = jobs::method(target, class, properties, name, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = fixtures::method_of(target, class, properties, name, args)? {
+        return Ok(Some(value));
+    }
     Ok(Some(match class {
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
@@ -1160,7 +1169,7 @@ pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
 fn listen() -> Result<()> {
