@@ -2142,3 +2142,24 @@ fn carbon_makes_the_days_that_exist() {
     ));
     assert!(run("\\Carbon\\Carbon::createFromDate(2023, 2, 29)").is_err());
 }
+
+#[test]
+fn reflection_reads_a_property_of_an_object_and_no_declaration() {
+    let job = rust_backend::object("App\\Jobs\\Send", vec![("event".into(), text("sent"))]);
+    let run = |code: &str| {
+        rust_backend::evaluated(code, vec![job.clone()]).map_err(|error| error.to_string())
+    };
+    for reads in [
+        "(new \\ReflectionProperty($job, 'event'))->getValue($job)",
+        "(new \\ReflectionClass($job))->getProperty('event')->getValue($job)",
+    ] {
+        assert_eq!(run(reads).unwrap(), text("sent"), "{reads}");
+    }
+    for asks in [
+        "(new \\ReflectionProperty($job, 'absent'))->getValue($job)",
+        "new \\ReflectionProperty('App\\Jobs\\Send', 'event')",
+        "(new \\ReflectionClass($job))->getMethods()",
+    ] {
+        assert!(run(asks).is_err(), "{asks}");
+    }
+}

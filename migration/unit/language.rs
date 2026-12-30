@@ -2724,3 +2724,35 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
         _ => return Ok(None),
     }))
 }
+
+const REFLECTED_OBJECT: &str = "ReflectionClass";
+const REFLECTED_PROPERTY: &str = "ReflectionProperty";
+
+/// `new ReflectionProperty($job, 'event')`, `new ReflectionClass($job)`: a way to a private property of an object that the
+/// test holds. About a class by its name they ask for its declaration, which is PHP.
+pub fn reflection(class: &str, args: &[Value]) -> Option<Value> {
+    match (class.trim_start_matches('\\'), args) {
+        (REFLECTED_OBJECT, [target]) if plain_object(target).is_some() => Some(object(REFLECTED_OBJECT, vec![("object".into(), target.clone())])),
+        (REFLECTED_PROPERTY, [target, name @ Text(_)]) if plain_object(target).is_some() => {
+            Some(object(REFLECTED_PROPERTY, vec![("name".into(), name.clone())]))
+        }
+        _ => None,
+    }
+}
+
+pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    let held = |wanted: &str| properties.iter().find(|(name, _)| name == wanted).map_or(Null, |(_, value)| value.clone());
+    Ok(match (class.as_str(), name, args) {
+        (REFLECTED_OBJECT, "getProperty", [property @ Text(_)]) => Some(object(REFLECTED_PROPERTY, vec![("name".into(), property.clone())])),
+        (REFLECTED_PROPERTY, "setAccessible", [_]) => Some(Null),
+        (REFLECTED_PROPERTY, "getValue", [of]) => {
+            let property = string(&held("name"))?;
+            let (class, properties) = plain_object(of).ok_or("ReflectionProperty->getValue() of what isn't an object of the test")?;
+            let value = properties.into_iter().find(|(name, _)| *name == property).map(|(_, value)| value);
+            Some(value.ok_or_else(|| format!("->{property} of {} is not set", short(&class)))?)
+        }
+        (REFLECTED_OBJECT | REFLECTED_PROPERTY, ..) => return Err(format!("needs PHP ({class}->{name}())").into()),
+        _ => None,
+    })
+}

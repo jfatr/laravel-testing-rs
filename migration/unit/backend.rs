@@ -6367,6 +6367,9 @@ pub mod rust_backend {
                     if let Some(exception) = language::exception(class, &args) {
                         return Ok(exception);
                     }
+                    if let Some(reflection) = language::reflection(class, &args) {
+                        return Ok(reflection);
+                    }
                     if let Some(value) = language::new_of_test(class, &args)? {
                         return Ok(value);
                     }
@@ -9260,6 +9263,9 @@ pub mod rust_backend {
             }
         }
         if let Some(value) = language::method(target, name, &args)? {
+            return Ok(value);
+        }
+        if let Some(value) = language::reflected(target, name, &args)? {
             return Ok(value);
         }
         if let Some(value) = doubles::method(target, name, &args)? {
