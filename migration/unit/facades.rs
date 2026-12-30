@@ -713,24 +713,12 @@ fn fake_events(except: bool, classes: Option<&Value>) -> Result<()> {
         None | Some(Null) => Vec::new(),
         Some(given) => wrapped(given).iter().map(string).collect::<Result<_>>()?,
     };
-    let recorded = STATE.with_borrow_mut(|state| {
-        let recorded = state.config.iter().any(|(key, _)| key == RECORDS_EVENTS);
-        if !recorded && !state.config_set.iter().any(|(key, _)| key == RECORDS_EVENTS) {
-            state.config_set.push((RECORDS_EVENTS.to_owned(), Bool(true)));
-        }
-        recorded
-    });
-    // Until the application is created with it, which runs the case again, nothing was asked of it.
-    if recorded {
-        let fake = laravel::broadcast::fake();
-        EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, except, classes }));
+    if !STATE.with_borrow(|state| state.config.iter().any(|(key, _)| key == RECORDS_EVENTS)) {
+        return Err(super::rust_backend::again_with(RECORDS_EVENTS, Bool(true)));
     }
+    let fake = laravel::broadcast::fake();
+    EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, except, classes }));
     Ok(())
-}
-
-/// Whether the test called Event::fake(), even if the application isn't created with it yet.
-fn records_events() -> bool {
-    EVENTS.with_borrow(Option::is_some) || STATE.with_borrow(|state| state.config_set.iter().any(|(key, _)| key == RECORDS_EVENTS))
 }
 
 /// `Event::dispatched(OrderShipped::class, fn (...) => ...)`. laravel-rust records what was broadcast, by its name: the
@@ -901,7 +889,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             return Ok(None);
         }
         ("Event", "dispatched", [class, rest @ ..]) if rest.len() <= 1 && !cfg!(php_application) => dispatched(class, rest.first())?,
-        ("Event", "getFacadeRoot", []) if records_events() => object(EVENT_FAKE, Vec::new()),
+        ("Event", "getFacadeRoot", []) if EVENTS.with_borrow(Option::is_some) => object(EVENT_FAKE, Vec::new()),
         // The client had a fake for its own requests only: from here on it answers the others too.
         ("Http", "fake", []) if held(|held| std::mem::take(&mut held.strays)) => {
             http_fake(|fake| fake.with("*", 200))?;

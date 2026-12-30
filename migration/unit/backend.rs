@@ -6648,7 +6648,7 @@ pub mod rust_backend {
             ("mockExpectations", []) => Int(0),
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
-            (double, []) if double.starts_with("pestRustDouble_") => Null,
+            (double, []) if short(double).starts_with("pestRustDouble_") => Null,
             // The [rust] helpers say which services of the application in PHP they have, by resolve().
             ("app", [Text(_)]) if helper("resolve").is_some() => helper("resolve").ok_or("a helper")?(args)?,
             ("resolve" | "app", [Text(class)]) => {
@@ -7050,6 +7050,20 @@ pub mod rust_backend {
             } else {
                 Err(Box::new(Restart(wanted)) as Box<dyn std::error::Error>)
             }
+        })
+    }
+
+    /// The case from its start, in an application that has this value too, whatever it did until now.
+    #[cfg(rust_data)]
+    pub fn again_with(key: &str, value: Value) -> Box<dyn std::error::Error> {
+        STATE.with_borrow(|state| {
+            let set = [(key.to_owned(), value)];
+            let mut wanted = state.config.clone();
+            for (key, value) in state.config_set.iter().chain(&set) {
+                wanted.retain(|(other, _)| other != key);
+                wanted.push((key.clone(), value.clone()));
+            }
+            Box::new(Restart(wanted))
         })
     }
 
