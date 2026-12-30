@@ -3729,35 +3729,6 @@ final class PestCompiler
             $this->lines[] = 'std::thread::sleep(std::time::Duration::from_micros('.$micros->value.'));';
             return;
         }
-        if ($this->preserveInactive && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
-            (string)$x->name==='markTestSkipped' && (($x->var instanceof E\Variable && $x->var->name==='this') ||
-            (called($x->var,['test']) && !$x->var->args))) {
-            $this->skipCase($x->args ? argsOf($x,1)[0] : null);
-            return;
-        }
-        if ($this->preserveInactive && called($x,['exec']) && count($x->args)===3) {
-            [$cmd,$output,$status] = argsOf($x,3);
-            $probe = $cmd instanceof S\String_ ? match ($cmd->value) {
-                'command -v gs 2>/dev/null' => 'pdfToolStatus("gs")',
-                'command -v pdftk 2>/dev/null' => 'pdfToolStatus("pdftk")',
-                'command -v pdftk 2>/dev/null && command -v gs 2>/dev/null' =>
-                    '(pdfToolStatus("pdftk") ?: pdfToolStatus("gs"))',
-                default => null,
-            } : null;
-            must($probe!==null &&
-                $output instanceof E\Variable && $status instanceof E\Variable && is_string($output->name) &&
-                is_string($status->name) && !isset($this->variables[$output->name]) &&
-                !isset($this->references[$output->name]) && $status->name!==$output->name,$x,'unsupported command');
-            // No shell command. Only the probe status is available to the helper.
-            $this->assignLocal($status->name,$this->invoke($probe,[]));
-            return;
-        }
-        if (called($x,['usleep'])) {
-            [$micros] = argsOf($x,1);
-            must($micros instanceof S\Int_ && $micros->value>=0 && $micros->value<=2_000_000,$x,'bounded delay required');
-            $this->lines[] = 'std::thread::sleep(std::time::Duration::from_micros('.$micros->value.'));';
-            return;
-        }
         if ($x instanceof E\Ternary && $x->if) {
             $arm = static fn(E $value) => $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null'
                 ? [] : [new T\Expression($value)];
@@ -5056,8 +5027,6 @@ final class PestCompiler
             $prefix instanceof S\String_ && str_starts_with($prefix->value,'tmp-') ? $dir : null;
     }
 
-    // Keep one inventoried declaration per test in a group loop. Expand
-    // all tuple rows transactionally when the test itself is compiled.
     // Capture whitelisted environment snapshots at case startup, outside
     // catch_unwind, so the cleanup can still read them after a failed check.
     private function environmentCleanup(array $tree): array
@@ -5137,6 +5106,8 @@ final class PestCompiler
         return [...array_slice($tree,0,-2),$empty,$entry];
     }
 
+    // Keep one inventoried declaration per test in a group loop. Expand
+    // all tuple rows transactionally when the test itself is compiled.
     private function registrationGroups(array $tree): array
     {
         // A helper returning a generated CSV path must keep all writes private.
