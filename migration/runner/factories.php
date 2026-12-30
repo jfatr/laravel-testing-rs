@@ -680,6 +680,8 @@ $models = [];
 $enums = [];
 // An enum's `values()` calls what another method of it answers.
 $enumSources = implode('', array_map(static fn (string $class) => enum_exists($class) ? (string) file_get_contents((string) (new ReflectionClass($class))->getFileName()) : '', $classes));
+preg_match_all('/(?:->|::)([\w\x80-\xff]+)\s*\(/', $testSources.$enumSources, $called);
+$called = array_fill_keys($called[1], true);
 $enumMethods = [];
 $ancestors = [];
 foreach ($classes as $class) {
@@ -687,7 +689,7 @@ foreach ($classes as $class) {
         if (enum_exists($class)) {
             if (is_subclass_of($class, BackedEnum::class)) {
                 foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
-                $enumMethods += enumMethods($class, $testSources.$enumSources);
+                $enumMethods += enumMethods($class, $called);
             } elseif (str_contains($testSources, (new ReflectionClass($class))->getShortName().'::')) {
                 // A case without a value is known by its name.
                 foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->name)];
@@ -1575,8 +1577,10 @@ function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator 
 /**
  * The methods without arguments of an enum that the tests or the enums name: what each case answers, and the static
  * ones (`::values`), what the enum does. One whose answer changes with the language has it for each, as `label@es`.
+ *
+ * @param array<string, true> $called the names of the methods that the tests and the enums call
  */
-function enumMethods(string $class, string $callers): array
+function enumMethods(string $class, array $called): array
 {
     $found = [];
     $locale = app()->getLocale();
@@ -1587,7 +1591,7 @@ function enumMethods(string $class, string $callers): array
         default => $value,
     };
     foreach ((new ReflectionEnum($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
-        if ($method->getNumberOfRequiredParameters() || !$method->isUserDefined() || !preg_match('/(?:->|::)'.preg_quote($method->name, '/').'\s*\(/', $callers)) continue;
+        if ($method->getNumberOfRequiredParameters() || !$method->isUserDefined() || !isset($called[$method->name])) continue;
         $answers = [];
         try {
             foreach ($locales as $language) {
