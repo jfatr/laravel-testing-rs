@@ -3542,6 +3542,33 @@ pub mod objects {
         }
     }
 
+    /// What `$date->endOfDay()` has after the second, which its text here leaves out.
+    const LAST_MOMENT: &str = ".999999";
+
+    /// The end of a unit of time, as the test holds it.
+    pub fn ended(value: Value) -> Value {
+        if let Object(id) = value {
+            HELD.with_borrow_mut(|held| match held.get_mut(id.wrapping_sub(HANDLES) as usize) {
+                Some(Held::Date(date)) if date.len() == 19 => date.push_str(LAST_MOMENT),
+                _ => {}
+            });
+        }
+        value
+    }
+
+    /// Which object the test gave for this text or array.
+    pub(in crate::rust_backend) fn made(value: &Value) -> Option<super::super::Made> {
+        use super::super::Made;
+        GIVEN.with_borrow(|given| {
+            given.iter().find(|(open, _)| open == value).and_then(|(_, found)| match found {
+                Held::Date(date) if date.ends_with(LAST_MOMENT) => Some(Made::End),
+                Held::Date(_) => Some(Made::Date),
+                Held::Collection(_) => Some(Made::Collection),
+                Held::Case(..) => None,
+            })
+        })
+    }
+
     /// Notes a date of the test that CarbonImmutable is the class of.
     pub fn fixed(value: &Value, is: bool) {
         if let (true, Object(id), Some(_)) = (is, value, date(value)) {
@@ -3553,7 +3580,7 @@ pub mod objects {
     pub fn changed(before: &Value) {
         let of_test = HELD.with_borrow(|held| {
             let given = GIVEN.with_borrow(|given| given.iter().any(|(open, _)| open == before));
-            let same = |one: &Held| matches!(one, Held::Date(date) if text(date) == *before);
+            let same = |one: &Held| matches!(one, Held::Date(date) if text(date.strip_suffix(LAST_MOMENT).unwrap_or(date)) == *before);
             held.iter().enumerate().filter(|(_, one)| given && same(one)).map(|(index, _)| HANDLES + index as u64).collect::<Vec<_>>()
         });
         FIXED.with_borrow(|fixed| CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| !fixed.contains(id)))));
@@ -3573,7 +3600,7 @@ pub mod objects {
     }
 
     pub fn date(value: &Value) -> Option<String> {
-        if let Some(Held::Date(date)) = held(value) { Some(date) } else { None }
+        if let Some(Held::Date(date)) = held(value) { Some(date.strip_suffix(LAST_MOMENT).unwrap_or(&date).to_owned()) } else { None }
     }
 
     pub fn collection(value: &Value) -> Option<Value> {
@@ -3595,7 +3622,7 @@ pub mod objects {
     /// The value as the evaluator has it.
     pub fn opened(value: &Value) -> Value {
         match (value, held(value)) {
-            (_, Some(Held::Date(date))) => text(&date),
+            (_, Some(Held::Date(date))) => text(date.strip_suffix(LAST_MOMENT).unwrap_or(&date)),
             (_, Some(Held::Case(_, case))) => case,
             (_, Some(Held::Collection(items))) => items,
             (Array(items), _) => Array(items.iter().map(|(key, item)| (key.clone(), opened(item))).collect()),

@@ -2598,6 +2598,10 @@ fn slug(value: &str, separator: &str) -> Option<String> {
     // The other separator becomes this one, `@` its word, and what is no letter, number or space goes.
     let other = if separator == "-" { '_' } else { '-' };
     let mark = separator.chars().next()?;
+    // Laravel's pattern reads a longer separator, or one with letters, as the letters that it has.
+    if separator.chars().count() > 1 || mark.is_alphanumeric() {
+        return None;
+    }
     let words = plain.replace(other, separator).replace('@', &format!("{separator}at{separator}")).to_lowercase();
     let kept: String = words.chars().filter(|letter| *letter == mark || letter.is_ascii_alphanumeric() || letter.is_ascii_whitespace()).collect();
     Some(kept.split(|letter: char| letter == mark || letter.is_ascii_whitespace()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(separator))
@@ -2732,7 +2736,7 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
         ("toFormattedDateString", []) => formatted("M j, Y")?,
         ("toDayDateTimeString", []) => formatted("D, M j, Y g:i A")?,
         ("rawFormat", [format]) => formatted(&string(format)?)?,
-        ("getTimestampMs", []) => Int(time.as_millisecond()),
+        ("getTimestampMs", []) => Int(rounded(time.as_microsecond() as f64 / 1e3, 0) as i64),
         ("getPreciseTimestamp", [] | [Int(0..=6)]) => {
             let digits = args.first().map_or(Ok(6), int_of)?;
             Float(rounded(time.as_microsecond() as f64 / 10f64.powi(6 - digits as i32), 0))
@@ -2778,7 +2782,6 @@ pub(super) fn part_of_time(time: Time, name: &str) -> Option<Value> {
         "dayOfYear" => clock.day_of_year().into(),
         "daysInMonth" => clock.days_in_month().into(),
         "quarter" => ((clock.month() - 1) / 3 + 1).into(),
-        "timestampMs" => time.as_millisecond(),
         _ => return None,
     }))
 }

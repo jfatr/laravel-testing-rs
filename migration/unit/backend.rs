@@ -3988,7 +3988,8 @@ pub mod rust_backend {
         rest = rest.trim_start();
         while !rest.is_empty() {
             let digits = rest.trim_start_matches(['+', '-']);
-            let sign = if rest.starts_with('-') { -back } else { back };
+            // Each minus turns the sign around.
+            let sign = if rest[..rest.len() - digits.len()].matches('-').count() % 2 == 1 { -back } else { back };
             let end = digits.find(|letter: char| !letter.is_ascii_digit())?;
             let amount = sign * digits[..end].parse::<i64>().ok()?;
             let unit = digits[end..].trim_start();
@@ -4547,7 +4548,10 @@ pub mod rust_backend {
         data::objects::begin();
         let (expression, value) = expression(code, args)?;
         #[cfg(rust_data)]
-        let value = data::objects::sealed(&expression, value).inspect(|value| data::objects::fixed(value, !Scope { locals: Vec::new() }.changes(&expression))).map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
+        let value = data::objects::sealed(&expression, value)
+            .map(|value| if (Scope { locals: Vec::new() }).made(&expression) == Some(Made::End) { data::objects::ended(value) } else { value })
+            .inspect(|value| data::objects::fixed(value, !Scope { locals: Vec::new() }.changes(&expression)))
+            .map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
         #[cfg(not(rust_data))]
         let _ = expression;
         Ok(value)
@@ -4576,6 +4580,11 @@ pub mod rust_backend {
         }
         let all = Array(args.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let mut locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
+        #[cfg(rust_data)]
+        {
+            let made: Vec<(String, Value)> = locals.iter().filter_map(|(name, value)| Some((format!("{name}{MADE}"), Int(data::objects::made(value)? as i64)))).collect();
+            locals.extend(made);
+        }
         // The adapter runs a step's PHP with `$args`, the values the step gives.
         if !locals.iter().any(|(name, _)| name == "args") {
             locals.push(("args".to_owned(), all));
@@ -6405,6 +6414,10 @@ pub mod rust_backend {
                 ("is_object", _) => Some(Bool(true)),
                 ("is_string" | "is_scalar", Made::Date | Made::End) | ("is_array", Made::Collection) => Some(Bool(false)),
                 ("gettype", Made::Date | Made::End | Made::Collection) => Some(text("object")),
+                ("(string)" | "strval", Made::Date | Made::End) => match value {
+                    Text(date) if date.get(19) == Some(&b'.') => Some(Text(date[..19].to_vec())),
+                    _ => None,
+                },
                 ("json_encode", Made::Date | Made::End) if args.len() == 1 => {
                     let date = method(&self.to_the_end(&args[0], value.clone()), &Expr::Literal(Null), "toJSON", Vec::new())?;
                     Some(function("json_encode", vec![date])?)
@@ -7211,6 +7224,17 @@ pub mod rust_backend {
                     };
                     match *op {
                         "." if [&left, &right].iter().any(|side| language::stringable(side).is_some()) => text(&(string(&left)? + &string(&right)?)),
+                        "." if made || other => {
+                            // Without the fraction of its second.
+                            let written = |date: Value, is: bool| -> Result<Vec<u8>> {
+                                let mut bytes = date.concat_bytes()?;
+                                if is && bytes.get(19) == Some(&b'.') {
+                                    bytes.truncate(19);
+                                }
+                                Ok(bytes)
+                            };
+                            Text([written(left, made)?, written(right, other)?].concat())
+                        }
                         "." => Text([left.concat_bytes()?, right.concat_bytes()?].concat()),
                         "===" | "!==" => {
                             let same = left == right
@@ -10373,7 +10397,14 @@ pub mod rust_backend {
             ("endOfDay", []) => return Ok(text(&format!("{} 23:59:59", &format_time(parsed)[..10]))),
             ("setTime", [hour, minute, rest @ ..]) if matches!(rest, [] | [_] | [_, Int(0)]) => {
                 let second = rest.first().map_or(Ok(0), int_of)?;
-                return Ok(text(&format!("{} {:02}:{:02}:{second:02}", &format_time(parsed)[..10], int_of(hour)?, int_of(minute)?)));
+                let (hour, minute) = (int_of(hour)?, int_of(minute)?);
+                if (0..24).contains(&hour) && (0..60).contains(&minute) && (0..60).contains(&second) {
+                    return Ok(text(&format!("{} {hour:02}:{minute:02}:{second:02}", &format_time(parsed)[..10])));
+                }
+                // An hour past the last one runs into the next day, on the clock.
+                let day = local_time(&format_time(parsed)[..10]).ok_or("a date")?;
+                let seconds = hour.checked_mul(3600).and_then(|all| all.checked_add(minute.checked_mul(60)?)?.checked_add(second)).ok_or("->setTime() that far")?;
+                return Ok(text(&day.checked_add(laravel::time::SignedDuration::from_secs(seconds))?.strftime("%Y-%m-%d %H:%M:%S").to_string()));
             }
             ("equalTo" | "eq" | "is" | "notEqualTo" | "ne" | "greaterThan" | "gt" | "isAfter" | "greaterThanOrEqualTo" | "gte" | "lessThan" | "lt" | "isBefore" | "lessThanOrEqualTo" | "lte", [other]) => {
                 let other = parse_time(&string(other)?)?;
@@ -10978,7 +11009,7 @@ pub mod rust_backend {
             if name == "utc" && zone() != laravel::time::tz::TimeZone::UTC {
                 return Err("needs PHP (->utc() of a date of another timezone)".into());
             }
-            if name == "toDateTimeString" && !time.contains(&b'.') || name == "copy" || name == "utc" || name == "toImmutable" {
+            if name == "toDateTimeString" && args.is_empty() && !time.contains(&b'.') || name == "copy" || name == "utc" || name == "toImmutable" {
                 return Ok(target.clone());
             }
             if name == "format" {

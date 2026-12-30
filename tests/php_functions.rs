@@ -1394,6 +1394,17 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // Carbon divides from one unit to the next, and each division rounds.
     ("\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')->diffInHours('1999-12-31 23:59:59')", Some("-232272.00027777752")),
     ("\\Carbon\\Carbon::parse('2026-01-01')->diffInWeeks('2026-02-02 07:03:11')", Some("4.613411044973545")),
+    // What a date does with an hour past the last one, two signs, half a millisecond and its fraction.
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->setTime(25, 61, 61)->toDateTimeString()", Some(r#""2026-02-01 02:02:01""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->setTime(-1, 0)->toDateTimeString()", Some(r#""2026-01-30 23:00:00""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->modify('+-7 hours')->toDateTimeString()", Some(r#""2026-01-31 03:20:30""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->modify('--2 days')->toDateTimeString()", Some(r#""2026-02-02 10:20:30""#)),
+    ("\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')->getTimestampMs()", Some("1782864000000")),
+    ("\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999') . ''", Some(r#""2026-06-30 23:59:59""#)),
+    ("(string) \\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')", Some(r#""2026-06-30 23:59:59""#)),
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->toDateTimeString('minute')", None),
+    ("\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->timestampMs", None),
+    ("\\Illuminate\\Support\\Str::slug('foo_bar baz', 'World')", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
