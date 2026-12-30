@@ -8846,7 +8846,7 @@ pub mod rust_backend {
                 let queue = self.queue.as_ref().map(|queue| debug_strings(&format!("{queue:?}"), "recorded_jobs")).transpose()?.unwrap_or_default();
                 // The one that Notification::fake() put for the jobs that send them takes the carriers too.
                 #[cfg(not(php_application))]
-                if !some && self.notices.is_some() {
+                if self.notices.is_some() {
                     self.queue = self.queue.take().map(|queue| self.with_carriers(queue));
                     return Ok(());
                 }
