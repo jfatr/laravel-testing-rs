@@ -124,9 +124,7 @@ fn batches_compile_with_forge_or_without_it() {
     };
     let release = folder.join(target);
     write(
-        &release.join(format!(
-            "backend/1.100.1/librustc_codegen_forge{DLL_SUFFIX}"
-        )),
+        &release.join(format!("backend/librustc_codegen_forge{DLL_SUFFIX}")),
         "",
     );
     let (text, forge) = run();
