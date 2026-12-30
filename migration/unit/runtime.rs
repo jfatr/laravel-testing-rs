@@ -22,8 +22,6 @@ pub fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
 }
 
-/// `Foo::class`: PHP resolves the name without loading the class.
-#[allow(dead_code)]
 /// PHP's `(string)` of a float: the `precision` ini (14 significant digits, `%.14G`), as
 /// `1.5`, `1`, `0.3`, `1.0E-5`, `1.0E+20`, `-0`.
 pub fn php_float(number: f64) -> String {
@@ -67,6 +65,7 @@ pub fn php_float(number: f64) -> String {
     }
 }
 
+/// `Foo::class`: PHP resolves the name without loading the class.
 pub fn class_name(name: &str) -> Value {
     text(name)
 }
@@ -318,7 +317,7 @@ impl Value {
     pub fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
         let mut value = self;
         for key in keys {
-            if !matches!(key, Int(_)) && !key.plain_offset() {
+            if !key.plain_offset() {
                 return None;
             }
             match value {
