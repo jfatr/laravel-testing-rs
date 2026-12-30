@@ -671,7 +671,13 @@ pub mod rust_backend {
 
     /// What a closure of Http::fake() answers a request, or why it can't.
     fn closure_answer(id: usize, request: &laravel::http::client::Request) -> std::result::Result<laravel::http::client::FakeHandler, String> {
-        match invoke(&Callback(id), vec![http_request_value(request)]).and_then(|answer| http_handler(&answer)) {
+        // A closure of the test in Rust throws by unwinding, which would end the case and not the request.
+        let answer = std::panic::AssertUnwindSafe(|| invoke(&Callback(id), vec![http_request_value(request)]).and_then(|answer| http_handler(&answer)));
+        let answer = std::panic::catch_unwind(answer).unwrap_or_else(|payload| match raised(payload) {
+            Ok(error) => Err(error),
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        match answer {
             Ok(handler) => Ok(handler),
             Err(error) => match error.downcast_ref::<ServiceException>() {
                 Some(thrown) if thrown_class(thrown).is_some_and(|class| short(&class) == "ConnectionException") => Ok(laravel::http::client::failed_connection()),
@@ -6252,7 +6258,10 @@ pub mod rust_backend {
                         _ => None,
                     };
                     let values = self.eval_for(args, closure.as_ref(), "a closure")?;
-                    language::call(&function, values)?
+                    let value = language::call(&function, values)?;
+                    #[cfg(rust_data)]
+                    data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
+                    value
                 }
                 Expr::Negate(value) => Int(0).binary("minus", self.eval(value)?)?,
                 Expr::Index(array, index) => {
@@ -6678,6 +6687,21 @@ pub mod rust_backend {
             ("response", []) => object(routes::FACTORY, Vec::new()),
             #[cfg(rust_data)]
             ("response", args) => routes::response("make", args)?,
+            ("throw_if" | "throw_unless", [condition, exception @ ..]) => {
+                if condition.truthy() != (name == "throw_if") {
+                    return Ok(condition.clone());
+                }
+                let (class, message) = match exception {
+                    [] => ("RuntimeException".to_owned(), text("")),
+                    [Text(class), message @ ..] if language::exception(&String::from_utf8_lossy(class), &[]).is_some() => {
+                        (String::from_utf8_lossy(class).into_owned(), message.first().cloned().unwrap_or_else(|| text("")))
+                    }
+                    [Text(message), ..] => ("RuntimeException".to_owned(), Text(message.clone())),
+                    [thrown, ..] => return Err(language::thrown(thrown)?),
+                };
+                let exception = language::exception(&class, &[message]).ok_or_else(|| format!("needs PHP ({name}() with {class})"))?;
+                return Err(language::thrown(&exception)?);
+            }
             ("tap", [value, function @ Callback(_)]) => {
                 invoke(function, vec![value.clone()])?;
                 value.clone()
@@ -7429,6 +7453,18 @@ pub mod rust_backend {
                 let query = query_new(text(info(class)?.class), info(class)?.table);
                 query_method(&query, name, &args)?
             }
+            // The time of another timezone goes with its offset, which tells the moment.
+            ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, name @ Text(_), ..])
+                if zone().iana_name() != Some(string(name)?.as_str()) && string(value)?.get(4..5) == Some("-") =>
+            {
+                let written = parse_time(&string(value)?)?;
+                let there = laravel::time::tz::TimeZone::get(&string(name)?).map_err(|error| error.to_string())?;
+                if string(value)?.ends_with('Z') || string(value)?.contains('+') {
+                    return Err("needs PHP (a date with its own offset, read in a timezone)".into());
+                }
+                let moment = there.to_ambiguous_timestamp(clock(written).datetime()).compatible().map_err(|error| error.to_string())?;
+                text(&moment.to_zoned_datetime(there).strftime("%Y-%m-%d %H:%M:%S%:z").to_string())
+            }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => {
                 let time = parse_time(&string(value)?)?;
                 // The fraction that the test writes: travelTo() and format('u') read it.
@@ -7594,6 +7630,16 @@ pub mod rust_backend {
             ("missing", [path]) => Bool(!file(path)?.exists()),
             ("size", [path]) => Int(fs::metadata(file(path)?).map_err(|error| Failed(format!("Unable to retrieve the file_size for file at location: {}. {error}", shown(path))))?.len() as i64),
             ("path", [path]) => text(&file(path)?.display().to_string()),
+            #[cfg(not(php_application))]
+            ("url", [path]) => {
+                let path = string(path)?;
+                let disk = match disk {
+                    Some(name) => laravel::storage::disk(name),
+                    None => laravel::storage::default_disk(),
+                };
+                let disk = disk.map_err(|error| error.to_string())?;
+                text(&wait(disk.url(&path)).map_err(|error| error.to_string())?)
+            }
             ("files" | "allFiles", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allFiles", false)?),
             ("directories" | "allDirectories", folder) if folder.len() <= 1 => texts(list(folder.first(), name == "allDirectories", true)?),
             ("delete", [paths]) => {
@@ -9846,7 +9892,13 @@ pub mod rust_backend {
                 }
                 Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
             }
-            ("pluck", [path, by]) => Array(items.iter().map(|entry| Ok((part(Some(by), entry)?, part(Some(path), entry)?))).collect::<Result<_>>()?),
+            // A key of an array that is null is the empty one.
+            ("pluck", [path, by]) => Array(
+                items
+                    .iter()
+                    .map(|entry| Ok((Some(part(Some(by), entry)?).filter(|key| *key != Null).unwrap_or_else(|| text("")), part(Some(path), entry)?)))
+                    .collect::<Result<_>>()?,
+            ),
             ("implode" | "join", [glue]) if !matches!(glue, Callback(_)) => text(&items.iter().map(|(_, item)| string(item)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("implode", [path, glue]) => text(&items.iter().map(|entry| string(&part(Some(path), entry)?)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("reverse", []) => Array(items.iter().rev().cloned().collect()),

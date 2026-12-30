@@ -2983,6 +2983,17 @@ pub mod objects {
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The array that a function called by the step gave last, with its kind.
+        static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Notes what kind of array a function gave: its body says it. One without a body is of the test in Rust, whose
+    /// collections are objects already.
+    pub fn answered(body: Option<&super::super::Expr>, value: &Value) {
+        if matches!(value, Array(_)) {
+            let kind = body.map_or(Some(Kind::Plain), |body| kind_of(body, value));
+            ANSWERED.set(Some((value.clone(), kind)));
+        }
     }
 
     /// Notes that the value is a case of this enum.
@@ -3247,7 +3258,9 @@ pub mod objects {
             Expr::Assign(_, value_of) => return kind_of(value_of, value),
             // `(static fn(array $v) => $v)($value)`: the type that the test gives to its value.
             Expr::Invoke(function, given) => {
-                let (Expr::Lambda(params, body), [given]) = (&**function, given.as_slice()) else { return None };
+                let (Expr::Lambda(params, body), [given]) = (&**function, given.as_slice()) else {
+                    return ANSWERED.take().filter(|(answer, _)| answer == value)?.1;
+                };
                 let ([param], Expr::Variable(named)) = (params.as_slice(), &**body) else { return None };
                 if param.name != *named {
                     return None;
