@@ -143,6 +143,27 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             Some(Null)
         }
         (facades::CONNECTION, "getDatabaseName", []) => Some(database_name()?),
+        (MESSAGE, "to" | "cc" | "bcc", [addresses]) => {
+            let more = match addresses {
+                Array(items) => items.iter().map(|(_, address)| address.clone()).collect(),
+                address => vec![address.clone()],
+            };
+            if more.iter().any(|address| !matches!(address, Text(_))) {
+                return Err("needs PHP (an address of a message that is not a text)".into());
+            }
+            let known = array_items(property(&properties, name).clone()).into_iter().map(|(_, address)| address);
+            set_property(target, name, list_of(known.chain(more)));
+            Some(target.clone())
+        }
+        (MESSAGE, "subject", [subject]) => {
+            set_property(target, name, subject.clone());
+            Some(target.clone())
+        }
+        (MAILER, "getSymfonyTransport", []) => Some(object(TRANSPORT, Vec::new())),
+        (TRANSPORT, "messages", []) => Some(list_of(STATE.with_borrow(|state| state.mails.clone()))),
+        (SENT, "getOriginalMessage", []) => Some(target.clone()),
+        (SENT, "getTo" | "getCc", []) => Some(property(&properties, name).clone()),
+        (ADDRESS, "getAddress", []) => Some(property(&properties, "address").clone()),
         (VALIDATOR, "fails", []) => Some(Bool(!array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "passes", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "errors" | "messages", []) => Some(object(ERRORS, vec![("errors".into(), property(&properties, "errors").clone())])),
@@ -154,6 +175,41 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (ERRORS, "isEmpty", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
         _ => None,
     })
+}
+
+const MESSAGE: &str = "Illuminate\\Mail\\Message";
+const MAILER: &str = "Illuminate\\Mail\\Mailer";
+const TRANSPORT: &str = "Illuminate\\Mail\\Transport\\ArrayTransport";
+const SENT: &str = "Symfony\\Component\\Mailer\\SentMessage";
+const ADDRESS: &str = "Symfony\\Component\\Mime\\Address";
+
+/// `Mail::raw($text, fn ($message) => ...)` without a fake, and what its transport got. The helper `Mail::deliver` of
+/// the project gives the message [to, cc, bcc, subject, text] to the application in Rust, and answers the [to, cc] that
+/// went out, or null for a message that it kept.
+#[cfg(not(php_application))]
+pub fn mail(name: &str, args: &[Value]) -> Result<Value> {
+    match (name, args) {
+        ("mailer", []) => Ok(object(MAILER, Vec::new())),
+        ("raw", [body, write @ Callback(_)]) => {
+            let parts = ["to", "cc", "bcc"].map(|part| (part.to_owned(), list![]));
+            let message = object(MESSAGE, parts.into_iter().chain([("subject".to_owned(), text(""))]).collect());
+            invoke(write, vec![message.clone()])?;
+            let written = plain_object(&message).map(|(_, written)| written).unwrap_or_default();
+            let given = written.into_iter().chain([("text".to_owned(), body.clone())]).map(|(part, value)| (text(&part), value)).collect();
+            let deliver = helper("Mail::deliver").ok_or("needs PHP (Mail::raw() without a helper Mail::deliver)")?;
+            let went = deliver(vec![Array(given)])?;
+            if went != Null {
+                let addresses = |part: &str| {
+                    let listed = array_items(went.plain_entry(&text(part)).cloned().unwrap_or(list![]));
+                    list_of(listed.into_iter().map(|(_, address)| object(ADDRESS, vec![("address".into(), address)])))
+                };
+                let sent = object(SENT, vec![("getTo".into(), addresses("to")), ("getCc".into(), addresses("cc"))]);
+                STATE.with_borrow_mut(|state| state.mails.push(sent));
+            }
+            Ok(Null)
+        }
+        _ => Err(format!("needs PHP (Mail::{name}() with these arguments)").into()),
+    }
 }
 
 /// `$this->seed(RolesSeeder::class)`: the seeder of the application in Rust, a function that has the name of the class.

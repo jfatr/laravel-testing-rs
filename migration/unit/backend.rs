@@ -1228,6 +1228,8 @@ pub mod rust_backend {
         pub pivots: Vec<(Value, String, Value)>,
         /// What once() answered: the closure with the variables that it sees, and its value.
         pub once: Vec<(String, Value)>,
+        /// What Mail::raw() sent without a fake.
+        pub mails: Vec<Value>,
     }
 
     /// A folder that goes when the case ends.
@@ -7271,6 +7273,8 @@ pub mod rust_backend {
             }
             // The application in Rust sends its mail, notifications and jobs through laravel-rust's
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Mail", "raw" | "mailer", _) if FAKES.with_borrow(|fakes| fakes.mail.is_none()) && helper("Mail::deliver").is_some() => forms::mail(name, &args)?,
             ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(short(class), name, &args)?,
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]), rest.get(1).unwrap_or(&text("sanctum")))?;
