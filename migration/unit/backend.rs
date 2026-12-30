@@ -4885,6 +4885,8 @@ pub mod rust_backend {
         name: String,
         /// The class or type written before it, the last one of several.
         kind: String,
+        /// The whole type, in lower case and as a union: `?int` is `null|int`.
+        written: String,
         default: Option<Expr>,
         variadic: bool,
     }
@@ -5478,6 +5480,7 @@ pub mod rust_backend {
             let mut params = Vec::new();
             let mut variadic = false;
             let mut kind = String::new();
+            let mut written = String::new();
             loop {
                 match self.peek().cloned() {
                     Some(Token::Symbol(")")) => {
@@ -5487,13 +5490,18 @@ pub mod rust_backend {
                     Some(Token::Variable(name)) => {
                         self.at += 1;
                         let default = if self.eat("=") { Some(self.ternary()?) } else { None };
-                        params.push(Param { name, kind: std::mem::take(&mut kind), default, variadic });
+                        params.push(Param { name, kind: std::mem::take(&mut kind), written: std::mem::take(&mut written), default, variadic });
                         variadic = false;
                         continue;
                     }
                     Some(Token::Symbol("...")) => variadic = true,
-                    Some(Token::Name(name)) => kind = name,
-                    Some(Token::Symbol("?" | "," | "|" | "&")) => {}
+                    Some(Token::Name(name)) => {
+                        written.push_str(&name.to_ascii_lowercase());
+                        kind = name;
+                    }
+                    Some(Token::Symbol("?")) => written.push_str("null|"),
+                    Some(Token::Symbol(symbol @ ("|" | "&"))) => written.push_str(symbol),
+                    Some(Token::Symbol(",")) => {}
                     _ => return Err("an arrow function's parameters".into()),
                 }
                 self.at += 1;
@@ -6014,7 +6022,7 @@ pub mod rust_backend {
             if !is_list || model(&items).is_some() {
                 return Ok(None);
             }
-            let item = Param { name: "__item".into(), kind: String::new(), default: None, variadic: false };
+            let item = Param { name: "__item".into(), kind: String::new(), written: String::new(), default: None, variadic: false };
             let function = Expr::Lambda(vec![item], Box::new(member(Box::new(Expr::Variable("__item".into())))));
             self.eval(&Expr::Method(Box::new(Expr::Literal(items)), method.clone(), vec![function], false)).map(Some)
         }
@@ -7192,7 +7200,7 @@ pub mod rust_backend {
 
     /// The function that `strlen(...)`, `$user->notify(...)` or `Str::upper(...)` gives.
     fn callable(call: impl FnOnce(Vec<Expr>) -> Expr) -> Value {
-        let given = Param { name: "given".into(), kind: String::new(), default: None, variadic: true };
+        let given = Param { name: "given".into(), kind: String::new(), written: String::new(), default: None, variadic: true };
         let body = call(vec![Expr::Call("...".into(), vec![Expr::Variable("given".into())])]);
         STATE.with_borrow_mut(|state| {
             state.closures.push(Closure { params: vec![given], body, captured: Vec::new() });
@@ -7206,6 +7214,31 @@ pub mod rust_backend {
         return data::objects::opened(&value);
         #[cfg(not(rust_data))]
         value
+    }
+
+    /// What a parameter of the types of PHP gets: an integer is a float for `float`. PHP changes other values too, or
+    /// throws for them, as the file declares strict types or not, which the step doesn't say.
+    fn typed(param: &Param, value: Value) -> Result<Value> {
+        let types: Vec<&str> = param.written.split('|').collect();
+        if !types.iter().all(|kind| matches!(*kind, "null" | "int" | "float" | "string" | "bool" | "array")) {
+            return Ok(value);
+        }
+        let own = match &value {
+            Null => "null",
+            Bool(_) => "bool",
+            Int(_) => "int",
+            Float(_) => "float",
+            Text(_) => "string",
+            Array(_) => "array",
+            _ => return Ok(value),
+        };
+        if types.contains(&own) || value == Null && matches!(param.default, Some(Expr::Literal(Null))) {
+            return Ok(value);
+        }
+        match value {
+            Int(number) if types.contains(&"float") => Ok(Float(number as f64)),
+            value => Err(format!("needs PHP (${} gets {}, and it is of type {})", param.name, shown(&value), param.written).into()),
+        }
     }
 
     /// What a function gives, and what its first parameter is when it ends.
@@ -7225,14 +7258,14 @@ pub mod rust_backend {
         let mut args = args.into_iter();
         for param in &closure.params {
             let value = if param.variadic {
-                Array(args.by_ref().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
+                Array(args.by_ref().enumerate().map(|(index, value)| Ok((Int(index as i64), typed(param, value)?))).collect::<Result<_>>()?)
             } else {
                 match (args.next(), &param.default) {
                     // `fn (stdClass $row) => $row->total`: a row of the query builder, which is an array here.
                     (Some(Array(row)), _) if param.kind.trim_start_matches(['?', '\\']) == "stdClass" && row.iter().all(|(name, _)| matches!(name, Text(_))) => {
                         object("stdClass", row.into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)
                     }
-                    (Some(value), _) => value,
+                    (Some(value), _) => typed(param, value)?,
                     (None, Some(default)) => Scope { locals: closure.captured.clone() }.eval(default)?,
                     (None, None) => return Err(format!("${} is not given to the arrow function", param.name).into()),
                 }

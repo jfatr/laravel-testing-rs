@@ -1244,6 +1244,38 @@ fn laravel_values_answer_as_theirs() {
     assert_eq!(minutes.unwrap(), Float(1.5));
 }
 
+/// What PHP 8.4 with the Laravel of php/vendor gave for each, written as JSON, and None where the evaluator has to say
+/// that it needs PHP: a wrong answer would pass or fail a test for nothing.
+#[test]
+fn laravel_answers_as_recorded() {
+    let wrong: Vec<String> = RECORDED
+        .iter()
+        .filter_map(|(code, expected)| {
+            let given = rust_backend::php(&format!("json_encode({code})"), vec![]);
+            let right = match (&given, expected) {
+                (Ok(given), Some(expected)) => *given == text(expected),
+                (Err(_), None) => true,
+                _ => false,
+            };
+            (!right).then(|| format!("{code}: {expected:?}, not {given:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const RECORDED: &[(&str, Option<&str>)] = &[
+    // The type of a parameter: an integer is a float for one, and other values depend on strict_types.
+    ("is_float((fn (float $a) => $a)(2))", Some("true")),
+    ("(fn (?int $a) => $a)(null)", Some("null")),
+    ("(fn (int|string $a) => $a)('9')", Some(r#""9""#)),
+    ("(fn (int $a = null) => $a)(null)", Some("null")),
+    ("(fn (int $a) => $a)('9')", None),
+    ("(fn (int $a) => $a)(null)", None),
+    ("(fn (string $a) => $a)(9)", None),
+    ("(fn (string ...$a) => $a)(9)", None),
+    ("(fn (array $a) => $a)('x')", None),
+];
+
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
 #[test]
 fn an_increment_within_an_expression_needs_php() {
