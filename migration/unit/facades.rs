@@ -560,7 +560,7 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
         ("assertReportedCount", [count]) => if Int(all.len() as i64) == *count { Ok(Null) } else { failed(format!("The total number of exceptions reported was {} instead of {}.", all.len(), shown(count))) },
         ("assertReported" | "assertNotReported", [wanted]) => {
             let class = match wanted {
-                Callback(id) => id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index)?.params.first().map(|param| param.kind.clone()))).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
+                Callback(id) => first_type(*id).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
                 class => string(class)?,
             };
             let (mut found, mut unclear) = (false, None);

@@ -689,8 +689,8 @@ pub fn notices(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let typed;
     let args = match (name, args) {
         ("assertSentTo" | "assertNotSentTo", [notifiable, filter @ Callback(id)]) => {
-            let class = id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index).and_then(|closure| closure.params.first()).map(|param| text(param.kind.trim_start_matches('\\')))));
-            typed = [notifiable.clone(), class.ok_or_else(|| format!("needs PHP (Notification::{name}() with a callable without a type)"))?, filter.clone()];
+            let class = first_type(*id).ok_or_else(|| format!("needs PHP (Notification::{name}() with a callable without a type)"))?;
+            typed = [notifiable.clone(), text(class.trim_start_matches('\\')), filter.clone()];
             typed.as_slice()
         }
         _ => args,

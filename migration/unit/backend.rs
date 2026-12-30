@@ -8766,6 +8766,13 @@ pub mod rust_backend {
         })
     }
 
+    /// The type of the first parameter of a function of the test, as it is written.
+    #[cfg(rust_data)]
+    fn first_type(id: usize) -> Option<String> {
+        let index = id.checked_sub(CLOSURES)?;
+        STATE.with_borrow(|state| state.closures.get(index)?.params.first().map(|param| param.kind.clone()))
+    }
+
     /// The function that `strlen(...)`, `$user->notify(...)` or `Str::upper(...)` gives.
     fn callable(call: impl FnOnce(Vec<Expr>) -> Expr) -> Value {
         let given = Param { name: "given".into(), kind: String::new(), written: String::new(), default: None, variadic: true, by_reference: false };
@@ -11131,9 +11138,9 @@ pub mod rust_backend {
         // `assertPushed(fn (SendInvoiceJob $job) => ...)`: the class is the type of the parameter.
         let typed;
         let args = match args {
-            [filter @ Callback(id)] => match id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index).and_then(|closure| closure.params.first()).map(|param| text(param.kind.trim_start_matches('\\'))))) {
+            [filter @ Callback(id)] => match first_type(*id) {
                 Some(class) => {
-                    typed = [class, filter.clone()];
+                    typed = [text(class.trim_start_matches('\\')), filter.clone()];
                     typed.as_slice()
                 }
                 None => args,
