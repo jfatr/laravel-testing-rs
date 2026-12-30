@@ -441,8 +441,14 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (short(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
+        ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
+        ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         ("stdClass", []) => object("stdClass", Vec::new()),
+        // What an agent of laravel/ai asks a tool for: the tool is the application's.
+        ("Request", asked) if class.trim_start_matches('\\') == "Laravel\\Ai\\Tools\\Request" && asked.len() <= 1 => {
+            object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
+        }
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
             None => return Ok(None),
@@ -797,6 +803,27 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 }
 
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
+const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+
+/// `==` with the numbers no further apart than the delta, at every depth. PHPUnit compares two texts as texts.
+fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
+    let number = |value: &Value| match value {
+        Int(_) | Float(_) => value.number().ok(),
+        Text(text) => std::str::from_utf8(text).ok().and_then(|text| text.trim().parse::<f64>().ok()).filter(|number| number.is_finite()),
+        _ => None,
+    };
+    match (a, b) {
+        (Array(items), Array(others)) if items.len() == others.len() => items.iter().try_fold(true, |same, (key, item)| {
+            let other = others.iter().find(|(name, _)| name == key).map(|(_, other)| near(item, other, delta));
+            Ok(same && other.transpose()?.unwrap_or(false))
+        }),
+        (Text(_), Text(_)) => equal(a, b),
+        _ => match (number(a), number(b)) {
+            (Some(one), Some(other)) => Ok((one - other).abs() <= delta || equal(a, b)?),
+            _ => equal(a, b),
+        },
+    }
+}
 
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
 fn canonical(value: &Value) -> Value {
@@ -813,6 +840,17 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     Ok(Some(match class {
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
+        EQUAL => match (name, args) {
+            ("evaluate", [value, rest @ ..]) => {
+                let (wanted, delta) = (property(properties, "wanted"), property(properties, "delta").number()?);
+                let holds = near(wanted, value, delta)?;
+                if !holds && !rest.get(1).is_some_and(Value::truthy) {
+                    return failed(format!("{} is not equal to {}", shown(value), shown(wanted)));
+                }
+                Bool(holds)
+            }
+            _ => return Ok(None),
+        },
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
