@@ -9,6 +9,18 @@ pub use runtime::page_host;
 use runtime::{Application, Value};
 use std::{cell::RefCell, marker::PhantomData, path::Path, rc::Rc};
 
+/// Held while a process starts that other cases of this one may outlive.
+///
+/// macOS has no pipe that is closed on `exec` from the start. A process that starts at that moment gets the pipes
+/// of the other, and the case of a PHP process that stopped would wait for its answer as long as a browser has them.
+#[doc(hidden)]
+pub fn starting() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A test or PHP adapter error.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

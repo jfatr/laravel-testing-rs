@@ -1,6 +1,57 @@
 /// How often an assertion looks at the page again. Playwright's Rust client waits 100 ms.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// How long an assertion of a page waits: `pest()->browser()->timeout()` of the project, or Pest's 5 seconds.
+static WAIT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
+
+/// Every translated case of a project with its own limit begins here.
+#[doc(hidden)]
+pub fn set_wait_limit(milliseconds: u64) {
+    WAIT_LIMIT.store(milliseconds, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn wait_limit() -> std::time::Duration {
+    std::time::Duration::from_millis(WAIT_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `Playwright::usingTimeout()`: another limit until this value goes.
+#[doc(hidden)]
+#[must_use]
+pub struct Limited(u64);
+
+#[doc(hidden)]
+pub fn limit_waits(milliseconds: u64) -> Limited {
+    Limited(WAIT_LIMIT.swap(milliseconds, std::sync::atomic::Ordering::Relaxed))
+}
+
+impl Drop for Limited {
+    fn drop(&mut self) {
+        set_wait_limit(self.0);
+    }
+}
+
+/// `Page::assert_path` of laravel-browser, with the limit of the project.
+#[doc(hidden)]
+pub async fn assert_path_within_limit(page: &laravel_browser::Page, path: &str) {
+    let deadline = std::time::Instant::now() + wait_limit();
+    loop {
+        let url = page.url();
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+        let at = rest.find('/').map_or("/", |start| &rest[start..]);
+        let at = at.split(['?', '#']).next().unwrap_or_default();
+        if at == path {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Expected page path to be '{path}', but the URL was '{url}' after {:?}",
+            wait_limit()
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// The URL of a relative path of the configured frontend.
 pub(crate) fn frontend_target(path: &str) -> String {
     let base = std::env::var("PEST_FRONTEND_URL")
@@ -37,7 +88,7 @@ impl crate::TestApp {
             // Pest retries failed expectations, including transient duplicate
             // matches while a toast and the final status share their text.
             // Keep the strict locator and a single deadline for all attempts.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + wait_limit();
             loop {
                 let check = laravel_browser::playwright_rs::expect(handle.locator(target.as_str()))
                     .with_timeout(deadline.saturating_duration_since(std::time::Instant::now()))

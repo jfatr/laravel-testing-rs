@@ -337,7 +337,7 @@ SOURCE;
         [$bad,$code] = translatePest(str_replace('/shop?tab=1',$url,$scenario));
         check($bad['review']===1 && $code==='','invalid browser navigation');
     }
-    foreach (['assertEnabled("ambiguous")','wait(-1)','wait($delay)','assertVisible("ambiguous")','assertMissing("@name")','navigate($url)','unknown()'] as $action) {
+    foreach (['wait(-1)','wait($delay)','navigate($url)','unknown()'] as $action) {
         [$bad,$code] = translatePest(str_replace("assertMissing('#pending')",$action,$scenario));
         check($bad['review']===1 && $code==='','partial browser scenario');
     }
@@ -410,6 +410,7 @@ SOURCE);
 }
 
 require __DIR__.'/unit/tidy-test.php';
+require __DIR__.'/unit/rust-data-test.php';
 
 // Public fixtures use separate Composer projects for Laravel and PHPUnit.
 if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {

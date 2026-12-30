@@ -77,7 +77,7 @@ suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
 grep -q '33 passed, 0 skipped, 0 failed of 33 cases' data.log
-grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' data.log
+grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
 mv factory.php app/database/factories/UserFactory.php
@@ -90,7 +90,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '20 passed, 0 skipped, 22 failed of 42 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '20 passed, 0 skipped, 23 failed of 43 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # A case whose connection the server closes has lost its rows: it fails, though it finds none.
 cp lost/ClosedConnectionTest.php app/tests/Feature/
@@ -99,9 +99,9 @@ export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 43 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 44 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
-found 22 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+found 23 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"

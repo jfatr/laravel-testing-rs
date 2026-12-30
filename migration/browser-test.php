@@ -333,7 +333,7 @@ check(!$helpers['review'] && $helpers['cases'][0]['assertions']===2 &&
     str_contains($generated,'page.assert_path(&browser_string('),'button delay, numeric text and named route');
 [$smoke,$generated]=translatePest('<?php test("smoke",function(){ $page=visit("/"); $page->assertNoSmoke(); });');
 check(!$smoke['review'] && $smoke['cases'][0]['assertions']===2 &&
-    str_contains($generated,'browser_check_document(&page, true, true)'), 'smoke checks both event lists');
+    str_contains($generated,'browser_check_document(&page, true, true, '), 'smoke checks both event lists');
 
 [$conditions,$generated]=translatePest(<<<'SOURCE'
 <?php

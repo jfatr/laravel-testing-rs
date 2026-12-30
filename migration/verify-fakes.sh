@@ -293,10 +293,10 @@ for detail in '0 passed; 3 failed' 'expected 1 but saw 2' 'wrong count for push'
     grep -q "$detail" "$dest/errors" || { cat "$dest/errors"; exit 1; }
 done
 sed 's/assertSendCalled(0)/assertOtherCalled(0)/' "$dest/counters.php" > "$dest/extra.php"
-status=0
-php migration/unit.php "$dest/extra.php" "$dest/extra" "$dest/recorder.php" || status=$?
-test "$status" = 2
-grep -q 'unsupported assertOtherCalled' "$dest/extra/report.json"
+# What isn't a plain count runs in PHP with everything that it does.
+compile_counters extra
+if "$dest/extra/run" > "$dest/errors" 2>&1; then exit 1; fi
+grep -q '1 passed; 1 failed' "$dest/errors"
 echo '// changed' >> "$dest/recorder.php"
 if "$dest/counters/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q 'Counter source changed' "$dest/errors"

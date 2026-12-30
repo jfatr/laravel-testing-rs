@@ -4,8 +4,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Writes an empty factories file, where runner/factories.php writes the application's.
-const PHP: &str = "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n";
+/// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument.
+const PHP: &str = r#"#!/bin/sh
+for last; do :; done
+case "$1" in
+    *factories.php) : > "$last" ;;
+    *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
+    *models.php) mkdir -p "$last" ;;
+esac
+"#;
 
 /// Stands for `cargo test --exact NAMES`: says that it started, waits up to 3 s for the file
 /// $WAIT_FOR, as a build of the dependencies does, and only then reads the tests, as rustc does.

@@ -19,6 +19,23 @@ final class Project
         }
     }
 
+    // The hooks of the folders of this test, from the files of LARAVEL_TEST_BROWSER_HELPERS, in the order of Pest:
+    // before those of the test file.
+    public static function enter(array $folders): void
+    {
+        foreach ($folders as $folder) foreach (Registry::$folderHooks[$folder] ?? throw new \Error('The case does not have the hooks of its folder: translate again') as [$when,$hook]) {
+            $hook = (new \ReflectionFunction($hook))->isStatic() ? $hook : \Closure::bind($hook,context(),context()::class);
+            if ($when==='beforeEach') $hook();
+            else Registry::$leaving[] = $hook;
+        }
+    }
+
+    // Once: Rust asks for it before the afterEach() of the test file, and the teardown for a file that has none.
+    public static function leave(): void
+    {
+        while ($hook = array_shift(Registry::$leaving)) $hook();
+    }
+
     // A method of the test case, whatever its visibility: this one, and not one that overrides it, when $class says so.
     // The binding calls it, with the types as strict as in the file of the test.
     public static function method(?string $class,string $name): \Closure
@@ -26,6 +43,12 @@ final class Project
         // What a trait gives to the test case is of the class of the test case.
         $method = new \ReflectionMethod($class===null || trait_exists($class) ? context() : $class,$name);
         return $method->getClosure($method->isStatic() ? null : context());
+    }
+
+    // A static method that only its class or those that extend it may call.
+    public static function shared(string $class,string $name): \Closure
+    {
+        return (new \ReflectionMethod($class,$name))->getClosure();
     }
 
     // A private property of a class of the test case, which only that class can see.

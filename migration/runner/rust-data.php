@@ -13,6 +13,9 @@ final class NeedsPhp extends \RuntimeException {}
 
 final class RustData
 {
+    private const LISTENS = '/::(?:creating|created|saving|saved|observe|withoutEvents|flushEventListeners|unsetEventDispatcher|listen)\(|\bEvent::|DB::(?:enableQueryLog|listen)|expectsDatabaseQueryCount/';
+    /** The factories that the test keeps: their code and its values. */
+    private static ?\WeakMap $later = null;
     /** @var resource|\Socket|null */
     private static $socket = null;
     private static ?\PDO $lent = null;
@@ -39,8 +42,8 @@ final class RustData
         $step = $code;
         if (self::$off) return null;
         // From here on the case hears its models itself, or stops hearing them.
-        if (preg_match('/::(?:creating|created|saving|saved|observe|withoutEvents|flushEventListeners|unsetEventDispatcher|listen)\(|\bEvent::|DB::(?:enableQueryLog|listen)|expectsDatabaseQueryCount/',$code)) {
-            self::$changed = app();
+        if (preg_match(self::LISTENS,$code)) {
+            self::heard();
             return null;
         }
         if (!preg_match('/^\\\\?([\w\\\\]+)::factory\(.*->(?:create|createOne|createMany)\([^()]*(?:\([^()]*\)[^()]*)*\)$/s',$code,$match)) return null;
@@ -105,38 +108,237 @@ final class RustData
     public static function inside(string $php, bool $strict, bool $whole): string
     {
         if (!str_contains($php,'::factory(')) return $php;
-        $tokens = \PhpToken::tokenize('<?php '.$php);
-        array_shift($tokens);
+        return self::steps(self::tokens($php),$strict,$whole,false);
+    }
+
+    /**
+     * A step of a browser test, which Rust asks for by its number: its code, with what makes rows or asks about them
+     * as steps that Rust can do. A factory that the test keeps in a variable makes its rows in a later step.
+     */
+    public static function binding(string $php, bool $strict): string
+    {
+        // Its last argument is always there.
+        if ($php==='databaseHas($args[0],$args[1],$args[2])') return 'testingStep(2,$args)';
+        if ($php==='databaseQuery($args[0],$args[1])->count()') return 'testingStep(3,$args)';
+        if (preg_match(self::LISTENS,$php)) return '\PestRustUnit\rowsHeard(static fn()=>'.$php.')';
+        if (!preg_match('/::factory\(|->create(?:One|Many)?\(|->(?:count|exists|doesntExist|value|sum|max|min)\(/',$php)) return $php;
+        $tokens = self::joined(self::tokens($php));
+        $code = implode('',array_map(strval(...),$tokens));
+        [$asked,$values] = self::marked($tokens) ?? ['',[]];
+        if (self::asks($asked))
+            return '\PestRustUnit\rowsOf(20,['.var_export($asked,true).','.($strict ? 'true' : 'false').($values ? ','.implode(',',$values) : '').'],static fn()=>'.$code.')';
+        return self::steps($tokens,$strict,false,!str_contains($php,'new class'));
+    }
+
+    /** The classes of the tests, such as the TestCase, give the rows that their methods make to Rust as they are loaded. */
+    public static function helpers(string $root): void
+    {
+        $loader = require_once $root.'/vendor/autoload.php';
+        $loader = $loader instanceof \Composer\Autoload\ClassLoader ? $loader : array_values(\Composer\Autoload\ClassLoader::getRegisteredLoaders())[0];
+        $tests = realpath($root).'/tests/';
+        spl_autoload_register(static function (string $class) use ($loader,$tests): void {
+            $file = $loader->findFile($class);
+            if (!$file || !($file = realpath($file)) || !str_starts_with($file,$tests)) return;
+            $source = (string)file_get_contents($file);
+            if (!str_contains($source,'::factory(') || ($code = self::declared($source))===$source) return;
+            require_once __DIR__.'/patched.php';
+            PatchedSource::load($file,$code);
+        },true,true);
+    }
+
+    /** A file of classes, whose factories are steps for Rust, on the same lines. */
+    public static function declared(string $source): string
+    {
+        $tokens = \PhpToken::tokenize($source);
+        [$namespace,$uses,$depth,$strict] = ['',[],0,false];
+        for ($i = 0; $token = $tokens[$i] ?? null; $i++) {
+            if ($token->text==='{' || $token->is([T_CURLY_OPEN,T_DOLLAR_OPEN_CURLY_BRACES])) $depth++;
+            elseif ($token->text==='}') $depth--;
+            if ($depth || !$token->is([T_NAMESPACE,T_USE,T_DECLARE])) continue;
+            for ($end = $i, $words = []; !in_array($tokens[++$end]->text ?? ';',[';','{'],true);) if (!$tokens[$end]->isIgnorable()) $words[] = $tokens[$end]->text;
+            if ($token->is(T_DECLARE)) $strict = $strict || implode('',$words)==='(strict_types=1)';
+            // One namespace for a file, without groups, functions or constants among its names.
+            elseif ($tokens[$end]->text==='{') return $source;
+            elseif ($token->is(T_NAMESPACE)) $namespace = '\\'.$words[0];
+            elseif (!in_array($words[0],['function','const'],true)) foreach (explode(',',implode(' ',$words)) as $one) {
+                [$name,$short] = [...explode(' as ',trim($one)),null];
+                $uses[strtolower($short ?? substr(strrchr('\\'.$name,'\\'),1))] = '\\'.ltrim($name,'\\');
+            }
+            $i = $end;
+        }
+        $full = static function (string $name) use ($namespace,$uses): string {
+            [$first,$rest] = [...explode('\\',$name,2),null];
+            return ($uses[strtolower($first)] ?? "$namespace\\$first").($rest===null ? '' : "\\$rest");
+        };
+        $out = '';
+        for ($i = 0; $token = $tokens[$i] ?? null; $i++) {
+            $made = $token->is([T_STRING,T_NAME_QUALIFIED,T_NAME_FULLY_QUALIFIED]) && ($tokens[$i+1] ?? null)?->text==='::' && $tokens[$i+2]->text==='factory' && !in_array($token->text,['self','static','parent'],true) ? self::named($tokens,$i,$full) : null;
+            if (!$made) {
+                $out .= $token->text;
+                continue;
+            }
+            [$end,$code,$values] = $made;
+            $own = implode('',array_map(strval(...),array_slice($tokens,$i,$end-$i)));
+            $out .= '\PestRustUnit\RustData::made('.var_export($code,true).',['.implode(',',$values).'],'.($strict ? 'true' : 'false').',fn()=>'.$own.')';
+            $i = $end-1;
+        }
+        return $out;
+    }
+
+    /** chain() for the code of a class: with whole names, and its properties as values. */
+    private static function named(array $tokens, int $from, \Closure $full): ?array
+    {
+        // Until the end of the statement, or of what has it as an argument.
+        [$part,$ends,$depth] = [[],[],0];
+        for ($i = $from; $token = $tokens[$i] ?? null; $i++) {
+            if (in_array($token->text,['(','[','{'],true)) $depth++;
+            if (in_array($token->text,[')',']','}'],true) && --$depth<0 || $depth===0 && in_array($token->text,[';',','],true)) break;
+            $next = $tokens[$i+1] ?? null;
+            $before = $part ? end($part)->text : '';
+            if ($token->is(T_WHITESPACE)) $one = new \PhpToken(T_WHITESPACE,' ');
+            elseif ($token->is([T_STRING,T_NAME_QUALIFIED]) && $next?->text==='::' && !in_array($before,['->','?->','::'],true)) {
+                if (in_array($token->text,['self','static','parent'],true)) return null;
+                $one = new \PhpToken(T_NAME_FULLY_QUALIFIED,$full($token->text));
+            } elseif ($token->is(T_STRING) && $next?->text==='(' && !in_array($before,['->','?->','::'],true)) {
+                if (!function_exists($token->text)) return null;
+                $one = new \PhpToken(T_NAME_FULLY_QUALIFIED,'\\'.$token->text);
+            } elseif ($token->is(T_STRING) && !in_array($before,['->','?->','::'],true) && !in_array(strtolower($token->text),['true','false','null'],true) && $next?->text!==':') return null;
+            elseif ($token->text==='$this') {
+                // A method of the test case is PHP's.
+                if ($next?->text!=='->' || !$tokens[$i+2]->is(T_STRING) || ($tokens[$i+3] ?? null)?->text==='(') return null;
+                $one = new \PhpToken(T_VARIABLE,'$this->'.$tokens[$i+2]->text);
+                $i += 2;
+            } else $one = $token;
+            $part[] = $one;
+            $ends[] = $i+1;
+        }
+        $made = self::chain($part,0,false);
+        return $made && $made[3] ? [$ends[$made[0]-1],$made[1],$made[2]] : null;
+    }
+
+    /** rowsMade(), when a case has it: a class of the tests can make rows before. */
+    public static function made(string $code, array $args, bool $strict, \Closure $php): mixed
+    {
+        return function_exists('PestRustUnit\\rowsMade') ? rowsMade($code,$args,$strict,$php) : $php();
+    }
+
+    /** @return list<\PhpToken> */
+    private static function tokens(string $php): array
+    {
+        return array_slice(\PhpToken::tokenize('<?php '.$php),1);
+    }
+
+    /** `(Issue::factory()->open())->create()` without the parentheses, which change nothing. */
+    private static function joined(array $tokens): array
+    {
+        for ($i = 0; $i<count($tokens); $i++) {
+            if ($tokens[$i]->text!=='(' || !($tokens[$i+1] ?? null)?->is(T_NAME_FULLY_QUALIFIED) || ($tokens[$i+2] ?? null)?->text!=='::'
+                || ($tokens[$i-1] ?? null)?->is([T_STRING,T_VARIABLE,T_NAME_FULLY_QUALIFIED,T_FN,T_FUNCTION,T_STATIC,T_MATCH,T_ISSET,T_EMPTY,')',']','}'])) continue;
+            $depth = 0;
+            for ($end = $i+1; $token = $tokens[$end] ?? null; $end++) {
+                if (in_array($token->text,['(','[','{'],true)) $depth++;
+                elseif (in_array($token->text,[')',']','}'],true) && --$depth<0) break;
+                elseif ($depth===0 && !self::links($token)) continue 2;
+            }
+            if (($tokens[$end+1] ?? null)?->text!=='->') continue;
+            unset($tokens[$i],$tokens[$end]);
+            $tokens = array_values($tokens);
+            $i--;
+        }
+        return $tokens;
+    }
+
+    /** Whether a chain of calls goes on with this, outside of the arguments. */
+    private static function links(\PhpToken $token): bool
+    {
+        return $token->is([T_NAME_FULLY_QUALIFIED,T_STRING,T_WHITESPACE]) || in_array($token->text,['::','->','?->','(',')'],true);
+    }
+
+    /** The code with a mark for each of its values, and the values. None for what has variables of its own. */
+    private static function marked(array $tokens): ?array
+    {
+        [$code,$values] = ['',[]];
+        for ($i = 0; $token = $tokens[$i] ?? null; $i++) {
+            if ($token->is(T_VARIABLE)) {
+                if ($token->text!=='$args' || ($tokens[$i+1] ?? null)?->text!=='[' || !$tokens[$i+2]->is(T_LNUMBER)) return null;
+                $values[] = '$args['.$tokens[$i+2]->text.']';
+                $code .= "\1";
+                $i += 3;
+            } elseif ($token->text==='context' && ($tokens[$i+1] ?? null)?->text==='(') {
+                $code .= "\2";
+                $i += 2;
+            } else $code .= $token->text;
+        }
+        return [$code,$values];
+    }
+
+    /** @param bool $kept whether a factory that makes nothing yet can make its rows in another step */
+    private static function steps(array $tokens, bool $strict, bool $whole, bool $kept): string
+    {
         $out = '';
         for ($i = 0; $i<count($tokens); $i++) {
-            if (!$whole && $made = self::chain($tokens,$i)) {
-                [$end,$code,$values] = $made;
-                $own = implode('',array_map(strval(...),array_slice($tokens,$i,$end-$i)));
-                $out .= '\PestRustUnit\rowsMade('.var_export($code,true).',['.implode(',',$values).'],'.($strict ? 'true' : 'false').',static fn()=>'.self::inside($own,$strict,true).')';
+            if (!$whole && $made = self::chain($tokens,$i,$kept)) {
+                [$end,$code,$values,$makes] = $made;
+                $own = array_slice($tokens,$i,$end-$i);
+                $php = self::steps($own,$strict,true,$kept);
+                $out .= $makes ? '\PestRustUnit\rowsMade('.var_export($code,true).',['.implode(',',$values).'],'.($strict ? 'true' : 'false').',static fn()=>'.$php.')'
+                    : '\PestRustUnit\rowsLater('.var_export($code,true).',['.implode(',',$values).'],'.$php.')';
                 $i = $end-1;
                 continue;
             }
-            if ($tokens[$i]->text==='factory') $whole = false;
+            if ($tokens[$i]->text==='factory' || $kept && $whole && $tokens[$i]->text==='->') $whole = false;
             $out .= $tokens[$i]->text;
         }
         return $out;
     }
 
+    /** Remembers the code of a factory: Rust makes its rows when a later step says create(). */
+    public static function later(string $code, array $args, object $factory): void
+    {
+        self::$later ??= new \WeakMap;
+        self::$later[$factory] = [$code,$args];
+    }
+
+    /** The factory of `$factory->create(...)` with its own code. Null for another object, such as a relation. */
+    public static function kept(string $code, array $args): ?array
+    {
+        if (!is_object($args[0]) || !isset(self::$later[$args[0]])) return null;
+        [$own,$given] = self::$later[$args[0]];
+        return [$own.substr($code,1),[...$given,...array_slice($args,1)]];
+    }
+
+    /** The application or the test hears the models from here on. */
+    public static function heard(): void
+    {
+        self::$changed = app();
+    }
+
     /**
-     * The factory that starts at this token: where it ends, its code with a mark for each value, and the values.
+     * The factory that starts at this token: where it ends, its code with a mark for each value, the values, and
+     * whether it makes its rows.
      *
      * @param list<\PhpToken> $tokens
-     * @return array{int, string, list<string>}|null
+     * @return array{int, string, list<string>, bool}|null
      */
-    private static function chain(array $tokens, int $from): ?array
+    private static function chain(array $tokens, int $from, bool $kept): ?array
     {
-        if (!$tokens[$from]->is(T_NAME_FULLY_QUALIFIED) || ($tokens[$from+1] ?? null)?->text!=='::' || $tokens[$from+2]->text!=='factory') return null;
-        [$code,$values,$depth,$method] = ['',[],0,''];
+        $isKept = $kept && $tokens[$from]->text==='$args' && ($tokens[$from+1] ?? null)?->text==='[' && ($tokens[$from+4] ?? null)?->text==='->' && ($tokens[$from-1] ?? null)?->is(['&',T_ELLIPSIS])!==true;
+        if (!$isKept && (!$tokens[$from]->is(T_NAME_FULLY_QUALIFIED) || ($tokens[$from+1] ?? null)?->text!=='::' || $tokens[$from+2]->text!=='factory')) return null;
+        [$code,$values,$depth,$method,$again] = ['',[],0,'',true];
         for ($i = $from; $token = $tokens[$i] ?? null; $i++) {
             $text = $token->text;
             if ($token->is([T_FN,T_FUNCTION,T_MATCH,T_NEW,T_STATIC,T_YIELD,T_INC,T_DEC,T_COMMENT,T_DOC_COMMENT,T_START_HEREDOC,T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG,T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,T_COALESCE,T_ISSET,T_EMPTY,'"','`','='])
-                || $token->is(T_STRING) && in_array(strtolower($text),['self','parent','compact','func_get_args','func_get_arg','func_num_args','get_defined_vars'],true) || $text==='$this' || strlen($text)>1 && str_ends_with($text,'=') && !in_array($text,['==','===','!=','!==','<=','>='],true)) return null;
+                || $token->is(T_STRING) && in_array(strtolower($text),['self','parent','compact','func_get_args','func_get_arg','func_num_args','get_defined_vars'],true) || !$kept && $text==='$this' || strlen($text)>1 && str_ends_with($text,'=') && !in_array($text,['==','===','!=','!==','<=','>='],true)) return null;
+            if ($depth===0 && !self::links($token) && !($isKept && $i===$from)) return null;
             if ($depth===0 && $token->is(T_STRING)) $method = $text;
+            // What another call gives can be another value the next time, and so can a sequence.
+            elseif ($token->is([T_STRING,T_NAME_FULLY_QUALIFIED]) && !in_array($text,['factory','context','count','for','has','state','recycle'],true) && ($tokens[$i+1] ?? null)?->text==='(') $again = false;
+            if (stripos($text,'sequence')!==false) $again = false;
+            // The closure of a step has the test in $this, as context() gives it.
+            if ($text==='$this') {
+                $code .= "\2";
+                continue;
+            }
             if ($token->is(T_VARIABLE)) {
                 if ($text==='$args' && $tokens[$i+1]->text==='[') {
                     $text .= '['.$tokens[$i+2]->text.']';
@@ -156,9 +358,10 @@ final class RustData
             if (in_array($text,['(','[','{'],true)) $depth++;
             if (!in_array($text,[')',']','}'],true) || --$depth>0) continue;
             if ($depth<0) return null;
-            if (in_array($method,['create','createOne','createMany'],true)) return [$i+1,$code,$values];
+            if (in_array($method,['create','createOne','createMany'],true)) return [$i+1,$code,$values,true];
             for ($next = $i+1; ($tokens[$next] ?? null)?->is(T_WHITESPACE);) $next++;
-            if (($tokens[$next] ?? null)?->text!=='->') return null;
+            // What the test itself has can change before the rows are made.
+            if (($tokens[$next] ?? null)?->text!=='->') return $kept && !$isKept && $again && !str_contains($code,"\2") ? [$i+1,$code,$values,false] : null;
         }
         return null;
     }
@@ -600,6 +803,9 @@ final class RustData
                 return 'what the case listens with';
             }
             [$file,$line] = [(string)$code->getFileName(),(int)$code->getStartLine()];
+            // One that the test turned off, `if (! $recording) return;` with a variable that is false now.
+            $guard = $known["guard $file:$line"] ??= is_file($file) && preg_match('/^[^{]*\{\s*if\s*\(\s*!\s*\$(\w+)\s*(?:\)|\|\|[^;{}]*\))\s*\{?\s*return;/s',implode('',array_slice(file($file),$line-1,$code->getEndLine()-$line+1)),$found) ? $found[1] : '';
+            if ($guard!=='' && ($code->getStaticVariables()[$guard] ?? null)===false) continue;
             if ($known["$file:$line"] ??= (static function () use ($own,$file,$line,$code): bool {
                 if (preg_match('~/Testing/|/vendor/(?:pestphp|phpunit)/~',$file)) return true;
                 if (str_starts_with($file,$own[1]) || str_starts_with($file,self::framework())) return false;

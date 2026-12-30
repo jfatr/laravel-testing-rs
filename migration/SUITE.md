@@ -1087,13 +1087,22 @@ test application (`laravel::Application::scope`): a request step goes through
   class of the application is the helpers `Class::set` and `Class::get` (given the value and the
   column); without them, writing or reading that column needs PHP.
 - **Model events.** `factories.php` lists, for each model, the listeners of its events that are
-  the application's code (observers, closures of its models; vendor listeners are left out) and
-  its global scopes (the application's and SoftDeletes). A write runs the helper of each event,
-  `Task::creating`, `Task::saving`, `Task::updating` (given the columns written and the model, and
-  giving the columns back), `Task::created`, `Task::updated`, `Task::saved` (given the model), when
-  the helpers file has it. A listener without one, and a query of a model with global scopes, are
-  noted and not run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: ...);
-  then it failed: ...`, and one that passes passes.
+  the application's code (observers, closures of its models; vendor listeners are left out) with
+  their PHP, and its global scopes (the application's and SoftDeletes). A row that a step writes
+  fires them as Eloquent does: in its order, until the first answer before a write (`false` stops
+  it), with `isDirty()`, `wasChanged()`, `getOriginal()` and what a listener changes in the row,
+  after the transaction for an observer that asks so, and not with `withoutEvents()` or
+  `saveQuietly()`. The helper of an event, `Task::creating`, `Task::saving`, `Task::updating`
+  (given the columns written and the model, and giving the columns back), `Task::created`,
+  `Task::updated`, `Task::saved` (given the model), runs in place of all of them for that event. A
+  listener stops at a class of the application that has no Rust form, and one of the queue doesn't
+  run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: TaskObserver@saving,
+  which stops at ...); then it failed: ...`, and one that passes passes. A step whose
+  row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
+  `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
+  application itself writes has only its own. A listener that the test adds
+  (`Task::creating(fn ...)`) hears the writes of the steps; a step that enters the application needs
+  PHP from then on.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
@@ -1189,10 +1198,35 @@ test application (`laravel::Application::scope`): a request step goes through
   for every job or for a class that isn't a job of `app/` needs PHP. Two differences aren't seen: a
   job that the PHP application gives to `Queue::push()` itself, which `Bus::fake()` doesn't have,
   and one dispatched in a transaction that rolls back, which PHP's fakes have and laravel-rust's
-  don't. A closure in an assertion needs PHP: it reads the PHP mailable or notification, or a job's
-  fields, which the fake doesn't list. `Queue::pushed(Job::class)->count()`,
+  don't. A closure in an assertion of mail may ask who gets it (`$mail->hasTo('ada@example.org')`); what else it reads of
+  the mail, and a closure for notifications, needs PHP: the fake doesn't list it. `Queue::pushed(Job::class)->count()`,
   `Mail::sent(...)->count()` and `Mail::queued(...)->count()`, which the translation counts with,
   are read in a test too; anything else of what those list needs PHP.
+- **Jobs.** A job is an entry of the application, as a request or a command is: `(new SendInvoiceJob($order))->handle(...)`,
+  `SendInvoiceJob::dispatch($order)`, `dispatch_sync(...)` and `Bus::dispatch(...)` run the job of the application in
+  Rust. It is the one whose documentation starts with the PHP class (`/// `SendInvoiceJob`: ...`), or else the one
+  called as it, with or without `Job`; `suite rust` finds them in `src/jobs` when their module is public. Its fields
+  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key).
+  `withFakeQueueInteractions()`, `setJob(new FakeJob)`, `assertReleased()`, `assertFailed()`, `assertFailedWith()`,
+  `assertDeleted()`, `failed(new RuntimeException('...'))`, `uniqueId()`, `$job->tries`, `$job->backoff` and
+  `$job->timeout` work, and the closures of `assertPushed()` read the parameters, the `queue` and the `delay` of the
+  jobs that the fake recorded. What the names don't tell, two helpers do: `SendInvoiceJob::fields` gets what the job
+  in PHP has and gives the fields of the one in Rust, and `SendInvoiceJob::params` the other way round, or null when a
+  job in Rust that stands for two in PHP is of the other. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
+  its own methods. Services given to `handle()` are ignored when they are the container's; a double needs PHP. The
+  job runs without the middleware of the queue, as in PHP, and `Attempt::connection()` is empty.
+- **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
+  `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
+  `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
+  `Notification::assert...` needs an application that sends through `laravel::notification`: with another one the
+  fake records nothing, so the step needs PHP instead of passing.
+- **What the project says.** Three optional helpers tell what the names don't: `Session::headers`, given the user and
+  the address, is what the application reads of the user before the guard; `App::getLocale`, given the headers, is
+  the language of a request; `Server::abilities` is what a token of an MCP server may do.
+- **What stays in PHP.** A test that runs a class of the application itself (`resolve(PriceService::class)->total(...)`,
+  `Money::parse(...)`) tests that class: its form in Rust is another program, so the project names it with a helper
+  (`PriceService->total`, `Money::parse`). A test that reads PHP source, routes or migrations has nothing to test in
+  Rust.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -1287,7 +1321,11 @@ application = "app::testing::configure" # what gives its test application
 tests = ["tests/Browser"]             # the default
 helpers = "tests/rust_helpers.rs"     # as in [rust]
 workers = 4
+# database = "tests_template"         # PostgreSQL: a database already prepared, copied for each case; a new one by default
+# boot = "tests/tenant.php"           # PHP that runs when the application has booted, before its models are read
 ```
+
+`LARAVEL_TEST_JOBS` is how many processes translate the files, up to 8 by default. `1` translates one after another.
 
 ```bash
 cargo laravel-test suite browser php                 # today, with the application in PHP
@@ -1318,15 +1356,15 @@ a PHP process for each step.
 | Step | `migrate` | `suite rust` | `suite browser` |
 | --- | --- | --- | --- |
 | `Model::factory()` with states, `count`, `for`, `has`, `hasTasks`, `forWorkspace`, `hasAttached`, sequences | PHP | evaluator, by the PHP of the factory | the factory of the model in Rust |
-| `create`, `update`, `save`, `refresh`, `fresh`, `delete`, `restore` | PHP | evaluator; events need a helper | the model in Rust, with its observers |
+| `create`, `update`, `save`, `refresh`, `fresh`, `delete`, `restore` | PHP | evaluator, with the observers it can read | the model in Rust, with its observers |
 | Attributes with casts, enums, dates and relations in a text, a selector or a URL | PHP | evaluator, dates in UTC | evaluator, in the application's timezone |
 | Queries, `assertDatabaseHas`, `assertDatabaseCount`, `assertSoftDeleted`, `assertModelMissing` | PHP | evaluator | evaluator |
-| `route()`, `url()` | PHP | needs PHP | the routes of the application in PHP |
+| `route()`, `url()` | PHP | the routes of the application in PHP | the routes of the application in PHP |
 | `actingAs` | PHP | Sanctum | the `web` guard; a page that signs out ends it |
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
-| `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | some | needs PHP |
+| `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | what the section above lists | some |
 | An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in another timezone (`utc()`) | PHP | some | needs PHP |
-| A model whose observer, cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
+| A model whose observer calls a class of the application, or whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
 

@@ -89,12 +89,19 @@ async function run(input, output, place, browsers) {
         await context.exposeBinding('__laravelTestingReport', (source, entry) => { reports.push({frame: source.frame, ...entry}) })
         await context.addInitScript(() => {
             const report = entry => { try { window.__laravelTestingReport(entry) } catch {} }
+            // Where Pest had them before 5.3, and a test of the project can read or take out one.
+            window.__pestBrowser = {jsErrors: [], consoleLogs: []}
             const log = console.log
             console.log = (...args) => {
-                report({kind: 'log', message: args.map(String).join(' ')})
+                const message = args.map(String).join(' ')
+                report({kind: 'log', message})
+                window.__pestBrowser.consoleLogs.push({timestamp: Date.now(), message})
                 log.apply(console, args)
             }
-            window.addEventListener('error', event => report({kind: 'error', message: event.message}))
+            window.addEventListener('error', ({message, filename, lineno, colno}) => {
+                report({kind: 'error', message})
+                window.__pestBrowser.jsErrors.push({message, filename, lineno, colno})
+            })
             window.addEventListener('unhandledrejection', event =>
                 report({kind: 'error', message: event.reason instanceof Error ? event.reason.message : String(event.reason)}))
         })

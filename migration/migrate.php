@@ -5,6 +5,7 @@ use PhpParser\Node\{Expr as E,Scalar as S,Stmt as T,Name,Identifier};
 require_once __DIR__.'/compiler.php';
 require_once __DIR__.'/browser-compiler.php';
 require_once __DIR__.'/pages.php';
+require_once __DIR__.'/project-functions.php';
 require_once __DIR__.'/browser-setup.php';
 require_once __DIR__.'/page-direct.php';
 require_once __DIR__.'/rows.php';
@@ -67,6 +68,7 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
     }
     // A case that serves its application can also hold the page in PHP, as code of the project expects
     // it: what has no Rust for its page runs with the page of `unit --browser-page`.
+    if (getenv('DBG_FIRST')) foreach ($report['cases'] as $row) if ($row['status']==='review') fwrite(STDERR,'FIRST '.$filename.':'.($row['line'] ?? 0).' | '.$row['reason']."\n");
     if (isset($browser) && $browser->served && array_any($report['cases'],static fn($row)=>$row['status']==='review'))
         $code .= pageCases($source,$filename,$pageInputs[1],$preserveInactive,$report);
     if (!$report['cases'] && empty($report['inactive'])) $report['cases'][] = ['status'=>'review','reason'=>'no Pest tests'];
@@ -133,13 +135,13 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     $hosts=BrowserCompiler::declaredHosts();
     $files=array_filter(['bindings.php'=>$bindings,'project.php'=>$hosts ? file_get_contents(__DIR__.'/unit/project.php') : '','strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
         'page.php'=>file_get_contents(__DIR__.'/unit/page.php'),'page-server.php'=>file_get_contents(__DIR__.'/unit/page-server.php'),
-        'page.cjs'=>file_get_contents(__DIR__.'/unit/page.cjs')],'strlen');
+        'page.cjs'=>file_get_contents(__DIR__.'/unit/page.cjs')]+ProjectFunctions::given()->files,'strlen');
     // The wrappers above are the tests. One of an inactive declaration is in the other module.
     $body=preg_replace(['/^#\[test\]\n/m','/^#\[ignore = .*\]\n/m'],'',$body);
     $body=preg_replace('/Application::start_(?:case|isolated)\(/','start_page_case(',$body);
     $start="fn start_page_case(_name: &str) -> Result<Application> {\n    let dir = CaseDirectory::create()?;\n";
     foreach ($files as $name=>$content) $start.='    std::fs::write(dir.0.join("'.$name.'"), '.quoteRs($content).")?;\n";
-    $start.='    let bindings = dir.0.join("bindings.php");'."\n    let mut command = Command::new(\"php\");\n".
+    $start.='    let bindings = dir.0.join("bindings.php");'."\n    let _alone = laravel_testing::starting();\n    let mut command = Command::new(\"php\");\n".
         '    command.env("UNIT_TEST_FILE", '.quoteRs(testFileName($filename)).");\n".
         ($hosts ? '    command.env("UNIT_PAGE_HOSTS", '.quoteRs(json_encode($hosts,JSON_THROW_ON_ERROR)).");\n" : '').
         // The library, and not this module: every file of the suite has one of its own.

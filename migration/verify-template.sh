@@ -990,7 +990,7 @@ class ClassReviewTest extends ReviewContract
     }
 }
 PHP
-sed '/^\[translate\]$/a untranslated = "php"' plain.toml > classes.toml
+perl -pe 's/^\[translate\]\n/$&untranslated = "php"\n/' plain.toml > classes.toml
 if (cd app && vendor/bin/pest "$review" --log-junit ../classes.xml > ../pest.log 2>&1); then exit 1; fi
 if "$bin" laravel-test suite test --config classes.toml --workers 1 "$review" "$contract" > classes.log 2>&1; then exit 1; fi
 grep -q 'never invoked' classes.log || { cat classes.log; exit 1; }
@@ -1058,6 +1058,33 @@ if (cd app && vendor/bin/pest "$review" --fail-on-risky > ../risky-pest.log 2>&1
 if "$bin" laravel-test suite test --config classes.toml --workers 1 "$review" > risky.log 2>&1; then exit 1; fi
 for name in nothing helper; do
     grep -q "FAIL .*RiskyReviewTest.php: $name" risky.log || { cat risky.log; exit 1; }
+done
+
+# A command gets the double of its case, also when the case has a process of its own.
+mkdir -p app/app/Console/Commands
+cat > app/app/Console/Commands/RateCommand.php <<'PHP'
+<?php
+namespace App\Console\Commands;
+class Rates { public function today(): string { return 'the real one'; } }
+class RateCommand extends \Illuminate\Console\Command {
+    protected $signature = 'rate:today';
+    public function handle(Rates $rates): void { $this->line($rates->today()); }
+}
+PHP
+rate=tests/Feature/Own/RateCommandTest.php
+cat > "app/$rate" <<'PHP'
+<?php
+it('gives its double to the command', function () {
+    $this->mock(App\Console\Commands\Rates::class)->shouldReceive('today')->once()->andReturn('the double');
+    $this->artisan('rate:today')->expectsOutput('the double')->assertSuccessful();
+});
+it('gives the service again to the next one', function () {
+    $this->artisan('rate:today')->expectsOutput('the real one')->assertSuccessful();
+});
+PHP
+for name in plain forked; do
+    "$bin" laravel-test suite test --config "$name.toml" --workers 1 "$rate" > rate.log 2>&1 || { cat rate.log; exit 1; }
+    grep -q '2 passed; 0 failed' rate.log || { cat rate.log; exit 1; }
 done
 
 bash "$migration/verify-mock-boundary.sh" "$migration" "$bin"

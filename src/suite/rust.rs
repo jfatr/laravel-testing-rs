@@ -77,8 +77,10 @@ pub(super) const LIB: &str = "//! Written by `cargo laravel-test suite rust`: th
 /// The generated crate's build script.
 const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_backend");
-    println!("cargo::rustc-check-cfg=cfg(rust_backend)");
-    println!("cargo::rustc-check-cfg=cfg(unit_runtime)");
+    println!("cargo:rustc-cfg=rust_data");
+    for name in ["rust_backend", "rust_data", "php_application", "rust_events", "unit_runtime"] {
+        println!("cargo::rustc-check-cfg=cfg({name})");
+    }
     // Without it, any change to the tests reruns this script and recompiles the library, whose
     // migrations then rebuild every test database.
     println!("cargo::rerun-if-changed=build.rs");
@@ -184,21 +186,15 @@ pub(super) fn run(
     fs::create_dir_all(home.join("tests"))?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
-    for name in ["runtime.rs", "testing.rs", "backend.rs"] {
+    for name in ["runtime.rs", "testing.rs", "backend.rs", "language.rs"] {
         write_if_changed(
             &home.join(name),
             &fs::read(suite.asset(&format!("unit/{name}")))?,
         )?;
     }
-    let factories = suite.generated.join("factories.rs");
-    let status = Command::new("php")
-        .current_dir(&suite.root)
-        .arg(suite.asset("runner/factories.php"))
-        .arg(&suite.root)
-        .arg(&factories)
-        .status()?;
-    ensure!(status.success(), "Cannot read the application's factories");
-    write_if_changed(&home.join("factories.rs"), &fs::read(&factories)?)?;
+    // The models of the application in PHP, its factories and what else a step may ask of it.
+    let project = super::browser::Project::of_rust(suite, backend, &home)?;
+    let models = project.write_facts(&home)?;
     let mut signatures = signatures(&suite.root.join("tests"))?;
     signatures.push_str(&php_test_env(&suite.root));
     write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
@@ -217,9 +213,20 @@ pub(super) fn run(
     write_if_changed(&home.join("src/lib.rs"), LIB.as_bytes())?;
 
     let (package, laravel) = app_package(&krate)?;
+    super::jobs::write_crate(
+        suite,
+        &krate,
+        &home,
+        &format!(
+            "app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\n",
+            krate.display().to_string()
+        ),
+    )?;
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\napp = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\"] }}\nregex = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n[workspace]\n",
-        krate.display().to_string()
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\n{jobs}app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{jobs_profile}\n[workspace]\n",
+        krate.display().to_string(),
+        jobs = super::jobs::DEPENDENCY,
+        jobs_profile = super::jobs::PROFILE,
     );
     write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
     write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
@@ -236,8 +243,9 @@ pub(super) fn run(
     }
 
     let mut rust = String::from(
-        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n",
+        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![recursion_limit = \"512\"]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\nuse laravel_test_jobs as app_jobs;\ninclude!(\"../cases.rs\");\n#[path = \"../app.rs\"]\nmod app_facts;\n",
     );
+    rust.push_str(&super::browser::models_module(&krate, &models)?);
     // The helpers file may also have `configure`, which sets a key of config([...]).
     let mut configure = "None";
     match &backend.helpers {
@@ -290,7 +298,7 @@ pub(super) fn run(
     }
     writeln!(
         rust,
-        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .create()\n}}\n",
+        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .with_middleware(|middleware, _| {{\n            middleware.prepend(browser_data::front());\n        }})\n        .with_errors(|errors, _| {{\n            errors.report_all(rust_backend::facades::reporter());\n        }})\n        .create()\n}}\n",
         backend.application
     )?;
     rust.push_str(&modules(&suite.tests, &plan, backend.compile)?);
@@ -315,10 +323,21 @@ pub(super) fn run(
     } else {
         home.join("target")
     };
-    let mut command = Command::new("cargo");
+    let cargo = || {
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&home)
+            .args(["test", "--test", "suite"])
+            .env("CARGO_TARGET_DIR", &target);
+        rustc.cargo(&mut command);
+        command
+    };
+    project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
+        Ok(cargo())
+    })?;
+    let mut command = cargo();
     command
-        .current_dir(&home)
-        .args(["test", "--test", "suite", "--"])
+        .arg("--")
         // --workers, as for the PHP path: --workers 1 runs the cases one after another.
         .arg(format!(
             "--test-threads={}",
@@ -333,13 +352,43 @@ pub(super) fn run(
     } else {
         command.arg("--exact").args(&chosen);
     }
-    command.env("CARGO_TARGET_DIR", target);
-    rustc.cargo(&mut command);
+    if !notifies(&krate) {
+        command.env("UNIT_NO_NOTIFICATIONS", "1");
+    }
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
     Ok(command.status().context("Cannot start cargo")?.success())
+}
+
+/// Whether the application in Rust sends notifications through laravel-rust, whose fake is what the
+/// evaluator reads. Of one with its own, nothing sent says nothing.
+fn notifies(krate: &Path) -> bool {
+    let names = |code: &str| {
+        code.contains("laravel::notification")
+            || code.contains("#[notification")
+            || code.split("laravel::{").skip(1).any(|rest| {
+                let names = rest.split(';').next().unwrap_or("");
+                names
+                    .split(|letter: char| !letter.is_alphanumeric() && letter != '_')
+                    .any(|name| name == "notification")
+            })
+    };
+    let mut pending = vec![krate.join("src")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && fs::read_to_string(&path).is_ok_and(|code| names(&code))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The parameters of the PHP functions and methods under the application's tests, for the named
@@ -935,6 +984,24 @@ pub(super) fn php_env(suite: &Suite) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_application_with_its_own_notifications_is_told_from_one_of_laravel_rust() {
+        let base =
+            std::env::temp_dir().join(format!("laravel-test-notifies-{}", std::process::id()));
+        let file = base.join("src/people/notice.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let says = |code: &str| {
+            fs::write(&file, code).unwrap();
+            notifies(&base)
+        };
+        let own =
+            says("use laravel::{db, http};\npub trait Notification {}\nimpl Notification for A {}");
+        let whole = says("use laravel::notification::Notifiable;");
+        let grouped = says("use laravel::{\n    db,\n    notification,\n};");
+        fs::remove_dir_all(&base).unwrap();
+        assert!(!own && whole && grouped);
+    }
 
     #[test]
     fn plan_keeps_names_whichever_files_run() {

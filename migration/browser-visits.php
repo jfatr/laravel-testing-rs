@@ -57,7 +57,7 @@ trait BrowserLateVisits
                     $rows[$header] = '';
                     $rows[$close] = "$given[1]$gives[1];";
                 }
-                $isBlock = $close!==null && $close>$j && preg_match("/^\\s*(?:let _given_\\w+: Value = '_given_\\w+: |if [\\w().]+ )\\{\\s*$/",$rows[$header]) && $header===$at;
+                $isBlock = $close!==null && $close>$j && preg_match("/^\\s*(?:let _given_\\w+: Value = '_given_\\w+: |let _failure_\\d+ = catch_case\\(async |if [\\w().]+ )\\{\\s*$/",$rows[$header]) && $header===$at;
                 if (!$isFunction && (!$isBlock || array_any(array_slice($rows,$close),static fn($row)=>preg_match('/\b(?:page|_pest_desktop)\b/',$row)===1)))
                     throw new DomainException("line $line a page that opens inside of a block");
                 // The first statement of the block that looks at the page.

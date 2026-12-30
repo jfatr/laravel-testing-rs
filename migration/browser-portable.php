@@ -17,6 +17,12 @@ trait BrowserPortable
     public ?Closure $isEnumCase=null;
     private int $lateIndex=0;
 
+    // A file that the older translation reads, without the project's code: its arguments are late texts.
+    private function late(): bool
+    {
+        return $this->portable && !$this->served;
+    }
+
     private static function isLate(string $text): bool
     {
         return preg_match('/^late~\d+~$/D',$text)===1;
@@ -110,7 +116,10 @@ trait BrowserPortable
         $steps=$rust->steps();
         $kept=[];
         $functions=[];
-        foreach (preg_split('/^(?=pub\(super\) async fn )/m',$body,-1,PREG_SPLIT_NO_EMPTY) as $function) {
+        // Those that call themselves are apart, before the tests that call them.
+        preg_match_all('/^#\[allow\(unused_labels, unused_variables\)\]\nfn (project_\w+)\(.*?^\}\n/ms',$body,$found,PREG_SET_ORDER);
+        $recursive=array_column($found,0,1);
+        foreach (preg_split('/^(?=pub\(super\) async fn |#\[allow\(unused_labels, unused_variables\)\]\nfn project_)/m',$body,-1,PREG_SPLIT_NO_EMPTY) as $function) {
             if (preg_match('/^pub\(super\) async fn (\w+)\(/',$function,$name)) $functions[$name[1]]=$function;
         }
         foreach ($cases as &$row) {
@@ -122,9 +131,10 @@ trait BrowserPortable
             unset($row['backend']);
             if ($this->contextPair) $why='a page kept for the next test';
             if (str_contains($function,'browser_roles')) $why='a sign-in with the role adapter of the project';
-            preg_match_all('/\bapp\.(?:call|scalar)\((?:"[^"]*", )?(\d+)/',$function,$used);
+            preg_match_all('/\bapp\.(?:call|scalar)\((?:"[^"]*", )?(\d+)/',$function.implode('',array_filter($recursive,static fn($code,$name)=>str_contains($function,$name),ARRAY_FILTER_USE_BOTH)),$used);
             foreach ($used[1] as $id) $why??=($this->needsPhp)($steps[0][(int)$id] ?? $steps[1][(int)$id] ?? '');
-            foreach (['app.register('=>'a closure that PHP keeps','FAKE_DISK'=>'a disk of the test process','PEST_FRONTEND'=>'a frontend of its own','_frontend('=>'a frontend of its own'] as $code=>$reason)
+            // The older translation doesn't tell these apart from a step of the application.
+            if (!$this->served) foreach (['app.register('=>'a closure that PHP keeps','FAKE_DISK'=>'a disk of the test process','PEST_FRONTEND'=>'a frontend of its own','_frontend('=>'a frontend of its own'] as $code=>$reason)
                 if (str_contains($function,$code)) $why??=$reason;
             // assertDatabaseHas() and the like are steps of testing.rs, not calls.
             $row['data']=$why!==null ? 'php' : ($calls ? 'rust' : 'none');
@@ -137,10 +147,12 @@ trait BrowserPortable
         unset($row);
         if (!$kept) return '';
         $code=implode("\n",$kept);
+        // One can call another.
+        for ($used='';$used!==($now=implode('',array_filter($recursive,static fn($name)=>str_contains($code.$used,"$name("),ARRAY_FILTER_USE_KEY)));) $used=$now;
+        $code=$used.$code;
         $rust=new RustSource($code,$bindings,$strict,$this->enumName,$this->isEnumCase);
         [$source]=$rust->render([],testFileName($this->filename));
         $this->enumItems=$rust->enums;
-        // The functions of PHP that no kept test calls would only confuse who reads it.
-        return $source;
+        return SharedFunctions::portable($source);
     }
 }

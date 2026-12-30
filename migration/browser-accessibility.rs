@@ -25,7 +25,7 @@ async fn browser_accessibility(page: &laravel_browser::Page, level: u8) -> Resul
             .await?;
         tab.wait_for_function(
             "() => document.readyState === 'complete'",
-            pw::WaitForFunctionOptions::default().timeout(5000.0),
+            pw::WaitForFunctionOptions::default().timeout(laravel_testing::wait_limit().as_secs_f64() * 1000.0),
         )
         .await?;
         // Return rule metadata and selectors only. HTML and form values
@@ -41,7 +41,7 @@ async fn browser_accessibility(page: &laravel_browser::Page, level: u8) -> Resul
         }}"#
         );
         let evaluation = tab.evaluate::<(), Vec<serde_json::Value>>(&source, None);
-        let issues = tokio::time::timeout(std::time::Duration::from_secs(5), evaluation)
+        let issues = tokio::time::timeout(laravel_testing::wait_limit(), evaluation)
             .await
             .map_err(|_| "Accessibility check timed out")??;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(issues)

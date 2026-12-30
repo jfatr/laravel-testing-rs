@@ -41,6 +41,11 @@ final class BrowserCompiler
     public int $visits=0; // pages that the test has opened
     public ?string $pageKind=null; // whether the variable of the page is what visit() gives or what a step gives
 
+    private static function pathCheck(string $path): string
+    {
+        return BrowserWait::$timeout===5000 ? 'page.assert_path('.$path.').await;' : 'laravel_testing::assert_path_within_limit(&page, '.$path.').await;';
+    }
+
     public function serve(string $url): string
     {
         $this->usesOperations=true;
@@ -211,7 +216,7 @@ final class BrowserCompiler
     public function begin(array $hooks, E\Closure $body, array $cleanup): array
     {
         $this->page = $this->pageKind = null;
-        $this->visits = $this->blocks = 0;
+        $this->visits = $this->blocks = $this->left = 0;
         $this->objects = [];
         $this->setup = [];
         $this->routes = [];
@@ -261,8 +266,38 @@ final class BrowserCompiler
         return str_starts_with($this->page ?? '', '@property:');
     }
 
+    /** The pages that the test left to visit another one: their number, handles, objects and kind. */
+    private array $others = [];
+    private int $left = 0;
+
+    // Goes on with the page that a statement of the test takes, when it is one that the test left.
+    public function focus(PhpParser\Node $stmt): array
+    {
+        if (!$this->others || $this->blocks) return [];
+        $names=[];
+        foreach ((new PhpParser\NodeFinder())->findInstanceOf([$stmt],E\Variable::class) as $one) if (is_string($one->name)) $names[$one->name]=true;
+        $taken=array_intersect_key($this->others,$names);
+        if (count($taken)!==1 || isset($names[$this->page ?? ''])) return [];
+        $name=(string)array_key_first($taken);
+        [$number,$handles,$objects,$kind]=$taken[$name];
+        unset($this->others[$name]);
+        $lines=[...$this->leave(),"let (page, _pest_desktop) = _page_$number.clone();"];
+        [$this->page,$this->handles,$this->objects,$this->pageKind]=[$name,$handles,$objects,$kind];
+        return $lines;
+    }
+
+    // Each visit() of a case with its own application has a browser context of its own, so the first page goes on.
+    private function leave(): array
+    {
+        if (!$this->served || $this->blocks || !preg_match('/^[a-z_]/i',$this->page ?? '')) return [];
+        $number=++$this->left;
+        $this->others[$this->page]=[$number,$this->handles,$this->objects,$this->pageKind];
+        return ["let _page_$number = (page.clone(), _pest_desktop.clone());"];
+    }
+
     public function scope(bool $cleanup = false): void
     {
+        $this->others = [];
         if (!$this->sharedPage()) $this->page = null;
         $this->handles = $this->objects = $this->literals = [];
         $this->canCheck = false;
@@ -280,7 +315,7 @@ final class BrowserCompiler
 
     public function enterHelper(array $aliases): array
     {
-        $saved=[$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind];
+        $saved=[$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind,$this->others];
         $this->page=null;
         $this->scope($this->cleanup);
         foreach ($aliases as $parameter=>$source) {
@@ -292,7 +327,7 @@ final class BrowserCompiler
 
     public function leaveHelper(array $saved): void
     {
-        [$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind]=$saved;
+        [$this->page,$this->objects,$this->handles,$this->literals,$this->canCheck,$this->pageKind,$this->others]=$saved;
     }
 
     private function constructPage(E\New_ $new, callable $input, array &$lines): array
@@ -581,6 +616,7 @@ final class BrowserCompiler
         if (($observation=$this->roleObservation($x))!==null) return $observation;
         if ($url=$x->getAttribute('applicationPath')) {
             $hosts=$this->hosts();
+            if ($hosts && $this->portable) return 'browser_data::address('.$value($url).', &['.implode(', ',array_map(quoteRs(...),$hosts)).'])?';
             return $hosts ? $invoke('Project::address($args[0], '.var_export($hosts,true).')',[$value($url)]) :
                 $invoke('applicationPath($args[0])',[$value($url)]);
         }
@@ -619,7 +655,7 @@ final class BrowserCompiler
                 quoteRs($x->getAttribute('emptyMenuLabel')).') } else { menu_observed.clone() }';
         }
         if ($id=$x->getAttribute('pageString')) return $id.'.clone()';
-        $x=$this->unwrapLocator($x);
+        $x=$this->unwrapLocator($this->withSelectors($x,$value,$lines));
         $object=null;
         $prefix=[];
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier) {
@@ -686,7 +722,8 @@ final class BrowserCompiler
             return $result;
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Identifier &&
-            in_array((string)$x->name,self::READS,true) && ($target=$this->handle($x->var))!==null) {
+            in_array((string)$x->name,[...self::READS,'screenshot'],true) && ($target=$this->handle($x->var))!==null &&
+            ($target!=='tab' || (string)$x->name!=='screenshot')) {
             return $this->readOperation($x,$target,$value);
         }
         if (!$x instanceof E\MethodCall || !$x->name instanceof Identifier || $this->handle($x->var)!=='tab') return null;
@@ -768,22 +805,22 @@ final class BrowserCompiler
         if ($x instanceof E\Assign){
             if (!$x->var instanceof E\Variable || !is_string($x->var->name)) return null;
             must(!isset($this->literals[$x->var->name]),$x,'reassigned dataset argument');
-            must(!in_array($x->var->name,['this','check'],true) && $x->var->name!==$page && !isset($objects[$x->var->name]),$x,'reassigned page handle');
+            must(!in_array($x->var->name,$canCheck ? ['this','check'] : ['this'],true) && $x->var->name!==$page && !isset($objects[$x->var->name]),$x,'reassigned page handle');
             $dest=$x->var->name;$x=$x->expr;
         }
-        $x=$this->unwrapLocator($x);
         $input = function(E $arg) use ($value,&$out): string { return $value($arg,$out); };
+        $x=$this->unwrapLocator($this->withSelectors($x,$input,$out));
         if ($dest===null && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
             in_array((string)$x->name,['keyDown','keyUp'],true) && $this->handle($x->var)==='tab' &&
             !($x->var instanceof E\Variable && $x->var->name===$page)) {
             [$key]=argsOf($x,1);
-            return [[$this->keyboardStep($this->argument($key),(string)$x->name==='keyDown')],0];
+            return [[...$out,$this->keyboardStep($this->argument($key),(string)$x->name==='keyDown')],0];
         }
         if ($dest!==null && $this->readsVisit($x)) return null;
         if ($dest!==null && $x instanceof E\MethodCall && ($handle=$this->handle($x))!==null) {
             must(!isset($variables[$dest]),$x,'ambiguous locator assignment');
             $this->handles[$dest]=$handle;
-            return [[],0];
+            return [$out,0];
         }
         if ($dest!==null) unset($this->handles[$dest]);
         if ($dest===null && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
@@ -819,12 +856,13 @@ final class BrowserCompiler
             return [['mod browser_roles { include!(env!("LARAVEL_TEST_BROWSER_ROLES")); }'],0,
                 'role'=>[null,['browserContextAdmin',null,null,[$model]]]];
         }
-        if (browserContextCall($x) && (string)$x->name==='browsingAsGuest') {
+        if (browserContextCall($x) && (string)$x->name==='browsingAsGuest' && (!$this->served || browserRoleSource()!==null)) {
             argsOf($x,0);
             must(!$this->visited() && $dest===null && browserRoleSource()!==null,$x,'expected a fresh guest page');
             return null; // Run the fixture hook through the trusted PHP context.
         }
-        if (browserContextCall($x) && (str_starts_with((string)$x->name,'browsingAs') ||
+        // Without an adapter, the method of the project does it: its page is of Rust.
+        if (browserContextCall($x) && (!$this->served || browserRoleSource()!==null) && (str_starts_with((string)$x->name,'browsingAs') ||
             browserSignIn((string)$x->name))) {
             must(($frontend || $this->served && $this->visits) && ($dest===null || ($dest!==$page && !isset($objects[$dest]))),$x,'expected frontend role assignment');
             $platform=in_array((string)$x->name,projectNames('platform_roles'),true);
@@ -887,9 +925,18 @@ final class BrowserCompiler
             }
         }elseif(called($x,['visit'])){
             must(!$this->cleanup && !$this->sharedPage(),$x,'cannot replace shared browser page');
+            $left=$dest!==null ? $this->leave() : [];
             $this->handles=$objects=[];
             [$url]=argsOf($x,1);
             $url=$this->argument($url);
+            // withHost(): the case's own server, by another name of this machine.
+            $host=null;
+            if ($chain && $chain[0] instanceof E\MethodCall && (string)$chain[0]->name==='withHost') {
+                must($this->served,$x,'unsupported method withHost');
+                [$named]=argsOf(array_shift($chain),1);
+                $this->usesOperations=true;
+                $host='&browser_string('.$input($this->argument($named)).')?';
+            }
             try {
                 $dynamic=$this->runtimeVisit($url,$input);
             } catch (DomainException $error) {
@@ -921,6 +968,12 @@ final class BrowserCompiler
             $frontend = $nextFrontend;
             // Each visit() of Pest has a browser context of its own: the second one is nobody's session.
             $isApart=$this->served && !$frontend && ($this->visits>0 || $this->blocks || $this->hosts() && $path!==null && str_starts_with($path,'&browser_string('));
+            if ($host!==null) {
+                must(!$frontend,$x,'a frontend with another host');
+                $isApart=true;
+                $target='&browser.address_on('.$host.', '.$target.')';
+            }
+            array_push($out,...$left);
             $out[]='let page = browser.'.($frontend?'visit_frontend':($isApart?'visit_at':'visit')).'('.$target.').await;';
             $out[]='let _pest_desktop = browser.pest_desktop(&page).await?;';
             $page=$dest;
@@ -1365,7 +1418,7 @@ final class BrowserCompiler
                     new PhpParser\Node\Arg(new E\ConstFetch(new Name('false'))),
                 ],$call->getAttributes());
                 $this->usesOperations=true;
-                $out[]='page.assert_path(&browser_string('.$input($route).')?).await;';
+                $out[]=self::pathCheck('&browser_string('.$input($route).')?');
                 ++$checks;
                 continue;
             }
@@ -1390,24 +1443,36 @@ final class BrowserCompiler
                 [$selector]=argsOf($call,1);
                 $selector=$this->argument($selector);
                 if ($selector instanceof S\String_) {
-                    must(explicitBrowserSelector($selector->value),$call,'expected explicit state selector');
                     $target=quoteRs($selector->value);
+                    $isExplicit=explicitBrowserSelector($selector->value);
                 } else {
                     $this->usesOperations=true;
                     $out[]='let _selector = browser_string('.$input($selector).')?;';
-                    $out[]='if !browser_explicit(&_selector) { return Err("expected explicit state selector".into()); }';
                     $target='&_selector';
+                    $isExplicit=null;
                 }
-                if ($poll=$call->getAttribute('visibilityPoll')) {
+                $check=in_array($method,['assertVisible','assertMissing'],true) ? 'assert_visibility' : 'assert_enabled';
+                $positive=in_array($method,['assertVisible','assertEnabled'],true) ? 'true' : 'false';
+                $poll=$call->getAttribute('visibilityPoll');
+                must(!$poll || $isExplicit!==false,$call,'expected explicit state selector');
+                if ($poll && $isExplicit===null) $out[]='if !browser_explicit(&_selector) { return Err("expected explicit state selector".into()); }';
+                // A test id, an id, a name or a text, as Pest finds it.
+                $guessed='browser_state(&page, '.$target.', '.($check==='assert_enabled' ? 'true' : 'false').', '.$positive.').await?;';
+                if ($isExplicit===false) {
+                    $this->usesOperations=true;
+                    $out[]=$guessed;
+                    ++$checks;
+                    continue;
+                }
+                if ($poll) {
                     if ($method==='assertMissing') {
                         $out[]='browser.wait_until_gone(&page, '.$target.', '.$poll[0].', '.$poll[1].').await;';
                         continue;
                     }
                     $out[]='browser.poll_visibility(&page, '.$target.', '.$poll[0].', '.$poll[1].').await;';
                 }
-                $check=in_array($method,['assertVisible','assertMissing'],true) ? 'assert_visibility' : 'assert_enabled';
-                $positive=in_array($method,['assertVisible','assertEnabled'],true) ? 'true' : 'false';
-                $out[]='browser.'.$check.'(&page, '.$target.', '.$positive.').await;';
+                $step='browser.'.$check.'(&page, '.$target.', '.$positive.').await;';
+                $out[]=$poll || $isExplicit ? $step : 'if browser_explicit(&_selector) { '.$step.' } else { '.$guessed.' }';
                 ++$checks;
                 continue;
             }
@@ -1492,7 +1557,8 @@ final class BrowserCompiler
                 $out[]='browser_click(&page, '.quoteRs($values[0]).').await?;';
                 continue;
             }
-            $out[]='page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';
+            $out[]=$method==='assertPathIs' ? self::pathCheck(quoteRs($values[0])) :
+                'page.'.$mapping[$method].'('.implode(', ',array_map('quoteRs',$values)).').await;';
         }
         // A debug build can exhaust the test thread stack when all expanded
         // Page Object actions share one poll frame. Each chain owns its
@@ -1508,8 +1574,8 @@ final class BrowserCompiler
     {
         if ($this->served) $lines=self::hoistRoles(self::lateVisits($lines,$symbols,$line));
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
-        // A request could call it while Rust waits for the browser, and not for PHP.
-        if ($this->served && array_any($lines,static fn($line)=>str_contains(str_replace('app.register('.self::NOW,'',$line),'app.register(')))
+        // A request could call it while Rust waits for the browser, and not for PHP. A portable file runs its closures itself.
+        if ($this->served && !$this->portable && array_any($lines,static fn($line)=>str_contains(str_replace('app.register('.self::NOW,'',$line),'app.register(')))
             throw new DomainException("line $line a closure that the application keeps");
         if ($calls && $calls===count($this->setup)) {
             $lines = array_diff($lines,$this->setup);
@@ -1576,12 +1642,13 @@ final class BrowserCompiler
                 $wrappers[]=$this->contextWrapper($module,$cases[0]['rust'],$id,isset($row['backend']));
                 continue;
             }
+            $limit=BrowserWait::$timeout===5000 ? '' : '    laravel_testing::set_wait_limit('.BrowserWait::$timeout.");\n";
             $extra=$this->contextPair ? ', &std::sync::OnceLock::new()' : '';
-            $wrappers[] = "$attribute\nasync fn $id(app: TestApp) {\n    {$module}::$id(app$extra).await.expect(\"Pest case\");\n}";
+            $wrappers[] = "$attribute\nasync fn $id(app: TestApp) {\n$limit    {$module}::$id(app$extra).await.expect(\"Pest case\");\n}";
         }
         $files=$services ? array_filter(['bindings.php'=>$bindings,'strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
             'page-server.php'=>$this->served ? file_get_contents(__DIR__.'/unit/page-server.php') : '',
-            'project.php'=>str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : ''],'strlen') : [];
+            'project.php'=>str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : '']+($this->served ? ProjectFunctions::given()->files : []),'strlen') : [];
         $end=$this->served ? '    Application::served(dir, '.quoteRs(testFileName($this->filename)).')' : '    Application::browser(dir, browser.fixture_directory()?)';
         $start=fn(array $files)=>"\nfn services(".($this->served ? '_browser' : 'browser').": &TestApp) -> Result<Application> {\n".
             '    let dir = CaseDirectory::create()?;'."\n".implode('',array_map(
@@ -1601,7 +1668,7 @@ final class BrowserCompiler
                 preg_replace('/^pub\(super\) async fn /m','pub(crate) async fn ',SharedFunctions::of(foldRows($body)))."\n}\n";
             return "use super::$id::{$module}_$count as $module;\n".implode("\n",$wrappers);
         }
-        $runtime=$this->runtime(str_contains($body,'try_page('),$this->usesOperations || str_contains($body,'browser_script(&page,'),
+        $runtime=$this->runtime(str_contains($body,'try_page(') || str_contains($body,'browser_thrown('),$this->usesOperations || str_contains($body,'browser_script(&page,'),
             str_contains($body,'browser_accessibility(&page,'));
         if ($services) $runtime.=$start(array_map(quoteRs(...),$files));
         return implode("\n",$wrappers)."\nmod $module {\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n\n".$runtime."\n#[allow(unused_imports)]\nuse super::*;\n".SharedFunctions::of(foldRows($body))."\n}";
@@ -1614,6 +1681,30 @@ final class BrowserCompiler
     public static function shareRuntime(): void
     {
         self::$programs=[];
+    }
+
+    // What one file gave to the programs, for the process that writes them all, and none here.
+    public static function takePrograms(): array
+    {
+        $given=self::$programs ?? [];
+        self::$programs=[];
+        return $given;
+    }
+
+    // The code of a file that another process translated: its tests are the next ones of their program.
+    public static function addPrograms(string $body, array $given): string
+    {
+        foreach ($given as $id=>$program) {
+            self::$programs[$id]['runtime'] ??= $program['runtime'];
+            self::$programs[$id]['files']=($program['files'] ?? [])+(self::$programs[$id]['files'] ?? []);
+            foreach ($program['modules'] ?? [] as $own=>$code) {
+                $next=count(self::$programs[$id]['modules'] ?? []);
+                if (!preg_match('/^pub\(crate\) mod (pest_cases_[0-9a-f]+)_'.$own.' \{/',$code,$name)) throw new RuntimeException('Expected the module of a file');
+                self::$programs[$id]['modules'][]="pub(crate) mod $name[1]_$next {".substr($code,strlen($name[0]));
+                $body=str_replace("use super::$id::$name[1]_$own as $name[1];","use super::$id::$name[1]_$next as $name[1];",$body);
+            }
+        }
+        return $body;
     }
 
     // What the files written since shareRuntime() share.

@@ -298,7 +298,17 @@ trait UnitReferences
         if ($found!==null) return $found;
         $found=[];
         if ($directory==='app') foreach ($this->serviceOutputs as $methods) foreach ($methods as $method=>$signature) $found[$method][]=$signature;
-        if ($this->applicationRoot===null || !is_dir($folder)) return $found;
+        foreach ($this->applicationRoot===null ? [] : self::methodsByReference($folder) as $method=>$list) $found[$method]=[...$found[$method] ?? [],...$list];
+        return $found;
+    }
+
+    // One time for every file of the project.
+    private static function methodsByReference(string $folder): array
+    {
+        static $read=[];
+        if (isset($read[$folder])) return $read[$folder];
+        $found=[];
+        if (!is_dir($folder)) return $read[$folder]=[];
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder,FilesystemIterator::SKIP_DOTS)) as $file) {
             if ($file->getExtension()!=='php' || !preg_match('~&\s*(?:\.\.\.\s*)?\$~',$code=file_get_contents($file->getPathname()))) continue;
             preg_match_all('~\bfunction\s+&?\s*(\w+)\s*(\((?:[^()\'"]|\'[^\']*\'|"[^"]*"|(?2))*+\))~',$code,$methods,PREG_SET_ORDER);
@@ -310,7 +320,7 @@ trait UnitReferences
                 if ($positions) $found[strtolower($method)][]=['names'=>array_column($parameters,3),'positions'=>$positions];
             }
         }
-        return $found;
+        return $read[$folder]=$found;
     }
 
     // An initialized counter shared by non-static callbacks through

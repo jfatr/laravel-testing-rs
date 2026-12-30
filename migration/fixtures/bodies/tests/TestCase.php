@@ -16,6 +16,8 @@ abstract class TestCase extends \Illuminate\Foundation\Testing\TestCase
     {
         $app = \Illuminate\Foundation\Application::configure(dirname(__DIR__))->withExceptions()->withMiddleware()->create();
         $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+        // A function of Pest.php, before the test case is ready.
+        config(['shop.fee'=>priceWithCurrency(0)]);
         config(['app.key'=>'base64:'.base64_encode(str_repeat('k',32)),'session.driver'=>'array','cache.default'=>'array','shop.domain'=>'portal.localhost',
             'database.default'=>'memory','database.connections.memory'=>['driver'=>'sqlite','database'=>':memory:']]);
         $page = static fn(string $body): string=>'<!doctype html><link rel="icon" href="data:,">'.$body;

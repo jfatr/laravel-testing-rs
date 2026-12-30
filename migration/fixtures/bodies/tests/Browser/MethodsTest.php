@@ -71,3 +71,8 @@ it('gives two keys to a field that the test names', function () {
     $page = visit('/wizard/1')->fill('value', 'Lamps!');
     $this->rewrites($page, trim(' [name=value] '), 'Lamps');
 });
+it('calls a method that calls a function of Pest.php', function () {
+    $page = visit('/orders');
+    $page->assertSee('Orders');
+    expect($this->countedPrice())->toBe(App\Models\User::query()->count().' EUR');
+});

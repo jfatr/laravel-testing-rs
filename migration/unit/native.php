@@ -135,7 +135,7 @@ trait UnitNative
                 if (!is_string($variable->name)) return null;
                 if ($variable->name!=='this' && isset($this->variables[$variable->name])) $captured[$variable->name]=true;
                 // PHP has no page to give it.
-                elseif ($this->isKept && (isset($this->pageNames()[$variable->name]) || isset($this->inlineClosures[$variable->name]))) return null;
+                elseif ($this->isKept && (isset($this->pageNames()[$variable->name]) || isset($this->inlineClosures[$variable->name]) || isset($this->pageObjects[$variable->name]))) return null;
             }
             foreach ($fn->params as $param) unset($captured[$param->var->name]);
         }
@@ -445,7 +445,7 @@ trait UnitNative
     // The name of the PHP copy of a pure helper, or null when Rust has to run it.
     private function nativeHelper(string $name): ?string
     {
-        if ($this->browser) return null;
+        if ($this->browser && !$this->isKept) return null;
         [$fn,$imports,$strict]=$this->helpers[$name]+[null,null,null];
         // A trait method that never reads $this, self or static is a plain function.
         if ($fn instanceof T\ClassMethod && $fn->stmts!==null && !(new PhpParser\NodeFinder)->findFirst($fn->stmts,static fn($n)=>
@@ -459,7 +459,7 @@ trait UnitNative
         if (!$fn instanceof T\Function_ || $fn->byRef || $fn->attrGroups) return null;
         // The cache keeps the source node alive, so its object id cannot name another helper.
         $original??=$fn;
-        $key=spl_object_id($original).'|'.(int)$strict;
+        $key=spl_object_id($original).'|'.(int)$strict.($this->isKept ? '|kept' : '');
         if (array_key_exists($key,$this->nativeHelpers)) return $this->nativeHelpers[$key][1];
         if ($this->nativeDepth>12) return null;
         $target='native_'.preg_replace('/\W/','_',$name).'_'.$fn->getStartFilePos();
@@ -570,6 +570,9 @@ trait UnitNative
                     if ($n instanceof E\StaticCall && $n->class instanceof E\Variable && $n->name instanceof Identifier &&
                         in_array((string)$n->name,['from','tryFrom','cases','values','default'],true)) continue;
                     if (self::enumMethod($n)) continue;
+                    // PHP calls it, as it would without Rust: $model::query().
+                    if ($this->isKept && $n instanceof E\StaticCall && $n->class instanceof E\Variable && $n->name instanceof Identifier &&
+                        !preg_match('/^(?:assert|expect|fail$)/i',(string)$n->name)) continue;
                     return null;
                 }
                 if ($n->class->isSpecialClassName()) return null;
@@ -599,8 +602,8 @@ trait UnitNative
                 $n instanceof PhpParser\Node\AttributeGroup) return null;
         }
         $resolve=fn(Name $class): string=>$this->name($class,true);
-        $visitor=new class($resolve,$names,$this->constants,$this->applicationRoot,self::enumMethod(...)) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private Closure $resolve,private array $names,private array $constants,private ?string $root,private Closure $enumMethod) {}
+        $visitor=new class($resolve,$names,$this->constants,$this->applicationRoot,self::enumMethod(...),$this->isKept) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private Closure $resolve,private array $names,private array $constants,private ?string $root,private Closure $enumMethod,private bool $isKept) {}
             public function enterNode(PhpParser\Node $node) {
                 if (($this->enumMethod)($node)) {
                     $guard = $node instanceof E\StaticCall ? [$node->class,'invokeEnumMethod'] : [$node->var,'enumCaseMethod'];
@@ -618,7 +621,7 @@ trait UnitNative
                     $node->name=$target && $node->name->isUnqualified() ? new Name\FullyQualified('PestRustUnit\\'.$target) : new Name\FullyQualified((string)$node->name);
                     return null;
                 }
-                if ($node instanceof E\StaticCall && $node->class instanceof E\Variable && !$node->getAttribute('enumGuard')) {
+                if (!$this->isKept && $node instanceof E\StaticCall && $node->class instanceof E\Variable && !$node->getAttribute('enumGuard')) {
                     $node->setAttribute('enumGuard',true);
                     $class=$node->class;
                     return new E\Ternary(new E\BinaryOp\BooleanAnd(

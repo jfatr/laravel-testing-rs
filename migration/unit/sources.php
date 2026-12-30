@@ -569,7 +569,7 @@ trait UnitSources
     {
         $class = ltrim($this->name($call->class,true),'\\');
         $key = $class.'::'.$call->name;
-        if (!isset($this->staticAssertions[$key])) return false;
+        if (!isset($this->staticAssertions[$key]) || self::isKept("$key@$class",$class)) return false;
         [$hash,$fn,$imports,$strict,$constants] = $this->staticAssertions[$key];
         $this->sourceHashes[$class] = $hash;
         $visitor = new class($constants) extends PhpParser\NodeVisitorAbstract {

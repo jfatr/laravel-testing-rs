@@ -7,6 +7,7 @@ mod bisect;
 mod browser;
 mod data;
 mod doctor;
+mod jobs;
 mod order;
 mod phpunit;
 mod rust;
@@ -26,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser|data [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -4546,6 +4547,9 @@ fn lock_output(output: &Path, reads: bool) -> Result<fs::File> {
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
+    if args.first().is_some_and(|phase| phase == "data") {
+        return data::wrap(&args[1..]);
+    }
     let mut o = options(args)?;
     if o.phase == "init" {
         doctor::init(&o.config_path)?;

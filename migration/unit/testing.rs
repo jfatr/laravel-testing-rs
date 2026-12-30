@@ -735,6 +735,13 @@ const EVALUATE: usize = 20;
 fn evaluate(php: Php) -> Result<Value> {
     let Php { code, args, strict } = php;
     let mut app = Application::current()?;
+    // A parameter gives its value as it came: a date and a case stay the objects that they are.
+    #[cfg(rust_data)]
+    if let ([value], Some((kind, "\u{1}"))) = (args.as_slice(), typed_parameter(&code)) {
+        if let Some(value) = typed_value(kind, value).or_else(|| rust_backend::data::objects::is_of(value, kind).then(|| value.clone())) {
+            return Ok(value);
+        }
+    }
     #[cfg(rust_backend)]
     return app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
     #[cfg(not(rust_backend))]
@@ -1934,7 +1941,12 @@ impl Value {
         if in_php {
             return Ok(Application::current()?.step(21, "the expectation", vec![self.clone(), text(matcher), want.clone()])? == Bool(true));
         }
-        self.check(matcher, want)
+        let holds = self.check(matcher, want)?;
+        #[cfg(rust_data)]
+        if !holds {
+            browser_data::unlike(format!("{matcher}: found {}, expected {}", shown(self), shown(want)));
+        }
+        Ok(holds)
     }
 
     /// `rows.at("name")?`: an entry of an array, a byte of a string, or what an object of PHP answers for the key.
@@ -1944,6 +1956,10 @@ impl Value {
         #[cfg(rust_data)]
         if let Some(items) = rust_backend::data::objects::collection(self) {
             return items.get(&key);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = rust_backend::http_request_entry(self, &key) {
+            return value;
         }
         match self {
             Object(_) => Php::function("offsetValue", vec![("", Php::from(self)), ("", Php::from(key))]).result(),
@@ -2217,7 +2233,7 @@ impl Application {
     /// Run the PHP of one step. The suite build wrote it to a file under this id.
     pub fn php(&mut self, id: usize, code: &'static str, args: Vec<Value>) -> Result<Value> {
         #[cfg(rust_backend)]
-        return rust_backend::php(code, args);
+        return rust_backend::evaluated(code, args);
         // The step's code, without the names of its Rust arguments after a NUL.
         let code = code.split('\0').next().unwrap_or(code);
         if code == "$this" {

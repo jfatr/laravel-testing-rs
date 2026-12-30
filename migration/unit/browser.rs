@@ -13,23 +13,94 @@ pub mod browser_data {
     use std::sync::{Arc, Mutex, PoisonError};
 
     pub type Case = fn(TestApp) -> Pin<Box<dyn Future<Output = Result<()>>>>;
-    pub type SignIn = Arc<dyn Fn(&mut laravel::axum::http::Extensions) + Send + Sync>;
+    pub use rust_backend::front::{Signed, SignIn};
+    use rust_backend::front::Requests;
 
-    /// Who `actingAs()` signed in, until the page signs out or signs somebody else in.
-    pub type Signed = Arc<Mutex<Option<SignIn>>>;
+    /// The steps are of a page, whose requests the browser makes.
+    pub const PAGE: bool = true;
 
     thread_local! {
         static ORIGIN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
         static SIGNED: std::cell::RefCell<Signed> = std::cell::RefCell::new(Arc::default());
         /// Whether the steps of the case began. What fails before says nothing of the application.
         static BEGAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether the test opened its page.
+        static OPENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What the application said of the case, for the message of its failure.
+        /// Whether the application lacks a value that config([...]) set, and whether a request found it so.
+        static STALE: Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)> = Arc::default();
+        static UNLIKE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        /// The requests that the application answered: method, path with its query, status.
+        static HANDLED: Requests = Arc::default();
+        /// The language of the last request.
+        static LOCALE: Arc<Mutex<Option<String>>> = Arc::default();
         static REPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What an expectation found, for the message of its failure.
+    pub fn unlike(said: String) {
+        UNLIKE.set(said);
     }
 
     /// The origin of the application under test, as its URLs start.
     pub fn origin() -> String {
         ORIGIN.with_borrow(Clone::clone)
+    }
+
+    /// Where the browser goes for a URL that the project computes: a path of the application, or a whole URL of
+    /// a host that the project declares, which the application answers unless it has a port. Any other one
+    /// stops the test. As `Project::address()` of project.php.
+    pub fn address(url: Value, hosts: &[&str]) -> Result<Value> {
+        opening()?;
+        let given = browser_string(url)?;
+        let lower = given.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return rust_backend::data::application_path(&given);
+        }
+        let refused = || format!("Expected a URL of the application, or a host of \"hosts\" in the project names: {given}");
+        let parts = |url: &str| -> Option<(String, u16)> {
+            let rest = url.strip_prefix("http://")?;
+            let authority = rest.split(['/', '?', '#']).next()?;
+            if authority.is_empty() || authority.contains(['@', '\\']) {
+                return None;
+            }
+            Some(match authority.rsplit_once(':') {
+                Some((host, port)) => (host.to_owned(), port.parse().ok()?),
+                None => (authority.to_owned(), 80),
+            })
+        };
+        let (host, port) = parts(&lower).ok_or_else(refused)?;
+        let server = parts(&origin().to_ascii_lowercase()).ok_or("the application has no origin")?;
+        let mut own = host == server.0;
+        for pattern in hosts {
+            let pattern = pattern.to_ascii_lowercase();
+            let (name, open) = pattern.split_once(':').map_or((pattern.as_str(), None), |(name, port)| (name, Some(port)));
+            if !matches_host(&host, name) {
+                continue;
+            }
+            match open {
+                None => own = true,
+                Some(open) if open == "*" || open.parse() == Ok(port) => return Ok(text(&given)),
+                Some(_) => {}
+            }
+        }
+        if own && port == server.1 {
+            return Ok(text(&given));
+        }
+        Err(refused().into())
+    }
+
+    /// `*` is one label of the host: `*.shop.localhost` has ana.shop.localhost and not a.b.shop.localhost.
+    fn matches_host(host: &str, pattern: &str) -> bool {
+        let (hosts, patterns): (Vec<_>, Vec<_>) = (host.split('.').collect(), pattern.split('.').collect());
+        hosts.len() == patterns.len()
+            && hosts.iter().zip(patterns).all(|(label, pattern)| match pattern.split_once('*') {
+                None => *label == pattern,
+                Some((start, end)) => {
+                    label.len() > start.len() + end.len() && label.starts_with(start) && label.ends_with(end)
+                        && label[start.len()..label.len() - end.len()].bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                }
+            })
     }
 
     fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -56,6 +127,9 @@ pub mod browser_data {
         let (mut status, mut message) = verdict(&outcome);
         if status == "failed" && !BEGAN.get() {
             status = "not_run";
+        }
+        if status == "failed" && message.contains(" at PHP line ") {
+            message.push_str(&format!(" ({})", UNLIKE.take()));
         }
         let mut reported = REPORTED.take();
         reported.dedup();
@@ -85,28 +159,13 @@ pub mod browser_data {
         let outcome = Mutex::new(None);
         rust_backend::wait(laravel_testing::run_at(url, async |app: TestApp| {
             BEGAN.set(true);
-            let result = case(app).await;
+            let result = rust_backend::asks::answering(case(app)).await;
             *locked(&outcome) = Some(result);
         }));
         outcome.into_inner().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(|| Err("the case gave no result".into()))
     }
 
     // --- The application in Rust ------------------------------------------------------
-
-    /// Signs the user of `actingAs()` in on each request of the page.
-    #[cfg(not(php_application))]
-    pub struct ActingAs(Signed);
-
-    #[cfg(not(php_application))]
-    impl laravel::http::Middleware for ActingAs {
-        async fn handle(&self, mut request: laravel::http::Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
-            let signed = locked(&self.0).clone();
-            if let Some(sign_in) = signed {
-                sign_in(request.extensions_mut());
-            }
-            Ok(next.run(request).await)
-        }
-    }
 
     pub fn sign_in(user: SignIn) -> Result<()> {
         SIGNED.with_borrow(|signed| *locked(signed) = Some(user));
@@ -117,16 +176,27 @@ pub mod browser_data {
     fn served(name: &'static str, uses: &'static [&'static str], case: Case) -> std::thread::Result<Result<()>> {
         let signed: Signed = Arc::default();
         SIGNED.with_borrow_mut(|current| *current = signed.clone());
-        let application = |_: &[(String, Value)]| {
+        let application = |overrides: &[(String, Value)]| {
             let (signed, heard) = (signed.clone(), signed.clone());
+            let overrides = overrides.to_vec();
+            let (stale, handled, locale) = (STALE.with(Clone::clone), HANDLED.with(Clone::clone), LOCALE.with(Clone::clone));
+            *locked(&locale) = None;
+            stale.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            stale.1.store(false, std::sync::atomic::Ordering::SeqCst);
+            locked(&handled).clear();
+            let routes = rust_backend::routes::all();
+            rust_backend::routes::locked(&routes).clear();
+            OPENED.set(false);
+            *locked(&signed) = None;
             crate::application()
+                .with_config(move |config, _| rust_backend::configure(config, &overrides, crate::CONFIGURE))
                 .with_providers(|providers| {
                     if !providers.names().any(|name| name == std::any::type_name::<laravel_testing::laravel_browser::BrowserServiceProvider>()) {
                         providers.add(laravel_testing::laravel_browser::BrowserServiceProvider);
                     }
                 })
                 .with_middleware(move |middleware, _| {
-                    middleware.prepend(ActingAs(signed));
+                    middleware.prepend(rust_backend::front::Front { signed, stale, handled, locale, routes });
                 })
                 .with_events(move |events, _| {
                     for model in rust_backend::data::MODELS {
@@ -141,7 +211,11 @@ pub mod browser_data {
             let app = rust_backend::app()?;
             rust_backend::data::restart_sequences()?;
             let server = rust_backend::wait(laravel_testing::laravel_browser::TestServer::start(&app));
-            let outcome = drive(&server.url(), case);
+            let mut outcome = drive(&server.url(), case);
+            // A page that opened before anything here knew.
+            if STALE.with(|stale| stale.1.load(std::sync::atomic::Ordering::SeqCst)) {
+                outcome = rust_backend::reconfigured().and(outcome);
+            }
             match outcome {
                 Ok(()) => rust_backend::wait(server.shutdown()),
                 // The first failure is the one to show.
@@ -161,6 +235,53 @@ pub mod browser_data {
         sign_in(&rust_backend::key(user)?)
     }
 
+    /// `config([...])`: the application in Rust reads its configuration once, so the case starts again in one that
+    /// has these values. A page that is open would have had the others.
+    #[cfg(not(php_application))]
+    pub fn configured(values: &[(Value, Value)]) -> Result<()> {
+        if !OPENED.get() {
+            // The last value before the first page is the one that counts.
+            STALE.with(|stale| stale.0.store(!rust_backend::as_configured(), std::sync::atomic::Ordering::SeqCst));
+            return Ok(());
+        }
+        if rust_backend::as_configured() || rust_backend::only_adds(values)? {
+            return rust_backend::reconfigured();
+        }
+        Err("needs PHP (config([...]) after the test opened its page: the application in Rust reads its configuration once)".into())
+    }
+
+    /// The test opens a page: the application has the configuration that the case set until here, or the case starts
+    /// again in one that does.
+    #[cfg(not(php_application))]
+    fn opening() -> Result<()> {
+        if !OPENED.replace(true) {
+            rust_backend::reconfigured()?;
+        }
+        Ok(())
+    }
+
+    /// The requests answered since the last time.
+    #[cfg(not(php_application))]
+    pub fn handled() -> Result<Vec<(String, String, i64)>> {
+        Ok(HANDLED.with(|handled| std::mem::take(&mut *locked(handled))))
+    }
+
+    /// The language that the last request left, as `app()->getLocale()` says in PHP.
+    #[cfg(not(php_application))]
+    pub fn locale() -> Option<String> {
+        LOCALE.with(|locale| locked(locale).clone())
+    }
+
+    #[cfg(not(php_application))]
+    pub fn routed() -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(php_application))]
+    pub fn hears() -> Result<()> {
+        Ok(())
+    }
+
     #[cfg(not(php_application))]
     pub fn clock(at: Option<laravel::time::Timestamp>) -> Result<()> {
         let app = rust_backend::app()?;
@@ -174,7 +295,11 @@ pub mod browser_data {
     // --- The application in PHP -------------------------------------------------------
 
     #[cfg(php_application)]
-    pub use php::{acting_as, clock};
+    pub use php::{acting_as, answers, caught, clock, configured, database, disk, disk_root, disk_urls, fake, handled, hears, locale, routed, Asked};
+    #[cfg(php_application)]
+    fn opening() -> Result<()> {
+        Ok(())
+    }
     #[cfg(php_application)]
     use php::served;
 
@@ -201,6 +326,12 @@ pub mod browser_data {
         static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
         thread_local! {
+            static HEARD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            /// The database of the case.
+            static DATABASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            /// Where the server is, and from which record on each fake has its own.
+            static SERVER: std::cell::RefCell<(String, std::collections::HashMap<String, usize>)> = std::cell::RefCell::default();
+            static ANSWERS: std::cell::RefCell<Option<Answers>> = const { std::cell::RefCell::new(None) };
             static STATE: std::cell::RefCell<(PathBuf, serde_json::Value)> = const { std::cell::RefCell::new((PathBuf::new(), serde_json::Value::Null)) };
         }
 
@@ -215,15 +346,24 @@ pub mod browser_data {
                 Err(error) => return Ok(Err(format!("the application in PHP has no server for the case: {error}").into())),
             };
             STATE.with_borrow_mut(|state| *state = (lane.directory.join("state.json"), serde_json::json!({})));
+            SERVER.with_borrow_mut(|server| *server = (lane.url.trim_start_matches("http://").to_owned(), std::collections::HashMap::new()));
+            rust_backend::routes::locked(&rust_backend::routes::all()).clear();
             let url = settings::database_url(&lane.database);
+            DATABASE.set(url.clone());
             let application = |_: &[(String, Value)]| {
-                laravel::Application::configure()
-                    .for_testing(env!("CARGO_MANIFEST_DIR"))
-                    .with_envs([("DATABASE_URL", url.as_str()), ("APP_KEY", crate::php_env::APP_KEY.unwrap_or_default()), ("DB_MAX_CONNECTIONS", "2")])
+                crate::application()
+                    .with_config(|config, _| rust_backend::configure(config, &[], crate::CONFIGURE))
+                    .with_envs([("DATABASE_URL", url.as_str()), ("DB_MAX_CONNECTIONS", "2")])
                     .create()
             };
             let outcome = rust_backend::served(name, &application, uses, &|| {
+                // Those that the models name.
+                #[cfg(php_application)]
+                for (name, schemas) in crate::app_facts::CONNECTIONS {
+                    rust_backend::connect(name, &url, schemas);
+                }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&lane.url, case)));
+                ANSWERS.take();
                 // Before the lane goes to another case: a connection of SQLite that closes later writes what
                 // it still had over the copy of that one.
                 if let Ok(connection) = laravel::db::default_connection() {
@@ -244,6 +384,10 @@ pub mod browser_data {
             }
         }
 
+        pub fn database() -> Result<String> {
+            Ok(DATABASE.with_borrow(Clone::clone))
+        }
+
         /// Tells the server who is signed in and what time it is, for the requests from now on.
         fn tell(key: &str, value: serde_json::Value) -> Result<()> {
             STATE.with_borrow_mut(|(path, state)| {
@@ -260,6 +404,290 @@ pub mod browser_data {
             let mut key = String::new();
             rust_backend::encode_json(&rust_backend::key(user)?, &mut key)?;
             tell("user", serde_json::json!([model.class, serde_json::from_str::<serde_json::Value>(&key)?]))
+        }
+
+        /// `config([...])`: each request of the page starts with these values.
+        pub fn configured(values: &[(Value, Value)]) -> Result<()> {
+            let mut set = STATE.with_borrow(|(_, state)| state["config"].as_object().cloned()).unwrap_or_default();
+            for (key, value) in values {
+                let mut json = String::new();
+                rust_backend::encode_json(value, &mut json)?;
+                set.insert(rust_backend::string(key)?, serde_json::from_str(&json)?);
+            }
+            tell("config", serde_json::Value::Object(set))
+        }
+
+        /// The server writes down the requests that it answers from now on.
+        pub fn hears() -> Result<()> {
+            HEARD.set(0);
+            tell("hears", serde_json::Value::Bool(true))
+        }
+
+        /// The server takes one request at a time: this one is after all that the page has made.
+        fn idle(address: &str) -> Result<()> {
+            let mut stream = std::net::TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            stream.write_all(format!("GET /__laravel_test_idle HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer)?;
+            if answer.contains("idle") { Ok(()) } else { Err(format!("it answered {answer:?}").into()) }
+        }
+
+        /// `$this->postJson(...)`: a request of the test itself, which the server of the case answers.
+        pub struct Asked;
+
+        impl Asked {
+            pub fn request(&self, method: laravel::http::Method, uri: String) -> Request {
+                Request { method, uri, headers: Vec::new(), body: Vec::new() }
+            }
+        }
+
+        pub struct Request {
+            method: laravel::http::Method,
+            uri: String,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        }
+
+        impl Request {
+            pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+                self.headers.retain(|(other, _)| !other.eq_ignore_ascii_case(name));
+                self.headers.push((name.to_owned(), value.into()));
+                self
+            }
+
+            pub fn body(mut self, body: String) -> Self {
+                self.body = body.into_bytes();
+                self
+            }
+
+            pub fn form(self, pairs: Vec<(String, String)>) -> Self {
+                let body: Vec<String> = pairs.iter().map(|(name, value)| format!("{}={}", rust_backend::url_encode(name, true), rust_backend::url_encode(value, true))).collect();
+                self.header("content-type", "application/x-www-form-urlencoded").body(body.join("&"))
+            }
+
+            pub fn send(self) -> Result<(i64, Vec<(Value, Value)>, Vec<u8>)> {
+                let address = SERVER.with_borrow(|(address, _)| address.clone());
+                // An address of the application, whichever origin the test wrote it with.
+                let mut uri = self.uri.as_str();
+                if let Some((_, rest)) = uri.split_once("://") {
+                    uri = rest.find(['/', '?']).map_or("/", |at| &rest[at..]);
+                }
+                let uri = uri.split('#').next().unwrap_or_default().trim_start_matches('/');
+                let mut head = format!("{} /{uri} HTTP/1.0\r\nHost: {address}\r\nX-Laravel-Test: 1\r\nContent-Length: {}\r\n", self.method, self.body.len());
+                for (name, value) in &self.headers {
+                    if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+                        return Err(format!("the header {name:?} has a line break").into());
+                    }
+                    if !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("content-length") {
+                        head.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                }
+                head.push_str("\r\n");
+                // Http::fake() answers from this process meanwhile.
+                let answer = rust_backend::asks::aside(|| {
+                    let ask = || -> std::io::Result<Vec<u8>> {
+                        let mut stream = std::net::TcpStream::connect(&address)?;
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+                        stream.write_all(head.as_bytes())?;
+                        stream.write_all(&self.body)?;
+                        let mut answer = Vec::new();
+                        stream.read_to_end(&mut answer)?;
+                        Ok(answer)
+                    };
+                    ask().map_err(|error| format!("the server of the case didn't answer: {error}"))
+                })?;
+                let end = answer.windows(4).position(|four| four == b"\r\n\r\n").ok_or("the server of the case answered no headers")?;
+                let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let status = lines.next().and_then(|line| line.split(' ').nth(1)).and_then(|status| status.parse().ok()).ok_or("the server of the case answered no status")?;
+                let headers = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| (text(&name.trim().to_ascii_lowercase()), text(value.trim())))
+                    .collect();
+                Ok((status, headers, answer[end + 4..].to_vec()))
+            }
+        }
+
+        fn settled() -> Result<()> {
+            let address = SERVER.with_borrow(|(address, _)| address.clone());
+            rust_backend::asks::aside(|| idle(&address).map_err(|error| error.to_string())).map_err(Into::into)
+        }
+
+        pub fn locale() -> Option<String> {
+            settled().ok()?;
+            std::fs::read_to_string(STATE.with_borrow(|(path, _)| path.with_file_name("locale"))).ok()
+        }
+
+        fn records() -> Result<Vec<serde_json::Value>> {
+            settled()?;
+            let path = STATE.with_borrow(|(path, _)| path.with_file_name("caught.log"));
+            std::fs::read_to_string(path).unwrap_or_default().lines().map(|line| Ok(serde_json::from_str(line)?)).collect()
+        }
+
+        /// `Mail::fake()`: each request from now on has the fake, and writes down what it caught.
+        pub fn fake(facade: &str, how: serde_json::Value) -> Result<()> {
+            let from = records()?.len();
+            SERVER.with_borrow_mut(|(_, since)| since.insert(facade.to_owned(), from));
+            let mut fakes = STATE.with_borrow(|(_, state)| state["fakes"].as_object().cloned()).unwrap_or_default();
+            fakes.insert(facade.to_owned(), how);
+            tell("fakes", serde_json::Value::Object(fakes))
+        }
+
+        pub fn caught(facade: &str) -> Result<Vec<serde_json::Value>> {
+            let since = SERVER.with_borrow(|(_, since)| since.get(facade).copied()).ok_or_else(|| format!("{facade}:: asserts without {facade}::fake()"))?;
+            Ok(records()?.into_iter().skip(since).filter(|one| one["facade"] == facade).collect())
+        }
+
+        /// `Storage::fake('s3')`: a folder of the lane.
+        pub fn disk(name: &str) -> Result<()> {
+            if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)) || name.starts_with('.') {
+                return Err(format!("needs PHP (Storage::fake({name:?}))").into());
+            }
+            let root = STATE.with_borrow(|(path, _)| path.with_file_name("disks")).join(name);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root)?;
+            let mut disks = STATE.with_borrow(|(_, state)| state["disks"].as_object().cloned()).unwrap_or_default();
+            disks.insert(name.to_owned(), serde_json::json!({"root": root}));
+            tell("disks", serde_json::Value::Object(disks))
+        }
+
+        fn disk_name(name: Option<&str>) -> String {
+            let own = || settings::ENV.iter().find(|(key, _)| *key == "FILESYSTEM_DISK").map_or("local", |(_, value)| *value);
+            name.unwrap_or_else(own).to_owned()
+        }
+
+        pub fn disk_root(name: Option<&str>) -> Result<PathBuf> {
+            let name = disk_name(name);
+            settled()?;
+            STATE
+                .with_borrow(|(_, state)| state["disks"][&name]["root"].as_str().map(PathBuf::from))
+                .ok_or_else(|| format!("needs PHP (the disk {name} without Storage::fake())").into())
+        }
+
+        pub fn disk_urls(name: Option<&str>, address: &str) -> Result<()> {
+            let mut disks = STATE.with_borrow(|(_, state)| state["disks"].clone());
+            disks[&disk_name(name)]["urls"] = address.into();
+            tell("disks", disks)
+        }
+
+        /// Where the application in PHP sends the requests of its HTTP client while Http::fake() is on: each one goes
+        /// again through the client of this process, whose fake answers and records it.
+        struct Answers {
+            address: std::net::SocketAddr,
+            stop: Arc<std::sync::atomic::AtomicBool>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for Answers {
+            fn drop(&mut self) {
+                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = std::net::TcpStream::connect(self.address);
+                if let Some(thread) = self.thread.take() {
+                    let _ = rust_backend::asks::aside(|| thread.join());
+                }
+            }
+        }
+
+        /// `Http::fake()`: the application in PHP asks here what others would answer it.
+        pub fn answers() -> Result<()> {
+            if STATE.with_borrow(|(_, state)| state["http"].is_number()) {
+                return Ok(());
+            }
+            let port = listening()?;
+            tell("http", serde_json::json!(port))
+        }
+
+        /// `Route::get(...)` of the test: the application in PHP has it, and asks here what it answers.
+        pub fn routed() -> Result<()> {
+            let port = listening()?;
+            let routes = rust_backend::routes::all();
+            let routes: Vec<_> = rust_backend::routes::locked(&routes)
+                .iter()
+                .map(|route| {
+                    let wheres: serde_json::Map<String, serde_json::Value> = route.wheres.iter().map(|(name, pattern)| (name.clone(), pattern.as_str().into())).collect();
+                    serde_json::json!([route.method, route.uri, wheres])
+                })
+                .collect();
+            tell("routes", serde_json::json!({"port": port, "routes": routes}))
+        }
+
+        fn routed_answer(asked: &serde_json::Value, routes: &rust_backend::routes::Routes) -> Result<serde_json::Value> {
+            let index = asked["route"].as_u64().ok_or("a route")? as usize;
+            let route = rust_backend::routes::locked(routes).get(index).cloned().ok_or("a route of another case")?;
+            let part = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
+            let parameters = asked["parameters"].as_object().into_iter().flatten().map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned())).collect();
+            let (status, headers, body) = route.answer(rust_backend::routes::Asked { method: part("method"), target: part("target"), host: part("host"), parameters })?;
+            Ok(serde_json::json!({"status": status, "headers": headers, "body": rust_backend::base64_encode(&body)}))
+        }
+
+        fn listening() -> Result<u16> {
+            if let Some(port) = ANSWERS.with_borrow(|answers| answers.as_ref().map(|answers| answers.address.port())) {
+                return Ok(port);
+            }
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            let address = listener.local_addr()?;
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let app = rust_backend::app()?;
+            let runtime = tokio::runtime::Handle::current();
+            let routes = rust_backend::routes::all();
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let mut line = String::new();
+                    if stream.try_clone().is_ok_and(|stream| BufReader::new(stream).read_line(&mut line).is_ok()) {
+                        let answer = match serde_json::from_str::<serde_json::Value>(&line) {
+                            Ok(asked) if asked["route"].is_number() => routed_answer(&asked, &routes),
+                            _ => runtime.block_on(app.scope(async || answered(&line).await)),
+                        };
+                        let answer = answer.unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
+                        let _ = stream.write_all(answer.to_string().as_bytes());
+                    }
+                }
+            });
+            ANSWERS.set(Some(Answers { address, stop, thread: Some(thread) }));
+            Ok(address.port())
+        }
+
+        async fn answered(line: &str) -> Result<serde_json::Value> {
+            let asked: serde_json::Value = serde_json::from_str(line)?;
+            let method = asked["method"].as_str().unwrap_or("GET").parse::<laravel::axum::http::Method>()?;
+            let mut request = laravel::http::client::request(method, asked["url"].as_str().unwrap_or_default());
+            let mut kind = "application/octet-stream";
+            for header in asked["headers"].as_array().into_iter().flatten() {
+                let (Some(name), Some(value)) = (header[0].as_str(), header[1].as_str()) else { continue };
+                if name.eq_ignore_ascii_case("content-type") {
+                    kind = value;
+                } else if !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("content-length") {
+                    request = request.header(name, value);
+                }
+            }
+            let body = rust_backend::base64_decode(asked["body"].as_str().unwrap_or_default().as_bytes(), false).unwrap_or_default();
+            if !body.is_empty() {
+                request = request.body(body, kind);
+            }
+            Ok(match request.send().await {
+                Ok(response) => {
+                    let headers: Vec<(&str, &str)> = response.headers().iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
+                    serde_json::json!({"status": response.status().as_u16(), "headers": headers, "body": rust_backend::base64_encode(response.bytes())})
+                }
+                Err(error @ laravel::http::client::Error::Connection(_)) => serde_json::json!({"failed": error.to_string()}),
+                Err(error) => serde_json::json!({"error": error.to_string()}),
+            })
+        }
+
+        pub fn handled() -> Result<Vec<(String, String, i64)>> {
+            settled()?;
+            let path = STATE.with_borrow(|(path, _)| path.with_file_name("handled.log"));
+            let lines = std::fs::read_to_string(path).unwrap_or_default();
+            // A line that is not whole yet is for the next time.
+            let whole = lines.rfind('\n').map_or(0, |end| end + 1);
+            let new = lines.get(HEARD.replace(whole)..whole).unwrap_or_default();
+            new.lines().map(|line| Ok(serde_json::from_str(line)?)).collect()
         }
 
         pub fn clock(at: Option<laravel::time::Timestamp>) -> Result<()> {
@@ -353,16 +781,7 @@ pub mod browser_data {
             /// Waits for the requests that the page left, which could still write, and keeps the lane for
             /// another case. The server takes one request at a time, so this one is the last.
             fn release(self) -> Result<()> {
-                let address = self.url.trim_start_matches("http://");
-                let idle = || -> Result<()> {
-                    let mut stream = std::net::TcpStream::connect(address)?;
-                    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-                    stream.write_all(format!("GET /__laravel_test_idle HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())?;
-                    let mut answer = String::new();
-                    stream.read_to_string(&mut answer)?;
-                    if answer.contains("idle") { Ok(()) } else { Err(format!("it answered {answer:?}").into()) }
-                };
-                let result = idle();
+                let result = idle(self.url.trim_start_matches("http://"));
                 if result.is_ok() {
                     locked(&LANES).push(self);
                 }
@@ -383,7 +802,7 @@ pub mod browser_data {
 
             /// Runs statements outside of any case, on one connection of the server.
             fn on<T>(url: &str, work: impl AsyncFnOnce(laravel::db::Connection) -> laravel::Result<T>) -> Result<T> {
-                let app = laravel::Application::configure().for_testing(env!("CARGO_MANIFEST_DIR")).with_envs([("DATABASE_URL", url), ("DB_MAX_CONNECTIONS", "1")]).create();
+                let app = crate::application().with_envs([("DATABASE_URL", url), ("DB_MAX_CONNECTIONS", "1")]).create();
                 rust_backend::block_on(app.scope(async || {
                     let connection = laravel::db::default_connection()?;
                     let done = work(connection.clone()).await;
@@ -434,7 +853,11 @@ pub mod browser_data {
 
             /// The database as the template again. Any doubt makes a new one.
             pub fn reset(name: &str) -> Result<()> {
-                if !matches!(settings::DRIVER, "mysql" | "mariadb") {
+                if settings::DRIVER == "pgsql" {
+                    let same = on(&settings::database_url(name), async |connection| texts(&connection, "SELECT laravel_test.back()::text".to_owned()).await);
+                    return if matches!(same, Ok(rows) if rows == [[Some("true".to_owned())]]) { Ok(()) } else { create(name) };
+                }
+                if settings::DRIVER == "sqlite" {
                     return create(name);
                 }
                 let same = on(&settings::database_url(name), async |connection| restore(&connection, name).await);

@@ -11,6 +11,11 @@ if (!$root || !is_file($root.'/bootstrap/app.php')) {
     throw new RuntimeException('Set UNIT_LARAVEL_ROOT to a Laravel test application');
 }
 require $root.'/vendor/autoload.php';
+// The classes of the tests make their rows in Rust too. They are not loaded yet.
+if (getenv('LARAVEL_TESTING_RS_DATA') && is_file($data = dirname(__DIR__).'/runner/rust-data.php')) {
+    require_once $data;
+    PestRustUnit\RustData::helpers($root);
+}
 $worker = new Worker(new ApplicationFactory($root), new FrankenPhpClient());
 $worker->boot();
 if (!$worker->application()->environment('testing')) throw new RuntimeException('Expected testing environment');

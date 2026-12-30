@@ -137,7 +137,7 @@ trait BrowserPolling
 
     private function confirmAlternatives(string $test): string
     {
-        return '{ let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5); loop { '.
+        return '{ let deadline=std::time::Instant::now()+'.(BrowserWait::$timeout===5000 ? 'std::time::Duration::from_secs(5)' : 'laravel_testing::wait_limit()').'; loop { '.
             'let unconfirmed=std::cell::Cell::new(false); if '.$test.' { break true; } '.
             'if !unconfirmed.get() { break false; } '.
             'assert!(std::time::Instant::now()<deadline,"could not confirm browser alternatives"); '.

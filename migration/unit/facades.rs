@@ -1,0 +1,912 @@
+// The facades and the methods of Laravel's test case that the steps use besides those of steps.rs: who is signed in
+// after a request, the session, what a response has, the exceptions that the application reported, the embeddings of
+// laravel/ai and the queries that the test waits for. Compiled inside backend.rs, as models.rs.
+
+use std::sync::{Mutex, PoisonError};
+
+use super::answers::*;
+
+const SESSION: &str = "Illuminate\\Session\\Store";
+const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
+const CONNECTION: &str = "Illuminate\\Database\\Connection";
+const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
+const GATEWAY: &str = "Laravel\\Ai\\Gateway\\FakeEmbeddingGateway";
+const FAILED_CONNECTION: &str = "a connection that fails";
+const PROMPT: &str = "Laravel\\Ai\\Prompts\\EmbeddingsPrompt";
+
+/// What a case holds of the session that the application gave it, and of these fakes.
+#[derive(Default)]
+pub struct Held {
+    /// The user of the session, whom PHP finds again once the guards forget theirs.
+    pub user: Option<Value>,
+    /// Why nobody can tell who is signed in: a session that only the application reads.
+    pub untold: Option<String>,
+    /// The values of the session, as the last request left them.
+    session: Vec<(Value, Value)>,
+    /// The cookies of the session that signs in: PHP's test keeps the session itself from one request to the next.
+    jar: Vec<(String, String)>,
+    /// `$this->withCookie()` and `$this->withUnencryptedCookie()`, as they are sent.
+    cookies: Vec<(String, String)>,
+    credentials: bool,
+    embeddings: Option<Embeddings>,
+    /// The client answers the requests for embeddings.
+    embeds: bool,
+    /// Event::fake() keeps the broadcasts, which the client answers.
+    broadcasts: bool,
+    /// The requests that no fake answers go to the network, as before the client had a fake.
+    strays: bool,
+    exceptions: bool,
+}
+
+fn held<T>(read: impl FnOnce(&mut Held) -> T) -> T {
+    STATE.with_borrow_mut(|state| read(&mut state.held))
+}
+
+fn failed<T>(why: impl Into<String>) -> Result<T> {
+    Err(Box::new(Failed(why.into())))
+}
+
+/// The value under a key, or under the keys that its dots separate.
+fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    value.plain_entry(&text(path)).or_else(|| path.split('.').try_fold(value, |value, part| value.plain_entry(&part.parse().map_or_else(|_| text(part), Int))))
+}
+
+// --- What signs, and what PHP serializes --------------------------------------------------
+
+// --- The session --------------------------------------------------------------------------
+
+/// A cookie as a response sets it: its name, its value as it is sent, and its attributes in lower case.
+struct SetCookie {
+    name: String,
+    raw: String,
+    attributes: Vec<(String, String)>,
+}
+
+impl SetCookie {
+    fn read(line: &[u8]) -> Option<Self> {
+        let line = String::from_utf8_lossy(line);
+        let mut parts = line.split(';');
+        let (name, raw) = parts.next()?.split_once('=')?;
+        let attributes = parts.map(|part| {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            (name.trim().to_ascii_lowercase(), value.trim().to_owned())
+        });
+        Some(Self { name: name.trim().to_owned(), raw: raw.trim().to_owned(), attributes: attributes.collect() })
+    }
+
+    /// What Laravel's EncryptCookies had to encrypt, without the prefix of its name.
+    fn decrypted(&self) -> Option<String> {
+        let plain = decrypt_string(&url_decode(&self.raw)).ok()?;
+        plain.strip_prefix(&cookie_prefix(&self.name).ok()?).map(str::to_owned)
+    }
+
+    fn has(&self, name: &str) -> Option<&str> {
+        self.attributes.iter().find(|(own, _)| own == name).map(|(_, value)| value.as_str())
+    }
+}
+
+fn cookies_of<'a>(headers: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Vec<SetCookie> {
+    headers.filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).filter_map(|(_, line)| SetCookie::read(line)).collect()
+}
+
+fn is_session_id(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The name that the guard of Laravel's sessions gives its user in them.
+pub fn login_key(guard: &str) -> String {
+    format!("login_{guard}_{}", hex(&sha1(b"Illuminate\\Auth\\SessionGuard")))
+}
+
+/// The user of the default provider with this key, as the guard finds it.
+fn user(key: &Value) -> Result<Value> {
+    let model = info(crate::factories::AUTH_MODEL)?;
+    let every = data::query_method(&query_new(text(model.class), model.table), "withoutGlobalScopes", &[])?;
+    data::query_method(&every, "find", std::slice::from_ref(key))
+}
+
+fn signs_in(key: &Value) -> Result<()> {
+    let found = user(key)?;
+    if found == Null {
+        return signs_out();
+    }
+    let same = STATE.with_borrow(|state| state.actor.as_ref().map(|(actor, _)| self::key(actor)));
+    // Whoever acts already keeps its token.
+    if same.transpose()?.as_ref() != Some(key) {
+        acting_as(found.clone(), list!["*"], &Null)?;
+    }
+    held(|held| (held.user, held.untold) = (Some(found), None));
+    Ok(())
+}
+
+fn signs_out() -> Result<()> {
+    STATE.with_borrow_mut(|state| (state.actor, state.token, state.held.user, state.held.untold) = (None, None, None, None));
+    Ok(())
+}
+
+/// Who is signed in once the application answered. PHP's test asks its own guard, which the request signed in or
+/// out; here the session that the response sets says it. `native`: the session of laravel-rust, when the route has one.
+pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, has_native: bool, own_token: bool) -> Result<()> {
+    let known = |user: Option<Value>, sent: bool| -> Result<()> {
+        match user {
+            Some(key) => signs_in(&key),
+            // A session without a user, of a request that carried none: whoever acts by a token still does.
+            None if sent || STATE.with_borrow(|state| state.actor.is_none()) => signs_out(),
+            None => Ok(()),
+        }
+    };
+    let sent = held(|held| !held.jar.is_empty());
+    let set = cookies_of(headers.iter().filter_map(|(name, value)| match (name, value) {
+        (Text(name), Text(value)) => Some((name.as_slice(), value.as_slice())),
+        _ => None,
+    }));
+    let opened: Vec<(&SetCookie, String)> = set.iter().filter_map(|cookie| Some((cookie, cookie.decrypted()?))).collect();
+    // Laravel's `cookie` driver keeps the session in a cookie named by its id.
+    for (cookie, plain) in &opened {
+        if !is_session_id(&cookie.name) {
+            continue;
+        }
+        let Some(value) = parse_json(plain.as_bytes()) else { continue };
+        let Some(Text(content)) = value.plain_entry(&text("data")).cloned() else { continue };
+        let Some(Array(values)) = unserialize(&content).or_else(|| parse_json(&content)) else {
+            held(|held| held.untold = Some("a session with objects of PHP".into()));
+            return Ok(());
+        };
+        let key = login_key("web");
+        let user = values.iter().find(|(name, _)| *name == text(&key)).map(|(_, id)| id.clone());
+        held(|held| {
+            held.session = values;
+            held.jar = opened.iter().filter(|(other, id)| user.is_some() && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
+        });
+        return known(user, sent);
+    }
+    if has_native {
+        let id = native.and_then(|stored| stored.get("id")).map(|id| parse_json(id.to_string().as_bytes()).ok_or("the key of a user")).transpose()?;
+        return known(id, sent);
+    }
+    if opened.iter().any(|(_, plain)| is_session_id(plain)) {
+        held(|held| held.untold = Some("its session is in a store that only the application reads".into()));
+    } else if own_token && STATE.with_borrow(|state| state.actor.is_none()) {
+        held(|held| held.untold = Some("the request had its own token".into()));
+    }
+    Ok(())
+}
+
+/// The `Cookie` header of the next request: those of the session, and those of the test, which PHP adds to a JSON
+/// request only after `$this->withCredentials()`.
+pub fn cookie_header(json: bool) -> Option<String> {
+    let pairs: Vec<String> = held(|held| {
+        let own = held.cookies.iter().filter(|_| !json || held.credentials);
+        held.jar.iter().chain(own).map(|(name, value)| format!("{name}={value}")).collect()
+    });
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// Why `auth()` can't be answered, or nothing.
+pub fn untold(name: &str) -> Result<()> {
+    match held(|held| held.untold.clone()) {
+        Some(why) => Err(format!("needs PHP (auth()->{name}() after the application signed someone in or out: {why})").into()),
+        None => Ok(()),
+    }
+}
+
+/// `auth()->forgetGuards()`: the next one asks the session again.
+pub fn forget_guards() -> Result<()> {
+    let user = held(|held| held.user.clone());
+    STATE.with_borrow_mut(|state| (state.actor, state.token) = (None, None));
+    match user {
+        Some(user) => signs_in(&key(&user)?),
+        None => Ok(()),
+    }
+}
+
+pub fn log_out() -> Result<()> {
+    held(|held| {
+        held.jar.clear();
+        let key = text(&login_key("web"));
+        held.session.retain(|(name, _)| *name != key);
+    });
+    signs_out()
+}
+
+fn session(name: &str, args: &[Value]) -> Result<Value> {
+    if let ("get" | "has" | "exists" | "missing" | "pull" | "all", Some(why)) = (name, held(|held| held.untold.clone())) {
+        return Err(format!("needs PHP (session()->{name}(): {why})").into());
+    }
+    let values = || Array(held(|held| held.session.clone()));
+    Ok(match (name, args) {
+        ("get" | "pull", [wanted, rest @ ..]) if rest.len() <= 1 => {
+            let found = at(&values(), &string(wanted)?).cloned();
+            if name == "pull" {
+                session("forget", std::slice::from_ref(wanted))?;
+            }
+            match (found, rest.first()) {
+                (Some(found), _) => found,
+                (None, Some(default @ Callback(_))) => invoke(default, Vec::new())?,
+                (None, default) => default.cloned().unwrap_or(Null),
+            }
+        }
+        ("has" | "exists" | "missing", [wanted]) => {
+            let found = wrapped(wanted).iter().map(|key| Ok(at(&values(), &string(key)?).is_some_and(|value| name != "has" || *value != Null))).collect::<Result<Vec<_>>>()?;
+            Bool(found.iter().all(|found| *found) == (name != "missing"))
+        }
+        ("all", []) => values(),
+        ("put", [wanted, value]) => {
+            let wanted = string(wanted)?;
+            if wanted.contains('.') {
+                return Err("needs PHP (session()->put() inside of a value)".into());
+            }
+            held(|held| {
+                held.session.retain(|(name, _)| *name != text(&wanted));
+                held.session.push((text(&wanted), value.clone()));
+            });
+            // The key that a sign-in writes: the guard finds that user.
+            if wanted == login_key("web") {
+                signs_in(value)?;
+            }
+            Null
+        }
+        ("forget", [wanted]) => {
+            let wanted = wrapped(wanted).iter().map(string).collect::<Result<Vec<_>>>()?;
+            // The application has its session already, and gets no other.
+            if wanted.iter().any(|key| key.contains('.')) || held(|held| !held.jar.is_empty()) {
+                return Err("needs PHP (session()->forget() of a session of the application)".into());
+            }
+            held(|held| held.session.retain(|(name, _)| !wanted.iter().any(|key| *name == text(key))));
+            Null
+        }
+        ("flush" | "invalidate", []) => {
+            held(|held| (held.session, held.jar, held.user) = (Vec::new(), Vec::new(), None));
+            Null
+        }
+        _ => return Err(format!("needs PHP (session()->{name}())").into()),
+    })
+}
+
+/// The methods of `$this` that this file answers.
+fn test_case(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let cookie = |name: &str, value: &Value, encrypted: bool| -> Result<()> {
+        let value = string(value)?;
+        let value = if encrypted { url_encode(&encrypt_string(&format!("{}{value}", cookie_prefix(name)?))?, false) } else { value };
+        held(|held| {
+            held.cookies.retain(|(own, _)| own != name);
+            held.cookies.push((name.to_owned(), value));
+        });
+        Ok(())
+    };
+    match (name, args) {
+        // The guards keep the user that they found: only a new one asks the session.
+        ("flushSession", []) => {
+            session("flush", &[])?;
+        }
+        ("withCredentials", []) => held(|held| held.credentials = true),
+        ("withCookie" | "withUnencryptedCookie", [key, value]) => cookie(&string(key)?, value, name == "withCookie")?,
+        ("withCookies" | "withUnencryptedCookies", [Array(values)]) => {
+            for (key, value) in values {
+                cookie(&string(key)?, value, name == "withCookies")?;
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(target.clone()))
+}
+
+// --- What a response has --------------------------------------------------------------------
+
+/// `Response::isRedirect()`.
+fn is_redirect(status: i64) -> bool {
+    matches!(status, 201 | 301 | 302 | 303 | 307 | 308)
+}
+
+/// `app('url')->to()` of an address of the application.
+fn absolute(address: &str) -> String {
+    if ["#", "//", "http://", "https://", "mailto:", "tel:", "sms:"].iter().any(|start| address.starts_with(start)) {
+        return address.to_owned();
+    }
+    let origin = crate::browser_data::origin();
+    let (path, query) = address.split_at(address.find('?').unwrap_or(address.len()));
+    format!("{}/{}{query}", origin.trim_end_matches('/'), path.trim_matches('/')).trim_end_matches('/').to_owned()
+}
+
+fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let this = || Ok(Some(target.clone()));
+    let body = || String::from_utf8_lossy(response.body.as_deref().unwrap_or_default()).into_owned();
+    let shown_body = || format!("The response was {} with the body:\n{}", response.status, body().chars().take(2000).collect::<String>());
+    let texts = |values: &Value, escape: bool| -> Result<Vec<String>> {
+        wrapped(values).into_iter().map(|value| if escape && !matches!(value, Object(_)) { Ok(escaped(text(&string(&value)?))) } else { string(&value) }).collect()
+    };
+    let escapes = |rest: &[Value]| rest.first().is_none_or(Value::truthy);
+    let holds = |holds: bool, why: String| if holds { this() } else { failed(format!("{why}\n{}", shown_body())) };
+    let redirects = |uri: &Value| -> Result<Option<Value>> {
+        let (wanted, actual) = (absolute(&string(uri)?), absolute(&response.header("location").unwrap_or_default()));
+        holds(wanted == actual, format!("expected the location {wanted}, it is {actual}"))
+    };
+    let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
+    match (name, args) {
+        ("isSuccessful", []) => Ok(Some(Bool((200..300).contains(&response.status)))),
+        ("isOk", []) => Ok(Some(Bool(response.status == 200))),
+        ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
+        ("isClientError" | "isServerError", []) => Ok(Some(Bool(response.status / 100 == if name == "isClientError" { 4 } else { 5 }))),
+        ("assertHeader", [header, rest @ ..]) if rest.len() <= 1 => {
+            let header = string(header)?;
+            let Some(actual) = response.header(&header) else { return failed(format!("Header [{header}] not present on response.\n{}", shown_body())) };
+            match rest.first() {
+                Some(wanted) if *wanted != Null => {
+                    let wanted = string(wanted)?;
+                    holds(wanted.to_lowercase() == actual.to_lowercase(), format!("Header [{header}] was found, but value [{actual}] does not match [{wanted}]."))
+                }
+                _ => this(),
+            }
+        }
+        ("assertHeaderMissing", [header]) => holds(response.header(&string(header)?).is_none(), format!("Unexpected header [{}] is present on response.", string(header)?)),
+        ("assertHeaderContains", [header, part]) => {
+            let actual = response.header(&string(header)?);
+            holds(actual.as_ref().is_some_and(|actual| string(part).is_ok_and(|part| !part.is_empty() && actual.contains(&part))), format!("Header [{}] is {actual:?}", string(header)?))
+        }
+        ("assertSee" | "assertDontSee", [values, rest @ ..]) if rest.len() <= 1 => {
+            let page = body();
+            for part in texts(values, escapes(rest))? {
+                if page.contains(&part) != (name == "assertSee") {
+                    return failed(format!("{name}({part:?})\n{}", shown_body()));
+                }
+            }
+            this()
+        }
+        ("assertSeeText" | "assertDontSeeText", [values, rest @ ..]) if rest.len() <= 1 => {
+            let page = text_of_html(&body())?;
+            for part in texts(values, escapes(rest))? {
+                let part = text_of_html(&part)?;
+                if !part.is_empty() && page.contains(&part) != (name == "assertSeeText") {
+                    return failed(format!("{name}({part:?})\n{}", shown_body()));
+                }
+            }
+            this()
+        }
+        ("assertSeeInOrder" | "assertSeeTextInOrder", [values, rest @ ..]) if rest.len() <= 1 => {
+            let page = text_of_html(&body())?;
+            let mut at = 0;
+            for part in texts(values, escapes(rest))? {
+                let part = text_of_html(&part)?;
+                match page[at..].find(&part) {
+                    Some(found) => at += found + part.len(),
+                    None => return failed(format!("{name}({part:?})\n{}", shown_body())),
+                }
+            }
+            this()
+        }
+        ("assertContent", [wanted]) => holds(Text(response.body.clone().unwrap_or_default()) == *wanted, "the content is another".into()),
+        ("assertRedirect", rest) if rest.len() <= 1 => {
+            if !is_redirect(response.status) {
+                return failed(format!("Expected response status code [201, 301, 302, 303, 307, 308] but received {}.\n{}", response.status, shown_body()));
+            }
+            match rest.first() {
+                Some(uri) if *uri != Null => redirects(uri),
+                _ => this(),
+            }
+        }
+        ("assertLocation", [uri]) => redirects(uri),
+        ("assertJsonFragment", [Array(wanted)]) => {
+            let missing = fragments(response.json(), wanted)?.into_iter().find(|(_, found)| !found);
+            holds(missing.is_none(), format!("Unable to find JSON fragment: {}", missing.map_or(String::new(), |(needle, _)| needle)))
+        }
+        ("assertJsonMissing", [Array(unwanted), rest @ ..]) if rest.len() <= 1 => {
+            let found = fragments(response.json(), unwanted)?;
+            let has = if rest.first().is_some_and(Value::truthy) { found.iter().all(|(_, found)| *found) } else { found.iter().any(|(_, found)| *found) };
+            holds(!has, format!("Found unexpected JSON fragment: {}", shown(&Array(unwanted.clone()))))
+        }
+        ("assertJsonMissingExact", [unwanted]) => self::response(target, response, "assertJsonMissing", &[unwanted.clone(), Bool(true)]),
+        ("assertJsonMissingValidationErrors" | "assertValid", rest) if rest.len() <= 3 => {
+            let place = if name == "assertValid" { 2 } else { 1 };
+            if name == "assertValid" && response.header("content-type").as_deref() != Some("application/json") {
+                return Err("needs PHP (->assertValid() of a response whose errors are in its session)".into());
+            }
+            if response.body.as_deref().is_some_and(<[u8]>::is_empty) {
+                return this();
+            }
+            let under = rest.get(place).map(string).transpose()?.unwrap_or_else(|| "errors".to_owned());
+            let errors = at(response.json(), &under).cloned();
+            let errors = match errors {
+                Some(Array(errors)) => errors,
+                _ => return this(),
+            };
+            match rest.first().filter(|keys| **keys != Null) {
+                None => holds(errors.is_empty(), "Response has unexpected validation errors".into()),
+                Some(keys) => {
+                    for key in wrapped(keys) {
+                        if errors.iter().any(|(name, value)| *name == key && *value != Null) {
+                            return failed(format!("Found unexpected validation error for key: '{}'\n{}", string(&key)?, shown_body()));
+                        }
+                    }
+                    this()
+                }
+            }
+        }
+        // The errors of a page are in its session, which the test doesn't have.
+        ("assertInvalid" | "assertOnlyInvalid", _) if response.header("content-type").as_deref() != Some("application/json") => Err(format!("needs PHP (->{name}() of a response whose errors are in its session)").into()),
+        ("assertInvalid", [errors, rest @ ..]) if rest.len() <= 2 => {
+            let mut given = vec![errors.clone()];
+            given.extend(rest.get(1).cloned());
+            super::rust_backend::method(target, &Expr::Variable("response".into()), "assertJsonValidationErrors", given).map(Some)
+        }
+        ("assertOnlyInvalid" | "assertOnlyJsonValidationErrors", [errors]) => {
+            super::rust_backend::method(target, &Expr::Variable("response".into()), "assertJsonValidationErrors", vec![errors.clone()])?;
+            let wanted: Vec<Value> = match errors {
+                Array(items) => items.iter().map(|(key, value)| if matches!(key, Int(_)) { value.clone() } else { key.clone() }).collect(),
+                other => vec![other.clone()],
+            };
+            let other: Vec<String> = array_items(descend(response.json(), "errors")).iter().filter(|(key, _)| !wanted.contains(key)).map(|(key, _)| shown(key)).collect();
+            holds(other.is_empty(), format!("Response has unexpected validation errors: {}", other.join(", ")))
+        }
+        ("assertDownload", rest) if rest.len() <= 1 => {
+            let disposition = response.header("content-disposition").unwrap_or_default();
+            let mut parts = disposition.split(';');
+            let kind = parts.next().unwrap_or_default().trim();
+            if kind != "attachment" {
+                return failed(format!("Response does not offer a file download. Disposition [{kind}] found in header, [attachment] expected.\n{}", shown_body()));
+            }
+            let Some(wanted) = rest.first().filter(|wanted| **wanted != Null) else { return this() };
+            let wanted = string(wanted)?;
+            let (key, value) = parts.next().map(|part| part.split_once('=').unwrap_or((part, ""))).unwrap_or_default();
+            let value = value.split('=').next().unwrap_or_default().trim_matches([' ', '"', '\'']);
+            holds(key.trim() == "filename" && value == wanted, format!("Expected file [{wanted}] is not present in Content-Disposition header: {disposition}"))
+        }
+        ("assertCookieMissing", [cookie]) => {
+            let cookie = string(cookie)?;
+            holds(!set().iter().any(|own| own.name == cookie), format!("Cookie [{cookie}] is present on response."))
+        }
+        ("getCookie", [cookie, rest @ ..]) if rest.len() <= 1 => {
+            let wanted = string(cookie)?;
+            let Some(cookie) = set().into_iter().find(|own| own.name == wanted) else { return Ok(Some(Null)) };
+            let value = if escapes(rest) { cookie.decrypted().ok_or_else(|| format!("needs PHP (the cookie {wanted}, which the key of the PHP tests doesn't open)"))? } else { url_decode(&cookie.raw) };
+            let word = |name: &str| cookie.has(name).map_or(Null, text);
+            Ok(Some(object(
+                COOKIE,
+                vec![
+                    ("getName()".into(), text(&cookie.name)),
+                    ("getValue()".into(), text(&value)),
+                    ("getPath()".into(), word("path")),
+                    ("getDomain()".into(), word("domain")),
+                    ("isSecure()".into(), Bool(cookie.has("secure").is_some())),
+                    ("isHttpOnly()".into(), Bool(cookie.has("httponly").is_some())),
+                    ("getSameSite()".into(), cookie.has("samesite").map_or(Null, |value| text(&value.to_ascii_lowercase()))),
+                ],
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+// --- What the application reported ------------------------------------------------------------
+
+/// The errors that each case's application reported, by the thread of the case: the type and the message.
+static REPORTED: Mutex<Vec<(std::thread::ThreadId, String, String)>> = Mutex::new(Vec::new());
+
+/// The reporter of a case's application, which its errors go through beside those of its own.
+pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
+    let case = std::thread::current().id();
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    reported.retain(|(owner, ..)| *owner != case);
+    move |error| {
+        let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+        reported.push((case, error.type_name().to_owned(), error.to_string()));
+    }
+}
+
+fn reported(name: &str, args: &[Value]) -> Result<Value> {
+    if name == "fake" {
+        held(|held| held.exceptions = true);
+        let case = std::thread::current().id();
+        REPORTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, ..)| *owner != case);
+        return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
+    }
+    if !held(|held| held.exceptions) {
+        return Err(format!("needs PHP (Exceptions::{name}() without Exceptions::fake())").into());
+    }
+    let case = std::thread::current().id();
+    let all: Vec<(String, String)> = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
+    let list = || all.iter().map(|(kind, message)| format!("{kind}: {message}")).collect::<Vec<_>>().join("; ");
+    match (name, args) {
+        ("assertNothingReported", []) => if all.is_empty() { Ok(Null) } else { failed(format!("The following exceptions were reported: {}.", list())) },
+        ("assertReportedCount", [count]) => if Int(all.len() as i64) == *count { Ok(Null) } else { failed(format!("The total number of exceptions reported was {} instead of {}.", all.len(), shown(count))) },
+        ("assertReported" | "assertNotReported", [wanted]) => {
+            let class = match wanted {
+                Callback(id) => id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index)?.params.first().map(|param| param.kind.clone()))).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
+                class => string(class)?,
+            };
+            let (mut found, mut unclear) = (false, None);
+            for (kind, message) in &all {
+                let is = is_exception(kind, &class);
+                if is == Some(false) {
+                    continue;
+                }
+                let passes = match wanted {
+                    Callback(_) => invoke(wanted, vec![object(&class, vec![("getMessage()".into(), text(message))])])? == Bool(true),
+                    _ => true,
+                };
+                match is {
+                    // PHP's plain exceptions are what Rust has no type for: the message tells them apart.
+                    None if passes && matches!(wanted, Callback(_)) && matches!(short(&class), "RuntimeException" | "Exception") => found = true,
+                    None if passes => unclear = Some(kind.clone()),
+                    _ => found |= passes,
+                }
+            }
+            match (found, unclear) {
+                (false, Some(kind)) => Err(format!("needs PHP (Exceptions::{name}(): the application in Rust reported a {kind}, and no name says whether PHP throws a {} there)", short(&class)).into()),
+                (found, _) if found == (name == "assertReported") => Ok(Null),
+                _ => failed(format!("The expected [{class}] exception was {}reported. Reported: {}", if found { "" } else { "not " }, list())),
+            }
+        }
+        _ => Err(format!("needs PHP (Exceptions::{name}())").into()),
+    }
+}
+
+// --- The embeddings of laravel/ai ----------------------------------------------------------------
+
+/// `Embeddings::fake()`. PHP's gateway answers before any request; the application in Rust asks the provider by HTTP,
+/// so its client answers here with what the gateway would give.
+#[derive(Clone, Default)]
+struct Embeddings {
+    /// A function, or the list with the answer of each call.
+    answers: Option<Value>,
+    index: usize,
+    prevent: bool,
+    made: Vec<Value>,
+}
+
+const EMBEDDINGS: &str = "*/embeddings";
+
+/// Whether a request is one of those that the fake answers, which PHP doesn't send.
+pub fn is_embedding(url: &str) -> bool {
+    held(|held| held.embeddings.is_some()) && url.split('?').next().is_some_and(|path| path.ends_with("/embeddings"))
+}
+
+fn fake_embedding(dimensions: i64) -> Result<Value> {
+    if dimensions <= 0 {
+        return Err("needs PHP (a fake embedding without dimensions)".into());
+    }
+    let values: Vec<f64> = (0..dimensions).map(|_| next_random() as f64 / u64::MAX as f64 * 2.0 - 1.0).collect();
+    let length = values.iter().map(|value| value * value).sum::<f64>().sqrt();
+    Ok(list_of(values.into_iter().map(|value| Float(value / length))))
+}
+
+/// The answer to a request for embeddings, as the providers write it.
+fn embed(body: &[u8]) -> std::result::Result<laravel::http::client::FakeHandler, String> {
+    let answer = || -> Result<Option<Value>> {
+        if held(|held| held.embeddings.is_none()) {
+            // PHP changes the configuration in the middle of the case and laravel-rust starts with it.
+            return Err("needs PHP (the application asks for embeddings before Embeddings::fake(), with the configuration that the test sets later)".into());
+        }
+        let asked = parse_json(body).ok_or("needs PHP (Embeddings::fake(): the request for embeddings has no JSON)")?;
+        let field = |name: &str| asked.plain_entry(&text(name)).cloned();
+        let inputs = list_of(match field("input") {
+            Some(one @ Text(_)) => vec![one],
+            Some(Array(items)) => items.into_iter().map(|(_, item)| item).collect(),
+            _ => return Err("needs PHP (Embeddings::fake(): a request for embeddings without its input)".into()),
+        });
+        let dimensions = field("dimensions").or_else(|| field("output_dimension")).or_else(|| field("output_dimensionality")).unwrap_or(Int(0));
+        let count = array_items(inputs.clone()).len();
+        let prompt = object(PROMPT, vec![("inputs".into(), inputs), ("dimensions".into(), dimensions.clone()), ("model".into(), field("model").unwrap_or(Null)), ("count()".into(), Int(count as i64))]);
+        let (answers, index, prevent) = held(|held| {
+            let fake = held.embeddings.get_or_insert_with(Embeddings::default);
+            fake.made.push(prompt.clone());
+            (fake.answers.clone(), fake.index, fake.prevent)
+        });
+        let mut answer = match &answers {
+            Some(function @ Callback(_)) => invoke(function, vec![prompt.clone()])?,
+            Some(all) => all.plain_entry(&Int(index as i64)).cloned().unwrap_or(Null),
+            None => Null,
+        };
+        if matches!(answer, Callback(_)) {
+            answer = invoke(&answer, vec![prompt])?;
+        }
+        if answer == Null {
+            if prevent {
+                return Ok(None);
+            }
+            answer = list_of((0..count).map(|_| fake_embedding(int_of(&dimensions)?)).collect::<Result<Vec<_>>>()?);
+        }
+        if !matches!(answer.plain_entry(&Int(0)), Some(Array(_))) {
+            return Err("needs PHP (Embeddings::fake() with an answer that is no list of vectors)".into());
+        }
+        held(|held| held.embeddings.as_mut().map(|fake| fake.index += 1));
+        let data = array_items(answer).into_iter().map(|(index, vector)| array!["object" => "embedding", "index" => index, "embedding" => vector]);
+        Ok(Some(array!["object" => "list", "data" => list_of(data), "model" => field("model").unwrap_or(Null), "usage" => array!["prompt_tokens" => Int(0), "total_tokens" => Int(0)]]))
+    };
+    // What the gateway throws, the application gets as a provider that fails.
+    let refused = || laravel::http::client::FakeHandler::from(500);
+    match answer() {
+        Ok(Some(answer)) => http_handler(&answer).map_err(|error| error.to_string()),
+        Ok(None) => Ok(refused()),
+        Err(error) if error.is::<ServiceException>() => Ok(refused()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether the case faked the embeddings before it started again with its configuration.
+pub fn embeds() -> bool {
+    held(|held| held.embeds)
+}
+
+pub fn answer_embeddings() -> Result<()> {
+    if embeds() {
+        return Ok(());
+    }
+    if STATE.with_borrow(|state| state.http_patterns) {
+        return Err("needs PHP (Embeddings::fake() after Http::fake() with addresses)".into());
+    }
+    let case = std::thread::current().id();
+    let asked = asks::sender();
+    let handler = laravel::http::client::FakeHandler::from(move |request: &laravel::http::client::Request| -> laravel::http::client::FakeHandler {
+        let body = request.body().to_vec();
+        let answer = if std::thread::current().id() == case { embed(&body) } else { asks::on_case(&asked, "Embeddings::fake()", move || embed(&body)) };
+        answer.unwrap_or_else(|why| {
+            HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+            laravel::http::client::FakeHandler::from(500)
+        })
+    });
+    answer_only(EMBEDDINGS, handler)?;
+    held(|held| held.embeds = true);
+    Ok(())
+}
+
+/// The client answers these requests and sends the others where they went.
+fn answer_only(pattern: &str, handler: laravel::http::client::FakeHandler) -> Result<()> {
+    let faked = HTTP.with_borrow(Option::is_some);
+    http_fake(|fake| {
+        let fake = fake.with(pattern, handler);
+        if faked { fake } else { fake.allow_stray_requests(["*"]) }
+    })?;
+    held(|held| held.strays |= !faked);
+    Ok(())
+}
+
+// --- The broadcasts -------------------------------------------------------------------------------
+
+/// Where Reverb and Pusher take the events.
+const BROADCASTS: &str = "*/apps/*/events*";
+
+/// Whether a request is a broadcast that Event::fake() keeps, which PHP doesn't send.
+pub fn is_broadcast(url: &str) -> bool {
+    held(|held| held.broadcasts) && url.split('?').next().is_some_and(|path| path.ends_with("/events") && path.contains("/apps/"))
+}
+
+/// Event::fake(): PHP broadcasts nothing of the events it keeps. The application in Rust publishes them by HTTP once
+/// the case names a broadcaster, so its client takes them.
+fn keep_broadcasts() -> Result<()> {
+    let named = STATE.with_borrow(|state| state.config.iter().any(|(key, value)| key == "broadcasting.default" && matches!(value, Text(_))));
+    if cfg!(php_application) || !named || held(|held| held.broadcasts) || STATE.with_borrow(|state| state.http_patterns) {
+        return Ok(());
+    }
+    answer_only(BROADCASTS, laravel::http::client::FakeHandler::from(200))?;
+    held(|held| held.broadcasts = true);
+    Ok(())
+}
+
+/// Why the application can't start with its broadcaster, which is then taken away: PHP starts without the
+/// credentials of a connection, and laravel-rust checks them first.
+pub fn unfinished_broadcaster(config: &mut laravel::config::Config) -> Option<String> {
+    use laravel::config::broadcasting::ConnectionConfig;
+    let broadcasting = &mut config.broadcasting;
+    let Some(ConnectionConfig::Reverb(connection)) = broadcasting.connections.get(&broadcasting.default) else { return None };
+    let named = |id: &str| !id.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
+    if named(&connection.app_id) && !connection.key.is_empty() && !connection.secret.is_empty() {
+        return None;
+    }
+    let reason = format!("needs PHP (laravel-rust doesn't start with the broadcaster {} without its app_id, key and secret)", broadcasting.default);
+    broadcasting.default = "discard".to_owned();
+    broadcasting.connections.insert("discard".to_owned(), ConnectionConfig::Discard);
+    Some(reason)
+}
+
+fn embeddings(name: &str, args: &[Value]) -> Result<Value> {
+    let made = || held(|held| held.embeddings.as_ref().map(|fake| fake.made.clone())).ok_or_else(|| format!("Embeddings::{name}() without Embeddings::fake()"));
+    Ok(match (name, args) {
+        ("fake", rest) if rest.len() <= 1 => {
+            answer_embeddings()?;
+            held(|held| {
+                // PHP keeps what was recorded before.
+                let made = held.embeddings.take();
+                held.embeddings = Some(Embeddings { answers: rest.first().filter(|given| !matches!(given, Array(items) if items.is_empty())).cloned(), made: made.map(|fake| fake.made).unwrap_or_default(), ..Embeddings::default() });
+            });
+            object(GATEWAY, Vec::new())
+        }
+        ("fakeEmbedding", [dimensions]) => fake_embedding(int_of(dimensions)?)?,
+        ("isFaked", []) => Bool(held(|held| held.embeddings.is_some())),
+        ("assertNothingGenerated", []) => if made()?.is_empty() { Null } else { return failed("Unexpected embeddings generations were recorded.") },
+        ("assertGenerated" | "assertNotGenerated", [function]) => {
+            let mut found = false;
+            for prompt in made()? {
+                found |= invoke(function, vec![prompt])?.truthy();
+            }
+            if found != (name == "assertGenerated") {
+                return failed(if found { "An unexpected embeddings generation was recorded." } else { "An expected embeddings generation was not recorded." });
+            }
+            Null
+        }
+        _ => return Err(format!("needs PHP (Embeddings::{name}() with these arguments)").into()),
+    })
+}
+
+// --- The tables of the console ---------------------------------------------------------------------
+
+// --- The facades -----------------------------------------------------------------------------------
+
+/// `DB::beforeExecuting()`: the function runs before each query of the application, on the thread of the case.
+fn before_executing(function: &Value) -> Result<()> {
+    let Callback(id) = function else { return Err("needs PHP (DB::beforeExecuting() without a function)".into()) };
+    if cfg!(php_application) {
+        return Err("needs PHP (the queries of the application in PHP)".into());
+    }
+    // A function that looks for a query that the application writes in another way never does its part.
+    skip("DB::beforeExecuting(): the queries of the application in Rust, which the test tells by their SQL".into());
+    let id = *id;
+    let case = std::thread::current().id();
+    let asked = asks::sender();
+    laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
+        // The evaluator's own queries have no place in PHP's.
+        if steps::own_query(query.location) {
+            return Ok(());
+        }
+        let (sql, connection) = (query.sql.clone(), query.connection.clone());
+        let work = move || -> std::result::Result<(), String> {
+            let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
+            // Its bindings are of Rust: a function that reads them needs PHP.
+            let sql = text(&as_built(&sql));
+            data::objects::aside(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection])).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
+                Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
+                None => error.to_string(),
+            })
+        };
+        let done = if std::thread::current().id() == case { work() } else { asks::on_case(&asked, "DB::beforeExecuting()", work) };
+        done.map_err(|why| match why.strip_prefix('\0') {
+            // What the function throws is what the query fails with.
+            Some(message) => laravel::Error::msg(message.to_owned()),
+            None => {
+                HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why.clone()));
+                laravel::Error::msg(why)
+            }
+        })
+    });
+    Ok(())
+}
+
+pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (name, args) {
+        ("session", []) => object(SESSION, Vec::new()),
+        ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
+        ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
+        _ => return Ok(None),
+    }))
+}
+
+pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (short(class), name, args) {
+        ("Embeddings", ..) => embeddings(name, args)?,
+        // A class of the tests may have this name too.
+        ("Exceptions", "fake" | "assertReported" | "assertNotReported" | "assertNothingReported" | "assertReportedCount", _) => reported(name, args)?,
+        ("Event", "fake" | "fakeExcept", _) => {
+            keep_broadcasts()?;
+            return Ok(None);
+        }
+        // The client had a fake for its own requests only: from here on it answers the others too.
+        ("Http", "fake", []) if held(|held| std::mem::take(&mut held.strays)) => {
+            http_fake(|fake| fake.with("*", 200))?;
+            Null
+        }
+        ("Http", "preventStrayRequests", _) if held(|held| held.strays) => return Err("needs PHP (Http::preventStrayRequests() after Embeddings::fake() or Event::fake())".into()),
+        ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
+        ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
+        ("Session", ..) => session(name, args)?,
+        ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
+        ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
+        ("Password", "broker", []) => object(BROKER, Vec::new()),
+        ("Password", "createToken", [user]) => reset_token(user)?,
+        ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
+        ("Http", "failedConnection", []) => object(FAILED_CONNECTION, Vec::new()),
+        // Its bindings have the types that PHP gives them: a statement with some needs PHP.
+        ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
+            let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+            wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (DB::statement(): {error:#})"))?;
+            Bool(true)
+        }
+        ("DB", "connection", []) => object(CONNECTION, Vec::new()),
+        ("DB", "beforeExecuting", [function]) => {
+            before_executing(function)?;
+            Null
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `URL::signedRoute()`: the address of the route with the signature of all it says, which both backends check with
+/// the key of the application as its variable has it.
+fn signed_route(route: &Value, parameters: Option<&Value>, expiration: Option<&Value>, whole: Option<&Value>) -> Result<Value> {
+    let mut given = match parameters {
+        None | Some(Null) => Vec::new(),
+        Some(Array(items)) => items.clone(),
+        Some(one) => vec![(Int(0), one.clone())],
+    };
+    if given.iter().any(|(name, _)| *name == text("signature") || *name == text("expires")) {
+        return Err("needs PHP (a signed route with a parameter signature or expires)".into());
+    }
+    if let Some(expiration) = expiration {
+        let at = match expiration {
+            Int(seconds) => parse_time(&now())?.as_second() + seconds,
+            date => parse_time(&string(date)?)?.as_second(),
+        };
+        given.push((text("expires"), Int(at)));
+    }
+    let mut named = given.into_iter().map(|(name, value)| Ok((string(&name)?, name, value))).collect::<Result<Vec<_>>>()?;
+    named.sort_by(|(one, ..), (other, ..)| one.cmp(other));
+    let whole = whole.is_none_or(Value::truthy);
+    let address = |parameters: Vec<(Value, Value)>| -> Result<String> {
+        let path = string(&super::rust_backend::function("route", vec![route.clone(), Array(parameters), Bool(false)])?)?;
+        Ok(if whole { absolute(&path) } else { path })
+    };
+    let mut parameters: Vec<(Value, Value)> = named.into_iter().map(|(_, name, value)| (name, value)).collect();
+    let key = crate::php_env::APP_KEY.ok_or("needs PHP (a signed route without an APP_KEY)")?;
+    let signature = hmac_sha256_hex(key.as_bytes(), address(parameters.clone())?.as_bytes());
+    parameters.push((text("signature"), text(&signature)));
+    Ok(text(&address(parameters)?))
+}
+
+pub fn is_failed_connection(answer: &Value) -> bool {
+    plain_object(answer).is_some_and(|(class, _)| class == FAILED_CONNECTION)
+}
+
+/// `Password::createToken()`: the link of the user in the table of the resets, where it replaces the one before.
+fn reset_token(user: &Value) -> Result<Value> {
+    let table = match read_config("auth.passwords.users.table", None) {
+        Ok(Text(table)) => String::from_utf8_lossy(&table).into_owned(),
+        _ => "password_reset_tokens".to_owned(),
+    };
+    let email = attribute(user, "email")?;
+    let links = || query_new(Null, &table);
+    let own = data::query_method(&links(), "where", &[text("email"), email.clone()])?;
+    data::query_method(&own, "delete", &[])?;
+    let token = hmac_sha256_hex(crate::php_env::APP_KEY.unwrap_or_default().as_bytes(), random_text(40).as_bytes());
+    let hash = super::rust_backend::static_call("Hash", "make", vec![text(&token)])?;
+    data::query_method(&links(), "insert", &[array!["email" => email, "token" => hash, "created_at" => text(&now())]])?;
+    Ok(text(&token))
+}
+
+pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if *target == Object(u64::MAX) {
+        return test_case(target, name, args);
+    }
+    if let Some(found) = response_of(target) {
+        return response(target, &found, name, args);
+    }
+    let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    Ok(Some(match (class.as_str(), name, args) {
+        (SESSION, ..) => session(name, args)?,
+        (BROKER, "createToken", [user]) => reset_token(user)?,
+        (CONNECTION, "beforeExecuting", [function]) => {
+            before_executing(function)?;
+            Null
+        }
+        (GATEWAY, "preventStrayEmbeddings", rest) if rest.len() <= 1 => {
+            let prevent = rest.first().is_none_or(Value::truthy);
+            held(|held| held.embeddings.as_mut().map(|fake| fake.prevent = prevent));
+            target.clone()
+        }
+        (PROMPT, "contains", [part]) => {
+            let (part, inputs) = (string(part)?, properties.iter().find(|(name, _)| name == "inputs").map_or(Null, |(_, inputs)| inputs.clone()));
+            Bool(!part.is_empty() && array_items(inputs).iter().any(|(_, input)| matches!(input, Text(_)) && string(input).is_ok_and(|input| input.contains(&part))))
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The parameters of Laravel's own methods that tests name.
+pub fn signature(callee: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match callee {
+        "URL::temporarySignedRoute" => &[("name", ""), ("expiration", ""), ("parameters", "[]"), ("absolute", "true")],
+        "URL::signedRoute" => &[("name", ""), ("parameters", "[]"), ("expiration", "null"), ("absolute", "true")],
+        "RateLimiter::increment" => &[("key", ""), ("decaySeconds", "60"), ("amount", "1")],
+        "RateLimiter::hit" => &[("key", ""), ("decaySeconds", "60")],
+        "Http::response" => &[("body", "null"), ("status", "200"), ("headers", "[]")],
+        _ => return None,
+    })
+}
+
