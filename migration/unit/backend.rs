@@ -8922,7 +8922,7 @@ pub mod rust_backend {
         locals.extend(notes);
         // What is known of a variable outside says nothing of a parameter with its name.
         let of_parameter = |local: &str| closure.params.iter().any(|param| [DATED, MADE, ENUM_OF].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
-        locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
+        locals.extend(closure.captured.into_iter().filter(|(local, _)| !of_parameter(local)));
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body);
         for param in closure.params.iter().filter(|param| param.by_reference) {
