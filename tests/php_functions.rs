@@ -955,6 +955,7 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "(function ($a) { unset($a[$b = 1]); unset($a['0']); $a[] = 'n'; $a['z'] = 1; $a[] = 'm'; return $a; })($a)",
         "l",
     ),
+    ("ucwords($a, 'a')", "b"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.

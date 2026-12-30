@@ -1772,7 +1772,8 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                     .into_iter()
                     .map(|byte| {
                         let written = if start { byte.to_ascii_uppercase() } else { byte };
-                        start = ends.contains(&byte);
+                        // PHP looks for the separator in what it has written.
+                        start = ends.contains(&written);
                         written
                     })
                     .collect(),
