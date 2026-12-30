@@ -1662,6 +1662,27 @@ pub struct Connection {
     pub lease: Option<std::fs::File>,
 }
 
+impl Connection {
+    fn new(
+        input: Option<Box<dyn Write + Send>>,
+        reader: BufReader<Box<dyn std::io::Read + Send>>,
+    ) -> Self {
+        Connection {
+            pre: false,
+            fixture: false,
+            tokens: Default::default(),
+            _directory: None,
+            callbacks: Vec::new(),
+            depth: 0,
+            child: None,
+            persistent: false,
+            input,
+            reader,
+            lease: None,
+        }
+    }
+}
+
 // PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
 // Counts the assertions a case executed.
 pub type Checks = std::rc::Rc<std::cell::Cell<usize>>;
@@ -1798,19 +1819,8 @@ impl Application {
     // The application in Rust answers the case's steps (backend.rs): no PHP process.
     #[cfg(rust_backend)]
     pub fn without_php() -> Self {
-        Self::with(Connection {
-            pre: false,
-            fixture: false,
-            tokens: Default::default(),
-            _directory: None,
-            callbacks: Vec::new(),
-            depth: 0,
-            child: None,
-            persistent: false,
-            input: None,
-            reader: BufReader::with_capacity(0, Box::new(std::io::empty())),
-            lease: None,
-        })
+        let nothing = BufReader::with_capacity(0, Box::new(std::io::empty()) as Box<_>);
+        Self::with(Connection::new(None, nothing))
     }
 
     #[allow(dead_code)]
@@ -2073,19 +2083,10 @@ impl Application {
                     drop(idle);
                     WAITED.set(asked.elapsed());
                     writeln!(channel.input, "keep {suite}{suffix}")?;
-                    return Ok(Self::with(Connection {
-                        pre: false,
-                        fixture: false,
-                        _directory: None,
-                        child: None,
-                        persistent: true,
-                        input: Some(channel.input),
-                        reader: channel.reader,
-                        lease: Some(channel.lease),
-                        tokens: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    }));
+                    let mut connection = Connection::new(Some(channel.input), channel.reader);
+                    connection.persistent = true;
+                    connection.lease = Some(channel.lease);
+                    return Ok(Self::with(connection));
                 }
                 for i in 0..workers {
                     let lease = File::open(dir.join(format!("{i}.lock")))?;
@@ -2127,19 +2128,10 @@ impl Application {
                     } else {
                         false
                     };
-                    return Ok(Self::with(Connection {
-                        pre: false,
-                        fixture: false,
-                        _directory: None,
-                        child: None,
-                        persistent,
-                        input: Some(input),
-                        reader,
-                        lease: Some(lease),
-                        tokens: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    }));
+                    let mut connection = Connection::new(Some(input), reader);
+                    connection.persistent = persistent;
+                    connection.lease = Some(lease);
+                    return Ok(Self::with(connection));
                 }
                 drop(idle);
                 if !shared {
@@ -2208,19 +2200,11 @@ impl Application {
         let mut child = shell.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
             as Box<dyn std::io::Read + Send>);
-        Ok(Self::with(Connection {
-            pre: false,
-            fixture: false,
-            input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
-            _directory: directory,
-            child: Some(child),
-            persistent: false,
-            lease: None,
-            reader,
-            tokens: Default::default(),
-            callbacks: Vec::new(),
-            depth: 0,
-        }))
+        let input = child.stdin.take().ok_or("missing input pipe")?;
+        let mut connection = Connection::new(Some(Box::new(input)), reader);
+        connection._directory = directory;
+        connection.child = Some(child);
+        Ok(Self::with(connection))
     }
 
     pub fn register(
