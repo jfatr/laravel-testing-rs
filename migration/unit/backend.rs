@@ -1896,10 +1896,7 @@ pub mod rust_backend {
         let Some(index) = id.checked_sub(OBJECTS) else { return false };
         STATE.with_borrow_mut(|state| match state.objects.get_mut(index as usize) {
             Some((_, properties)) => {
-                match properties.iter_mut().find(|(key, _)| key == name) {
-                    Some(entry) => entry.1 = new,
-                    None => properties.push((name.to_owned(), new)),
-                }
+                events::put(properties, name, new);
                 true
             }
             None => false,
@@ -2648,14 +2645,8 @@ pub mod rust_backend {
     fn new_row(class: &str, layers: Option<Vec<Layer>>, attributes: Vec<(Value, Value)>) -> Result<(Vec<(String, Value)>, Vec<(String, Value)>)> {
         let info = info(class)?;
         let mut row: Vec<(String, Value)> = Vec::new();
-        let set = |row: &mut Vec<(String, Value)>, column: &str, value: Value| {
-            match row.iter_mut().find(|(name, _)| name == column) {
-                Some(entry) => entry.1 = value,
-                None => row.push((column.to_owned(), value)),
-            }
-        };
         for (column, json) in info.defaults {
-            set(&mut row, column, default_of(column, json)?);
+            events::put(&mut row, column, default_of(column, json)?);
         }
         let given: Vec<(String, Value)> = attributes
             .into_iter()
@@ -2776,11 +2767,11 @@ pub mod rust_backend {
                     .and_then(expanded)
                     .map_err(|error| unread(error, &format!("the factory of {class} sets {column}"), php))?,
             };
-            set(&mut row, &column, value);
+            events::put(&mut row, &column, value);
             replaced.push(column);
         }
         for (column, value) in given {
-            set(&mut row, &column, expanded(value)?);
+            events::put(&mut row, &column, expanded(value)?);
             replaced.push(column);
         }
         for (column, php) in closures {
@@ -2789,12 +2780,12 @@ pub mod rust_backend {
                 .and_then(|function| invoke(&function, vec![attributes]))
                 .and_then(expanded)
                 .map_err(|error| unread(error, &format!("the factory of {class} sets {column}"), php))?;
-            set(&mut row, &column, value);
+            events::put(&mut row, &column, value);
             replaced.push(column);
         }
         for (column, function) in functions {
             let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
-            set(&mut row, &column, expanded(invoke(&function, vec![attributes])?)?);
+            events::put(&mut row, &column, expanded(invoke(&function, vec![attributes])?)?);
             replaced.push(column);
         }
         // A default no definition, attribute or closure replaced is stored already (getAttributes());
@@ -2997,10 +2988,7 @@ pub mod rust_backend {
         let mut all: Vec<(String, Value)> = info.defaults.iter().map(|(column, json)| Ok(((*column).to_owned(), default_of(column, json)?))).collect::<Result<_>>()?;
         for (column, value) in attributes {
             let value = cast_set(info, &column, value, &all)?;
-            match all.iter_mut().find(|(name, _)| *name == column) {
-                Some(entry) => entry.1 = value,
-                None => all.push((column, value)),
-            }
+            events::put(&mut all, &column, value);
         }
         Ok(remember(Model { class: info.class.to_owned(), attributes: all, exists: false, original: Vec::new() }))
     }
@@ -3020,10 +3008,7 @@ pub mod rust_backend {
                 Some(stored) => stored,
                 None => cast_set(info, &name, change.clone(), &found.attributes)?,
             };
-            match found.attributes.iter_mut().find(|(other, _)| *other == name) {
-                Some(entry) => entry.1 = stored,
-                None => found.attributes.push((name, stored)),
-            }
+            events::put(&mut found.attributes, &name, stored);
         }
         replace(value, found);
         Ok(())
@@ -7654,10 +7639,7 @@ pub mod rust_backend {
                 Expr::Property(object, name, _) if name.contains("::$") || self.eval(object)? == Object(u64::MAX) => {
                     STATE.with_borrow_mut(|state| {
                         state.this.retain(|(key, _)| key.strip_suffix(DATED) != Some(name));
-                        match state.this.iter_mut().find(|(key, _)| key == name) {
-                            Some(entry) => entry.1 = value,
-                            None => state.this.push((name.clone(), value)),
-                        }
+                        events::put(&mut state.this, name, value);
                     });
                     Ok(())
                 }

@@ -253,7 +253,8 @@ pub fn before(info: &ModelInfo, event: &'static str, row: &mut Vec<(String, Valu
     Ok(goes_on)
 }
 
-fn put(columns: &mut Vec<(String, Value)>, column: &str, value: Value) {
+/// Sets the value of this name, at the end when there is none yet.
+pub fn put(columns: &mut Vec<(String, Value)>, column: &str, value: Value) {
     match columns.iter_mut().find(|(name, _)| name == column) {
         Some(entry) => entry.1 = value,
         None => columns.push((column.to_owned(), value)),
