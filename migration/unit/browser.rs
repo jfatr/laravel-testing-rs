@@ -277,6 +277,17 @@ pub mod browser_data {
         Ok(())
     }
 
+    /// The log of the application is not read here.
+    pub fn logs() -> Result<()> {
+        Err("needs PHP (the log of the application)".into())
+    }
+
+    pub fn logged() -> Result<Vec<(String, Value, Value)>> {
+        Ok(Vec::new())
+    }
+
+    pub fn forget_logs() {}
+
     #[cfg(not(php_application))]
     pub fn hears() -> Result<()> {
         Ok(())

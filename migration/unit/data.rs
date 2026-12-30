@@ -39,6 +39,17 @@ pub mod browser_data {
         Err("needs PHP (a listener of the application in PHP)".into())
     }
 
+    /// The log of the application is not read here.
+    pub fn logs() -> Result<()> {
+        Err("needs PHP (the log of the application)".into())
+    }
+
+    pub fn logged() -> Result<Vec<(String, Value, Value)>> {
+        Ok(Vec::new())
+    }
+
+    pub fn forget_logs() {}
+
     pub fn handled() -> Result<Vec<(String, String, i64)>> {
         Ok(Vec::new())
     }
