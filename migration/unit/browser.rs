@@ -417,8 +417,7 @@ pub mod browser_data {
         }
 
         pub fn acting_as(user: &Value, model: &rust_backend::data::TypedModel) -> Result<()> {
-            let mut key = String::new();
-            rust_backend::encode_json(&rust_backend::key(user)?, &mut key)?;
+            let key = rust_backend::json_text(&rust_backend::key(user)?)?;
             tell("user", serde_json::json!([model.class, serde_json::from_str::<serde_json::Value>(&key)?]))
         }
 
@@ -426,8 +425,7 @@ pub mod browser_data {
         pub fn configured(values: &[(Value, Value)]) -> Result<()> {
             let mut set = STATE.with_borrow(|(_, state)| state["config"].as_object().cloned()).unwrap_or_default();
             for (key, value) in values {
-                let mut json = String::new();
-                rust_backend::encode_json(value, &mut json)?;
+                let json = rust_backend::json_text(value)?;
                 set.insert(rust_backend::string(key)?, serde_json::from_str(&json)?);
             }
             tell("config", serde_json::Value::Object(set))

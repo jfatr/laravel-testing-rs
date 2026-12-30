@@ -1495,8 +1495,7 @@ pub mod mcp {
                         named = named.replace(&format!("{{{}}}", string(&key)?), &string(&value)?);
                     }
                 }
-                let mut quoted = String::new();
-                encode_json(&text(&named), &mut quoted)?;
+                let quoted = json_text(&text(&named))?;
                 let answer = ask(&server, &user, method, &format!("{{\"{member}\":{quoted},\"arguments\":{arguments}}}"))?;
                 object(ANSWER, vec![("response".into(), answer), ("kind".into(), text(kind)), ("primitive".into(), text(&named))])
             }
@@ -1506,8 +1505,7 @@ pub mod mcp {
                 loop {
                     let mut parameters = String::from("{}");
                     if cursor != Null {
-                        parameters.clear();
-                        encode_json(&array!["cursor" => cursor.clone()], &mut parameters)?;
+                        parameters = json_text(&array!["cursor" => cursor.clone()])?;
                     }
                     let answer = ask(&server, &user, &format!("{name}/list"), &parameters)?;
                     items.extend(array_items(descend(&answer, &format!("result.{name}"))).into_iter().map(|(_, item)| item));

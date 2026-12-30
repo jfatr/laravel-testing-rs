@@ -842,11 +842,6 @@ pub mod rust_backend {
     /// body or an array that answers as JSON.
     fn http_handler(handler: &Value) -> Result<laravel::http::client::FakeHandler> {
         use laravel::http::client::response;
-        let json = |value: &Value| -> Result<String> {
-            let mut out = String::new();
-            encode_json(value, &mut out)?;
-            Ok(out)
-        };
         let fake = match handler {
             Array(items) if items.first().is_some_and(|(key, _)| *key == text("__http_response")) => {
                 let parts = array_items(items[0].1.clone());
@@ -855,7 +850,7 @@ pub mod rust_backend {
                 fake = match body {
                     Text(bytes) => fake.body(bytes.clone()),
                     Null => fake,
-                    other => fake.header("content-type", "application/json").body(json(other)?),
+                    other => fake.header("content-type", "application/json").body(json_text(other)?),
                 };
                 for (name, value) in array_items(headers.clone()) {
                     let value = string(&value)?;
@@ -898,7 +893,7 @@ pub mod rust_backend {
                 let next = steps::next_answer(handler).ok_or("a sequence")?;
                 laravel::http::client::FakeHandler::from(move |_: &laravel::http::client::Request| next())
             }
-            Array(_) => response().header("content-type", "application/json").body(json(handler)?).into(),
+            Array(_) => response().header("content-type", "application/json").body(json_text(handler)?).into(),
             other => return Err(format!("needs PHP (Http::fake() with {})", shown(other)).into()),
         };
         Ok(fake)
@@ -1309,8 +1304,7 @@ pub mod rust_backend {
             }
             Ok(match answer {
                 Array(_) => {
-                    let mut json = String::new();
-                    encode_json(&answer, &mut json)?;
+                    let json = json_text(&answer)?;
                     (200, vec![("Content-Type".into(), "application/json".into())], json.into_bytes())
                 }
                 Null => (200, vec![("Content-Type".into(), "text/html; charset=UTF-8".into())], Vec::new()),
@@ -1333,8 +1327,7 @@ pub mod rust_backend {
             Ok(match (name, args) {
                 ("make", [body, rest @ ..]) if rest.len() <= 2 => made(body.clone(), rest.first(), rest.get(1)),
                 ("json", [body, rest @ ..]) if rest.len() <= 2 => {
-                    let mut json = String::new();
-                    encode_json(body, &mut json)?;
+                    let json = json_text(body)?;
                     let mut headers = vec![(text("Content-Type"), text("application/json"))];
                     headers.extend(rest.get(1).cloned().map(array_items).unwrap_or_default());
                     made(text(&json), rest.first(), Some(&Array(headers)))
@@ -2866,8 +2859,7 @@ pub mod rust_backend {
         let columns: Vec<String> = row.iter().map(|(column, _)| quote(column)).collect::<Result<_>>()?;
         let table = quote(name)?;
         let list = columns.join(", ");
-        let mut json = String::new();
-        encode_json(&Array(row.iter().map(|(column, value)| (text(column), written(name, column, value))).collect()), &mut json)?;
+        let json = json_text(&Array(row.iter().map(|(column, value)| (text(column), written(name, column, value))).collect()))?;
         let sql = format!(
             "INSERT INTO {table} AS t ({list}) SELECT {list} FROM json_populate_record(NULL::{table}, $1::json) RETURNING row_to_json(t)::text"
         );
@@ -2931,8 +2923,7 @@ pub mod rust_backend {
         match cast.split_once(':').map_or(cast, |(kind, _)| kind) {
             "encrypted" if cast == "encrypted" => Ok(text(&encrypt_string(&string(&value)?)?)),
             "encrypted" => {
-                let mut json = String::new();
-                encode_json(&value, &mut json)?;
+                let json = json_text(&value)?;
                 Ok(text(&encrypt_string(&json)?))
             }
             // Laravel's own: the JSON of an array, or of an object that has one.
@@ -3093,10 +3084,8 @@ pub mod rust_backend {
         }
         let table = quote(info.table)?;
         let assignments: Vec<String> = row.iter().map(|(column, _)| Ok(format!("{0} = r.{0}", quote(column)?))).collect::<Result<_>>()?;
-        let mut json = String::new();
-        encode_json(&Array(row.iter().map(|(column, value)| (text(column), written(info.table, column, value))).collect()), &mut json)?;
-        let mut key_json = String::new();
-        encode_json(&row_key(value)?, &mut key_json)?;
+        let json = json_text(&Array(row.iter().map(|(column, value)| (text(column), written(info.table, column, value))).collect()))?;
+        let key_json = json_text(&row_key(value)?)?;
         let sql = format!(
             "UPDATE {table} AS t SET {} FROM json_populate_record(NULL::{table}, $1::json) AS r WHERE t.{key}::text = ($2::json #>> '{{}}') RETURNING row_to_json(t)::text",
             assignments.join(", "),
@@ -3161,8 +3150,7 @@ pub mod rust_backend {
         return data::refresh(value);
         let mut found = model(value).ok_or("expected a model")?;
         let info = info(&found.class)?;
-        let mut key_json = String::new();
-        encode_json(&row_key(value)?, &mut key_json)?;
+        let key_json = json_text(&row_key(value)?)?;
         let sql = format!("SELECT row_to_json(t)::text FROM {} AS t WHERE t.{}::text = ($1::json #>> '{{}}')", quote(info.table)?, quote(key_name(info)?)?);
         let mut rows = query_json(&sql, vec![key_json])?;
         as_columns(info.table, &mut rows)?;
@@ -3288,9 +3276,8 @@ pub mod rust_backend {
         let pivot = quote(table)?;
         let (foreign_column, related_column) = (quote(foreign)?, quote(related)?);
         let delete = |only: Option<&[Value]>| -> Result<()> {
-            let mut json = String::new();
             let ids = answers::list_of(only.unwrap_or_default().iter().map(json_value));
-            encode_json(&array![foreign => json_value(&owner), "ids" => ids], &mut json)?;
+            let json = json_text(&array![foreign => json_value(&owner), "ids" => ids])?;
             let filter = match only {
                 Some(_) => format!(" AND t.{related_column}::text IN (SELECT jsonb_array_elements_text(($1::jsonb)->'ids'))"),
                 None => String::new(),
@@ -3316,8 +3303,7 @@ pub mod rust_backend {
             Ok(())
         };
         let existing = || -> Result<Vec<Value>> {
-            let mut json = String::new();
-            encode_json(&array![foreign => json_value(&owner)], &mut json)?;
+            let json = json_text(&array![foreign => json_value(&owner)])?;
             query_json(&format!("SELECT to_json(t.{related_column})::text FROM {pivot} AS t, json_populate_record(NULL::{pivot}, $1::json) AS w WHERE t.{foreign_column} = w.{foreign_column}"), vec![json])
         };
         match operation {
@@ -3341,8 +3327,7 @@ pub mod rust_backend {
                     let mut values: Vec<(Value, Value)> = row.iter().map(|(column, value)| (text(column), written(table, column, value))).collect();
                     values.push((text(foreign), json_value(&owner)));
                     values.push((text(related), json_value(id)));
-                    let mut json = String::new();
-                    encode_json(&Array(values), &mut json)?;
+                    let json = json_text(&Array(values))?;
                     query_json(&format!("WITH changed AS (UPDATE {pivot} AS t SET {} FROM json_populate_record(NULL::{pivot}, $1::json) AS r WHERE t.{foreign_column} = r.{foreign_column} AND t.{related_column} = r.{related_column} RETURNING 1) SELECT to_json(count(*))::text FROM changed", assignments.join(", ")), vec![json])?;
                 }
                 if detaching {
@@ -3376,8 +3361,7 @@ pub mod rust_backend {
             let column = quote(&string(column)?)?;
             conditions.push(if *value == Null { format!("t.{column} IS NULL") } else { format!("t.{column} IS NOT DISTINCT FROM w.{column}") });
         }
-        let mut json = String::new();
-        encode_json(&Array(columns.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()), &mut json)?;
+        let json = json_text(&Array(columns.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()))?;
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
         let sql = format!("SELECT to_json(count(*))::text FROM {table} AS t, json_populate_record(NULL::{table}, $1::json) AS w{filter}");
         match query_json(&sql, vec![json])?.into_iter().next() {
@@ -3523,9 +3507,7 @@ pub mod rust_backend {
     /// The value a condition compares, as PostgreSQL's text of it: a model is its key.
     fn query_bind(value: &Value) -> Result<String> {
         let value = if model(value).is_some() { key(value)? } else { value.clone() };
-        let mut json = String::new();
-        encode_json(&json_value(&value), &mut json)?;
-        Ok(json)
+        json_text(&json_value(&value))
     }
 
     fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
@@ -3592,8 +3574,7 @@ pub mod rust_backend {
                     }
                 }
                 let columns: Vec<String> = changes.iter().map(|(column, _)| quote(&string(column)?)).collect::<Result<_>>()?;
-                let mut json = String::new();
-                encode_json(&Array(changes.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()), &mut json)?;
+                let json = json_text(&Array(changes.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()))?;
                 let list = columns.join(", ");
                 let quoted = quote(&table)?;
                 let head = format!(
@@ -3618,8 +3599,7 @@ pub mod rust_backend {
                 for row in rows {
                     let columns: Vec<String> = row.iter().map(|(column, _)| quote(&string(column)?)).collect::<Result<_>>()?;
                     let list = columns.join(", ");
-                    let mut json = String::new();
-                    encode_json(&Array(row.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()), &mut json)?;
+                    let json = json_text(&Array(row.iter().map(|(column, value)| (column.clone(), json_value(value))).collect()))?;
                     let returning = if name == "insertGetId" { format!("to_json({})", quote(&key_column)?) } else { "to_json(1)".to_owned() };
                     let sql = format!("INSERT INTO {quoted} ({list}) SELECT {list} FROM json_populate_record(NULL::{quoted}, $1::json) RETURNING {returning}::text");
                     last = query_json(&sql, vec![json])?.into_iter().next().unwrap_or(Null);
@@ -4313,6 +4293,13 @@ pub mod rust_backend {
             Array(items) => items,
             _ => Vec::new(),
         }
+    }
+
+    /// The JSON of a value as a text of its own.
+    pub fn json_text(value: &Value) -> Result<String> {
+        let mut json = String::new();
+        encode_json(value, &mut json)?;
+        Ok(json)
     }
 
     pub fn encode_json(value: &Value, out: &mut String) -> Result<()> {
@@ -10255,8 +10242,7 @@ pub mod rust_backend {
             // Schema::hasIndex($table, 'name') by its name, Schema::hasIndex($table, [columns]) by its
             // columns in order; a type to match needs PHP.
             ("Schema", "hasIndex", [table, Array(columns)]) => {
-                let mut json = String::new();
-                encode_json(&Array(columns.iter().enumerate().map(|(i, (_, column))| Ok((Int(i as i64), text(&string(column)?)))).collect::<Result<_>>()?), &mut json)?;
+                let json = json_text(&Array(columns.iter().enumerate().map(|(i, (_, column))| Ok((Int(i as i64), text(&string(column)?)))).collect::<Result<_>>()?))?;
                 let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname = $1 \
                     AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n, o) JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.n ORDER BY k.o) \
                     = ARRAY(SELECT json_array_elements_text($2::json))))::text";

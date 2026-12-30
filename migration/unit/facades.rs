@@ -229,14 +229,12 @@ fn seal_session() -> Result<()> {
             continue;
         };
         let old = stored.iter_mut().find(|(key, _)| *key == text("data")).ok_or("the data of a session")?;
-        let mut json = String::new();
         old.1 = if matches!(&old.1, Text(data) if data.starts_with(b"{")) {
-            encode_json(&Array(values.clone()), &mut json)?;
-            text(&std::mem::take(&mut json))
+            text(&json_text(&Array(values.clone()))?)
         } else {
             Text(serialize(&Array(values.clone()))?)
         };
-        encode_json(&Array(stored), &mut json)?;
+        let json = json_text(&Array(stored))?;
         sealed.push((name, url_encode(&encrypt_string(&format!("{prefix}{json}"))?, false)));
     }
     held(|held| held.jar = sealed);

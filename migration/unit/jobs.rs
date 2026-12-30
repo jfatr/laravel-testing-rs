@@ -133,11 +133,7 @@ fn field(value: &Value, kind: &str) -> Result<Json> {
         Int(_) if kind == "String" => Json::from(string(value)?),
         Text(_) if whole => Json::from(string(value)?.parse::<i64>().map_err(|_| format!("{} as {kind}", shown(value)))?),
         Object(_) => Json::from(string(value)?),
-        value => {
-            let mut out = String::new();
-            encode_json(value, &mut out)?;
-            serde_json::from_str(&out)?
-        }
+        value => serde_json::from_str(&json_text(value)?)?,
     })
 }
 

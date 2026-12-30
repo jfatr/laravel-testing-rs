@@ -433,9 +433,7 @@ fn scope_name(scope: &Value) -> Result<String> {
 }
 
 fn json(value: &Value) -> Result<Value> {
-    let mut out = String::new();
-    encode_json(value, &mut out)?;
-    Ok(text(&out))
+    json_text(value).map(|json| text(&json))
 }
 
 fn for_everyone(names: &Value, value: Value) -> Result<Value> {
