@@ -1138,9 +1138,9 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let wanted = property(properties, "wanted");
-                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (language::equal_in_any_order(wanted, value, &equal)?, ", in any order,") };
+                let holds = language::equal_in_any_order(wanted, value, &equal)?;
                 if !holds && !rest.get(1).is_some_and(Value::truthy) {
-                    return failed(format!("{} is not equal{how} to {}", shown(value), shown(wanted)));
+                    return failed(format!("{} is not equal, in any order, to {}", shown(value), shown(wanted)));
                 }
                 Bool(holds)
             }
