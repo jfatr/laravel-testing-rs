@@ -1937,3 +1937,53 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
     );
     assert!(rust_backend::http_request_entry(&list!["a"], &Int(0)).is_none());
 }
+
+#[test]
+fn a_number_of_an_address_has_no_type() {
+    let is = |php: &str, method: &str, url: &str, body: &str, kind: &str| {
+        let headers = array!["Content-Type" => kind];
+        let request = array!["__http_request" => list![method, url, body, headers]];
+        rust_backend::php(php, vec![request]).unwrap().truthy()
+    };
+    let address = |php: &str| is(php, "GET", "https://a.test?page=2&q=02", "", "");
+    assert!(address("$request['page'] === 2"));
+    assert!(address("2 === $request['page']"));
+    assert!(address("$request['page'] === '2'"));
+    assert!(!address("$request['page'] !== 2"));
+    assert!(!address("$request['page'] === 3"));
+    assert!(!address("$request['q'] === 2"));
+    let json = r#"{"page":"2"}"#;
+    assert!(!is(
+        "$request['page'] === 2",
+        "POST",
+        "https://a.test",
+        json,
+        "application/json"
+    ));
+}
+
+#[test]
+fn the_first_of_a_collection_or_a_failure() {
+    let first = |items: Value| rust_backend::php("collect($items)->firstOrFail()", vec![items]);
+    assert_eq!(first(list!["a", "b"]).unwrap(), text("a"));
+    assert!(first(list![]).is_err());
+}
+
+#[test]
+fn a_row_given_to_a_function_of_a_std_class_has_properties() {
+    let rows = list![array!["total" => 2, "shown" => true]];
+    let php = |code: &str| rust_backend::php(code, vec![rows.clone()]).unwrap();
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row->total)->all()"),
+        list![2]
+    );
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row::class)->all()"),
+        list!["stdClass"]
+    );
+    assert_eq!(php("$rows[0]->total"), Int(2));
+    assert_eq!(
+        php("collect($rows)->map(fn (array $row) => $row['total'])->all()"),
+        list![2]
+    );
+}

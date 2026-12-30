@@ -822,6 +822,8 @@ $rust .= "];\n\n/// The scopes of the models, in PHP: model, name (`scope:` and 
 foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
 $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declares to return: a list or a collection.\npub static LIST_TYPES: &[(&str, &str)] = &[\n";
 foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
+$rust .= "];\n\n/// The same of the other classes of the application, and the enum that a method of theirs gives.\npub static CLASS_TYPES: &[(&str, &str)] = &[\n";
+foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
 $used = testUses($root, $testClasses, $parser, $translator, array_keys($models));
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    ('.rustString((string) $name).', '.rustString($value)."),\n";
@@ -1258,6 +1260,22 @@ function listTypes(array $classes): array
             if (!$method->isUserDefined() || !$returns instanceof ReflectionNamedType || str_contains((string) $method->getFileName(), '/vendor/')) continue;
             if ($returns->getName() === 'array' || is_a($returns->getName(), Illuminate\Support\Enumerable::class, true)) $found["$class::{$method->name}"] = $returns->getName() === 'array' ? 'array' : 'collection';
         }
+    }
+    return $found;
+}
+
+/**
+ * What the methods of the application's other classes declare: `array`, `collection` or an enum.
+ *
+ * @param array<string> $classes
+ * @return array<string, string>
+ */
+function classTypes(array $classes): array
+{
+    $found = listTypes($classes);
+    foreach ($classes as $class) {
+        if (!class_exists($class)) continue;
+        foreach (returned($class) as $name => $type) if ($type !== 'array') $found[$class.'::'.ltrim($name, ':')] = $type;
     }
     return $found;
 }
