@@ -762,7 +762,7 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
             Some(((_, first), rest)) => (first.clone(), renumbered(rest.iter().cloned())),
         },
         ("array_splice", [offset, rest @ ..]) if rest.len() <= 2 => {
-            let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(items.len(), offset, rest.first())?;
             let new = match rest.get(1) {
                 None => Vec::new(),
                 Some(Array(new)) => new.iter().map(|(_, item)| (Int(0), item.clone())).collect(),
@@ -845,15 +845,15 @@ fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &
 }
 
 /// `[$offset, $length]` of a list, of a text or of an array: where it starts and ends.
-fn window(size: usize, offset: i64, length: Option<i64>) -> (usize, usize) {
-    let size = size as i64;
+fn window(size: usize, offset: &Value, length: Option<&Value>) -> Result<(usize, usize)> {
+    let (size, offset) = (size as i64, int_of(offset)?);
     let start = if offset < 0 { (size + offset).max(0) } else { offset.min(size) };
-    let end = match length {
+    let end = match length.filter(|length| **length != Null).map(int_of).transpose()? {
         None => size,
         Some(length) if length < 0 => (size + length).max(start),
         Some(length) => start.saturating_add(length).min(size),
     };
-    (start as usize, end as usize)
+    Ok((start as usize, end as usize))
 }
 
 // --- Operators ---------------------------------------------------------------------
@@ -1444,7 +1444,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if keep { Array(items.collect()) } else { renumbered(items) }
         }
         ("array_slice", [Array(items), offset, rest @ ..]) if rest.len() <= 2 => {
-            let (start, end) = window(items.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(items.len(), offset, rest.first())?;
             let keep = rest.get(1).is_some_and(Value::truthy);
             let items = items[start..end].iter().cloned();
             if keep { Array(items.collect()) } else { renumbered(items) }
@@ -1647,16 +1647,16 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("substr", [_, offset, rest @ ..]) if rest.len() <= 1 => {
             let value = bytes(0)?;
-            let (start, end) = window(value.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(value.len(), offset, rest.first())?;
             Text(value[start..end].to_vec())
         }
         ("mb_substr", [value, offset, rest @ ..]) if rest.len() <= 1 => {
             let letters: Vec<char> = utf8(value)?.chars().collect();
-            let (start, end) = window(letters.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(letters.len(), offset, rest.first())?;
             text(&letters[start..end].iter().collect::<String>())
         }
         ("substr_replace", [Text(value), replacement, offset, rest @ ..]) if rest.len() <= 1 && !matches!(replacement, Array(_)) => {
-            let (start, end) = window(value.len(), int_of(offset)?, rest.first().filter(|length| **length != Null).map(int_of).transpose()?);
+            let (start, end) = window(value.len(), offset, rest.first())?;
             Text([&value[..start], &bytes_of(replacement)?, &value[end..]].concat())
         }
         ("strpos", [_, _, rest @ ..]) if rest.len() <= 1 => position(&bytes(0)?, &bytes(1)?, rest.first())?,
