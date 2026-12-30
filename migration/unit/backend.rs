@@ -5100,8 +5100,13 @@ pub mod rust_backend {
         Ok(value)
     }
 
+    /// Whether an error is the test's own, or says already why it needs PHP: what calls the PHP adds nothing to it.
+    fn speaks_for_itself(error: &(dyn std::error::Error + 'static)) -> bool {
+        error.is::<Restart>() || error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP")
+    }
+
     fn told(code: &str, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-        if error.is::<Restart>() || error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
+        if speaks_for_itself(&*error) { error } else { needs_php(code, &error.to_string()).into() }
     }
 
     fn expression(code: &str, args: Vec<Value>) -> Result<(Expr, Value, Scope)> {
@@ -8373,11 +8378,7 @@ pub mod rust_backend {
                     match written {
                         Some(closure) => {
                             invoke(&keep_closure(closure), args).map_err(|error| -> Box<dyn std::error::Error> {
-                                if error.is::<ServiceException>() || error.is::<Failed>() || error.is::<Restart>() || error.to_string().contains("needs PHP") {
-                                    error
-                                } else {
-                                    format!("needs PHP ({}(): {error})", short(name)).into()
-                                }
+                                if speaks_for_itself(&*error) { error } else { format!("needs PHP ({}(): {error})", short(name)).into() }
                             })?
                         }
                         _ => function(name, args)?,
