@@ -2,6 +2,7 @@
 // `tracing`, as Laravel's logger would tell it. Compiled inside backend.rs.
 
 use super::answers::{list_of, wrapped};
+use super::steps::failed;
 
 const LOG_SPY: &str = "Mockery\\LegacyMockInterface";
 const VERIFICATION: &str = "Mockery\\VerificationDirector";
@@ -15,10 +16,6 @@ pub struct Logs {
     listeners: Vec<Value>,
     /// How many of the lines the listeners had.
     told: usize,
-}
-
-fn failed<T>(why: String) -> Result<T> {
-    Err(Box::new(Failed(why)))
 }
 
 fn log<T>(read: impl FnOnce(&mut Logs) -> T) -> T {

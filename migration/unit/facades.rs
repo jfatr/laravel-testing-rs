@@ -5,6 +5,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::answers::*;
+use super::steps::failed;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
@@ -44,10 +45,6 @@ pub struct Held {
 
 fn held<T>(read: impl FnOnce(&mut Held) -> T) -> T {
     STATE.with_borrow_mut(|state| read(&mut state.held))
-}
-
-fn failed<T>(why: impl Into<String>) -> Result<T> {
-    Err(Box::new(Failed(why.into())))
 }
 
 /// The value under a key, or under the keys that its dots separate.
