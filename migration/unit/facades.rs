@@ -782,7 +782,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    Ok(Some(match (short(class), name, args) {
+    Ok(Some(match (facade(class), name, args) {
         ("Embeddings", ..) => embeddings(name, args)?,
         // A class of the tests may have this name too.
         ("Exceptions", "fake" | "assertReported" | "assertNotReported" | "assertNothingReported" | "assertReportedCount", _) => reported(name, args)?,
@@ -799,6 +799,9 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
         ("Session", ..) => session(name, args)?,
+        ("Config", "set", [values @ Array(_)]) => super::rust_backend::function("config", vec![values.clone()])?,
+        ("Config", "set", [key, value]) => super::rust_backend::function("config", vec![array![string(key)?.as_str() => value.clone()]])?,
+        ("Config", "get" | "string" | "integer" | "boolean" | "float" | "array", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first())?,
         ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
         ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
         ("Password", "broker", []) => object(BROKER, Vec::new()),

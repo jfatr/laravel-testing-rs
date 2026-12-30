@@ -63,6 +63,30 @@ mod factories {
             ..MODEL
         },
     ];
+    pub static DATA_CLASSES: &[super::rust_backend::laravel_data::DataClass] = &[
+        (
+            "App\\Data\\Limits",
+            "",
+            "",
+            "",
+            &[
+                ("rate", &["float"], true, false, None),
+                ("name", &["string"], true, true, None),
+                ("status", &["App\\Enums\\Status"], false, false, Some("\"open\"")),
+                ("most", &["int"], false, true, None),
+                ("tags", &["array"], true, false, Some("optional")),
+                ("inner", &["App\\Data\\Inner"], true, true, Some("null")),
+            ],
+        ),
+        (
+            "App\\Data\\Inner",
+            "",
+            "its own toArray()",
+            "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
+            &[("city", &["string"], false, false, None)],
+        ),
+        ("App\\Data\\Strange", "a pipeline() of its own", "", "", &[]),
+    ];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[
         ("App\\Enums\\Status", "Open", "\"open\""),
@@ -1937,4 +1961,54 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
         text("z")
     );
     assert!(rust_backend::http_request_entry(&list!["a"], &Int(0)).is_none());
+}
+
+fn evaluated_json(code: &str) -> std::result::Result<String, String> {
+    rust_backend::evaluated(&format!("json_encode({code})"), Vec::new())
+        .and_then(|json| rust_backend::string(&json))
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_data_class_takes_and_gives_what_the_package_does() {
+    let of = |given: &str| evaluated_json(&format!("\\App\\Data\\Limits::from({given})->toArray()"));
+    // What nobody gives is null, its default, or nothing at all when it is Optional; an unknown key goes away.
+    assert_eq!(of("['other' => 1]").unwrap(), r#"{"status":"open","most":null,"inner":null}"#);
+    assert_eq!(of("['rate' => 2, 'name' => 7, 'most' => '5', 'status' => 'done', 'tags' => ['a']]").unwrap(), r#"{"rate":2,"name":"7","status":"done","most":5,"tags":["a"],"inner":null}"#);
+    assert_eq!(of("['inner' => ['city' => 'Lugo']]").unwrap(), r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#);
+    for refused in ["['rate' => null]", "['status' => 'gone']", "['most' => 'many']", "['inner' => []]"] {
+        let why = of(refused).unwrap_err();
+        assert!(!why.contains("needs PHP"), "{refused}: {why}");
+    }
+    assert!(evaluated_json("\\App\\Data\\Strange::from([])").unwrap_err().contains("needs PHP"));
+    assert!(evaluated_json("\\App\\Data\\Inner::from(['city' => 'a'])->toArray()").unwrap_err().contains("needs PHP"));
+    assert_eq!(evaluated_json("\\App\\Data\\Limits::from([])->rate instanceof \\Spatie\\LaravelData\\Optional").unwrap(), "true");
+}
+
+#[test]
+fn faker_gives_what_its_arguments_ask_for() {
+    for _ in 0..200 {
+        for (code, expected) in [
+            ("count(fake()->words(4))", "4"),
+            ("is_string(fake()->words(2, true))", "true"),
+            ("strlen(fake()->text(20)) <= 20", "true"),
+            ("preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))", "1"),
+            ("preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))", "1"),
+            ("\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3", "true"),
+            ("strlen((string) fake()->randomNumber(9, true))", "9"),
+            ("in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)", "true"),
+            ("count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))", "3"),
+            ("strlen(fake()->iban('ES'))", "24"),
+        ] {
+            assert_eq!(evaluated_json(code), Ok(expected.to_owned()), "{code}");
+        }
+    }
+}
+
+#[test]
+fn a_class_of_the_application_is_not_the_facade_of_its_name() {
+    use rust_backend::facade;
+    assert_eq!(facade("Illuminate\\Support\\Facades\\Notification"), "Notification");
+    assert_eq!(facade("\\Notification"), "Notification");
+    assert_eq!(facade("\\App\\Models\\Misc\\Notification"), "App\\Models\\Misc\\Notification");
 }

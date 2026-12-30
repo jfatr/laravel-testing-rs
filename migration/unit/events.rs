@@ -371,7 +371,7 @@ pub fn unheard() -> Result<()> {
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    match (short(class), name, args) {
+    match (facade(class), name, args) {
         ("Event", "fake", [] | [Null]) => {
             memory(|memory| memory.faked = true);
             return Ok(None);

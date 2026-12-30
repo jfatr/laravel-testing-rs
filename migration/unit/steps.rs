@@ -438,7 +438,7 @@ pub fn form(prefix: Option<&str>, body: &Value, fields: &mut Vec<(String, String
 }
 
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
-    Ok(Some(match (short(class), args) {
+    Ok(Some(match (facade(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
@@ -646,7 +646,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     if let Some(value) = jobs::static_call(class, name, args)? {
         return Ok(Some(value));
     }
-    Ok(Some(match (short(class), name, args) {
+    Ok(Some(match (facade(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,

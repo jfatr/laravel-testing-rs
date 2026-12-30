@@ -297,7 +297,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 
 /// `SendInvoiceJob::dispatch($order)`, `Bus::dispatchSync(new SendInvoiceJob($order))` and `Queue::push(...)`.
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    if let ("Bus" | "Queue", "dispatch" | "dispatchSync" | "dispatchNow" | "push", [job]) = (short(class), name, args) {
+    if let ("Bus" | "Queue", "dispatch" | "dispatchSync" | "dispatchNow" | "push", [job]) = (facade(class), name, args) {
         return if is_job(job) { send(job, matches!(name, "dispatchSync" | "dispatchNow")).map(Some) } else { Ok(None) };
     }
     if php_job(class).is_none() || helper(&format!("{}::{name}", short(class))).is_some() {

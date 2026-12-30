@@ -917,7 +917,7 @@ fn hashed(plain: &str) -> Result<String> {
 pub fn cast_get(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
     let Some(cast) = cast_of(info, column) else { return Ok(value) };
     if value == Null {
-        return Ok(Null);
+        return Ok(super::laravel_data::read(cast, &value)?.unwrap_or(Null));
     }
     let kind = cast.split(':').next().unwrap_or(cast);
     Ok(match kind.to_ascii_lowercase().as_str() {
@@ -966,6 +966,7 @@ pub fn equivalent(info: &ModelInfo, column: &str, before: &Value, value: &Value)
         return false;
     }
     let read = |value: &Value| cast_get(info, column, value.clone());
+    let read = |value: &Value| read(value).map(|read| super::laravel_data::to_array(&read).unwrap_or(read));
     match (read(before), read(value)) {
         (Ok(a), Ok(b)) if a == b => true,
         (Ok(a), Ok(b)) => a.numeric() && b.numeric() && string(&a).ok().is_some_and(|a| string(&b).ok().as_deref() == Some(a.as_str())),
@@ -1581,6 +1582,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 _ => {}
             }
         }
+        ("inRandomOrder", []) => orders.push(list![if matches!(driver()?, Driver::Postgres | Driver::Sqlite) { "RANDOM()" } else { "RAND()" }, list![]]),
         ("reorder", []) => orders.clear(),
         ("reorder", [column, rest @ ..]) => {
             orders = vec![list![column.clone(), rest.first().map(string).transpose()?.unwrap_or_else(|| "asc".to_owned())]];
@@ -2800,14 +2802,14 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             _ => "mariadb",
         })));
     }
-    match (short(class), name, args) {
+    match (facade(class), name, args) {
         ("Date" | "Carbon" | "CarbonImmutable", "setTestNow", [] | [Null]) => return crate::browser_data::clock(None).map(|()| Some(Null)),
         ("Date" | "Carbon" | "CarbonImmutable", "setTestNow", [time]) => return crate::browser_data::clock(Some(parse_time(&string(time)?)?)).map(|()| Some(Null)),
         _ => {}
     }
-    if matches!(short(class), "Mail" | "Queue" | "Bus" | "Notification" | "Http" | "Event" | "Storage" | "Sanctum" | "Schema") {
+    if matches!(facade(class), "Mail" | "Queue" | "Bus" | "Notification" | "Http" | "Event" | "Storage" | "Sanctum" | "Schema") {
         // The application in Rust is in this process, with its fakes; the server of the one in PHP is told of them.
-        if !cfg!(php_application) || !cfg!(rust_events) && short(class) != "Sanctum" {
+        if !cfg!(php_application) || !cfg!(rust_events) && facade(class) != "Sanctum" {
             return Ok(None);
         }
         return Err(format!("needs PHP ({}::{name}(): the page is served by another process)", short(class)).into());
