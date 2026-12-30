@@ -2173,6 +2173,14 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             }
             return super::function("value", vec![rest.first().cloned().unwrap_or(Null)]).map(Some);
         }
+        // Arr::get() of one type: PHP throws at another.
+        ("Arr", "array" | "string" | "integer" | "float" | "boolean", [Array(_), path, rest @ ..]) if rest.len() <= 1 => {
+            let found = static_call(class, "get", args)?.unwrap_or(Null);
+            match (name, &found) {
+                ("array", Array(_)) | ("string", Text(_)) | ("integer", Int(_)) | ("float", Float(_)) | ("boolean", Bool(_)) => found,
+                _ => return Err(format!("Arr::{name}() of {}, for which PHP throws", shown(&found)).into()),
+            }
+        }
         ("Arr", "wrap", [value]) => match value {
             Null => list![],
             Array(_) => value.clone(),

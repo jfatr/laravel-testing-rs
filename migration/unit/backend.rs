@@ -941,6 +941,26 @@ pub mod rust_backend {
         }
     }
 
+    /// Whether a route of laravel-rust takes a path: `/posts/{id}`, `/post-{id}`, `/files/{*path}`, `/{page?}`. A
+    /// fallback takes those that no route does.
+    pub fn takes(pattern: &str, path: &str) -> bool {
+        let mut given = path.trim_matches('/').split('/').filter(|segment| !segment.is_empty());
+        for segment in pattern.trim_matches('/').split('/').filter(|segment| !segment.is_empty()) {
+            let literal = segment.replace("{{", "\u{1}").replace("}}", "\u{2}");
+            let (text, name) = literal.split_once('{').map_or((literal.as_str(), None), |(text, name)| (text, Some(name.trim_end_matches('}'))));
+            let text = text.replace('\u{1}', "{").replace('\u{2}', "}");
+            match (name, given.next()) {
+                (Some("fallback"), _) => return false,
+                (Some(name), None) => return name.ends_with('?'),
+                (Some(name), Some(value)) if name.starts_with('*') => return value.starts_with(&text),
+                (Some(_), Some(value)) if value.len() > text.len() && value.starts_with(&text) => {}
+                (None, Some(value)) if value == text => {}
+                _ => return false,
+            }
+        }
+        given.next().is_none()
+    }
+
     /// `Route::get('/host', fn (Request $request) => ...)` of a test: the application under test has the route, and the
     /// closure answers on the case's thread.
     #[cfg(rust_data)]
@@ -1014,6 +1034,26 @@ pub mod rust_backend {
             }
             crate::browser_data::routed()?;
             Ok(target.clone())
+        }
+
+        /// The path of an address, with or without its host.
+        pub fn path_of(uri: &str) -> String {
+            let uri = uri.split(['?', '#']).next().unwrap_or_default();
+            let path = uri.split_once("://").map_or(uri, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+            format!("/{}", url_decode(path).trim_matches('/'))
+        }
+
+        /// Whether the application in PHP has a route for a request and the one in Rust, with these, has none. The
+        /// hosts are left out: a route of another host is still one that both have.
+        #[cfg(not(php_application))]
+        pub fn lacks<'a>(method: &str, uri: &str, mut own: impl Iterator<Item = (&'a [String], &'a str)>) -> bool {
+            static PATHS: std::sync::LazyLock<Vec<(Vec<&str>, regex::Regex)>> = std::sync::LazyLock::new(|| {
+                let compiled = crate::app_facts::PATHS.iter().map(|(methods, path)| Some((methods.split('|').collect(), regex::Regex::new(path).ok()?)));
+                compiled.flatten().collect()
+            });
+            let path = path_of(uri);
+            PATHS.iter().any(|(methods, pattern)| methods.contains(&method) && pattern.is_match(&path))
+                && !own.any(|(methods, pattern)| methods.iter().any(|known| known == method || known == "ANY") && takes(pattern, &path))
         }
 
         impl Route {
@@ -1935,6 +1975,11 @@ pub mod rust_backend {
         #[cfg(not(php_application))]
         if let Some(language) = language.map(|language| string(&language)).transpose()? {
             STATE.with_borrow_mut(|state| state.locale = Some(language));
+        }
+        // A 404 that the test expects says nothing when the application in Rust gives it for lack of the route.
+        #[cfg(all(rust_data, not(php_application)))]
+        if matches!(status, 404 | 405) && routes::lacks(method.as_str(), &uri, app.routes().iter().map(|route| (route.methods.as_slice(), route.uri.as_str()))) {
+            return Err(Box::new(Failed(format!("the application in Rust has no route for {method} {} (it answered {status}), which the application in PHP has", routes::path_of(&uri)))));
         }
         remembered(status, headers, body)
     }

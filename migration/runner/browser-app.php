@@ -394,13 +394,17 @@ foreach (array_keys($facts) as $class) {
     if (!$model->usesUniqueIds() && !array_intersect(array_keys((fn () => $this->dispatchesEvents)->call($model)), ['saving', 'creating', 'created', 'saved']) && !array_filter(['saving', 'creating', 'created', 'saved'], static fn ($event) => app('events')->hasListeners("eloquent.$event: $class"))) $silent[] = '    '.rust($class).',';
 }
 
-$routes = [];
+$routes = $paths = [];
 foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
+    // As Symfony compiles it, without its delimiters and flags. A fallback is no route of its own.
+    if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).'),';
     if (!$route->getName()) continue;
     $fields = array_map(static fn ($name, $field) => '('.rust($name).', '.rust($field).')', array_keys($route->bindingFields()), $route->bindingFields());
     $routes[] = '    ('.rust($route->getName()).', '.rust(($route->getDomain() ? '//'.$route->getDomain() : '').'/'.ltrim($route->uri(), '/')).', &['.implode(', ', $fields).']),';
 }
 sort($routes);
+$paths = array_unique($paths);
+sort($paths);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
 $named = $configured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
@@ -490,6 +494,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The columns that a mutator of PHP changes, and why it has no Rust form.\npub static MUTATORS: &[(&str, &str, &str)] = &[\n".implode("\n", $mutators)."\n];\n\n".
     "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
+    "/// Every route: its methods and the pattern of its path.\npub static PATHS: &[(&str, &str)] = &[\n".implode("\n", $paths)."\n];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".

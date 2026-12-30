@@ -2596,3 +2596,50 @@ fn an_array_object_is_the_same_one_for_all_that_have_it() {
         ]
     );
 }
+
+/// A 404 tells nothing about a request that no route of the application in Rust takes.
+#[test]
+fn a_route_of_laravel_rust_takes_the_paths_that_it_answers() {
+    for (pattern, path, wanted) in [
+        ("/", "/", true),
+        ("/posts/{id}", "/posts/7", true),
+        ("/posts/{id}", "/posts", false),
+        ("/posts/{id}", "/posts/7/restore", false),
+        ("/posts/post-{id}", "/posts/post-7", true),
+        ("/posts/post-{id}", "/posts/post-", false),
+        ("/files/{*path}", "/files/a/b", true),
+        ("/files/{*path}", "/files", false),
+        ("/pages/{page?}", "/pages", true),
+        ("/pages/{page?}", "/pages/2", true),
+        ("/{{raw}}", "/{raw}", true),
+        ("/api/{fallback}", "/api/posts", false),
+        ("{fallback}", "/posts", false),
+    ] {
+        assert_eq!(
+            rust_backend::takes(pattern, path),
+            wanted,
+            "{pattern} and {path}"
+        );
+    }
+}
+
+/// `Arr::array()` and the others of one type give what `Arr::get()` finds, and PHP throws at another type.
+#[test]
+fn arr_gives_a_value_of_the_type_that_is_asked() {
+    let evaluated = |code: &str| evaluated_json(&format!("\\Illuminate\\Support\\Arr::{code}"));
+    assert_eq!(
+        evaluated("array(['a' => ['b' => [1, 2]]], 'a.b')").as_deref(),
+        Ok("[1,2]")
+    );
+    assert_eq!(
+        evaluated("string(['a' => 'x'], 'a')").as_deref(),
+        Ok("\"x\"")
+    );
+    assert_eq!(evaluated("integer(['a' => 1], 'b', 7)").as_deref(), Ok("7"));
+    assert_eq!(
+        evaluated("boolean(['a' => false], 'a')").as_deref(),
+        Ok("false")
+    );
+    assert!(evaluated("array(['a' => 'x'], 'a')").is_err());
+    assert!(evaluated("integer(['a' => '1'], 'a')").is_err());
+}
