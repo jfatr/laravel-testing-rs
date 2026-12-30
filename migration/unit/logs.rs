@@ -128,7 +128,7 @@ fn checked(level: Value, asked: Value, least: i64, most: Option<i64>) -> Result<
 }
 
 fn verification(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
-    let property = |name: &str| properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone());
+    let property = |name: &str| steps::property(properties, name).clone();
     let (level, asked, bound) = (property("level"), property("asked"), property("bound"));
     let number = |value: &Value| if let Int(value) = value { Some(*value) } else { None };
     let (least, most) = (number(&property("least")).unwrap_or(1), number(&property("most")));

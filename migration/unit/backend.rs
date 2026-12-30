@@ -1292,7 +1292,7 @@ pub mod rust_backend {
                 if class != ANSWER {
                     return Err(format!("needs PHP (a route of the test that answers a {class})").into());
                 }
-                let part = |name: &str| properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone());
+                let part = |name: &str| steps::property(&properties, name).clone();
                 let (_, mut headers, body) = whole(part("body"))?;
                 for (name, value) in array_items(part("headers")) {
                     let name = string(&name)?;
@@ -11478,7 +11478,7 @@ pub mod rust_backend {
                     let mut recorded = recorded;
                     for (name, value) in carried("notification")? {
                         let (_, properties) = plain_object(&value).ok_or("a notification")?;
-                        let part = |name: &str| properties.iter().find(|(own, _)| own == name).map_or(Null, |(_, value)| value.clone());
+                        let part = |name: &str| steps::property(&properties, name).clone();
                         let notifiable = part("notifiable()");
                         let mail = Some(vec![string(&attribute(&notifiable, "email")?)?]);
                         let locale = properties.iter().find(|(own, _)| own == "locale()").map(|(_, locale)| locale.clone());
@@ -12146,7 +12146,7 @@ pub mod rust_backend {
     /// The request of an event `RequestHandled`, for the listener of a test.
     #[cfg(rust_data)]
     fn handled_method(request: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
-        let part = |name: &str| request.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone());
+        let part = |name: &str| steps::property(request, name).clone();
         let path = string(&part("path"))?;
         Ok(match (name, args) {
             ("method", []) => part("method"),

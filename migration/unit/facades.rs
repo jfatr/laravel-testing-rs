@@ -5,7 +5,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::answers::*;
-use super::steps::failed;
+use super::steps::{failed, property};
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
@@ -1234,7 +1234,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             target.clone()
         }
         (PROMPT, "contains", [part]) => {
-            let (part, inputs) = (string(part)?, properties.iter().find(|(name, _)| name == "inputs").map_or(Null, |(_, inputs)| inputs.clone()));
+            let (part, inputs) = (string(part)?, property(&properties, "inputs").clone());
             Bool(!part.is_empty() && array_items(inputs).iter().any(|(_, input)| matches!(input, Text(_)) && string(input).is_ok_and(|input| input.contains(&part))))
         }
         _ => return Ok(None),
