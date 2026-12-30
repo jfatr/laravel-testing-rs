@@ -442,6 +442,8 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
+        ("IsEqualWithDelta", [wanted, delta]) => object(WITHIN, vec![("wanted".into(), wanted.clone()), ("delta".into(), delta.clone())]),
+        ("Factory", []) if class.trim_start_matches('\\') == CLIENT => object(CLIENT, Vec::new()),
         ("stdClass", []) => object("stdClass", Vec::new()),
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
@@ -628,6 +630,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     Ok(Some(match (short(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
+        ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 1 => made_request(uri, rest.first().unwrap_or(&text("GET")))?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
@@ -798,6 +801,30 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 
+const WITHIN: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+pub const CLIENT: &str = "Illuminate\\Http\\Client\\Factory";
+const REQUEST: &str = "Illuminate\\Http\\Request";
+
+/// Whether the numbers of both, at every depth, are at most `delta` apart, and the rest is equal.
+fn within(a: &Value, b: &Value, delta: f64) -> Result<bool> {
+    Ok(match (a, b) {
+        (Int(_) | Float(_), Int(_) | Float(_)) => (a.number()? - b.number()?).abs() <= delta,
+        (Array(a), Array(b)) => {
+            let mut same = a.len() == b.len();
+            for (key, value) in a {
+                same = same && b.iter().find(|(other, _)| other == key).map(|(_, other)| within(value, other, delta)).transpose()?.unwrap_or(false);
+            }
+            same
+        }
+        _ => equal(a, b)?,
+    })
+}
+
+/// `Request::create()`: a request that the test makes, to give it to what reads one.
+fn made_request(uri: &Value, method: &Value) -> Result<Value> {
+    Ok(object(REQUEST, vec![("uri".into(), text(&string(uri)?)), ("method".into(), text(&string(method)?.to_uppercase())), ("user".into(), Null)]))
+}
+
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
 fn canonical(value: &Value) -> Value {
     let Array(items) = value else { return value.clone() };
@@ -821,6 +848,28 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 }
                 Bool(holds)
             }
+            _ => return Ok(None),
+        },
+        WITHIN => match (name, args) {
+            ("evaluate", [value, rest @ ..]) => {
+                let holds = within(property(properties, "wanted"), value, property(properties, "delta").number()?)?;
+                if !holds && !rest.get(1).is_some_and(Value::truthy) {
+                    return failed(format!("{} is not {} within {}", shown(value), shown(property(properties, "wanted")), shown(property(properties, "delta"))));
+                }
+                Bool(holds)
+            }
+            _ => return Ok(None),
+        },
+        REQUEST => match (name, args) {
+            ("setUserResolver", [resolver]) => {
+                super::rust_backend::set_property(target, "user", resolver.clone());
+                target.clone()
+            }
+            ("user", []) => match property(properties, "user") {
+                Null => Null,
+                resolver => super::rust_backend::invoke(resolver, Vec::new())?,
+            },
+            ("method" | "getMethod", []) => property(properties, "method").clone(),
             _ => return Ok(None),
         },
         FILE => match (name, args) {

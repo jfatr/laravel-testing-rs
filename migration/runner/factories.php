@@ -996,7 +996,7 @@ function testUses(string $root, array $testClasses, PhpParser\Parser $parser, Fa
             if ($node instanceof E\New_ && $node->class instanceof Node\Name) $exception($node->class->toString());
             $named = array_map(static fn (Node\Arg $arg) => $arg->name->toString(), array_values(array_filter($node->getRawArgs(), static fn ($arg) => $arg instanceof Node\Arg && $arg->name !== null)));
             if (!$named) continue;
-            foreach (calledWith($node, $named, $models) as $name => $function) $found['signatures'][$name] ??= array_map(static function (ReflectionParameter $param): array {
+            foreach (calledWith($node, $named, $models) ?: calledOnNamed($node, $named, $tree, $finder) as $name => $function) $found['signatures'][$name] ??= array_map(static function (ReflectionParameter $param): array {
                 try {
                     $default = $param->isDefaultValueAvailable() ? $param->getDefaultValue() : '';
                 } catch (Throwable) {
@@ -1069,6 +1069,30 @@ function calledWith(E\CallLike $node, array $named, array $models): array
     } catch (Throwable) {
     }
     return [];
+}
+
+/**
+ * What a method with named arguments may be of, when no model nor class of the framework has it: a class of the application
+ * that the same file names, as `resolve(Invoices::class)` and `new Invoices` do.
+ *
+ * @return array<string, ReflectionMethod>
+ */
+function calledOnNamed(E\CallLike $node, array $named, array $tree, PhpParser\NodeFinder $finder): array
+{
+    if (!($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) || !$node->name instanceof Node\Identifier) return [];
+    $method = $node->name->toString();
+    $found = [];
+    foreach ($finder->findInstanceOf($tree, Node\Name::class) as $name) {
+        $class = $name->toString();
+        try {
+            if (!class_exists($class) || !method_exists($class, $method)) continue;
+            $function = new ReflectionMethod($class, $method);
+        } catch (Throwable) {
+            continue;
+        }
+        if ($function->isUserDefined() && !array_diff($named, array_column($function->getParameters(), 'name'))) $found[substr((string) strrchr('\\'.$class, '\\'), 1).'::'.$method] = $function;
+    }
+    return $found;
 }
 
 /** @return array{array<string, string>, array<string, array{string, string}>} the MCP servers with their addresses, and what they serve. */

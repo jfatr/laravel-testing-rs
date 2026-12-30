@@ -4265,6 +4265,8 @@ pub mod rust_backend {
         Named(String, Box<Expr>),
         /// `new Class(...)`.
         New(String, Vec<Expr>),
+        /// `new $class(...)` and `new ($expression)(...)`.
+        NewDynamic(Box<Expr>, Vec<Expr>),
         /// `$object->{$name}`, nullsafe or not.
         DynamicProperty(Box<Expr>, Box<Expr>, bool),
         /// `match ($x) { 1, 2 => 'a', default => 'b' }`: each arm's conditions, none for `default`.
@@ -5014,12 +5016,27 @@ pub mod rust_backend {
                         let class = self.class_body("class@anonymous")?;
                         Expr::Anonymous(language::declare(class), args)
                     }
-                    "new" => {
-                        let Some(Token::Name(class)) = self.peek().cloned() else { return Err("new of a dynamic class".into()) };
+                    "new" if matches!(self.peek(), Some(Token::Name(_))) => {
+                        let Some(Token::Name(class)) = self.peek().cloned() else { return Err("new without a class".into()) };
                         self.at += 1;
                         let args = if self.eat("(") { self.arguments()? } else { Vec::new() };
                         Expr::New(class, args)
                     }
+                    "new" => {
+                        let class = self.peek().cloned();
+                        self.at += 1;
+                        let named = match class {
+                            Some(Token::Variable(name)) => Expr::Variable(name),
+                            Some(Token::Symbol("(")) => {
+                                let class = self.assignment()?;
+                                self.expect(")")?;
+                                class
+                            }
+                            _ => return Err("new of a dynamic class".into()),
+                        };
+                        Expr::NewDynamic(Box::new(named), if self.eat("(") { self.arguments()? } else { Vec::new() })
+                    }
+                    "require" | "require_once" | "include" | "include_once" => Expr::Call("require".into(), vec![self.unary()?]),
                     "match" if matches!(self.peek(), Some(Token::Symbol("("))) => {
                         self.at += 1;
                         let subject = self.assignment()?;
@@ -5218,6 +5235,10 @@ pub mod rust_backend {
             }
             Expr::Not(a) | Expr::Negate(a) | Expr::Append(a) | Expr::Increment(a, _) | Expr::Named(_, a) => collect_variables(a, names),
             Expr::New(_, args) => args.iter().for_each(|arg| collect_variables(arg, names)),
+            Expr::NewDynamic(class, args) => {
+                collect_variables(class, names);
+                args.iter().for_each(|arg| collect_variables(arg, names));
+            }
             Expr::DynamicProperty(object, member, _) => {
                 collect_variables(object, names);
                 collect_variables(member, names);
@@ -6082,6 +6103,10 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Named(name, _) => return Err(format!("the named argument {name}: outside a call").into()),
+                Expr::NewDynamic(class, args) => {
+                    let class = string(&self.eval(class)?)?;
+                    self.eval(&Expr::New(class, args.clone()))?
+                }
                 Expr::New(class, args) => {
                     let args: Vec<Value> = match language::parameters(class, "__construct") {
                         Some(function) => self.eval_for(args, Some(&function), class)?,
@@ -6096,6 +6121,10 @@ pub mod rust_backend {
                     }
                     if let Some(value) = language::new_of_test(class, &args)? {
                         return Ok(value);
+                    }
+                    // A service of the application in PHP that the [rust] helpers make: `InvoiceService::__construct`.
+                    if let Some(helper) = helper(&format!("{}::__construct", short(class))) {
+                        return helper(args);
                     }
                     match (info(class), args.as_slice()) {
                         // new Model([...]): a model not saved yet.
@@ -6581,11 +6610,16 @@ pub mod rust_backend {
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
+            // The application in Rust has registered its routes and its channels when the test loads their file again.
+            ("require", [file]) if string(file)?.contains("/routes/") => Null,
+            ("require", [file]) => return Err(format!("needs PHP (require {})", string(file)?).into()),
             // No PHP runs, so no double of Mockery or PHPUnit expects a call.
             ("mockExpectations", []) => Int(0),
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
+            // The [rust] helpers say which services of the application in PHP they have, by resolve().
+            ("app", [Text(_)]) if helper("resolve").is_some() => helper("resolve").ok_or("a helper")?(args)?,
             ("resolve" | "app", [Text(class)]) => {
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
@@ -7178,6 +7212,13 @@ pub mod rust_backend {
             ("Response", _, _) => routes::response(name, &args)?,
             #[cfg(rust_data)]
             ("Storage", _, _) => storage_method(None, name, &args)?,
+            // Http::swap(new Factory): the client as it starts, with no answer given and no request recorded.
+            #[cfg(rust_data)]
+            ("Http", "swap", [client]) if plain_object(client).is_some_and(|(class, _)| class == steps::CLIENT) => {
+                HTTP.with_borrow_mut(|current| *current = None);
+                STATE.with_borrow_mut(|state| state.http_patterns = false);
+                Null
+            }
             ("Http", "fake", []) => {
                 http_fake(|fake| fake)?;
                 Null
