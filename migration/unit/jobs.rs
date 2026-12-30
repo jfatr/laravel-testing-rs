@@ -208,6 +208,16 @@ fn error_of(value: &Value) -> Result<laravel::Error> {
     match plain_object(value) {
         _ if *value == Null => Ok(laravel::Error::msg("the job failed")),
         Some((class, properties)) if class == THROWN && !string(property(&properties, "class"))?.contains('\\') => Ok(laravel::Error::msg(string(property(&properties, "message"))?)),
+        Some((class, properties)) => {
+            let message = properties.iter().find(|(name, _)| name == "message").map_or(Ok(String::new()), |(_, message)| string(message))?;
+            let class = if class == THROWN { string(property(&properties, "class"))? } else { class };
+            let own = errors().and_then(|errors| (errors.made)(&class, message.clone()));
+            match own {
+                Some(error) => Ok(error),
+                None if !class.contains('\\') => Ok(laravel::Error::msg(message)),
+                None => Err(format!("needs PHP (->failed() of a job with a {})", short(&class)).into()),
+            }
+        }
         _ => Err(format!("needs PHP (->failed() of a job with {})", shown(value)).into()),
     }
 }
@@ -221,6 +231,38 @@ pub fn thrown(class: &str, args: &[Value]) -> Option<Value> {
     let own = !class.contains('\\') && (class.ends_with("Exception") || class.ends_with("Error")) || crate::factories::THROWABLES.contains(&class);
     let message = args.first().cloned().unwrap_or_else(|| text(""));
     (own && matches!(message, Text(_))).then(|| object(THROWN, vec![("class".into(), text(class)), ("message".into(), message)]))
+}
+
+/// The class that PHP throws where the application gives an error of a type of its own, and the other way around.
+#[derive(Clone, Copy)]
+pub struct Errors {
+    pub class_of: fn(&laravel::Error) -> Option<&'static str>,
+    pub made: fn(&str, String) -> Option<laravel::Error>,
+}
+
+static ERRORS: std::sync::OnceLock<Errors> = std::sync::OnceLock::new();
+
+/// Tells which PHP exception each error of the application is, for `toThrow(...)`, `catch` and `->failed(...)`. The
+/// project calls it in its `helpers()`.
+pub fn name_errors(errors: Errors) {
+    let _ = ERRORS.set(errors);
+}
+
+fn errors() -> Option<&'static Errors> {
+    // The project says them when its helpers are first read.
+    helper("");
+    ERRORS.get()
+}
+
+/// What a job threw, as the exception that PHP throws.
+fn exception(error: &laravel::Error) -> Box<dyn std::error::Error> {
+    let message = text(&error.to_string());
+    let class = errors().and_then(|errors| (errors.class_of)(error));
+    let (classes, exception) = match class {
+        Some(class) => (super::language::parents_of(class), object(class, vec![("message".into(), message.clone()), ("code".into(), Int(0)), ("previous".into(), Null)])),
+        None => (list!["Exception", "Throwable"], Null),
+    };
+    Box::new(ServiceException { binding: None, code: None, classes, message, exception })
 }
 
 /// Runs handle() or failed() of the job in Rust, as the call in PHP does: what it throws, the caller gets.
@@ -258,9 +300,11 @@ fn run(target: &Value, class: &str, properties: &[(String, Value)], error: Optio
     }
     set_property(target, "released", released);
     set_property(target, "deleted", Bool(deleted));
+    let kind = failed.as_ref().map_or(Null, |error| text(errors().and_then(|errors| (errors.class_of)(error)).unwrap_or(error.type_name())));
+    set_property(target, "failure as", kind);
     set_property(target, "failure", failed.map_or(Null, |error| text(&error.to_string())));
     match thrown {
-        Some(error) => Err(Box::new(ServiceException { binding: None, code: None, classes: list!["Exception", "Throwable"], message: text(&error.to_string()), exception: Null })),
+        Some(error) => Err(exception(&error)),
         None => Ok(()),
     }
 }
@@ -275,9 +319,7 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     super::events::unheard()?;
     reconfigured()?;
     let sent = wait(app()?.scope(async move || (job.send)(fields, now).await));
-    sent.map_err(|error| -> Box<dyn std::error::Error> {
-        Box::new(ServiceException { binding: None, code: None, classes: list!["Exception", "Throwable"], message: text(&error.to_string()), exception: Null })
-    })?;
+    sent.map_err(|error| exception(&error))?;
     Ok(if now { Null } else { object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()) })
 }
 
@@ -345,13 +387,14 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
                 Text(_) => (error.clone(), String::new()),
                 _ => match plain_object(error) {
                     Some((class, properties)) if class == THROWN => (property(&properties, "message").clone(), string(property(&properties, "class"))?),
+                    Some((class, properties)) if properties.iter().any(|(name, _)| name == "message") => (property(&properties, "message").clone(), class),
                     _ => return Err(format!("needs PHP (->assertFailedWith() with {})", shown(error)).into()),
                 },
             };
             // An exception by its class: the application in Rust may have an error of that name.
             if matches!(error, Text(_)) && string(error)?.contains('\\') {
                 let class = string(error)?;
-                let same = *said != Null && string(left("failure as")?)?.starts_with(short(&class));
+                let same = *said != Null && short(string(left("failure as")?)?.trim_end_matches('>').rsplit("::").next().unwrap_or_default()) == short(&class);
                 return if same { Ok(Some(target.clone())) } else { Err(format!("needs PHP (->assertFailedWith({}): the job in Rust failed with {})", short(&class), shown(said)).into()) };
             }
             // An exception of the application may be only its message in Rust.
