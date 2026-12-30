@@ -495,7 +495,10 @@ impl TestApp {
             }
             if is_last {
                 return Err(last.unwrap_or_else(|| {
-                    Error::Timeout("enabled state read exceeded the limit".into())
+                    Error::Timeout(format!(
+                        "enabled state read exceeded {} ms",
+                        wait_limit().as_millis()
+                    ))
                 }));
             }
             pause(deadline, INTERVAL).await;
@@ -526,9 +529,12 @@ impl TestApp {
 
 /// One read, which has five seconds of its own however late it begins.
 async fn sample<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
-    timeout(wait_limit(), read)
-        .await
-        .unwrap_or_else(|_| Err(Error::Timeout("browser read exceeded the limit".into())))
+    timeout(wait_limit(), read).await.unwrap_or_else(|_| {
+        Err(Error::Timeout(format!(
+            "browser read exceeded {} ms",
+            wait_limit().as_millis()
+        )))
+    })
 }
 
 /// Wait for the next look at the page. False once the time is over.

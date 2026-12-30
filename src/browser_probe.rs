@@ -21,7 +21,10 @@ fn sample<T>(
     let read = Box::pin(read);
     async move {
         match tokio::time::timeout(wait_limit(), read).await {
-            Err(_) => Err(Error::Timeout("browser read exceeded the limit".into())),
+            Err(_) => Err(Error::Timeout(format!(
+                "browser read exceeded {} ms",
+                wait_limit().as_millis()
+            ))),
             Ok(Err(error))
                 if error
                     .to_string()
@@ -363,7 +366,10 @@ impl crate::TestApp {
             }
             if final_attempt {
                 return Err(last.unwrap_or_else(|| {
-                    Error::Timeout("enabled state read exceeded the limit".into())
+                    Error::Timeout(format!(
+                        "enabled state read exceeded {} ms",
+                        wait_limit().as_millis()
+                    ))
                 }));
             }
             tokio::time::sleep(INTERVAL.min(deadline.saturating_duration_since(Instant::now())))
