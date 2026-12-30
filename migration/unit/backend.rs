@@ -55,6 +55,13 @@ pub mod rust_backend {
         include!("facades.rs");
     }
 
+    /// Objects of Laravel and of the project that a step makes itself: a request, a service with helpers.
+    #[cfg(rust_data)]
+    pub mod forms {
+        use super::*;
+        include!("forms.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -5723,6 +5730,8 @@ pub mod rust_backend {
                         return Ok(Null);
                     }
                     if let Some((class, properties)) = plain_object(&object) {
+                        #[cfg(rust_data)]
+                        forms::reads(&properties, &name);
                         return properties.into_iter().find(|(key, _)| *key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
                     }
                     model_property(&object, &name)?
@@ -6087,6 +6096,10 @@ pub mod rust_backend {
                         Some(function) => self.eval_for(args, Some(&function), class)?,
                         None => self.eval_named(args, &format!("{}::__construct", short(class)))?,
                     };
+                    #[cfg(rust_data)]
+                    if let Some(value) = forms::construct(class, &args)? {
+                        return Ok(value);
+                    }
                     #[cfg(rust_data)]
                     if let Some(value) = steps::construct(class, &args)? {
                         return Ok(value);
@@ -6562,6 +6575,10 @@ pub mod rust_backend {
             if let Some(line) = line(&args)? {
                 return Ok(line);
             }
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = forms::function(name, &args)? {
+            return Ok(value);
         }
         if let Some(helper) = helper(name) {
             return helper(args);
@@ -7114,6 +7131,10 @@ pub mod rust_backend {
         if let Some(value) = facades::static_call(class, name, &args)? {
             return Ok(value);
         }
+        #[cfg(rust_data)]
+        if let Some(value) = forms::static_call(class, name, &args)? {
+            return Ok(value);
+        }
         // What the project wrote for its model comes before what every model has.
         #[cfg(rust_data)]
         if let Some(helper) = info(class).ok().and_then(|info| helper(&format!("{}::{name}", short(info.class)))) {
@@ -7488,6 +7509,17 @@ pub mod rust_backend {
                 fs::create_dir_all(to.parent().ok_or("a path of a file")?)?;
                 Bool(if name == "copy" { fs::copy(from, to).is_ok() } else { fs::rename(from, to).is_ok() })
             }
+            // As the application gives it, with the address of its disk.
+            #[cfg(not(php_application))]
+            ("url", [path]) => {
+                let disk = match disk {
+                    Some(disk) => laravel::storage::disk(disk),
+                    None => laravel::storage::default_disk(),
+                };
+                let path = relative(path)?;
+                let url = disk.map(|disk| wait(async { disk.url(&path).await })).and_then(|url| url);
+                text(&url.map_err(|error| format!("needs PHP (the URL of a file of the disk: {error:#})"))?)
+            }
             ("mimeType", [path]) => {
                 if !file(path)?.is_file() {
                     return Err(format!("needs PHP (->mimeType() of {:?}, which the disk doesn't have)", string(path)?).into());
@@ -7591,13 +7623,18 @@ pub mod rust_backend {
 
     #[derive(Default)]
     pub struct Fakes {
-        mail: Option<laravel::mail::MailFake>,
+        mail: Option<std::rc::Rc<laravel::mail::MailFake>>,
         notification: Option<laravel::notification::NotificationFake>,
         /// The one fake of Queue::fake() and Bus::fake(), which records every job.
         queue: Option<laravel::queue::QueueFake>,
         /// What Queue::fake() and Bus::fake() fake, when the case called them.
         pushed: Option<Selection>,
         bus: Option<Selection>,
+        /// The records of Notification::fake(), for an application that sends its notifications with jobs of its own.
+        #[cfg(rust_data)]
+        notices: Option<forms::Notices>,
+        #[cfg(rust_data)]
+        events: Option<forms::Events>,
     }
 
     /// The jobs a fake takes: those of Queue::fake([...]) (`only`), or all but those of
@@ -7611,6 +7648,19 @@ pub mod rust_backend {
     impl Selection {
         fn all(&self) -> bool {
             !self.only && self.classes.is_empty()
+        }
+
+        /// A fake that takes these jobs; the others run, when the application in Rust has those of the list.
+        fn fake(&self) -> laravel::queue::QueueFake {
+            let fake = laravel::queue::fake();
+            #[cfg(rust_data)]
+            let fake = match self.classes.iter().map(|class| jobs::app_job(class)).collect::<Option<Vec<_>>>() {
+                // The jobs that send notifications too, after Notification::fake().
+                Some(jobs) if self.only => jobs.into_iter().chain(forms::jobs_of_notices()).fold(fake, |fake, job| (job.only)(fake)),
+                Some(jobs) => jobs.into_iter().fold(fake, |fake, job| (job.except)(fake)),
+                None => fake,
+            };
+            fake
         }
 
         /// Whether it takes a job, by what `is` says of the job and each class. None when that
@@ -7634,6 +7684,9 @@ pub mod rust_backend {
         Unnamed(String),
         /// In none of them, as far as can be told: PHP may run it.
         Loose(String),
+        /// A notification, which Notification::fake() has.
+        #[cfg(rust_data)]
+        Notice,
     }
 
     /// The jobs that laravel-rust 0.5 itself pushes.
@@ -7662,6 +7715,11 @@ pub mod rust_backend {
         }
 
         fn catch(&self, job: String, batched: bool) -> Result<Caught> {
+            #[cfg(rust_data)]
+            if forms::sends_notices(&job) {
+                // PHP queues a notification as SendQueuedNotifications.
+                return Ok(if self.notices.is_some() { Caught::Notice } else { self.held(job) });
+            }
             if !is_job(&job) {
                 return Ok(self.catch_unnamed(job));
             }
@@ -8031,12 +8089,14 @@ pub mod rust_backend {
         match (facade, name, args) {
             ("Mail", "fake", []) => {
                 let fake = laravel::mail::fake();
-                FAKES.with_borrow_mut(|fakes| fakes.mail = Some(fake));
+                FAKES.with_borrow_mut(|fakes| fakes.mail = Some(std::rc::Rc::new(fake)));
                 return Ok(Null);
             }
             ("Notification", "fake", []) => {
                 let fake = laravel::notification::fake();
                 FAKES.with_borrow_mut(|fakes| fakes.notification = Some(fake));
+                #[cfg(all(rust_data, not(php_application)))]
+                forms::fake_notices()?;
                 return Ok(Null);
             }
             // laravel-rust selects the jobs a fake records by their Rust type only: the fake
@@ -8046,13 +8106,9 @@ pub mod rust_backend {
                 let selection = Selection { only: name == "fake" && !classes.is_empty(), classes };
                 let bus = facade == "Bus";
                 if !FAKES.with_borrow(|fakes| fakes.goes_on(bus))? {
-                    let fake = laravel::queue::fake();
-                    // The jobs it doesn't take run, when the application in Rust has those of the list.
+                    let fake = selection.fake();
                     #[cfg(rust_data)]
-                    let fake = match selection.classes.iter().map(|class| jobs::app_job(class)).collect::<Option<Vec<_>>>() {
-                        Some(jobs) => jobs.into_iter().fold(fake, |fake, job| if selection.only { (job.only)(fake) } else { (job.except)(fake) }),
-                        None => fake,
-                    };
+                    FAKES.with_borrow_mut(forms::keep_notices);
                     FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
                 }
                 FAKES.with_borrow_mut(|fakes| *(if bus { &mut fakes.bus } else { &mut fakes.pushed }) = Some(selection));
@@ -8148,6 +8204,8 @@ pub mod rust_backend {
                         Caught::Unnamed(job) => unnamed.push(job),
                         // PHP has it in the other fake; one that PHP runs is told when the case ends.
                         Caught::Bus(_) | Caught::Queue(_) | Caught::Loose(_) => {}
+                        #[cfg(rust_data)]
+                        Caught::Notice => {}
                     }
                 }
                 let untold = format!("needs PHP ({facade}::{name}(): laravel-rust doesn't tell the PHP class of {}, which the application dispatched)", unnamed.join(", "));
@@ -8203,7 +8261,7 @@ pub mod rust_backend {
                 #[cfg(all(rust_data, php_application))]
                 let emails: Vec<RecordedEmail> = caught_in_php(facade)?.into_iter().map(|(class, how, _, mail)| RecordedEmail { name: class, queued: how == "queued", value: mail }).collect();
                 #[cfg(not(all(rust_data, php_application)))]
-                let emails = FAKES.with_borrow(|fakes| fakes.mail.as_ref().map(recorded_emails));
+                let emails = FAKES.with_borrow(|fakes| fakes.mail.as_deref().map(recorded_emails));
                 #[cfg(not(all(rust_data, php_application)))]
                 let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))??;
                 // The callback of the assertion, which reads the mail.
@@ -8257,6 +8315,10 @@ pub mod rust_backend {
                 Ok(Null)
             }
             "Notification" => {
+                #[cfg(all(rust_data, not(php_application)))]
+                if let Some(answer) = forms::notices(name, args)? {
+                    return Ok(answer);
+                }
                 // A check that nothing was sent would pass whatever the application does.
                 #[cfg(not(all(rust_data, php_application)))]
                 if std::env::var_os("UNIT_NO_NOTIFICATIONS").is_some() {
@@ -8966,12 +9028,15 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
-        if let Some(value) = facades::method(target, name, &args)? {
+        if let Some(value) = facades::method(target, name, &args)?.map_or_else(|| forms::method(target, name, &args), |value| Ok(Some(value)))? {
             return Ok(value);
         }
         #[cfg(rust_data)]
         if let Some((class, properties)) = plain_object(target) {
             if class == HANDLED {
+                if let Some(value) = forms::request_method(target, &properties, name, &args)? {
+                    return Ok(value);
+                }
                 return handled_method(&properties, name, &args);
             }
             if class == URI {
@@ -9358,7 +9423,9 @@ pub mod rust_backend {
             if let Some(helper) = helper(&format!("{}->{name}", short(&class))) {
                 let mut all = vec![target.clone()];
                 all.extend(args);
-                return helper(all);
+                let answer = helper(all)?;
+                data::objects::answered(&answer);
+                return Ok(answer);
             }
             if let Some(value) = events::observer_method(&class, name, target, &args)? {
                 return Ok(value);

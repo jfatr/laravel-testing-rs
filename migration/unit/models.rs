@@ -2983,6 +2983,8 @@ pub mod objects {
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The lists that helpers of the project gave for a method in this step: PHP's arrays, and no collections.
+        static ANSWERED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Notes that the value is a case of this enum.
@@ -2999,6 +3001,7 @@ pub mod objects {
         LAST.set(Kind::Plain);
         SEEN.take();
         CASES.take();
+        ANSWERED.take();
     }
 
     /// The PHP of a helper, which leaves what the step read as it was.
@@ -3047,6 +3050,11 @@ pub mod objects {
             });
             Object(HANDLES + index as u64)
         })
+    }
+
+    /// A case of an enum as the test has it, for what a helper of the project gives.
+    pub fn enum_object(class: &str, value: Value) -> Value {
+        hold(Held::Case(class.trim_start_matches('\\').to_owned(), value))
     }
 
     fn held(value: &Value) -> Option<Held> {
@@ -3205,6 +3213,12 @@ pub mod objects {
         }
     }
 
+    pub fn answered(value: &Value) {
+        if matches!(value, Array(_)) {
+            ANSWERED.with_borrow_mut(|answered| answered.push(value.clone()));
+        }
+    }
+
     fn kind_of(expression: &super::super::Expr, value: &Value) -> Option<Kind> {
         use super::super::Expr;
         let last = || LAST.with_borrow(Clone::clone);
@@ -3217,6 +3231,7 @@ pub mod objects {
             Expr::Property(..) => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
+            Expr::Method(..) if is_array && ANSWERED.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
             Expr::Method(_, name, args, _) if is_array && name == "get" && args.first().is_some_and(|key| !matches!(key, Expr::Array(_))) && !value.is_list() => Kind::Plain,
             Expr::Method(_, name, ..) if is_array => {
