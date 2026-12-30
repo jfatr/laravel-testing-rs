@@ -5435,6 +5435,18 @@ pub mod rust_backend {
         Continue(u32),
     }
 
+    impl Flow {
+        /// The same with one loop less to leave, as the loop whose body it ended sees it: `break 2` leaves this loop
+        /// and one more, and 0 is this one.
+        fn outside(self) -> Self {
+            match self {
+                Self::Break(depth) => Self::Break(depth.saturating_sub(1)),
+                Self::Continue(depth) => Self::Continue(depth.saturating_sub(1)),
+                other => other,
+            }
+        }
+    }
+
     /// A parameter of an arrow function: `array $overrides = []`, `int ...$path`.
     #[derive(Clone, Debug)]
     struct Param {
@@ -6891,13 +6903,10 @@ pub mod rust_backend {
                                     self.hold_dates(target, of_item, Vec::new());
                                 }
                             }
-                            // `break 2` leaves this loop and one more.
-                            match self.run(body)? {
-                                Flow::Next | Flow::Continue(0 | 1) => {}
-                                Flow::Break(0 | 1) => break,
-                                Flow::Break(depth) => return Ok(Flow::Break(depth - 1)),
-                                Flow::Continue(depth) => return Ok(Flow::Continue(depth - 1)),
-                                returned => return Ok(returned),
+                            match self.run(body)?.outside() {
+                                Flow::Next | Flow::Continue(0) => {}
+                                Flow::Break(0) => break,
+                                left => return Ok(left),
                             }
                         }
                     }
@@ -6914,13 +6923,10 @@ pub mod rust_backend {
                             if !goes_on {
                                 break;
                             }
-                            // `break 2` leaves this loop and one more.
-                            match self.run(body)? {
-                                Flow::Next | Flow::Continue(0 | 1) => {}
-                                Flow::Break(0 | 1) => break,
-                                Flow::Break(depth) => return Ok(Flow::Break(depth - 1)),
-                                Flow::Continue(depth) => return Ok(Flow::Continue(depth - 1)),
-                                returned => return Ok(returned),
+                            match self.run(body)?.outside() {
+                                Flow::Next | Flow::Continue(0) => {}
+                                Flow::Break(0) => break,
+                                left => return Ok(left),
                             }
                             for part in step {
                                 self.eval(part)?;
@@ -6963,12 +6969,10 @@ pub mod rust_backend {
                         let Some(start) = start.or_else(|| cases.iter().position(|(value, _)| value.is_none())) else { continue };
                         // Without a break, the statements of the next case follow. A switch counts as a loop.
                         for (_, body) in &cases[start..] {
-                            match self.run(body)? {
+                            match self.run(body)?.outside() {
                                 Flow::Next => {}
-                                Flow::Break(0 | 1) | Flow::Continue(0 | 1) => break,
-                                Flow::Break(depth) => return Ok(Flow::Break(depth - 1)),
-                                Flow::Continue(depth) => return Ok(Flow::Continue(depth - 1)),
-                                returned => return Ok(returned),
+                                Flow::Break(0) | Flow::Continue(0) => break,
+                                left => return Ok(left),
                             }
                         }
                     }
