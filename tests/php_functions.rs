@@ -1344,6 +1344,11 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("collect([1, 3])->max(fn ($v, $k) => $k)", None),
     ("collect([1, 3])->avg(fn ($v, $k) => $k)", None),
     ("collect([['id' => 1]])->filter('id')", None),
+    // forPage() starts at the first item for a page before it, and goes back with a negative size.
+    ("collect([1, 2, 3])->forPage(-1, 2)", Some("[1,2]")),
+    ("collect([1, 2, 3])->forPage(3, -1)", Some("[1,2]")),
+    ("collect([1, 2, 3, 4])->forPage(-1, -2)", Some("[]")),
+    ("collect([1, 2, 3])->forPage(2, 2)", Some(r#"{"2":3}"#)),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.

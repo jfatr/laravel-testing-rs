@@ -2806,7 +2806,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             items.iter().try_fold(rest.first().cloned().unwrap_or(Null), |carry, (key, item)| invoke(function, vec![carry, item.clone(), key.clone()]))?
         }
         ("chunk", [Int(size)]) if *size > 0 => listed(items.chunks(*size as usize).map(|chunk| Array(chunk.to_vec()))),
-        ("forPage", [Int(page), Int(size)]) => php("array_slice", vec![whole(), Int((page - 1).max(0) * size), Int(*size), Bool(true)])?,
+        ("forPage", [Int(page), Int(size)]) => php("array_slice", vec![whole(), Int(((page - 1) * size).max(0)), Int(*size), Bool(true)])?,
         ("nth", [Int(step), rest @ ..]) if *step > 0 && rest.len() <= 1 => {
             let from = rest.first().map_or(Ok(0), int_of)?;
             listed(items.iter().skip(usize::try_from(from)?).step_by(*step as usize).map(|(_, item)| item.clone()))
