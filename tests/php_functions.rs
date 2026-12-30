@@ -1092,6 +1092,11 @@ fn laravel_values_answer_as_theirs() {
             "(function () { $f = fn ($a) => once(fn () => $a . random_int(1, 1000000000)); return json_encode([$f(1) === $f(1), $f(1) === $f(2)]); })()",
             "[true,false]",
         ),
+        // A variable taken by reference keeps what the last call left in it.
+        (
+            "(function () { $n = 0; $f = function () use (&$n) { $n++; return $n; }; $g = function () use ($n) { $n++; return $n; }; return json_encode([$f(), $f(), $g(), $g()]); })()",
+            "[1,2,1,1]",
+        ),
         (
             "json_encode(collect([3, 4, 5])->search(fn ($n) => $n > 3))",
             "1",
@@ -1800,7 +1805,7 @@ fn the_text_of_a_page_is_the_one_that_laravel_sees() {
 fn the_entities_of_a_page_decode_as_in_php() {
     let parts = [
         "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#039;", "&#x41;", "&#X41;", "&#65;", "&#0;", "&#1;",
-        "&#128;", "&#x110000;", "&#13;", "&#9;", "&nbsp;", "&copy;", "&euro;", "&bogus;", "&", ";", "#", "a", "é", " ",
+        "&#128;", "&#x110000;", "&#13;", "&#9;", "&nbsp;", "&copy;", "&euro;", "&rarr;", "&Rarr;", "&thinsp;", "&bogus;", "&", ";", "#", "a", "é", " ",
         "&#", "&#x", "amp;",
     ];
     let mut random = Random(0x7e11_ab1e);

@@ -210,6 +210,17 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("substr_count", [whole, part]) if *part != self::text("") => Int(string(whole)?.matches(&string(part)?).count() as i64),
         ("offsetValue", [target, key]) if response_of(target).is_some() => descend(response_of(target).ok_or("a response")?.json(), &string(key)?),
+        ("offsetValue", [target, key]) if array_object(target).is_some() => entry(&array_object(target).unwrap_or(Null), key)?.cloned().unwrap_or(Null),
+        // `$seen[] = $value` of an ArrayObject changes the object that all have.
+        ("withItem", [target, Array(keys), value]) if array_object(target).is_some() && keys.len() <= 1 => {
+            let mut storage = array_object(target).unwrap_or(Null);
+            match keys.first() {
+                Some((_, key)) => put_key(&mut storage, key.clone(), value.clone())?,
+                None => append(&mut storage, value.clone())?,
+            }
+            super::rust_backend::set_property(target, "storage", storage);
+            target.clone()
+        }
         ("offsetValue", [target @ Array(_), key]) => target.plain_entry(key).cloned().unwrap_or(Null),
         // $this->app['auth'], the same as auth().
         ("offsetValue", [target @ Object(_), Text(key)]) if *key == b"auth" && plain_object(target).is_some_and(|(class, _)| class == APPLICATION) => object(AUTH, Vec::new()),
@@ -1227,7 +1238,8 @@ fn tell_listeners(sql: &str, time: f64, connection: &str) -> std::result::Result
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         // Its bindings are of Rust: a listener that reads them needs PHP.
         let event = vec![("sql".into(), text(&sql)), ("bindings".into(), object("the bindings of a query", Vec::new())), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
-        invoke(&listener, vec![object("Illuminate\\Database\\Events\\QueryExecuted", event)]).map_err(|error| match error.downcast_ref::<ServiceException>() {
+        let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
+        catching(|| invoke(&listener, vec![event])).map_err(|error| match error.downcast_ref::<ServiceException>() {
             Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
             None => error.to_string(),
         })?;

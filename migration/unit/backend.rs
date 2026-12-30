@@ -4787,6 +4787,8 @@ pub mod rust_backend {
         Skipped,
         /// The statements of `function () { ... }`: the value of its `return`, or null.
         Block(Vec<Stmt>),
+        /// The body of a function with `use (&$count)`: the next call starts from what this one leaves in those.
+        Keeping(Vec<String>, Box<Expr>),
         /// `$value instanceof $class`.
         InstanceOf(Box<Expr>, Box<Expr>),
         /// `new class (...) { ... }`: the class by its place in language::CLASSES, and its arguments.
@@ -5225,11 +5227,15 @@ pub mod rust_backend {
         // function (Type $a) use ($b): Type { statements }, after `function`.
         fn function(&mut self) -> std::result::Result<Expr, String> {
             let Expr::Lambda(params, _) = self.lambda_head()? else { unreachable!() };
+            let mut kept = Vec::new();
             if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("use")) {
                 // Captured variables: every variable of the step is in reach already.
                 self.at += 1;
                 self.expect("(")?;
                 while !self.eat(")") {
+                    if let (Some(Token::Symbol("&")), Some(Token::Variable(name))) = (self.tokens.get(self.at), self.tokens.get(self.at + 1)) {
+                        kept.push(name.clone());
+                    }
                     self.at += 1;
                     if self.peek().is_none() {
                         return Err("an unclosed use (".into());
@@ -5242,7 +5248,8 @@ pub mod rust_backend {
                     _ => return Err("a function without a body".into()),
                 }
             }
-            Ok(Expr::Lambda(params, Box::new(Expr::Block(self.block()?))))
+            let body = Expr::Block(self.block()?);
+            Ok(Expr::Lambda(params, Box::new(if kept.is_empty() { body } else { Expr::Keeping(kept, Box::new(body)) })))
         }
 
         fn expression(&mut self, level: u8) -> std::result::Result<Expr, String> {
@@ -5322,6 +5329,12 @@ pub mod rust_backend {
                 }
                 // $tool::class, the class of an object.
                 if matches!(self.peek(), Some(Token::Symbol("::"))) && matches!(self.tokens.get(self.at + 1), Some(Token::Name(word)) if word == "class") {
+                    self.at += 2;
+                    expression = Expr::Call("get_class".into(), vec![expression]);
+                    continue;
+                }
+                // `$record->notification::class`: the class of the object.
+                if matches!(expression, Expr::Property(..)) && matches!(self.peek(), Some(Token::Symbol("::"))) && matches!(self.tokens.get(self.at + 1), Some(Token::Name(word)) if word == "class") {
                     self.at += 2;
                     expression = Expr::Call("get_class".into(), vec![expression]);
                     continue;
@@ -5780,6 +5793,7 @@ pub mod rust_backend {
                 }
                 collect_variables(c, names);
             }
+            Expr::Keeping(_, body) => collect_variables(body, names),
             Expr::Block(statements) => {
                 for statement in statements {
                     match statement {
@@ -5837,6 +5851,9 @@ pub mod rust_backend {
     }
 
     fn assigned_variables(expression: &Expr, names: &mut Vec<String>) {
+        if let Expr::Keeping(_, body) = expression {
+            return assigned_variables(body, names);
+        }
         let Expr::Block(statements) = expression else { return };
         let mut target = |target: &Expr, names: &mut Vec<String>| {
             let mut found = Vec::new();
@@ -6393,6 +6410,7 @@ pub mod rust_backend {
                         (false, _) => self.eval(otherwise)?,
                     }
                 }
+                Expr::Keeping(_, body) => self.eval(body)?,
                 Expr::Block(statements) => match self.run(statements)? {
                     Flow::Return(value) => value,
                     _ => Null,
@@ -7045,6 +7063,14 @@ pub mod rust_backend {
         })
     }
 
+    /// A list that a function of the test gives: the items of a collection that it made in Rust.
+    fn unwrapped(value: Value) -> Value {
+        #[cfg(rust_data)]
+        return data::objects::opened(&value);
+        #[cfg(not(rust_data))]
+        value
+    }
+
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
@@ -7078,7 +7104,19 @@ pub mod rust_backend {
         }
         locals.extend(closure.captured.iter().cloned());
         let mut scope = Scope { locals };
-        let value = scope.eval(&closure.body)?;
+        let value = scope.eval(&closure.body);
+        if let Expr::Keeping(kept, _) = &closure.body {
+            STATE.with_borrow_mut(|state| {
+                let Some(Closure { captured, .. }) = state.closures.get_mut(index) else { return };
+                for (name, value) in scope.locals.iter().filter(|(name, _)| kept.contains(name)) {
+                    match captured.iter_mut().find(|(known, _)| known == name) {
+                        Some((_, slot)) => *slot = value.clone(),
+                        None => captured.push((name.clone(), value.clone())),
+                    }
+                }
+            });
+        }
+        let value = value?;
         #[cfg(rust_data)]
         data::objects::answered(Some(&closure.body), &value);
         let first = closure.params.first().and_then(|param| scope.locals.iter().find(|(name, _)| *name == param.name)).map(|(_, value)| value.clone());
@@ -10859,7 +10897,7 @@ pub mod rust_backend {
             ("flatMap", [Callback(_)]) => {
                 let mut found = Vec::new();
                 for entry in items {
-                    found.extend(array_items(part(chosen, entry)?).into_iter().map(|(_, item)| item));
+                    found.extend(array_items(unwrapped(part(chosen, entry)?)).into_iter().map(|(_, item)| item));
                 }
                 listed(found)
             }

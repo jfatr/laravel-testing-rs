@@ -860,6 +860,16 @@ $rust .= "];\n\n/// What the methods of the models and the enums say that they g
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
 $rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceReturns($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
+$rust .= "];\n\n/// The first values of the properties that a trait gives to the test case, as JSON.\npub static TRAIT_PROPERTIES: &[(&str, &str, &str)] = &[\n";
+foreach ($testClasses as $class => $file) {
+    if (!trait_exists($class)) continue;
+    $trait = new ReflectionClass($class);
+    foreach ($trait->getDefaultProperties() as $name => $value) {
+        if ($trait->getProperty($name)->isStatic() || !$trait->getProperty($name)->hasDefaultValue() || !plainValue($value)) continue;
+        $json = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION);
+        if ($json !== false) $rust .= '    ('.rustString($class).', '.rustString($name).', '.rustString($json)."),\n";
+    }
+}
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";

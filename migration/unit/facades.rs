@@ -895,7 +895,7 @@ fn before_executing(function: &Value) -> Result<()> {
             let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
             // Its bindings are of Rust: a function that reads them needs PHP.
             let sql = text(&as_built(&sql));
-            data::objects::aside(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection])).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
+            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection]))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
                 Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
                 None => error.to_string(),
             })

@@ -3663,6 +3663,29 @@ pub mod objects {
         }
     }
 
+    /// Whether the items of a list are texts whatever they were read from: `->map->value->all()`,
+    /// `->map(fn ($row) => $row->created_at->format('H:i'))->all()`, or a function of the test that gives that.
+    fn gives_texts(expression: &super::super::Expr) -> bool {
+        use super::super::{Expr, Stmt};
+        let text_of = |name: &str| TEXTS.contains(&name);
+        match expression {
+            Expr::Method(list, name, args, _) if args.is_empty() && matches!(name.as_str(), "all" | "values" | "toArray") => gives_texts(list),
+            Expr::Method(_, name, args, _) if name == "map" => match args.as_slice() {
+                [Expr::Lambda(_, body)] => matches!(&**body, Expr::Method(_, read, ..) if text_of(read)),
+                _ => false,
+            },
+            Expr::Property(proxy, name, false) if matches!(name.as_str(), "value" | "name") => matches!(&**proxy, Expr::Property(_, map, false) if map == "map"),
+            Expr::Call(name, _) => match super::super::php_function(name) {
+                Ok(Some(function)) => match &function.body {
+                    Expr::Block(statements) => matches!(statements.as_slice(), [Stmt::Return(Some(given))] if gives_texts(given)),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn kind_of(expression: &super::super::Expr, value: &Value) -> Option<Kind> {
         use super::super::Expr;
         let last = || LAST.with_borrow(Clone::clone);
@@ -3806,7 +3829,7 @@ pub mod objects {
                     }
                     return Ok(Array(items));
                 }
-                if items.iter().any(|(_, item)| seen(item)) {
+                if !gives_texts(expression) && items.iter().any(|(_, item)| seen(item)) {
                     return Err("needs PHP (an array of dates or of cases of an enum)".into());
                 }
                 match kind {
