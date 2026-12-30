@@ -9052,7 +9052,8 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         if let Some((class, properties)) = plain_object(target) {
-            if class == HANDLED {
+            // One that the test made with Request::create() has no path of its own: steps::method_of has it.
+            if class == HANDLED && properties.iter().any(|(name, _)| name == "path") {
                 return handled_method(&properties, name, &args);
             }
             if class == URI {
