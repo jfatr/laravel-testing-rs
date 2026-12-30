@@ -785,11 +785,11 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
 }
 
 fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Result<Value> {
-    let Some((key, rest)) = keys.split_first() else { return Ok(if over || *target == Null { value.clone() } else { target.clone() }) };
+    let Some((key, rest)) = keys.split_first() else { return Ok(if over { value.clone() } else { target.clone() }) };
     if matches!(target, Object(_)) {
         return Err("data_set() of an object".into());
     }
-    let mut after = if matches!(target, Array(_)) { target.clone() } else if over || *target == Null { Array(Vec::new()) } else { return Ok(target.clone()) };
+    let mut after = if matches!(target, Array(_)) { target.clone() } else { Array(Vec::new()) };
     if *key == text("*") {
         let Array(items) = &mut after else { unreachable!() };
         for (_, item) in items.iter_mut() {
@@ -797,11 +797,15 @@ fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Resul
         }
         return Ok(after);
     }
+    // data_fill() makes an array of what is none, and leaves it empty.
+    if !over && rest.is_empty() && !matches!(target, Array(_)) {
+        return Ok(after);
+    }
     let found = entry(&after, key)?.cloned();
     let inner = match (&found, rest.is_empty()) {
         (Some(found), true) if !over => found.clone(),
         (_, true) => value.clone(),
-        (found, false) => with_path(found.as_ref().unwrap_or(&Null), rest, value, over)?,
+        (found, false) => with_path(found.as_ref().unwrap_or(&if matches!(target, Array(_)) { Array(Vec::new()) } else { Null }), rest, value, over)?,
     };
     put_key(&mut after, key.clone(), inner)?;
     Ok(after)
@@ -2152,6 +2156,9 @@ fn blank(value: &Value) -> Result<bool> {
 /// A static method of Laravel's helpers that needs no application.
 pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let has = |target: &Value, path: &Value| -> Result<bool> {
+        if !matches!(path, Int(_) | Text(_)) {
+            return Err(format!("needs PHP (the key {} of an array)", shown(path)).into());
+        }
         let whole = array_key(path)?;
         if target.plain_entry(&whole).is_some() {
             return Ok(true);
@@ -2165,7 +2172,12 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         Ok(true)
     };
-    let listed_keys = |keys: &Value| if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
+    // As `(array) $keys` reads them.
+    let listed_keys = |keys: &Value| match keys {
+        Array(keys) => keys.iter().map(|(_, key)| key.clone()).collect(),
+        Null => Vec::new(),
+        key => vec![key.clone()],
+    };
     Ok(Some(match (class, name, args) {
         ("Arr", "has", [target @ Array(items), keys]) => {
             let keys = listed_keys(keys);
@@ -2175,13 +2187,22 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             Bool(keys.iter().try_fold(true, |all, key| -> Result<bool> { Ok(all && has(target, key)?) })?)
         }
         ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(listed_keys(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
-        ("Arr", "except", [target @ Array(_), keys]) => listed_keys(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
+        ("Arr", "except", [target @ Array(_), keys]) => listed_keys(keys).iter().try_fold(target.clone(), |target, key| match key {
+            Int(_) | Text(_) => forgotten(&target, &string(key)?),
+            key => Err(format!("needs PHP (except() with the key {})", shown(key)).into()),
+        })?,
         ("Arr", "only", [Array(items), keys]) => {
-            let keys = listed_keys(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+            let keys = listed_keys(keys);
+            // array_flip() leaves out the others with a warning, which Laravel throws.
+            if let Some(key) = keys.iter().find(|key| !matches!(key, Int(_) | Text(_))) {
+                return Err(format!("needs PHP (only() with the key {})", shown(key)).into());
+            }
+            let keys = keys.iter().map(array_key).collect::<Result<Vec<_>>>()?;
             Array(items.iter().filter(|(key, _)| keys.contains(key)).cloned().collect())
         }
+        ("Arr", "get", [Array(_), Null, rest @ ..]) if rest.len() <= 1 => args[0].clone(),
         ("Arr", "get", [target, path, rest @ ..]) if rest.len() <= 1 => {
-            if *path != Null && matches!(target, Array(_)) && has(target, path)? {
+            if matches!(target, Array(_)) && has(target, path)? {
                 let whole = array_key(path)?;
                 return match target.plain_entry(&whole) {
                     Some(found) => Ok(Some(found.clone())),
@@ -2861,11 +2882,13 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
         },
         ("hasAny", [keys]) => {
             let keys = if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
+            let keys: Vec<Value> = keys.iter().map(array_key).collect::<Result<_>>()?;
             Bool(items.iter().any(|(key, _)| keys.contains(key)))
         }
         ("has", keys) if !keys.is_empty() => {
             let keys = keys.iter().flat_map(|key| if let Array(keys) = key { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![key.clone()] });
-            Bool(keys.into_iter().all(|key| items.iter().any(|(known, _)| *known == key)))
+            let keys: Vec<Value> = keys.map(|key| array_key(&key)).collect::<Result<_>>()?;
+            Bool(keys.iter().all(|key| items.iter().any(|(known, _)| known == key)))
         }
         ("mapToGroups", [function @ Callback(_)]) => {
             let mut found: Vec<(Value, Vec<Value>)> = Vec::new();

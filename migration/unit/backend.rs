@@ -7850,8 +7850,11 @@ pub mod rust_backend {
                 let set = string(set)?;
                 Text(crate::trim_bytes(name, &value.clone().concat_bytes()?, set.as_bytes()).to_vec())
             }
+            ("data_get", [target, Null, rest @ ..]) if rest.len() <= 1 => target.clone(),
             ("data_get", [target, path, rest @ ..]) if rest.len() <= 1 => match model_path(target, &string(path)?.split('.').collect::<Vec<_>>())? {
-                Null => rest.first().cloned().unwrap_or(Null),
+                // The default is for what isn't there: a null that is there stays.
+                Null if rest.iter().all(|default| *default == Null) || matches!(target, Array(_)) && language::static_call("Arr", "has", &[target.clone(), path.clone()])? == Some(Bool(true)) => Null,
+                Null => language::function("value", rest)?.unwrap_or(Null),
                 found => found,
             },
             ("crc32", [value]) => Int(i64::from(crc32(&value.clone().concat_bytes()?))),
@@ -11223,18 +11226,21 @@ pub mod rust_backend {
             ("implode" | "join", [glue]) if !matches!(glue, Callback(_)) => text(&items.iter().map(|(_, item)| string(item)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("implode", [path, glue]) => text(&items.iter().map(|entry| string(&part(Some(path), entry)?)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("reverse", []) => Array(items.iter().rev().cloned().collect()),
-            ("flip", []) => keyed(items.iter().map(|(key, item)| (item.clone(), key.clone())).collect())?,
+            ("flip", []) => {
+                // PHP leaves out the others with a warning, which Laravel throws.
+                if let Some((_, item)) = items.iter().find(|(_, item)| !matches!(item, Int(_) | Text(_))) {
+                    return Err(format!("needs PHP (->flip() of {})", shown(item)).into());
+                }
+                keyed(items.iter().map(|(key, item)| (item.clone(), key.clone())).collect())?
+            }
             ("take" | "skip", [Int(count)]) if *count >= 0 => {
                 let at = (*count as usize).min(items.len());
                 Array(if name == "take" { items[..at].to_vec() } else { items[at..].to_vec() })
             }
-            ("only", [keys]) => {
-                let keys = whole(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
-                Array(kept(&|(key, _)| Ok(keys.contains(&array_key(key)?)))?)
-            }
-            ("except", [keys]) => {
-                let keys = whole(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
-                Array(kept(&|(key, _)| Ok(!keys.contains(&array_key(key)?)))?)
+            ("only" | "except", [Null]) => Array(items.to_vec()),
+            ("only" | "except", [keys]) => {
+                let items = items.iter().map(|(key, item)| Ok((array_key(key)?, item.clone()))).collect::<Result<_>>()?;
+                return language::static_call("Arr", name, &[Array(items), keys.clone()]);
             }
             ("diff", [others]) => {
                 let others = whole(others);
