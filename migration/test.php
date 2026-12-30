@@ -243,7 +243,7 @@ SOURCE;
         $driver = <<<'RUST'
 use std::future::Future;
 struct TestApp;
-struct Page;
+pub struct Page;
 #[derive(Clone)]
 struct Driver;
 impl TestApp {
@@ -262,6 +262,9 @@ impl Page {
     }
     async fn click(&self, target:&str) { assert_eq!(target,"internal:role=button[name=\"Search\"i]"); }
     fn url(&self) -> String { "/shop?tab=1".into() }
+}
+mod laravel_testing {
+    pub fn starting() -> usize { 0 }
 }
 mod tokio {
     pub mod time { pub async fn sleep(_:std::time::Duration) { panic!("unexpected wait"); } }

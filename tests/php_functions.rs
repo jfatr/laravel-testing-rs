@@ -1140,7 +1140,8 @@ fn the_evaluator_gives_what_php_gives() {
     let cases = setting("PHP_FUNCTIONS_CASES", 800);
     let mut random = Random(setting("PHP_FUNCTIONS_SEED", 0x9e37_79b9_7f4a_7c15).max(1));
     let mut php = Command::new("php")
-        .args(["-n", "-r", PHP])
+        .args(PHP_SETTINGS)
+        .args(["-r", PHP])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1268,7 +1269,8 @@ fn dates_are_what_php_gives() {
     // Not a guess: a letter without an answer needs PHP.
     assert!(rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]).is_err());
     let output = Command::new("php")
-        .args(["-n", "-r", &format!("{code} echo implode(\"\\n\",$out);")])
+        .args(PHP_SETTINGS)
+        .args(["-r", &format!("{code} echo implode(\"\\n\",$out);")])
         .output()
         .unwrap();
     let rust: Vec<String> = rust
@@ -1593,10 +1595,23 @@ mod events_of_models {
         assert!(error.contains("needs PHP"), "{error}");
     }
 }
+/// The settings of a PHP without php.ini, which `-n` would give without mbstring and ctype where they are shared.
+const PHP_SETTINGS: [&str; 8] = [
+    "-d",
+    "precision=14",
+    "-d",
+    "serialize_precision=-1",
+    "-d",
+    "date.timezone=UTC",
+    "-d",
+    "display_errors=1",
+];
+
 /// What PHP prints for each line that it reads.
 fn php_lines(code: &str, lines: &[String]) -> Vec<String> {
     let mut php = Command::new("php")
-        .args(["-n", "-r", code])
+        .args(PHP_SETTINGS)
+        .args(["-r", code])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
