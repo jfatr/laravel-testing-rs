@@ -144,7 +144,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         if (!$query->limit) $query->reorder();
         $query->grammar = new Illuminate\Database\Query\Grammars\PostgresGrammar($query->getConnection());
         $query->columns = [$related->getQualifiedKeyName()];
-        $sql = $query->toSql();
+        $sql = TenantTables::sql($query->toSql());
         $values = [];
         foreach ($query->getBindings() as $value) {
             if ($value instanceof BackedEnum) $value = $value->value;
@@ -159,7 +159,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $serialized = $polymorph = $morphClasses = [];
+$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $serialized = $polymorph = $morphClasses = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -263,6 +263,10 @@ foreach (array_unique($classes) as $class) {
             $query = $relation->getQuery()->getQuery();
             if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
             if ($relation instanceof R\BelongsToMany) $pivots[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getPivotAccessor()).', '.$names([$relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), ...$relation->getPivotColumns()]).', '.rust($relation->getPivotClass() === R\Pivot::class ? '' : $relation->getPivotClass()).'),';
+            // The rows of its pivot, for attach() and sync(): also those of a trait or of a package, and the polymorphic ones.
+            if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
+                $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
+            ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
             if (!$query->wheres && !$query->orders && !$query->limit && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
@@ -432,6 +436,47 @@ foreach (array_unique(array_filter(array_map(static fn (string $class): ?string 
     $path = $place['search_path'] ?? $place['schema'] ?? [];
     $places[] = '    ('.rust($name).', &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).']),';
 }
+// The package of tenants: how each one's tables and configuration are found.
+$tenancy = $virtual = [];
+$tenantModel = config('tenancy.models.tenant');
+if (is_string($tenantModel) && class_exists($tenantModel)) {
+    $manager = (string) config('tenancy.database.managers.pgsql');
+    $central = config('database.connections.'.config('tenancy.database.central_connection', config('database.default')));
+    $path = $central['search_path'] ?? $central['schema'] ?? 'public';
+    $settings = [];
+    // The names of the bootstrapper and of the feature that did it before.
+    foreach ([['Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper', 'tenancy.bootstrappers'], ['Stancl\\Tenancy\\Features\\TenantConfig', 'tenancy.features']] as [$class, $listed])
+        if (in_array($class, (array) config($listed), true) && class_exists($class)) $settings += $class::$storageToConfigMap;
+    // Whether the database of a tenant is made with it: the job may be in a pipeline.
+    $creates = false;
+    foreach (app('events')->getRawListeners()['Stancl\\Tenancy\\Events\\TenantCreated'] ?? [] as $listener) {
+        $jobs = $listener instanceof Closure ? (new ReflectionFunction($listener))->getClosureThis() ?? (new ReflectionFunction($listener))->getStaticVariables() : $listener;
+        $creates = $creates || str_contains(print_r($jobs, true), 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
+    }
+    $tenancy[] = '    Tenancy { model: '.rust($tenantModel).', prefix: '.rust((string) config('tenancy.database.prefix')).', suffix: '.rust((string) config('tenancy.database.suffix')).', schemas: '.(str_ends_with($manager, 'PostgreSQLSchemaManager') ? 'true' : 'false').', creates: '.($creates ? 'true' : 'false')
+        .', central: &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).'], config: &['.implode(', ', array_map(static fn ($column, $keys) => '('.rust($column).', &['.implode(', ', array_map(rust(...), (array) $keys)).'])', array_keys($settings), $settings)).'] },';
+}
+// The models that keep the columns that their table lacks in one of JSON.
+foreach (array_keys($facts) as $class)
+    if (in_array('Stancl\\VirtualColumn\\VirtualColumn', class_uses_recursive($class), true)) $virtual[] = '    ('.rust($class).', '.rust($class::getDataColumn()).', &['.implode(', ', array_map(rust(...), $class::getCustomColumns())).']),';
+// The package of roles: its models, and the guards of each class with them.
+$guarded = $roles = [];
+if (class_exists('Spatie\\Permission\\Guard') && !config('permission.teams') && !config('permission.enable_wildcard_permission') && !config('permission.events_enabled')) {
+    $roles[] = '    ('.rust(config('permission.models.permission')).', '.rust(config('permission.models.role')).'),';
+    foreach (array_keys($facts) as $class)
+        if (method_exists($class, 'givePermissionTo') || method_exists($class, 'assignRole')) $guarded[] = '    ('.rust($class).', '.rust(Spatie\Permission\Guard::getDefaultName($class)).', &['.implode(', ', array_map(rust(...), Spatie\Permission\Guard::getNames($class)->all())).']),';
+}
+// The package of features: its table, and the features that are classes.
+$pennant = $features = [];
+if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && $store['driver'] === 'database') {
+    $morphs = (fn () => $this->useMorphMap)->call(app('Laravel\\Pennant\\FeatureManager'));
+    $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
+    if (is_dir("$root/app/Features")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/app/Features", FilesystemIterator::SKIP_DOTS)) as $file) {
+        $class = 'App\\'.str_replace('/', '\\', substr((string) $file, strlen($root.'/app/'), -4));
+        if ($file->getExtension() !== 'php' || !class_exists($class) || !(new ReflectionClass($class))->isInstantiable() || !method_exists($class, 'resolve') && !method_exists($class, '__invoke')) continue;
+        $features[] = '    ('.rust($class).', '.rust((new ReflectionClass($class))->getDefaultProperties()['name'] ?? $class).', '.(method_exists($class, 'before') ? 'true' : 'false').'),';
+    }
+}
 file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`: the configuration of the application in PHP that its tests' data reads.\n".
     '/// Where its code is: its tests read files of it.
 '.'pub static ROOT: &str = '.rust($root).";\n".
@@ -450,11 +495,18 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
     "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
     "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column) and the orders.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)])] = &[\n".implode("\n", $nested)."\n];\n\n".
+    "/// The rows of the pivot of each relation of many to many, as a model has its own, and the column and the name of the model's class in a polymorphic one.\n#[allow(clippy::type_complexity)]\npub static JOINED: &[(&str, (&str, &str, &str, &str, &str, &str, &str, &str, bool), &str, &str)] = &[\n".implode("\n", $joined)."\n];\n\n".
+    "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
+    "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".
+    "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
+    "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".
+    "/// The table of the features, and whether it names a model by the morph map.\npub static PENNANT: &[(&str, bool)] = &[\n".implode("\n", $pennant)."\n];\n\n".
+    "/// The features that are classes: class, name, whether it has a before().\npub static FEATURES: &[(&str, &str, bool)] = &[\n".implode("\n", $features)."\n];\n\n".
     "/// What the pivot of a relation of many to many has: class, relation, the name of the pivot, its columns and its class when it has one.\npub static PIVOTS: &[(&str, &str, &str, &[&str], &str)] = &[\n".implode("\n", $pivots)."\n];\n\n".
     "/// What the arrays of a model leave out, keep and add: class, hidden, visible, appended.\npub static SERIALIZED: &[(&str, &[&str], &[&str], &[&str])] = &[\n".implode("\n", $serialized)."\n];\n\n".
     "/// The polymorphic ones: class, name, the class that they give, the column of the type and its value, the column of the key, the own key.\npub static MORPHS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[\n".implode("\n", $polymorph)."\n];\n\n".
     "/// What a polymorphic column has for each model.\npub static MORPH_CLASSES: &[(&str, &str)] = &[\n".implode("\n", $morphClasses)."\n];\n\n".
-    "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_keys($fact['states']))), array_keys($facts), $facts))."];\n\n".
+    "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_filter(array_keys($fact['states']), static fn ($name) => !method_exists(Illuminate\Database\Eloquent\Factories\Factory::class, (string) $name)))), array_keys($facts), $facts))."];\n\n".
     "/// What Laravel guesses a relation to each model is called: class, of many, of one.\npub static NAMES: &[(&str, &str, &str)] = &[\n".implode('', array_map(static fn ($class) => '    ('.rust($class).', '.rust(Str::camel(Str::plural(class_basename($class)))).', '.rust(Str::camel(class_basename($class)))."),\n", array_keys($facts)))."];\n\n".
     "/// Accessors, which read what no column has: class, name.\npub static ACCESSORS: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", $fact['accessors'])), array_keys($facts), $facts))."];\n");
 file_put_contents("$output/facts.json", json_encode(['models' => $facts, 'test_case' => $setup, 'around' => $around], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n");

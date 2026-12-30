@@ -30,7 +30,7 @@ pub mod browser_data {
 
     /// Where the URLs of the application in PHP start in its tests.
     pub fn origin() -> String {
-        crate::app_facts::URL.trim_end_matches('/').to_owned()
+        rust_backend::forced_root().unwrap_or_else(|| crate::app_facts::URL.trim_end_matches('/').to_owned())
     }
 
     pub fn unlike(_: String) {}

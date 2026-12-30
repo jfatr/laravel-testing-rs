@@ -1185,6 +1185,8 @@ thread_local! {
     static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // A throws() mismatch belongs to the step that raised the PHP exception.
     pub static THROWN_AT: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
+    /// Why an exception that a test expects doesn't show, when the application answers with one instead of throwing it.
+    pub static UNSHOWN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     // Where the case raised its last error or failed its assertion, for the batch runner's report.
     pub static PLACE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -1391,7 +1393,11 @@ pub fn checked_exception(
 ) -> Result<Value> {
     let error = result
         .err()
-        .ok_or("service did not throw")?
+        .ok_or_else(|| {
+            UNSHOWN
+                .take()
+                .unwrap_or_else(|| "service did not throw".into())
+        })?
         .downcast::<ServiceException>()?;
     assert!(
         error.classes.check("toContain", &class)?,

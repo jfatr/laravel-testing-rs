@@ -799,11 +799,20 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Http", "preventStrayRequests", _) if held(|held| held.strays) => return Err("needs PHP (Http::preventStrayRequests() after Embeddings::fake() or Event::fake())".into()),
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
+        ("URL", "forceRootUrl", [root]) if cfg!(not(php_application)) && !crate::browser_data::PAGE => {
+            super::rust_backend::force_root(if *root == Null { None } else { Some(string(root)?) }.as_deref());
+            Null
+        }
         ("Session", ..) => session(name, args)?,
         ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
         ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
         ("Password", "broker", []) => object(BROKER, Vec::new()),
         ("Password", "createToken", [user]) => reset_token(user)?,
+        // The lines of a package have a name before theirs.
+        ("Lang", "hasForLocale" | "has", [key, rest @ ..]) if !string(key)?.contains("::") => {
+            let locale = rest.first().filter(|locale| **locale != Null).map(string).transpose()?;
+            Bool(super::rust_backend::has_line(&string(key)?, locale.as_deref(), name == "has" && rest.get(1).is_none_or(Value::truthy)))
+        }
         ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
         ("Http", "failedConnection", []) => object(FAILED_CONNECTION, Vec::new()),
         // Its bindings have the types that PHP gives them: a statement with some needs PHP.

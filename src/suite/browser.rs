@@ -49,7 +49,7 @@ fn tests() -> Vec<String> {
 }
 
 /// What the runtime of both crates is made of.
-const RUNTIME: [(&str, &str); 17] = [
+const RUNTIME: [(&str, &str); 21] = [
     ("runtime.rs", "unit/runtime.rs"),
     ("testing.rs", "unit/testing.rs"),
     ("backend.rs", "unit/backend.rs"),
@@ -60,6 +60,10 @@ const RUNTIME: [(&str, &str); 17] = [
     ("facades.rs", "unit/facades.rs"),
     ("forms.rs", "unit/forms.rs"),
     ("events.rs", "unit/events.rs"),
+    ("tenancy.rs", "unit/tenancy.rs"),
+    ("packages.rs", "unit/packages.rs"),
+    ("seeders.rs", "unit/seeders.rs"),
+    ("shared.rs", "unit/shared.rs"),
     ("answers.rs", "unit/answers.rs"),
     ("browser.rs", "unit/browser.rs"),
     ("inputs.rs", "unit/inputs.rs"),
@@ -573,6 +577,10 @@ impl<'a> Project<'a> {
             "facades.rs",
             "forms.rs",
             "events.rs",
+            "tenancy.rs",
+            "packages.rs",
+            "seeders.rs",
+            "shared.rs",
             "answers.rs",
             "cases.rs",
         ] {
@@ -1187,6 +1195,10 @@ impl<'a> Project<'a> {
             "facades.rs",
             "forms.rs",
             "events.rs",
+            "tenancy.rs",
+            "packages.rs",
+            "seeders.rs",
+            "shared.rs",
             "answers.rs",
             "data.rs",
         ] {
