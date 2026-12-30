@@ -6237,6 +6237,31 @@ pub mod rust_backend {
             Ok(args)
         }
 
+        /// The items of an array up to its end. `skips`: `[, $second] = $pair` has an element that nobody takes.
+        fn items(&mut self, end: &str, skips: bool) -> std::result::Result<Expr, String> {
+            // `['net' => $net = 5, 'total' => $net]`: an element that names its value.
+            let item = if end == "]" { Self::assignment } else { Self::ternary };
+            let mut items = Vec::new();
+            while !self.eat(end) {
+                if skips && self.eat(",") {
+                    items.push((None, Expr::Skipped, false));
+                    continue;
+                }
+                let spread = self.eat("...");
+                let first = item(self)?;
+                if !spread && self.eat("=>") {
+                    items.push((Some(first), item(self)?, false));
+                } else {
+                    items.push((None, first, spread));
+                }
+                if !self.eat(",") {
+                    self.expect(end)?;
+                    break;
+                }
+            }
+            Ok(Expr::Array(items))
+        }
+
         fn primary(&mut self) -> std::result::Result<Expr, String> {
             let token = self.peek().cloned().ok_or("an incomplete expression")?;
             self.at += 1;
@@ -6259,29 +6284,7 @@ pub mod rust_backend {
                     self.expect(")")?;
                     inner
                 }
-                Token::Symbol("[") => {
-                    let mut items = Vec::new();
-                    while !self.eat("]") {
-                        // `[, $second] = $pair`: an element that nobody takes.
-                        if self.eat(",") {
-                            items.push((None, Expr::Skipped, false));
-                            continue;
-                        }
-                        let spread = self.eat("...");
-                        // `['net' => $net = 5, 'total' => $net]`: an element that names its value.
-                        let first = self.assignment()?;
-                        if !spread && self.eat("=>") {
-                            items.push((Some(first), self.assignment()?, false));
-                        } else {
-                            items.push((None, first, spread));
-                        }
-                        if !self.eat(",") {
-                            self.expect("]")?;
-                            break;
-                        }
-                    }
-                    Expr::Array(items)
-                }
+                Token::Symbol("[") => self.items("]", true)?,
                 Token::Name(name) => match name.to_ascii_lowercase().as_str() {
                     "true" => Expr::Literal(Bool(true)),
                     "false" => Expr::Literal(Bool(false)),
@@ -6298,25 +6301,7 @@ pub mod rust_backend {
                     // array(1, 2) and list($a, $b), the other names of [...].
                     word @ ("array" | "list") if matches!(self.peek(), Some(Token::Symbol("("))) => {
                         self.at += 1;
-                        let mut items = Vec::new();
-                        while !self.eat(")") {
-                            if word == "list" && self.eat(",") {
-                                items.push((None, Expr::Skipped, false));
-                                continue;
-                            }
-                            let spread = self.eat("...");
-                            let first = self.ternary()?;
-                            if !spread && self.eat("=>") {
-                                items.push((Some(first), self.ternary()?, false));
-                            } else {
-                                items.push((None, first, spread));
-                            }
-                            if !self.eat(",") {
-                                self.expect(")")?;
-                                break;
-                            }
-                        }
-                        Expr::Array(items)
+                        self.items(")", word == "list")?
                     }
                     "function" if matches!(self.peek(), Some(Token::Symbol("("))) => self.function()?,
                     "new" if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("class") || word.eq_ignore_ascii_case("readonly")) => {
