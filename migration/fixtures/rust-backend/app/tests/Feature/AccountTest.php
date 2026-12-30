@@ -180,3 +180,27 @@ it('asks the rates service', function () {
 
     Http::assertSentCount(1);
 });
+
+it('sends the dates of a variable as JSON has them', function () {
+    $end = now()->setDate(2026, 1, 31)->endOfDay();
+    $dates = ['from' => $end->copy()->startOfDay(), 'to' => $end];
+
+    $this->postJson('/api/accounts', ['name' => $dates['to'], 'email' => 'ann@example.com'])
+        ->assertCreated()
+        ->assertJsonPath('name', $end->toJSON());
+    expect($end->toJSON())->toEndWith('.999999Z')
+        ->and($dates['to']->format('u'))->toBe('999999')
+        ->and($dates['from']->format('H:i:s.u'))->toBe('00:00:00.000000');
+    $this->travelTo($end);
+    expect(now()->eq($end))->toBeTrue();
+});
+
+it('compares values as PHPUnit does', function () {
+    $row = ['id' => '10', 'at' => null];
+
+    expect($row)->toEqual(['at' => 0, 'id' => 10])
+        ->and($row)->not->toEqual(['id' => '10', 'at' => []])
+        ->and([$row, ['id' => 9]])->toEqualCanonicalizing([['id' => 9], $row])
+        ->and(['a', '1'])->toEqualCanonicalizing([1, 'a'])
+        ->and([1, 1, 2])->not->toEqualCanonicalizing([1, 2, 2]);
+});

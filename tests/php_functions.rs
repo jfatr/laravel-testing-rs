@@ -1436,6 +1436,15 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // pluck() of nothing is the item.
     ("collect(['b', [1]])->pluck(null)", Some(r#"["b",[1]]"#)),
     ("collect(['a' => 2])->pluck(null)", Some("[2]")),
+    // A date that a closure, or an array that has it, changes.
+    ("(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); collect([1, 2])->each(fn ($n) => $d->addDays($n)); return $d->toDateString(); })()", None),
+    ("(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->addDays($n)->toDateString())->all(); })()", None),
+    ("(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); (function ($to) { $to->addDay(); })($d); return $d->toDateString(); })()", None),
+    ("(function () { $a = ['d' => \\Carbon\\Carbon::parse('2026-01-01')]; $a['d']->addDay(); return $a['d']->toDateString(); })()", None),
+    // Another one that it makes leaves the first as it was.
+    ("(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->copy()->addDays($n)->toDateString())->all(); })()", Some(r#"["2026-01-02","2026-01-03"]"#)),
+    ("(function () { $d = \\Carbon\\CarbonImmutable::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->addDays($n)->toDateString())->all(); })()", Some(r#"["2026-01-02","2026-01-03"]"#)),
+    ("(function () { $a = ['d' => \\Carbon\\Carbon::parse('2026-01-01')]; return $a['d']->copy()->addDay()->toDateString().$a['d']->toDateString(); })()", Some(r#""2026-01-022026-01-01""#)),
 ];
 
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.

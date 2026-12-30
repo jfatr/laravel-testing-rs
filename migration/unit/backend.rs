@@ -1389,6 +1389,9 @@ pub mod rust_backend {
         pub unhandled: bool,
         /// The arrow functions the case made values, by the id of their `Callback`.
         pub closures: Vec<Closure>,
+        /// The texts of the dates that a method changed where no variable of the step tells of it: in a closure, or in
+        /// an array or an object. With true, `$this` has it, for the rest of the case.
+        pub moved: Vec<(Value, bool)>,
         /// The plain objects of the tests' classes, by their id: class and properties.
         pub objects: Vec<(String, Vec<(String, Value)>)>,
         /// The PHP of the application the evaluator passed over (listeners, global scopes): a
@@ -1664,7 +1667,9 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         data::objects::given(&args);
         #[cfg(rust_data)]
-        let args: Vec<Value> = args.iter().map(data::objects::opened).collect();
+        let json = step == 0 && args.get(2).is_some_and(|kind| string(kind).is_ok_and(|kind| kind.starts_with("json")));
+        #[cfg(rust_data)]
+        let args: Vec<Value> = args.iter().map(|arg| if json { data::objects::in_json(arg) } else { Ok(data::objects::opened(arg)) }).collect::<Result<_>>()?;
         match step {
             0 => request(args),
             2 => {
@@ -4551,10 +4556,13 @@ pub mod rust_backend {
     }
 
     pub fn php(code: &str, args: Vec<Value>) -> Result<Value> {
+        let moved = STATE.with_borrow_mut(|state| std::mem::take(&mut state.moved));
         #[cfg(rust_data)]
-        return data::objects::aside(|| expression(code, args).map(|(_, value)| value));
+        let value = data::objects::aside(|| expression(code, args).map(|(_, value)| value));
         #[cfg(not(rust_data))]
-        expression(code, args).map(|(_, value)| value)
+        let value = expression(code, args).map(|(_, value)| value);
+        STATE.with_borrow_mut(|state| state.moved = moved);
+        value
     }
 
     /// The same for a step of the test, which gets the dates and the cases as the objects that PHP has.
@@ -4563,6 +4571,7 @@ pub mod rust_backend {
         hear()?;
         #[cfg(rust_data)]
         data::objects::begin();
+        STATE.with_borrow_mut(|state| state.moved.retain(|(_, of_case)| *of_case));
         let (expression, value) = expression(code, args)?;
         #[cfg(rust_data)]
         let value = data::objects::sealed(&expression, value)
@@ -6416,8 +6425,14 @@ pub mod rust_backend {
 
         /// The last moment of a unit with its microseconds, for what reads them.
         fn to_the_end(&self, expression: &Expr, value: Value) -> Value {
+            // The clock that stopped there: `$this->travelTo(now()->endOfDay())`.
+            let is_now = || match expression {
+                Expr::Call(name, _) => name.trim_start_matches('\\') == "now",
+                Expr::Static(_, name, _) => name == "now",
+                _ => false,
+            } && laravel::now().timestamp().subsec_microsecond() == 999_999;
             match value {
-                Text(date) if self.made(expression) == Some(Made::End) && date.len() == 19 => Text([&date[..], b".999999"].concat()),
+                Text(date) if date.len() == 19 && (self.made(expression) == Some(Made::End) || is_now()) => Text([&date[..], b".999999"].concat()),
                 value => value,
             }
         }
@@ -6487,7 +6502,18 @@ pub mod rust_backend {
                 return;
             }
             let object = if let Expr::Assign(target, _) = object { target } else { object };
-            let Expr::Variable(name) = object else { return };
+            let name = match object {
+                Expr::Variable(name) => name,
+                // A model makes its dates again each time.
+                Expr::Property(owner, ..) if !matches!(&**owner, Expr::Variable(name) if name == "this") => return,
+                Expr::Property(..) | Expr::Index(..) => {
+                    STATE.with_borrow_mut(|state| state.moved.push((before.clone(), matches!(object, Expr::Property(..)))));
+                    #[cfg(rust_data)]
+                    data::objects::changed(before);
+                    return;
+                }
+                _ => return,
+            };
             let mut names = vec![name.clone()];
             let mut at = 0;
             while let Some(name) = names.get(at).cloned() {
@@ -6635,6 +6661,16 @@ pub mod rust_backend {
         }
 
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
+            let value = self.value_of(expression)?;
+            if let (Expr::Variable(_) | Expr::Property(..) | Expr::Index(..), Text(_)) = (expression, &value) {
+                if STATE.with_borrow(|state| state.moved.iter().any(|(date, _)| *date == value)) {
+                    return Err("needs PHP (a method changed a date that this may be)".into());
+                }
+            }
+            Ok(value)
+        }
+
+        fn value_of(&mut self, expression: &Expr) -> Result<Value> {
             if let Some((facade, read, args)) = translated_fake(expression) {
                 let args = self.eval_named(args, &format!("{facade}::{read}"))?;
                 return fake_call(facade, &read, &args);
@@ -6940,8 +6976,11 @@ pub mod rust_backend {
                         Some(function) => self.eval_for(args, Some(&function), &callee)?,
                         None => self.eval_named(args, &callee)?,
                     };
+                    if (name == "json" || name.ends_with("Json")) && target == Object(u64::MAX) && sources.iter().any(|arg| matches!(self.made(arg), Some(Made::Date | Made::End | Made::Dates))) {
+                        return Err("needs PHP (a date in the JSON of a request that a closure sends)".into());
+                    }
                     // The microseconds of the last moment of a day, for the methods that read them.
-                    let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max"];
+                    let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max", "travelTo"];
                     let (read, args) = if reads.iter().any(|start| name.starts_with(start)) && !matches!(name.as_str(), "toImmutable" | "toMutable") {
                         let sources = if sources.len() == args.len() { sources.as_slice() } else { &[] };
                         let args = args.into_iter().enumerate().map(|(at, arg)| if let Some(source) = sources.get(at) { self.to_the_end(source, arg) } else { arg }).collect();
@@ -7535,11 +7574,18 @@ pub mod rust_backend {
             };
             locals.push((param.name.clone(), value));
         }
+        let given = locals.clone();
         // What is known of a variable outside says nothing of a parameter with its name.
         let of_parameter = |local: &str| closure.params.iter().any(|param| [CHANGED, SAME_DATE, FIXED, MADE].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
         locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body);
+        // A date that came from outside and that the function changed, which who called it has too.
+        for (name, before) in given.iter().chain(&closure.captured) {
+            if scope.is_noted(name, CHANGED) && matches!(before, Text(_)) {
+                STATE.with_borrow_mut(|state| state.moved.push((before.clone(), false)));
+            }
+        }
         if let Expr::Keeping(kept, _) = &closure.body {
             STATE.with_borrow_mut(|state| {
                 let Some(Closure { captured, .. }) = state.closures.get_mut(index) else { return };
