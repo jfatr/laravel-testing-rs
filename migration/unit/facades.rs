@@ -9,6 +9,7 @@ use super::answers::*;
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
 pub const CONNECTION: &str = "Illuminate\\Database\\Connection";
+const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
 const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
 const GATEWAY: &str = "Laravel\\Ai\\Gateway\\FakeEmbeddingGateway";
 const FAILED_CONNECTION: &str = "a connection that fails";
@@ -811,7 +812,14 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (DB::statement(): {error:#})"))?;
             Bool(true)
         }
-        ("DB", "connection", []) => object(CONNECTION, Vec::new()),
+        ("Schema", "drop" | "dropIfExists", [table]) if cfg!(not(php_application)) => {
+            let known = if name == "drop" { "" } else { "if exists " };
+            static_call("DB", "statement", &[text(&format!("drop table {known}\"{}\"", string(table)?.replace('"', "\"\"").replace('.', "\".\"")))])?;
+            Null
+        }
+        ("DB", "connection", []) | ("Schema", "getConnection", []) => object(CONNECTION, Vec::new()),
+        // The fake itself, whose methods are those of the facade.
+        ("Queue", "getFacadeRoot", []) if FAKES.with_borrow(|fakes| fakes.queue.is_some()) => object(QUEUE_FAKE, Vec::new()),
         ("DB", "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null
@@ -883,6 +891,8 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     Ok(Some(match (class.as_str(), name, args) {
         (SESSION, ..) => session(name, args)?,
         (BROKER, "createToken", [user]) => reset_token(user)?,
+        (QUEUE_FAKE, ..) => fake_call("Queue", name, args)?,
+        (CONNECTION, "getDriverName", []) => text("pgsql"),
         (CONNECTION, "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null

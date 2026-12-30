@@ -124,6 +124,18 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         return Ok(Some(value));
     }
     Ok(Some(match (name, args) {
+        ("keyEquals", [subject, key, wanted]) => {
+            let Array(items) = subject else { return Err(format!("needs PHP (a key of {})", shown(subject)).into()) };
+            // A key that is written with dots comes before the path that it could be.
+            let found = match items.iter().find(|(own, _)| own == key) {
+                Some((_, value)) => Some(value.clone()),
+                None => string(key)?.split('.').try_fold(subject.clone(), |current, part| {
+                    let Array(items) = current else { return None };
+                    items.into_iter().find(|(own, _)| string(own).is_ok_and(|own| own == part)).map(|(_, value)| value)
+                }),
+            };
+            Bool(found.map(|value| equal(&value, wanted)).transpose()?.unwrap_or(false))
+        }
         ("app", []) => application(),
         ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
         ("pathinfo", [path]) => {
@@ -218,6 +230,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             match (model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)), value) {
                 (Some(actual), _) if is(&actual) => Bool(true),
+                // An exception, whose parents are known.
+                (Some(actual), _) if language::known_parents(&actual).is_some() => Bool(language::is_kind(&actual, &class)),
                 (Some(_), _) if info(&class).is_ok() => Bool(false),
                 (None, Null | Bool(_) | Int(_) | Float(_)) => Bool(false),
                 _ => return Err(format!("whether {} is a {}", shown(value), short(&class)).into()),
@@ -441,8 +455,17 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (short(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
+        ("Collection", rest @ ([] | [Array(_)])) if class.trim_start_matches('\\').starts_with("Illuminate\\") => rest.first().cloned().unwrap_or_else(|| list![]),
+        ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
+        ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         ("stdClass", []) => object("stdClass", Vec::new()),
+        ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+        ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => object(REFLECTED_METHOD, vec![("class".into(), class.clone()), ("name".into(), name.clone())]),
+        // What an agent of laravel/ai asks a tool for: the tool is the application's.
+        ("Request", asked) if class.trim_start_matches('\\') == "Laravel\\Ai\\Tools\\Request" && asked.len() <= 1 => {
+            object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
+        }
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
             None => return Ok(None),
@@ -534,6 +557,13 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
     // The values that config([...]) set, as before a request.
     if let Err(restart) = configured() {
         raise(restart);
+    }
+    // A command of a package that the application in Rust has otherwise, `artisan model:prune`: the helper gets its
+    // arguments and gives the exit code.
+    if let Some(helper) = helper(&format!("artisan {command}")) {
+        let code = int_of(&helper(vec![arguments.clone()])?)?;
+        STATE.with_borrow_mut(|state| (state.output, state.requested) = (String::new(), true));
+        return Ok((code, String::new()));
     }
     let mut line: Vec<String> = Vec::new();
     for part in command.split_whitespace() {
@@ -674,8 +704,11 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("Collection", "times", [count, function @ Callback(_)]) => {
             Array((1..=int_of(count)?).map(|index| Ok((Int(index - 1), invoke(function, vec![Int(index)])?))).collect::<Result<_>>()?)
         }
-        ("Schema", "hasTable", [table]) => Bool(!super::data::table_columns(&string(table)?)?.is_empty()),
-        ("Schema", "hasColumn", [table, column]) => Bool(super::data::table_columns(&string(table)?)?.contains(&string(column)?)),
+        ("Schema", "hasTable", [table]) => Bool(super::data::has_table(&string(table)?)?),
+        ("Schema", "hasColumn", [table, column]) => {
+            let table = string(table)?;
+            Bool(super::data::has_table(&table)? && super::data::table_columns(&table)?.contains(&string(column)?))
+        }
         ("Schema", "hasColumns", [table, Array(columns)]) => {
             let known = super::data::table_columns(&string(table)?)?;
             Bool(columns.iter().all(|(_, column)| string(column).is_ok_and(|column| known.contains(&column))))
@@ -829,6 +862,29 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 }
 
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
+const REFLECTED: &str = "ReflectionClass";
+const REFLECTED_METHOD: &str = "ReflectionMethod";
+const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+
+/// `==` with the numbers no further apart than the delta, at every depth. PHPUnit compares two texts as texts.
+fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
+    let number = |value: &Value| match value {
+        Int(_) | Float(_) => value.number().ok(),
+        Text(text) => std::str::from_utf8(text).ok().and_then(|text| text.trim().parse::<f64>().ok()).filter(|number| number.is_finite()),
+        _ => None,
+    };
+    match (a, b) {
+        (Array(items), Array(others)) if items.len() == others.len() => items.iter().try_fold(true, |same, (key, item)| {
+            let other = others.iter().find(|(name, _)| name == key).map(|(_, other)| near(item, other, delta));
+            Ok(same && other.transpose()?.unwrap_or(false))
+        }),
+        (Text(_), Text(_)) => equal(a, b),
+        _ => match (number(a), number(b)) {
+            (Some(one), Some(other)) => Ok((one - other).abs() <= delta || equal(a, b)?),
+            _ => equal(a, b),
+        },
+    }
+}
 
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
 fn canonical(value: &Value) -> Value {
@@ -845,6 +901,33 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     Ok(Some(match class {
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
+        EQUAL => match (name, args) {
+            ("evaluate", [value, rest @ ..]) => {
+                let (wanted, delta) = (property(properties, "wanted"), property(properties, "delta").number()?);
+                let holds = near(wanted, value, delta)?;
+                if !holds && !rest.get(1).is_some_and(Value::truthy) {
+                    return failed(format!("{} is not equal to {}", shown(value), shown(wanted)));
+                }
+                Bool(holds)
+            }
+            _ => return Ok(None),
+        },
+        REFLECTED => match (name, args) {
+            ("newInstanceWithoutConstructor", []) => language::of_application(&string(property(properties, "name"))?, &[])?.ok_or_else(|| format!("needs PHP (an object of {})", shown(property(properties, "name"))))?,
+            _ => return Ok(None),
+        },
+        // A method that is private in PHP: the project says which function of the application it is.
+        REFLECTED_METHOD => match (name, args) {
+            ("invoke", [on, given @ ..]) => {
+                let class = string(property(properties, "class"))?;
+                let method = string(property(properties, "name"))?;
+                let shared = *on == Null;
+                let named = format!("{}{}{method}", short(&class), if shared { "::" } else { "->" });
+                let helper = helper(&named).ok_or_else(|| format!("needs PHP ({named}(), by reflection)"))?;
+                helper(if shared { given.to_vec() } else { args.to_vec() })?
+            }
+            _ => return Ok(None),
+        },
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;

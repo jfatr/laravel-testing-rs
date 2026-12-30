@@ -506,12 +506,22 @@ struct ColumnType {
     kind: Kind,
 }
 
-/// The columns of a table, read once: every case has the same schema.
-/// The names of the columns of a table: none without the table.
+/// Whether the database has the table now: a case may create or drop one.
+pub fn has_table(table: &str) -> Result<bool> {
+    let rows = match driver()? {
+        Driver::Postgres => select("SELECT 1 FROM pg_class WHERE oid = to_regclass($1)", vec![text(&quoted(table)?)])?,
+        Driver::Sqlite => select("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", vec![text(table)])?,
+        _ => select("SELECT 1 FROM information_schema.tables WHERE table_schema = database() AND table_name = ?", vec![text(table)])?,
+    };
+    Ok(!rows.is_empty())
+}
+
+/// The names of the columns of a table.
 pub fn table_columns(table: &str) -> Result<Vec<String>> {
     Ok(columns(table)?.iter().map(|column| column.name.clone()).collect())
 }
 
+/// The columns of a table, read once: every case has the same schema.
 fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
     static KNOWN: std::sync::Mutex<Option<HashMap<String, std::sync::Arc<Vec<ColumnType>>>>> = std::sync::Mutex::new(None);
     if let Some(found) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(HashMap::new).get(table) {
@@ -930,7 +940,10 @@ pub fn cast_get(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
         "enum" | "hashed" => value,
         "string" => text(&string(&value)?),
         "bool" | "boolean" => Bool(value.truthy() && value != text("0") && value != text("false")),
-        "int" | "integer" => Int(int_of(&value)?),
+        "int" | "integer" => match &value {
+            Text(digits) => std::str::from_utf8(digits).ok().and_then(|digits| digits.parse().ok()).map_or_else(|| int_of(&value).map(Int), |number| Ok(Int(number)))?,
+            value => Int(int_of(value)?),
+        },
         "float" | "double" | "real" => Float(string(&value)?.trim().parse()?),
         "decimal" => {
             let digits: usize = cast.split(':').nth(1).and_then(|digits| digits.parse().ok()).ok_or("a decimal cast without digits")?;
@@ -3304,8 +3317,9 @@ pub mod objects {
         if matches!(method, "from" | "tryFrom") && is_enum(class) {
             return Some(class.to_owned());
         }
-        let says = crate::factories::RETURNS.iter().find(|(owner, name, _)| *owner == class && name.strip_prefix("::") == Some(method));
-        says.map(|(.., of)| (*of).to_owned()).filter(|of| of != "array")
+        let says = crate::factories::RETURNS.iter().find(|(owner, name, _)| *owner == class && name.strip_prefix("::") == Some(method)).map(|(.., of)| *of);
+        let of_class = || crate::factories::CLASS_TYPES.iter().find(|(known, _)| known.strip_prefix(class).and_then(|rest| rest.strip_prefix("::")) == Some(method)).map(|(_, of)| *of);
+        says.or_else(of_class).filter(|of| !matches!(*of, "array" | "collection")).map(str::to_owned)
     }
 
     /// What every model that has a method of this name says that it gives.
@@ -3337,14 +3351,17 @@ pub mod objects {
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
-        crate::factories::LIST_TYPES.iter().find(|(known, _)| *known == method).map(|(_, kind)| if *kind == "array" { Kind::Plain } else { Kind::Collection })
+        crate::factories::LIST_TYPES.iter().chain(crate::factories::CLASS_TYPES).find(|(known, kind)| *known == method && matches!(*kind, "array" | "collection")).map(|(_, kind)| if *kind == "array" { Kind::Plain } else { Kind::Collection })
     }
 
     /// What every class with a method of that name declares, for a call that doesn't say its class.
     fn declared(name: &str) -> Option<Kind> {
-        let mut kinds = crate::factories::LIST_TYPES.iter().filter(|(known, _)| known.rsplit_once("::").is_some_and(|(_, method)| method == name)).map(|(_, kind)| *kind);
-        let first = kinds.next()?;
-        kinds.all(|kind| kind == first).then_some(if first == "array" { Kind::Plain } else { Kind::Collection })
+        // The models and the tests first: their methods are the ones that a step calls most.
+        [crate::factories::LIST_TYPES, crate::factories::CLASS_TYPES].into_iter().find_map(|types| {
+            let mut kinds = types.iter().filter(|(known, _)| known.rsplit_once("::").is_some_and(|(_, method)| method == name)).map(|(_, kind)| *kind).filter(|kind| matches!(*kind, "array" | "collection"));
+            let first = kinds.next()?;
+            kinds.all(|kind| kind == first).then_some(if first == "array" { Kind::Plain } else { Kind::Collection })
+        })
     }
 
     fn reads_a_column(expression: &super::super::Expr) -> bool {

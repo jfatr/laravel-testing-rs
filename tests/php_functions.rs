@@ -12,8 +12,17 @@ include!("../migration/unit/backend.rs");
 
 // What `suite rust` writes for an application (src/suite/rust.rs, migration/runner/factories.php).
 mod helpers {
+    use super::Value;
+
     pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {
-        Vec::new()
+        vec![
+            // Each one gives back what it got, the object among it.
+            ("Scoring->score", |args| {
+                let (_, kept) = super::rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                Ok(list![kept[0].1.clone(), args[1].clone()])
+            }),
+            ("Scales->weigh", |args| Ok(args[1].clone())),
+        ]
     }
 }
 mod factories {
@@ -963,6 +972,30 @@ fn a_class_of_the_tests_runs() {
         Bool(true)
     );
     assert_eq!(run("TEST_SIZE").unwrap(), list![1, 2]);
+    // A class of the application that the project has helpers for, and one of its traits.
+    let scored = list![list!["fast"], 3];
+    assert_eq!(
+        run(r"(new \App\Services\Scoring('fast'))->score(3)").unwrap(),
+        scored
+    );
+    assert_eq!(
+        run(r"resolve(\App\Services\Scoring::class)->score(3)").unwrap(),
+        list![list![], 3]
+    );
+    assert!(
+        run(r"resolve(\App\Services\Scoring::class)->rank(3)")
+            .unwrap_err()
+            .to_string()
+            .contains("needs PHP")
+    );
+    assert!(
+        run(r"resolve(\App\Services\Ranking::class)")
+            .unwrap_err()
+            .to_string()
+            .contains("needs PHP")
+    );
+    let weighed = r"(new class { use \App\Concerns\Scales; public function twice($a) { return $this->weigh($a) * 2; } })->twice(4)";
+    assert_eq!(run(weighed).unwrap(), Int(8));
     // What the class of the application or of a package does is PHP's.
     let other = run(r"new class extends \App\Mail\Welcome {}").unwrap_err();
     assert!(other.to_string().contains("needs PHP"), "{other}");
@@ -1961,4 +1994,69 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
     assert_eq!(read("$value0->getHeaderLine('ttl')"), text("60"));
     assert_eq!(read("$value0->getHeaderLine('Urgency')"), text(""));
     assert_eq!(read("$value0->getUri()->getHost()"), text("a.test"));
+}
+
+#[test]
+fn a_number_of_an_address_has_no_type() {
+    let is = |php: &str, method: &str, url: &str, body: &str, kind: &str| {
+        let headers = array!["Content-Type" => kind];
+        let request = array!["__http_request" => list![method, url, body, headers]];
+        rust_backend::php(php, vec![request]).unwrap().truthy()
+    };
+    let address = |php: &str| is(php, "GET", "https://a.test?page=2&q=02", "", "");
+    assert!(address("$request['page'] === 2"));
+    assert!(address("2 === $request['page']"));
+    assert!(address("$request['page'] === '2'"));
+    assert!(!address("$request['page'] !== 2"));
+    assert!(!address("$request['page'] === 3"));
+    assert!(!address("$request['q'] === 2"));
+    let json = r#"{"page":"2"}"#;
+    assert!(!is(
+        "$request['page'] === 2",
+        "POST",
+        "https://a.test",
+        json,
+        "application/json"
+    ));
+}
+
+#[test]
+fn the_first_of_a_collection_or_a_failure() {
+    let first = |items: Value| rust_backend::php("collect($items)->firstOrFail()", vec![items]);
+    assert_eq!(first(list!["a", "b"]).unwrap(), text("a"));
+    assert!(first(list![]).is_err());
+}
+
+#[test]
+fn a_row_given_to_a_function_of_a_std_class_has_properties() {
+    let rows = list![array!["total" => 2, "shown" => true]];
+    let php = |code: &str| rust_backend::php(code, vec![rows.clone()]).unwrap();
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row->total)->all()"),
+        list![2]
+    );
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row::class)->all()"),
+        list!["stdClass"]
+    );
+    assert_eq!(php("$rows[0]->total"), Int(2));
+    assert_eq!(php("collect($rows)->map->total->all()"), list![2]);
+    assert_eq!(php("collect($rows)->sum->total"), Int(2));
+    assert_eq!(
+        php("collect($rows)->map(fn (array $row) => $row['total'])->all()"),
+        list![2]
+    );
+}
+
+#[test]
+fn a_method_of_each_item_of_a_collection() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("collect([collect([1, 2]), collect([3])])->map->count()->all()"),
+        list![2, 1]
+    );
+    assert_eq!(
+        php("collect([collect([1, 2]), collect([])])->filter->isNotEmpty()->count()"),
+        Int(1)
+    );
 }
