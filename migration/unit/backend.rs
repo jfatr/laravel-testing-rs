@@ -2641,10 +2641,7 @@ pub mod rust_backend {
         for (column, json) in info.defaults {
             events::put(&mut row, column, default_of(column, json)?);
         }
-        let given: Vec<(String, Value)> = attributes
-            .into_iter()
-            .map(|(column, value)| Ok((string(&column)?, value)))
-            .collect::<Result<_>>()?;
+        let given = by_name(attributes)?;
         let mut definition = Vec::new();
         #[cfg(rust_data)]
         let factory = if layers.is_some() { data::factory_object(info)? } else { Null };
@@ -2854,6 +2851,11 @@ pub mod rust_backend {
         row.push((info.key.to_owned(), text(&key)));
     }
 
+    /// The entries of an array by the text of their keys.
+    fn by_name(entries: Vec<(Value, Value)>) -> Result<Vec<(String, Value)>> {
+        entries.into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect()
+    }
+
     /// Insert a row, PostgreSQL turning each JSON value into its column's type, and read it back.
     pub fn insert(name: &str, row: &[(String, Value)]) -> Result<Vec<(String, Value)>> {
         let columns: Vec<String> = row.iter().map(|(column, _)| quote(column)).collect::<Result<_>>()?;
@@ -2866,7 +2868,7 @@ pub mod rust_backend {
         let mut rows = query_json(&sql, vec![json])?;
         as_columns(name, &mut rows)?;
         let Some(Array(attributes)) = rows.into_iter().next() else { return Err(format!("the insert into {table} returned nothing").into()) };
-        attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect()
+        by_name(attributes)
     }
 
     // --- Casts of PHP: encrypted, and the application's cast classes ------------------------
@@ -3094,7 +3096,7 @@ pub mod rust_backend {
         let mut rows = query_json(&sql, vec![json, key_json])?;
         as_columns(info.table, &mut rows)?;
         if let Some(Array(attributes)) = rows.into_iter().next() {
-            events::written(value, &row, attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?)?;
+            events::written(value, &row, by_name(attributes)?)?;
         }
         if events {
             events::after(info, "updated", value)?;
@@ -3155,7 +3157,7 @@ pub mod rust_backend {
         let mut rows = query_json(&sql, vec![key_json])?;
         as_columns(info.table, &mut rows)?;
         let Some(Array(attributes)) = rows.into_iter().next() else { return Ok(Null) };
-        found.attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+        found.attributes = by_name(attributes)?;
         found.original = found.attributes.clone();
         replace(value, found);
         Ok(value.clone())
@@ -3222,7 +3224,7 @@ pub mod rust_backend {
             attributes.push((text(foreign), attribute(&parent, local)?));
             // make(): a model not saved yet; create(): the model's defaults, not its factory.
             if name == "make" {
-                let attributes = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                let attributes = by_name(attributes)?;
                 return unsaved(self::info(class)?, attributes);
             }
             return create_plain(class, attributes);
@@ -3319,7 +3321,7 @@ pub mod rust_backend {
                 let detaching = operation == "sync" && args.get(1) != Some(&Bool(false));
                 // The pivot attributes of an id already attached are updated.
                 for (id, attributes) in ids.iter().filter(|(id, attributes)| !attributes.is_empty() && had.contains(&string(id).unwrap_or_default())) {
-                    let mut row: Vec<(String, Value)> = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
+                    let mut row = by_name(attributes.clone())?;
                     if timestamps && !updated.is_empty() && !row.iter().any(|(name, _)| name == updated) {
                         row.push((updated.to_owned(), text(&now())));
                     }
@@ -3900,7 +3902,7 @@ pub mod rust_backend {
             out.push(match class {
                 Null => Array(attributes),
                 class => {
-                    let attributes: Vec<(String, Value)> = attributes.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                    let attributes = by_name(attributes)?;
                     remember(Model { class: string(class)?, original: attributes.clone(), attributes, exists: true })
                 }
             });
@@ -8453,7 +8455,7 @@ pub mod rust_backend {
                         // new Model([...]): a model not saved yet.
                         (Ok(info), []) => unsaved(info, Vec::new())?,
                         (Ok(info), [Array(attributes)]) => {
-                            let attributes = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
+                            let attributes = by_name(attributes.clone())?;
                             unsaved(info, attributes)?
                         }
                         _ => return Err(format!("new {}: a PHP class", short(class)).into()),
@@ -8868,7 +8870,7 @@ pub mod rust_backend {
                 match (args.next(), &param.default) {
                     // `fn (stdClass $row) => $row->total`: a row of the query builder, which is an array here.
                     (Some(Array(row)), _) if param.kind.trim_start_matches(['?', '\\']) == "stdClass" && row.iter().all(|(name, _)| matches!(name, Text(_))) => {
-                        object("stdClass", row.into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)
+                        object("stdClass", by_name(row)?)
                     }
                     (Some(value), _) => typed(param, value)?,
                     (None, Some(default)) => Scope { locals: closure.captured.clone() }.eval(default)?,
@@ -9163,7 +9165,7 @@ pub mod rust_backend {
         if let Some(hook) = helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event)) {
             let columns = Array(row.iter().map(|(column, value)| (text(column), value.clone())).collect());
             if let Array(changed) = hook(vec![columns, model.clone()])? {
-                *row = changed.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect::<Result<_>>()?;
+                *row = by_name(changed)?;
             }
         }
         Ok(())
@@ -9322,7 +9324,7 @@ pub mod rust_backend {
             ("config", [Array(values)]) => {
                 #[cfg(rust_data)]
                 let given = values;
-                let mut values: Vec<(String, Value)> = values.iter().map(|(key, value)| Ok((string(key)?, value.clone()))).collect::<Result<_>>()?;
+                let mut values = by_name(values.clone())?;
                 #[cfg(all(rust_data, not(php_application)))]
                 {
                     let mut rest = Vec::new();
@@ -9338,7 +9340,7 @@ pub mod rust_backend {
                 crate::browser_data::configured(given)?;
                 Null
             }
-            ("(object)", [Array(properties)]) => object("stdClass", properties.iter().map(|(name, value)| Ok((string(name)?, value.clone()))).collect::<Result<_>>()?),
+            ("(object)", [Array(properties)]) => object("stdClass", by_name(properties.clone())?),
             #[cfg(rust_data)]
             ("(string)" | "strval", [value]) if plain_object(value).is_some_and(|(class, _)| helper(&format!("{}->__toString", short(&class))).is_some()) => {
                 method(value, &Expr::Literal(Null), "__toString", Vec::new())?
