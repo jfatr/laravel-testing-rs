@@ -763,8 +763,13 @@ fn modules(
         }
         let mut uses = source::file_php_uses(&code)?;
         // The class and traits of its test case, whose properties and methods `$this` has.
-        let given = bases.get(*path).into_iter().flatten();
-        uses.extend(given.map(|class| format!("$this {class}")));
+        let own = source::file_php_context(&code);
+        for class in bases.get(*path).into_iter().flatten().chain(&own) {
+            let given = format!("$this {class}");
+            if !uses.contains(&given) {
+                uses.push(given);
+            }
+        }
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
         writeln!(

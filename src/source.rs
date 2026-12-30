@@ -477,6 +477,24 @@ pub fn file_php_uses(code: &str) -> Result<Vec<String>> {
     Ok(uses)
 }
 
+/// The classes and traits that a translated file gives its test case, `pest()->use(FakesPayments::class)`: Laravel calls
+/// their `setUpFakesPayments()` before each case, whether a step names them or not.
+pub fn file_php_context(code: &str) -> Vec<String> {
+    let named: BTreeSet<&str> = code
+        .split("require_context(")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("::class()").map(|(class, _)| class))
+        .collect();
+    // `classes!` has the full name of each one.
+    code.lines()
+        .filter_map(|line| line.trim().split_once(" {").map(|(class, _)| class))
+        .filter(|class| class.contains("::") && named.contains(class.rsplit("::").next().unwrap_or_default()))
+        .map(|class| class.replace("::", "\\"))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
 // The shared functions that this code names, and those that they name in turn.
 fn add_shared(code: &str, shared: &Shared, functions: &mut [BTreeSet<String>; 2]) {
     let mut pending = vec![code];

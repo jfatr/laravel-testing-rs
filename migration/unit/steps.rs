@@ -1092,6 +1092,12 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         APPLICATION => match (name, args) {
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
             ("call", [callable]) if jobs::called(callable)?.is_some() => Null,
+            // The double of a class of the application: the helper `Converter::instance` tells the application in Rust to use it.
+            ("instance", [Text(class), double]) if helper(&format!("{}::instance", short(&String::from_utf8_lossy(class)))).is_some() => {
+                let class = String::from_utf8_lossy(class).into_owned();
+                helper(&format!("{}::instance", short(&class))).ok_or("a helper")?(vec![double.clone()])?;
+                double.clone()
+            }
             ("runningUnitTests", []) => Bool(true),
             ("environment", []) => text("testing"),
             ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), text("testing")])?,
@@ -1119,7 +1125,7 @@ pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64, String)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
 fn listen() -> Result<()> {

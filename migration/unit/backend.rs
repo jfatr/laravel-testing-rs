@@ -109,6 +109,13 @@ pub mod rust_backend {
         include!("logs.rs");
     }
 
+    /// The emails that the mailer of the tests keeps.
+    #[cfg(rust_data)]
+    pub mod mailer {
+        use super::*;
+        include!("mailer.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -6734,6 +6741,10 @@ pub mod rust_backend {
                         None => self.eval_named(args, &format!("{}::__construct", short(class)))?,
                     };
                     #[cfg(rust_data)]
+                    if let Some(value) = mailer::construct(class, &args)? {
+                        return Ok(value);
+                    }
+                    #[cfg(rust_data)]
                     if let Some(value) = forms::construct(class, &args)? {
                         return Ok(value);
                     }
@@ -7254,6 +7265,10 @@ pub mod rust_backend {
             if let Some(line) = line(&args)? {
                 return Ok(line);
             }
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = mailer::function(name, &args) {
+            return Ok(value);
         }
         #[cfg(rust_data)]
         if let Some(value) = forms::function(name, &args)? {
@@ -7890,6 +7905,10 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
+        if let Some(value) = mailer::static_call(class, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = forms::static_call(class, name, &args)? {
             return Ok(value);
         }
@@ -8498,6 +8517,9 @@ pub mod rust_backend {
         /// The records of Notification::fake(), for an application that sends its notifications with jobs of its own.
         #[cfg(rust_data)]
         notices: Option<forms::Notices>,
+        /// The emails that the mailer of the tests keeps, when no fake of the test has them.
+        #[cfg(rust_data)]
+        outbox: Option<laravel::mail::MailFake>,
     }
 
     /// The jobs a fake takes: those of Queue::fake([...]) (`only`), or all but those of
@@ -10073,6 +10095,10 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         if *target == Object(u64::MAX) && name == "seed" && !data::case_has(name) {
             return seeders::seed(&args);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = mailer::method(target, name, &args)? {
+            return Ok(value);
         }
         #[cfg(rust_data)]
         if let Some(value) = facades::method(target, name, &args)?.map_or_else(|| forms::method(target, name, &args), |value| Ok(Some(value)))? {

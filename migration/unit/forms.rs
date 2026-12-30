@@ -568,6 +568,11 @@ pub fn mails_of_notices<T>(read: impl FnOnce(&laravel::mail::MailFake) -> T) -> 
     FAKES.with_borrow(|fakes| fakes.notices.as_ref().map(|notices| read(&notices.mail)))
 }
 
+/// The emails since Notification::fake(), when the application sends its notifications with jobs of its own.
+pub fn kept_mail() -> Option<std::rc::Rc<laravel::mail::MailFake>> {
+    FAKES.with_borrow(|fakes| fakes.notices.as_ref().map(|notices| notices.mail.clone()))
+}
+
 /// A notification that the application sent: [notification, notifiable, channels, locale].
 struct Notice {
     class: String,

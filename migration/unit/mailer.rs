@@ -1,0 +1,122 @@
+// The mailer of the tests, whose `array` transport keeps what was sent: an application in Rust sends by the mailer of its
+// environment, and the project says which emails those were. Compiled inside backend.rs.
+//
+// A helper of the project that sends something starts the record with `outbox()`, and `Mail::messages` gives the emails
+// of it, each one as `email()` makes it. The helper `Notification::sendNow` does what that method says.
+
+const TRANSPORT: &str = "Illuminate\\Mail\\Transport\\ArrayTransport";
+const SENT: &str = "Symfony\\Component\\Mailer\\SentMessage";
+const EMAIL: &str = "Symfony\\Component\\Mime\\Email";
+const ADDRESS: &str = "Symfony\\Component\\Mime\\Address";
+const MAILER: &str = "Illuminate\\Mail\\Mailer";
+
+/// What the application sends while a helper runs it: laravel-rust's fake, which keeps the emails, unless `Mail::fake()`
+/// of the test has them already.
+pub fn outbox<T>(read: impl FnOnce(&laravel::mail::MailFake) -> T) -> Result<T> {
+    // Notification::fake() keeps the emails that go beside each notification.
+    if let Some(kept) = forms::kept_mail() {
+        return Ok(read(&kept));
+    }
+    if FAKES.with_borrow(|fakes| fakes.mail.is_none() && fakes.outbox.is_none()) {
+        let fake = laravel::mail::fake();
+        FAKES.with_borrow_mut(|fakes| fakes.outbox = Some(fake));
+    }
+    FAKES.with_borrow(|fakes| fakes.mail.as_deref().or(fakes.outbox.as_ref()).map(read)).ok_or_else(|| "a mail fake".into())
+}
+
+fn address(address: &laravel::mail::Address) -> Value {
+    addressed(address.email(), address.name().unwrap_or_default())
+}
+
+fn addressed(email: &str, name: &str) -> Value {
+    object(ADDRESS, vec![("address".into(), text(email)), ("name".into(), text(name))])
+}
+
+/// An email as Symfony keeps it.
+pub fn email(email: &laravel::mail::Email) -> Value {
+    let all = |addresses: &[laravel::mail::Address]| Array(addresses.iter().enumerate().map(|(index, one)| (Int(index as i64), address(one))).collect());
+    let body = |body: Option<&str>| body.map_or(Null, text);
+    object(
+        EMAIL,
+        vec![
+            ("subject".into(), text(email.subject())),
+            ("html".into(), body(email.html())),
+            ("text".into(), body(email.text())),
+            ("from".into(), list![address(email.from())]),
+            ("replyTo".into(), all(email.reply_to())),
+            ("to".into(), all(email.to())),
+            ("cc".into(), all(email.cc())),
+            ("bcc".into(), all(email.bcc())),
+        ],
+    )
+}
+
+/// `Mail::mailer()`, `Mail::getSymfonyTransport()`, and a notification that the test sends itself.
+pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if short(class) == "Notification" && name == "sendNow" && FAKES.with_borrow(|fakes| fakes.notification.is_none()) {
+        return helper("Notification::sendNow").map(|send| send(args.to_vec())).transpose();
+    }
+    if short(class) != "Mail" || helper("Mail::messages").is_none() {
+        return Ok(None);
+    }
+    Ok(match (name, args) {
+        ("mailer", [] | [Null]) => Some(object(MAILER, Vec::new())),
+        ("getSymfonyTransport", []) => Some(transport()?),
+        _ => None,
+    })
+}
+
+/// `resolve('mailer')`, `app('mailer')`.
+pub fn function(name: &str, args: &[Value]) -> Option<Value> {
+    let mailer = matches!((name, args), ("resolve" | "app", [Text(service)]) if service == b"mailer") && helper("Mail::messages").is_some();
+    mailer.then(|| object(MAILER, Vec::new()))
+}
+
+/// The mailer of the tests, with the emails it has sent so far.
+fn transport() -> Result<Value> {
+    // A mail that waits in a faked queue was sent to nobody.
+    if FAKES.with_borrow(|fakes| fakes.mail.is_some() || fakes.notification.is_some() || fakes.pushed.is_some() || fakes.bus.is_some()) {
+        return Err("needs PHP (the emails of the mailer, in a case that fakes the mail or the queue)".into());
+    }
+    if FAKES.with_borrow(|fakes| fakes.outbox.is_none()) {
+        return Err("needs PHP (the emails of the mailer: no helper of the project kept what the application sent)".into());
+    }
+    let sent = helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?;
+    let messages = array_items(sent).into_iter().map(|(index, email)| (index, object(SENT, vec![("original".into(), email)]))).collect();
+    Ok(object(TRANSPORT, vec![("messages".into(), Array(messages))]))
+}
+
+pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(match (class.trim_start_matches('\\'), args) {
+        (ADDRESS, [email]) => Some(addressed(string(email)?.trim(), "")),
+        (ADDRESS, [email, name]) => Some(addressed(string(email)?.trim(), string(name)?.replace(['\n', '\r'], "").trim())),
+        _ => None,
+    })
+}
+
+pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    let property = |name: &str| Ok(Some(properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())));
+    match (class.as_str(), name, args) {
+        (MAILER, "getSymfonyTransport", []) => transport().map(Some),
+        (TRANSPORT, "messages", []) => property("messages"),
+        (SENT, "getOriginalMessage", []) => property("original"),
+        (EMAIL, "getSubject", []) => property("subject"),
+        (EMAIL, "getHtmlBody", []) => property("html"),
+        (EMAIL, "getTextBody", []) => property("text"),
+        (EMAIL, "getFrom", []) => property("from"),
+        (EMAIL, "getReplyTo", []) => property("replyTo"),
+        (EMAIL, "getTo", []) => property("to"),
+        (EMAIL, "getCc", []) => property("cc"),
+        (EMAIL, "getBcc", []) => property("bcc"),
+        (ADDRESS, "getAddress", []) => property("address"),
+        (ADDRESS, "getName", []) => property("name"),
+        (MAILER | TRANSPORT | SENT | EMAIL | ADDRESS, ..) => Err(format!("needs PHP (->{name}() of {class})").into()),
+        _ => Ok(None),
+    }
+}
+
+/// Gives an `object()` a property, as PHP's `$this->$name = $value` does.
+pub fn put(target: &Value, name: &str, value: Value) -> Result<()> {
+    if set_property(target, name, value) { Ok(()) } else { Err(format!("->{name} of {}", shown(target)).into()) }
+}
