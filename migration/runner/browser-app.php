@@ -85,7 +85,7 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/ap
 }
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$facts = $setters = $parents = $casts = $related = $one = $constrained = [];
+$defaults = $facts = $setters = $parents = $casts = $related = $one = $constrained = [];
 $typed = '';
 foreach (array_unique($classes) as $class) {
     if (!is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
@@ -129,6 +129,11 @@ foreach (array_unique($classes) as $class) {
             if ($method->isStatic() || $method->getDeclaringClass()->getName() !== $source->getName() || in_array($method->name, ['definition', 'configure', 'modelName'], true)) continue;
             $why = array_column($of['state'] ?? [], 1, 0)[$method->name] ?? null;
             $known = isset($written[$class]['states'][Str::snake($method->name)]);
+            foreach ($method->getParameters() as $at => $parameter) {
+                $given = $parameter->isDefaultValueAvailable() ? $parameter->getDefaultValue() : null;
+                if ($given instanceof BackedEnum) $given = $given->value;
+                if ($parameter->isDefaultValueAvailable() && (is_scalar($given) || $given === null)) $defaults["$class::{$method->name}"][$at] = json_encode($given, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
+            }
             $states[$method->name] = $known ? null : "the state $short::factory()->{$method->name}() has no Rust form".($why ? ": $why" : '');
         }
         if ($missing) $gap ??= $missing;
@@ -208,7 +213,10 @@ foreach ($written as $class => $model) {
         $function = Str::snake($state);
         ['async' => $async, 'result' => $result, 'types' => $types] = $model['states'][$function];
         $arguments = implode(', ', array_map(static fn (int $i, string $type) => $take($model, $i, $type), array_keys($types), $types));
-        $typed .= '        '.rust($state)." => |factory, arguments| { factory.$function($arguments)".($async ? '.await' : '').($result ? '.map_err(database_error)?' : '')." }, //@ the state $state of {$name}Factory\n";
+        // The arguments that the test leaves out.
+        $own = $defaults["$class::$state"] ?? [];
+        $filled = $own ? 'let arguments = defaults(arguments, &['.implode(', ', array_map(static fn (int $i) => isset($own[$i]) ? 'Some('.rust($own[$i]).')' : 'None', range(0, max(array_keys($own))))).'])?; ' : '';
+        $typed .= '        '.rust($state)." => |factory, arguments| { {$filled}factory.$function($arguments)".($async ? '.await' : '').($result ? '.map_err(database_error)?' : '')." }, //@ the state $state of {$name}Factory\n";
     }
     $typed .= "    ];\n    withs: [\n";
     // The columns that others are computed from: with_tenant_id(), which PHP's factory lacks.

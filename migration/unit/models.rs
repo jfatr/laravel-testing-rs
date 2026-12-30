@@ -79,6 +79,15 @@ pub fn parent<M: Typed>(arguments: &[Value], index: usize) -> Result<M> {
     find(&super::key(value)?)
 }
 
+/// The arguments of a state with the defaults, as JSON, of the last ones that the test leaves out.
+pub fn defaults(mut arguments: Vec<Value>, known: &[Option<&str>]) -> Result<Vec<Value>> {
+    for default in known.iter().skip(arguments.len()) {
+        let Some(value) = default.and_then(|json| parse_json(json.as_bytes())) else { break };
+        arguments.push(value);
+    }
+    Ok(arguments)
+}
+
 /// An argument that may not be there, or be null.
 pub fn optional<T>(arguments: &[Value], index: usize, read: fn(&[Value], usize) -> Result<T>) -> Result<Option<T>> {
     match arguments.get(index) {

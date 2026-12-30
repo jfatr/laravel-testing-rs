@@ -19,11 +19,16 @@ final class RustData
     /** Whether the case changed what the models do when they are saved. */
     private static ?object $changed = null;
 
-    /** @return array{mixed}|null */
-    public static function create(string $code, array $args): ?array
+    /**
+     * What PHP answered of the step already stays in $code and $args, for the one that goes on in PHP.
+     *
+     * @return array{mixed}|null
+     */
+    public static function create(string &$code, array &$args, bool $strict): ?array
     {
+        $step = $code;
         if (self::$off) return null;
-        if (isset(self::$php[$code])) return self::refuse($code,self::$php[$code],false);
+        if (isset(self::$php[$step])) return self::refuse($step,self::$php[$step],false);
         // From here on the case hears its models itself, or stops hearing them.
         if (preg_match('/::(?:creating|created|saving|saved|observe|withoutEvents|flushEventListeners|unsetEventDispatcher|listen)\(|\bEvent::|DB::(?:enableQueryLog|listen)|expectsDatabaseQueryCount/',$code)) {
             self::$changed = app();
@@ -37,12 +42,13 @@ final class RustData
         }
         if (self::$changed===app()) return null;
         $why = null;
+        $connection = self::connection($match[1],$why);
+        if (!$connection) return self::refuse($step,$why,false);
+        [$code,$args] = self::called($code,array_values($args),$strict);
         try {
-            $connection = self::connection($match[1],$why);
-            if (!$connection) return self::refuse($code,$why,false);
-            [$told,$args] = self::told($code,$args);
+            [$told,$given] = self::told($code,$args);
             $values = self::$held = [];
-            foreach ($args as $value) $values[] = self::out($value);
+            foreach ($given as $value) $values[] = self::out($value);
             if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
             $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
             [self::$pending,self::$made,self::$thrown] = [[],[],null];
@@ -62,10 +68,10 @@ final class RustData
             // What an event throws is what create() throws.
             if (self::$thrown) throw self::$thrown;
         } catch (\UnexpectedValueException $value) {
-            return self::refuse($code,$value->getMessage(),false);
+            return self::refuse($step,$value->getMessage(),false);
         }
-        if (isset($answer['php'])) return self::refuse($code,$answer['php'],str_contains($answer['php'],'needs PHP'));
-        self::note('rust',$code,'');
+        if (isset($answer['php'])) return self::refuse($step,$answer['php'],str_contains($answer['php'],'needs PHP'));
+        self::note('rust',$step,'');
         return [self::in($answer['value'])];
     }
 
@@ -91,6 +97,35 @@ final class RustData
         return [$code,$values];
     }
 
+    // The step with what the methods and the functions of the test give, and the facades: PHP calls them before
+    // the factory, as it does for the arguments of any method. What a closure calls waits for the closure.
+    private static function called(string $code, array $args, bool $strict): array
+    {
+        if (preg_match('/\b(?:fn|function|match)\b|\?|\x03/',$code)) return [$code,$args];
+        $start = '/(?:(?:\$this|\x02)->\w+|(?<![\w\\\\>:])\\\\?(?:\w+\\\\)*\w+_[0-9a-f]{8}|(?<![\w\\\\])\\\\Illuminate\\\\Support\\\\Facades\\\\\w+::\w+)(?=\()/';
+        for ($from = 0; preg_match($start,$code,$found,PREG_OFFSET_CAPTURE,$from);) {
+            [$name,$at] = $found[0];
+            $end = $at+strlen($name);
+            for ($depth = 0, $quoted = null, $length = strlen($code); $end<$length; $end++) {
+                $mark = $code[$end];
+                if ($quoted!==null) { if ($mark==='\\') $end++; elseif ($mark===$quoted) $quoted = null; continue; }
+                if ($mark==="'" || $mark==='"') $quoted = $mark;
+                elseif ($mark==='(') $depth++;
+                elseif ($mark===')' && --$depth===0) break;
+            }
+            $call = substr($code,$at,$end+1-$at);
+            // The rows that it makes are a step of their own.
+            $before = substr_count(substr($code,0,$at),"\1");
+            $own = substr_count($call,"\1");
+            $steps = expression($call,$strict);
+            $value = (str_contains($call,"\2") ? inTest($steps) : $steps)(array_slice($args,$before,$own));
+            array_splice($args,$before,$own,[$value]);
+            $code = substr($code,0,$at)."\1".substr($code,$end+1);
+            $from = $at+1;
+        }
+        return [$code,$args];
+    }
+
     /** The models whose events began, the last one last, and those with their row, by class and key. */
     private static array $pending = [];
     private static array $made = [];
@@ -107,9 +142,16 @@ final class RustData
         foreach ($columns as $name=>$value) $model->setAttribute($name,$value);
         $changed = [];
         foreach ($model->getAttributes() as $name=>$value) {
-            if (isset($columns[$name]) || !array_key_exists($name,$had) || $value!==$had[$name]) $changed[] = [$name,self::out($value)];
+            if (isset($columns[$name]) || !array_key_exists($name,$had) || $value!==$had[$name]) $changed[] = [$name,self::column($value)];
         }
         return ['columns'=>['array'=>$changed]];
+    }
+
+    // What PDO sends for an attribute of a model: the text of an object that has one.
+    private static function column(mixed $value): mixed
+    {
+        if ($value instanceof \Illuminate\Contracts\Database\Query\Expression) throw new \UnexpectedValueException('an event gives an expression of SQL to a column');
+        return self::out($value instanceof \Stringable && !$value instanceof Model && !$value instanceof \DateTimeInterface ? (string)$value : $value);
     }
 
     private static function columns(array $columns): array
@@ -131,7 +173,7 @@ final class RustData
         self::$pending[] = $model;
         $changed = [];
         foreach ($model->getAttributes() as $name=>$value) {
-            if (!array_key_exists($name,$columns) || $value!==$columns[$name]) $changed[] = [$name,self::out($value)];
+            if (!array_key_exists($name,$columns) || $value!==$columns[$name]) $changed[] = [$name,self::column($value)];
         }
         return ['columns'=>['array'=>$changed]];
     }
