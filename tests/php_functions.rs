@@ -12,8 +12,21 @@ include!("../migration/unit/backend.rs");
 
 // What `suite rust` writes for an application (src/suite/rust.rs, migration/runner/factories.php).
 mod helpers {
-    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {
-        Vec::new()
+    use super::{rust_backend::Helper, *};
+
+    pub fn helpers() -> Vec<(&'static str, Helper)> {
+        vec![
+            // A class that the application has in Rust: made by its constructor, or with methods only.
+            ("Parcel::__construct", |args| {
+                Ok(rust_backend::object(
+                    "App\\Services\\Parcel",
+                    vec![("weight".into(), args[0].clone())],
+                ))
+            }),
+            ("Scale->reads", |args| {
+                rust_backend::php("$parcel->weight * 2\0parcel", vec![args[1].clone()])
+            }),
+        ]
     }
 }
 mod factories {
@@ -88,6 +101,12 @@ mod factories {
     )];
     pub static QUEUED_LISTENERS: &[&str] = &[];
     pub static RETURNS: &[(&str, &str, &str)] = &[];
+    pub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[
+        ("App\\Services\\Desk", "::stage", "App\\Enums\\Status"),
+        ("App\\Services\\Desk", "::counts", "array"),
+        ("App\\Services\\Desk", "::waiting", "collection"),
+        ("App\\Services\\Desk", "opensAt", "date"),
+    ];
     pub static LISTENERS: &[(&str, &str, &str)] = &[
         (
             "App\\Models\\Ticket",
@@ -968,6 +987,22 @@ fn a_class_of_the_tests_runs() {
     assert!(other.to_string().contains("needs PHP"), "{other}");
     // A step that the evaluator can't answer is no exception of PHP: catch doesn't take it.
     assert!(run("(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()").is_err());
+}
+
+/// `new` and app() of a class that no PHP runs, when the project's helpers answer for it.
+#[test]
+fn a_class_of_the_helpers_is_made() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    for scale in [
+        r"(new \App\Services\Scale)",
+        r"app(\App\Services\Scale::class)",
+        r"resolve(\App\Services\Scale::class)",
+    ] {
+        let read = run(&format!(r"{scale}->reads(new \App\Services\Parcel(21))"));
+        assert_eq!(read.unwrap(), Int(42), "{scale}");
+    }
+    // Nothing answers for this one.
+    assert!(run(r"(new \App\Services\Crane)->lift()").is_err());
 }
 
 /// What Laravel's helpers and Carbon answer, which `php -n` doesn't have.

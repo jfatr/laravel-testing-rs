@@ -2184,8 +2184,8 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
     let Some(found) = model(target) else { return Ok(None) };
     let column = |column: &Value| Ok((column.clone(), model_property(target, &string(column)?)?));
     match (name, args) {
-        ("only", [Array(columns)]) => return columns.iter().map(|(_, name)| column(name)).collect::<Result<_>>().map(|columns| Some(Array(columns))),
-        ("only", [_, ..]) => return args.iter().map(column).collect::<Result<_>>().map(|columns| Some(Array(columns))),
+        ("only", [Array(columns)]) => return objects::parts(columns.iter().map(|(_, name)| column(name))).map(|columns| Some(Array(columns))),
+        ("only", [_, ..]) => return objects::parts(args.iter().map(column)).map(|columns| Some(Array(columns))),
         ("getAttributes", []) => return Ok(Some(Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect()))),
         ("getTable", []) => return Ok(Some(text(info(&found.class)?.table))),
         ("getMorphClass", []) => return Ok(Some(text(morph_name(&found.class)?))),
@@ -2983,6 +2983,22 @@ pub mod objects {
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The columns that `$model->only()` read last, with what each one is.
+        static PARTS: std::cell::RefCell<Vec<(Value, Value, Kind)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The columns that `$model->only()` gives, as it reads them, keeping what each one is.
+    pub fn parts(columns: impl Iterator<Item = Result<(Value, Value)>>) -> Result<Vec<(Value, Value)>> {
+        let mut found = Vec::new();
+        for column in columns {
+            // A method or a property of the model reads no cast.
+            let (name, value) = column?;
+            let kind = if SEEN.with_borrow(|seen| seen.last() == Some(&value)) { LAST.with_borrow(Clone::clone) } else { Kind::Plain };
+            LAST.set(Kind::Plain);
+            found.push((name, value, kind));
+        }
+        PARTS.set(found.clone());
+        Ok(found.into_iter().map(|(name, value, _)| (name, value)).collect())
     }
 
     /// Notes that the value is a case of this enum.
@@ -2999,15 +3015,17 @@ pub mod objects {
         LAST.set(Kind::Plain);
         SEEN.take();
         CASES.take();
+        PARTS.take();
     }
 
     /// The PHP of a helper, which leaves what the step read as it was.
     pub fn aside<T>(work: impl FnOnce() -> T) -> T {
-        let (last, seen, cases) = (LAST.replace(Kind::Plain), SEEN.take(), CASES.take());
+        let (last, seen, cases, parts) = (LAST.replace(Kind::Plain), SEEN.take(), CASES.take(), PARTS.take());
         let done = work();
         LAST.set(last);
         SEEN.set(seen);
         CASES.set(cases);
+        PARTS.set(parts);
         done
     }
 
@@ -3163,6 +3181,24 @@ pub mod objects {
         says.all(|other| other == first).then_some(first)
     }
 
+    /// What the method of a service says that it gives. The name alone tells of a call without its class, when all agree.
+    fn of_service(class: Option<&str>, method: &str) -> Option<Kind> {
+        let mut says = crate::factories::SERVICE_RETURNS.iter().filter(|(owner, name, _)| match class {
+            Some(class) => *owner == class.trim_start_matches('\\') && name.strip_prefix("::") == Some(method),
+            None => *name == method,
+        });
+        let (.., first) = says.next()?;
+        if !says.all(|(.., other)| other == first) {
+            return None;
+        }
+        Some(match *first {
+            "array" => Kind::Plain,
+            "collection" => Kind::Collection,
+            "date" => Kind::Date,
+            of => Kind::Case(of.to_owned()),
+        })
+    }
+
     /// The list that an expression writes: `[...]`, or what `(fn () => [...])()` gives.
     fn written_list(expression: &super::super::Expr) -> Option<&[(Option<super::super::Expr>, super::super::Expr, bool)]> {
         use super::super::Expr;
@@ -3210,9 +3246,12 @@ pub mod objects {
         let last = || LAST.with_borrow(Clone::clone);
         let date = |name: &str| ["add", "sub", "startOf", "endOf", "set"].iter().any(|start| name.strip_prefix(start).is_some_and(|rest| rest.starts_with(|letter: char| letter.is_ascii_uppercase()))) || matches!(name, "copy" | "clone" | "toImmutable" | "toMutable" | "utc");
         let is_array = matches!(value, Array(_));
+        // An array or a collection is a list here, and a date or a case a text or a number.
+        let fits = |kind: Option<Kind>| kind.is_some_and(|kind| *value != Null && is_array == matches!(kind, Kind::Plain | Kind::Collection));
         Some(match expression {
             Expr::Constant(class, case) => enum_case(class, case).map_or(Kind::Plain, Kind::Case),
             Expr::Static(class, name, _) if *value != Null && case_of(class, name).is_some() => Kind::Case(case_of(class, name)?),
+            Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
             Expr::Property(..) => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
@@ -3222,6 +3261,11 @@ pub mod objects {
             Expr::Method(_, name, ..) if is_array => {
                 if let Some(kind) = declared(name) {
                     kind
+                } else if fits(of_service(None, name)) {
+                    of_service(None, name)?
+                } else if name == "value" {
+                    // `$query->value('settings')`: the column as its cast gives it.
+                    if last() == Kind::Collection { Kind::Collection } else { Kind::Plain }
                 } else if ARRAYS.contains(&name.as_str()) {
                     Kind::Plain
                 } else if matches!(name.as_str(), "only" | "except") {
@@ -3230,6 +3274,8 @@ pub mod objects {
                     Kind::Collection
                 }
             }
+            Expr::Method(_, name, args, _) if name == "value" && args.len() == 1 && SEEN.with_borrow(|seen| seen.last() == Some(value)) => last(),
+            Expr::Method(_, name, ..) if fits(of_service(None, name)) => of_service(None, name)?,
             Expr::Method(_, name, ..) if TEXTS.contains(&name.as_str()) => Kind::Plain,
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
             Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
@@ -3283,6 +3329,18 @@ pub mod objects {
                             *value = sealed(item, value.clone())?;
                         }
                     }
+                }
+                let parts = PARTS.with_borrow(Clone::clone);
+                let is_only = matches!(expression, super::super::Expr::Method(_, name, ..) if name == "only");
+                if is_only && parts.len() == items.len() && parts.iter().zip(&items).all(|((name, value, _), item)| (name, value) == (&item.0, &item.1)) {
+                    for ((.., kind), (_, value)) in parts.into_iter().zip(items.iter_mut()) {
+                        match (kind, value.clone()) {
+                            (Kind::Date, Text(date)) => *value = hold(Held::Date(String::from_utf8(date)?)),
+                            (Kind::Case(class), case) => *value = hold(Held::Case(class, case)),
+                            _ => {}
+                        }
+                    }
+                    return Ok(Array(items));
                 }
                 if items.iter().any(|(_, item)| seen(item)) {
                     return Err("needs PHP (an array of dates or of cases of an enum)".into());
