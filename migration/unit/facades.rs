@@ -363,10 +363,7 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
     };
     let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
     match (name, args) {
-        ("isSuccessful", []) => Ok(Some(Bool((200..300).contains(&response.status)))),
-        ("isOk", []) => Ok(Some(Bool(response.status == 200))),
         ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
-        ("isClientError" | "isServerError", []) => Ok(Some(Bool(response.status / 100 == if name == "isClientError" { 4 } else { 5 }))),
         ("assertHeader", [header, rest @ ..]) if rest.len() <= 1 => {
             let header = string(header)?;
             let Some(actual) = response.header(&header) else { return failed(format!("Header [{header}] not present on response.\n{}", shown_body())) };
