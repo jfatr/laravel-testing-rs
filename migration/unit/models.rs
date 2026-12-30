@@ -3373,7 +3373,7 @@ pub mod objects {
 
     // What answers a text or an array of PHP's own.
     const TEXTS: &[&str] = &[
-        "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
+        "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toIsoString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
     const ARRAYS: &[&str] = &["files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated"];

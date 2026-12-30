@@ -444,6 +444,8 @@ pub mod rust_backend {
     ) -> Outcome {
         CONFIG_ERROR.with_borrow_mut(Option::take);
         let applied = overrides.to_vec();
+        // What `configure` passes over is of this attempt, whose state begins after it.
+        STATE.with_borrow_mut(|state| state.skipped.clear());
         runtime.block_on(async {
             let app = application(overrides);
             if let Some(error) = CONFIG_ERROR.with_borrow_mut(Option::take) {
@@ -461,7 +463,7 @@ pub mod rust_backend {
                     RESPONSES.with_borrow_mut(HashMap::clear);
                     #[cfg(rust_data)]
                     let embeds = !applied.is_empty() && facades::embeds();
-                    STATE.with_borrow_mut(|state| *state = State { uses, config: applied, ..State::default() });
+                    STATE.with_borrow_mut(|state| *state = State { uses, config: applied, skipped: std::mem::take(&mut state.skipped), ..State::default() });
                     // The helper `TestCase::setUp` does what the PHP test case's setUp does
                     // (`$this->user`...), before each case.
                     let set_up = || -> Result<()> {
@@ -1356,6 +1358,16 @@ pub mod rust_backend {
             if let Some(index) = id.checked_sub(MODELS) {
                 STATE.with_borrow_mut(|state| state.models[index as usize] = model);
             }
+        }
+    }
+
+    /// Whether it only reads variables, so that reading it twice changes nothing.
+    fn reads(expression: &Expr) -> bool {
+        match expression {
+            Expr::Variable(_) | Expr::Literal(_) => true,
+            Expr::Property(object, ..) => reads(object),
+            Expr::Index(object, index) => reads(object) && reads(index),
+            _ => false,
         }
     }
 
@@ -5946,6 +5958,38 @@ pub mod rust_backend {
             }
         }
 
+        /// What is before `??`: null also for a variable that no statement has set yet, and for a property or an item of null.
+        fn set_or_null(&mut self, expression: &Expr) -> Result<Value> {
+            let (Expr::Property(object, ..) | Expr::Index(object, _)) = expression else {
+                return match expression {
+                    Expr::Variable(name) if name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Ok(Null),
+                    other => self.eval(other),
+                };
+            };
+            let whole = self.set_or_null(object)?;
+            if whole == Null {
+                return Ok(Null);
+            }
+            if reads(object) {
+                return match (self.eval(expression), expression) {
+                    // A property that the test hasn't set yet.
+                    (Err(error), Expr::Property(object, name, _)) if matches!(&**object, Expr::Variable(this) if this == "this") && error.to_string() == format!("$this->{name} is not set") => Ok(Null),
+                    (value, _) => value,
+                };
+            }
+            // A call before it runs once.
+            const HELD: &str = "\0before ??";
+            self.locals.push((HELD.to_owned(), whole));
+            let held = Box::new(Expr::Variable(HELD.to_owned()));
+            let value = self.eval(&match expression {
+                Expr::Property(_, name, nullsafe) => Expr::Property(held, name.clone(), *nullsafe),
+                Expr::Index(_, index) => Expr::Index(held, index.clone()),
+                other => other.clone(),
+            });
+            self.locals.retain(|(name, _)| name != HELD);
+            value
+        }
+
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
             if let Some((facade, read, args)) = translated_fake(expression) {
                 let args = self.eval_named(args, &format!("{facade}::{read}"))?;
@@ -6397,11 +6441,7 @@ pub mod rust_backend {
                     }
                 }
                 Expr::Binary(op, left, right) => {
-                    let left = match &**left {
-                        // A variable that no statement has set yet.
-                        Expr::Variable(name) if *op == "??" && name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Null,
-                        left => self.eval(left)?,
-                    };
+                    let left = if *op == "??" { self.set_or_null(left)? } else { self.eval(left)? };
                     if *op == "??" {
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
@@ -6807,7 +6847,8 @@ pub mod rust_backend {
         crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
     }
 
-    fn skip(reason: String) {
+    /// Notes what a step passed over: if its case then fails, it is one that needs PHP.
+    pub fn skip(reason: String) {
         STATE.with_borrow_mut(|state| {
             if !state.skipped.contains(&reason) {
                 state.skipped.push(reason);
@@ -9056,6 +9097,8 @@ pub mod rust_backend {
 
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".
     fn time_method(time: &str, name: &str, args: &[Value]) -> Result<Value> {
+        // PHP reads the name of a method in any case, and this one is written in both ways.
+        let name = if name.eq_ignore_ascii_case("toISOString") { "toISOString" } else { name };
         let parsed = parse_time(time)?;
         if let Some(value) = language::of_time(parsed, name, args)? {
             return Ok(value);
@@ -9086,7 +9129,7 @@ pub mod rust_backend {
             ("startOfMinute", []) => return Ok(text(&format!("{}:00", &format_time(parsed)[..16]))),
             ("startOfHour", []) => return Ok(text(&format!("{}:00:00", &format_time(parsed)[..13]))),
             ("endOfDay", []) => return Ok(text(&format!("{} 23:59:59", &format_time(parsed)[..10]))),
-            ("setTime", [hour, minute, rest @ ..]) if rest.len() <= 1 => {
+            ("setTime", [hour, minute, rest @ ..]) if matches!(rest, [] | [_] | [_, Int(0)]) => {
                 let second = rest.first().map_or(Ok(0), int_of)?;
                 return Ok(text(&format!("{} {:02}:{:02}:{second:02}", &format_time(parsed)[..10], int_of(hour)?, int_of(minute)?)));
             }

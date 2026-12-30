@@ -2140,6 +2140,10 @@ fn carbon_makes_the_days_that_exist() {
             "\\Carbon\\Carbon::createFromDate(2024, 3, 1)->subDay()->endOfDay()->toDateTimeString()",
             "2024-02-29 23:59:59",
         ),
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 2, 29)->setTime(9, 30, 0, 0)->toIsoString()",
+            "2024-02-29T09:30:00.000000Z",
+        ),
     ] {
         assert_eq!(run(code).unwrap(), text(expected), "{code}");
     }
@@ -2170,4 +2174,35 @@ fn reflection_reads_a_property_of_an_object_and_no_declaration() {
     ] {
         assert!(run(asks).is_err(), "{asks}");
     }
+}
+
+#[test]
+fn what_is_missing_before_a_double_question_mark_is_null() {
+    let run = |code: &str, args: Vec<Value>| {
+        rust_backend::evaluated(code, args).map_err(|error| error.to_string())
+    };
+    for code in [
+        "$claim->id ?? 'none'",
+        "$claim->owner->id ?? 'none'",
+        "$claim['id']['name'] ?? 'none'",
+        "$claim->rows['id'] ?? 'none'",
+        "$this->unknown ?? $claim ?? 'none'",
+    ] {
+        assert_eq!(
+            run(code, vec![Value::Null]).unwrap(),
+            text("none"),
+            "{code}"
+        );
+    }
+    let job = rust_backend::object("App\\Jobs\\Send", vec![("event".into(), text("sent"))]);
+    assert_eq!(
+        run("$job->event ?? 'none'", vec![job.clone()]).unwrap(),
+        text("sent")
+    );
+    assert_eq!(
+        run("(fn () => $job)()->event ?? 'none'", vec![job]).unwrap(),
+        text("sent")
+    );
+    // Without `??`, a property of null is an error.
+    assert!(run("$claim->id", vec![Value::Null]).is_err());
 }
