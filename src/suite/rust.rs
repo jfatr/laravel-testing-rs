@@ -40,7 +40,7 @@ pub(super) struct Backend {
     /// The schema of its test database as SQL. By default, `pg_dump --schema-only` of the suite's
     /// PHP test database without Laravel's `migrations` table, with the connection of the
     /// application's .env.testing or .env. A file is loaded as it is.
-    schema: Option<PathBuf>,
+    pub(super) schema: Option<PathBuf>,
 }
 
 /// `selected` builds in a fraction of the time and disk when few cases of a large suite run.
@@ -109,8 +109,8 @@ pub(super) fn application() -> String {
 pub(super) fn lock(suite: &Suite) -> Result<File> {
     let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(&home)?;
-    // The suite's own build stays out of the application's repository.
-    write_if_changed(&home.join(".gitignore"), b"/target\n/run.lock\n")?;
+    // All of it is written again, and some has values of the application's configuration.
+    write_if_changed(&home.join(".gitignore"), b"*\n")?;
     let lock = File::create(home.join("run.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -186,12 +186,13 @@ pub(super) fn run(
     fs::create_dir_all(home.join("tests"))?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
-    for name in ["runtime.rs", "testing.rs", "backend.rs", "language.rs"] {
+    for name in ["runtime.rs", "testing.rs", "language.rs"] {
         write_if_changed(
             &home.join(name),
             &fs::read(suite.asset(&format!("unit/{name}")))?,
         )?;
     }
+    write_if_changed(&home.join("backend.rs"), &evaluator(suite, Some(&krate))?)?;
     // The models of the application in PHP, its factories and what else a step may ask of it.
     let project = super::browser::Project::of_rust(suite, backend, &home)?;
     let models = project.write_facts(&home)?;
@@ -291,6 +292,12 @@ pub(super) fn run(
                 suite.config.database
             ),
         );
+    }
+    // The `array` drivers of PHP, by the name that laravel-rust has for them.
+    for name in ["CACHE_STORE", "SESSION_DRIVER"] {
+        if !env.contains_key(name) && php_env(suite).get(name).is_some_and(|v| v == "array") {
+            env.insert(name.into(), "memory".into());
+        }
     }
     let mut envs = String::new();
     for (name, value) in &env {
@@ -764,6 +771,30 @@ pub(super) fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 // The application crate's package name and its laravel-rust requirement.
+/// unit/backend.rs for the laravel-rust of the crate: before 0.5 it has no `lang`.
+pub(super) fn evaluator(suite: &Suite, krate: Option<&Path>) -> Result<Vec<u8>> {
+    let source = fs::read_to_string(suite.asset("unit/backend.rs"))?;
+    let old = krate
+        .and_then(|krate| app_package(krate).ok())
+        .and_then(|(_, laravel)| {
+            let version = laravel.strip_prefix("version = ")?;
+            let version = version.trim_matches(|letter: char| !letter.is_ascii_digit());
+            let mut parts = version.split('.');
+            Some((
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+            ))
+        })
+        .is_some_and(|version| version < (0, 5));
+    Ok(if old {
+        source
+            .replace("Some(laravel::lang::locale())", "None")
+            .into_bytes()
+    } else {
+        source.into_bytes()
+    })
+}
+
 pub(super) fn app_package(krate: &Path) -> Result<(String, String)> {
     let manifest: toml::Value = toml::from_str(&fs::read_to_string(krate.join("Cargo.toml"))?)?;
     let package = manifest["package"]["name"]

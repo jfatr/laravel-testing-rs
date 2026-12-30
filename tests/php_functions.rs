@@ -1010,6 +1010,49 @@ fn laravel_values_answer_as_theirs() {
             "13",
         ),
         ("json_encode(collect([1, 2])->avg())", "1.5"),
+        // The keys of an array of PHP: one of each, and a number for a text that is one.
+        (
+            "json_encode(collect([['k' => 'a', 'v' => 1], ['k' => 'a', 'v' => 2]])->pluck('v', 'k')->all())",
+            r#"{"a":2}"#,
+        ),
+        (
+            "json_encode(collect([['k' => '7', 'v' => 1]])->keyBy('k')->has(7))",
+            "true",
+        ),
+        (
+            "json_encode(collect(['a', 'b', 'a'])->flip()->all())",
+            r#"{"a":2,"b":1}"#,
+        ),
+        (
+            "json_encode(collect([['on' => true], ['on' => false], ['on' => true]])->groupBy('on')->map(fn ($g) => count($g))->all())",
+            r#"{"1":2,"0":1}"#,
+        ),
+        (
+            "json_encode(collect([5 => 'a', 'k' => 'b'])->merge(['k' => 'c', 9 => 'd'])->all())",
+            r#"{"0":"a","k":"c","1":"d"}"#,
+        ),
+        (
+            "json_encode(collect([['a' => 1], ['a' => 2, 'b' => 3], 4])->collapse()->all())",
+            r#"{"a":2,"b":3}"#,
+        ),
+        (
+            "json_encode(collect(['1e1', 10, null])->diff(['10'])->values()->all())",
+            r#"["1e1",null]"#,
+        ),
+        (
+            "json_encode(collect(['1e1', 10])->intersect(['10'])->values()->all())",
+            "[10]",
+        ),
+        ("json_encode(collect(['x' => 1])->has(['x', 'y']))", "false"),
+        // A condition of when() may be a function, and one that gives nothing leaves the collection.
+        (
+            "json_encode(collect([1])->when(fn ($c) => $c->count() > 1, fn ($c) => $c->push(2))->all())",
+            "[1]",
+        ),
+        (
+            "json_encode(collect([])->whenEmpty(function ($c) { $x = 1; })->all())",
+            "[]",
+        ),
     ] {
         let found = rust_backend::php(code, vec![]);
         assert_eq!(
@@ -1787,6 +1830,19 @@ fn a_row_of_a_table_is_told_by_its_cells() {
             missing(list![list!["Ana B"]]),
             Some(vec!["Ana B".to_owned()])
         );
+    }
+    // Every row, in its order and no other.
+    let rows = "| N |\n+---+\n| 1 |\n| 2 |\n| 3 |";
+    let missing = |rows_wanted: Value| {
+        rust_backend::answers::missing_row(rows, &list!["N"], &rows_wanted).unwrap()
+    };
+    assert_eq!(missing(list![list![1], list![2], list![3]]), None);
+    for wanted in [
+        list![list![2], list![1], list![3]],
+        list![list![1], list![2]],
+        list![list![1], list![2], list![3], list![3]],
+    ] {
+        assert!(missing(wanted).is_some());
     }
 }
 

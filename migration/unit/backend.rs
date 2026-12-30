@@ -3330,6 +3330,24 @@ pub mod rust_backend {
         array.put(key, value)
     }
 
+    /// The condition of when(), which may be a function of what it is asked of.
+    pub fn asked(condition: &Value, of: &Value) -> Result<Value> {
+        if matches!(condition, Callback(_)) { invoke(condition, vec![of.clone()]) } else { Ok(condition.clone()) }
+    }
+
+    /// An array of these entries, as PHP writes each: a later one takes the place of the same key.
+    fn keyed(entries: Vec<(Value, Value)>) -> Result<Value> {
+        let mut made = Array(Vec::new());
+        for (key, value) in entries {
+            let key = match &key {
+                Object(_) => key_of(&string(&key)?),
+                key => array_key(key)?,
+            };
+            made.put(key, value)?;
+        }
+        Ok(made)
+    }
+
     /// `$array[] = $value`: at the key after the highest number, also when the array is not a list.
     fn append(array: &mut Value, value: Value) -> Result<()> {
         let Array(items) = &*array else { return Err(format!("[] of {}", shown(array)).into()) };
@@ -7260,12 +7278,11 @@ pub mod rust_backend {
                 STATE.with_borrow_mut(|state| state.listeners.push(listener.clone()));
                 Null
             }
-            // The events of the application stay in its process, and a test that dispatches one needs PHP: this
-            // listener hears nothing, so a check of what it heard fails, and says why.
+            // The events of the application stay in its process: this listener would hear nothing, and a test that
+            // expects nothing of it would pass.
             #[cfg(rust_data)]
             ("Event", "listen", [event, Callback(_)]) => {
-                skip(format!("Event::listen({}): the events of the application in Rust are its own", short(&string(event)?)));
-                Null
+                return Err(format!("needs PHP (Event::listen({}): the events of the application in Rust are its own)", short(&string(event)?)).into());
             }
             #[cfg(rust_data)]
             ("Hash", "make", [plain]) => text(AsRef::<str>::as_ref(&wait(laravel::hash::make(&string(plain)?)).map_err(|error| format!("Hash::make(): {error:#}"))?)),
@@ -9539,6 +9556,26 @@ pub mod rust_backend {
         };
         let listed = |values: Vec<Value>| Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let same = |a: &Value, b: &Value| loosely_equal(a, b).unwrap_or(a == b);
+        // array_diff() and array_intersect() compare what each is as text.
+        let written = |a: &Value, b: &Value| match (string(a), string(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        // array_merge(): the numbers of the keys start again, and a text is the last of its name.
+        fn merged<'a>(entries: impl Iterator<Item = &'a (Value, Value)>) -> Result<Value> {
+            let mut made = Array(Vec::new());
+            let mut next = 0;
+            for (key, item) in entries {
+                match array_key(key)? {
+                    Int(_) => {
+                        made.put(Int(next), item.clone())?;
+                        next += 1;
+                    }
+                    key => made.put(key, item.clone())?,
+                }
+            }
+            Ok(made)
+        }
         // Those that a condition keeps, with their keys.
         let kept = |keep: &dyn Fn(&(Value, Value)) -> Result<bool>| -> Result<Vec<(Value, Value)>> {
             let mut found = Vec::new();
@@ -9589,16 +9626,11 @@ pub mod rust_backend {
             }
             // [$key => $value] pairs of the result; a later key replaces an earlier one.
             ("mapWithKeys", [Callback(_)]) => {
-                let mut found: Vec<(Value, Value)> = Vec::new();
+                let mut found = Vec::new();
                 for entry in items {
-                    for (key, value) in array_items(part(chosen, entry)?) {
-                        match found.iter_mut().find(|(existing, _)| *existing == key) {
-                            Some((_, slot)) => *slot = value,
-                            None => found.push((key, value)),
-                        }
-                    }
+                    found.extend(array_items(part(chosen, entry)?));
                 }
-                Array(found)
+                keyed(found)?
             }
             ("each", [Callback(_)]) => {
                 for entry in items {
@@ -9637,7 +9669,10 @@ pub mod rust_backend {
             ("every", [_, ..]) => Bool(wanted(args)?.len() == items.len()),
             ("isEmpty", []) => Bool(items.is_empty()),
             ("isNotEmpty", []) => Bool(!items.is_empty()),
-            ("has", [key]) => Bool(items.iter().any(|(found, _)| found == key)),
+            ("has", [key]) => {
+                let keys = whole(key).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+                Bool(keys.iter().all(|key| items.iter().any(|(found, _)| array_key(found).is_ok_and(|found| found == *key))))
+            }
             ("sum", [] | [_]) => {
                 let mut whole = 0i64;
                 let mut decimal = 0f64;
@@ -9686,18 +9721,16 @@ pub mod rust_backend {
                 Array(found)
             }
             ("keyBy", [_]) => {
-                let mut found: Vec<(Value, Value)> = Vec::new();
-                for entry in items {
-                    let key = part(chosen, entry)?;
-                    found.retain(|(existing, _)| *existing != key);
-                    found.push((key, entry.1.clone()));
-                }
-                Array(found)
+                keyed(items.iter().map(|entry| Ok((part(chosen, entry)?, entry.1.clone()))).collect::<Result<_>>()?)?
             }
             ("groupBy", [_]) => {
                 let mut found: Vec<(Value, Vec<Value>)> = Vec::new();
                 for entry in items {
-                    let key = part(chosen, entry)?;
+                    let key = match part(chosen, entry)? {
+                        Array(_) => return Err("->groupBy() of many keys".into()),
+                        key @ Object(_) => key_of(&string(&key)?),
+                        key => array_key(&key)?,
+                    };
                     match found.iter_mut().find(|(existing, _)| *existing == key) {
                         Some((_, group)) => group.push(entry.1.clone()),
                         None => found.push((key, vec![entry.1.clone()])),
@@ -9705,58 +9738,58 @@ pub mod rust_backend {
                 }
                 Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
             }
-            ("pluck", [path, by]) => Array(items.iter().map(|entry| Ok((part(Some(by), entry)?, part(Some(path), entry)?))).collect::<Result<_>>()?),
+            ("pluck", [path, by]) => keyed(items.iter().map(|entry| Ok((part(Some(by), entry)?, part(Some(path), entry)?))).collect::<Result<_>>()?)?,
             ("implode" | "join", [glue]) if !matches!(glue, Callback(_)) => text(&items.iter().map(|(_, item)| string(item)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("implode", [path, glue]) => text(&items.iter().map(|entry| string(&part(Some(path), entry)?)).collect::<Result<Vec<_>>>()?.join(&string(glue)?)),
             ("reverse", []) => Array(items.iter().rev().cloned().collect()),
-            ("flip", []) => Array(items.iter().map(|(key, item)| (item.clone(), key.clone())).collect()),
+            ("flip", []) => keyed(items.iter().map(|(key, item)| (item.clone(), key.clone())).collect())?,
             ("take" | "skip", [Int(count)]) if *count >= 0 => {
                 let at = (*count as usize).min(items.len());
                 Array(if name == "take" { items[..at].to_vec() } else { items[at..].to_vec() })
             }
             ("only", [keys]) => {
-                let keys = whole(keys);
-                Array(kept(&|(key, _)| Ok(keys.contains(key)))?)
+                let keys = whole(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+                Array(kept(&|(key, _)| Ok(keys.contains(&array_key(key)?)))?)
             }
             ("except", [keys]) => {
-                let keys = whole(keys);
-                Array(kept(&|(key, _)| Ok(!keys.contains(key)))?)
+                let keys = whole(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+                Array(kept(&|(key, _)| Ok(!keys.contains(&array_key(key)?)))?)
             }
             ("diff", [others]) => {
                 let others = whole(others);
-                Array(kept(&|(_, item)| Ok(!others.iter().any(|one| same(one, item))))?)
+                Array(kept(&|(_, item)| Ok(!others.iter().any(|one| written(one, item))))?)
             }
             ("intersect", [others]) => {
                 let others = whole(others);
-                Array(kept(&|(_, item)| Ok(others.iter().any(|one| same(one, item))))?)
+                Array(kept(&|(_, item)| Ok(others.iter().any(|one| written(one, item))))?)
             }
             ("merge" | "concat", [Array(others)]) => {
-                let mut found = items.to_vec();
-                for (key, item) in others {
-                    match (key, name) {
-                        (Text(_), "merge") if found.iter().any(|(existing, _)| existing == key) => {
-                            found.iter_mut().filter(|(existing, _)| existing == key).for_each(|(_, slot)| *slot = item.clone());
-                        }
-                        (Text(_), "merge") => found.push((key.clone(), item.clone())),
-                        _ => found.push((Int(found.iter().filter_map(|(key, _)| integer(key)).max().map_or(0, |last| last + 1)), item.clone())),
+                if name == "merge" {
+                    merged(items.iter().chain(others))?
+                } else {
+                    let mut found = Array(items.to_vec());
+                    for (_, item) in others {
+                        append(&mut found, item.clone())?;
                     }
+                    found
                 }
-                Array(found)
             }
             ("push" | "add", [item]) => {
-                let mut found = items.to_vec();
-                found.push((Int(items.iter().filter_map(|(key, _)| integer(key)).max().map_or(0, |last| last + 1)), item.clone()));
-                Array(found)
+                let mut found = Array(items.to_vec());
+                append(&mut found, item.clone())?;
+                found
             }
-            ("collapse" | "flatten", []) => {
-                fn flat(value: &Value, deep: bool, found: &mut Vec<Value>) {
+            // array_merge() of the items that are arrays.
+            ("collapse", []) => merged(items.iter().filter_map(|(_, item)| if let Array(inside) = item { Some(inside) } else { None }).flatten())?,
+            ("flatten", []) => {
+                fn flat(value: &Value, found: &mut Vec<Value>) {
                     match value {
-                        Array(items) => items.iter().for_each(|(_, item)| if deep { flat(item, deep, found) } else { found.push(item.clone()) }),
+                        Array(items) => items.iter().for_each(|(_, item)| flat(item, found)),
                         other => found.push(other.clone()),
                     }
                 }
                 let mut found = Vec::new();
-                items.iter().for_each(|(_, item)| flat(item, name == "flatten", &mut found));
+                items.iter().for_each(|(_, item)| flat(item, &mut found));
                 listed(found)
             }
             _ => return language::of_collection(items, name, args),

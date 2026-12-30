@@ -68,7 +68,6 @@ function translatePest(string $source, ?array $tree = null, ?array $pageInputs =
     }
     // A case that serves its application can also hold the page in PHP, as code of the project expects
     // it: what has no Rust for its page runs with the page of `unit --browser-page`.
-    if (getenv('DBG_FIRST')) foreach ($report['cases'] as $row) if ($row['status']==='review') fwrite(STDERR,'FIRST '.$filename.':'.($row['line'] ?? 0).' | '.$row['reason']."\n");
     if (isset($browser) && $browser->served && array_any($report['cases'],static fn($row)=>$row['status']==='review'))
         $code .= pageCases($source,$filename,$pageInputs[1],$preserveInactive,$report);
     if (!$report['cases'] && empty($report['inactive'])) $report['cases'][] = ['status'=>'review','reason'=>'no Pest tests'];

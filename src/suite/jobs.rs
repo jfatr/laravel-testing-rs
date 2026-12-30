@@ -10,7 +10,11 @@ use std::path::Path;
 /// The file of unit/app-jobs.rs with its `JOBS`, from the crate's `src/jobs`; none without a crate.
 pub(super) fn table(suite: &Suite, krate: Option<&Path>) -> Result<String> {
     let mut rows = String::new();
+    // Private to the application, or behind one of its features, they have no name here.
     if let Some(folder) = krate
+        .filter(|krate| {
+            fs::read_to_string(krate.join("src/lib.rs")).is_ok_and(|lib| opens(&lib, "jobs"))
+        })
         .map(|krate| krate.join("src/jobs"))
         .filter(|folder| folder.is_dir())
     {
@@ -67,7 +71,7 @@ fn module(folder: &Path, path: &str, rows: &mut String) -> Result<()> {
         let Some(name) = entry.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
-        let public = own.lines().any(|line| line == format!("pub mod {name};"));
+        let public = opens(&own, name);
         if entry.is_dir() {
             if public {
                 module(&entry, &format!("{path}::{name}"), rows)?;
@@ -91,6 +95,23 @@ fn module(folder: &Path, path: &str, rows: &mut String) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the module has `pub mod name;`, always.
+fn opens(own: &str, name: &str) -> bool {
+    let wanted = format!("pub mod {name};");
+    let mut conditional = false;
+    for line in own.lines().map(str::trim) {
+        if line == wanted {
+            return !conditional;
+        }
+        if line.starts_with("#[cfg") {
+            conditional = true;
+        } else if !line.starts_with("#[") && !line.starts_with("//") {
+            conditional = false;
+        }
+    }
+    false
 }
 
 /// What the module says of another one with `pub use name::{...}`.
@@ -123,6 +144,7 @@ fn jobs(source: &str) -> Vec<Job> {
     let mut found = Vec::new();
     let mut lines = source.lines().peekable();
     let mut says = Vec::new();
+    let mut conditional = false;
     while let Some(line) = lines.next() {
         if let Some(text) = line.strip_prefix("///") {
             let words = text.split('`').skip(1).step_by(2);
@@ -139,8 +161,10 @@ fn jobs(source: &str) -> Vec<Job> {
             continue;
         }
         if line.starts_with("#[") {
+            conditional |= line.starts_with("#[cfg(");
             continue;
         }
+        let behind = std::mem::take(&mut conditional);
         let documented = std::mem::take(&mut says);
         let Some(rest) = line.strip_prefix("pub struct ") else {
             continue;
@@ -149,7 +173,7 @@ fn jobs(source: &str) -> Vec<Job> {
             .chars()
             .take_while(|letter| letter.is_alphanumeric() || *letter == '_')
             .collect();
-        if !is_job(source, &name) {
+        if behind || !is_job(source, &name) {
             continue;
         }
         let mut fields = Vec::new();
@@ -197,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_job_has_its_fields_and_what_its_documentation_names() {
-        let source = "use laravel::queue::{job, Queueable};\n\n/// `App\\Jobs\\SendInvoiceJob`: sends the `invoice` twice.\n#[derive(Queueable)]\npub struct SendInvoice {\n    /// Whose.\n    pub order_id: i64,\n    #[serde(default)]\n    pub(crate) queue: Option<String>,\n}\n\n#[job(\n    tries = 3,\n)]\nimpl SendInvoice {\n    async fn handle(self) {}\n}\n\npub struct Other {\n    pub id: i64,\n}\n\nimpl Other {}\n\n#[derive(Queueable)]\npub struct Prune;\n\n#[job]\nimpl Prune {\n}\n\npub struct Close {}\n\n#[job]\nimpl Close {\n}\n";
+        let source = "use laravel::queue::{job, Queueable};\n\n/// `App\\Jobs\\SendInvoiceJob`: sends the `invoice` twice.\n#[derive(Queueable)]\npub struct SendInvoice {\n    /// Whose.\n    pub order_id: i64,\n    #[serde(default)]\n    pub(crate) queue: Option<String>,\n}\n\n#[job(\n    tries = 3,\n)]\nimpl SendInvoice {\n    async fn handle(self) {}\n}\n\npub struct Other {\n    pub id: i64,\n}\n\nimpl Other {}\n\n#[derive(Queueable)]\npub struct Prune;\n\n#[job]\nimpl Prune {\n}\n\n#[cfg(test)]\npub struct Tried;\n\n#[job]\nimpl Tried {\n}\n\npub struct Close {}\n\n#[job]\nimpl Close {\n}\n";
         assert_eq!(
             jobs(source),
             [
@@ -223,13 +247,19 @@ mod tests {
         let job = |name: &str| format!("pub struct {name};\n\n#[job]\nimpl {name} {{\n}}\n");
         fs::write(
             folder.join("mod.rs"),
-            "pub mod open;\nmod shown;\nmod hidden;\n\npub use shown::{Shown, Other};\n",
+            "pub mod open;\n#[cfg(feature = \"more\")]\npub mod behind;\nmod shown;\nmod hidden;\n\npub use shown::{Shown, Other};\n",
         )?;
-        for (file, name) in [("open", "Open"), ("shown", "Shown"), ("hidden", "Hidden")] {
+        for (file, name) in [
+            ("open", "Open"),
+            ("behind", "Behind"),
+            ("shown", "Shown"),
+            ("hidden", "Hidden"),
+        ] {
             fs::write(folder.join(format!("{file}.rs")), job(name))?;
         }
         let mut table = String::new();
         module(&folder, "app::jobs", &mut table)?;
+        assert!(!table.contains("Behind"), "{table}");
         assert!(table.contains("job::<app::jobs::open::Open>("), "{table}");
         assert!(table.contains("job::<app::jobs::Shown>("), "{table}");
         assert!(!table.contains("Hidden"), "{table}");

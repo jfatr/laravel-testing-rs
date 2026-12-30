@@ -1199,8 +1199,8 @@ impl Expectation {
     /// Returns a timeout, or an error as soon as two match.
     pub async fn to_be_visible(self) -> Result<()> {
         let Locator { tab, selector } = &self.locator;
-        // The engine waits inside the page, and through two matches, which one of them can't have.
-        if self.limit == wait_limit() && selector.ends_with(">> nth=0") {
+        // The engine waits its own 5 seconds inside the page, and through two matches, which one of them can't have.
+        if self.limit == Duration::from_secs(5) && selector.ends_with(">> nth=0") {
             return Ok(tab.page().assert_visibility(selector, true).await?);
         }
         self.holds("be visible", async || self.locator.is_visible().await)

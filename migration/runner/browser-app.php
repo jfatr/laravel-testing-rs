@@ -101,6 +101,13 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/te
         }
     }
 }
+/** Whether the conditions of a relation are of the model, the clock, the user or the configuration: others in each test. */
+function changes(ReflectionMethod $method): bool
+{
+    $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+    return (bool) preg_match('/\$this->\w+\b(?!\s*\()|\b(?:now|today|date|time|strtotime|auth|request|session)\(|\b(?:Carbon|DateTime)|\b(?:Auth|Date|Request|Session)::|where\w*\([^;]*?\b(?:app|config|resolve)\(|\bwhere\w*\([^;]*?\bConfig::/i', $code);
+}
+
 /**
  * A relation that is more than its keys, as the SQL of the keys that it gives: with its pivot, its conditions and its
  * limit. Null for one whose PHP reads the model or the clock, which are others when the test runs.
@@ -109,8 +116,7 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/te
  */
 function nestedRelation(string $class, ReflectionMethod $method): ?array
 {
-    $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
-    if (preg_match('/\$this->\w+\b(?!\s*\()|\bnow\(|\btoday\(|\bCarbon|\bauth\(|\bAuth::|\brequest\(/', $code)) return null;
+    if (changes($method)) return null;
     $parent = 918273645;
     try {
         $relation = R\Relation::noConstraints(static fn () => (new $class)->{$method->name}());
@@ -275,7 +281,7 @@ foreach (array_unique($classes) as $class) {
             }
             foreach ($query->orders ?? [] as $order) $orders[] = ($name = $column($order['column'] ?? null)) !== null ? '('.rust($name).', '.rust(strtolower($order['direction'])).')' : null;
             // The constraints of its parent's class, which every query of it has, are not the relation's.
-            if ($query->limit || $relation instanceof R\BelongsToMany || in_array(null, [...$wheres, ...$orders], true)) {
+            if ($query->limit || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
                 if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             }

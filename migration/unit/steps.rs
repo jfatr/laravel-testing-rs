@@ -485,7 +485,10 @@ fn who(name: &str, args: &[Value]) -> Result<Value> {
         super::facades::untold(name)
     };
     Ok(match (name, args) {
-        ("guard", [_] | []) => object(AUTH, Vec::new()),
+        ("guard", [] | [Null]) => object(AUTH, Vec::new()),
+        // The user of the test is the one of these: of another guard, only PHP knows.
+        ("guard", [guard]) if matches!(string(guard)?.as_str(), "web" | "sanctum") || read_config("auth.defaults.guard", None).is_ok_and(|default| default == *guard) => object(AUTH, Vec::new()),
+        ("guard", [guard]) => return Err(format!("needs PHP (Auth::guard({}))", shown(guard)).into()),
         ("shouldUse", [_]) => Null,
         ("forgetGuards" | "forgetUser", []) => {
             super::facades::forget_guards()?;
@@ -592,6 +595,23 @@ fn command(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
         .collect();
     let (code, output) = run_command(property(properties, "command"), property(properties, "arguments"), &answers)?;
     // The console in Rust folds no lines, and the one in PHP folds those of a test as wide as they are.
+    let printed: Vec<&str> = output.lines().map(str::trim_end).collect();
+    // PHP expects each line once, and one after the other.
+    let mut after = 0;
+    let lines: Vec<String> = expects.iter().filter(|(name, args)| name == "expectsOutput" && args.len() == 1).map(|(_, args)| string(&args[0])).collect::<Result<_>>()?;
+    for line in &lines {
+        let wanted: Vec<&str> = line.trim_end().split('\n').map(str::trim_end).collect();
+        let found = |from: usize| (from..printed.len()).find(|at| printed[*at..].starts_with(&wanted));
+        after = match found(after) {
+            Some(at) => at + wanted.len(),
+            None if found(0).is_some() => return failed(format!("Output {line:?} was not printed after the one before, or not as many times: {output}")),
+            None => return failed(format!("Output {line:?} was not printed: {output}")),
+        };
+        let times = lines.iter().filter(|other| *other == line).count();
+        if !line.trim().is_empty() && wanted.len() == 1 && printed.iter().filter(|said| **said == wanted[0]).count() > times {
+            return failed(format!("Output {line:?} was printed more than {times} times: {output}"));
+        }
+    }
     for (name, args) in expects {
         match (name.as_str(), args.as_slice()) {
             ("expectsQuestion" | "expectsConfirmation", _) => {}
@@ -602,7 +622,7 @@ fn command(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
             ("assertNotExitCode", [wanted]) if *wanted == Int(code) => return failed(format!("Unexpected status code [{code}] was received.")),
             ("assertExitCode" | "assertNotExitCode", [_]) => {}
             ("expectsOutput", []) if output.trim().is_empty() => return failed("Output was expected and there was none."),
-            ("expectsOutput", [line]) if !output.lines().any(|said| said.trim_end() == string(line).unwrap_or_default().trim_end()) => return failed(format!("Output {} was not printed: {output}", shown(line))),
+            ("doesntExpectOutput", [line]) if printed.contains(&string(line)?.trim_end()) => return failed(format!("Output {} was printed: {output}", shown(line))),
             ("expectsOutputToContain", [part]) if !output.contains(&string(part)?) => return failed(format!("Output does not contain {}: {output}", shown(part))),
             ("doesntExpectOutput", []) if !output.trim().is_empty() => return failed(format!("Output was printed: {output}")),
             ("doesntExpectOutputToContain", [part]) if output.contains(&string(part)?) => return failed(format!("Output contains {}: {output}", shown(part))),
@@ -699,9 +719,21 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
         }
         ("Str", "kebab", [value]) => {
+            let value = string(value)?;
+            if !value.is_empty() && value.bytes().all(|letter| letter.is_ascii_lowercase()) {
+                return Ok(Some(text(&value)));
+            }
+            // ucwords() without its spaces; then a hyphen before each capital of ASCII.
             let mut out = String::new();
-            for letter in string(value)?.chars().filter(|letter| !letter.is_whitespace()) {
-                if letter.is_uppercase() && !out.is_empty() {
+            let mut starts = true;
+            for letter in value.chars() {
+                if letter.is_whitespace() {
+                    starts = true;
+                    continue;
+                }
+                let letter = if starts { letter.to_ascii_uppercase() } else { letter };
+                starts = false;
+                if letter.is_ascii_uppercase() && !out.is_empty() {
                     out.push('-');
                 }
                 out.extend(letter.to_lowercase());

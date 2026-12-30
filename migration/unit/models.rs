@@ -1281,9 +1281,36 @@ fn where_sql(table: &str, conditions: &[Value], binds: &mut Vec<Value>) -> Resul
     Ok(if filter.is_empty() { String::new() } else { format!(" WHERE {filter}") })
 }
 
+/// `a OR b AND c` is `a OR (b AND c)`: what comes after an orWhere() is of its side, and not of both.
+fn as_sql_reads(conditions: &[Value]) -> Vec<Value> {
+    let mut read: Vec<Value> = Vec::new();
+    let mut either: Option<usize> = None;
+    for condition in conditions {
+        let sides = match condition {
+            Array(parts) => matches!(parts.as_slice(), [(_, Array(_)), (_, op), _] if *op == text(ANY)),
+            _ => false,
+        };
+        if let (Some(at), false, false, None) = (either, sides, is_note(condition), scope_of(condition)) {
+            let parts: Vec<Value> = array_items(read[at].clone()).into_iter().map(|(_, part)| part).collect();
+            let mut alternatives: Vec<Value> = array_items(parts[0].clone()).into_iter().map(|(_, side)| side).collect();
+            if let Some(last) = alternatives.pop() {
+                alternatives.push(list![list![last, condition.clone()], ALL, Null]);
+            }
+            read[at] = list![listed_conditions(alternatives), ANY, Null];
+            continue;
+        }
+        if sides {
+            either = Some(read.len());
+        }
+        read.push(condition.clone());
+    }
+    read
+}
+
 fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut Vec<Value>) -> Result<String> {
     let mut parts = Vec::new();
-    for part in conditions {
+    let read = if between == " AND " { as_sql_reads(conditions) } else { conditions.to_vec() };
+    for part in &read {
         if let Some((scope, class)) = scope_of(part) {
             // What the scope of PHP does to a query, done to one without conditions.
             let info = info(&class)?;
@@ -1522,7 +1549,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let other = query_parts(&query_method(&empty, &other, given)?)?.2;
             let trashed = list!["deleted_at", "=", Null];
             let soft = model_info.is_some_and(soft_deletes);
-            let (mut kept, before): (Vec<Value>, Vec<Value>) = conditions.into_iter().partition(|condition| scope_of(condition).is_some() || is_note(condition) || soft && *condition == trashed);
+            let (mut kept, before): (Vec<Value>, Vec<Value>) = as_sql_reads(&conditions).into_iter().partition(|condition| scope_of(condition).is_some() || is_note(condition) || soft && *condition == trashed);
             if before.is_empty() {
                 kept.extend(other);
             } else {
@@ -1530,8 +1557,9 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
             conditions = kept;
         }
-        ("when", [condition, function @ Callback(_), rest @ ..]) => {
-            let chosen = if condition.truthy() { Some(function) } else { rest.first() };
+        ("when" | "unless", [condition, function @ Callback(_), rest @ ..]) => {
+            let condition = &super::asked(condition, query)?;
+            let chosen = if condition.truthy() == (name == "when") { Some(function) } else { rest.first() };
             let Some(chosen) = chosen.filter(|chosen| **chosen != Null) else { return Ok(query.clone()) };
             let made = invoke(chosen, vec![query.clone(), condition.clone()])?;
             return Ok(if made == Null { query.clone() } else { made });
@@ -1627,7 +1655,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("pluck", [column, key]) => {
             let (column, key) = (string(column)?, string(key)?);
-            return Ok(Array(rows(&conditions, &orders, &limit)?.iter().map(|row| Ok((read_column(row, &key)?, read_column(row, &column)?))).collect::<Result<_>>()?));
+            return super::keyed(rows(&conditions, &orders, &limit)?.iter().map(|row| Ok((read_column(row, &key)?, read_column(row, &column)?))).collect::<Result<_>>()?);
         }
         ("clone" | "newQuery" | "lockForUpdate" | "sharedLock" | "withoutEagerLoads" | "getQuery" | "query", []) => {}
         ("whereRaw", [sql, rest @ ..]) if rest.len() <= 1 => conditions.push(list![sql.clone(), RAW, rest.first().cloned().unwrap_or(list![])]),
@@ -1667,8 +1695,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
         }
         ("with", given) => {
-            for (relation, _) in relations_named(given) {
+            for (relation, function) in relations_named(given) {
                 let relation = string(&relation)?;
+                if matches!(function, Callback(_)) {
+                    conditions.push(list![list![relation, function], LOADS, Null]);
+                    continue;
+                }
                 conditions.push(list![relation.split(['.', ':']).next().unwrap_or(&relation), LOADS, Null]);
             }
         }
@@ -1793,10 +1825,21 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             return super::query_method(query, name, args);
         }
         // Relations are read when the test asks for them.
-        ("load", _) => {}
+        ("load", given) if relations_named(given).iter().all(|(_, function)| *function == Null) => {}
         _ => {
             if let Some(info) = model_info {
-                if let Some(made) = scoped(info, &format!("scope:{name}"), query, args)? {
+                let scope = format!("scope:{name}");
+                if let Some(made) = scoped(info, &scope, query, args)? {
+                    let sides = |conditions: &[Value]| conditions.iter().filter(|condition| note_of(condition, ANY).is_some()).count();
+                    // Laravel groups what a scope with an orWhere() asks for.
+                    if sides(&query_parts(&made)?.2) > sides(&conditions) && !conditions.is_empty() {
+                        let alone = query_with(class.clone(), &table, Vec::new(), orders, limit);
+                        let (_, _, inside, orders, limit) = query_parts(&scoped(info, &scope, &alone, args)?.ok_or("a scope")?)?;
+                        let (notes, inside): (Vec<Value>, Vec<Value>) = inside.into_iter().partition(is_note);
+                        conditions.push(list![listed_conditions(inside), ALL, Null]);
+                        conditions.extend(notes);
+                        return Ok(query_with(class, &table, conditions, orders, limit));
+                    }
                     return Ok(made);
                 }
             }
@@ -1848,6 +1891,19 @@ fn relations_named(given: &[Value]) -> Vec<(Value, Value)> {
             one => vec![(one.clone(), Null)],
         })
         .collect()
+}
+
+/// `->load(['posts' => fn ($query) => $query->where(...)])`: the relation has only what the function leaves.
+fn load_only(value: &Value, relation: &str, function: &Value) -> Result<()> {
+    let class = model(value).ok_or("expected a model")?.class;
+    let known = || format!("needs PHP (the relation {relation} of {}, loaded with a function)", short(&class));
+    if relation.contains(['.', ':', ' ']) {
+        return Err(known().into());
+    }
+    let query = invoke_on(function, relation_query(value, relation)?.ok_or_else(known)?)?;
+    let read = query_method(&query, if relation_is_one(&class, relation) { "first" } else { "get" }, &[])?;
+    events::relate(value, relation, read);
+    Ok(())
 }
 
 fn loaded(value: &Value, relation: &str, set: Option<Value>) {
@@ -1985,7 +2041,10 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
         STATE.with_borrow_mut(|state| state.pivots.push((made.clone(), accessor, pivot)));
     }
     for relation in notes_of(conditions, LOADS) {
-        loaded(&made, &string(&relation)?, None);
+        match &relation {
+            Array(parts) => load_only(&made, &string(&parts[0].1)?, &parts[1].1)?,
+            relation => loaded(&made, &string(relation)?, None),
+        }
     }
     Ok(made)
 }
@@ -2393,9 +2452,10 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
         return Ok(pivot);
     }
     if let Some(query) = relation_query(value, name)? {
-        events::load(value, name);
         let one = relation_is_one(info.class, name);
         let read = query_method(&query, if one { "first" } else { "get" }, &[])?;
+        // The model keeps it: the next read is the same, whatever was written meanwhile.
+        events::relate(value, name, read.clone());
         objects::read((!one).then_some("collection"), &read);
         return Ok(read);
     }
@@ -2454,6 +2514,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         ("afterCreating", [function @ Callback(_)]) => states.push_item(list!["after", function.clone()])?,
         ("afterMaking", [_]) if !made_here()? => return Err("needs PHP (->afterMaking() of a factory)".into()),
         ("when" | "unless", [condition, function @ Callback(_), rest @ ..]) => {
+            let condition = &super::asked(condition, factory)?;
             let chosen = if condition.truthy() == (name == "when") { Some(function) } else { rest.first() };
             let Some(chosen) = chosen else { return Ok(factory.clone()) };
             let made = invoke(chosen, vec![factory.clone(), condition.clone()])?;
@@ -2923,7 +2984,14 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             None => Bool(false),
         },
         ("load" | "loadMissing", relations) => {
-            for relation in relations.iter().flat_map(|given| if let Array(items) = given { items.iter().map(|(_, one)| one.clone()).collect() } else { vec![given.clone()] }) {
+            for (relation, function) in relations_named(relations) {
+                if matches!(function, Callback(_)) {
+                    let relation = string(&relation)?;
+                    if name == "load" || events::relation(target, &relation).is_none() {
+                        load_only(target, &relation, &function)?;
+                    }
+                    continue;
+                }
                 // `issue.product`, `issue:id,title`: the relation of this model.
                 if let Text(_) = relation {
                     let relation = string(&relation)?;

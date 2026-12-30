@@ -76,7 +76,13 @@ if ($mode === 'copy') {
             END LOOP;
         END $$
         SQL);
-    $track();
+    exit(0);
+}
+if ($mode === 'load') {
+    // The tables of a file of SQL, in the place of those that the database has.
+    if (Illuminate\Support\Facades\DB::getDriverName() !== 'pgsql') throw new InvalidArgumentException('[rust] schema is of PostgreSQL');
+    Illuminate\Support\Facades\DB::unprepared('DROP SCHEMA IF EXISTS laravel_test CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public');
+    Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
     exit(0);
 }
 if ($mode === 'create') {

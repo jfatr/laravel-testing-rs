@@ -11,7 +11,7 @@ $parser=(new PhpParser\ParserFactory)->createForNewestSupportedVersion();
 $pp=new PhpParser\PrettyPrinter\Standard;
 function fingerprint($e){global $pp;return hash('sha256',$pp->prettyPrintExpr($e));}
 function must($condition,$node,$message){
-    if (!$condition) { if (getenv("DBG_TRACE")) fwrite(STDERR,"DBG line ".$node->getStartLine()." $message\n".implode("\n",array_slice(explode("\n",(new Exception)->getTraceAsString()),0,14))."\n"); throw new DomainException("line ".$node->getStartLine()." ".$message); }
+    if (!$condition) throw new DomainException("line ".$node->getStartLine()." ".$message);
 }
 function called($e,$names){
     return $e instanceof E\FuncCall && $e->name instanceof Name && $e->name->isUnqualified() && in_array((string)$e->name,$names,true);

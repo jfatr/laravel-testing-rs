@@ -250,8 +250,13 @@ pub fn text_of_html(html: &str) -> Result<String> {
         rest = end.map_or("", |(end, _)| &tag[end + 1..]);
     }
     out.push_str(rest);
+    decoded(&out)
+}
+
+/// html_entity_decode() of a page.
+pub fn decoded(html: &str) -> Result<String> {
     let mut decoded = String::new();
-    let mut rest = out.as_str();
+    let mut rest = html;
     while let Some(at) = rest.find('&') {
         decoded.push_str(&rest[..at]);
         rest = &rest[at..];
@@ -306,14 +311,21 @@ pub fn text_of_html(html: &str) -> Result<String> {
 /// Whether the output has the rows of a table, its header first. Laravel compares the lines of Symfony's table and
 /// laravel-rust draws its own frame, so their cells are what both have.
 pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option<Vec<String>>> {
-    let printed: Vec<Vec<String>> = output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let cells: Vec<&str> = if let Some(line) = line.strip_prefix('│') { line.strip_suffix('│')?.split(['┆', '│']).collect() } else { line.strip_prefix('|')?.strip_suffix('|')?.split('|').collect() };
-            Some(cells.into_iter().map(|cell| cell.trim().to_owned()).collect())
-        })
-        .collect();
+    // The rows of each table: another one starts at its frame, or after a line of something else.
+    let mut tables: Vec<Vec<Vec<String>>> = vec![Vec::new()];
+    for line in output.lines() {
+        let line = line.trim();
+        let cells: Option<Vec<&str>> = if let Some(line) = line.strip_prefix('│') {
+            line.strip_suffix('│').map(|line| line.split(['┆', '│']).collect())
+        } else {
+            line.strip_prefix('|').and_then(|line| line.strip_suffix('|')).map(|line| line.split('|').collect())
+        };
+        match cells {
+            Some(cells) => tables.last_mut().ok_or("a table")?.push(cells.into_iter().map(|cell| cell.trim().to_owned()).collect()),
+            None if line.starts_with(['├', '+', '╞']) => {}
+            None => tables.push(Vec::new()),
+        }
+    }
     let row = |cells: &Value| -> Result<Vec<String>> {
         wrapped(cells)
             .iter()
@@ -323,13 +335,16 @@ pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option
             })
             .collect()
     };
-    for wanted in std::iter::once(row(headers)).filter(|header| header.as_ref().is_ok_and(|header| !header.is_empty()) || header.is_err()).chain(wrapped(rows).iter().map(row)) {
-        let wanted = wanted?;
-        if !printed.contains(&wanted) {
-            return Ok(Some(wanted));
-        }
+    let wanted = std::iter::once(row(headers))
+        .filter(|header| header.as_ref().is_ok_and(|header| !header.is_empty()) || header.is_err())
+        .chain(wrapped(rows).iter().map(row))
+        .collect::<Result<Vec<_>>>()?;
+    if tables.contains(&wanted) {
+        return Ok(None);
     }
-    Ok(None)
+    // The first that no table has or, when all are there, the first of the table that is another.
+    let absent = wanted.iter().find(|row| !tables.iter().flatten().any(|printed| printed == *row));
+    Ok(absent.or(wanted.first()).cloned())
 }
 
 /// SQL as Laravel's query builder writes it, which is what a test looks for: `insert into "posts"` of an

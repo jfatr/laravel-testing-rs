@@ -4,6 +4,11 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 /// How long an assertion of a page waits: `pest()->browser()->timeout()` of the project, or Pest's 5 seconds.
 static WAIT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
 
+thread_local! {
+    /// The limit of `Playwright::usingTimeout()`: only of the case of this thread, since others run beside it.
+    static OWN_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Every translated case of a project with its own limit begins here.
 #[doc(hidden)]
 pub fn set_wait_limit(milliseconds: u64) {
@@ -12,22 +17,26 @@ pub fn set_wait_limit(milliseconds: u64) {
 
 #[doc(hidden)]
 pub fn wait_limit() -> std::time::Duration {
-    std::time::Duration::from_millis(WAIT_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
+    std::time::Duration::from_millis(
+        OWN_LIMIT
+            .get()
+            .unwrap_or_else(|| WAIT_LIMIT.load(std::sync::atomic::Ordering::Relaxed)),
+    )
 }
 
 /// `Playwright::usingTimeout()`: another limit until this value goes.
 #[doc(hidden)]
 #[must_use]
-pub struct Limited(u64);
+pub struct Limited(Option<u64>);
 
 #[doc(hidden)]
 pub fn limit_waits(milliseconds: u64) -> Limited {
-    Limited(WAIT_LIMIT.swap(milliseconds, std::sync::atomic::Ordering::Relaxed))
+    Limited(OWN_LIMIT.replace(Some(milliseconds)))
 }
 
 impl Drop for Limited {
     fn drop(&mut self) {
-        set_wait_limit(self.0);
+        OWN_LIMIT.set(self.0);
     }
 }
 
@@ -222,5 +231,20 @@ impl crate::TestApp {
         laravel_browser::run(async move { handle.goto(&target, options).await.map(drop) })
             .await
             .expect("navigating to frontend");
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::{limit_waits, wait_limit};
+
+    #[test]
+    fn a_limit_is_of_the_thread_that_sets_it() {
+        let limited = limit_waits(20);
+        assert_eq!(wait_limit().as_millis(), 20);
+        let other = std::thread::spawn(wait_limit).join().unwrap();
+        assert_eq!(other.as_millis(), 5000);
+        drop(limited);
+        assert_eq!(wait_limit().as_millis(), 5000);
     }
 }

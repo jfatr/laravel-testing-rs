@@ -2661,6 +2661,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
         }
         ("pipe", [function @ Callback(_)]) => invoke(function, vec![whole()])?,
         ("when" | "unless", [given, function @ Callback(_), rest @ ..]) if rest.len() <= 1 => {
+            let given = &asked(given, &whole())?;
             let chosen = if given.truthy() == (name == "when") { Some(function) } else { rest.first().filter(|other| **other != Null) };
             match chosen.map(|chosen| invoke(chosen, vec![whole(), given.clone()])).transpose()? {
                 None | Some(Null) => whole(),
@@ -2668,7 +2669,8 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             }
         }
         ("whenEmpty" | "whenNotEmpty", [function @ Callback(_)]) => {
-            if items.is_empty() == (name == "whenEmpty") { invoke(function, vec![whole()])? } else { whole() }
+            let made = if items.is_empty() == (name == "whenEmpty") { invoke(function, vec![whole()])? } else { Null };
+            if made == Null { whole() } else { made }
         }
         ("skipWhile" | "skipUntil" | "takeWhile" | "takeUntil", [wanted]) => {
             let until = name.ends_with("Until");

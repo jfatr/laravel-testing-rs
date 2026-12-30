@@ -363,10 +363,12 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
             this()
         }
         ("assertSeeInOrder" | "assertSeeTextInOrder", [values, rest @ ..]) if rest.len() <= 1 => {
-            let page = text_of_html(&body())?;
+            // assertSeeInOrder() looks at the page as it is, with its tags.
+            let read = |html: &str| if name == "assertSeeInOrder" { super::answers::decoded(html) } else { text_of_html(html) };
+            let page = read(&body())?;
             let mut at = 0;
             for part in texts(values, escapes(rest))? {
-                let part = text_of_html(&part)?;
+                let part = read(&part)?;
                 match page[at..].find(&part) {
                     Some(found) => at += found + part.len(),
                     None => return failed(format!("{name}({part:?})\n{}", shown_body())),

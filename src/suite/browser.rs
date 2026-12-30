@@ -179,7 +179,7 @@ pub(super) fn run(
         println!("Waiting for another `suite browser` of this project to finish.");
         lock.lock().context("Cannot lock .laravel-test/browser")?;
     }
-    let project = Project::new(suite, browser.clone(), home.clone(), false)?;
+    let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
     project.models()?;
     let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     summary(&cases);
@@ -282,7 +282,7 @@ pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
     let lock = fs::File::create(home.join("run.lock"))?;
     lock.lock().context("Cannot lock .laravel-test/data")?;
     let browser = suite.config.browser.clone().unwrap_or_default();
-    let project = Project::new(suite, browser, home.clone(), true)?;
+    let project = Project::new(suite, browser, home.clone(), "data")?;
     ensure!(
         project.driver == "pgsql",
         "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
@@ -506,10 +506,14 @@ pub(super) struct Project<'a> {
     template: String,
     /// The events of the models run in PHP (`rust_data`), and not in Rust.
     remote: bool,
+    /// The tables of `[rust] schema`, for an application whose migrations don't run.
+    schema: Option<PathBuf>,
 }
 
 impl<'a> Project<'a> {
-    fn new(suite: &'a Suite, browser: Browser, home: PathBuf, remote: bool) -> Result<Self> {
+    /// `kind` ends the name of its database: each has a lock of its own, and none of them writes on another's.
+    fn new(suite: &'a Suite, browser: Browser, home: PathBuf, kind: &str) -> Result<Self> {
+        let remote = kind == "data";
         let env = rust::php_env(suite);
         let driver = env
             .get("DB_CONNECTION")
@@ -522,11 +526,7 @@ impl<'a> Project<'a> {
         let template = if driver == "sqlite" {
             home.join("template.sqlite").display().to_string()
         } else {
-            format!(
-                "{}_{}",
-                suite.config.database,
-                if remote { "data" } else { "browser" }
-            )
+            format!("{}_{kind}", suite.config.database)
         };
         Ok(Self {
             suite,
@@ -536,6 +536,7 @@ impl<'a> Project<'a> {
             driver,
             template,
             remote,
+            schema: None,
         })
     }
 
@@ -547,7 +548,8 @@ impl<'a> Project<'a> {
         let home = home.join("data");
         fs::create_dir_all(&home)?;
         write_if_changed(&home.join(".gitignore"), b"*\n")?;
-        let project = Self::new(suite, browser, home, false)?;
+        let mut project = Self::new(suite, browser, home, "models")?;
+        project.schema = backend.schema.as_ref().map(|path| suite.resolve(path));
         project.models()?;
         Ok(project)
     }
@@ -575,6 +577,14 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("typed.rs"), self.typed(Side::Rust)?.as_bytes())?;
         let typed = fs::read_to_string(facts.join("typed.rs"))?;
         Ok(located(&typed, &app_models(&self.krate()?)?).1)
+    }
+
+    /// A file of the runtime, for the laravel-rust of the application.
+    fn asset(&self, asset: &str) -> Result<Vec<u8>> {
+        if asset == "unit/backend.rs" {
+            return rust::evaluator(self.suite, self.krate().ok().as_deref());
+        }
+        Ok(fs::read(self.suite.asset(asset))?)
     }
 
     /// PHP of the runner, in the application, on the template's database.
@@ -607,13 +617,17 @@ impl<'a> Project<'a> {
         let record = self.home.join("inputs.txt");
         let state = inputs::state(&self.suite.root);
         let version = format!(
-            "{} {} {} {} {}\n",
+            "{} {} {} {} {} {}\n",
             env!("CARGO_PKG_VERSION"),
             self.driver,
             runner_digest(self.suite)?,
             self.browser.database.as_deref().unwrap_or_default(),
             match &self.browser.boot {
                 Some(boot) => super::digest(&self.suite.resolve(boot))?,
+                None => String::new(),
+            },
+            match &self.schema {
+                Some(schema) => super::digest(schema)?,
                 None => String::new(),
             }
         );
@@ -632,6 +646,14 @@ impl<'a> Project<'a> {
         // Until everything is written nothing says that it is.
         let _ = fs::remove_file(&mark);
         self.migrate()?;
+        let schema = self.schema()?;
+        // After its schema is read: what goes back between two cases is of the copies, and not of the application.
+        if self.driver == "pgsql" {
+            self.done(
+                self.php("runner/browser-schema.php").arg("track"),
+                "prepare the database of the browser tests",
+            )?;
+        }
         let models = self.home.join("models");
         fs::create_dir_all(models.join("src"))?;
         // What an older run wrote of a model that is gone.
@@ -677,7 +699,7 @@ impl<'a> Project<'a> {
         )?;
         copy_changed(&models.join("written"), &models.join("src"))?;
         write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
-        write_if_changed(&facts.join("schema.sql"), &self.schema()?)?;
+        write_if_changed(&facts.join("schema.sql"), &schema)?;
         ensure!(
             inputs::state(&self.suite.root) == state,
             "The application in PHP changed while its models were written: run the command again"
@@ -722,6 +744,14 @@ impl<'a> Project<'a> {
                 "create the database of the browser tests",
             )?;
         }
+        if let Some(schema) = &self.schema {
+            return self.done(
+                self.php("runner/browser-schema.php")
+                    .arg("load")
+                    .arg(schema),
+                "load [rust] schema",
+            );
+        }
         let output = Command::new("php")
             .current_dir(&self.suite.root)
             .args(["artisan", "migrate:fresh", "--force", "--no-interaction"])
@@ -749,12 +779,6 @@ impl<'a> Project<'a> {
             String::from_utf8_lossy(&output.stdout).trim(),
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        if self.driver == "pgsql" {
-            self.done(
-                self.php("runner/browser-schema.php").arg("track"),
-                "prepare the database of the browser tests",
-            )?;
-        }
         Ok(())
     }
 
@@ -995,7 +1019,7 @@ impl<'a> Project<'a> {
         let home = self.home.join(side.name());
         fs::create_dir_all(home.join("tests"))?;
         for (name, asset) in RUNTIME {
-            write_if_changed(&home.join(name), &fs::read(self.suite.asset(asset))?)?;
+            write_if_changed(&home.join(name), &self.asset(asset)?)?;
         }
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs"] {
@@ -1154,8 +1178,8 @@ impl<'a> Project<'a> {
             "answers.rs",
             "data.rs",
         ] {
-            let asset = self.suite.asset(&format!("unit/{name}"));
-            write_if_changed(&home.join(name), &fs::read(asset)?)?;
+            let asset = format!("unit/{name}");
+            write_if_changed(&home.join(name), &self.asset(&asset)?)?;
         }
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs", "typed.rs"] {
