@@ -157,9 +157,8 @@ pub(super) fn run(
     suite: &Suite,
     given: &[String],
     threads: Option<usize>,
-    jobs: Option<PathBuf>,
+    report: Option<PathBuf>,
 ) -> Result<bool> {
-    let report = jobs;
     let (mode, only) = given.split_first().context(
         "Say against which application: suite browser php|rust|compare [TEST_FILE_OR_FOLDER]...",
     )?;
@@ -389,24 +388,18 @@ fn compared(php: Option<&Outcome>, rust: Option<&Outcome>) -> (&'static str, Str
         };
         return (LOST, lost.to_owned());
     };
-    let mut lost = Vec::new();
-    for (one, side) in [(php, Side::Php), (rust, Side::Rust)] {
-        if one.status == "not_run" {
-            lost.push(format!("against {}: {}", side.application(), one.message));
+    for (verdict, statuses) in [
+        (LOST, &["not_run"][..]),
+        (CANNOT, &["needs_php", "skipped"]),
+    ] {
+        let said: Vec<String> = [(php, Side::Php), (rust, Side::Rust)]
+            .iter()
+            .filter(|(one, _)| statuses.contains(&one.status.as_str()))
+            .map(|(one, side)| format!("against {}: {}", side.application(), one.message))
+            .collect();
+        if !said.is_empty() {
+            return (verdict, said.join("; "));
         }
-    }
-    if !lost.is_empty() {
-        return (LOST, lost.join("; "));
-    }
-    let apart = |one: &Outcome| matches!(one.status.as_str(), "needs_php" | "skipped");
-    if apart(php) || apart(rust) {
-        let mut said = Vec::new();
-        for (one, side) in [(php, Side::Php), (rust, Side::Rust)] {
-            if apart(one) {
-                said.push(format!("against {}: {}", side.application(), one.message));
-            }
-        }
-        return (CANNOT, said.join("; "));
     }
     match (php.status.as_str(), rust.status.as_str()) {
         ("passed", "passed") => (PASSES, String::new()),
@@ -1264,10 +1257,7 @@ impl<'a> Project<'a> {
         }
         hash.push_str(&super::digest(&self.home.join("facts/typed.rs"))?);
         use sha2::Digest;
-        Ok(sha2::Sha256::digest(hash.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        Ok(super::hex(&sha2::Sha256::digest(hash)))
     }
 
     fn suite_rs(&self, side: Side, cases: &[Case]) -> Result<String> {
@@ -1580,42 +1570,34 @@ impl<'a> Project<'a> {
             for span in message["spans"].as_array().into_iter().flatten() {
                 spans(span, &mut all);
             }
-            let item = all
-                .iter()
-                .filter(|span| {
-                    span["file_name"]
-                        .as_str()
-                        .is_some_and(|name| name.ends_with("typed.rs"))
-                })
-                .find_map(|span| {
-                    lines
-                        .get(span["line_start"].as_u64()? as usize - 1)?
-                        .split_once("//@ ")
-                        .map(|(_, item)| item.to_owned())
-                });
+            all.retain(|span| {
+                span["file_name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with("typed.rs"))
+            });
+            let item = all.iter().find_map(|span| {
+                lines
+                    .get(span["line_start"].as_u64()? as usize - 1)?
+                    .split_once("//@ ")
+                    .map(|(_, item)| item.to_owned())
+            });
             let said = message["message"].as_str().unwrap_or_default().to_owned();
             // The macro asks for the factory, or the type is no model there (a `join_row`): its line
             // is the first of the model.
             let factory = said.contains("named `factory` found");
             let item = item.or_else(|| {
-                all.iter()
-                    .filter(|span| {
-                        span["file_name"]
-                            .as_str()
-                            .is_some_and(|name| name.ends_with("typed.rs"))
-                    })
-                    .find_map(|span| {
-                        lines
-                            .get(span["line_start"].as_u64()? as usize)?
-                            .split_once("//@ the model ")
-                            .map(|(_, model)| {
-                                if factory {
-                                    format!("the factory of {model}")
-                                } else {
-                                    format!("the model {model}")
-                                }
-                            })
-                    })
+                all.iter().find_map(|span| {
+                    lines
+                        .get(span["line_start"].as_u64()? as usize)?
+                        .split_once("//@ the model ")
+                        .map(|(_, model)| {
+                            if factory {
+                                format!("the factory of {model}")
+                            } else {
+                                format!("the model {model}")
+                            }
+                        })
+                })
             });
             match item {
                 Some(item) => {
