@@ -3190,9 +3190,13 @@ pub mod objects {
 
     /// What every class with a method of that name declares, for a call that doesn't say its class.
     fn declared(name: &str) -> Option<Kind> {
-        let mut kinds = crate::factories::LIST_TYPES.iter().filter(|(known, _)| known.rsplit_once("::").is_some_and(|(_, method)| method == name)).map(|(_, kind)| *kind);
-        let first = kinds.next()?;
-        kinds.all(|kind| kind == first).then_some(if first == "array" { Kind::Plain } else { Kind::Collection })
+        let of = |types: &'static [(&'static str, &'static str)]| types.iter().filter(|(known, _)| known.rsplit_once("::").is_some_and(|(_, method)| method == name)).map(|(_, kind)| *kind);
+        let all = |mut kinds: Vec<&'static str>| {
+            let first = kinds.pop()?;
+            kinds.iter().all(|kind| *kind == first).then_some(if first == "array" { Kind::Plain } else { Kind::Collection })
+        };
+        let known: Vec<&str> = of(crate::factories::LIST_TYPES).collect();
+        if known.is_empty() { all(of(crate::factories::SERVICE_LIST_TYPES).collect()) } else { all(known) }
     }
 
     fn reads_a_column(expression: &super::super::Expr) -> bool {

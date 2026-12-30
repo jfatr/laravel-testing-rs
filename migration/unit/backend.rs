@@ -480,6 +480,7 @@ pub mod rust_backend {
                     };
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
+                    SLEEPS.with_borrow_mut(Option::take);
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).let_run() {
                         // A job that PHP runs went to the fake instead.
                         Some(reason) if !outcome_needs_php(&outcome) => Ok(Err(reason.into())),
@@ -564,6 +565,26 @@ pub mod rust_backend {
             ("assertNotSent", matched) if matched > 0 => Err(Box::new(Failed(format!("Http::assertNotSent(): {matched} requests matched")))),
             _ => Ok(Null),
         }
+    }
+
+    /// What the application slept since Sleep::fake(), each as the CarbonInterval that a test reads.
+    fn slept() -> Result<Vec<Value>> {
+        let slept = SLEEPS.with_borrow(|current| current.as_ref().map(laravel::task::SleepFake::slept)).ok_or("Sleep::assert…() without Sleep::fake()")?;
+        Ok(slept
+            .into_iter()
+            .map(|duration| {
+                let seconds = std::time::Duration::from(duration).as_secs_f64();
+                let total = |name: &str, unit: f64| (format!("total{name}"), Float(seconds / unit));
+                object("Carbon\\CarbonInterval", vec![total("Microseconds", 1e-6), total("Milliseconds", 1e-3), total("Seconds", 1.0), total("Minutes", 60.0), total("Hours", 3600.0)])
+            })
+            .collect())
+    }
+
+    fn slept_times(wanted: i64, found: usize) -> Result<Value> {
+        if wanted != found as i64 {
+            return Err(Box::new(Failed(format!("Sleep: expected {wanted} sleeps, the application had {found}"))));
+        }
+        Ok(Null)
     }
 
     /// The first class of a thrown exception: the one the test named.
@@ -1153,6 +1174,8 @@ pub mod rust_backend {
         static CONFIG_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
         /// The HTTP client fake of Http::fake(), until the case ends.
         static HTTP: RefCell<Option<laravel::http::client::HttpFake>> = const { RefCell::new(None) };
+        /// What the application in Rust sleeps after Sleep::fake(), until the case ends.
+        static SLEEPS: RefCell<Option<laravel::task::SleepFake>> = const { RefCell::new(None) };
         /// The fakes of Mail::fake(), Notification::fake() and Queue::fake() or Bus::fake(), until
         /// the case ends.
         static FAKES: RefCell<Fakes> = RefCell::new(Fakes::default());
@@ -7162,10 +7185,27 @@ pub mod rust_backend {
             ("FixtureEnvironment", "read", [name]) => std::env::var(string(name)?).map_or(Bool(false), |value| text(&value)),
             // Memoized values live in PHP; the Rust application keeps none between steps.
             ("Once", "flush", []) => Null,
-            // Sleep::fake() makes PHP's sleeps instant; the application in Rust sleeps nowhere a
-            // test waits on. What it slept needs PHP.
-            ("Sleep", "fake", _) => Null,
-            ("Sleep", _, _) => return Err(format!("needs PHP (Sleep::{name}(): laravel-rust records no sleeps)").into()),
+            // Sleep::fake(): the application in Rust sleeps in no time too, and tells how long.
+            ("Sleep", "fake", rest) => {
+                let fakes = rest.first().is_none_or(Value::truthy);
+                let travels = rest.get(1).is_some_and(Value::truthy);
+                SLEEPS.with_borrow_mut(|current| {
+                    // The one before has to go first: the last one made is the one that hears.
+                    *current = None;
+                    *current = fakes.then(|| if travels { laravel::task::fake_sleep().and_travel() } else { laravel::task::fake_sleep() });
+                });
+                Null
+            }
+            ("Sleep", "assertNeverSlept", []) => slept_times(0, slept()?.len())?,
+            ("Sleep", "assertSleptTimes", [Int(wanted)]) => slept_times(*wanted, slept()?.len())?,
+            ("Sleep", "assertSlept", [matches, rest @ ..]) if rest.len() <= 1 => {
+                let mut found = 0;
+                for duration in slept()? {
+                    found += usize::from(invoke(matches, vec![duration])?.truthy());
+                }
+                slept_times(rest.first().map_or(Ok(1), int_of)?, found)?
+            }
+            ("Sleep", _, _) => return Err(format!("needs PHP (Sleep::{name}())").into()),
             // Storage::fake('s3'): the disk of that name, faked in the application in Rust.
             ("Storage", "fake", args) => {
                 let disk = match args {

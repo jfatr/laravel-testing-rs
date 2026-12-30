@@ -817,6 +817,8 @@ $rust .= "];\n\n/// The scopes of the models, in PHP: model, name (`scope:` and 
 foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
 $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declares to return: a list or a collection.\npub static LIST_TYPES: &[(&str, &str)] = &[\n";
 foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
+$rust .= "];\n\n/// The same of the other classes of the application, as its services, when the name is of none of those.\npub static SERVICE_LIST_TYPES: &[(&str, &str)] = &[\n";
+foreach (listTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
 $used = testUses($root, $testClasses, $parser, $translator, array_keys($models));
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    ('.rustString((string) $name).', '.rustString($value)."),\n";
