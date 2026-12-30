@@ -671,17 +671,17 @@ impl Suite {
     }
 
     // The contexts map of the configuration.
-    fn map(&self) -> Option<PathBuf> {
+    fn map(&self) -> PathBuf {
         let map = match &self.config.contexts {
             Some(map) => self.resolve(map),
             None => self.tests.join("contexts.php"),
         };
         // As `tests` is, so that `--tia` sees whether it is there.
         let folder = map.parent().and_then(|folder| folder.canonicalize().ok());
-        Some(match (folder, map.file_name()) {
+        match (folder, map.file_name()) {
             (Some(folder), Some(name)) => folder.join(name),
             _ => map,
-        })
+        }
     }
 
     // The version of contexts.php: what another one answered is asked for again.
@@ -731,13 +731,10 @@ impl Suite {
     // The test files to ask Pest for before a run of `files`: the ones that changed since their
     // answer. Some(empty): all. None: nothing.
     fn to_ask(&self, files: &[String]) -> Result<Option<Vec<String>>> {
-        let Some(map) = self.map() else {
-            return Ok(None);
-        };
         if files.is_empty() {
             return Ok(None);
         }
-        let answers = Answers::read(&map);
+        let answers = Answers::read(&self.map());
         if !answers.are_whole(&self.asker()?) {
             return Ok(Some(Vec::new()));
         }
@@ -874,17 +871,18 @@ impl Suite {
     // The tests of each file that phpunit.xml's excluded groups leave out of the suite.
     fn excluded(&self) -> Result<BTreeMap<String, Vec<String>>> {
         // `suite contexts` writes the tests of the groups that phpunit.xml excludes.
-        let excluded = self.map().map(|map| map.with_file_name(EXCLUDED));
-        Ok(match excluded {
-            Some(path) if path.is_file() => serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("Invalid {}", path.display()))?,
-            // Without the list, the tests Pest leaves out would run, such as load tests that never end.
-            Some(path) if self.phpunit.excludes_groups() => bail!(
-                "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
-                path.display()
-            ),
-            _ => BTreeMap::new(),
-        })
+        let path = self.map().with_file_name(EXCLUDED);
+        if path.is_file() {
+            return serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Invalid {}", path.display()));
+        }
+        // Without the list, the tests Pest leaves out would run, such as load tests that never end.
+        ensure!(
+            !self.phpunit.excludes_groups(),
+            "phpunit.xml leaves groups out of the suite, but {} is missing. Run suite contexts",
+            path.display()
+        );
+        Ok(BTreeMap::new())
     }
 
     // Whether a run of these paths has a test. False: the files are there, but their tests are
@@ -1142,7 +1140,7 @@ impl Suite {
                     .map(String::from),
             );
             // Its answers change with each test. What they change for others is in the map.
-            let answers = self.map().map(|map| Answers::path(&map));
+            let answers = Answers::path(&self.map());
             for file in files {
                 if let Some(test) = file.strip_suffix(".rs") {
                     let elsewhere = format!("{test}.php");
@@ -1157,7 +1155,7 @@ impl Suite {
                     });
                 } else if file != "manifest.json"
                     && file != source::ENUMS
-                    && answers.as_ref() != Some(&self.tests.join(&file))
+                    && answers != self.tests.join(&file)
                 {
                     bail!("the Rust tests' {file} changed");
                 }
@@ -3459,7 +3457,7 @@ fn execute(
         "fresh": config.fresh,
         "limits": config.limits,
         "timeout": o.timeout.unwrap_or(config.timeout),
-        "contexts": suite.map().filter(|map| map.is_file()),
+        "contexts": Some(suite.map()).filter(|map| map.is_file()),
         "hooks": config.hooks.as_ref().map(|p| suite.resolve(p)),
     });
     let settings_path = queue.path().join("suite.json");
@@ -4044,7 +4042,7 @@ fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
 // Keep the new answers beside the map, and write the map and the list of excluded tests that come
 // from all of them. `whole`: the new ones are for all the test files.
 fn store_contexts(suite: &Suite, (new, whole): (Answers, bool)) -> Result<()> {
-    let map = suite.map().context("Set contexts in the configuration")?;
+    let map = suite.map();
     let locked = lock(&suite.tests)?;
     if map.exists() && !map.is_file() {
         bail!("Cannot write {}", map.display());

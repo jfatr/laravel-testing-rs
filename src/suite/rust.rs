@@ -703,9 +703,8 @@ fn plan<'a>(
 /// The class and the traits that `uses(...)->in(...)` of Pest.php gives to each file, from what
 /// `suite contexts` wrote.
 fn bases(suite: &Suite) -> BTreeMap<String, Vec<String>> {
-    let answers: serde_json::Value = suite
-        .map()
-        .and_then(|map| fs::read(map.with_extension("answers.json")).ok())
+    let answers: serde_json::Value = fs::read(suite.map().with_extension("answers.json"))
+        .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
         .unwrap_or_default();
     let files = answers["files"].as_object().into_iter().flatten();
