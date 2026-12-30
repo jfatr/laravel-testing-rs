@@ -9,22 +9,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FORGE_VERSION: &str = "v0.2.4";
-const FORGE_TOOLCHAIN: &str = "1.100.1";
+const FORGE_VERSION: &str = "v0.3.0";
+const FORGE_TOOLCHAIN: &str = "1.101.0";
 
 // The release archives of FORGE_VERSION, by target.
 const FORGE_RELEASES: &[(&str, &str)] = &[
     (
         "aarch64-apple-darwin",
-        "8f32aa328b6c496d6c080b7b45c9a782bbd586f90020d67dc1e9c9fb363618e9",
+        "f0a09017ce229f696278d63c19e6d25d1ed1023b75352d53e3baacda987d0e09",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "55b3be1b73b2505137e073317b2675deb224361936a485c5cb184f4ba46645da",
+        "76e9ace42aec461f8e4ea5b189078f10dde161746b4520e2f121835abbeb47d5",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "6b0e6654b2be9ce35cd112b078bda54972a7f4a0f5c24d34181b5aef10d503fd",
+        "e2f921c2a88765954240a2792266e385a6cbb1c0570dd123e7ba763e0b007ceb",
     ),
 ];
 
@@ -243,10 +243,11 @@ fn target() -> String {
     format!("{}-{system}", std::env::consts::ARCH)
 }
 
-// The unversioned backend targets the release's default rustc, which can differ from ours.
+// The unversioned backend targets the release's default rustc, which must be FORGE_TOOLCHAIN: those
+// of its other rustc releases are in `backend/<version>/`.
 fn backend() -> String {
     format!(
-        "backend/{FORGE_TOOLCHAIN}/librustc_codegen_forge{}",
+        "backend/librustc_codegen_forge{}",
         std::env::consts::DLL_SUFFIX
     )
 }
