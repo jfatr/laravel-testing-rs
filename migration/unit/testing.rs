@@ -80,7 +80,7 @@ impl __Fixture {
             Self::Float(n) => Float(*n),
             Self::Text(s) => text(s),
             Self::Bytes(b) => Text(b.to_vec()),
-            Self::List(items) => Array(items.iter().enumerate().map(|(i, v)| (Int(i as i64), v.value())).collect()),
+            Self::List(items) => make_list(items.iter().map(Self::value).collect()),
             Self::Array(items) => Array(items.iter().map(|(k, v)| (k.value(), v.value())).collect()),
         }
     }
@@ -195,7 +195,7 @@ impl std::future::IntoFuture for TestRequest {
 /// `["author", "tags"]` where a list of values goes.
 impl<const N: usize> From<[&str; N]> for Value {
     fn from(items: [&str; N]) -> Self {
-        Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect())
+        make_list(items.into_iter().map(text).collect())
     }
 }
 
@@ -302,8 +302,7 @@ pub struct JsonApiRequest {
 impl JsonApiRequest {
     pub fn wait(self) -> Result<Value> {
         let JsonApi { app, resource, steps, user, guard } = self.request;
-        let steps = Array(steps.into_iter().enumerate().map(|(index, step)| (Int(index as i64), step)).collect());
-        app.step(6, "the JSON:API request", vec![resource, steps, text(self.method), self.uri, user, guard])
+        app.step(6, "the JSON:API request", vec![resource, make_list(steps), text(self.method), self.uri, user, guard])
     }
 }
 
@@ -337,8 +336,7 @@ impl Value {
     #[track_caller]
     pub fn assert_document(&self, method: &str, status: i64, args: Vec<Value>) -> &Self {
         let response = self.response();
-        let args = Array(args.into_iter().enumerate().map(|(index, arg)| (Int(index as i64), arg)).collect());
-        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), args]));
+        let checked = Application::current().and_then(|mut app| app.step(7, "the JSON:API assertion", vec![self.clone(), text(method), make_list(args)]));
         if let Err(error) = checked {
             panic!("{method}: {error}\n\n{}", response.excerpt());
         }
@@ -745,7 +743,7 @@ fn evaluate(php: Php) -> Result<Value> {
     #[cfg(rust_data)]
     let kind = typed_parameter(&code).map(|(kind, _)| kind.to_owned());
     #[cfg(rust_backend)]
-    let value = app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
+    let value = app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), make_list(args)]);
     // A case written in the call itself, `accepts(Role::ADMIN)`, comes back as its value alone.
     #[cfg(rust_data)]
     let value = value.map(|value| kind.and_then(|kind| rust_backend::data::objects::case_of_parameter(&value, &kind)).unwrap_or(value));
@@ -2585,7 +2583,7 @@ pub fn get_path(value: &Value, segments: &[&str]) -> Value {
         } else {
             found
         };
-        return Array(flat.into_iter().enumerate().map(|(i, item)| (Int(i as i64), item)).collect());
+        return make_list(flat);
     }
     let found = match (*segment, value) {
         ("{first}", Array(items)) => items.first().map(|(_, item)| item),

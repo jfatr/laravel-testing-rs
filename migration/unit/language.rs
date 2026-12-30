@@ -2,7 +2,7 @@
 // inside backend.rs, with the application's data or without it: tests/php_functions.rs compares them with PHP.
 
 fn listed(values: impl IntoIterator<Item = Value>) -> Value {
-    Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
+    make_list(values.into_iter().collect())
 }
 
 fn utf8(value: &Value) -> Result<String> {

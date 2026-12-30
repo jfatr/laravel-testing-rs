@@ -2385,13 +2385,10 @@ impl Application {
                 Some(Text(value[start..end].to_vec()))
             }
             ("key", [key @ Text(_)]) if key.plain_offset() => Some(key.clone()),
-            ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => Some(Array(
-                value
-                    .split(|byte| *byte == separator[0])
-                    .enumerate()
-                    .map(|(i, part)| (Int(i as i64), Text(part.to_vec())))
-                    .collect(),
-            )),
+            ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => {
+                let parts = value.split(|byte| *byte == separator[0]);
+                Some(make_list(parts.map(|part| Text(part.to_vec())).collect()))
+            }
             ("count" | "values", [Array(items)]) => {
                 // Duplicate/coercible keys need PHP array normalization.
                 let mut last = -1;

@@ -481,7 +481,7 @@ pub fn database_error(error: laravel::Error) -> Box<dyn std::error::Error> {
     if unique {
         classes.insert(0, "Illuminate\\Database\\UniqueConstraintViolationException");
     }
-    let classes = Array(classes.into_iter().enumerate().map(|(index, class)| (Int(index as i64), text(class))).collect());
+    let classes = make_list(classes.into_iter().map(text).collect());
     Box::new(ServiceException { binding: None, code: None, classes, message: text(&message), exception: Null })
 }
 
@@ -1390,7 +1390,7 @@ fn as_sql_reads(conditions: &[Value]) -> Vec<Value> {
             if let Some(last) = alternatives.pop() {
                 alternatives.push(list![list![last, condition.clone()], ALL, Null]);
             }
-            read[at] = list![listed_conditions(alternatives), ANY, Null];
+            read[at] = list![make_list(alternatives), ANY, Null];
             continue;
         }
         if sides {
@@ -1550,7 +1550,7 @@ pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) ->
         "detach" => {
             let mut conditions = own_rows.clone();
             if !args.is_empty() {
-                conditions.push(list![related, "in", Array(wanted.iter().enumerate().map(|(index, (id, _))| (Int(index as i64), id.clone())).collect())]);
+                conditions.push(list![related, "in", make_list(wanted.iter().map(|(id, _)| id.clone()).collect())]);
             }
             return Ok(Int(delete_rows(table, &conditions)?));
         }
@@ -1566,7 +1566,7 @@ pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) ->
         }
         "sync" | "syncWithoutDetaching" => {
             if operation == "sync" {
-                let kept = Array(wanted.iter().enumerate().map(|(index, (id, _))| (Int(index as i64), id.clone())).collect());
+                let kept = make_list(wanted.iter().map(|(id, _)| id.clone()).collect());
                 delete_rows(table, &with(list![related, "not in", kept]))?;
             }
             for (id, columns) in &wanted {
@@ -1654,7 +1654,6 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         let found = if notes_of(conditions, SELECT).is_empty() { read(&table, &tail, binds)? } else { selected(&table, conditions, &tail, binds)? };
         found.into_iter().map(|attributes| finished(model_info, attributes, conditions)).collect()
     };
-    let listed = |items: Vec<Value>| Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect());
     let read_column = |row: &Value, column: &str| -> Result<Value> {
         match row {
             row @ Object(_) => model_property(row, column),
@@ -1675,7 +1674,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("where", [function @ Callback(_)]) => {
             let inside = invoke_on(function, query_with(class.clone(), &table, Vec::new(), Vec::new(), Null))?;
-            conditions.push(list![listed_conditions(query_parts(&inside)?.2), ALL, Null]);
+            conditions.push(list![make_list(query_parts(&inside)?.2), ALL, Null]);
         }
         // Either what the query had or this: its global scopes and the rows that it hides stay apart.
         ("orWhere" | "orWhereNull" | "orWhereNotNull" | "orWhereIn" | "orWhereNotIn" | "orWhereNot" | "orWhereLike" | "orWhereRaw" | "orWhereHas" | "orWhereDoesntHave" | "orWhereRelation" | "orWhereColumn" | "orWhereBetween", given) if !given.is_empty() => {
@@ -1689,7 +1688,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             if before.is_empty() {
                 kept.extend(other);
             } else {
-                kept.push(list![list![list![listed_conditions(before), ALL, Null], list![listed_conditions(other), ALL, Null]], ANY, Null]);
+                kept.push(list![list![list![make_list(before), ALL, Null], list![make_list(other), ALL, Null]], ANY, Null]);
             }
             conditions = kept;
         }
@@ -1788,7 +1787,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("pluck", [column]) => {
             let column = string(column)?;
-            return Ok(listed(rows(&conditions, &orders, &limit)?.iter().map(|row| read_column(row, &column)).collect::<Result<_>>()?));
+            return Ok(make_list(rows(&conditions, &orders, &limit)?.iter().map(|row| read_column(row, &column)).collect::<Result<_>>()?));
         }
         ("pluck", [column, key]) => {
             let (column, key) = (string(column)?, string(key)?);
@@ -1816,12 +1815,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         ("has" | "whereHas" | "doesntHave" | "whereDoesntHave" | "whereRelation", [relation, rest @ ..]) if model_info.is_some() => {
             let none = name.contains("oesntHave");
             let (inside, op, count) = match rest {
-                _ if name == "whereRelation" => (listed(rest.to_vec()), text(">="), Int(1)),
-                _ if none => (listed(rest.iter().take(1).filter(|given| **given != Null).cloned().collect()), text("<"), Int(1)),
+                _ if name == "whereRelation" => (make_list(rest.to_vec()), text(">="), Int(1)),
+                _ if none => (make_list(rest.iter().take(1).filter(|given| **given != Null).cloned().collect()), text("<"), Int(1)),
                 [] => (list![], text(">="), Int(1)),
-                [function @ (Callback(_) | Null)] => (listed(vec![function.clone()]), text(">="), Int(1)),
+                [function @ (Callback(_) | Null)] => (make_list(vec![function.clone()]), text(">="), Int(1)),
                 [op, count] if name == "has" => (list![], op.clone(), count.clone()),
-                [function @ (Callback(_) | Null), op, count] => (listed(vec![function.clone()]), op.clone(), count.clone()),
+                [function @ (Callback(_) | Null), op, count] => (make_list(vec![function.clone()]), op.clone(), count.clone()),
                 _ => return Err(format!("->{name}() with these arguments").into()),
             };
             conditions.push(list![list![class.clone(), relation.clone(), inside, op, count], HAS, Null]);
@@ -1872,7 +1871,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         ("find" | "findOrFail", [id, columns @ Array(_)]) => {
             return query_method(&query_method(query, "select", std::slice::from_ref(columns))?, name, std::slice::from_ref(id));
         }
-        ("get" | "all", []) => return Ok(listed(events::retrieved(rows(&conditions, &orders, &limit)?)?)),
+        ("get" | "all", []) => return Ok(make_list(events::retrieved(rows(&conditions, &orders, &limit)?)?)),
         ("first" | "firstOrFail" | "sole", []) => {
             let found = events::retrieved(rows(&conditions, &orders, &Int(if name == "sole" { 2 } else { 1 }))?)?;
             if found.len() > 1 {
@@ -1890,7 +1889,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("find" | "findOrFail", [Array(ids)]) => {
             conditions.push(condition_of(&text(key_column(model_info)?), "in", Array(ids.clone())));
-            return Ok(listed(events::retrieved(rows(&conditions, &orders, &limit)?)?));
+            return Ok(make_list(events::retrieved(rows(&conditions, &orders, &limit)?)?));
         }
         ("find" | "findOrFail", [id]) => {
             conditions.push(condition_of(&text(key_column(model_info)?), "=", id.clone()));
@@ -1974,7 +1973,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                         let alone = query_with(class.clone(), &table, Vec::new(), orders, limit);
                         let (_, _, inside, orders, limit) = query_parts(&scoped(info, &scope, &alone, args)?.ok_or("a scope")?)?;
                         let (notes, inside): (Vec<Value>, Vec<Value>) = inside.into_iter().partition(is_note);
-                        conditions.push(list![listed_conditions(inside), ALL, Null]);
+                        conditions.push(list![make_list(inside), ALL, Null]);
                         conditions.extend(notes);
                         return Ok(query_with(class, &table, conditions, orders, limit));
                     }
@@ -2345,10 +2344,6 @@ pub fn relation_kind_of(value: &Value) -> Option<&'static str> {
     morph(own.class, &relation).map(|_| if one { "MorphOne" } else { "MorphMany" })
 }
 
-fn listed_conditions(conditions: Vec<Value>) -> Value {
-    Array(conditions.into_iter().enumerate().map(|(index, condition)| (Int(index as i64), condition)).collect())
-}
-
 /// The query that a function of `where()` leaves: the one it gets, with its conditions.
 fn invoke_on(function: &Value, query: Value) -> Result<Value> {
     match invoke_changing(function, query)? {
@@ -2405,7 +2400,7 @@ fn role_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Valu
     let Ok(roles) = model_property(target, "roles") else { return Ok(None) };
     let has = array_items(roles).iter().map(|(_, role)| attribute(role, "name")).collect::<Result<Vec<_>>>()?;
     if name == "getRoleNames" {
-        return Ok(Some(Array(has.into_iter().enumerate().map(|(index, name)| (Int(index as i64), name)).collect())));
+        return Ok(Some(make_list(has)));
     }
     fn named(value: &Value, all: &mut Vec<Value>) -> Result<()> {
         match value {
@@ -2624,7 +2619,7 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
         let values = values.iter().map(|json| if *json == "parent" { Ok(parent.clone()) } else { parse_json(json.as_bytes()).ok_or("a value of a relation") }).collect::<std::result::Result<Vec<_>, _>>()?;
         let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
         let (of, table, mut conditions, _, limit) = query_parts(&query_of(related)?)?;
-        conditions.push(list![sql, RAW, Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())]);
+        conditions.push(list![sql, RAW, make_list(values)]);
         let orders = orders.iter().map(|(column, direction)| list![*column, *direction]).collect();
         return Ok(Some(query_with(of, &table, conditions, orders, limit)));
     }
@@ -2826,7 +2821,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             if name == "forEachSequence" {
                 count = Int(rows.len() as i64);
             }
-            states.push_item(list!["sequence", Array(rows.iter().cloned().enumerate().map(|(index, row)| (Int(index as i64), row)).collect())])?;
+            states.push_item(list!["sequence", make_list(rows.to_vec())])?;
         }
         ("for", [parent, rest @ ..]) if rest.len() <= 1 => {
             let relation = match rest.first() {
@@ -2858,7 +2853,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             if !made_here()? && !typed(own.class)?.states.contains(&state) {
                 return Err(format!("the factory of {} in Rust has no state {state}", short(own.class)).into());
             }
-            states.push_item(list!["state", state, Array(given.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())])?;
+            states.push_item(list!["state", state, make_list(given.to_vec())])?;
         }
         ("create" | "createOne" | "createQuietly" | "createMany", given) if given.len() <= 1 => {
             if name == "createQuietly" {
@@ -2872,8 +2867,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
                     _ => return Err("createMany() without its rows".into()),
                 };
                 let one = array!["__factory" => list![class.as_str(), states, relations, Null]];
-                let made = rows.into_iter().enumerate().map(|(index, row)| Ok((Int(index as i64), factory_method(&one, "create", &[row])?))).collect::<Result<_>>()?;
-                return Ok(Array(made));
+                return Ok(make_list(rows.into_iter().map(|row| factory_method(&one, "create", &[row])).collect::<Result<_>>()?));
             }
             if name == "createOne" {
                 count = Null;
