@@ -13,7 +13,9 @@ include!("../migration/unit/backend.rs");
 // What `suite rust` writes for an application (src/suite/rust.rs, migration/runner/factories.php).
 mod helpers {
     pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {
-        Vec::new()
+        vec![("Rates->twice", |args| {
+            super::rust_backend::int_of(&args[1]).map(|rate| super::Value::Int(rate * 2))
+        })]
     }
 }
 mod factories {
@@ -2100,4 +2102,43 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
             .to_string()
             .contains("the double of Mailer")
     );
+}
+
+#[test]
+fn the_container_gives_the_services_that_have_a_helper() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    assert!(matches!(
+        run("resolve(\\App\\Services\\Rates::class)->twice(21)"),
+        Ok(Value::Int(42))
+    ));
+    for lacks in [
+        "resolve(\\App\\Services\\Rates::class)->half(21)",
+        "resolve(\\App\\Services\\Rate::class)",
+    ] {
+        assert!(run(lacks).is_err(), "{lacks}");
+    }
+}
+
+#[test]
+fn carbon_makes_the_days_that_exist() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    for (code, expected) in [
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 2, 29)->startOfDay()->toDateTimeString()",
+            "2024-02-29 00:00:00",
+        ),
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 3, 1)->subDay()->endOfDay()->toDateTimeString()",
+            "2024-02-29 23:59:59",
+        ),
+    ] {
+        assert_eq!(run(code).unwrap(), text(expected), "{code}");
+    }
+    assert!(matches!(
+        run("\\Carbon\\Carbon::yesterday()->diffInDays(\\Carbon\\Carbon::tomorrow()) == 2"),
+        Ok(Value::Bool(true))
+    ));
+    assert!(run("\\Carbon\\Carbon::createFromDate(2023, 2, 29)").is_err());
 }

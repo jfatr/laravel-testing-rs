@@ -6861,7 +6861,13 @@ pub mod rust_backend {
             (double, []) if double.starts_with("pestRustDouble_") => Null,
             ("resolve" | "app", [Text(class)]) => {
                 doubles::unbound()?;
-                return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
+                let class = String::from_utf8_lossy(class);
+                // The project has a helper for a method of the service; the others need PHP when a step calls them.
+                let methods = format!("{}->", short(&class));
+                if crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&methods)) {
+                    return Ok(object(&class, Vec::new()));
+                }
+                return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&class)).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
@@ -7591,6 +7597,14 @@ pub mod rust_backend {
             // In the timezone of the steps' dates; the text of another one has no place for it.
             ("Date" | "Carbon" | "CarbonImmutable", "now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("Date" | "Carbon" | "CarbonImmutable", "today", []) => text(&format!("{} 00:00:00", &now()[..10])),
+            ("Date" | "Carbon" | "CarbonImmutable", "yesterday", []) => time_method(&format!("{} 00:00:00", &now()[..10]), "subDay", &[])?,
+            ("Date" | "Carbon" | "CarbonImmutable", "tomorrow", []) => time_method(&format!("{} 00:00:00", &now()[..10]), "addDay", &[])?,
+            // A day that exists, at the time that it is now; Carbon rolls the others over.
+            ("Date" | "Carbon" | "CarbonImmutable", "createFromDate", [Int(year @ 1000..=9999), Int(month), Int(day)])
+                if i8::try_from(*month).ok().zip(i8::try_from(*day).ok()).is_some_and(|(month, day)| laravel::time::civil::Date::new(*year as i16, month, day).is_ok()) =>
+            {
+                text(&format!("{year}-{month:02}-{day:02} {}", &now()[11..19]))
+            }
             ("Date" | "Carbon" | "CarbonImmutable", "createFromTimestamp", [seconds, rest @ ..])
                 if rest.first().is_none_or(|zone| string(zone).is_ok_and(|zone| zone == "UTC")) =>
             {
