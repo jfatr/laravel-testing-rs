@@ -1008,7 +1008,7 @@ A step that Rust cannot make runs in PHP, as without `rust_data`. This is the ca
 The run ends with the numbers of both, and the most common reasons for PHP:
 
 ```text
-Factories: 10270 in Rust, 432 in PHP. Questions about the rows: 2096 in Rust, 216 in PHP
+Factories: 12637 in Rust, 271 in PHP. Questions about the rows: 2095 in Rust, 217 in PHP
   73 in PHP: ...
   All of them: .../.laravel-test/data/steps.jsonl
 ```
@@ -1017,7 +1017,7 @@ Each line of `steps.jsonl` has who answered (`rust` or `php`), the step, the rea
 `reads`). `LARAVEL_TESTING_RS_DATA_CHECK=1` asks each question about the rows to both, and adds a `differs` line
 when their answers are not the same.
 
-It does not make a run faster: a suite of 9,116 cases took 36 s without it and 40 s with it. It is there so that
+It does not make a run faster: a suite of 9,116 cases took 37 s without it and 42 s with it. It is there so that
 the data of a test is the same code with the application in PHP and in Rust.
 
 ## Against the application in Rust
