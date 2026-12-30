@@ -8,7 +8,7 @@ use super::answers::*;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
-const CONNECTION: &str = "Illuminate\\Database\\Connection";
+pub const CONNECTION: &str = "Illuminate\\Database\\Connection";
 const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
 const GATEWAY: &str = "Laravel\\Ai\\Gateway\\FakeEmbeddingGateway";
 const FAILED_CONNECTION: &str = "a connection that fails";

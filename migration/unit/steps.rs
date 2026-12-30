@@ -4,7 +4,7 @@
 const FILE: &str = "Illuminate\\Http\\UploadedFile";
 const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
-const APPLICATION: &str = "Illuminate\\Foundation\\Application";
+pub const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const AUTH: &str = "Illuminate\\Auth\\AuthManager";
 const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
 
@@ -524,7 +524,7 @@ fn pending(command: &Value, arguments: &Value) -> Value {
 }
 
 #[cfg(not(php_application))]
-fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Value)]) -> Result<(i64, String)> {
+pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Value)]) -> Result<(i64, String)> {
     use laravel::testing::MakesConsoleRequests;
     events::unheard()?;
     let command = string(command)?;
@@ -570,7 +570,7 @@ fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Va
 }
 
 #[cfg(php_application)]
-fn run_command(command: &Value, _: &Value, _: &[(String, Value, Value)]) -> Result<(i64, String)> {
+pub fn run_command(command: &Value, _: &Value, _: &[(String, Value, Value)]) -> Result<(i64, String)> {
     Err(format!("needs PHP (the command {} of the application in PHP)", shown(command)).into())
 }
 
@@ -875,6 +875,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             ("call", [callable]) if jobs::called(callable)?.is_some() => Null,
             ("runningUnitTests", []) => Bool(true),
             ("environment", []) => text("testing"),
+            ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), text("testing")])?,
+            ("environment", patterns) => super::rust_backend::static_call("Str", "is", vec![list_of(patterns.iter().cloned()), text("testing")])?,
             // laravel-rust only rolls a database back in the environment `testing`.
             ("detectEnvironment", _) => return Err("needs PHP (app()->detectEnvironment(): the cases of laravel-rust only run in the environment testing)".into()),
             ("basePath", args) => super::rust_backend::function("base_path", args.to_vec())?,
@@ -898,7 +900,7 @@ pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64, String)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
 fn listen() -> Result<()> {

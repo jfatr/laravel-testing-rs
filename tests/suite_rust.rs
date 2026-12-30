@@ -117,3 +117,40 @@ fn concurrent_runs_of_different_files_keep_their_cases() {
         );
     }
 }
+
+/// `rows` goes after the tables in the test database, and `dependencies` beside those of the crate.
+#[test]
+fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(&base.join("schema.sql"), "create table roles (name text);");
+    write(
+        &base.join("rows.sql"),
+        "insert into roles values ('admin');",
+    );
+    let config = base.join("laravel-testing.toml");
+    let whole = std::fs::read_to_string(&config).unwrap()
+        + "rows = \"rows.sql\"\n\n[rust.dependencies]\nhex = { version = \"0.4\", default-features = false }\n";
+    write(&config, &whole);
+
+    let output = suite_rust(base, "tests/Alpha.php").output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let made =
+        |name: &str| std::fs::read_to_string(base.join(".laravel-test/rust").join(name)).unwrap();
+    assert_eq!(
+        made("schema.sql"),
+        "create table roles (name text);\ninsert into roles values ('admin');"
+    );
+    let manifest: toml::Table = made("Cargo.toml").parse().unwrap();
+    assert_eq!(
+        manifest["dependencies"]["hex"]["version"].as_str(),
+        Some("0.4")
+    );
+    assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
+}

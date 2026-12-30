@@ -3116,6 +3116,8 @@ pub mod objects {
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The lists that helpers of the project gave for a method in this step: PHP's arrays, and no collections.
+        static ANSWERED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Notes that the value is a case of this enum.
@@ -3132,6 +3134,7 @@ pub mod objects {
         LAST.set(Kind::Plain);
         SEEN.take();
         CASES.take();
+        ANSWERED.take();
     }
 
     /// The PHP of a helper, which leaves what the step read as it was.
@@ -3182,6 +3185,11 @@ pub mod objects {
         })
     }
 
+    /// A case of an enum as the test has it, for what a helper of the project gives.
+    pub fn enum_object(class: &str, value: Value) -> Value {
+        hold(Held::Case(class.trim_start_matches('\\').to_owned(), value))
+    }
+
     fn held(value: &Value) -> Option<Held> {
         let Object(id) = value else { return None };
         if *id == u64::MAX {
@@ -3191,7 +3199,12 @@ pub mod objects {
     }
 
     pub fn given(args: &[Value]) {
-        GIVEN.set(args.iter().filter_map(|arg| Some((opened(arg), held(arg)?))).collect());
+        // An expression comes with its values in a list.
+        let values = args.iter().flat_map(|arg| match arg {
+            Array(items) => items.iter().map(|(_, item)| item).collect(),
+            arg => vec![arg],
+        });
+        GIVEN.set(values.filter_map(|value| Some((opened(value), held(value)?))).collect());
     }
 
     /// `$value instanceof Class` of what the evaluator has as a text, a number or a list. None: it isn't one of these.
@@ -3249,6 +3262,12 @@ pub mod objects {
 
     pub fn collection(value: &Value) -> Option<Value> {
         if let Some(Held::Collection(items)) = held(value) { Some(items) } else { None }
+    }
+
+    /// The case that a parameter `?Status $status` got, whose value alone doesn't say that it is one.
+    pub fn case_of_parameter(value: &Value, kind: &str) -> Option<Value> {
+        let class = kind.strip_prefix('?').filter(|class| is_enum(class))?;
+        matches!(value, Text(_) | Int(_)).then(|| enum_object(class, value.clone()))
     }
 
     /// Whether the object is of a type that a parameter has: an enum, a date or a collection.
@@ -3314,7 +3333,7 @@ pub mod objects {
         "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
-    const ARRAYS: &[&str] = &["files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated"];
+    const ARRAYS: &[&str] = &["files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc"];
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
@@ -3338,6 +3357,12 @@ pub mod objects {
         }
     }
 
+    pub fn answered(value: &Value) {
+        if matches!(value, Array(_)) {
+            ANSWERED.with_borrow_mut(|answered| answered.push(value.clone()));
+        }
+    }
+
     fn kind_of(expression: &super::super::Expr, value: &Value) -> Option<Kind> {
         use super::super::Expr;
         let last = || LAST.with_borrow(Clone::clone);
@@ -3350,6 +3375,7 @@ pub mod objects {
             Expr::Property(..) => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
+            Expr::Method(..) if is_array && ANSWERED.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
             Expr::Method(_, name, args, _) if is_array && name == "get" && args.first().is_some_and(|key| !matches!(key, Expr::Array(_))) && !value.is_list() => Kind::Plain,
             Expr::Method(_, name, ..) if is_array => {
@@ -3367,6 +3393,7 @@ pub mod objects {
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
             Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
+            Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,
             Expr::Static(class, name, _) if is_array && returned(class, name).is_some() => returned(class, name)?,
             // `is_array($row) ? $row['status'] : $row->status`: a column, when what it read last is the value.
             Expr::Ternary(..) | Expr::Binary("??", ..) if !is_array && last() != Kind::Plain && SEEN.with_borrow(|seen| seen.last() == Some(value)) && reads_a_column(expression) => last(),
