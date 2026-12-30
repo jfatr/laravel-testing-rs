@@ -607,10 +607,7 @@ if (is_dir($directory)) {
     $candidates = [];
     foreach ($files as $file) {
         if (!str_ends_with($file->getFilename(), 'Factory.php')) continue;
-        $ast = $parser->parse(file_get_contents($file->getPathname()));
-        $traverser = new NodeTraverser(new NameResolver);
-        $ast = $traverser->traverse($ast);
-        foreach ((new PhpParser\NodeFinder)->findInstanceOf($ast, T\Class_::class) as $class) {
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf(tree($file->getPathname(), $parser), T\Class_::class) as $class) {
             if (!$class->namespacedName || $class->isAbstract()) continue;
             $name = $class->namespacedName->toString();
             try {
@@ -1022,7 +1019,7 @@ function seeders(string $root, string $tests, PhpParser\Parser $parser, FactoryT
     foreach (array_unique($files[1]) as $name) {
         if (!is_file($file = "$root/database/operations/$name.php")) continue;
         try {
-            $tree = (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+            $tree = tree($file, $parser);
         } catch (PhpParser\Error) {
             continue;
         }
@@ -1043,7 +1040,7 @@ function seeders(string $root, string $tests, PhpParser\Parser $parser, FactoryT
             $file = (string) (new ReflectionClass($class))->getFileName();
             if (!str_starts_with($file, $root.'/') || str_starts_with($file, $root.'/vendor/')) continue;
             // Some are of thousands of lines: their trees are not kept.
-            $tree = (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+            $tree = tree($file, $parser);
         } catch (Throwable) {
             continue;
         }
@@ -1151,11 +1148,17 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
     return $found;
 }
 
-/** The parsed classes and closures of a file of the application. */
+/** The code of a file, with whole names. */
+function tree(string $file, PhpParser\Parser $parser): array
+{
+    return (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+}
+
+/** The same of a file of the application that is asked for again: its tree is kept. */
 function parsed(string $file, PhpParser\Parser $parser): array
 {
     static $known = [];
-    return $known[$file] ??= (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+    return $known[$file] ??= tree($file, $parser);
 }
 
 /** @return array<string, string> what the application wrote for a model, but its relations, scopes and accessors. */
@@ -1327,7 +1330,8 @@ function testUses(string $root, array $testClasses, PhpParser\Parser $parser, Fa
     foreach ($files as $file) {
         if ($file->getExtension() !== 'php') continue;
         try {
-            $tree = parsed($file->getPathname(), $parser);
+            // Nothing asks for the tests again, and the trees of all of them take most of the memory.
+            $tree = str_ends_with($file->getFilename(), 'Test.php') ? tree($file->getPathname(), $parser) : parsed($file->getPathname(), $parser);
         } catch (PhpParser\Error) {
             continue;
         }
