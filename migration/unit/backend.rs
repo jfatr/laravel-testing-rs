@@ -6097,6 +6097,9 @@ pub mod rust_backend {
                     if let Some(value) = language::new_of_test(class, &args)? {
                         return Ok(value);
                     }
+                    if let Some(object) = helped(class, &args)? {
+                        return Ok(object);
+                    }
                     match (info(class), args.as_slice()) {
                         // new Model([...]): a model not saved yet.
                         (Ok(info), []) => unsaved(info, Vec::new())?,
@@ -6518,6 +6521,22 @@ pub mod rust_backend {
         crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
     }
 
+    /// An object of a PHP class of the application that the project's helpers answer for: what its `Invoice::__construct`
+    /// makes, or, with a helper for its methods alone (`Invoices->send`), one that holds what the constructor got, by
+    /// position.
+    fn helped(class: &str, args: &[Value]) -> Result<Option<Value>> {
+        let class = class.trim_start_matches('\\');
+        if info(class).is_ok() {
+            return Ok(None);
+        }
+        if let Some(construct) = helper(&format!("{}::__construct", short(class))) {
+            return construct(args.to_vec()).map(Some);
+        }
+        let is_method = |name: &str| name.strip_prefix(short(class)).is_some_and(|rest| rest.starts_with("->"));
+        let answered = crate::helpers::helpers().iter().any(|(name, _)| is_method(name));
+        Ok(answered.then(|| object(class, args.iter().enumerate().map(|(index, arg)| (index.to_string(), arg.clone())).collect())))
+    }
+
     fn skip(reason: String) {
         STATE.with_borrow_mut(|state| {
             if !state.skipped.contains(&reason) {
@@ -6587,6 +6606,9 @@ pub mod rust_backend {
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
             ("resolve" | "app", [Text(class)]) => {
+                if let Some(service) = helped(&String::from_utf8_lossy(class), &[])? {
+                    return Ok(service);
+                }
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.
