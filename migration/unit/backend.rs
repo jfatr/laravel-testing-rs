@@ -481,6 +481,8 @@ pub mod rust_backend {
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
                     SLEEPS.with_borrow_mut(Option::take);
+                    #[cfg(rust_data)]
+                    facades::forget_events();
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).let_run() {
                         // A job that PHP runs went to the fake instead.
                         Some(reason) if !outcome_needs_php(&outcome) => Ok(Err(reason.into())),
@@ -1108,6 +1110,10 @@ pub mod rust_backend {
     /// The `with_config` callback of a case's application: the values its config([...]) set.
     pub fn configure(config: &mut laravel::config::Config, overrides: &[(String, Value)], configure: Option<Configure>) {
         for (key, value) in overrides {
+            #[cfg(rust_data)]
+            if key == facades::RECORDS_EVENTS {
+                continue;
+            }
             if let Some(disk) = key.strip_prefix(FAKE_DISK) {
                 config.filesystems.add_disk(disk, laravel::config::filesystems::LocalDisk::new(format!("storage/framework/testing/disks/{disk}")));
                 continue;
@@ -1123,6 +1129,8 @@ pub mod rust_backend {
                 break;
             }
         }
+        #[cfg(rust_data)]
+        facades::record_events(config, overrides);
         #[cfg(rust_data)]
         if let Some(reason) = facades::unfinished_broadcaster(config) {
             CONFIG_ERROR.with_borrow_mut(|first| {
@@ -6565,7 +6573,7 @@ pub mod rust_backend {
             .ok_or_else(|| format!("{class}::{name}").into())
     }
 
-    fn helper(name: &str) -> Option<Helper> {
+    pub fn helper(name: &str) -> Option<Helper> {
         let base = helper_name(name);
         crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
     }
@@ -6672,6 +6680,10 @@ pub mod rust_backend {
                 Null
             }
             ("(object)", [Array(properties)]) => object("stdClass", properties.iter().map(|(name, value)| Ok((string(name)?, value.clone()))).collect::<Result<_>>()?),
+            #[cfg(rust_data)]
+            ("(string)" | "strval", [value]) if plain_object(value).is_some_and(|(class, _)| helper(&format!("{}->__toString", short(&class))).is_some()) => {
+                method(value, &Expr::Literal(Null), "__toString", Vec::new())?
+            }
             ("(string)" | "strval", [value]) => Text(bytes_of(value)?),
             // str_replace with lists: each search by the replacement at its place, or "".
             ("str_replace", [Array(searches), replace, subject]) if !matches!(subject, Array(_)) => {
@@ -9055,6 +9067,9 @@ pub mod rust_backend {
             // One that the test made with Request::create() has no path of its own: steps::method_of has it.
             if class == HANDLED && properties.iter().any(|(name, _)| name == "path") {
                 return handled_method(&properties, name, &args);
+            }
+            if class == facades::EVENT_FAKE {
+                return static_call("Event", name, args);
             }
             if class == URI {
                 return uri_method(&properties, name, &args);

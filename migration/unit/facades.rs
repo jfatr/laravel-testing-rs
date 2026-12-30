@@ -682,14 +682,125 @@ fn keep_broadcasts() -> Result<()> {
     Ok(())
 }
 
+/// `config()` of the case's application once the test calls Event::fake(): PHP records an event whether something
+/// broadcasts it or not, and an application in Rust may only make one when it has a broadcaster.
+pub const EVENT_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\EventFake";
+pub const RECORDS_EVENTS: &str = "laravel-test.records-events";
+
+thread_local! {
+    /// What the application in Rust broadcasts after Event::fake(), until the case ends.
+    static EVENTS: std::cell::RefCell<Option<Events>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Events {
+    fake: laravel::broadcast::BroadcastFake,
+    /// Event::fake([...]) keeps these only, and Event::fakeExcept([...]) all but these.
+    except: bool,
+    classes: Vec<String>,
+}
+
+/// The fake goes before the application's scope ends.
+pub fn forget_events() {
+    EVENTS.with_borrow_mut(Option::take);
+}
+
+/// Event::fake(), which starts to record again when it is called twice.
+fn fake_events(except: bool, classes: Option<&Value>) -> Result<()> {
+    if cfg!(php_application) {
+        return Ok(());
+    }
+    let classes = match classes {
+        None | Some(Null) => Vec::new(),
+        Some(given) => wrapped(given).iter().map(string).collect::<Result<_>>()?,
+    };
+    let recorded = STATE.with_borrow_mut(|state| {
+        let recorded = state.config.iter().any(|(key, _)| key == RECORDS_EVENTS);
+        if !recorded && !state.config_set.iter().any(|(key, _)| key == RECORDS_EVENTS) {
+            state.config_set.push((RECORDS_EVENTS.to_owned(), Bool(true)));
+        }
+        recorded
+    });
+    // Until the application is created with it, which runs the case again, nothing was asked of it.
+    if recorded {
+        let fake = laravel::broadcast::fake();
+        EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, except, classes }));
+    }
+    Ok(())
+}
+
+/// Whether the test called Event::fake(), even if the application isn't created with it yet.
+fn records_events() -> bool {
+    EVENTS.with_borrow(Option::is_some) || STATE.with_borrow(|state| state.config_set.iter().any(|(key, _)| key == RECORDS_EVENTS))
+}
+
+/// `Event::dispatched(OrderShipped::class, fn (...) => ...)`. laravel-rust records what was broadcast, by its name: the
+/// project's helper `OrderShipped::broadcastAs` tells the one of the class, and `OrderShipped::dispatched` makes the
+/// events of what was recorded with it.
+fn dispatched(class: &Value, filter: Option<&Value>) -> Result<Value> {
+    let class = string(class)?;
+    let class = class.trim_start_matches('\\');
+    let helper = |name: &str| super::rust_backend::helper(&format!("{}::{name}", short(class)));
+    let (Some(name), Some(events)) = (helper("broadcastAs"), helper("dispatched")) else {
+        return Err(format!("needs PHP (Event::dispatched() needs the helpers {0}::broadcastAs and {0}::dispatched)", short(class)).into());
+    };
+    let name = string(&name(Vec::new())?)?;
+    super::rust_backend::reconfigured()?;
+    let recorded = EVENTS.with_borrow(|recorded| {
+        let recorded = recorded.as_ref()?;
+        let named = recorded.classes.iter().any(|named| named.trim_start_matches('\\') == class);
+        let kept = if recorded.except { !named } else { named || recorded.classes.is_empty() };
+        Some(if kept { recorded.fake.broadcast_named(&name) } else { Vec::new() })
+    });
+    let recorded = recorded.ok_or("needs PHP (Event::dispatched() without Event::fake())")?;
+    let recorded = recorded.into_iter().map(|broadcast| {
+        let payload = parse_json(broadcast.payload.to_string().as_bytes()).unwrap_or(Null);
+        let channels = Array(broadcast.channels.iter().enumerate().map(|(index, channel)| (Int(index as i64), text(channel))).collect());
+        array!["name" => broadcast.name.as_str(), "channels" => channels, "payload" => payload, "queued" => Bool(broadcast.queued)]
+    });
+    let recorded = Array(recorded.enumerate().map(|(index, broadcast)| (Int(index as i64), broadcast)).collect());
+    let mut found = Vec::new();
+    for event in wrapped(&events(vec![recorded])?) {
+        if match filter {
+            Some(filter) if *filter != Null => super::rust_backend::invoke(filter, vec![event.clone()])?.truthy(),
+            _ => true,
+        } {
+            // PHP keeps the arguments of dispatch(): the event, its payload and whether to stop at an answer.
+            found.push((Int(found.len() as i64), list![event, list![], Bool(false)]));
+        }
+    }
+    Ok(Array(found))
+}
+
+/// The broadcaster of an application whose events the test records, which publishes nothing: in the place of none, when
+/// the test names none, and of one that lacks its credentials, with which PHP starts.
+pub fn record_events(config: &mut laravel::config::Config, overrides: &[(String, Value)]) {
+    use laravel::config::broadcasting::ConnectionConfig;
+    if !overrides.iter().any(|(key, _)| key == RECORDS_EVENTS) {
+        return;
+    }
+    let broadcasting = &mut config.broadcasting;
+    let silent = matches!(broadcasting.connections.get(&broadcasting.default), None | Some(ConnectionConfig::Discard));
+    if silent && !overrides.iter().any(|(key, _)| key == "broadcasting.default") {
+        broadcasting.default = "recorded".to_owned();
+        broadcasting.connections.insert("recorded".to_owned(), ConnectionConfig::Log);
+    } else if lacks_credentials(broadcasting) {
+        broadcasting.connections.insert(broadcasting.default.clone(), ConnectionConfig::Log);
+    }
+}
+
+fn lacks_credentials(broadcasting: &laravel::config::broadcasting::Broadcasting) -> bool {
+    use laravel::config::broadcasting::ConnectionConfig;
+    let Some(ConnectionConfig::Reverb(connection)) = broadcasting.connections.get(&broadcasting.default) else { return false };
+    let named = |id: &str| !id.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
+    !named(&connection.app_id) || connection.key.is_empty() || connection.secret.is_empty()
+}
+
 /// Why the application can't start with its broadcaster, which is then taken away: PHP starts without the
 /// credentials of a connection, and laravel-rust checks them first.
 pub fn unfinished_broadcaster(config: &mut laravel::config::Config) -> Option<String> {
     use laravel::config::broadcasting::ConnectionConfig;
     let broadcasting = &mut config.broadcasting;
-    let Some(ConnectionConfig::Reverb(connection)) = broadcasting.connections.get(&broadcasting.default) else { return None };
-    let named = |id: &str| !id.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
-    if named(&connection.app_id) && !connection.key.is_empty() && !connection.secret.is_empty() {
+    if !lacks_credentials(broadcasting) {
         return None;
     }
     let reason = format!("needs PHP (laravel-rust doesn't start with the broadcaster {} without its app_id, key and secret)", broadcasting.default);
@@ -786,8 +897,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Exceptions", "fake" | "assertReported" | "assertNotReported" | "assertNothingReported" | "assertReportedCount", _) => reported(name, args)?,
         ("Event", "fake" | "fakeExcept", _) => {
             keep_broadcasts()?;
+            fake_events(name == "fakeExcept", args.first())?;
             return Ok(None);
         }
+        ("Event", "dispatched", [class, rest @ ..]) if rest.len() <= 1 && !cfg!(php_application) => dispatched(class, rest.first())?,
+        ("Event", "getFacadeRoot", []) if records_events() => object(EVENT_FAKE, Vec::new()),
         // The client had a fake for its own requests only: from here on it answers the others too.
         ("Http", "fake", []) if held(|held| std::mem::take(&mut held.strays)) => {
             http_fake(|fake| fake.with("*", 200))?;
