@@ -505,9 +505,7 @@ impl Php {
     }
 
     pub fn closure_of(start: &str, parameters: &[String], kind: &str, body: Php) -> Php {
-        let mut php = Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new());
-        php._add("", body);
-        php._then(")")
+        Php::new(format!("{start}{}){kind} => ", parameters.join(", ")), Vec::new())._operator_of(body, ")")
     }
 
     /// A function with statements. USED is what it takes from the step: the values of its placeholders.
@@ -516,9 +514,7 @@ impl Php {
             used.push(USED.to_string());
         }
         let used = if used.is_empty() { String::new() } else { format!(" use ({})", used.join(", ")) };
-        let mut php = Php::new(format!("({start}function({}){used}{kind} {{ ", parameters.join(", ")), Vec::new());
-        php._add("", body);
-        php._then("})")
+        Php::new(format!("({start}function({}){used}{kind} {{ ", parameters.join(", ")), Vec::new())._operator_of(body, "})")
     }
 
     /// The object of an anonymous class, whose code has every value in it.
@@ -595,9 +591,7 @@ impl Php {
 
     /// What a PHP file returns.
     pub fn required(file: impl Into<Php>) -> Php {
-        let mut php = Php::new("(require ", Vec::new());
-        php._add("", file.into());
-        php._then(")")
+        Php::new("(require ", Vec::new())._operator_of(file.into(), ")")
     }
 
     /// `php_match!(role; ["admin", "owner"] => 1, _ => 2)`: the value of the first equal case. PHP raises without one.
@@ -899,9 +893,7 @@ pub trait Subject {
         Php::function("asClosure", vec![("", self.as_php())])
     }
     fn apply(&self, args: Vec<(&str, Php)>) -> Php {
-        let mut php = Php::new("(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")._arguments(args)
+        Php::new("(", Vec::new())._operator_of(self.as_php(), ")")._arguments(args)
     }
     /// A method whose name is a value.
     fn call_named(&self, name: impl Into<Php>, args: Vec<(&str, Php)>) -> Php
@@ -943,7 +935,6 @@ pub trait Subject {
     {
         self.as_php()._operator(" ?? ", other.into())
     }
-    /// Throws this exception.
     /// A method as a value: `$this->sync(...)`.
     fn callable(&self, method: &str) -> Php {
         self.as_php()._then(&format!("->{method}(...)"))
@@ -977,52 +968,35 @@ pub trait Subject {
         self.as_php()._then("::$")._then(name)
     }
     fn negated(&self) -> Php {
-        let mut php = Php::new("(-", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(-", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// Without the warnings that PHP gives: `@unlink($path)`.
     fn quietly(&self) -> Php {
-        let mut php = Php::new("(@", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(@", Vec::new())._operator_of(self.as_php(), ")")
     }
+    /// Throws this exception.
     fn throw(&self) -> Php {
-        let mut php = Php::new("(throw ", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(throw ", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// A property that only the object itself can read.
     fn hidden_attr(&self, name: &str) -> Php {
-        let mut php = Php::new(format!("(fn() => $this->{name})->call("), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(fn() => $this->{name})->call("), Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_set(&self) -> Php {
-        let mut php = Php::new("isset(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("isset(", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_blank(&self) -> Php {
-        let mut php = Php::new("empty(", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("empty(", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn is_not(&self) -> Php {
-        let mut php = Php::new("(!", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(!", Vec::new())._operator_of(self.as_php(), ")")
     }
     fn cloned(&self) -> Php {
-        let mut php = Php::new("(clone ", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new("(clone ", Vec::new())._operator_of(self.as_php(), ")")
     }
     /// `(string) $value`, and the same for int, float, bool, array and object.
     fn cast(&self, kind: &str) -> Php {
-        let mut php = Php::new(format!("(({kind})"), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(({kind})"), Vec::new())._operator_of(self.as_php(), ")")
     }
     /// The two values with an operator of PHP: `total.op("+", 1)`.
     fn op(&self, operator: &str, other: impl Into<Php>) -> Php
@@ -1051,9 +1025,7 @@ pub trait Subject {
     }
     /// An object of the class that this names.
     fn construct(&self, args: Vec<(&str, Php)>) -> Php {
-        let mut php = Php::new("(new (", Vec::new());
-        php._add("", self.as_php());
-        php._then(")")._arguments(args)._then(")")
+        Php::new("(new (", Vec::new())._operator_of(self.as_php(), ")")._arguments(args)._then(")")
     }
     /// The name of its class: `$user::class`.
     fn class_of(&self) -> Php {
@@ -1063,9 +1035,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        let mut php = Php::new("(", Vec::new());
-        php._add("", self.as_php());
-        php._then(&format!(" instanceof {})", class.type_name()))
+        Php::new("(", Vec::new())._operator_of(self.as_php(), &format!(" instanceof {})", class.type_name()))
     }
     /// Whether PHP takes it as true in a condition.
     #[track_caller]
@@ -1077,9 +1047,7 @@ pub trait Subject {
     where
         Self: Sized,
     {
-        let mut php = Php::new(format!("(static fn({} $v) => $v)(", kind.type_name()), Vec::new());
-        php._add("", self.as_php());
-        php._then(")")
+        Php::new(format!("(static fn({} $v) => $v)(", kind.type_name()), Vec::new())._operator_of(self.as_php(), ")")
     }
     /// What a URL has for the model.
     fn route_key(&self) -> Php {
