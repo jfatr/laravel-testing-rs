@@ -2693,17 +2693,18 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
         let micros = from.as_microsecond() - time.as_microsecond();
         // Days are counted on the calendar: these say as many when the clocks don't change between them.
         let even = clock(from).offset() == clock(time).offset();
-        let unit = match unit.trim_end_matches('s') {
-            "Microsecond" => 1.0,
-            "Millisecond" => 1e3,
-            "Second" => 1e6,
-            "Minute" => 6e7,
-            "Hour" => 3.6e9,
-            "Day" if even => 8.64e10,
-            "Week" if even => 7.0 * 8.64e10,
+        // Carbon divides from one unit to the next, and each division rounds.
+        let steps: &[f64] = match unit.trim_end_matches('s') {
+            "Microsecond" => &[],
+            "Millisecond" => &[1e3],
+            "Second" => &[1e3, 1e3],
+            "Minute" => &[1e3, 1e3, 60.0],
+            "Hour" => &[1e3, 1e3, 60.0, 60.0],
+            "Day" if even => &[8.64e10],
+            "Week" if even => &[8.64e10, 7.0],
             _ => return Ok(None),
         };
-        let found = micros as f64 / unit;
+        let found = steps.iter().fold(micros as f64, |found, step| found / step);
         return Ok(Some(Float(if absolute { found.abs() } else { found })));
     }
     Ok(Some(match (name, args) {
